@@ -17,11 +17,11 @@ function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
 }
 
-test('panel account cap persists, reloads and rejects values outside the three-account ceiling', async (t) => {
+test('panel account cap persists, reloads and rejects values outside the sixteen-account ceiling', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-account-cap-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'routing.json')
-  const routingConfig = { failover: { max_accounts_per_request: 3, max_total_attempts: 12 } }
+  const routingConfig = { failover: { max_accounts_per_request: 4, max_total_attempts: 12 } }
   fs.writeFileSync(file, JSON.stringify(routingConfig))
   const runtime = createRoutingRuntime({
     cfg: { paths: { project: root } },
@@ -30,25 +30,29 @@ test('panel account cap persists, reloads and rejects values outside the three-a
     stickyRouter: { reloadConfig() {} },
     accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
   })
-  for (const cap of [1, 2, 3]) {
+  for (const cap of [1, 2, 3, 4, 8, 16]) {
     await runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } })
     assert.equal(routingConfig.failover.max_accounts_per_request, cap)
     assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, cap)
     assert.equal(routingConfig.failover.max_total_attempts, 12)
   }
-  for (const cap of [0, 4, -1, 1.5, '2', null]) {
+  for (const cap of [0, 17, -1, 1.5, '2', null]) {
     const before = fs.readFileSync(file, 'utf8')
     await assert.rejects(runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } }), {
       code: 'invalid_failover_account_cap',
       status: 400,
     })
     assert.equal(fs.readFileSync(file, 'utf8'), before)
-    assert.equal(routingConfig.failover.max_accounts_per_request, 3)
+    assert.equal(routingConfig.failover.max_accounts_per_request, 16)
   }
-  for (const cap of [undefined, 0, 4, -1, 'invalid', null]) {
+  for (const cap of [undefined, 0, -1, 'invalid', null]) {
     fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_accounts_per_request: cap } }))
-    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 3)
+    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 4)
   }
+  fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_account_switches: 6 } }))
+  assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 7)
+  fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_accounts_per_request: 25 } }))
+  assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 16)
 })
 
 test('Codex SessionGate config defaults off, normalizes files and rejects non-boolean patches', async (t) => {

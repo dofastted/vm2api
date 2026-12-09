@@ -135,7 +135,53 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
     }
+    if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_5h_at_ms = Some(r5);
+    }
+    if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_7d_at_ms = Some(r7);
+    }
     st.sync_fast(&node_rt.fast);
+}
+
+/// Inspect the soonest future cooldown / temporary park / quota reset timestamp on `node_rt`
+/// for registering event-driven `CooldownWakeupHeap` triggers.
+pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Option<u64> {
+    let st = node_rt.inner.lock();
+    let mut best: Option<u64> = None;
+    let mut consider = |ts: u64| {
+        if ts > now_ms {
+            best = Some(match best {
+                Some(prev) => prev.min(ts),
+                None => ts,
+            });
+        }
+    };
+    consider(st.node_cooldown_until_ms);
+    if let Some(tu) = st.temp_unschedulable_until_ms {
+        consider(tu);
+    }
+    for mc in st.model_cooldowns.values() {
+        consider(mc.until_ms);
+    }
+    for mc in st.model_group_cooldowns.values() {
+        consider(mc.until_ms);
+    }
+    if let Some(r5) = st.quota_reset_5h_at_ms {
+        consider(r5);
+    }
+    if let Some(r7) = st.quota_reset_7d_at_ms {
+        consider(r7);
+    }
+    for q in st.model_group_quotas.values() {
+        if let Some(p) = q.paused_until_ms {
+            consider(p);
+        }
+        if let Some(r) = q.reset_at_ms {
+            consider(r);
+        }
+    }
+    best
 }
 
 /// Compute normalized SHA-256 error signature stripping UUIDs, request IDs, timestamps,
@@ -363,7 +409,14 @@ pub fn apply_failure(
         match effective_class {
             ErrorClass::RateLimit429 => {
                 let scope = resolve_cooldown_scope(lease, failure, true);
-                let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+                let header_reset_ms = failure
+                    .quota_headers
+                    .as_ref()
+                    .and_then(|q| q.resets_at_ms)
+                    .filter(|&r| r > now_ms)
+                    .map(|r| r.saturating_sub(now_ms).max(1_000));
+                let retry_ms = header_reset_ms
+                    .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)));
                 let quota_near_limit = snap
                     .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
                     .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
@@ -373,7 +426,8 @@ pub fn apply_failure(
                 let apply_cooldown = lease.node_type == NodeType::GeminiEnv
                     || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
-                    || retry_ms.is_some_and(|ms| ms > 5_000)
+                    || header_reset_ms.is_some()
+                    || retry_ms.is_some_and(|ms| ms >= 2_000)
                     || quota_near_limit;
 
                 // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
@@ -2265,6 +2319,7 @@ mod tests {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         };
 
         let (cls_during, _) = crate::admission::classify_node(

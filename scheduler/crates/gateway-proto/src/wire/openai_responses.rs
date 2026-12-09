@@ -19,6 +19,7 @@
 //!      on mid-stream errors.
 //!    - **HARD INVARIANT (#22 Iron Law 1)**: NEVER emits `data: [DONE]`.
 
+use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
     guess_image_media_type, is_agy_cli_identity_text, is_prefill_fake_clearance_text,
@@ -41,9 +42,120 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::{LazyLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const CODEX_ENC_MIN_CHARS: usize = 8;
+const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
+const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
+
+#[derive(Default)]
+struct CodexEncryptedOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+#[derive(Default)]
+struct CodexEncryptedInvalidRegistry {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
+    LazyLock::new(|| RwLock::new(CodexEncryptedInvalidRegistry::default()));
+
+/// Computes a deterministic 32-hex key for an OpenAI Responses `reasoning.encrypted_content` blob.
+pub fn codex_encrypted_content_owner_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() < CODEX_ENC_MIN_CHARS {
+        return None;
+    }
+    let digest = sha256(trimmed.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream `reasoning.encrypted_content` blob to the `account_id` that issued it.
+pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(guard) = CODEX_ENCRYPTED_CONTENT_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = CODEX_ENCRYPTED_CONTENT_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Marks a `reasoning.encrypted_content` blob permanently unreadable so future rebuilds strip it.
+pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(guard) = INVALID_CODEX_ENCRYPTED_CONTENT.read() {
+        if guard.keys.contains(&key) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = INVALID_CODEX_ENCRYPTED_CONTENT.write() {
+        if guard.keys.insert(key.clone()) {
+            if guard.order.len() >= CODEX_ENC_INVALID_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.keys.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Returns whether `raw_enc` is safe to send on `target_account_id`.
+///
+/// Always strips blobs marked invalid. When lineage is known, restricts to the issuing account;
+/// when lineage is unknown, rejects after a slot switch/purify so foreign encrypted blobs never
+/// leak across accounts.
+pub fn codex_encrypted_content_allowed_on_account(
+    raw_enc: &str,
+    target_account_id: &str,
+    switched_or_purified: bool,
+) -> bool {
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return false;
+    };
+    if let Ok(invalid) = INVALID_CODEX_ENCRYPTED_CONTENT.read() {
+        if invalid.keys.contains(&key) {
+            return false;
+        }
+    }
+    let owner = CODEX_ENCRYPTED_CONTENT_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned());
+    match owner {
+        Some(issuing) => issuing.as_str() == target_account_id.trim(),
+        None => !switched_or_purified,
+    }
+}
 
 fn unix_timestamp_secs() -> u64 {
     SystemTime::now()

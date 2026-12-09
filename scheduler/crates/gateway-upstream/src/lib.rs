@@ -468,6 +468,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("acquire should succeed");
@@ -3984,7 +3985,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
-        use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
+        use gateway_risk::UnifiedPreDispatchGate;
         use gateway_store::{
             BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
         };
@@ -4229,6 +4230,8 @@ mod tests {
             pools: vec![
                 PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
                     members: vec![
                         PoolMemberConfig {
                             node_key: CompactString::const_new("gemini_env:genv-a"),
@@ -4336,7 +4339,7 @@ mod tests {
             Arc::new(MockAuthStore::default()),
             Arc::clone(&fleet_arc),
             Arc::clone(&log_sink) as Arc<dyn LogSink>,
-            pre_gate,
+            Arc::clone(&pre_gate),
             Arc::new(CragUdsClient::new(
                 PathBuf::from("/virtual"),
                 Arc::clone(&fleet_arc),
@@ -4353,8 +4356,8 @@ mod tests {
             ..ApiKeyAuthRecord::default()
         };
 
-        // 1) Stateless Google request (NO session header!) hits `genv-a` 429:
-        //    MUST stop immediately (0 hits on `genv-b`), persist `gemfp_<24hex>`, and return 400 + `x-should-retry: false`!
+        // 1) Gemini 429 must fail over from `genv-a` to `genv-b` (zero single-node 10m ban),
+        //    and when all pool slots return 429, desensitize terminal error to 503 + Retry-After.
         let gem_stateless_body = Bytes::from_static(
             br#"{"contents":[{"role":"user","parts":[{"text":"stateless google waf probe"}]}]}"#,
         );
@@ -4376,75 +4379,41 @@ mod tests {
             .await
             .unwrap();
         let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
-            panic!("expected Immediate 400 refusal_guard");
+            panic!("expected Immediate 503 pool_capacity_exhausted");
         };
-        assert_eq!(resp1.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            resp1
-                .headers
-                .get("x-should-retry")
-                .and_then(|v| v.to_str().ok()),
-            Some("false")
-        );
-        let resp1_str = String::from_utf8_lossy(&resp1.body);
-        assert!(
-            resp1_str.contains(GEMINI_429_BLOCK_MESSAGE),
-            "expected fixed Google 429 message, got: {resp1_str}"
-        );
+        assert_eq!(resp1.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp1.headers.contains_key("retry-after"));
         assert_eq!(genv_a_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
             genv_b_hits.load(Ordering::SeqCst),
-            0,
-            "Google 429 MUST NOT failover to genv-b!"
+            1,
+            "Google 429 must fail over across healthy Gemini slots!"
         );
-        {
-            let bans = risk_store.persisted_session_bans.lock().unwrap();
-            assert_eq!(bans.len(), 1);
-            assert!(
-                bans[0].key.starts_with("gemfp_"),
-                "expected gemfp_<24hex> stateless session key, got: {}",
-                bans[0].key
-            );
-        }
+        assert!(
+            risk_store.persisted_session_bans.lock().unwrap().is_empty(),
+            "Google 429 failover must not write automatic 10m session ban"
+        );
 
-        // 2) Second identical stateless Google request MUST be blocked at Stage 3 BEFORE hitting `genv-a`!
-        let out2 = runner
-            .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req_gem_429_2"),
-                endpoint_kind: InboundEndpointKind::Gemini {
-                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
-                },
-                method: "POST".to_owned(),
-                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
-                headers: HeaderMap::new(),
-                raw_body: gem_stateless_body,
-                api_key: api_key.clone(),
-                client_ip: Some(CompactString::const_new("127.0.0.1")),
-                device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
-            })
+        // 2) Pre-dispatch channel-isolated Gemini session ban blocks Gemini at Stage 3 without
+        //    hitting upstream, while the exact same session on Claude succeeds 200 OK.
+        let gem_ban_principal = gateway_store::RiskPrincipal {
+            owner_id: api_key.owner_id.clone(),
+            api_key_id: Some(api_key.id.clone()),
+            session_id: Some(CompactString::const_new("sess_shared_cross_12345")),
+            device_id: None,
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+        };
+        pre_gate
+            .record_gemini_429_session_ban(
+                &gem_ban_principal,
+                "req_gem_ban_seed",
+                "gemini-2.5-pro",
+                "stateless google waf probe",
+                true,
+            )
             .await
             .unwrap();
-        let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-            panic!("expected Stage 3 Immediate 400 refusal_guard");
-        };
-        assert_eq!(resp2.status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            resp2
-                .headers
-                .get("x-should-retry")
-                .and_then(|v| v.to_str().ok()),
-            Some("false")
-        );
-        assert_eq!(
-            genv_a_hits.load(Ordering::SeqCst),
-            1,
-            "Stage 3 ban must block before dialing upstream"
-        );
-        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 0);
 
-        // 3) Explicit session `sess_shared_cross` hits Google 429 -> banned on Google,
-        //    while the EXACT SAME session calling Claude (`claude-sonnet-4-6`) returns 200 OK!
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
             "x-session-id",
@@ -4468,9 +4437,18 @@ mod tests {
             .await
             .unwrap();
         let UnifiedExecutionOutcome::Immediate(resp3) = out3 else {
-            panic!("expected Google 400 refusal_guard");
+            panic!("expected Stage 3 Google 400 refusal_guard");
         };
         assert_eq!(resp3.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp3
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(genv_a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 1);
 
         // Same `sess_shared_cross_12345` on Claude MUST succeed 200 OK (and preserve `service_tier` + 1h cache split + stream=0)!
         let out_claude = runner
@@ -4504,47 +4482,25 @@ mod tests {
             let usage_rows = log_sink.usage.lock().unwrap();
             assert_eq!(
                 usage_rows.len(),
-                4,
-                "both upstream 429 stop-loss and Stage 3 refusal_guard blocks must persist UsageLogRow"
+                3,
+                "429 capacity exhaustion, Stage 3 block, and Claude 200 OK must persist UsageLogRow"
             );
             let r1 = &usage_rows[0];
             assert_eq!(r1.request_id, "req_gem_429_1");
-            assert_eq!(r1.status, Some(400));
+            assert_eq!(r1.status, Some(503));
             assert_eq!(r1.upstream_status, Some(429));
-            assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
-            assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
-            assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
-            assert_eq!(r1.attempt_count, Some(1));
-            assert_eq!(r1.via.as_deref(), Some("craggemini"));
+            assert_eq!(r1.error_code.as_deref(), Some("rate_limited_429"));
             assert_eq!(r1.group_id, Some(9));
-            assert_eq!(r1.vm_owner_user_id.as_deref(), Some("owner-w3"));
-            let r1_details: serde_json::Value =
-                serde_json::from_str(r1.error_details.as_deref().unwrap()).unwrap();
-            assert_eq!(r1_details["upstream_status"], 429);
-            assert!(
-                r1_details["ban_session_id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("gemfp_")
-            );
 
             let r2 = &usage_rows[1];
-            assert_eq!(r2.request_id, "req_gem_429_2");
+            assert_eq!(r2.request_id, "req_gem_shared_1");
             assert_eq!(r2.status, Some(400));
             assert_eq!(r2.upstream_status, None);
             assert_eq!(r2.error_code.as_deref(), Some("refusal_guard"));
-            assert_eq!(r2.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
             assert_eq!(r2.final_state.as_deref(), Some("refusal_session"));
             assert_eq!(r2.via.as_deref(), Some("refusal-guard"));
             assert_eq!(r2.attempt_count, Some(0));
             assert_eq!(r2.group_id, Some(9));
-
-            let r3 = &usage_rows[2];
-            assert_eq!(r3.request_id, "req_gem_shared_1");
-            assert_eq!(r3.status, Some(400));
-            assert_eq!(r3.upstream_status, Some(429));
-            assert_eq!(r3.error_code.as_deref(), Some("refusal_guard"));
-            assert_eq!(r3.final_state.as_deref(), Some("refusal_session"));
 
             assert_eq!(usage_rows.last().unwrap().request_id, "req_claude_shared_2");
             assert_eq!(usage_rows.last().unwrap().stream, Some(0));
@@ -4556,13 +4512,13 @@ mod tests {
                     .iter()
                     .filter(|a| a.request_id == "req_gem_429_1")
                     .count(),
-                1,
-                "upstream Gemini 429 stop-loss must record RequestAttemptRow"
+                2,
+                "upstream Gemini 429 failover across genv-a and genv-b must record RequestAttemptRow"
             );
             assert_eq!(
                 attempt_rows
                     .iter()
-                    .filter(|a| a.request_id == "req_gem_429_2")
+                    .filter(|a| a.request_id == "req_gem_shared_1")
                     .count(),
                 0,
                 "Stage 3 pre-dispatch block must not record RequestAttemptRow"
@@ -4576,11 +4532,11 @@ mod tests {
             let d1_json: serde_json::Value = serde_json::from_str(&d1.record_json).unwrap();
             assert!(!d1_json["inbound_body"].is_null());
             assert!(!d1_json["outbound_body"].is_null());
-            assert_eq!(d1_json["response"]["status"], 400);
+            assert_eq!(d1_json["response"]["status"], 503);
             let d2 = debug_rows
                 .iter()
-                .find(|d| d.request_id == "req_gem_429_2")
-                .expect("expected debug row for req_gem_429_2");
+                .find(|d| d.request_id == "req_gem_shared_1")
+                .expect("expected debug row for req_gem_shared_1");
             let d2_json: serde_json::Value = serde_json::from_str(&d2.record_json).unwrap();
             assert!(!d2_json["inbound_body"].is_null());
             assert_eq!(d2_json["response"]["status"], 400);
@@ -5152,7 +5108,7 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
-        use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
+        use gateway_risk::UnifiedPreDispatchGate;
         use gateway_store::{
             BanRecord, CredentialLifecycleDelta, EvidenceCaptureInput, RefusalPolicySnapshot,
             RiskDataStore, RiskPrincipal, SidebandObservabilitySink, ViolationEvent,
@@ -5275,12 +5231,12 @@ mod tests {
                 expect_failover_ok: true,
             },
             Case {
-                name: "http_quoted_cooldown_flag_in_message_still_bans",
+                name: "http_quoted_cooldown_flag_now_fails_over",
                 status: StatusCode::TOO_MANY_REQUESTS,
                 content_type: "application/json",
                 body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted; quoted \"cooldown_fast_fail\":true"}}"#,
                 stream_req: false,
-                expect_failover_ok: false,
+                expect_failover_ok: true,
             },
             Case {
                 name: "sse_raw_envelope_individual_quota",
@@ -5299,27 +5255,35 @@ mod tests {
                 expect_failover_ok: true,
             },
             Case {
-                name: "sse_raw_envelope_real_google_429_bans",
+                name: "sse_raw_envelope_resource_exhausted_fails_over",
                 status: StatusCode::OK,
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"error\":\"Resource has been exhausted (e.g. check quota).\",\"status\":429,\"upstream_status\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\"}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect_failover_ok: true,
             },
             Case {
-                name: "sse_quoted_cooldown_flag_in_message_still_bans",
+                name: "sse_quoted_cooldown_flag_now_fails_over",
                 status: StatusCode::OK,
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted; quoted \\\"cooldown_fast_fail\\\":true\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect_failover_ok: true,
             },
             Case {
-                name: "sse_json_literal_cooldown_message_still_bans",
+                name: "sse_json_literal_cooldown_message_now_fails_over",
                 status: StatusCode::OK,
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"{\\\"cooldown_fast_fail\\\":true}\"}}\n\n",
                 stream_req: true,
+                expect_failover_ok: true,
+            },
+            Case {
+                name: "http_metadata_failoverable_false_stops_without_ban",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Stopped by kernel metadata","details":[{"metadata":{"failoverable":"false"}}]}}"#,
+                stream_req: false,
                 expect_failover_ok: false,
             },
             Case {
@@ -5347,12 +5311,12 @@ mod tests {
                 expect_failover_ok: true,
             },
             Case {
-                name: "sse_nonstream_real_google_429_bans",
+                name: "sse_nonstream_resource_exhausted_fails_over",
                 status: StatusCode::OK,
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}\n\n",
                 stream_req: false,
-                expect_failover_ok: false,
+                expect_failover_ok: true,
             },
         ];
 
@@ -5622,55 +5586,40 @@ mod tests {
                 assert_eq!(
                     b_hits.load(Ordering::SeqCst),
                     0,
-                    "{name}: real Google 429 must not fail over"
+                    "{name}: non-failoverable 429 must not fail over"
                 );
                 assert_eq!(
                     risk_store.bans.lock().unwrap().len(),
-                    1,
-                    "{name}: real Google 429 must write 10m ban"
+                    0,
+                    "{name}: must never write 10m ban on 429"
                 );
-                if a_status == StatusCode::TOO_MANY_REQUESTS {
-                    assert_eq!(
-                        obs_sink.attempt_errors.lock().unwrap().len(),
-                        1,
-                        "{name}: real HTTP 429 must record lifecycle attempt_error"
-                    );
-                }
                 let UnifiedExecutionOutcome::Immediate(resp) = out else {
-                    panic!("{name}: expected Immediate 400 refusal_guard");
+                    panic!("{name}: expected Immediate 503 pool_capacity_exhausted");
                 };
-                assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
-                assert!(
-                    String::from_utf8_lossy(&resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
-                    "{name}"
-                );
+                assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+                assert!(resp.headers.contains_key("retry-after"), "{name}");
                 let usage_rows = log_sink.usage.lock().unwrap();
                 assert_eq!(
                     usage_rows.len(),
                     1,
-                    "{name}: Gemini 429 stop-loss must enqueue UsageLogRow"
+                    "{name}: stopped 429 must enqueue UsageLogRow"
                 );
-                assert_eq!(usage_rows[0].status, Some(400), "{name}");
+                assert_eq!(usage_rows[0].status, Some(503), "{name}");
                 assert_eq!(
                     usage_rows[0].group_id,
                     Some(9),
-                    "{name}: stop-loss row must carry the key group_id"
+                    "{name}: stopped row must carry the key group_id"
                 );
                 assert_eq!(usage_rows[0].upstream_status, Some(429), "{name}");
                 assert_eq!(
-                    usage_rows[0].error_code.as_deref(),
-                    Some("refusal_guard"),
-                    "{name}"
-                );
-                assert_eq!(
                     usage_rows[0].final_state.as_deref(),
-                    Some("refusal_session"),
+                    Some("rejected"),
                     "{name}"
                 );
                 assert_eq!(
                     log_sink.attempts.lock().unwrap().len(),
                     1,
-                    "{name}: Gemini 429 stop-loss must enqueue RequestAttemptRow"
+                    "{name}: non-failoverable 429 must enqueue RequestAttemptRow"
                 );
             }
             a_srv.abort();
@@ -6552,6 +6501,7 @@ mod tests {
                     is_fable_model: false,
                     model_group: None,
                     bypass_model_group_quota: false,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -7896,7 +7846,10 @@ mod tests {
             panic!("expected generic stream");
         };
         let _ = chat_stream.body_rx.recv().await.unwrap();
-        assert_eq!(engine.health().active_session_gates, 1);
+        // Derived stateless Claude sessions decouple cache affinity from strict SessionGate FIFO
+        // by default (matching Gemini & Codex), while holding an active lease.
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 0);
 
         // 6. [BUG-Q5 + Q6] A second concurrent OpenAI Chat request sharing the SAME `"user"`
         //    field (`shared-tenant-user-99`) AND same opening prompt, but DIFFERENT system prompt,
@@ -7931,8 +7884,40 @@ mod tests {
         .expect("second workspace must succeed");
         assert!(matches!(chat_out_2, UnifiedExecutionOutcome::Immediate(_)));
 
-        // Drop generic stream client -> immediate release via `tx.closed()`.
+        // Drop generic stream client -> immediate lease release via `tx.closed()`.
         drop(chat_stream.body_rx);
+        wait_until_zero_leases(&engine, 500).await;
+        assert_eq!(engine.health().active_session_gates, 0);
+
+        // 6b. Explicit `x-session-id` on generic OpenAI Chat -> Anthropic stream holds SessionGate
+        //     and releases BOTH lease & SessionGate immediately when client disconnects.
+        let mut explicit_hdrs = HeaderMap::new();
+        explicit_hdrs.insert(
+            "x-session-id",
+            HeaderValue::from_static("explicit-generic-chat-sid-1"),
+        );
+        let chat_out_explicit = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-generic-explicit"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: explicit_hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&chat_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut explicit_stream) = chat_out_explicit else {
+            panic!("expected generic explicit stream");
+        };
+        let _ = explicit_stream.body_rx.recv().await.unwrap();
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 1);
+        drop(explicit_stream.body_rx);
         wait_until_zero_leases(&engine, 500).await;
         assert_eq!(engine.health().active_session_gates, 0);
 

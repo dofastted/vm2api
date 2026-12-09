@@ -93,6 +93,7 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -1933,6 +1934,8 @@ async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucket() {
             quota_util_5h_pct: Some(89.5),
             quota_util_7d_pct: None,
             resets_at_ms: None,
+            reset_5h_at_ms: None,
+            reset_7d_at_ms: None,
         }),
         cooldown_scope: None,
         exit_id: None,
@@ -2106,6 +2109,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         let pool = PoolConfig {
             id: CompactString::const_new("p1"),
             members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+            recovery_wait_ms: 0,
             ..Default::default()
         };
         let eng = boot_pool(
@@ -2168,6 +2172,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             PoolConfig {
                 id: CompactString::const_new("p1"),
                 members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+                recovery_wait_ms: 0,
                 ..Default::default()
             },
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
@@ -2738,6 +2743,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 1. Keep one healthy HTTP 200 stream committed and actively in-flight on g1 (`committed_in_flight == 1`)
@@ -3057,6 +3063,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 1. Bind session s1 to g1 via an initial successful turn.
@@ -5517,6 +5524,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
             quota_util_5h_pct: Some(0.0),
             quota_util_7d_pct: Some(55.0),
             resets_at_ms: Some(now_ms + 100_249_000),
+            ..Default::default()
         }),
         cooldown_scope: Some(CompactString::const_new("group:fable")),
         exit_id: None,
@@ -5696,6 +5704,7 @@ async fn fable_429_on_vm1(
             quota_util_5h_pct: Some(0.0),
             quota_util_7d_pct: Some(55.0),
             resets_at_ms: Some(now_ms + 100_249_000),
+            ..Default::default()
         }),
         cooldown_scope: cooldown_scope.map(CompactString::from),
         exit_id: None,

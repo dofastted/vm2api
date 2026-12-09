@@ -904,7 +904,12 @@ impl CcNativeBuilder {
 
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
-        } else if let Some(existing) = draft.passthrough().anthropic_diagnostics.clone() {
+        } else if let Some(mut existing) = draft.passthrough().anthropic_diagnostics.clone() {
+            if ctx.slot_switched || ctx.session_purified {
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("previous_message_id".to_owned(), Value::Null);
+                }
+            }
             Some(existing)
         } else if !is_official_cc_inbound {
             Some(json!({ "previous_message_id": Value::Null }))
@@ -4016,7 +4021,14 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             }
         }
     }
-    let seed_part = if !ctx.account_id.is_empty() {
+    let seed_part = if (ctx.slot_switched || ctx.session_purified || ctx.slot_rewrite_required)
+        && ctx
+            .tool_id_seed
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
         ctx.slot_id.as_str()

@@ -14,10 +14,15 @@ use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, LeaseId, MemberRole, NodeKey, NodeType, PoolId, Provider, ScopedSessionKey,
 };
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use tokio::sync::oneshot;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use tokio::sync::{Notify, oneshot};
+
+/// Normal tickets waiting >= 5,000ms outrank newer Continuing tickets to prevent starvation.
+pub const NORMAL_TICKET_AGING_PROMOTION_MS: u64 = 5_000;
+const MAX_COOLDOWN_WAKEUP_HEAP_LEN: usize = 8_192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TicketPriority {
@@ -53,6 +58,9 @@ pub struct ReservedSlot {
 pub struct AdmissionTicket {
     pub ticket_id: u64,
     pub priority: TicketPriority,
+    pub enqueued_at_ms: u64,
+    /// Shared atomic claim guard when one request waits jointly across primary + fallback pools.
+    pub claimed: Option<Arc<AtomicBool>>,
     pub req: Arc<AcquireRequest>,
     pub session_key: ScopedSessionKey,
     pub continuing_node: Option<NodeKey>,
@@ -62,6 +70,25 @@ pub struct AdmissionTicket {
     pub machine_home_key: Option<NodeKey>,
     pub preserve_machine_home: bool,
     pub tx: oneshot::Sender<ReservedSlot>,
+}
+
+impl AdmissionTicket {
+    #[inline]
+    pub fn is_claimed(&self) -> bool {
+        self.claimed
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn try_claim(&self) -> bool {
+        match self.claimed.as_ref() {
+            Some(c) => c
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            None => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -105,25 +132,48 @@ impl QueueInner {
         false
     }
 
-    /// Pop the highest-priority oldest non-closed ticket matching `predicate` (`Continuing` before `Normal`).
-    pub fn pop_next_matching<F>(&mut self, mut predicate: F) -> Option<AdmissionTicket>
+    /// Pop the highest-priority oldest non-closed, unclaimed ticket matching `predicate`
+    /// (`Continuing` before `Normal`, except `Normal` tickets aged >= 5s beat newer `Continuing` tickets).
+    pub fn pop_next_matching<F>(&mut self, now_ms: u64, mut predicate: F) -> Option<AdmissionTicket>
     where
         F: FnMut(&AdmissionTicket) -> bool,
     {
-        for deque in [&mut self.continuing, &mut self.normal] {
+        fn find_first<F: FnMut(&AdmissionTicket) -> bool>(
+            deque: &mut VecDeque<AdmissionTicket>,
+            pred: &mut F,
+        ) -> Option<usize> {
             let mut idx = 0;
             while idx < deque.len() {
-                if deque[idx].tx.is_closed() {
+                if deque[idx].tx.is_closed() || deque[idx].is_claimed() {
                     deque.remove(idx);
                     continue;
                 }
-                if predicate(&deque[idx]) {
-                    return deque.remove(idx);
+                if pred(&deque[idx]) {
+                    return Some(idx);
                 }
                 idx += 1;
             }
+            None
         }
-        None
+
+        let cont_idx = find_first(&mut self.continuing, &mut predicate);
+        let norm_idx = find_first(&mut self.normal, &mut predicate);
+
+        match (cont_idx, norm_idx) {
+            (Some(ci), Some(ni)) => {
+                let norm_enq = self.normal[ni].enqueued_at_ms;
+                let cont_enq = self.continuing[ci].enqueued_at_ms;
+                let norm_aged = now_ms.saturating_sub(norm_enq) >= NORMAL_TICKET_AGING_PROMOTION_MS;
+                if norm_aged && norm_enq < cont_enq {
+                    self.normal.remove(ni)
+                } else {
+                    self.continuing.remove(ci)
+                }
+            }
+            (Some(ci), None) => self.continuing.remove(ci),
+            (None, Some(ni)) => self.normal.remove(ni),
+            (None, None) => None,
+        }
     }
 }
 
@@ -308,5 +358,57 @@ impl<F: FnOnce(ReservedSlot)> Drop for AdmissionTicketGuard<F> {
                 }
             }
         }
+    }
+}
+
+/// Min-heap of upcoming `(until_ms, NodeKey)` cooldown / quota-reset expiry timestamps
+/// for `<10ms` event-driven `PoolAdmissionQueue` recovery wakeups (zero 1s polling lag).
+#[derive(Default)]
+pub struct CooldownWakeupHeap {
+    heap: Mutex<BinaryHeap<Reverse<(u64, NodeKey)>>>,
+    pub notify: Notify,
+}
+
+impl CooldownWakeupHeap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn schedule(&self, until_ms: u64, node_key: NodeKey) {
+        if until_ms == 0 || node_key.is_empty() {
+            return;
+        }
+        let notify_earner = {
+            let mut heap = self.heap.lock();
+            if heap.len() >= MAX_COOLDOWN_WAKEUP_HEAP_LEN {
+                return;
+            }
+            let prev_min = heap.peek().map(|Reverse((ts, _))| *ts);
+            heap.push(Reverse((until_ms, node_key)));
+            prev_min.is_none_or(|prev| until_ms < prev)
+        };
+        if notify_earner {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.heap.lock().peek().map(|Reverse((ts, _))| *ts)
+    }
+
+    pub fn pop_due(&self, now_ms: u64) -> Vec<NodeKey> {
+        let mut due = Vec::new();
+        let mut heap = self.heap.lock();
+        while let Some(Reverse((ts, _))) = heap.peek() {
+            if *ts > now_ms {
+                break;
+            }
+            if let Some(Reverse((_, nk))) = heap.pop() {
+                if !due.contains(&nk) {
+                    due.push(nk);
+                }
+            }
+        }
+        due
     }
 }

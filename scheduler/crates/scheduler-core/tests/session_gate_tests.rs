@@ -125,6 +125,7 @@ fn make_req(req_id: &str, pool_id: &str, family: ModelFamily, sid: &str) -> Acqu
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -1262,5 +1263,123 @@ async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
         cooldown_scope: None,
         exit_id: None,
     });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn committed_long_turn_overflows_session_gate_to_stand_in_and_strict_keeps_timeout() {
+    let engine = build_two_node_engine();
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = 2;
+    snap.pools[0].session_queue_timeout_ms = 60;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snap.clone(),
+            })
+            .applied
+    );
+
+    let release_ok = |eng: &SchedulerEngine, lease_id: LeaseId| {
+        eng.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+    };
+
+    // 1. Committed long-turn holder on vm1 -> waiter overflows to vm2 as stand-in without
+    //    overwriting R1's L1 session pin or returning 429 session_queue_timeout.
+    let sid_committed = "550e8400-e29b-41d4-a716-446655440101";
+    let mut req1 = make_req("req_ovf_1", "pool_1", ModelFamily::Claude, sid_committed);
+    req1.min_config_version = 2;
+    let r1 = engine.acquire(req1).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: r1.lease_id.clone(),
+    });
+
+    let mut req2 = make_req("req_ovf_2", "pool_1", ModelFamily::Claude, sid_committed);
+    req2.min_config_version = 2;
+    let r2 = engine
+        .acquire(req2)
+        .await
+        .expect("committed long turn must overflow waiter to stand-in slot instead of 429");
+    assert_ne!(r2.selected_node.node_key, r1.selected_node.node_key);
+    assert!(r2.stood_in, "overflow waiter must be marked stood_in=true");
+    assert!(
+        r2.preserve_machine_home,
+        "overflow waiter must preserve L2 machine home"
+    );
+    assert!(r2.session_gate_wait_ms >= 40);
+    engine.commit(CommitRequest {
+        lease_id: r2.lease_id.clone(),
+    });
+
+    release_ok(&engine, r2.lease_id);
+    release_ok(&engine, r1.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+
+    // Follow-up turn on the same session must still hit R1's original L1 pinned_node!
+    let mut req_after = make_req(
+        "req_ovf_after",
+        "pool_1",
+        ModelFamily::Claude,
+        sid_committed,
+    );
+    req_after.min_config_version = 2;
+    let r_after = engine.acquire(req_after).await.unwrap();
+    assert_eq!(
+        r_after.selected_node.node_key, r1.selected_node.node_key,
+        "overflow stand-in must never overwrite holder's L1 pinned_node"
+    );
+    assert_eq!(r_after.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&engine, r_after.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+
+    // 2. Uncommitted holder -> waiter must NOT overflow early, still returns SessionQueueTimeout.
+    let sid_uncommitted = "550e8400-e29b-41d4-a716-446655440102";
+    let mut req3 = make_req("req_ovf_3", "pool_1", ModelFamily::Claude, sid_uncommitted);
+    req3.min_config_version = 2;
+    let r3 = engine.acquire(req3).await.unwrap();
+    let mut req4 = make_req("req_ovf_4", "pool_1", ModelFamily::Claude, sid_uncommitted);
+    req4.min_config_version = 2;
+    let err_uncommitted = engine.acquire(req4).await.unwrap_err();
+    assert_eq!(err_uncommitted.code(), ErrorCode::SessionQueueTimeout);
+    release_ok(&engine, r3.lease_id);
+
+    // 3. Strict pool -> even committed holder keeps strict serialization and returns SessionQueueTimeout.
+    snap.config_version = 3;
+    snap.pools[0].session_overflow_policy = SessionOverflowPolicy::Strict;
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 3,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+    let sid_strict = "550e8400-e29b-41d4-a716-446655440103";
+    let mut req5 = make_req("req_ovf_5", "pool_1", ModelFamily::Claude, sid_strict);
+    req5.min_config_version = 3;
+    let r5 = engine.acquire(req5).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: r5.lease_id.clone(),
+    });
+    let mut req6 = make_req("req_ovf_6", "pool_1", ModelFamily::Claude, sid_strict);
+    req6.min_config_version = 3;
+    let err_strict = engine.acquire(req6).await.unwrap_err();
+    assert_eq!(err_strict.code(), ErrorCode::SessionQueueTimeout);
+    release_ok(&engine, r5.lease_id);
     assert_eq!(engine.health().active_session_gates, 0);
 }

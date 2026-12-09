@@ -61,7 +61,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
+pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
@@ -183,7 +184,7 @@ pub struct GatewayStreamResponse {
 /// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
 #[derive(Clone, Debug)]
 pub struct FailoverConfig {
-    /// Hard-capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (3).
+    /// Capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (16; default 4).
     pub max_accounts_per_request: usize,
     pub max_account_switches: usize,
     pub max_total_attempts: usize,
@@ -208,7 +209,7 @@ pub struct FailoverConfig {
 impl Default for FailoverConfig {
     fn default() -> Self {
         Self {
-            max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST_CAP,
+            max_accounts_per_request: DEFAULT_MAX_ACCOUNTS_PER_REQUEST,
             max_account_switches: 3,
             max_total_attempts: 12,
             max_same_account_retries: 1,
@@ -262,14 +263,20 @@ impl FailoverConfig {
         let Some(fo) = routing.get("failover").and_then(|v| v.as_object()) else {
             return out;
         };
+        let switches_present = fo.get("max_account_switches").and_then(json_nonneg_u64);
+        if let Some(n) = switches_present {
+            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        }
         if let Some(n) = fo
             .get("max_accounts_per_request")
             .and_then(json_positive_u64)
         {
             out.max_accounts_per_request = (n as usize).clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
-        }
-        if let Some(n) = fo.get("max_account_switches").and_then(json_nonneg_u64) {
-            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        } else if switches_present.is_some() {
+            out.max_accounts_per_request = out
+                .max_account_switches
+                .saturating_add(1)
+                .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
         }
         if let Some(n) = fo.get("max_total_attempts").and_then(json_positive_u64) {
             out.max_total_attempts = usize::try_from(n).unwrap_or(usize::MAX).max(1);
@@ -2356,6 +2363,7 @@ impl FailoverRunner {
             is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         }
     }
 
@@ -2839,7 +2847,16 @@ impl FailoverRunner {
         // `keep_session_home`: a request with an existing session pin retries its home node
         // (waiting on zero-execution slot-busy or stopping 529 `session_home_slot_busy`),
         // and never switches cross-account.
-        if home_node_key.is_some_and(|hk| hk == node_key) {
+        if home_node_key.is_some_and(|hk| hk == node_key)
+            && !matches!(
+                failure.error_class,
+                ErrorClass::PermanentBan
+                    | ErrorClass::AuthError
+                    | ErrorClass::QuotaExhausted
+                    | ErrorClass::RateLimit429
+            )
+            && failure.error_signature.as_deref() != Some("model_not_found")
+        {
             if is_zero_execution_slot_busy(failure.error_class, failure.error_signature.as_deref())
             {
                 let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
@@ -4719,6 +4736,7 @@ mod keep_session_home_tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .unwrap();

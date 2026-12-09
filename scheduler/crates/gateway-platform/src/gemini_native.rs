@@ -607,7 +607,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
             draft.passthrough().gemini_safety_settings.clone()
         };
 
-        let cached_content = if is_crag {
+        let cached_content = if is_crag || ctx.slot_switched || ctx.session_purified {
             None
         } else {
             draft

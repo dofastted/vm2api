@@ -155,7 +155,7 @@ export const GEMINI_DEFAULTS = {
     min_warm_slots: 1,
     session_idle_ttl_secs: 1800,
     max_queue: 32,
-    queue_timeout_ms: 10_000,
+    queue_timeout_ms: 20_000,
     timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
     idle_timeout_ms: 180_000,

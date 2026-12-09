@@ -14,7 +14,7 @@
 //!   blocks, concurrent indexed `tool_calls`, and uncached `PromptTokens` usage (`#22` Iron Rule 6).
 
 use crate::codex_oauth::{
-    build_codex_function_tools, build_responses_instructions_and_input,
+    build_codex_function_tools, build_responses_instructions_and_input_for_slot,
     build_responses_tool_choice, strip_billing_header_lines,
 };
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
@@ -1476,8 +1476,11 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .get("instructions_kept")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let (instructions, input) =
-                    build_responses_instructions_and_input(draft, instructions_kept);
+                let (instructions, input) = build_responses_instructions_and_input_for_slot(
+                    draft,
+                    instructions_kept,
+                    Some(ctx),
+                );
                 let tools = build_codex_function_tools(draft, None, "openai_api_direct", false);
                 let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
                 let reasoning = build_standard_responses_reasoning(draft);
@@ -1498,8 +1501,23 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
                     .as_ref()
                     .map(ToString::to_string);
                 let include = draft.passthrough().responses_include.clone();
-                let previous_response_id = draft.passthrough().previous_response_id.clone();
-                let prompt_cache_key = draft.passthrough().prompt_cache_key.clone();
+                let switched_or_purified = ctx.slot_switched || ctx.session_purified;
+                let previous_response_id = if switched_or_purified {
+                    None
+                } else {
+                    draft.passthrough().previous_response_id.clone()
+                };
+                let prompt_cache_key = if switched_or_purified {
+                    draft.passthrough().prompt_cache_key.as_ref().map(|k| {
+                        if !ctx.slot_id.is_empty() && !k.starts_with(ctx.slot_id.as_str()) {
+                            format!("{}:{k}", ctx.slot_id)
+                        } else {
+                            k.clone()
+                        }
+                    })
+                } else {
+                    draft.passthrough().prompt_cache_key.clone()
+                };
 
                 let has_extended_fields = text.is_some()
                     || store.is_some()

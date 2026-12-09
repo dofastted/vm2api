@@ -74,6 +74,21 @@ pub fn candidate_sub_bucket(cand: &AdmittedCandidate<'_>) -> u8 {
     )
 }
 
+#[inline]
+fn soonest_reset_tiebreak(sa: &NodeMetricsSnapshot, sb: &NodeMetricsSnapshot) -> Ordering {
+    // Drain quota windows that are about to reset first when both nodes have healthy headroom (< 85% used).
+    if sa.quota_headroom_bps() >= 1_500 && sb.quota_headroom_bps() >= 1_500 {
+        match (sa.soonest_reset_at_ms, sb.soonest_reset_at_ms) {
+            (Some(ra), Some(rb)) => ra.cmp(&rb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    } else {
+        Ordering::Equal
+    }
+}
+
 /// Pure, read-only ranking of eligible candidates (safe for `/explain` and `/live`).
 /// Never mutates `swrr_states` or node states.
 pub fn rank_candidates<'a, 'b>(
@@ -196,6 +211,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                                 .then(lru_idle_ord)
                         }
                     })
+                    .then_with(|| soonest_reset_tiebreak(sa, sb))
                     .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
                     .then_with(|| a.member_order.cmp(&b.member_order))
                     .then_with(|| a.node_key.cmp(&b.node_key)),
@@ -207,6 +223,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .then(lru_idle_ord)
                     .then_with(|| b.sub_weight.cmp(&a.sub_weight))
                     .then_with(|| sb.load_ratio_bps().cmp(&sa.load_ratio_bps()))
+                    .then_with(|| soonest_reset_tiebreak(sa, sb))
                     .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
                     .then_with(|| a.member_order.cmp(&b.member_order))
                     .then_with(|| a.node_key.cmp(&b.node_key)),
@@ -226,6 +243,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                             sa.weighted_load_score(a.sub_weight)
                                 .cmp(&sb.weighted_load_score(b.sub_weight))
                         })
+                        .then_with(|| soonest_reset_tiebreak(sa, sb))
                         .then_with(|| sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps()))
                         .then_with(|| a.member_order.cmp(&b.member_order))
                         .then_with(|| a.node_key.cmp(&b.node_key))

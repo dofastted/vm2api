@@ -942,6 +942,7 @@ pub fn classify_node_with_state(
             max_rpm: node.capacity.max_rpm.unwrap_or(0),
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
+            soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
         },
@@ -1507,6 +1508,54 @@ pub fn filter_members_detailed<'a>(
     pool_last_probe_at_ms: Option<u64>,
     collect_explain: bool,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
+    filter_members_detailed_with_recovery_window(
+        snap,
+        pool,
+        req,
+        nodes,
+        daily_ledger,
+        now_ms,
+        continuing_node,
+        own_continuing_node,
+        pool_last_probe_at_ms,
+        0,
+        collect_explain,
+    )
+}
+
+#[inline]
+pub(crate) fn resolve_live_effective_weight_tier(
+    member: &PoolMemberConfig,
+    node: &BackendNodeConfig,
+    node_rt: Option<&NodeRuntimeState>,
+    now_ms: u64,
+) -> u16 {
+    if let Some(ov) = member.weight_tier_override {
+        return ov.clamp(1, 10);
+    }
+    if node.weight_tier_mode == scheduler_proto::WeightTierMode::Auto7dReset {
+        let live_7d = node_rt.and_then(|rt| rt.inner.lock().quota_reset_7d_at_ms);
+        return node.effective_base_weight_tier_with_live_reset(live_7d, now_ms);
+    }
+    node.effective_base_weight_tier()
+}
+
+/// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
+/// `suppress_short_probe_window_ms` so requests enter `RecoveryWaitable` queuing cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_members_detailed_with_recovery_window<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    daily_ledger: Option<&DailySessionLedger>,
+    now_ms: u64,
+    continuing_node: Option<&NodeKey>,
+    own_continuing_node: Option<&NodeKey>,
+    pool_last_probe_at_ms: Option<u64>,
+    suppress_short_probe_window_ms: u64,
+    collect_explain: bool,
+) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
     let mut cooled: Vec<CooledCandidate<'a>> = Vec::new();
@@ -1560,7 +1609,9 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
-        if req.exclude_nodes.contains(&node.node_key) {
+        if req.exclude_nodes.contains(&node.node_key)
+            || req.transient_tried_nodes.contains(&node.node_key)
+        {
             if collect_explain {
                 excluded.push(ExcludedEntry {
                     pool_id: pool.id.clone(),
@@ -1653,10 +1704,18 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
-        let effective_weight_tier = member
-            .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier())
-            .clamp(1, 10);
+        let node_rt = compiled_opt
+            .and_then(|ci| {
+                ci.members
+                    .iter()
+                    .find(|cm| cm.member_idx == member_idx)
+                    .and_then(|cm| cm.node_rt.clone())
+            })
+            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        let effective_weight_tier =
+            resolve_live_effective_weight_tier(member, node, node_rt.as_deref(), now_ms);
         let sub_weight = member
             .sub_weight_override
             .unwrap_or(node.sub_weight)
@@ -1676,16 +1735,6 @@ pub fn filter_members_detailed<'a>(
         let continuing_own_session = own_continuing_node == Some(&node.node_key)
             || ledger_continuing
             || req.continuing_node_keys.contains(&node.node_key);
-
-        let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
-            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
-            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
         let (cls, metrics) = classify_node(
             snap,
@@ -1737,13 +1786,17 @@ pub fn filter_members_detailed<'a>(
                 });
             }
             if let Some(cd_until) = cls.probe_eligible_until_ms {
-                cooled.push(CooledCandidate {
-                    candidate: build_cand(true),
-                    cooldown_until_ms: cd_until,
-                    probe_in_flight: cls.probe_in_flight,
-                    last_probe_at_ms: cls.last_probe_at_ms,
-                    excluded_idx,
-                });
+                let short_recoverable = suppress_short_probe_window_ms > 0
+                    && cd_until <= now_ms.saturating_add(suppress_short_probe_window_ms);
+                if !short_recoverable {
+                    cooled.push(CooledCandidate {
+                        candidate: build_cand(true),
+                        cooldown_until_ms: cd_until,
+                        probe_in_flight: cls.probe_in_flight,
+                        last_probe_at_ms: cls.last_probe_at_ms,
+                        excluded_idx,
+                    });
+                }
             }
             continue;
         }
@@ -1819,7 +1872,9 @@ pub fn request_matches_static_node(
     if !member.enabled || !node.enabled {
         return false;
     }
-    if req.exclude_nodes.contains(&node.node_key) {
+    if req.exclude_nodes.contains(&node.node_key)
+        || req.transient_tried_nodes.contains(&node.node_key)
+    {
         return false;
     }
     if !req.api_key_scope.allowed_node_keys.is_empty()
@@ -2123,18 +2178,16 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         };
     };
 
-    let effective_weight_tier = member
-        .weight_tier_override
-        .unwrap_or_else(|| node.effective_base_weight_tier())
-        .clamp(1, 10);
-    let sub_weight = member
-        .sub_weight_override
-        .unwrap_or(node.sub_weight)
-        .clamp(1, 1000);
     let rt = snap
         .get_node_rt(&node.node_key)
         .cloned()
         .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+    let effective_weight_tier =
+        resolve_live_effective_weight_tier(member, node, rt.as_deref(), now_ms);
+    let sub_weight = member
+        .sub_weight_override
+        .unwrap_or(node.sub_weight)
+        .clamp(1, 1000);
 
     let (cls, metrics) = classify_node(
         snap,
@@ -2260,6 +2313,7 @@ mod api_endpoint_protocol_tests {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         }
     }
 

@@ -57,7 +57,7 @@ export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
 }
 
 export const FAILOVER_DEFAULTS = {
-  max_accounts_per_request: 3,
+  max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,

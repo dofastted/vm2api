@@ -362,7 +362,7 @@ export function PoolPane({
 
   const begin = (kind: PoolDialog) => {
     const accountCap = Math.min(
-      3,
+      16,
       Math.max(
         1,
         numOf(
@@ -462,7 +462,7 @@ export function PoolPane({
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
   const draftAccountCap = Math.min(
-    3,
+    16,
     Math.max(
       1,
       numOf(
@@ -976,14 +976,14 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  desc='包含首号，最多 16 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
                   value={draftAccountCap}
                   min={1}
-                  max={3}
+                  max={16}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
                   onChange={(value) => {
-                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextCap = Math.min(16, Math.max(1, value))
                     const nextSwitchCap = Math.max(0, nextCap - 1)
                     const currentSwitches = Math.max(
                       0,

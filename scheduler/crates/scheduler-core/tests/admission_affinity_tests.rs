@@ -100,6 +100,7 @@ fn base_req(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -5986,4 +5987,588 @@ async fn idle_first_exemption_learns_machine_id_when_a_known_session_is_seen_aga
         .unwrap();
     assert_eq!(s5_other_machine.selected_node.node_key, "claude_vm:vm2");
     release_ok(&eng, &s5_other_machine.lease_id);
+}
+
+#[tokio::test]
+async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_transient_tried_while_preserving_hard_excludes()
+ {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_q_rec"),
+        queue_max: 8,
+        queue_wait_ms: 2_500,
+        recovery_wait_ms: 2_500,
+        members: vec![
+            member_cfg("api_endpoint:ep1", NodeType::ApiEndpoint, "ep1", 1),
+            member_cfg("api_endpoint:ep2", NodeType::ApiEndpoint, "ep2", 2),
+        ],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_q"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![
+                node_cfg(
+                    "api_endpoint:ep1",
+                    NodeType::ApiEndpoint,
+                    "ep1",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "api_endpoint:ep2",
+                    NodeType::ApiEndpoint,
+                    "ep2",
+                    Provider::Anthropic,
+                    5,
+                    2,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Put both ep1 and ep2 into 1s 429 cooldown (`until = 101_000`).
+    for (i, expected_nk) in ["api_endpoint:ep1", "api_endpoint:ep2"]
+        .into_iter()
+        .enumerate()
+    {
+        let l = eng
+            .acquire(base_req(
+                &format!("seed-{i}"),
+                "pool_q_rec",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                &format!("s-seed-{i}"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, expected_nk);
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(ErrorClass::RateLimit429),
+            error_signature: Some("rate_limit_error".to_owned()),
+            error_message: None,
+            retry_after_sec: Some(1),
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+    }
+
+    // Request carries ep1 in hard `exclude_nodes` and ep2 in `transient_tried_nodes`.
+    // When both are in 429 cooldown, request enters queue wait; upon recovery wake,
+    // `transient_tried_nodes` clears so ep2 is chosen, while hard-excluded ep1 stays skipped.
+    let mut wait_req = base_req(
+        "req_wait_rec",
+        "pool_q_rec",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_wait_rec",
+        None,
+    );
+    wait_req.exclude_nodes = vec![CompactString::const_new("api_endpoint:ep1")];
+    wait_req.transient_tried_nodes = vec![CompactString::const_new("api_endpoint:ep2")];
+
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(wait_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+
+    clock.advance_ms(1_100);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("api_endpoint:ep2"),
+                ..Default::default()
+            },
+        ],
+    });
+
+    let acq = waiter
+        .await
+        .unwrap()
+        .expect("waiter must recover via queue");
+    assert_eq!(acq.selected_node.node_key, "api_endpoint:ep2");
+    assert_eq!(
+        acq.explain.affinity.why,
+        Some(AffinityWhy::PoolFullQueueWake)
+    );
+    release_ok(&eng, &acq.lease_id);
+}
+
+#[tokio::test]
+async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enforces_band0_stage1_with_aging_promotion()
+ {
+    // Part A: Strict `(restricted_band ASC, member_role ASC, weight_tier DESC, Auto7dReset soonest)` ordering.
+    let eng_rank = SchedulerEngine::new(EngineOptions::default());
+    let mut stdby = member_cfg("claude_vm:stdby_t10", NodeType::ClaudeVm, "stdby_t10", 2);
+    stdby.member_role = MemberRole::Standby;
+    eng_rank.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_rank"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_rank"),
+                members: vec![
+                    member_cfg("claude_vm:b1_t10", NodeType::ClaudeVm, "b1_t10", 1),
+                    stdby,
+                    member_cfg("claude_vm:act_t5", NodeType::ClaudeVm, "act_t5", 3),
+                    member_cfg("claude_vm:act_t10", NodeType::ClaudeVm, "act_t10", 4),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:b1_t10",
+                    NodeType::ClaudeVm,
+                    "b1_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:stdby_t10",
+                    NodeType::ClaudeVm,
+                    "stdby_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:act_t5",
+                    NodeType::ClaudeVm,
+                    "act_t5",
+                    Provider::Anthropic,
+                    5,
+                    2,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:act_t10",
+                    NodeType::ClaudeVm,
+                    "act_t10",
+                    Provider::Anthropic,
+                    10,
+                    2,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:b1_t10"),
+            quota_util_5h_pct: Some(88.0),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let acq_rank = eng_rank
+        .acquire(base_req(
+            "r_rank",
+            "pool_rank",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_rank",
+            None,
+        ))
+        .await
+        .unwrap();
+    let order_keys: Vec<&str> = acq_rank
+        .explain
+        .order
+        .iter()
+        .map(|o| o.node.as_str())
+        .collect();
+    assert_eq!(
+        order_keys,
+        vec![
+            "claude_vm:act_t10",
+            "claude_vm:act_t5",
+            "claude_vm:stdby_t10",
+            "claude_vm:b1_t10",
+        ]
+    );
+    release_ok(&eng_rank, &acq_rank.lease_id);
+
+    // Part B: `Auto7dReset` + `SoonestWindowReset` picks node resetting sooner.
+    let mut n_late = node_cfg(
+        "claude_vm:n_late",
+        NodeType::ClaudeVm,
+        "n_late",
+        Provider::Anthropic,
+        10,
+        2,
+        4,
+    );
+    n_late.weight_tier_mode = WeightTierMode::Auto7dReset;
+    let mut n_soon = node_cfg(
+        "claude_vm:n_soon",
+        NodeType::ClaudeVm,
+        "n_soon",
+        Provider::Anthropic,
+        10,
+        2,
+        4,
+    );
+    n_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    let now_wall = scheduler_core::now_ms();
+    let eng_7d = SchedulerEngine::new(EngineOptions::default());
+    eng_7d.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_7d"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_7d"),
+                members: vec![
+                    member_cfg("claude_vm:n_late", NodeType::ClaudeVm, "n_late", 1),
+                    member_cfg("claude_vm:n_soon", NodeType::ClaudeVm, "n_soon", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![n_late, n_soon],
+            ..Default::default()
+        },
+        initial_telemetry: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:n_late"),
+                quota_reset_7d_at_ms: Some(Some(now_wall + 5 * 86_400_000)),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:n_soon"),
+                quota_reset_7d_at_ms: Some(Some(now_wall + 3_600_000)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let acq_7d = eng_7d
+        .acquire(base_req(
+            "r_7d",
+            "pool_7d",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_7d",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(acq_7d.selected_node.node_key, "claude_vm:n_soon");
+    release_ok(&eng_7d, &acq_7d.lease_id);
+
+    // Part C: `PoolAdmissionQueue` 5s aging promotion lets aged Normal beat newer Continuing.
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
+    let eng_age = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    eng_age.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_age"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_age"),
+                queue_max: 8,
+                queue_wait_ms: 3_000,
+                recovery_wait_ms: 3_000,
+                members: vec![member_cfg("claude_vm:age1", NodeType::ClaudeVm, "age1", 1)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "claude_vm:age1",
+                NodeType::ClaudeVm,
+                "age1",
+                Provider::Anthropic,
+                10,
+                1,
+                4,
+            )],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Seed continuing session pin for `s_cont`, then hold the single concurrency slot.
+    let seed = eng_age
+        .acquire(base_req(
+            "seed_cont",
+            "pool_age",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_cont",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng_age.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng_age, &seed.lease_id);
+
+    let holder = eng_age
+        .acquire(base_req(
+            "hold",
+            "pool_age",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_hold",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let w_norm = tokio::spawn({
+        let eng = Arc::clone(&eng_age);
+        let tx = wake_tx.clone();
+        async move {
+            let acq = eng
+                .acquire(base_req(
+                    "w_norm",
+                    "pool_age",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s_norm",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let _ = tx.send("normal");
+            acq
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    clock.advance_ms(5_100);
+    let w_cont = tokio::spawn({
+        let eng = Arc::clone(&eng_age);
+        let tx = wake_tx;
+        async move {
+            let acq = eng
+                .acquire(base_req(
+                    "w_cont",
+                    "pool_age",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    "s_cont",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let _ = tx.send("continuing");
+            acq
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(eng_age.live_snapshot().pools[0].queue_depth, 2);
+
+    release_ok(&eng_age, &holder.lease_id);
+    let first = wake_rx.recv().await.unwrap();
+    assert_eq!(
+        first, "normal",
+        "Normal ticket aged >= 5,000ms must outrank newer Continuing ticket on handoff"
+    );
+    let norm_acq = w_norm.await.unwrap();
+    release_ok(&eng_age, &norm_acq.lease_id);
+    let second = wake_rx.recv().await.unwrap();
+    assert_eq!(second, "continuing");
+    let cont_acq = w_cont.await.unwrap();
+    release_ok(&eng_age, &cont_acq.lease_id);
+}
+
+#[tokio::test]
+async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_generation() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_sw_atom"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_sw_atom"),
+                members: vec![
+                    member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                    member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm1",
+                    NodeType::ClaudeVm,
+                    "vm1",
+                    Provider::Anthropic,
+                    10,
+                    4,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm2",
+                    NodeType::ClaudeVm,
+                    "vm2",
+                    Provider::Anthropic,
+                    5,
+                    4,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Turn 1: binds BOTH L1 (session) and L2 (machine) to vm1.
+    let t1 = eng
+        .acquire(base_req(
+            "t1_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok(&eng, &t1.lease_id);
+
+    let l1_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_atom")),
+        ..Default::default()
+    });
+    assert_eq!(l1_before.bindings[0].node_key, "claude_vm:vm1");
+    let l2_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m_atom")),
+        ..Default::default()
+    });
+    assert_eq!(l2_before.bindings[0].node_key, "claude_vm:vm1");
+
+    // Turn 2: acquires vm1, then switches on 429 -> unbinds L1 + L2 from vm1, bumps reset_generation!
+    let t2 = eng
+        .acquire(base_req(
+            "t2_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+
+    let mut next_req = base_req(
+        "t2_atom",
+        "pool_sw_atom",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_atom",
+        Some("m_atom"),
+    );
+    next_req.attempt_no = 2;
+    next_req.transient_tried_nodes = vec![CompactString::const_new("claude_vm:vm1")];
+    let switched = eng
+        .switch(SwitchRequest {
+            release_lease_id: t2.lease_id,
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                error_signature: Some("rate_limit_error".to_owned()),
+                ..Default::default()
+            },
+            next_attempt: next_req,
+        })
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        switched.prior_node_key.as_deref(),
+        Some("claude_vm:vm1"),
+        "switch preserves prior_node_key hint for gateway slot_switched detection"
+    );
+    assert!(
+        switched.reset_generation >= 1,
+        "switch must bump reset_generation watermark"
+    );
+
+    // L1 & L2 bindings to vm1 must both be unbound immediately upon switch.
+    let l1_mid = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_atom")),
+        ..Default::default()
+    });
+    assert!(
+        l1_mid
+            .bindings
+            .iter()
+            .all(|b| b.node_key != "claude_vm:vm1"),
+        "L1 session stick must unbind from vm1 on switch: {:?}",
+        l1_mid.bindings
+    );
+    let l2_mid = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m_atom")),
+        ..Default::default()
+    });
+    assert!(
+        l2_mid
+            .bindings
+            .iter()
+            .all(|b| b.node_key != "claude_vm:vm1"),
+        "L2 machine stick must unbind from vm1 on switch: {:?}",
+        l2_mid.bindings
+    );
+
+    eng.commit(CommitRequest {
+        lease_id: switched.lease_id.clone(),
+    });
+    release_ok(&eng, &switched.lease_id);
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        drained
+            .sticky_reset_watermarks
+            .iter()
+            .any(|w| w.scope_key == "session:s_atom" && w.reset_generation >= 1),
+        "switch must persist bumped session reset watermark: {:?}",
+        drained.sticky_reset_watermarks
+    );
 }

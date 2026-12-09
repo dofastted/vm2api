@@ -2733,8 +2733,9 @@ unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API ch
   }
 })
 
-unixTest('API pool honors Web SSOT max_accounts_per_request (max 3 total, not 1+3) across retries', async () => {
+unixTest('API pool honors Web SSOT max_accounts_per_request (1..=16) across retries', async () => {
   for (const [cap, expectedAttempts] of [
+    [4, 4],
     [3, 3],
     [2, 2],
     [1, 1],

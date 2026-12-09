@@ -3860,6 +3860,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         })
         .await
         .expect("acquire sticky lease");
@@ -5790,6 +5791,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         })
         .await
         .unwrap();

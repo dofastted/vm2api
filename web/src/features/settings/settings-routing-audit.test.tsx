@@ -245,7 +245,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
         'utf8'
       )
     )
-    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(3)
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(4)
     expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
       shipped.failover.max_accounts_per_request
     )

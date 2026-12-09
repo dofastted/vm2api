@@ -180,25 +180,311 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
     None
 }
 
-/// Parse `retry-after` header (numeric seconds, RFC3339 timestamp, or RFC 9110 HTTP-date relative to `now_ms`).
+/// Parse `retry-after` / `retry-after-ms` header (numeric seconds/ms, RFC3339 timestamp,
+/// or RFC 9110 HTTP-date relative to `now_ms`), falling back to spent Codex window reset headers.
 pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
-    let raw = header_str(headers, "retry-after")?;
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = raw.parse::<f64>() {
-        if secs.is_finite() && secs > 0.0 {
-            return Some((secs.ceil() as u64).max(1));
+    if let Some(raw) = header_str(headers, "retry-after") {
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Some((secs.ceil() as u64).max(1));
+            }
+            return None;
+        }
+        if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
+            if target_ms > now_ms {
+                return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+            }
+            return None;
         }
         return None;
     }
-    if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
-        if target_ms > now_ms {
-            return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+    if let Some(ms) = parse_retry_after_ms_only(headers) {
+        return Some(ms.div_ceil(1000).max(1));
+    }
+    for role in ["secondary", "primary"] {
+        let used_name = format!("x-codex-{role}-used-percent");
+        if parse_percent_100_header(headers, &used_name).is_some_and(|p| p >= 100.0) {
+            let reset_after_name = format!("x-codex-{role}-reset-after-seconds");
+            if let Some(sec_raw) = header_str(headers, &reset_after_name) {
+                if let Ok(sec) = sec_raw.parse::<f64>() {
+                    if sec.is_finite() && sec > 0.0 {
+                        return Some((sec.ceil() as u64).max(1));
+                    }
+                }
+            }
+            let reset_at_name = format!("x-codex-{role}-reset-at");
+            if let Some(target_ms) = parse_reset_ms_header(headers, &reset_at_name) {
+                if target_ms > now_ms {
+                    return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+                }
+            }
         }
-        return None;
     }
     None
+}
+
+fn parse_retry_after_ms_only(headers: &HeaderMap) -> Option<u64> {
+    for name in ["retry-after-ms", "x-retry-after-ms"] {
+        if let Some(raw) = header_str(headers, name) {
+            if let Ok(ms) = raw.parse::<f64>() {
+                if ms.is_finite() && ms > 0.0 {
+                    return Some((ms.ceil() as u64).max(1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_percent_100_header(headers: &HeaderMap, name: &str) -> Option<f32> {
+    let raw = header_str(headers, name)?;
+    let v: f32 = raw.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(v.clamp(0.0, 100.0))
+}
+
+fn parse_go_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let bytes = s.as_bytes();
+    let mut total_ms = 0.0f64;
+    let mut matched = false;
+    while idx < bytes.len() {
+        let num_start = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+            idx += 1;
+        }
+        if idx == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..idx].parse().ok()?;
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let mult_ms = match &s[unit_start..idx] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult_ms;
+        matched = true;
+    }
+    if matched && total_ms.is_finite() && total_ms > 0.0 {
+        Some((total_ms.ceil() as u64).max(1))
+    } else {
+        None
+    }
+}
+
+fn parse_unix_timestamp_ms_val(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_f64() {
+        if !n.is_finite() || n <= 0.0 {
+            return None;
+        }
+        let val = n.trunc() as u64;
+        return Some(if val < 10_000_000_000 {
+            val.saturating_mul(1000)
+        } else {
+            val
+        });
+    }
+    v.as_str().and_then(parse_rfc3339_ms)
+}
+
+/// Extract `(retry_after_ms, resets_at_ms, failoverable)` from Codex / CRAGGemini JSON error bodies.
+pub fn parse_body_retry_and_reset_ms(
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> (Option<u64>, Option<u64>, Option<bool>) {
+    let Some(raw) = body_snippet.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return (None, None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (None, None, None);
+    };
+    let err_obj = val.get("error").filter(|v| v.is_object()).unwrap_or(&val);
+
+    let mut retry_ms: Option<u64> = None;
+    let mut resets_at_ms: Option<u64> = None;
+    let mut failoverable: Option<bool> = err_obj.get("failoverable").and_then(|v| v.as_bool());
+
+    let mut consider_retry_ms = |ms: u64| {
+        if ms > 0 {
+            retry_ms = Some(retry_ms.map_or(ms, |prev| prev.max(ms)));
+        }
+    };
+
+    for container in [&val, err_obj] {
+        for key in ["retry_after_ms", "retryAfterMs"] {
+            if let Some(ms) = container
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|m| m.is_finite() && *m > 0.0)
+            {
+                consider_retry_ms(ms.ceil() as u64);
+            }
+        }
+        for key in ["retry_after", "retryAfter", "resets_in_seconds"] {
+            if let Some(sec) = container
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|s| s.is_finite() && *s > 0.0)
+            {
+                consider_retry_ms((sec * 1000.0).ceil() as u64);
+            }
+        }
+        if let Some(ts_ms) = container
+            .get("resets_at")
+            .and_then(parse_unix_timestamp_ms_val)
+        {
+            resets_at_ms = Some(resets_at_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+            if ts_ms > now_ms {
+                consider_retry_ms(ts_ms - now_ms);
+            }
+        }
+    }
+
+    if let Some(details) = err_obj.get("details").and_then(|d| d.as_array()) {
+        for item in details {
+            if let Some(rd_ms) = item
+                .get("retryDelay")
+                .and_then(|v| v.as_str())
+                .and_then(parse_go_duration_ms)
+            {
+                consider_retry_ms(rd_ms);
+            }
+            if let Some(meta) = item.get("metadata").and_then(|m| m.as_object()) {
+                if let Some(fb) = meta.get("failoverable").and_then(|v| {
+                    v.as_bool().or_else(|| {
+                        v.as_str().and_then(|s| {
+                            if s.eq_ignore_ascii_case("true") || s == "1" {
+                                Some(true)
+                            } else if s.eq_ignore_ascii_case("false") || s == "0" {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                }) {
+                    failoverable = Some(fb);
+                }
+                if let Some(ms) = meta
+                    .get("retryAfterMs")
+                    .or_else(|| meta.get("retry_after_ms"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|m| m.is_finite() && *m > 0.0)
+                {
+                    consider_retry_ms(ms.ceil() as u64);
+                }
+                if let Some(qd_ms) = meta
+                    .get("quotaResetDelay")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_go_duration_ms)
+                {
+                    consider_retry_ms(qd_ms);
+                }
+                if let Some(ts_ms) = meta
+                    .get("quotaResetTimeStamp")
+                    .and_then(parse_unix_timestamp_ms_val)
+                {
+                    resets_at_ms = Some(resets_at_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+                    if ts_ms > now_ms {
+                        consider_retry_ms(ts_ms - now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    if resets_at_ms.is_none() {
+        if let Some(ms) = retry_ms.filter(|&m| m > 0 && now_ms > 0) {
+            resets_at_ms = Some(now_ms.saturating_add(ms));
+        }
+    }
+
+    (retry_ms, resets_at_ms, failoverable)
+}
+
+/// Read `x-should-failover` HTTP header or `CRAGGemini` `metadata.failoverable` boolean.
+pub fn should_failover_header_or_body(
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+) -> Option<bool> {
+    if let Some(raw) = header_str(headers, "x-should-failover") {
+        if raw.eq_ignore_ascii_case("true") || raw == "1" {
+            return Some(true);
+        }
+        if raw.eq_ignore_ascii_case("false") || raw == "0" {
+            return Some(false);
+        }
+    }
+    parse_body_retry_and_reset_ms(body_snippet, 0).2
+}
+
+/// Extract Codex passive rate-limit headers (`x-codex-{primary,secondary}-*`).
+pub fn parse_codex_ratelimit_headers(
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> Option<PassiveQuotaHeaders> {
+    let mut q = PassiveQuotaHeaders::default();
+    let mut seen = false;
+    for role in ["primary", "secondary"] {
+        let used_name = format!("x-codex-{role}-used-percent");
+        let min_name = format!("x-codex-{role}-window-minutes");
+        let reset_at_name = format!("x-codex-{role}-reset-at");
+        let reset_after_name = format!("x-codex-{role}-reset-after-seconds");
+
+        let used_pct = parse_percent_100_header(headers, &used_name);
+        let window_min = header_str(headers, &min_name).and_then(|s| s.parse::<u64>().ok());
+        let reset_ms = parse_reset_ms_header(headers, &reset_at_name).or_else(|| {
+            let sec: f64 = header_str(headers, &reset_after_name)?.parse().ok()?;
+            if !sec.is_finite() || sec <= 0.0 || now_ms == 0 {
+                return None;
+            }
+            Some(now_ms.saturating_add((sec * 1000.0).ceil() as u64))
+        });
+
+        if used_pct.is_none() && reset_ms.is_none() {
+            continue;
+        }
+        seen = true;
+
+        // Classify by actual positive `window-minutes` (<= 720 -> 5h, >= 4320 -> 7d);
+        // without minutes, `primary` defaults to 7d and `secondary` to 5h (`codex-usage.mjs`).
+        let is_5h = match window_min.filter(|&m| m > 0) {
+            Some(m) if m <= 720 => true,
+            Some(m) if m >= 4320 => false,
+            _ => role == "secondary",
+        };
+        if is_5h {
+            if used_pct.is_some() {
+                q.quota_util_5h_pct = used_pct;
+            }
+            if reset_ms.is_some() {
+                q.quota_reset_5h_at_ms = reset_ms;
+            }
+        } else {
+            if used_pct.is_some() {
+                q.quota_util_7d_pct = used_pct;
+            }
+            if reset_ms.is_some() {
+                q.quota_reset_7d_at_ms = reset_ms;
+            }
+        }
+    }
+    seen.then_some(q)
 }
 
 /// Extract Anthropic passive unified rate-limit headers (`anthropic-ratelimit-unified-*`).
@@ -228,9 +514,27 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
 
 /// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
-    let parsed = parse_anthropic_ratelimit_headers(headers);
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    to_scheduler_quota_headers_with_context(headers, None, 0)
+}
+
+/// Body- and clock-aware quota extraction supporting Anthropic, Codex (`x-codex-*` & JSON), and Gemini (`RetryInfo` / `quotaResetTimeStamp`).
+pub fn to_scheduler_quota_headers_with_context(
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> Option<QuotaHeaders> {
+    let anth = parse_anthropic_ratelimit_headers(headers);
+    let codex = parse_codex_ratelimit_headers(headers, now_ms);
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+        || codex
+            .as_ref()
+            .and_then(|c| c.quota_util_5h_pct)
+            .is_some_and(|p| p >= 100.0);
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+        || codex
+            .as_ref()
+            .and_then(|c| c.quota_util_7d_pct)
+            .is_some_and(|p| p >= 100.0);
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -239,11 +543,29 @@ pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
             || rep_claim.contains("seven_day_overage_included")
             || rep_claim.contains("7d_oi");
     let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
-    if parsed.is_none() && !rejected_fable_7d && fable_reset_ms.is_none() {
+    let (body_retry_ms, body_reset_ms, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
+    let header_retry_ms = parse_retry_after_ms_only(headers);
+
+    if anth.is_none()
+        && codex.is_none()
+        && !rejected_fable_7d
+        && fable_reset_ms.is_none()
+        && body_reset_ms.is_none()
+        && header_retry_ms.is_none()
+        && body_retry_ms.is_none()
+    {
         return None;
     }
-    let p = parsed.unwrap_or_default();
-    let resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
+
+    let a = anth.unwrap_or_default();
+    let c = codex.unwrap_or_default();
+    let p = PassiveQuotaHeaders {
+        quota_util_5h_pct: a.quota_util_5h_pct.or(c.quota_util_5h_pct),
+        quota_util_7d_pct: a.quota_util_7d_pct.or(c.quota_util_7d_pct),
+        quota_reset_5h_at_ms: a.quota_reset_5h_at_ms.or(c.quota_reset_5h_at_ms),
+        quota_reset_7d_at_ms: a.quota_reset_7d_at_ms.or(c.quota_reset_7d_at_ms),
+    };
+    let mut resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
         fable_reset_ms
             .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
     } else {
@@ -254,10 +576,19 @@ pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
             (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
         }
     };
+    if resets_at_ms.is_none() {
+        resets_at_ms = body_reset_ms.or_else(|| {
+            header_retry_ms
+                .filter(|&ms| ms > 0 && now_ms > 0)
+                .map(|ms| now_ms.saturating_add(ms))
+        });
+    }
     Some(QuotaHeaders {
         quota_util_5h_pct: p.quota_util_5h_pct,
         quota_util_7d_pct: p.quota_util_7d_pct,
         resets_at_ms,
+        reset_5h_at_ms: p.quota_reset_5h_at_ms,
+        reset_7d_at_ms: p.quota_reset_7d_at_ms,
     })
 }
 
@@ -288,8 +619,29 @@ fn is_grant_revoked(text_lower: &str) -> bool {
     text_lower.contains("invalid_grant")
         || text_lower.contains("token has been revoked")
         || text_lower.contains("token_revoked")
+        || text_lower.contains("token_invalidated")
+        || text_lower.contains("refresh_token_reused")
         || text_lower.contains("invalidated oauth token")
         || text_lower.contains("oauth_revoked")
+}
+
+fn is_billing_or_workspace_dead_400_402(text_lower: &str) -> bool {
+    text_lower.contains("credit balance is too low")
+        || text_lower.contains("insufficient_quota")
+        || text_lower.contains("deactivated_workspace")
+        || text_lower.contains("workspace_deactivated")
+        || text_lower.contains("identity verification is required")
+        || text_lower.contains("account_deactivated")
+        || text_lower.contains("account_suspended")
+}
+
+fn is_model_not_found_404(text_lower: &str) -> bool {
+    text_lower.contains("model_not_found")
+        || text_lower.contains("unsupported_model")
+        || (text_lower.contains("model")
+            && (text_lower.contains("does not exist")
+                || text_lower.contains("not found")
+                || text_lower.contains("not supported")))
 }
 
 pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
@@ -334,6 +686,9 @@ fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
         || text_lower.contains("credential needs refresh")
         || text_lower.contains("slot has no credential")
         || text_lower.contains("credential_required")
+        || text_lower.contains("token_expired")
+        || text_lower.contains("jwt expired")
+        || text_lower.contains("token has expired")
 }
 
 fn is_plan_limit_text(text_lower: &str) -> bool {
@@ -392,13 +747,30 @@ pub fn parse_passive_upstream_signals(
     body_snippet: Option<&str>,
     now_ms: u64,
 ) -> PassiveUpstreamSignals {
-    let base_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
+    let anth_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
+    let codex_quota = parse_codex_ratelimit_headers(headers, now_ms).unwrap_or_default();
+    let base_quota = PassiveQuotaHeaders {
+        quota_util_5h_pct: anth_quota
+            .quota_util_5h_pct
+            .or(codex_quota.quota_util_5h_pct),
+        quota_util_7d_pct: anth_quota
+            .quota_util_7d_pct
+            .or(codex_quota.quota_util_7d_pct),
+        quota_reset_5h_at_ms: anth_quota
+            .quota_reset_5h_at_ms
+            .or(codex_quota.quota_reset_5h_at_ms),
+        quota_reset_7d_at_ms: anth_quota
+            .quota_reset_7d_at_ms
+            .or(codex_quota.quota_reset_7d_at_ms),
+    };
     let quota_fable_util_7d_pct =
         parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
     let quota_reset_fable_at_ms =
         parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+        || codex_quota.quota_util_5h_pct.is_some_and(|p| p >= 100.0);
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+        || codex_quota.quota_util_7d_pct.is_some_and(|p| p >= 100.0);
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -407,23 +779,22 @@ pub fn parse_passive_upstream_signals(
             || rep_claim.contains("seven_day_overage_included")
             || rep_claim.contains("7d_oi");
     let short_window_limited = has_short_window_zero(headers);
-    let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+    let (body_retry_ms, _, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
+    let retry_after_sec = parse_retry_after_sec(headers, now_ms)
+        .or_else(|| body_retry_ms.map(|ms| ms.div_ceil(1000).max(1)));
 
     let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
     let code = status.as_u16();
     let overloaded = code == 529 || (code >= 500 && is_overloaded_text(&text_lower));
     let refusal = (code == 400 || code == 422 || code == 200) && is_refusal_text(&text_lower);
 
-    let (auth_dead, auth_dead_reason) =
-        if is_org_disabled(&text_lower) && matches!(code, 400 | 401 | 403) {
-            (true, Some(CompactString::const_new("auth_dead")))
-        } else if code == 401 {
-            if is_unconfirmed_auth_failure(&text_lower) {
-                (false, None)
-            } else {
-                (true, Some(CompactString::const_new("auth_dead")))
-            }
-        } else if code == 403
+    let is_dead_auth = (is_org_disabled(&text_lower) && matches!(code, 400..=403))
+        || code == 402
+        || (code == 400
+            && (is_grant_revoked(&text_lower)
+                || is_billing_or_workspace_dead_400_402(&text_lower)))
+        || (code == 401 && !is_unconfirmed_auth_failure(&text_lower))
+        || (code == 403
             && !text_lower.trim().is_empty()
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
@@ -433,12 +804,12 @@ pub fn parse_passive_upstream_signals(
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
                 || text_lower.contains("invalid x-api-key")
-                || text_lower.contains("invalid api key"))
-        {
-            (true, Some(CompactString::const_new("auth_dead")))
-        } else {
-            (false, None)
-        };
+                || text_lower.contains("invalid api key")));
+    let (auth_dead, auth_dead_reason) = if is_dead_auth {
+        (true, Some(CompactString::const_new("auth_dead")))
+    } else {
+        (false, None)
+    };
 
     PassiveUpstreamSignals {
         quota: base_quota,
@@ -497,13 +868,20 @@ pub fn classify_upstream_http_response(
         } else {
             ErrorClass::AuthError
         };
+        let reason = if code == 402 {
+            "payment_or_workspace_dead"
+        } else if code == 400 {
+            "auth_or_billing_dead"
+        } else {
+            "auth_dead"
+        };
         return UpstreamHttpClassification {
             error_class,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason: CompactString::const_new("auth_dead"),
+            reason: CompactString::const_new(reason),
             retry_after_sec: signals.retry_after_sec,
         };
     }
@@ -657,6 +1035,15 @@ pub fn classify_upstream_http_response(
                 }
             }
         }
+        404 if is_model_not_found_404(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("model_not_found"),
+            retry_after_sec: None,
+        },
         404 | 405 | 413 | 415 | 422 => UpstreamHttpClassification {
             error_class: ErrorClass::Client4xx,
             retryable: false,
@@ -685,7 +1072,9 @@ pub fn apply_passive_quota_headers(
     node_key: NodeKey,
     headers: &HeaderMap,
 ) -> Option<TelemetryBatchResponse> {
-    let parsed = parse_anthropic_ratelimit_headers(headers)?;
+    let now_ms = engine.now_ms();
+    let parsed = parse_anthropic_ratelimit_headers(headers)
+        .or_else(|| parse_codex_ratelimit_headers(headers, now_ms))?;
     let upd = NodeTelemetryUpdate {
         node_key,
         quota_util_5h_pct: parsed.quota_util_5h_pct,

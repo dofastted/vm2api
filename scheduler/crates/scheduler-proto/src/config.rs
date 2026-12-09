@@ -37,6 +37,12 @@ fn default_queue_wait_ms() -> u64 {
     15_000
 }
 
+pub const DEFAULT_RECOVERY_WAIT_MS: u64 = 30_000;
+
+pub fn default_recovery_wait_ms() -> u64 {
+    DEFAULT_RECOVERY_WAIT_MS
+}
+
 fn default_queue_max() -> u32 {
     50
 }
@@ -540,6 +546,8 @@ pub struct PoolConfig {
     pub session_queue_timeout_ms: u64,
     #[serde(default = "default_queue_wait_ms")]
     pub queue_wait_ms: u64,
+    #[serde(default = "default_recovery_wait_ms")]
+    pub recovery_wait_ms: u64,
     #[serde(default = "default_queue_max")]
     pub queue_max: u32,
     #[serde(default = "default_true")]
@@ -607,6 +615,7 @@ impl Default for PoolConfig {
             session_queue_max: default_session_queue_max(),
             session_queue_timeout_ms: default_session_queue_timeout_ms(),
             queue_wait_ms: default_queue_wait_ms(),
+            recovery_wait_ms: default_recovery_wait_ms(),
             queue_max: default_queue_max(),
             machine_sticky_enabled: true,
             machine_ttl_seconds: default_machine_ttl_seconds(),
@@ -722,9 +731,28 @@ impl BackendNodeConfig {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
     }
     pub fn effective_base_weight_tier(&self) -> u16 {
+        self.effective_base_weight_tier_with_live_reset(None, 0)
+    }
+
+    pub fn effective_base_weight_tier_with_live_reset(
+        &self,
+        live_reset_7d_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> u16 {
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,
-            WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
+            WeightTierMode::Auto7dReset => {
+                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&r| r > 0) {
+                    if reset_ms > now_ms {
+                        let full_days = (reset_ms - now_ms) / 86_400_000;
+                        7u16.saturating_sub(full_days.min(6) as u16).clamp(1, 7)
+                    } else {
+                        1
+                    }
+                } else {
+                    self.auto_weight_tier.unwrap_or(self.weight_tier)
+                }
+            }
         };
         raw.clamp(1, 10)
     }

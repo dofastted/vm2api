@@ -99,6 +99,7 @@ pub struct AtomicNodeFast {
     pub quota_fable_7d_bps: AtomicU32,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub soonest_reset_at_ms: AtomicU64,
 }
 
 impl Default for AtomicNodeFast {
@@ -121,6 +122,7 @@ impl Default for AtomicNodeFast {
             quota_fable_7d_bps: AtomicU32::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            soonest_reset_at_ms: AtomicU64::new(0),
         }
     }
 }
@@ -224,6 +226,10 @@ impl AtomicNodeFast {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
             quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
+            soonest_reset_at_ms: match self.soonest_reset_at_ms.load(Ordering::Acquire) {
+                0 => None,
+                ts => Some(ts),
+            },
             sink_seq: self.sink_seq.load(Ordering::Acquire),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
         }
@@ -474,6 +480,9 @@ impl NodeMutable {
             .unwrap_or(0);
         fast.last_recent_session_ms
             .store(max_recent, Ordering::Release);
+        let soonest = self.compute_soonest_reset_unfiltered();
+        fast.soonest_reset_at_ms
+            .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
     /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
@@ -531,6 +540,9 @@ impl NodeMutable {
             .unwrap_or(0);
         fast.last_recent_session_ms
             .store(max_recent, Ordering::Release);
+        let soonest = self.compute_soonest_reset_unfiltered();
+        fast.soonest_reset_at_ms
+            .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
     pub fn remove_recent_session(&mut self, session_id: &str, fast: &AtomicNodeFast) {
@@ -986,6 +998,34 @@ impl NodeMutable {
         self.rpm_ring.iter().filter(|&&ts| ts >= cutoff).count() as u32
     }
 
+    pub fn compute_soonest_reset_at(&self, now_ms: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for ts in [self.quota_reset_5h_at_ms, self.quota_reset_7d_at_ms]
+            .into_iter()
+            .flatten()
+        {
+            if ts > now_ms {
+                best = Some(match best {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        for q in self.model_group_quotas.values() {
+            if let Some(ts) = q.reset_at_ms.filter(|&t| t > now_ms) {
+                best = Some(match best {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        }
+        best
+    }
+
+    fn compute_soonest_reset_unfiltered(&self) -> Option<u64> {
+        self.compute_soonest_reset_at(0)
+    }
+
     pub fn snapshot_metrics_at(
         &self,
         cap: &NodeCapacityConfig,
@@ -1004,6 +1044,7 @@ impl NodeMutable {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: self.effective_quota_5h_pct(now_ms),
             quota_util_7d_pct: self.effective_quota_7d_pct(now_ms),
+            soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
         }
@@ -1024,6 +1065,7 @@ impl NodeMutable {
             max_rpm: cap.max_rpm.unwrap_or(0),
             quota_util_5h_pct: self.quota_util_5h_pct,
             quota_util_7d_pct: self.quota_util_7d_pct,
+            soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
         }
@@ -1102,6 +1144,7 @@ pub struct NodeMetricsSnapshot {
     pub max_rpm: u32,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
+    pub soonest_reset_at_ms: Option<u64>,
     pub sink_seq: u64,
     pub kernel_busy: bool,
 }

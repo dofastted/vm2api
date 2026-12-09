@@ -278,6 +278,18 @@ pub fn classify_upstream_400_error(
         });
     }
 
+    if code == "invalid_encrypted_content"
+        || combined.contains("invalid_encrypted_content")
+        || (combined.contains("encrypted") && combined.contains("could not be verified"))
+    {
+        return Some(Upstream400Verdict {
+            category: "encrypted_content_invalid",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:encrypted_content_invalid"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
     // Matches `intercept-gate.mjs:746` skipping `context_length_exceeded` so clients can compact.
     if matches!(
         code.as_str(),

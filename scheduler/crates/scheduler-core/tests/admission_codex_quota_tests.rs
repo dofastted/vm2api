@@ -113,6 +113,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -1421,6 +1422,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     let release_ok = |e: &SchedulerEngine, lease_id: CompactString| {
@@ -1916,6 +1918,8 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             quota_util_5h_pct: None,
             quota_util_7d_pct: Some(95.0),
             resets_at_ms: None,
+            reset_5h_at_ms: None,
+            reset_7d_at_ms: None,
         }),
         cooldown_scope: None,
         exit_id: None,
@@ -2129,6 +2133,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // Acquire 3 concurrent requests (> tier max_concurrency=1 and > tier max_rpm=1).
@@ -2261,6 +2266,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 65% >= override limit_5h (60%) must exclude node even though global limit_5h is 90%.

@@ -1277,6 +1277,12 @@ test('Codex failover stops at the configured attempt budget and clamps switches 
     maxSwitches: 2,
     maxSameAccountRetries: 3,
   })
+  assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 5 } }), {
+    maxAccounts: 6,
+    maxAttempts: 12,
+    maxSwitches: 5,
+    maxSameAccountRetries: 3,
+  })
   assert.deepEqual(codexFailoverBudget({ failover: { max_account_switches: 3, max_accounts_per_request: 2 } }), {
     maxAccounts: 2,
     maxAttempts: 12,

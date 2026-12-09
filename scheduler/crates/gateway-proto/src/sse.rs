@@ -94,6 +94,8 @@ pub struct StreamOutcome {
     /// Captured downstream-emitted SSE response bytes when `SseProcessorConfig::max_response_capture_bytes > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_response: Option<CapturedSseResponse>,
+    #[serde(skip)]
+    pub pre_commit_error: Option<PreCommitSseError>,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -111,6 +113,18 @@ pub struct SseProcessorConfig {
     pub timed_out: bool,
     /// When > 0 (debug mode only), captures up to this many bytes of client-facing SSE output.
     pub max_response_capture_bytes: usize,
+    /// When true in `SseMode::Realtime`, stages pre-commit non-substantive frames (`ping`,
+    /// `message_start`) until the first substantive content/terminal frame arrives, and captures
+    /// pre-commit `event: error` frames instead of emitting them to the downstream channel.
+    pub defer_pre_commit_frames: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreCommitSseError {
+    pub error_class: ErrorClass,
+    pub error_type: CompactString,
+    pub message: String,
+    pub status: u16,
 }
 
 /// Incremental UTF-8-safe SSE frame decoder operating directly on raw `&[u8]` chunks.
@@ -243,6 +257,47 @@ fn is_business_commit_event_name(name: &str) -> bool {
     )
 }
 
+fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
+    let error_class = error_class_from_sse_error(event);
+    let err = event.get("error").unwrap_or(event);
+    let error_type = err
+        .get("type")
+        .or_else(|| err.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api_error");
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Upstream stream failed before first byte")
+        .to_owned();
+    let status = match error_type.to_ascii_lowercase().as_str() {
+        "rate_limit_error" => 429,
+        "overloaded_error" => 529,
+        "authentication_error" => 401,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "invalid_request_error" | "request_too_large" => 400,
+        _ => match error_class {
+            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted => 429,
+            ErrorClass::Overloaded529 => 529,
+            ErrorClass::AuthError | ErrorClass::PermanentBan => 401,
+            ErrorClass::Timeout => 504,
+            ErrorClass::ContextTooLong | ErrorClass::Client4xx | ErrorClass::Refusal => 400,
+            _ => 502,
+        },
+    };
+    PreCommitSseError {
+        error_class,
+        error_type: CompactString::from(error_type),
+        message,
+        status,
+    }
+}
+
 fn error_class_from_sse_error(event: &Value) -> ErrorClass {
     let err = event.get("error").unwrap_or(event);
     let ty = err
@@ -287,6 +342,9 @@ pub struct SseStreamProcessor {
     keepalive: KeepaliveState,
     pending_verified: Vec<Bytes>,
     pending_verified_bytes: usize,
+    pre_commit_staging: Vec<Bytes>,
+    pre_commit_staging_bytes: usize,
+    pre_commit_error: Option<PreCommitSseError>,
     upstream_headers: BTreeMap<String, String>,
     outbound_headers: Option<Value>,
     tool_indices: HashSet<usize>,
@@ -328,6 +386,9 @@ impl SseStreamProcessor {
             keepalive: KeepaliveState::default(),
             pending_verified: Vec::new(),
             pending_verified_bytes: 0,
+            pre_commit_staging: Vec::new(),
+            pre_commit_staging_bytes: 0,
+            pre_commit_error: None,
             upstream_headers: BTreeMap::new(),
             outbound_headers: None,
             tool_indices: HashSet::new(),
@@ -413,6 +474,14 @@ impl SseStreamProcessor {
         &self.keepalive
     }
 
+    pub fn is_committed(&self) -> bool {
+        self.outcome.committed
+    }
+
+    pub fn take_pre_commit_error(&mut self) -> Option<PreCommitSseError> {
+        self.pre_commit_error.take()
+    }
+
     pub fn recovered_thinking_only(&self) -> bool {
         self.recovered_thinking_only
     }
@@ -488,6 +557,17 @@ impl SseStreamProcessor {
                     self.send_downstream(frame).await?;
                 }
                 self.outcome.committed = true;
+            } else if self.mode == SseMode::Realtime
+                && self.config.defer_pre_commit_frames
+                && !self.outcome.committed
+                && !self.pre_commit_staging.is_empty()
+            {
+                let staged = std::mem::take(&mut self.pre_commit_staging);
+                self.pre_commit_staging_bytes = 0;
+                for frame in staged {
+                    self.send_downstream(frame).await?;
+                }
+                self.outcome.committed = true;
             }
             if let Some(recovery_bytes) = build_recovered_thinking_only_sse_frames(
                 &facts,
@@ -501,6 +581,7 @@ impl SseStreamProcessor {
                 self.outcome.usage = self.handoff.authoritative_usage();
                 self.outcome.outbound_headers = self.outbound_headers.take();
                 self.outcome.captured_response = self.take_captured_response();
+                self.outcome.pre_commit_error = self.pre_commit_error.take();
                 self.recovered_thinking_only = true;
                 return Ok(self.outcome);
             }
@@ -577,6 +658,20 @@ impl SseStreamProcessor {
                 self.pending_verified.clear();
                 self.pending_verified_bytes = 0;
             }
+        } else if self.config.defer_pre_commit_frames
+            && !self.outcome.committed
+            && !self.saw_error
+            && self.saw_message_stop
+        {
+            let staged = std::mem::take(&mut self.pre_commit_staging);
+            self.pre_commit_staging_bytes = 0;
+            for frame in staged {
+                self.send_downstream(frame).await?;
+            }
+            self.outcome.committed = true;
+        } else if self.config.defer_pre_commit_frames && !self.outcome.committed {
+            self.pre_commit_staging.clear();
+            self.pre_commit_staging_bytes = 0;
         } else if self.outcome.committed && !self.saw_message_stop && !self.saw_error {
             // Realtime stream-truncation recovery:
             // - Non-native-handoff, non-timeout, closable block (None | text | tool_use) -> max_tokens
@@ -625,6 +720,7 @@ impl SseStreamProcessor {
         }
         self.outcome.outbound_headers = self.outbound_headers.take();
         self.outcome.captured_response = self.take_captured_response();
+        self.outcome.pre_commit_error = self.pre_commit_error.take();
 
         Ok(self.outcome)
     }
@@ -890,6 +986,16 @@ impl SseStreamProcessor {
                 self.saw_error = true;
                 self.handoff.observe_error(&event);
                 self.outcome.error_class = Some(error_class_from_sse_error(&event));
+                if self.mode == SseMode::Realtime
+                    && self.config.defer_pre_commit_frames
+                    && !self.outcome.committed
+                {
+                    let pre_err = pre_commit_sse_error_from_event(&event);
+                    self.pre_commit_error = Some(pre_err);
+                    self.pre_commit_staging.clear();
+                    self.pre_commit_staging_bytes = 0;
+                    return Ok(());
+                }
             }
             _ => {}
         }
@@ -1164,6 +1270,31 @@ impl SseStreamProcessor {
     ) -> Result<(), ProtoError> {
         match self.mode {
             SseMode::Realtime => {
+                if self.config.defer_pre_commit_frames && !self.outcome.committed {
+                    if !commit_eligible {
+                        const MAX_PRE_COMMIT_STAGING_FRAMES: usize = 4;
+                        let max_buf = self.config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
+                        if self.pre_commit_staging.len() >= MAX_PRE_COMMIT_STAGING_FRAMES {
+                            let dropped = self.pre_commit_staging.remove(0);
+                            self.pre_commit_staging_bytes =
+                                self.pre_commit_staging_bytes.saturating_sub(dropped.len());
+                        }
+                        if self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
+                            return Err(ProtoError::BufferLimitExceeded(max_buf));
+                        }
+                        self.pre_commit_staging_bytes += frame.len();
+                        self.pre_commit_staging.push(frame);
+                        return Ok(());
+                    }
+                    let staged = std::mem::take(&mut self.pre_commit_staging);
+                    self.pre_commit_staging_bytes = 0;
+                    for prev in staged {
+                        self.send_downstream(prev).await?;
+                    }
+                    self.outcome.committed = true;
+                    self.send_downstream(frame).await?;
+                    return Ok(());
+                }
                 if commit_eligible {
                     self.outcome.committed = true;
                 }

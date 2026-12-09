@@ -328,6 +328,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();

@@ -1604,6 +1604,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("acquire must succeed after DB hydration + telemetry sync");

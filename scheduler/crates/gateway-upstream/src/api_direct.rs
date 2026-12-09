@@ -35,10 +35,20 @@ pub enum UpstreamTlsMode {
 struct PoolKey {
     proxy_url: String,
     tls_mode: UpstreamTlsMode,
+    partition: String,
 }
 
 impl PoolKey {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn normalize(proxy_url: Option<&str>, tls_mode: UpstreamTlsMode) -> Self {
+        Self::normalize_partitioned(proxy_url, tls_mode, None)
+    }
+
+    fn normalize_partitioned(
+        proxy_url: Option<&str>,
+        tls_mode: UpstreamTlsMode,
+        partition: Option<&str>,
+    ) -> Self {
         let trimmed = proxy_url.unwrap_or("").trim();
         let normalized = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
             String::new()
@@ -54,7 +64,15 @@ impl PoolKey {
         Self {
             proxy_url: normalized,
             tls_mode,
+            partition: partition.unwrap_or("").trim().to_owned(),
         }
+    }
+}
+
+fn credential_partition_key(endpoint: &ApiEndpointRecord, selected: &SelectedSubKey) -> String {
+    match selected.key_id.as_deref() {
+        Some(kid) if !kid.is_empty() => format!("{}:{kid}", endpoint.id),
+        _ => endpoint.id.to_string(),
     }
 }
 
@@ -461,7 +479,16 @@ impl ApiDirectClient {
         proxy_url: Option<&str>,
         tls_mode: UpstreamTlsMode,
     ) -> Result<reqwest::Client, GatewayError> {
-        let key = PoolKey::normalize(proxy_url, tls_mode);
+        self.client_for_proxy_with_tls_and_partition(proxy_url, tls_mode, None)
+    }
+
+    pub fn client_for_proxy_with_tls_and_partition(
+        &self,
+        proxy_url: Option<&str>,
+        tls_mode: UpstreamTlsMode,
+        partition: Option<&str>,
+    ) -> Result<reqwest::Client, GatewayError> {
+        let key = PoolKey::normalize_partitioned(proxy_url, tls_mode, partition);
         if let Some(existing) = self.clients.get(&key) {
             return Ok(existing.clone());
         }
@@ -544,8 +571,13 @@ impl ApiDirectClient {
         selected: &SelectedSubKey,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
         let effective_ep = resolve_effective_endpoint_for_sub_key(endpoint, selected);
+        let partition = credential_partition_key(endpoint, selected);
         let client = self
-            .client_for_proxy_with_tls(effective_ep.proxy_url.as_deref(), req.tls_mode)
+            .client_for_proxy_with_tls_and_partition(
+                effective_ep.proxy_url.as_deref(),
+                req.tls_mode,
+                Some(&partition),
+            )
             .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
 
         let spec = self.spec_registry.spec();
@@ -679,8 +711,13 @@ impl ApiDirectClient {
         selected: &SelectedSubKey,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
         let effective_ep = resolve_effective_endpoint_for_sub_key(endpoint, selected);
+        let partition = credential_partition_key(endpoint, selected);
         let client = self
-            .client_for_proxy_with_tls(effective_ep.proxy_url.as_deref(), tls_mode)
+            .client_for_proxy_with_tls_and_partition(
+                effective_ep.proxy_url.as_deref(),
+                tls_mode,
+                Some(&partition),
+            )
             .map_err(|e| UpstreamStreamError::new(UpstreamTransportKind::Proxy, e.to_string()))?;
 
         let base = trim_base_url(&effective_ep.base_url);
@@ -1685,5 +1722,22 @@ mod tests {
             .client_for_proxy(Some("socks5h://user:pass@127.0.0.1:1080"))
             .expect("socks5h proxy client reuses pool entry");
         assert_eq!(client.clients.len(), 1);
+
+        // Credential partitioning keeps HTTP/2 connections isolated across distinct accounts/sub-keys.
+        client
+            .client_for_proxy_with_tls_and_partition(
+                Some("socks5://user:pass@127.0.0.1:1080"),
+                UpstreamTlsMode::Default,
+                Some("ep-a:key-1"),
+            )
+            .expect("partition A client builds");
+        client
+            .client_for_proxy_with_tls_and_partition(
+                Some("socks5://user:pass@127.0.0.1:1080"),
+                UpstreamTlsMode::Default,
+                Some("ep-a:key-2"),
+            )
+            .expect("partition B client builds");
+        assert_eq!(client.clients.len(), 3);
     }
 }
