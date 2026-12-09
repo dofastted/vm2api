@@ -329,6 +329,55 @@ mod tests {
         ws_task.abort();
     }
 
+    #[tokio::test]
+    async fn gateway_http_proxy_preserves_client_host_header() {
+        let seen_host = Arc::new(tokio::sync::Mutex::new(None::<String>));
+        let seen_host_clone = Arc::clone(&seen_host);
+        let upstream_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = Arc::clone(&seen_host_clone);
+            async move {
+                let host = req
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *seen.lock().await = host;
+                (StatusCode::OK, "ok")
+            }
+        });
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let state = GatewayHttpState::new(handover, DataplaneMode::Off, up_addr.to_string(), None);
+        let app = build_gateway_router(state);
+        let gw_task = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let raw_req = "POST /api/panel/crag-subscription/redeem HTTP/1.1\r\nHost: panel.example.com:8787\r\nOrigin: http://panel.example.com:8787\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}";
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "got: {resp_str}");
+        assert_eq!(
+            seen_host.lock().await.as_deref(),
+            Some("panel.example.com:8787"),
+            "proxied panel requests must preserve client Host header for sameOriginPost checks"
+        );
+
+        gw_task.abort();
+        up_task.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn embedded_scheduler_uds_serves_health_and_cache_invalidate() {
