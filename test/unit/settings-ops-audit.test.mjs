@@ -327,7 +327,11 @@ test('P2-14: backup panel routes expose engine, .pgdump MIME type, 422/503 resto
 
 test('P2-14: server.mjs backupService.onRestored awaits ensureRedaction and request-log header is engine-agnostic', () => {
   const serverSrc = fs.readFileSync(path.join(process.cwd(), 'src/server.mjs'), 'utf8')
-  assert.match(serverSrc, /import\s+\{\s*ensureRedaction\s*\}\s+from\s+['"]\.\/lib\/redaction\/runtime\.mjs['"]/)
+  // server.mjs imports more than one name from this module (ensureRedaction, stopRedaction).
+  assert.match(
+    serverSrc,
+    /import\s+\{[^}]*\bensureRedaction\b[^}]*\}\s+from\s+['"]\.\/lib\/redaction\/runtime\.mjs['"]/,
+  )
   const onRestoredMatch = serverSrc.match(/backupService\.onRestored\(async\s*\(db\)\s*=>\s*\{([\s\S]*?)\n\}\)/)
   assert.ok(onRestoredMatch, 'backupService.onRestored should register an async callback')
   assert.match(
