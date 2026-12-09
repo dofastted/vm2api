@@ -140,6 +140,14 @@ pub(crate) fn format_quota_group_scope(quota_group: &str) -> Option<CompactStrin
     }
 }
 
+#[inline]
+pub(crate) fn is_fable_model_name(model: &str) -> bool {
+    model
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"fable"))
+}
+
 /// Ordered list of `model_cooldowns` keys that govern a request:
 /// 1. Exact `model`
 /// 2. `"group:<quota_group>"` when `quota_group` is supplied
@@ -147,10 +155,20 @@ pub(crate) fn format_quota_group_scope(quota_group: &str) -> Option<CompactStrin
 pub(crate) fn applicable_cooldown_scopes(
     model: &CompactString,
     quota_group: Option<&str>,
-) -> smallvec::SmallVec<[CompactString; 3]> {
-    let mut scopes = smallvec::SmallVec::<[CompactString; 3]>::new();
+) -> smallvec::SmallVec<[CompactString; 5]> {
+    let mut scopes = smallvec::SmallVec::<[CompactString; 5]>::new();
     if !model.is_empty() {
         scopes.push(model.clone());
+        if is_fable_model_name(model.as_str()) {
+            for fam in [
+                CompactString::const_new("group:fable"),
+                CompactString::const_new("fable"),
+            ] {
+                if !scopes.contains(&fam) {
+                    scopes.push(fam);
+                }
+            }
+        }
     }
     if let Some(group_scope) = quota_group.and_then(format_quota_group_scope) {
         if !scopes.contains(&group_scope) {
@@ -196,9 +214,19 @@ pub(crate) fn active_model_cooldown(
     quota_group: Option<&str>,
     now_ms: u64,
 ) -> Option<ActiveModelCooldown> {
-    let mut scopes = smallvec::SmallVec::<[CompactString; 4]>::new();
+    let mut scopes = smallvec::SmallVec::<[CompactString; 6]>::new();
     if !model.is_empty() {
         scopes.push(model.clone());
+        if is_fable_model_name(model.as_str()) {
+            for fam in [
+                CompactString::const_new("group:fable"),
+                CompactString::const_new("fable"),
+            ] {
+                if !scopes.contains(&fam) {
+                    scopes.push(fam);
+                }
+            }
+        }
     }
     for gk in applicable_gemini_group_keys(model_group, quota_group) {
         if let Some(scope) = format_quota_group_scope(gk) {

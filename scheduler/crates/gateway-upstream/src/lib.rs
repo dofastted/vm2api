@@ -1204,6 +1204,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
+        let h1 = Arc::new(AtomicUsize::new(0));
+        let h2 = Arc::new(AtomicUsize::new(0));
+        let reset = "4102444800"; // 2100-01-01T00:00:00Z, far beyond any ladder step
+
+        // ep1: Fable window rejected, 5h/7d still allowed. ep2: healthy.
+        let (url1, t1) = spawn_mock_http_endpoint(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.0"),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.55"),
+                ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d_oi-reset", reset),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "seven_day_overage_included",
+                ),
+            ],
+            vec![
+                br#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ],
+            Arc::clone(&h1),
+        )
+        .await;
+        let (url2, t2) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            vec![
+                b"data: {\"type\":\"message_start\"}\n\n",
+                b"data: {\"type\":\"message_stop\"}\n\n",
+            ],
+            Arc::clone(&h2),
+        )
+        .await;
+
+        let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
+        let mut fleet = MockFleetStore::default();
+        for (id, url) in [("ep1", url1), ("ep2", url2)] {
+            fleet.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                max_accounts_per_request: 2,
+                max_account_switches: 2,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+
+        let resp = runner
+            .execute_anthropic(
+                sample_ctx("req-fable-oi-1"),
+                sample_inbound_stream("claude-fable-5-2"),
+            )
+            .await
+            .expect("Fable request must fail over to ep2");
+        assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep2"));
+        let _ = collect_rx_bytes(resp.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(h1.load(Ordering::SeqCst), 1);
+
+        // ep1 is cooled for the Fable family only: the node itself stays open.
+        let live = engine.live_snapshot();
+        let ep1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "api_endpoint:ep1")
+            .unwrap();
+        assert_eq!(
+            ep1.node_cooldown_until_ms, 0,
+            "node-wide cooldown must not be set"
+        );
+        assert_eq!(ep1.active_model_cooldowns, 1);
+        assert_eq!(ep1.model_cooldowns[0].model_scope, "group:fable");
+
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
     async fn failover_respects_max_accounts_per_request_cap() {
         let h1 = Arc::new(AtomicUsize::new(0));
         let h2 = Arc::new(AtomicUsize::new(0));
