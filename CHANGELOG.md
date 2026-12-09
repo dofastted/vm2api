@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.122 — 2026-12-09 · 旧 vm_pool_id 展开（#3492）与蓝绿 redact 隔离、密钥原子创建（#3467）
+
+- **旧 `vm_pool_id` 的托管 key 在没传 `poolAccess` 时不再被判成“没有可用节点”**（#3492，作者 Niutopia）：
+  - 改前：`keyTierPolicyFromRecord` 把带 `vm_pool_id` 的 key 的 `allowed_vms` 置空，`keyAllowsVm` 却要求它包含该 VM，全部 VM 被拒（`__no_eligible_node__`）。
+  - 改后：用已同步的池表展开旧 `vm_pool_id`（池缺失 / 禁用 / 空池仍 fail-closed；非 `strict_pool` 并入回退链各启用池的 VM），并把 `default_pool_id` / 旧 `vm_pool_id` 作为发给 Rust 调度器的 `default_pool_id` 与 `origin_pool_id` 来源。
+  - 影响提示：主要调用方都带了 `poolAccess`，没逐个核实哪条生产路径会传 null；“有 `default_pool_id` 但没传 `poolAccess`”的托管 key 的出站 `origin_pool_id` 从全局虚拟池改成 key 的默认池（更严）。
+  - 已知缺口：手破 7 项拦下 6 项，存活的 `strict_pool` 并入回退池是等价变异（`useLegacyNodePins` 已整体跳过 `strict_pool`）。
+- **蓝绿首启竞态**（#3467，作者 Niutopia）：
+  - 改前：蓝绿两色共用 `kin-redact.sock` 与 `capability` 并互删；`redact.key` 先查后写，并发首启读到半截密钥；`gateway-v2.public.json` 在模块顶层写。
+  - 改后：socket / capability 带颜色后缀（共享 `redact.key`）；密钥用 `CreateTemp` + `os.Link` 原子发布；公共配置延到激活后写；`stopRedaction()` 放进优雅停机的 `afterDrain`。
+  - 影响提示：`ensurePrivateDir` 新增“真实目录且属主等于当前 uid”检查，`data/redact` 若由别的 uid 预建或是符号链接，脱敏开启时请求会 503；`os.Link` 在不支持硬链接的文件系统上无回退，只影响没有 `redact.key` 的首次启动；`compose.bluegreen.yml` 里的 `KIN_GATEWAY_BIN` 与本主题无关、基本是空操作。
+  - 已知缺口：手破 7 项拦下 6 项，存活的是“已有密钥时不被覆盖”没有断言；`ensurePrivateDir` 的拒绝路径没有用例。
+- **验证**：
+  - 验证树为 `origin/dev` `d453da67f3fa10f2bb058abde357d53f637824ef`（v2.0.120 之后，含 #3673、#3682、#3688、#3689）再依次合入这 2 个 PR（均无冲突）；这两个 PR 不改 Rust 文件。
+  - `npm run test:ci` 13 个核心文件通过；引用 `scheduler-runtime`、`redaction/runtime` 的测试文件与基线逐文件对照无新增失败；`redact` 的 Go 测试通过；同一验证树上 `cargo fmt` / `clippy -D warnings` / `cargo test --workspace` 767 个通过（这 2 个 PR 不改 Rust）。
+  - 未验证：真实蓝绿切换；真实 `kin-scheduler` 下带旧 `vm_pool_id` 的托管 key 的端到端；`ph24`；Node 22 容器复跑。
+
 ## 2.0.121 — 2026-12-09 · Rust Gemini WAF 加固 WorkBuddy 高危载荷、JEV 防误封与健康探针全平台缓存默认值（#3688, #3689, #3682）
 
 - **Rust Gemini WAF 加固 WorkBuddy 高危载荷防 429**（#3688）：
