@@ -908,6 +908,20 @@ pub struct RequestDebugRow {
     pub record_json: String,
 }
 
+/// Compact Gemini local tool-continuation drain record appended onto
+/// `request_log_debug.record_json.hop_meta.tool_continuations`, matching
+/// `src/lib/admin/request-log.mjs` & `src/lib/db/repos/usage-logs-view.mjs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContinuationRecord {
+    pub request_id: String,
+    pub ts: String,
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
 impl RequestDebugRow {
     pub fn with_truncated_json(request_id: String, ts: String, record_json: &str) -> Self {
         Self {
