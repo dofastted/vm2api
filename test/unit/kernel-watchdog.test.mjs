@@ -790,3 +790,47 @@ test('watchdog detects principal_identity_drift on a live idle kernel and force-
     kernelFaults.delete('vm-drift')
   }
 })
+
+test('owner-keyed watchdog holds stay active until every concurrent owner releases', async () => {
+  let now = 1_000_000
+  const probed = []
+  const ensured = []
+  const wd = createKernelWatchdog({
+    config: { restart_backoff_sec: [60, 300], restart_window_sec: 3600 },
+    observeRuntime: async () => ({ state: 'running' }),
+    listTargets: () => [{ id: 'vm-shared-hold', status: 'running', inference_engine: 'rust' }],
+    homeDirFor: () => '/tmp/vm-shared-hold',
+    health: async (exec) => {
+      probed.push(exec.vmId)
+      return { ok: false, healthy: false, error: 'down' }
+    },
+    ensure: async (exec) => {
+      ensured.push(exec.vmId)
+      return { ok: true }
+    },
+    now: () => now,
+  })
+  try {
+    await wd.hold('vm-shared-hold', 'op-safety')
+    await wd.hold('vm-shared-hold', 'op-maintenance')
+    assert.equal(wd.isHeld('vm-shared-hold'), true)
+
+    wd.release('vm-shared-hold', 'op-maintenance')
+    assert.equal(wd.isHeld('vm-shared-hold'), true)
+    await wd.tick()
+    now += 61_000
+    await wd.tick()
+    assert.deepEqual(probed, [])
+    assert.deepEqual(ensured, [])
+
+    wd.release('vm-shared-hold', 'op-safety')
+    assert.equal(wd.isHeld('vm-shared-hold'), false)
+    await wd.tick()
+    assert.deepEqual(probed, ['vm-shared-hold'])
+    now += 61_000
+    await wd.tick()
+    assert.deepEqual(ensured, ['vm-shared-hold'])
+  } finally {
+    kernelFaults.delete('vm-shared-hold')
+  }
+})

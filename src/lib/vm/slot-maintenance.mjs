@@ -16,7 +16,7 @@ export async function withSlotMaintenance({ projectRoot, id, watchdog, poolSched
     })
     if (!saved) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
     held = true
-    await watchdog?.hold?.(id)
+    await watchdog?.hold?.(id, tag)
     const drained = await waitForSlotDrain(poolScheduler, [id], { timeoutMs: drainTimeoutMs })
     if (!drained.ok) return { ok: false, status: 409, code: 'slot_drain_timeout', error: '在途请求未结束，未重启内核' }
     return await operation(tag)
@@ -34,7 +34,7 @@ export async function withSlotMaintenance({ projectRoot, id, watchdog, poolSched
       if (held) {
         clearRustHealthCache(id)
         poolScheduler?.healthCache?.delete?.(id)
-        watchdog?.release?.(id)
+        watchdog?.release?.(id, tag)
       }
     }
   }

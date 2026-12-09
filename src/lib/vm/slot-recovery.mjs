@@ -8,6 +8,7 @@
  * Container restarts stay owned by the kernel watchdog's bounded budget: an
  * operator power cycle holds the watchdog off the VM and then resets its budget.
  */
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readComputerProfile } from '../identity/unified-identity.mjs'
@@ -734,6 +735,7 @@ export async function reviveDownSlots({
     if (vm?.status !== 'running') continue
     if (usesHostCodexRuntime(vm)) continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
+    if (watchdog?.isHeld?.(vm.id)) continue
     const nodeId = vmNodeId(vm)
     if (nodeId && !linkReady(nodeId)) continue
     let state
@@ -744,7 +746,8 @@ export async function reviveDownSlots({
       continue
     }
     if (state.running) continue
-    await watchdog?.hold?.(vm.id)
+    const holdOwner = `slot-revive:${randomUUID()}`
+    await watchdog?.hold?.(vm.id, holdOwner)
     try {
       const result = await powerOn(vm.id)
       revived.push({ id: vm.id, ok: !!result?.ok, code: result?.code || null })
@@ -752,7 +755,7 @@ export async function reviveDownSlots({
         logger.warn(`[slot-revive] ${vm.id} container was ${state.exists ? state.status : 'missing'}; booted`)
       else logger.warn(`[slot-revive] ${vm.id} boot failed: ${result?.code || ''} ${result?.error || ''}`)
     } finally {
-      watchdog?.release?.(vm.id)
+      watchdog?.release?.(vm.id, holdOwner)
     }
   }
   return revived
