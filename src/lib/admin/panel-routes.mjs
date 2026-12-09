@@ -376,6 +376,7 @@ import {
   parseVmPackage,
   unwrapPackageEnvelope,
 } from '../vm/vm-package.mjs'
+import { createSlotInventoryRunner, handleSlotInventoryRoute } from './slot-inventory-runner.mjs'
 import { resolveMigratedVmName } from '../vm/slot-code.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
@@ -1145,6 +1146,7 @@ function reserveVmId(vmsDir, id) {
 }
 
 export function createPanelHandler(ctx) {
+  let slotInventoryRunner = null
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
     return (res?._integrationJson || ctx.json)(res, status, ...args)
@@ -4918,6 +4920,13 @@ export function createPanelHandler(ctx) {
       }
 
       // ---- Backups (local auto/manual, download, restore) ----
+      if (p === '/api/panel/lifecycle/reconcile') {
+        slotInventoryRunner ??= createSlotInventoryRunner({
+          projectRoot: cfg.paths.project,
+          baseUrl: cfg.base_url || null,
+        })
+        if (await handleSlotInventoryRoute({ req, res, url, json, runner: slotInventoryRunner })) return true
+      }
       if (req.method === 'GET' && p === '/api/panel/backups') {
         const [items, config, nextAutoAt] = await Promise.all([
           typeof backupService.listAsync === 'function' ? backupService.listAsync() : backupService.list(),
