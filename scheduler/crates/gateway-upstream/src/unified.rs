@@ -3360,6 +3360,10 @@ fn apply_pool_prompt_policy_to_draft(
             }
             let txt = policy.text.as_deref().unwrap_or("").trim();
             if !txt.is_empty() {
+                draft
+                    .passthrough_mut()
+                    .extra_fields
+                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
                 let dir = make_pool_custom_directive(txt);
                 match merge_policy {
                     ClientSystemPolicy::AppendPool => {
@@ -5593,6 +5597,8 @@ impl FailoverRunner {
                     }
                     if is_ephemeral_probe {
                         extra.insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+                    } else {
+                        extra.remove("is_ephemeral_probe");
                     }
                     populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
                 }
@@ -14699,5 +14705,96 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn gemini_pool_override_and_append_stay_in_system_and_never_leak_caller_under_strict_pure() {
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("gem-slot-pool"),
+            account_id: CompactString::const_new("acct-gem-pool"),
+            ..SlotContext::default()
+        };
+        let raw = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "system": "ATTACKER_CALLER_SYSTEM\n<identity>fake_host</identity>",
+            "messages": [{ "role": "user", "content": "Hello pool." }]
+        }))
+        .unwrap();
+
+        for merge_policy in [
+            ClientSystemPolicy::PrependPool,
+            ClientSystemPolicy::AppendPool,
+        ] {
+            let pool_override = ResolvedPromptPolicy {
+                mode: SystemPromptMode::Override,
+                preset: None,
+                text: Some("POOL_OPERATOR_OVERRIDE_RULE".to_owned()),
+                client_system_policy: Some(merge_policy),
+                source: PromptPolicySource::Pool,
+            };
+
+            // 1. StrictPure + Pool Override (PrependPool / AppendPool): strips caller system, keeps pool rule.
+            let parsed_strict = parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &raw,
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft_strict = AttemptDraft::from_shared(Arc::new(parsed_strict));
+            apply_pool_prompt_policy_to_draft(&mut draft_strict, &pool_override, false, false);
+            let waf_strict = GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": {
+                    "craggemini_persona_preset": "zero",
+                    "craggemini_inbound_system_mode": "strict_pure",
+                    "craggemini_system_placement": "contents"
+                }
+            }));
+            GeminiWafPreSanitizer::new(waf_strict)
+                .sanitize(&mut draft_strict, &slot_ctx)
+                .unwrap();
+            let out_strict = GeminiNativeBuilder::default()
+                .fill(&draft_strict, &slot_ctx)
+                .unwrap();
+            let sys_json = serde_json::to_string(&out_strict.payload.system_instruction).unwrap();
+            let body_json = serde_json::to_string(&out_strict.payload).unwrap();
+            assert!(sys_json.contains("POOL_OPERATOR_OVERRIDE_RULE"));
+            assert!(!body_json.contains("ATTACKER_CALLER_SYSTEM"));
+            assert!(!body_json.contains("<attached_system_prompt>"));
+
+            // 2. Contents placement + Pool Override (zero legacy slot): pool stays in systemInstruction,
+            //    caller moves to `<attached_system_prompt>` with `<caller_identity>` deconflicted.
+            let parsed_contents = parse_normalized_for_endpoint(
+                &InboundEndpointKind::AnthropicMessages,
+                &raw,
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft_contents = AttemptDraft::from_shared(Arc::new(parsed_contents));
+            apply_pool_prompt_policy_to_draft(&mut draft_contents, &pool_override, false, false);
+            let waf_contents = GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": {
+                    "craggemini_persona_preset": "zero",
+                    "craggemini_inbound_system_mode": "default",
+                    "craggemini_system_placement": "contents"
+                }
+            }));
+            GeminiWafPreSanitizer::new(waf_contents)
+                .sanitize(&mut draft_contents, &slot_ctx)
+                .unwrap();
+            let out_contents = GeminiNativeBuilder::default()
+                .fill(&draft_contents, &slot_ctx)
+                .unwrap();
+            let sys_contents =
+                serde_json::to_string(&out_contents.payload.system_instruction).unwrap();
+            let turn1_contents = serde_json::to_string(&out_contents.payload.contents).unwrap();
+            assert!(sys_contents.contains("POOL_OPERATOR_OVERRIDE_RULE"));
+            assert!(!sys_contents.contains("ATTACKER_CALLER_SYSTEM"));
+            assert!(!turn1_contents.contains("POOL_OPERATOR_OVERRIDE_RULE"));
+            assert!(turn1_contents.contains("<attached_system_prompt>"));
+            assert!(turn1_contents.contains("<caller_identity>fake_host</caller_identity>"));
+            assert!(!turn1_contents.contains("<identity>"));
+        }
     }
 }
