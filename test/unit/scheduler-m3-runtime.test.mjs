@@ -2770,7 +2770,9 @@ test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors rout
       pool: { strategy: 'balanced', unbound_idle_first_window_seconds: 0 },
       gemini: {
         pool: { strategy: 'balanced', queue_timeout_ms: 25_000, max_queue: 32 },
-        sticky: { enabled: true, ttl_seconds: 1800 },
+        // Since #3729 the virtual Gemini pool follows the global sticky settings unless routing.gemini.sticky
+        // sets a field, so machine stickiness is switched off explicitly here (it used to be hard-coded off).
+        sticky: { enabled: true, ttl_seconds: 1800, machine_enabled: false },
       },
     }),
     apiKeyStore: makeApiKeyStore(fx.db),
