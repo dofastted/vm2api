@@ -2184,7 +2184,10 @@ fn parse_normalized_for_endpoint(
     }
 }
 
-fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStreamEncoder> {
+fn make_client_stream_encoder(
+    kind: &InboundEndpointKind,
+    user_agent: &str,
+) -> Box<dyn ClientStreamEncoder> {
     match kind {
         InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
             Box::new(AnthropicStreamEncoder::default())
@@ -2193,10 +2196,10 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
-            Box::new(OpenAiResponsesStreamEncoder::new_sse())
+            Box::new(OpenAiResponsesStreamEncoder::new_sse().with_user_agent(user_agent))
         }
         InboundEndpointKind::OpenAiResponsesWs => {
-            Box::new(OpenAiResponsesStreamEncoder::new_websocket())
+            Box::new(OpenAiResponsesStreamEncoder::new_websocket().with_user_agent(user_agent))
         }
         InboundEndpointKind::Gemini { path_and_query } => {
             let (_, alt_sse, _) = parse_gemini_endpoint_path(path_and_query);
@@ -6414,6 +6417,17 @@ impl FailoverRunner {
                             client_ip: ctx.client_ip.clone(),
                         };
 
+                        let keepalive_chunk = gateway_proto::resolve_raw_stream_keepalive(
+                            if inbound_proto == WireProtocol::OpenAiResponses {
+                                "openai.responses"
+                            } else {
+                                ""
+                            },
+                            ctx.headers
+                                .get("user-agent")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or(""),
+                        );
                         let hb_engine = Arc::clone(self.engine());
                         tokio::spawn(async move {
                             let mut inflight_guard = inflight_guard;
@@ -6452,7 +6466,7 @@ impl FailoverRunner {
                                             });
                                         }
                                         _ = keepalive_interval.tick() => {
-                                            if tx_watch.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                                            if tx_watch.send(keepalive_chunk.clone()).await.is_err() {
                                                 drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
@@ -6816,7 +6830,13 @@ impl FailoverRunner {
                         m.ttft_ms = Some(generic_first_byte_ms);
                     });
 
-                    let mut encoder = make_client_stream_encoder(&ctx.endpoint_kind);
+                    let mut encoder = make_client_stream_encoder(
+                        &ctx.endpoint_kind,
+                        ctx.headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                    );
                     encoder.set_service_tier(decoder.upstream_service_tier());
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
