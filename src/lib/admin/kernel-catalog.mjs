@@ -51,12 +51,12 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
-    tag: 'payload-2026.12.10-crag-6.0.10',
+    tag: 'payload-2026.12.10-crag-6.0.12',
     label:
-      '6.0.10（推荐）CRAGSHM6 零 DOM 热路径 + 全流量 2.1.337 CLI 流式 1:1 重建（preserve_order、规范 beta/块键序、fp3/计费状态机与空 profile device_id 兜底），密钥零轮换',
-    size: 204016459,
-    manifestSha256: 'c99ecf63e11bf304c3a6d1a12cf6821b0ba2e95f6e0fc89aca49615c6f56af1b',
-    sha256: '2dcad9526b71067e6c00793050e8d56aec856ef5ae8a6cc7a798ca324aef1f2f',
+      '6.0.12（推荐）修复 Claude 4.x messages[1] per-turn-control 400 + 修复超长首条 user prompt 致 first_user_prefix 撑爆 128 KiB SHM RequestHead 并隔离 DataTxWriterActor 协议错误，含全流量 2.1.337 CLI 流式 1:1 重建，密钥零轮换',
+    size: 204016268,
+    manifestSha256: '4f7eaf6d79af5643f7c785f779a02dd83894623ac15af8253b26062e8f33adae',
+    sha256: '291e41aeded8c9c6b641c9286efb17aad35360272e52d147b16ac7b76e215cfd',
   },
   {
     tag: 'payload-2026.12.08-crag-6.0.7',

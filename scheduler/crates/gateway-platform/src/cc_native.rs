@@ -4069,6 +4069,19 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
     json!({ "user_id": user_id_json })
 }
 
+fn truncate_utf16_prefix(s: &str, max_utf16_units: usize) -> String {
+    let mut out = String::with_capacity(max_utf16_units.min(64) * 2);
+    let mut utf16_units = 0usize;
+    for ch in s.chars() {
+        if utf16_units >= max_utf16_units {
+            break;
+        }
+        utf16_units += ch.len_utf16();
+        out.push(ch);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cc_transport_envelope(
     ctx: &SlotContext,
@@ -4116,7 +4129,7 @@ fn build_cc_transport_envelope(
     if let Some(prefix) = first_user_prefix.filter(|s| !s.is_empty()) {
         env_obj.insert(
             "first_user_prefix".to_owned(),
-            Value::String(prefix.to_owned()),
+            Value::String(truncate_utf16_prefix(prefix, 32)),
         );
     }
     env_obj.insert("stream".to_owned(), Value::Bool(true));
@@ -8346,5 +8359,49 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(sys0.contains("cc_is_subagent=true;"), "sys0={sys0}");
+    }
+
+    #[test]
+    fn transport_envelope_caps_huge_first_user_prefix_to_32_utf16_units() {
+        // Regression test for ph24 P0 (`SHM actor channel unavailable`): a 200 KiB first user
+        // prompt must NEVER be copied verbatim into `transport_envelope.first_user_prefix`, which
+        // would inflate CRAG's `DataKind::RequestHead` frame beyond `MAX_DATA_PAYLOAD_BYTES` (128 KiB).
+        let huge_prompt = format!("Hello🚀World! {}", "x".repeat(200_000));
+        let body = json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "stream": true,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": huge_prompt}]}]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let headers = HeaderMap::new();
+        use gateway_proto::wire::InboundParser;
+        let mut parsed = gateway_proto::wire::anthropic::AnthropicWireParser
+            .parse(&raw, &headers)
+            .unwrap();
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+        let crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-cap");
+        let out = CcNativeBuilder
+            .fill_with_options(&draft, &crag_ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+        let env_prefix = out
+            .transport_envelope
+            .as_ref()
+            .and_then(|e| e.get("first_user_prefix"))
+            .and_then(Value::as_str)
+            .expect("first_user_prefix present");
+        let utf16_len: usize = env_prefix.chars().map(char::len_utf16).sum();
+        assert!(
+            utf16_len <= 32,
+            "first_user_prefix must be capped to <=32 UTF-16 units, got {utf16_len} ({} bytes)",
+            env_prefix.len()
+        );
+        assert!(env_prefix.starts_with("Hello🚀World! x"));
+        assert_eq!(
+            compute_fingerprint_from_text_utf16(&huge_prompt, "2.1.337"),
+            compute_fingerprint_from_text_utf16(env_prefix, "2.1.337"),
+            "capped prefix must preserve identical fp3 hash"
+        );
     }
 }
