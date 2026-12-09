@@ -190,4 +190,12 @@ test('Gemini nodes resolve auto weight tier from settings/pool reset_priority an
   assert.equal(gemPoolOverride.queue_wait_ms, 4000)
   assert.equal(gemPoolOverride.session_sticky_enabled, false)
   assert.equal(gemPoolOverride.machine_sticky_enabled, false)
+
+  // An explicit routing.gemini.sticky.ttl_seconds of 0 switches session stickiness off, and the TTL that is
+  // still reported falls back to the inherited global value (7200 here), not to a hard-coded constant.
+  routing = { ...routing, gemini: { sticky: { enabled: true, ttl_seconds: 0 } } }
+  const snapZeroTtl = runtime.buildConfigSnapshot({ configVersion: 3 })
+  const gemPoolZeroTtl = snapZeroTtl.pools.find((p) => p.id === '__virtual_gemini__')
+  assert.equal(gemPoolZeroTtl.session_sticky_enabled, false)
+  assert.equal(gemPoolZeroTtl.session_ttl_seconds, 7200)
 })
