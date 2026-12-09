@@ -171,6 +171,17 @@ pub fn resolve_worker_threads_from_raw(raw: Option<&str>, host_cores: usize) -> 
         .unwrap_or(fallback)
 }
 
+/// Resolve a filesystem path override from a raw env value: a non-blank value wins
+/// verbatim (same blank handling as `KIN_ROUTING_FILE`), otherwise `default()` is used.
+pub fn resolve_path_override_from_raw(
+    raw: Option<&str>,
+    default: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    raw.filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default)
+}
+
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub project_root: PathBuf,
@@ -282,7 +293,12 @@ impl GatewayConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "node".to_owned());
-        let node_script = project_root.join("src").join("server.mjs");
+        // The Node fallback entry is a runtime interface, not a source-tree assumption:
+        // `KIN_NODE_SCRIPT` wins, the image layout (`<root>/src/server.mjs`) is the default.
+        let node_script = resolve_path_override_from_raw(
+            std::env::var("KIN_NODE_SCRIPT").ok().as_deref(),
+            || project_root.join("src").join("server.mjs"),
+        );
         let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))

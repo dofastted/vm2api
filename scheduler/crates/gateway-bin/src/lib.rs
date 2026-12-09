@@ -39,6 +39,7 @@ mod tests {
     use scheduler_daemon::router::CacheInvalidationSink;
     use serde_json::{Value, json};
     use std::convert::Infallible;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -525,6 +526,33 @@ mod tests {
             MAX_WORKER_THREADS
         );
         assert_eq!(resolve_worker_threads_from_raw(None, 0), MIN_WORKER_THREADS);
+    }
+
+    #[test]
+    fn path_override_blank_or_absent_falls_back_to_the_default() {
+        let default = || PathBuf::from("/opt/vm2api/src/server.mjs");
+        assert_eq!(
+            resolve_path_override_from_raw(None, default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+        assert_eq!(
+            resolve_path_override_from_raw(Some(""), default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+        assert_eq!(
+            resolve_path_override_from_raw(Some("   "), default),
+            PathBuf::from("/opt/vm2api/src/server.mjs")
+        );
+    }
+
+    #[test]
+    fn path_override_non_blank_wins_verbatim_and_skips_the_default() {
+        let unused =
+            || -> PathBuf { panic!("default must not be evaluated when an override is set") };
+        assert_eq!(
+            resolve_path_override_from_raw(Some("/srv/node/server.mjs"), unused),
+            PathBuf::from("/srv/node/server.mjs")
+        );
     }
 
     #[tokio::test]
