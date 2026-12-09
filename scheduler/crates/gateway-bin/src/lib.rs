@@ -1511,4 +1511,286 @@ mod tests {
             .await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn gateway_echoes_x_request_id_generates_uuid_v4_fallback_and_stamps_error_request_id() {
+        use crate::config::DataplanePlatforms;
+        use async_trait::async_trait;
+        use gateway_store::{
+            ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
+            StoreError,
+        };
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        struct InMemoryAuth {
+            inner: Arc<dyn AuthStore>,
+            keys: HashMap<String, ApiKeyAuthRecord>,
+        }
+
+        #[async_trait]
+        impl AuthStore for InMemoryAuth {
+            async fn authenticate_api_key(
+                &self,
+                raw_key: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(self.keys.get(raw_key).cloned())
+            }
+
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner.acquire_concurrency(key_id, max).await
+            }
+
+            async fn acquire_key_and_user_concurrency(
+                &self,
+                key_id: &str,
+                key_max: u32,
+                user_id: Option<&str>,
+                user_max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner
+                    .acquire_key_and_user_concurrency(key_id, key_max, user_id, user_max)
+                    .await
+            }
+
+            async fn check_and_incr_rpm(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_and_incr_rpm(key_id, limit, now_ms).await
+            }
+
+            async fn check_rpm_peek(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_rpm_peek(key_id, limit, now_ms).await
+            }
+
+            async fn peek_rpm_count(&self, key_id: &str, now_ms: u64) -> u32 {
+                self.inner.peek_rpm_count(key_id, now_ms).await
+            }
+
+            async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+                self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+                self.inner.record_billing_delta(delta).await
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gw-reqid-ssot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir,
+            routing_file: tmp.join("config").join("routing.json"),
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some("postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned()),
+            pg_connect_timeout_ms: 1_000,
+            redis_url: None,
+            redis_state_url: None,
+            ..GatewayConfig::default()
+        };
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+
+        let mut keys = HashMap::new();
+        keys.insert(
+            "sk-reqid-ok".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_reqid_ok".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "all" })),
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+        let mut dp = runtime.dataplane.clone();
+        dp.auth_store = Arc::new(InMemoryAuth {
+            inner: Arc::clone(&runtime.dataplane.auth_store),
+            keys,
+        });
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                "127.0.0.1:9",
+                Some(dp),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: true,
+                gemini: true,
+                api: true,
+            }),
+        );
+
+        // 1. Missing `x-request-id` on Anthropic 401 -> canonical lowercase UUID v4 in header & `error.request_id`.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+        let hdr_id = r_unauth
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header must be present")
+            .to_owned();
+        let parsed_uuid = uuid::Uuid::parse_str(&hdr_id).expect("fallback must be RFC 4122 UUID");
+        assert_eq!(parsed_uuid.get_version_num(), 4);
+        assert_eq!(parsed_uuid.to_string(), hdr_id);
+        let unauth_json: Value =
+            serde_json::from_slice(&r_unauth.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(unauth_json["type"], "error");
+        assert_eq!(unauth_json["error"]["request_id"], hdr_id);
+        assert!(unauth_json.get("request_id").is_none());
+
+        // 2. Inbound `x-request-id` with surrounding whitespace -> trimmed & echoed on 2xx AND 403 `claude_code_only`.
+        let r_models = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("x-request-id", "  req-custom-200  ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_models.status(), StatusCode::OK);
+        assert_eq!(
+            r_models
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("req-custom-200")
+        );
+
+        let r_sched = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("x-request-id", "  req-sched-503  ")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(r_sched.status().is_client_error() || r_sched.status().is_server_error());
+        assert_eq!(
+            r_sched
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("req-sched-503")
+        );
+        let sched_json: Value =
+            serde_json::from_slice(&r_sched.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sched_json["error"]["request_id"], "req-sched-503");
+
+        // 3. Oversized inbound `x-request-id` (> 128 bytes) -> replaced by canonical UUID v4 (matching Node `newRequestId`).
+        let oversized = "x".repeat(129);
+        let r_over = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-request-id", oversized.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_over.status(), StatusCode::UNAUTHORIZED);
+        let over_hdr = r_over
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(over_hdr, oversized);
+        assert!(uuid::Uuid::parse_str(&over_hdr).is_ok());
+        let over_json: Value =
+            serde_json::from_slice(&r_over.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(over_json["error"]["request_id"], over_hdr);
+
+        // 4. Gemini wire protocol (`/v1beta/models/...:generateContent`) echoes `x-request-id` header
+        //    without mutating Google's strict `{"error":{"code","message","status"}}` schema.
+        let r_gem = app
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro:generateContent")
+                    .header("x-request-id", "gem-req-401")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gem.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r_gem
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("gem-req-401")
+        );
+        let gem_json: Value =
+            serde_json::from_slice(&r_gem.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(gem_json["error"]["status"], "UNAUTHENTICATED");
+        assert!(gem_json["error"].get("request_id").is_none());
+
+        runtime
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
