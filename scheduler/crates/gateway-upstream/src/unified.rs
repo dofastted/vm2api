@@ -8775,26 +8775,26 @@ impl FailoverRunner {
                         .tools
                         .as_ref()
                         .is_some_and(|t| !t.is_empty());
-                let body_bytes =
-                    Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
-                        GatewayError::Upstream(format!("serialize outbound payload: {e}"))
-                    })?);
-                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::from_slice::<Value>(&body_bytes).ok(),
-                    body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
-                    cli_final_headers: None,
-                });
-                let attempt_meta = DispatchedAttemptMeta {
-                    upstream_model: upstream_model.clone(),
-                    outbound_session_id,
-                    reasoning_effort,
-                    has_tools,
-                    outbound_capture,
-                    effective_cache_ttl: Some(sent_cache_ttl),
-                };
 
                 if let Some(mock_url) = http_mock {
+                    let body_bytes =
+                        Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                            GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                        })?);
+                    let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: Some(header_map_to_btree(&outbound.headers)),
+                        cli_final_headers: None,
+                    });
+                    let attempt_meta = DispatchedAttemptMeta {
+                        upstream_model: upstream_model.clone(),
+                        outbound_session_id,
+                        reasoning_effort,
+                        has_tools,
+                        outbound_capture,
+                        effective_cache_ttl: Some(sent_cache_ttl),
+                    };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
                         node_key: CompactString::from(format!("claude_vm:{}", slot_ctx.slot_id)),
@@ -8838,13 +8838,13 @@ impl FailoverRunner {
                         slot_ctx.slot_id
                     ))
                 })?;
-                let prompt_spec: Option<CragPromptSpec> = match outbound
+                let clean_prompt_spec: Option<CragPromptSpec> = match outbound
                     .transport_envelope
                     .as_ref()
                     .and_then(|env| env.get("crag_prompt_spec"))
                 {
                     Some(v) => match serde_json::from_value::<CragPromptSpec>(v.clone()) {
-                        Ok(spec) => Some(spec),
+                        Ok(spec) => Some(spec.sanitized()),
                         Err(err) => {
                             tracing::warn!(
                                 slot_id = %slot_ctx.slot_id,
@@ -8858,6 +8858,29 @@ impl FailoverRunner {
                         }
                     },
                     None => None,
+                };
+                // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
+                // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
+                // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
+                // CRAG `6.0.7` rolling-compat `crag_*` tail fields directly onto the byte buffer so
+                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`false`).
+                let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
+                    &outbound.payload,
+                    clean_prompt_spec.as_ref(),
+                )?;
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: Some(sent_cache_ttl),
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -8889,12 +8912,7 @@ impl FailoverRunner {
                 };
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(
-                        vm,
-                        &req,
-                        prompt_spec.as_ref(),
-                        prompt_spec.is_some(),
-                    )
+                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
                     .await?;
                 Ok((
                     resp.status,
@@ -15252,5 +15270,530 @@ mod tests {
             assert!(turn1_contents.contains("<caller_identity>fake_host</caller_identity>"));
             assert!(!turn1_contents.contains("<identity>"));
         }
+    }
+
+    #[tokio::test]
+    async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mock_parity() {
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct QaStubLicense;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct TempFileDrop(std::path::PathBuf);
+        impl Drop for TempFileDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct CragVmFleet {
+            vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        }
+        impl FleetSnapshotStore for CragVmFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: json!({ "compatibility": { "count_tokens": true } }),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-internal-tok"))
+            }
+        }
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-slim-400k-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let _uds_guard = TempFileDrop(uds_path.clone());
+        let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured_uds: Arc<std::sync::Mutex<Vec<(String, Bytes)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_uds_srv = Arc::clone(&captured_uds);
+
+        let sse_ok = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_uds_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let uds_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let cap = Arc::clone(&captured_uds_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            cap.lock().unwrap().push((path.clone(), body));
+                            let resp = if path.contains("count_tokens") {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"input_tokens":42}"#,
+                                    )))
+                                    .unwrap()
+                            } else {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        sse_ok.as_bytes(),
+                                    )))
+                                    .unwrap()
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let captured_mock_http: Arc<std::sync::Mutex<Vec<Bytes>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_mock_srv = Arc::clone(&captured_mock_http);
+        let (mock_url, mock_handle) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&captured_mock_srv);
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                cap.lock().unwrap().push(body);
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        sse_ok.as_bytes(),
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let clock = Arc::new(ManualClock::new(30_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-uds-slim"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-uds-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![
+                    PoolConfig {
+                        id: CompactString::const_new("__virtual_claude__"),
+                        members: vec![PoolMemberConfig {
+                            node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm-uds-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    PoolConfig {
+                        id: CompactString::const_new("pool-pt"),
+                        system_prompt_mode: SystemPromptMode::Passthrough,
+                        members: vec![PoolMemberConfig {
+                            node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm-uds-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(CragVmFleet {
+            vms: std::sync::Mutex::new(vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-uds-1"),
+                node_key: CompactString::const_new("claude_vm:vm-uds-1"),
+                account_id: Some(CompactString::const_new(
+                    "11111111-1111-4111-8111-222222222222",
+                )),
+                dataplane: CompactString::const_new("crag"),
+                persona_preset: Some("official_full".to_owned()),
+                kernel_socket: Some(uds_path.clone()),
+                worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                ..Default::default()
+            }]),
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(QaStubLicense),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::clone(&crag_client),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-uds-slim"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. 400K (~1.6 MiB) request on `official_full` (`Replace`):
+        //    - 0 secondary JSON DOM deserializations in `crag_uds.rs`
+        //    - `body.system` omitted directly by `CcNativeBuilder`
+        //    - custom rule relocated to `messages[0]`, official boilerplate stripped
+        //    - top-level `envelope.prompt_spec` + rolling-compat `body.crag_prompt_spec` attached
+        let chunk_32k = "A".repeat(32_768);
+        let mut msgs_400k = Vec::with_capacity(51);
+        for i in 0..50 {
+            msgs_400k.push(json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("turn-{i}:{chunk_32k}"),
+            }));
+        }
+        msgs_400k.push(json!({ "role": "user", "content": "final-400k-question" }));
+        let req_400k_bytes = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 1024,
+                "system": [
+                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                    {"type": "text", "text": "Project custom rule: keep functions small."}
+                ],
+                "messages": msgs_400k,
+            }))
+            .unwrap(),
+        );
+        assert!(req_400k_bytes.len() > 1_600_000);
+
+        let out_1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-400k-replace"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: req_400k_bytes,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_1, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(
+            crag_client.dom_reparse_count(),
+            0,
+            "400K CRAG UDS dispatch MUST NOT trigger secondary JSON DOM deserialization"
+        );
+
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "/internal/v1/messages");
+            assert!(log[0].1.len() > 1_600_000);
+            let env: Value = serde_json::from_slice(&log[0].1).unwrap();
+            assert_eq!(env["prompt_spec"]["version"], 1);
+            assert_eq!(env["prompt_spec"]["mode"], "official_full");
+            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
+            assert!(
+                env["body"].get("system").is_none(),
+                "Replace mode on real CRAG slot must omit body.system at first-pass serialization"
+            );
+            assert_eq!(env["body"]["crag_persona_preset"], "official_full");
+            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            assert_eq!(env["body"]["messages"].as_array().unwrap().len(), 51);
+            let msg0_txt = env["body"]["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(msg0_txt.contains("Project custom rule: keep functions small."));
+            assert!(!msg0_txt.contains("Anthropic's official CLI"));
+        }
+
+        // 2. `zero` mode on real CRAG slot: strips official boilerplate in `CcNativeBuilder`
+        //    first pass while keeping custom `body.system`, with 0 DOM re-parses!
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
+        let out_zero = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-zero-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "system": [
+                            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                            {"type": "text", "text": "Zero-mode custom rule", "cache_control": {"type": "ephemeral", "ttl": "1h", "scope": "global"}}
+                        ],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_zero, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[1].1).unwrap();
+            assert_eq!(env["prompt_spec"]["mode"], "zero");
+            assert_eq!(env["prompt_spec"]["identity"]["in_billing"], true);
+            assert_eq!(env["prompt_spec"]["identity"]["billing_format"], "angle");
+            assert_eq!(env["body"]["crag_persona_preset"], "zero");
+            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            let sys = env["body"]["system"].as_array().unwrap();
+            assert_eq!(sys.len(), 1);
+            assert_eq!(sys[0]["text"], "Zero-mode custom rule");
+            assert!(sys[0]["cache_control"].get("scope").is_none());
+        }
+
+        // 3. `count_tokens` on `official_full` (`Replace`): preserves fixed `body.system` for
+        //    accurate token counting while still taking 0 DOM re-parses!
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
+        let out_ct = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-ct-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "messages": [{"role": "user", "content": "count me"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_ct, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log[2].0, "/internal/v1/messages/count_tokens");
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
+            assert_eq!(
+                env["body"]["system"].as_array().unwrap().len(),
+                4,
+                "count_tokens must retain 4-block system prompt for accurate counting"
+            );
+        }
+
+        // 3b. Pool-level `SystemPromptMode::Passthrough` on an `official_full` real CRAG slot:
+        //     preserves caller non-billing `body.system`, sets `prompt_spec.passthrough == true`,
+        //     omits `crag_persona_preset` & `crag_env`, and performs 0 DOM re-parses!
+        let mut pt_key = api_key.clone();
+        pt_key.allowed_pool_ids = vec![CompactString::const_new("pool-pt")];
+        let out_pt = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-pt-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-haiku-4-5",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "system": [
+                            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=12345;"},
+                            {"type": "text", "text": "Summarize this web page content accurately."}
+                        ],
+                        "messages": [{"role": "user", "content": "Fetch and summarize https://example.com/docs/long-reference-guide-with-over-64-characters"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: pt_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_pt, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[3].1).unwrap();
+            assert_eq!(env["prompt_spec"]["passthrough"], true);
+            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "preserve");
+            assert!(env["body"].get("crag_persona_preset").is_none());
+            assert!(env["body"].get("crag_env").is_none());
+            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            let sys = env["body"]["system"].as_array().unwrap();
+            assert_eq!(sys.len(), 1);
+            assert_eq!(
+                sys[0]["text"],
+                "Summarize this web page content accurately."
+            );
+        }
+
+        // 4. `http_mock` (`vm.dataplane == "http_mock"`) regression guard:
+        //    emits fixed `system[0..3]` and ZERO internal `crag_*` fields!
+        {
+            let mut vms = fleet.vms.lock().unwrap();
+            vms[0].persona_preset = Some("official_full".to_owned());
+            vms[0].dataplane = CompactString::const_new("http_mock");
+            vms[0].proxy_url = Some(mock_url);
+        }
+        let out_mock = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-http-mock"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_mock, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        {
+            let mock_bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(mock_bodies.len(), 1);
+            let mock_json: Value = serde_json::from_slice(&mock_bodies[0]).unwrap();
+            assert_eq!(mock_json["system"].as_array().unwrap().len(), 4);
+            assert!(mock_json.get("crag_prompt_spec").is_none());
+            assert!(mock_json.get("crag_persona_preset").is_none());
+            assert!(mock_json.get("crag_env").is_none());
+        }
+
+        uds_handle.abort();
+        mock_handle.abort();
     }
 }
