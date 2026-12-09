@@ -29,6 +29,7 @@ import {
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import {
+  collectAuthorizedClaudeVmIds,
   keyAllowsAgentSessions,
   keyAllowsVm,
   keyScopeFromRequest,
@@ -39,9 +40,6 @@ import { costColumnsFromUsage } from '../admin/pricing.mjs'
 import { bindResponseLogPersistence, presentedApiKeyForLog } from '../admin/request-log.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isNativeNodeVm } from '../cluster/placement.mjs'
-import { getCacheRuntime } from '../cache/index.mjs'
-import { getDb, isDbOpen } from '../db/database.mjs'
-import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
 import { applySseSocketTuning, corsHeaders } from '../http/respond.mjs'
 import { requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
@@ -57,54 +55,6 @@ import { isNativeMultisessionSlot, resolveCragKernelVersion, resolveKernelDatapl
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { listVms as defaultListVms } from '../vm/vm-registry.mjs'
 import { slotExec as defaultSlotExec } from '../vm/slot-runtime.mjs'
-
-function resolveActivePoolsRepo(poolsRepo) {
-  if (poolsRepo) return poolsRepo
-  if (!isDbOpen()) return null
-  return new SchedulerPoolsRepo(getDb())
-}
-
-function loadPoolForFallbackChain(poolId, repo) {
-  if (!poolId || !repo?.get) return null
-  const cache = getCacheRuntime()
-  if (
-    cache?.client?.enabled &&
-    cache.entity?.getPoolAccessSync &&
-    (repo.db?.engine === 'postgres' || cache.client.hasRedis)
-  ) {
-    return cache.entity.getPoolAccessSync(`pool:${poolId}`, () => repo.get(poolId) || null)
-  }
-  return repo.get(poolId) || null
-}
-
-function collectAuthorizedChainClaudeVmIds(poolAccess, repo, maxDepth = 4) {
-  const ids = new Set()
-  for (const m of poolAccess?.allowedMembers || []) {
-    if (m?.node_type === 'claude_vm' && m.node_id) ids.add(m.node_id)
-  }
-  const startPool = poolAccess?.effectivePool
-  if (!startPool?.fallback_pool_id || !repo?.get) return ids
-  const isStrictPool = poolAccess.mode === 'strict_pool'
-  const allowedPoolSet = new Set(poolAccess.allowedPoolIds || [])
-  const seen = new Set([startPool.id])
-  let cur = startPool
-  while (cur?.fallback_pool_id && seen.size < maxDepth) {
-    const fbId = String(cur.fallback_pool_id).trim()
-    if (!fbId || seen.has(fbId)) break
-    seen.add(fbId)
-    const fbPool = loadPoolForFallbackChain(fbId, repo)
-    if (!fbPool) break
-    if (fbPool.enabled !== false && (!isStrictPool || allowedPoolSet.has(fbId))) {
-      for (const m of fbPool.members || []) {
-        if (m?.enabled !== false && m.node_type === 'claude_vm' && m.node_id) {
-          ids.add(m.node_id)
-        }
-      }
-    }
-    cur = fbPool
-  }
-  return ids
-}
 
 function responseClosed(res) {
   return !!(res?.destroyed || res?.writableEnded || res?.closed)
@@ -386,14 +336,13 @@ export function createHandleAgentSessions(deps = {}) {
         keyRec?.default_pool_id ||
         (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0),
     )
-    const activePoolsRepo = resolveActivePoolsRepo(poolsRepo)
     let poolAccess = resolvePoolAccessForKey({
       key: keyRec,
       apiKeyKind: req.apiKeyKind || null,
       requestedPoolId,
       model: logBag.model,
       vms: allVms,
-      poolsRepo: activePoolsRepo,
+      poolsRepo: poolsRepo || null,
       geminiOwnerMap: typeof geminiOwnerMap === 'function' ? geminiOwnerMap() : null,
       apiEndpoints: apiEndpointStore?.listRaw?.() || null,
       ownerScope,
@@ -445,7 +394,7 @@ export function createHandleAgentSessions(deps = {}) {
         makeError({ type: ErrorType.PERMISSION, code: logBag.error_code, message: logBag.error_message, status }).body,
       )
     }
-    const poolAllowedVmSet = !poolAccess.legacy ? collectAuthorizedChainClaudeVmIds(poolAccess, activePoolsRepo) : null
+    const poolAllowedVmSet = !poolAccess.legacy ? collectAuthorizedClaudeVmIds(poolAccess, { poolsRepo }) : null
     const scope =
       !poolAccess.legacy && poolAccess.effectivePool
         ? {
