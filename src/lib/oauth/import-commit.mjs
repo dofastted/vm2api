@@ -59,6 +59,7 @@ import { syncTierConcurrencyIfInherited } from '../pool/quota-tiers.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 import { writeSlotSeedFiles } from '../vm/slot-seed.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { finishOAuthImport } from './guest-oauth-helper.mjs'
 
@@ -586,6 +587,18 @@ export function createImportCommit(ctx) {
       }
       const clientSync = await syncClaudeClientCredentials(workerExec)
       if (!clientSync.ok) return clientSync
+      if (existing.schedulable !== false) {
+        try {
+          const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+          if (typeof rt?.unrestNode === 'function') {
+            await rt.unrestNode(formatNodeKey('claude_vm', vmId))
+          } else {
+            ctx.poolScheduler?.unrestVmNode?.(vmId)
+          }
+        } catch (err) {
+          warn(`unrestNode(${vmId})`, err)
+        }
+      }
       let kernelHealthForSwap = liveKernelHealth
       if (accountSwapped && !kernelHealthForSwap && !slotHost(existing).native && process.env.KIN_CRS_MOCK !== '1') {
         // Native login avoids probing/starting idle workers on initial login,
@@ -694,6 +707,18 @@ export function createImportCommit(ctx) {
     }
     const clientSync = await syncClaudeClientCredentials(workerExec)
     if (!clientSync.ok) return clientSync
+    if (existing.schedulable !== false) {
+      try {
+        const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+        if (typeof rt?.unrestNode === 'function') {
+          await rt.unrestNode(formatNodeKey('codex_vm', vmId))
+        } else {
+          ctx.poolScheduler?.unrestCodexNode?.(vmId)
+        }
+      } catch (err) {
+        warn(`unrestNode(${vmId})`, err)
+      }
+    }
     return {
       ok: true,
       existing,

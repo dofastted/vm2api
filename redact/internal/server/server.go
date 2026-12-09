@@ -341,27 +341,52 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// LoadOrCreateKey reads a 32-byte key or creates one with mode 0600.
-// Read and write errors are returned; a short or missing key is never ignored.
+// LoadOrCreateKey reads a 32-byte key or creates one atomically with mode 0600.
+// Concurrent first-boot callers (e.g. blue/green helpers sharing data/redact)
+// link a populated temp file so losers adopt the winner's key without truncation.
 func LoadOrCreateKey(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if err == nil {
+	readKey := func() ([]byte, error) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 		if len(b) != 32 {
 			return nil, errors.New("redact key has the wrong length")
 		}
 		return b, nil
 	}
-	if !os.IsNotExist(err) {
-		return nil, err
+	if b, err := readKey(); err == nil || !os.IsNotExist(err) {
+		return b, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".redact-key-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if _, err := tmp.Write(buf); err != nil {
+		_ = tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		if os.IsExist(err) {
+			return readKey()
+		}
 		return nil, err
 	}
 	return buf, nil

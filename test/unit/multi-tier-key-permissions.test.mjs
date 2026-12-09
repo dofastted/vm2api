@@ -755,3 +755,143 @@ test('GeminiOwnersRepo propagates real DB failures (no fail-open to admin), tole
   assert.equal(await compatRepo.getOwnerAsync('env-tenant-1'), null)
   assert.deepEqual(await compatRepo.listEnvIdsByOwnerAsync('user-a'), [])
 })
+
+test('gemini_environment_owners mutations invalidate EntityCache vmOwners, DashboardCache panel/filter-options, and SchedulerCache revision without no-op storms', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+
+  const rt = getCacheRuntime()
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  // The owners table stores the raw env id (`gemini-<hex>`); only the usage-log slot id carries `gemini:`.
+  // The cache key is therefore the prefixed slot id while the loader reads the table with the raw id.
+  const cachedOwnerOf = (envId) => rt.entity.getVmOwnerSync(`gemini:${envId}`, () => repo.getOwner(envId))
+
+  // Seed EntityCache vmOwner + DashboardCache panel & filter-options entries
+  assert.equal(cachedOwnerOf('env-cache-1'), null)
+  rt.dashboard.snapshotCache.set('panel:gemini-list', { items: [] }, 30_000)
+  rt.dashboard.snapshotCache.set('filter-options:owners', { owners: [] }, 30_000)
+  const revBefore = rt.scheduler.revision
+
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+
+  // 1) Assigning an owner invalidates vmOwner + panel + filter-options + scheduler revision
+  assert.equal(await repo.setOwnerAsync('env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(repo.getOwner('env-cache-1'), 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('env-cache-1'), 'tenant-1')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 1)
+  assert.equal(rt.scheduler.revision > revBefore, true, 'scheduler revision must bump on owner change')
+  assert.equal(rt.dashboard.snapshotCache.get('panel:gemini-list').hit, false)
+  assert.equal(rt.dashboard.snapshotCache.get('filter-options:owners').hit, false)
+  assert.equal(cachedOwnerOf('env-cache-1'), 'tenant-1')
+
+  // 2) Idempotent re-set of the identical owner (sync & async) and clearing a missing env must NOT emit invalidations
+  assert.equal(repo.setOwner('env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('env-cache-1', '  tenant-1  '), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('env-never-existed', null), null)
+  assert.equal(await repo.removeAsync('env-never-existed'), false)
+  assert.equal(mutatedCount, 1, 'no-op setOwner/setOwnerAsync/removeAsync must not fire spurious invalidations')
+
+  // 3) Clearing an existing owner via setOwnerAsync(..., null) emits invalidation and evicts the vmOwner cache
+  const revAfterAssign = rt.scheduler.revision
+  assert.equal(await repo.setOwnerAsync('env-cache-1', null), null)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 2)
+  assert.equal(rt.scheduler.revision > revAfterAssign, true)
+  assert.equal(cachedOwnerOf('env-cache-1'), null)
+})
+
+test('GeminiOwnersRepo keeps the stored env_id verbatim: a gemini:-prefixed id is a different key, not an alias of the raw id', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  await repo.setOwnerAsync('env-verbatim-1', 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('env-verbatim-1'), 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('gemini:env-verbatim-1'), null, 'prefixed id must not resolve to the raw row')
+  assert.equal(await repo.removeAsync('gemini:env-verbatim-1'), false, 'prefixed id must not delete the raw row')
+  assert.equal(await repo.getOwnerAsync('env-verbatim-1'), 'tenant-1')
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('tenant-1'), ['env-verbatim-1'])
+  assert.equal((await repo.ownerMapAsync()).get('env-verbatim-1'), 'tenant-1')
+
+  // A row stored with the prefix (legacy shape) is returned verbatim by the list/map readers, not rewritten.
+  await pgPool.query(`INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ($1, $2, $3)`, [
+    'gemini:env-verbatim-2',
+    'tenant-2',
+    new Date().toISOString(),
+  ])
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('tenant-2'), ['gemini:env-verbatim-2'])
+  assert.equal((await repo.ownerMapAsync()).get('gemini:env-verbatim-2'), 'tenant-2')
+})
+
+test('gemini_environment_owners sync mutations through PgSyncDb also invalidate the owner cache (production write path)', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const rt = getCacheRuntime()
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  const cachedOwnerOf = (envId) => rt.entity.getVmOwnerSync(`gemini:${envId}`, () => repo.getOwner(envId))
+  assert.equal(cachedOwnerOf('env-sync-1'), null)
+
+  // Production (`server.mjs` geminiOwnersProxy) uses the synchronous API on the primary PgSyncDb.
+  assert.equal(repo.setOwner('env-sync-1', 'tenant-9'), 'tenant-9')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cachedOwnerOf('env-sync-1'), 'tenant-9', 'sync setOwner must evict the cached null owner')
+
+  assert.equal(repo.remove('env-sync-1'), true)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cachedOwnerOf('env-sync-1'), null, 'sync remove must evict the cached owner')
+
+  // Sync no-ops must not notify: clearing / removing a missing env.
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+  assert.equal(repo.setOwner('env-sync-missing', null), null)
+  assert.equal(repo.remove('env-sync-missing'), false)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 0, 'sync clear/remove of a missing env must not fire invalidations')
+})
+
+test('GeminiOwnersRepo sync API also keeps the stored env_id verbatim (getOwner/remove/ownerMap/listEnvIdsByOwner)', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  assert.equal(repo.setOwner('env-sync-verbatim', 'tenant-3'), 'tenant-3')
+  assert.equal(repo.getOwner('gemini:env-sync-verbatim'), null, 'prefixed id must not resolve to the raw row')
+  assert.equal(repo.remove('gemini:env-sync-verbatim'), false, 'prefixed id must not delete the raw row')
+  assert.equal(repo.getOwner('env-sync-verbatim'), 'tenant-3')
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-3'), ['env-sync-verbatim'])
+  assert.equal(repo.ownerMap().get('env-sync-verbatim'), 'tenant-3')
+
+  await pgPool.query(`INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ($1, $2, $3)`, [
+    'gemini:env-sync-verbatim-2',
+    'tenant-4',
+    new Date().toISOString(),
+  ])
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-4'), ['gemini:env-sync-verbatim-2'])
+  assert.equal(repo.ownerMap().get('gemini:env-sync-verbatim-2'), 'tenant-4')
+})

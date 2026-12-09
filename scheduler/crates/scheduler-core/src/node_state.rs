@@ -552,11 +552,10 @@ impl NodeMutable {
         let mut became_freer = false;
 
         if control_plane_only {
-            let dp_locked = self.dataplane_locked_unschedulable
-                || (!self.schedulable
-                    && is_dataplane_hard_unschedulable_reason(
-                        self.unschedulable_reason.as_deref(),
-                    ));
+            // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
+            // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
+            // `oauth_revoked` must stay clearable by ControlPlane once credentials are re-imported.
+            let dp_locked = self.dataplane_locked_unschedulable;
             if let Some(v) = upd.schedulable {
                 if !v {
                     self.schedulable = false;

@@ -156,7 +156,7 @@ export const DEFAULT_HEALTH_PROBE = Object.freeze({
     timeout_ms: 60_000,
   }),
   match: Object.freeze({
-    max_tokens: 48,
+    max_tokens: 1024,
     max_prompt_chars: 80,
     prompts: DEFAULT_PROBE_PROMPTS,
     instructional_probes: true,
@@ -165,7 +165,7 @@ export const DEFAULT_HEALTH_PROBE = Object.freeze({
     require_single_user: true,
     skip_official: true,
     ua_regex: '',
-    // OpenAI Chat, Completions, Responses, and Gemini probes can omit the token limit.
+    // All protocols can omit the token limit when allow_missing_max_tokens is true.
     allow_missing_max_tokens: true,
     // Match the account-test shape: CC system banner, "hi", 1024 tokens, temperature 1.
     sub2api_account_test: true,
@@ -337,10 +337,12 @@ export function inboundMatchesCacheModels(body = {}, cfg = DEFAULT_HEALTH_PROBE)
 }
 
 function resolveCacheResponseModel(inbound = {}, snapshot = {}, cfg = DEFAULT_HEALTH_PROBE) {
+  const inboundModel = String(inbound?.model || '').trim()
+  if (cfg?.cache_default?.enabled === true && inboundModel) return inboundModel
   const pinned = String(cfg?.cache_model || '').trim()
   if (pinned && (healthPlatformOf(inbound) !== 'google' || isGeminiSeriesId(pinned))) return pinned
   return String(
-    inbound?.model || snapshot?.model || cfg?.anthropic?.models?.[0] || cfg?.real?.model || 'claude-haiku-4-5',
+    inboundModel || snapshot?.model || cfg?.anthropic?.models?.[0] || cfg?.real?.model || 'claude-haiku-4-5',
   ).trim()
 }
 
@@ -873,11 +875,8 @@ export function isHealthShape(headers = {}, body = {}, cfg = DEFAULT_HEALTH_PROB
     }
   }
   const maxTokens = inboundMaxTokens(body)
-  const geminiSide = protocol === 'google.gemini' || protocol === 'gemini'
-  const openaiSide = protocol === 'openai.chat' || protocol === 'openai.completions' || protocol === 'openai.responses'
   const missingOk =
     match.allow_missing_max_tokens !== false &&
-    (openaiSide || geminiSide) &&
     body?.max_tokens == null &&
     body?.max_completion_tokens == null &&
     body?.max_output_tokens == null &&
@@ -1094,7 +1093,7 @@ export function decideHealthIntercept({
   const globalDefaultEnabled = cfg?.cache_default?.enabled === true
   if ((!platformEnabled && !globalDefaultEnabled) || !cfg?.intercept_unofficial) return { action: 'pass' }
   if (!isHealthShape(headers, body, cfg, protocol, { officialTraffic })) return { action: 'pass' }
-  if (!inboundMatchesCacheModels(body, cfg)) return { action: 'pass' }
+  if (!globalDefaultEnabled && !inboundMatchesCacheModels(body, cfg)) return { action: 'pass' }
 
   const match = cfg?.match || DEFAULT_HEALTH_PROBE.match
   const extracted = extractProbeUserText(body)

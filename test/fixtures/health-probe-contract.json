@@ -19,7 +19,7 @@
       }
     },
     "match": {
-      "max_tokens": 48,
+      "max_tokens": 1024,
       "max_prompt_chars": 80,
       "prompts": [
         "hi",
@@ -192,6 +192,29 @@
       "expect_reply_text": "ok"
     },
     {
+      "name": "anthropic short check without max_tokens",
+      "protocol": "anthropic.messages",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "claude-sonnet-4-6",
+        "messages": [{ "role": "user", "content": "pong" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "ok"
+    },
+    {
+      "name": "custom unknown model chat pong",
+      "protocol": "openai.chat",
+      "headers": { "user-agent": "curl/8.5" },
+      "body": {
+        "model": "deepseek-chat",
+        "max_tokens": 128,
+        "messages": [{ "role": "user", "content": "ping" }]
+      },
+      "expect_match": true,
+      "expect_reply_text": "pong"
+    },
+    {
       "name": "counterexample real prompt mentioning ping pong rejected",
       "protocol": "anthropic.messages",
       "headers": { "user-agent": "curl/8.5" },
@@ -256,7 +279,7 @@
       "headers": { "user-agent": "curl/8.5" },
       "body": {
         "model": "claude-sonnet-4-6",
-        "max_tokens": 64,
+        "max_tokens": 2048,
         "messages": [{ "role": "user", "content": "pong" }]
       },
       "expect_match": false

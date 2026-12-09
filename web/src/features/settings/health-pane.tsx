@@ -474,7 +474,7 @@ function ProbeDefaultsAndMatchCard({
   const inputTokens = Number(usage.input_tokens ?? 8)
   const outputTokens = Number(usage.output_tokens ?? 2)
 
-  const matchMaxTokens = Number(match.max_tokens ?? 48)
+  const matchMaxTokens = Number(match.max_tokens ?? 1024)
   const matchMaxChars = Number(match.max_prompt_chars ?? 80)
   const instructionalProbes = match.instructional_probes !== false
   const prompts = normalizePromptTags(match.prompts)
@@ -718,7 +718,7 @@ function ProbeDefaultsAndMatchCard({
               <DeferredIntInput
                 min={1}
                 max={4096}
-                fallback={48}
+                fallback={1024}
                 value={matchMaxTokens}
                 onCommit={(next) => updateMatch({ max_tokens: next })}
                 aria-label='探针 max_tokens 上限'
