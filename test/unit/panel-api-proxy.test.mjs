@@ -142,6 +142,29 @@ test('dashboard and vm detail merge pool health onto bound VM', async () => {
   assert.equal(detail.data.proxy_pool.bound, 1)
 })
 
+test('vm list gives a Codex slot a numeric auto schedule level that follows reset_priority', async () => {
+  const project = tmpDir()
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  const reset7d = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000).toISOString()
+  writeVm(project, {
+    id: 'vm-codex-auto',
+    status: 'stopped',
+    platform: 'openai',
+    codex_kernel: true,
+    codex: { extra: { codex_7d_used_percent: 10, codex_7d_reset_at: reset7d, codex_7d_window_minutes: 10080 } },
+  })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const level = async (routingConfig) => {
+    const listed = await buildVmList({ cfg, accountQuota: fakeQuota(), routingConfig })
+    return listed.data.items.find((item) => item.id === 'vm-codex-auto')
+  }
+  const on = await level({})
+  assert.equal(on.schedule_level_mode, 'auto')
+  assert.equal(on.schedule_level, 4, 'reset_priority on: 7 - 3 full days remaining')
+  const off = await level({ pool: { reset_priority: false } })
+  assert.equal(off.schedule_level, 1, 'reset_priority off: every auto slot sits on level 1')
+})
+
 test('dashboard and vm list report the slot form and fixed machine spec', async () => {
   const project = tmpDir()
   fs.mkdirSync(path.join(project, 'data'), { recursive: true })
