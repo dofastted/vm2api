@@ -2632,7 +2632,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       : null
   const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v, { resetPriority })
+    ? codexScheduleLevel(v, Date.now(), undefined, { resetPriority })
     : resolveCredentialScheduleLevel({
         manualLevel: v.schedule_level_manual,
         unified: acc?.unified || {},

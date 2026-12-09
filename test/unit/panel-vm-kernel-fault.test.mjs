@@ -139,3 +139,29 @@ test('a schedule_off slot does not report the kernel fault as restriction', asyn
     kernelFaults.delete('vm-01')
   }
 })
+
+// The panel passed `{ resetPriority }` where `codexScheduleLevel` expects `now`, so a Codex slot
+// with a 7d reset showed schedule_level NaN and the reset_priority switch did nothing for it.
+test('a Codex slot gets a numeric auto schedule level that follows reset_priority', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-level-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const reset7d = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000).toISOString()
+  seed(root, 'vm-codex-auto', {
+    platform: 'openai',
+    codex_kernel: true,
+    codex: { extra: { codex_7d_used_percent: 10, codex_7d_reset_at: reset7d, codex_7d_window_minutes: 10080 } },
+  })
+  const levelWith = async (routingConfig) => {
+    const listed = await buildVmList({
+      cfg: { paths: { project: root } },
+      accountQuota: accountQuotaStub(),
+      routingConfig,
+    })
+    return listed.data.items.find((vm) => vm.id === 'vm-codex-auto')
+  }
+  const on = await levelWith({})
+  assert.equal(on.schedule_level_mode, 'auto')
+  assert.equal(on.schedule_level, 4, 'reset_priority on: 7 - 3 full days remaining')
+  const off = await levelWith({ pool: { reset_priority: false } })
+  assert.equal(off.schedule_level, 1, 'reset_priority off: every auto slot sits on level 1')
+})
