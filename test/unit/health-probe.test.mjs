@@ -1403,12 +1403,18 @@ test('CodexRuntimeStore critical path with Redis: local revision bumps once, PG 
   }
   let releasePg = null
   let pgEntered = null
-  const pgEnteredP = new Promise((r) => {
-    pgEntered = r
-  })
-  const pgGate = new Promise((r) => {
-    releasePg = r
-  })
+  let pgEnteredP2 = null
+  let pgGate = null
+  const pgGateReset = () => {
+    pgEnteredP2 = new Promise((r) => {
+      pgEntered = r
+    })
+    pgGate = new Promise((r) => {
+      releasePg = r
+    })
+  }
+  pgGateReset()
+  const pgEnteredP = pgEnteredP2
   let gatePg = true
   const pgStatements = []
   const store = new CodexRuntimeStore({
@@ -1467,6 +1473,28 @@ test('CodexRuntimeStore critical path with Redis: local revision bumps once, PG 
   assert.equal(removed, true)
   assert.equal(redisCalls.filter(([op]) => op === 'del').length, delsBefore + 1, 'delete() issued the Redis delRaw')
   assert.deepEqual(bumps, ['vm-redis-1', 'vm-new', 'vm-redis-1'], 'delete() broadcasts after the PG row is removed')
+
+  // delete() of a queued critical id (behind an in-flight batch) must drop its pending broadcast, so a later
+  // non-critical write to the same id does not emit a stale critical broadcast.
+  gatePg = true
+  pgGateReset()
+  store.put('vm-inflight', { plan_type: 'pro', limited_until_ms: now + 90_000 }, { critical: true, now: now + 6 })
+  await pgEnteredP2
+  store.put('vm-queued', { plan_type: 'plus', refresh_error: 'refresh_rejected' }, { critical: true, now: now + 7 })
+  await store.delete('vm-queued')
+  assert.equal(bumps.at(-1), 'vm-queued', 'delete() itself broadcast vm-queued once')
+  const bumpsBeforeRelease = bumps.length
+  releasePg()
+  await store.flush()
+  assert.deepEqual(
+    bumps.slice(bumpsBeforeRelease),
+    ['vm-inflight'],
+    'only the in-flight critical id broadcasts on commit',
+  )
+  const bumpsAfterDelete = bumps.length
+  store.put('vm-queued', { used_5h_pct: 5 }, { critical: false, now: now + 8 })
+  await store.flush()
+  assert.equal(bumps.length, bumpsAfterDelete, 'stale pending-critical id was cleared by delete(): no extra broadcast')
 
   // close(): drains the pending Redis mirrors instead of flush() blocking on them.
   let closed = false
