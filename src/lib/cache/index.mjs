@@ -238,7 +238,16 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       apiKeys.invalidateAll().catch(() => {})
     }
 
-    if (set.has('api_key_pool_bindings') || set.has('scheduler_pools') || set.has('scheduler_pool_members')) {
+    // key-scope also caches account pools here (`vmpool:<id>`), so a disabled pool or a changed membership must drop
+    // pool access too; VmPoolsRepo writes outside the panel (removeVm on slot delete, pruneUnknown) otherwise left the
+    // old members cached until the TTL ran out.
+    if (
+      set.has('api_key_pool_bindings') ||
+      set.has('scheduler_pools') ||
+      set.has('scheduler_pool_members') ||
+      set.has('vm_pools') ||
+      set.has('vm_pool_members')
+    ) {
       entity.invalidatePoolAccess().catch(() => {})
       panelNamespaces.add('panel')
     }

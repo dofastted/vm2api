@@ -22,7 +22,10 @@ import {
   CRS_OFFICIAL_CONTINUATION,
 } from './official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from './official-cc-system-2.1.303-full.mjs'
-import claudeCodeSpec from '../../config/claude-code-spec.json' with { type: 'json' }
+// The spec claude-code-spec.mjs loaded (it honours KIN_CLAUDE_CODE_SPEC_PATH), not a second static copy of
+// src/config/claude-code-spec.json: with the override set the two could differ, and when src/config is a host
+// mount without that file the static import makes the module (and the control plane) fail to load.
+import { CLAUDE_CODE_SPEC as claudeCodeSpec } from '../protocol/claude-code-spec.mjs'
 
 export const FINGERPRINT_SALT = '59cf53e54c78'
 
