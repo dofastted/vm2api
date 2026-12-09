@@ -851,7 +851,7 @@ impl UnifiedPreDispatchGate {
 
         let snapshot = self.store.refusal_policy_snapshot();
         let device_block_enabled =
-            setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
+            setting_opt_in(&snapshot.settings, "refusal_device_block_enabled");
         let session_block_enabled =
             setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
@@ -996,6 +996,20 @@ fn setting_flag(settings: &BTreeMap<String, serde_json::Value>, key: &str, defau
             !(t == "0" || t.eq_ignore_ascii_case("false"))
         }
         _ => default,
+    }
+}
+
+/// Opt-in flag: only an explicit true turns it on; missing, null or junk is off.
+/// Used for the device block: relays put many end users behind one device id.
+fn setting_opt_in(settings: &BTreeMap<String, serde_json::Value>, key: &str) -> bool {
+    match settings.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        }
+        _ => false,
     }
 }
 
@@ -1898,7 +1912,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let session_block_enabled =
             setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
         let device_block_enabled =
-            setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
+            setting_opt_in(&snapshot.settings, "refusal_device_block_enabled");
 
         let is_gemini_scope = is_gemini_scope_model(&input.model)
             || input
@@ -2577,6 +2591,78 @@ mod tests {
         // Second call served from async-safe L1 ban cache (only 1 store call!)
         assert_eq!(ban_calls.load(Ordering::SeqCst), 1);
         assert_eq!(jev_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn device_block_setting_is_opt_in() {
+        let mut settings = BTreeMap::new();
+        assert!(!setting_opt_in(&settings, "refusal_device_block_enabled"));
+        for off in [
+            serde_json::Value::Null,
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!("false"),
+            serde_json::json!("yes"),
+            serde_json::json!({}),
+        ] {
+            settings.insert("refusal_device_block_enabled".to_owned(), off.clone());
+            assert!(
+                !setting_opt_in(&settings, "refusal_device_block_enabled"),
+                "{off} must read as off"
+            );
+        }
+        for on in [
+            serde_json::json!(true),
+            serde_json::json!(1),
+            serde_json::json!("true"),
+        ] {
+            settings.insert("refusal_device_block_enabled".to_owned(), on.clone());
+            assert!(
+                setting_opt_in(&settings, "refusal_device_block_enabled"),
+                "{on} must read as on"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stage3_device_ban_not_enforced_when_device_block_setting_missing() {
+        let device_ban = BanRecord {
+            scope: CompactString::const_new("device"),
+            key: CompactString::const_new("dev-12345678"),
+            reason: "refusal_guard".to_owned(),
+            http_status: 400,
+            expires_at_ms: None,
+        };
+        let key = base_api_key();
+        let input = base_input(&key, "normal coding question");
+
+        // Setting missing: refusal guard on by default, device block off.
+        let store = Arc::new(MockRiskStore {
+            ban: Some(device_ban.clone()),
+            ..MockRiskStore::new(RefusalPolicySnapshot::default())
+        });
+        let gate = UnifiedPreDispatchGate::new(store);
+        assert_eq!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Allow
+        );
+
+        // Explicit true still enforces it.
+        let mut snap = RefusalPolicySnapshot::default();
+        snap.settings.insert(
+            "refusal_device_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        let store = Arc::new(MockRiskStore {
+            ban: Some(device_ban),
+            ..MockRiskStore::new(snap)
+        });
+        let gate = UnifiedPreDispatchGate::new(store);
+        assert!(matches!(
+            gate.evaluate(&input).await.unwrap(),
+            PreDispatchDecision::Block { http_status: 400, ref code, .. }
+            if code == "refusal_guard"
+        ));
     }
 
     #[tokio::test]

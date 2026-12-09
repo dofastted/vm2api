@@ -58,7 +58,7 @@ test('personal opens VM limits and drops every risk gate', () => {
   assert.equal(risk.jev.safety_threshold, 0)
   assert.equal(risk.refusal.enabled, false)
   assert.equal(risk.refusal.similarity_enabled, false)
-  assert.equal(risk.refusal.device_block_enabled, false)
+  assert.equal(Object.hasOwn(risk.refusal, 'device_block_enabled'), false)
   assert.equal(risk.refusal.session_block_enabled, false)
   assert.equal(risk.refusal.risk_audit.block_system_prompt_rewrite, false)
 })
@@ -85,6 +85,8 @@ test('relay restores the shipped quota and risk defaults only', () => {
   assert.equal(risk.refusal.enabled, true)
   assert.equal(risk.refusal.session_block_enabled, true)
   assert.equal(risk.refusal.risk_audit.block_system_prompt_rewrite, true)
+  // Device block is never part of a profile: relays share one device id across users.
+  assert.equal(Object.hasOwn(risk.refusal, 'device_block_enabled'), false)
 })
 
 test('applyUsageProfile writes routing, distill, and risk settings', async () => {

@@ -80,7 +80,8 @@ export function riskPatchForProfile(mode) {
     refusal: {
       enabled: !personal,
       similarity_enabled: !personal,
-      device_block_enabled: !personal,
+      // Device block is never touched by a profile: relays put many end users
+      // behind one device id, so one ban locks out everyone behind it.
       session_block_enabled: !personal,
       risk_audit: {
         block_system_prompt_rewrite: !personal,

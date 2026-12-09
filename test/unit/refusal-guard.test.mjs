@@ -1108,7 +1108,8 @@ test('stored near-duplicate blocks and then the device blocks any later prompt',
     const other = similarityBody('completely different short ask', {
       metadata: { user_id: { device_id: 'device-aaaabbbbcccc', session_id: 'sess-2' } },
     })
-    const banned = matchStoredRefusal({ inbound: other, body: other, repo: guards, devices })
+    assert.equal(matchStoredRefusal({ inbound: other, body: other, repo: guards, devices }), null)
+    const banned = matchStoredRefusal({ inbound: other, body: other, repo: guards, devices, deviceBlockEnabled: true })
     assert.equal(banned.kind, 'device')
     assert.equal(inboundRefusalDeviceId({ inbound: { device_id: 'short' } }), '')
     assert.equal(devices.block({ deviceId: '' }), null)
@@ -1137,13 +1138,13 @@ test('different user text under the same system is not a near match', () => {
   }
 })
 
-test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
+test('panel policy defaults on at 90 (device block off) and rejects an unknown threshold', () => {
   const { risk_audit, ...base } = refusalGuardPolicy()
   assert.deepEqual(base, {
     enabled: true,
     similarity_enabled: true,
     similarity: 90,
-    device_block_enabled: true,
+    device_block_enabled: false,
     session_block_enabled: true,
   })
   assert.deepEqual(risk_audit.ban_steps, [10, 10, 0])
@@ -1161,7 +1162,7 @@ test('panel policy defaults on at 90 and rejects an unknown threshold', () => {
       enabled: true,
       similarity_enabled: false,
       similarity: 85,
-      device_block_enabled: true,
+      device_block_enabled: false,
       risk_audit,
       session_block_enabled: true,
     },
