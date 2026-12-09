@@ -51,6 +51,8 @@ const RUNTIME_REASONS = new Set([
  */
 const RUST_HARD = /(^|\s)auth_dead(\s|$)/
 const RUST_RUNTIME = /kernel_faulted|worker_unhealthy|kernel_timeout|vm_dead/i
+/** A Rust ban the control plane has not confirmed (its reason matches request text too broadly to act on). */
+const RUST_BANNED = /(^|\s)(permanent_ban|account_banned)(\s|$)/
 const PROXY = /proxy|egress/i
 const QUOTA = /quota|rate_limited|weekly_split|fable_split/i
 /** Reasons whose death a refresh can disprove (request-path text matches). */
@@ -112,6 +114,12 @@ export function classifySlot(vm, { liveNode = null, now = Date.now() } = {}) {
     return {
       class: 'control_lock',
       reason: 'rust_hard_lock',
+      evidence: { at, source: 'rust', code: rust.slice(0, 200) },
+    }
+  if (rust && RUST_BANNED.test(rust))
+    return {
+      class: 'unknown',
+      reason: 'rust_permanent_ban',
       evidence: { at, source: 'rust', code: rust.slice(0, 200) },
     }
   if (rust && RUST_RUNTIME.test(rust))

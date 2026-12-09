@@ -108,6 +108,7 @@ test('classifySlot: one class per signal', () => {
   for (const r of ['quota_gate_reached', 'rate_limited_429', 'node_cooldown:quota_exhausted', 'quota_7d_header'])
     assert.equal(classifySlot(claude('a'), { liveNode: { restrict_reasons: [r] } }).class, 'quota', r)
   assert.equal(classifySlot(claude('a', { schedule_hold: { reason: 'proxy_cooldown' } })).class, 'proxy')
+  assert.equal(classifySlot(claude('a'), { liveNode: { unavailable_reasons: ['permanent_ban'] } }).class, 'unknown')
   assert.equal(classifySlot(claude('a')).class, 'healthy')
 })
 

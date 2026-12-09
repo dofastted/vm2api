@@ -103,6 +103,10 @@ function projectOverview(raw, backendModeView = null) {
         schedulable: v.schedulable !== false,
         schedule_state: v.schedule_state || null,
         schedule_disabled_reason: v.schedule_disabled_reason || null,
+        // docs/slot-lifecycle.md §2: quarantined / retiring slots refuse schedulable=true (409).
+        lifecycle: v.lifecycle?.state
+          ? { state: v.lifecycle.state, since: v.lifecycle.since || null, reason: v.lifecycle.reason || null }
+          : null,
         has_token: Boolean(v.has_token),
         has_refresh: Boolean(v.has_refresh),
         inflight: Number(v.inflight) || 0,
