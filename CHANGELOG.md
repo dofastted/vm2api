@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.113 — 2026-12-09 · watchdog hold 按 owner 计数、HTTP `Accept-Encoding` 协商对齐 RFC 9110（#3491, #3359）
+
+- **watchdog hold 按 owner 计数**（#3491）：
+  - 改前：watchdog 的 `held` 是 `Set<vmId>`，`hold` / `release` 不带 owner，并发的维护操作里先结束的会提前释放另一个还需要的 hold；内核安装在“停止状态落盘失败”时需要继续占着，只有 `panel-routes` 一处绕过。
+  - 改后：`held` 改为 `Map<vmId, Set<owner>>`，`release` 只删自己的 owner，集合为空才解除；无 owner 的旧调用落到 `'legacy'`；`slot-maintenance`、`dead-slot-reaper`、`slot-migration`、`slot-recovery`、`kernel-install` 各自带唯一 owner 并在 `finally` 里配对释放；`reviveDownSlots` 跳过正被占用的槽；`kernel-install` 的安全 hold 有自己的 owner。
+  - 影响提示：owner 令牌若不配对，watchdog 会一直不重启该 VM；评审时逐处核对过每个 `hold` / `release` 都在 `finally` 里配对。
+  - 已知缺口：手破 8 项拦下 5 项、存活 3 项（`kernel-install` 安全 hold 的三个分支：复用已有 owner、向 owner-keyed watchdog 登记、安装时继承 owner，退回旧语义不会出错，但没有用例守着）。
+- **HTTP `Accept-Encoding` 协商按 RFC 9110 对齐**（#3359）：q 值只接受 `0(.d+)?` / `1(.0+)?`，非法项跳过（原来接受 `0x1` 等）；`x-gzip` 归一为 `gzip`；显式 `identity` 的 q 高于最佳压缩编码时不压缩；通配符取最大 q；可压缩的响应（含 HEAD、无 `Accept-Encoding`）都带 `Vary: Accept-Encoding`；`clearWebDistCache` 同时清进行中的加载（该函数在 `src/` 里没有调用方，只对测试有意义）。协商失败的退化是“不压缩”，不是报错。已知缺口：手破 7 项拦下 5 项，通配符取最大 q 与“清全部缓存时清进行中加载”无用例。
+- **验证**：
+  - 验证树为上一版的验证树再合入这 2 个 PR（无冲突，相对上一版 13 个文件）：`node --check` + `biome format` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 94 个文件 0 失败（PG18 + Redis 8）。
+  - 未验证：`ph24` 与真实集群；并发维护与“停止未落盘”同时发生的真实场景；真实浏览器 / curl 的编码协商；Node 22 容器复跑；Rust 与 Go 未改动。
+
 ## 2.0.112 — 2026-12-09 · 仓储 PG 连接池解析隔离、write-behind 外层事务保存点、PG 读池 worker 驱逐与重生、VM 改名迁移统一调度表、CRAG 商城收据目录可配置（#3327, #3396, #3605, #3319, #3634，接管 #3530）
 
 - **仓储 PG 连接池解析隔离**（#3327）：
