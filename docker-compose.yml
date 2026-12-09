@@ -80,9 +80,9 @@ services:
       - "127.0.0.1:${VM2API_REDIS_PORT:-6379}:6379"
     command:
       - redis-server
-      # 单 Redis 模式默认开启 AOF 保护计费/状态键；启用 `--profile dual-redis` 后可设 REDIS_CACHE_APPENDONLY=no 关闭缓存持久化
+      # 缓存 Redis 默认关闭 AOF（REDIS_CACHE_APPENDONLY=no）；计费与状态键由默认启用的 redis-state（noeviction + AOF）承载
       - --appendonly
-      - "${REDIS_CACHE_APPENDONLY:-yes}"
+      - "${REDIS_CACHE_APPENDONLY:-no}"
       - --maxmemory
       - "${REDIS_MAXMEMORY:-256mb}"
       # 必须保持 volatile-lru（非 allkeys-lru），以保护无 TTL 的 epoch:* 与 sched:rev
@@ -99,12 +99,11 @@ services:
       retries: 10
       start_period: 5s
 
-  # 可选双 Redis 隔离（Phase 7 Plan A）：承载计费/锁/并发/限流/sticky/JEV pause/面板 session，使用 noeviction + AOF
-  # 启用方式：docker compose --profile dual-redis up -d（或在 .env 中设置 COMPOSE_PROFILES=dual-redis 与 REDIS_STATE_URL）
+  # 默认双 Redis 隔离（Phase 7 Plan A）：承载计费/锁/并发/限流/sticky/JEV pause/面板 session，使用 noeviction + AOF
+  # 如连接外部单 Redis（设置非本机 REDIS_URL 且未显式指定 REDIS_STATE_URL/VM2API_REDIS_STATE_HOST），运行时会自动跳过本机回退；也可设 VM2API_REDIS_STATE_DISABLED=1 显式关闭
   redis-state:
     image: ${VM2API_REDIS_IMAGE:-redis:8-alpine}
     container_name: ${VM2API_REDIS_STATE_CONTAINER_NAME:-vm2api-redis-state}
-    profiles: ["dual-redis"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:${VM2API_REDIS_STATE_PORT:-6380}:6379"
@@ -141,6 +140,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redis-state:
+        condition: service_healthy
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -170,13 +171,14 @@ services:
       REDIS_HOST: ${REDIS_HOST:-127.0.0.1}
       REDIS_PORT: ${VM2API_REDIS_PORT:-6379}
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
-      # 可选双 Redis 隔离：未设置 REDIS_STATE_URL / REDIS_STATE_HOST（或与 REDIS_URL 相同）时自动复用单 Redis
+      # 默认双 Redis 隔离：本地默认指向 redis-state（127.0.0.1:6380）；若使用外部 REDIS_URL，未显式指定 VM2API_REDIS_STATE_HOST 时自动跳过本机回退
       REDIS_STATE_URL: ${REDIS_STATE_URL:-}
-      REDIS_STATE_HOST: ${REDIS_STATE_HOST:-}
+      REDIS_STATE_HOST: ${REDIS_STATE_HOST:-127.0.0.1}
       REDIS_STATE_PORT: ${VM2API_REDIS_STATE_PORT:-6380}
       REDIS_STATE_PASSWORD: ${REDIS_STATE_PASSWORD:-${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}}
       REDIS_STATE_DB: ${REDIS_STATE_DB:-0}
       REDIS_STATE_ENABLE_TLS: ${REDIS_STATE_ENABLE_TLS:-0}
+      VM2API_REDIS_STATE_DISABLED: ${VM2API_REDIS_STATE_DISABLED:-0}
       VM2API_REDIS_DISABLED: ${VM2API_REDIS_DISABLED:-0}
       # 自省容器名；VM2API_HOST_ROOT 可显式覆盖宿主安装目录。
       VM2API_CONTAINER_NAME: ${VM2API_CONTAINER_NAME:-vm2api}

@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use redis::Script;
 use scheduler_proto::PoolId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -100,6 +100,10 @@ local inflightZset = KEYS[4]
 local keyId = ARGV[1]
 local nowMs = tonumber(ARGV[2]) or 0
 local leaseUntil = tonumber(ARGV[3]) or 0
+local leaseGen = ARGV[4] or ''
+if leaseGen == '' then
+  leaseGen = tostring(leaseUntil)
+end
 
 local existingLease = redis.call('ZSCORE', inflightZset, keyId)
 if existingLease and tonumber(existingLease) > nowMs then
@@ -110,15 +114,17 @@ local deltaVals = redis.call('HGETALL', deltaKey)
 for i = 1, #deltaVals, 2 do
   local f = deltaVals[i]
   local v = deltaVals[i + 1]
-  if f == 'last_used_at' then
-    local prev = redis.call('HGET', inflightKey, f)
-    if (not prev) or (v > prev) then
-      redis.call('HSET', inflightKey, f, v)
-    end
-  else
-    local num = tonumber(v) or 0
-    if num ~= 0 then
-      redis.call('HINCRBYFLOAT', inflightKey, f, num)
+  if f ~= '_lease_gen' then
+    if f == 'last_used_at' then
+      local prev = redis.call('HGET', inflightKey, f)
+      if (not prev) or (v > prev) then
+        redis.call('HSET', inflightKey, f, v)
+      end
+    else
+      local num = tonumber(v) or 0
+      if num ~= 0 then
+        redis.call('HINCRBYFLOAT', inflightKey, f, num)
+      end
     end
   end
 end
@@ -127,16 +133,36 @@ if #deltaVals > 0 then
 end
 redis.call('SREM', dirtyKey, keyId)
 
+redis.call('HDEL', inflightKey, '_lease_gen')
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
+  redis.call('HSET', inflightKey, '_lease_gen', leaseGen)
   redis.call('PERSIST', inflightKey)
   redis.call('ZADD', inflightZset, leaseUntil, keyId)
   redis.call('PERSIST', inflightZset)
-  return vals
+  return redis.call('HGETALL', inflightKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
 return {}
+"#;
+
+const ACK_KEY_USAGE_LUA: &str = r#"
+local inflightKey = KEYS[1]
+local inflightZset = KEYS[2]
+local keyId = ARGV[1]
+local expectedGen = ARGV[2] or ''
+
+local curGen = redis.call('HGET', inflightKey, '_lease_gen')
+if not curGen then
+  return 0
+end
+if expectedGen ~= '' and curGen ~= expectedGen then
+  return 0
+end
+redis.call('DEL', inflightKey)
+redis.call('ZREM', inflightZset, keyId)
+return 1
 "#;
 
 const RECLAIM_KEY_USAGE_LUA: &str = r#"
@@ -145,31 +171,52 @@ local inflightKey = KEYS[2]
 local dirtyKey = KEYS[3]
 local inflightZset = KEYS[4]
 local keyId = ARGV[1]
+local expectedGen = ARGV[2] or ''
+local nowMs = tonumber(ARGV[3]) or 0
+
+if expectedGen ~= '' then
+  local curGen = redis.call('HGET', inflightKey, '_lease_gen')
+  if curGen ~= expectedGen then
+    return 0
+  end
+elseif nowMs > 0 then
+  local activeLease = redis.call('ZSCORE', KEYS[4], ARGV[1])
+  if activeLease and tonumber(activeLease) > nowMs then
+    return 0
+  end
+end
 
 local vals = redis.call('HGETALL', inflightKey)
-if #vals > 0 then
-  for i = 1, #vals, 2 do
-    local f = vals[i]
-    local v = vals[i + 1]
+local hasData = false
+for i = 1, #vals, 2 do
+  local f = vals[i]
+  local v = vals[i + 1]
+  if f ~= '_lease_gen' then
     if f == 'last_used_at' then
-      local prev = redis.call('HGET', deltaKey, f)
-      if (not prev) or (v > prev) then
-        redis.call('HSET', deltaKey, f, v)
+      if v ~= '' then
+        hasData = true
+        local prev = redis.call('HGET', deltaKey, f)
+        if (not prev) or (v > prev) then
+          redis.call('HSET', deltaKey, f, v)
+        end
       end
     else
       local num = tonumber(v) or 0
       if num ~= 0 then
+        hasData = true
         redis.call('HINCRBYFLOAT', deltaKey, f, num)
       end
     end
   end
+end
+if hasData then
   redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
   redis.call('PERSIST', dirtyKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
-return #vals > 0 and 1 or 0
+return hasData and 1 or 0
 "#;
 
 const ACQUIRE_SLOT_LUA: &str = r#"
@@ -210,6 +257,11 @@ fn claim_key_usage_script() -> &'static Script {
     SCRIPT.get_or_init(|| Script::new(CLAIM_KEY_USAGE_LUA))
 }
 
+fn ack_key_usage_script() -> &'static Script {
+    static SCRIPT: OnceLock<Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| Script::new(ACK_KEY_USAGE_LUA))
+}
+
 fn reclaim_key_usage_script() -> &'static Script {
     static SCRIPT: OnceLock<Script> = OnceLock::new();
     SCRIPT.get_or_init(|| Script::new(RECLAIM_KEY_USAGE_LUA))
@@ -229,6 +281,14 @@ fn release_slot_script() -> &'static Script {
 struct VersionedCacheEnvelope<T> {
     v: u32,
     data: T,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaimedBillingBatch {
+    pub entries: Vec<AccumulatedBillingDelta>,
+    pub redis_claims: Vec<(String, String)>,
+    pub local_entries: Vec<AccumulatedBillingDelta>,
+    pub reclaimed: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -726,8 +786,8 @@ pub struct GatewayAuthStore {
     pending_overlay: Arc<DashMap<String, AccumulatedBillingDelta>>,
     /// Local dirty queue fallback when Redis is absent or transiently unavailable.
     local_dirty_queue: Arc<DashMap<String, AccumulatedBillingDelta>>,
-    /// Keys whose Redis claim/reclaim needs recovery on the next pass.
-    pending_recover_keys: Arc<Mutex<HashSet<String>>>,
+    /// Keys whose Redis claim/reclaim needs recovery on the next pass (`key_id -> Option<lease_gen>`).
+    pending_recover_keys: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// In-process concurrency slots (`scope` -> `slot_token -> expires_at`).
     local_slots: Arc<DashMap<String, HashMap<String, Instant>>>,
     /// In-process fallback RPM buckets (`key:{id}:{bucket}` -> `(count, expires_at_ms)`).
@@ -763,7 +823,7 @@ impl GatewayAuthStore {
             key_snapshots: Arc::new(DashMap::new()),
             pending_overlay: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
-            pending_recover_keys: Arc::new(Mutex::new(HashSet::new())),
+            pending_recover_keys: Arc::new(Mutex::new(HashMap::new())),
             local_slots: Arc::new(DashMap::new()),
             local_rpm: Arc::new(DashMap::new()),
             slot_seq: AtomicU64::new(1),
@@ -1362,8 +1422,12 @@ impl GatewayAuthStore {
             .or_insert_with(|| entry.clone());
     }
 
-    async fn reclaim_redis_inflight_keys(&self, key_ids: &[String]) -> usize {
-        if key_ids.is_empty() {
+    async fn reclaim_redis_inflight_items(
+        &self,
+        items: &[(String, Option<String>)],
+        now_ms: u64,
+    ) -> usize {
+        if items.is_empty() {
             return 0;
         }
         let Some(mut conn) = self.cache.state_redis_connection() else {
@@ -1373,7 +1437,7 @@ impl GatewayAuthStore {
         let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
         let script = reclaim_key_usage_script();
         let mut reclaimed = 0usize;
-        for key_id in key_ids {
+        for (key_id, expected_gen) in items {
             if self.cache.is_state_redis_circuit_open() {
                 break;
             }
@@ -1383,6 +1447,12 @@ impl GatewayAuthStore {
             let inflight_key = self
                 .cache
                 .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, key_id));
+            let expected_arg = expected_gen.as_deref().unwrap_or("");
+            let now_arg = if expected_gen.is_some() {
+                "0".to_string()
+            } else {
+                now_ms.to_string()
+            };
             let res: Option<i32> = self
                 .cache
                 .state_redis_op(async {
@@ -1392,12 +1462,23 @@ impl GatewayAuthStore {
                         .key(&dirty_key)
                         .key(&zset_key)
                         .arg(key_id)
+                        .arg(expected_arg)
+                        .arg(&now_arg)
                         .invoke_async(&mut conn)
                         .await
                 })
                 .await;
             if let Some(v) = res {
-                self.pending_recover_keys.lock().remove(key_id);
+                let mut guard = self.pending_recover_keys.lock();
+                let should_clear = match (guard.get(key_id), expected_gen.as_ref()) {
+                    (Some(Some(stored)), Some(used)) => stored == used,
+                    (Some(_), None) => true,
+                    (Some(None), Some(_)) => true,
+                    (None, _) => false,
+                };
+                if should_clear {
+                    guard.remove(key_id);
+                }
                 if v > 0 {
                     reclaimed += 1;
                 }
@@ -1406,14 +1487,15 @@ impl GatewayAuthStore {
         reclaimed
     }
 
-    /// Pop up to `batch_size` dirty billing deltas using lossless two-phase Redis Lua
-    /// (`RECLAIM` expired 30s ZSET leases -> `SRANDMEMBER` -> `CLAIM` -> `ACK`) plus local fallback.
-    pub async fn pop_dirty_billing_entries(
-        &self,
-        batch_size: usize,
-    ) -> (Vec<AccumulatedBillingDelta>, usize) {
+    /// Claim up to `batch_size` dirty billing deltas using F05 lease-generation Redis Lua
+    /// (`RECLAIM` expired 30s ZSET leases -> `SRANDMEMBER` -> `CLAIM` with `_lease_gen`) plus local fallback.
+    /// Does NOT delete Redis `inflight` keys until the caller explicitly invokes
+    /// [`ack_claimed_billing_entries`] after PG18 persistence succeeds (or [`reclaim_claimed_billing_entries`] on failure).
+    pub async fn claim_dirty_billing_entries(&self, batch_size: usize) -> ClaimedBillingBatch {
         let limit = batch_size.clamp(1, 5_000);
         let mut merged: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
+        let mut redis_claims: Vec<(String, String)> = Vec::new();
+        let mut local_entries: Vec<AccumulatedBillingDelta> = Vec::new();
         let mut reclaimed_count = 0usize;
 
         if let Some(mut conn) = self.cache.state_redis_connection() {
@@ -1421,10 +1503,10 @@ impl GatewayAuthStore {
             let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
             let now_ms = current_time_ms();
 
-            // Step A: Reclaim pending recovery keys + lease-expired inflight keys.
-            let mut to_reclaim: HashSet<String> = {
+            // Step A: Reclaim pending recovery keys (with lease_gen) + lease-expired inflight keys.
+            let mut to_reclaim: BTreeMap<String, Option<String>> = {
                 let guard = self.pending_recover_keys.lock();
-                guard.iter().cloned().collect()
+                guard.iter().map(|(k, g)| (k.clone(), g.clone())).collect()
             };
             let expired: Option<Vec<String>> = self
                 .cache
@@ -1443,16 +1525,16 @@ impl GatewayAuthStore {
             if let Some(list) = expired {
                 for id in list {
                     if !id.is_empty() {
-                        to_reclaim.insert(id);
+                        to_reclaim.entry(id).or_insert(None);
                     }
                 }
             }
             if !to_reclaim.is_empty() && !self.cache.is_state_redis_circuit_open() {
-                let ids: Vec<String> = to_reclaim.into_iter().collect();
-                reclaimed_count += self.reclaim_redis_inflight_keys(&ids).await;
+                let items: Vec<(String, Option<String>)> = to_reclaim.into_iter().collect();
+                reclaimed_count += self.reclaim_redis_inflight_items(&items, now_ms).await;
             }
 
-            // Step B: Peek candidate dirty keyIds via SRANDMEMBER (non-destructive).
+            // Step B: Peek candidate dirty keyIds via SRANDMEMBER and move them to inflight under a unique `_lease_gen`.
             if !self.cache.is_state_redis_circuit_open() {
                 let picked: Option<Vec<String>> = self
                     .cache
@@ -1468,13 +1550,18 @@ impl GatewayAuthStore {
                     if !key_ids.is_empty() {
                         let lease_until = now_ms + self.inflight_lease_ms;
                         let claim_script = claim_key_usage_script();
-                        let mut acked_ids = Vec::new();
-                        let mut failed_ids = Vec::new();
+                        let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
+                        let mut failed_items: Vec<(String, Option<String>)> = Vec::new();
+                        let mut empty_claims: Vec<(String, String)> = Vec::new();
 
                         for key_id in key_ids {
+                            if !seen.insert(key_id.clone()) {
+                                continue;
+                            }
                             if self.cache.is_state_redis_circuit_open() {
                                 break;
                             }
+                            let lease_gen = uuid::Uuid::new_v4().simple().to_string();
                             let delta_key = self
                                 .cache
                                 .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, key_id));
@@ -1492,61 +1579,54 @@ impl GatewayAuthStore {
                                         .arg(&key_id)
                                         .arg(now_ms.to_string())
                                         .arg(lease_until.to_string())
+                                        .arg(&lease_gen)
                                         .invoke_async(&mut conn)
                                         .await
                                 })
                                 .await;
                             match res {
                                 Some(raw) => {
+                                    if raw.is_empty() {
+                                        continue;
+                                    }
                                     if let Some(parsed) = parse_redis_hash_reply(&key_id, &raw) {
                                         if !parsed.is_empty() {
                                             merged.insert(key_id.clone(), parsed);
-                                            acked_ids.push(key_id);
+                                            redis_claims.push((key_id, lease_gen));
+                                        } else {
+                                            empty_claims.push((key_id, lease_gen));
                                         }
+                                    } else {
+                                        empty_claims.push((key_id, lease_gen));
                                     }
                                 }
                                 None => {
-                                    failed_ids.push(key_id);
+                                    failed_items.push((key_id, Some(lease_gen)));
                                 }
                             }
                         }
 
-                        // Step C: ACK claimed keys ONLY after receiving payloads.
-                        if !acked_ids.is_empty() && !self.cache.is_state_redis_circuit_open() {
-                            let mut pipe = redis::pipe();
-                            for id in &acked_ids {
-                                pipe.cmd("DEL").arg(
-                                    self.cache
-                                        .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, id)),
-                                );
-                            }
-                            let mut zrem_cmd = redis::cmd("ZREM");
-                            zrem_cmd.arg(&zset_key);
-                            for id in &acked_ids {
-                                zrem_cmd.arg(id);
-                            }
-                            pipe.add_command(zrem_cmd);
-                            let _: Option<()> = self
-                                .cache
-                                .state_redis_op(async { pipe.query_async(&mut conn).await })
-                                .await;
+                        if !empty_claims.is_empty() && !self.cache.is_state_redis_circuit_open() {
+                            let _ = self.ack_claimed_billing_entries(&empty_claims).await;
                         }
 
-                        if !failed_ids.is_empty() {
+                        if !failed_items.is_empty() {
                             {
                                 let mut guard = self.pending_recover_keys.lock();
-                                for id in &failed_ids {
-                                    guard.insert(id.clone());
+                                for (id, gen_opt) in &failed_items {
+                                    guard.insert(id.clone(), gen_opt.clone());
                                 }
                             }
-                            let _ = self.reclaim_redis_inflight_keys(&failed_ids).await;
+                            let _ = self
+                                .reclaim_redis_inflight_items(&failed_items, now_ms)
+                                .await;
                         }
                     }
                 }
             }
         }
 
-        // Drain locally buffered dirty entries (no-Redis mode or transient fallback).
+        // Step C: Drain locally buffered dirty entries (no-Redis mode or transient fallback).
         if !self.local_dirty_queue.is_empty() && merged.len() < limit {
             let candidate_keys: Vec<String> = self
                 .local_dirty_queue
@@ -1560,6 +1640,7 @@ impl GatewayAuthStore {
                 }
                 if let Some((_, delta)) = self.local_dirty_queue.remove(&key_id) {
                     if !delta.is_empty() {
+                        local_entries.push(delta.clone());
                         merged
                             .entry(key_id)
                             .and_modify(|e| e.merge_from(&delta))
@@ -1572,7 +1653,103 @@ impl GatewayAuthStore {
         // BTreeMap guarantees deterministic key_id ascending order; also run explicit helper.
         let mut entries: Vec<AccumulatedBillingDelta> = merged.into_values().collect();
         sort_billing_entries_by_key_id(&mut entries);
-        (entries, reclaimed_count)
+        ClaimedBillingBatch {
+            entries,
+            redis_claims,
+            local_entries,
+            reclaimed: reclaimed_count,
+        }
+    }
+
+    /// Post-commit ACK of claimed Redis `inflight` hashes guarded by `_lease_gen` (`ACK_KEY_USAGE_LUA`).
+    /// Stale callers with an outdated `lease_gen` return `0` without deleting another worker's lease.
+    pub async fn ack_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
+        if claims.is_empty() {
+            return 0;
+        }
+        let Some(mut conn) = self.cache.state_redis_connection() else {
+            tracing::warn!(
+                claim_count = claims.len(),
+                "state redis unavailable during post-commit billing ACK; leases will expire naturally"
+            );
+            return 0;
+        };
+        let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
+        let ack_script = ack_key_usage_script();
+        let mut acked = 0usize;
+        for (key_id, lease_gen) in claims {
+            if self.cache.is_state_redis_circuit_open() {
+                tracing::warn!(
+                    key_id = %key_id,
+                    "state redis circuit open during post-commit billing ACK; lease left for expiry recovery"
+                );
+                break;
+            }
+            let inflight_key = self
+                .cache
+                .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, key_id));
+            let res: Option<i32> = self
+                .cache
+                .state_redis_op(async {
+                    ack_script
+                        .key(&inflight_key)
+                        .key(&zset_key)
+                        .arg(key_id)
+                        .arg(lease_gen)
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await;
+            match res {
+                Some(v) if v > 0 => acked += 1,
+                Some(_) => {
+                    tracing::debug!(
+                        key_id = %key_id,
+                        "post-commit billing ACK skipped due to superseded or missing lease generation"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        key_id = %key_id,
+                        "post-commit billing ACK failed transiently against state redis"
+                    );
+                }
+            }
+        }
+        acked
+    }
+
+    /// Reclaim unacknowledged Redis `inflight` deltas back into live `delta` + `dirty` on DB failure,
+    /// guarded by `_lease_gen` (`RECLAIM_KEY_USAGE_LUA`). Queues `(key_id, Some(lease_gen))` for
+    /// next-pass recovery if Redis itself is transiently unreachable.
+    pub async fn reclaim_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
+        if claims.is_empty() {
+            return 0;
+        }
+        {
+            let mut guard = self.pending_recover_keys.lock();
+            for (key_id, lease_gen) in claims {
+                guard.insert(key_id.clone(), Some(lease_gen.clone()));
+            }
+        }
+        let items: Vec<(String, Option<String>)> = claims
+            .iter()
+            .map(|(k, g)| (k.clone(), Some(g.clone())))
+            .collect();
+        self.reclaim_redis_inflight_items(&items, 0).await
+    }
+
+    /// Compatibility helper: pop and immediately ACK dirty billing deltas.
+    /// Production write-behind flusher uses [`claim_dirty_billing_entries`] + post-commit [`ack_claimed_billing_entries`].
+    pub async fn pop_dirty_billing_entries(
+        &self,
+        batch_size: usize,
+    ) -> (Vec<AccumulatedBillingDelta>, usize) {
+        let batch = self.claim_dirty_billing_entries(batch_size).await;
+        if !batch.redis_claims.is_empty() {
+            let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
+        }
+        (batch.entries, batch.reclaimed)
     }
 
     async fn readd_dirty_entries(&self, entries: &[AccumulatedBillingDelta]) {
@@ -1622,27 +1799,31 @@ impl GatewayAuthStore {
     }
 
     /// Flush up to `batch_size` dirty billing deltas to PG18 (sorted `UNNEST`).
-    /// On DB failure, re-adds all entries additively so zero billing deltas are ever lost.
+    /// Follows F05 post-commit lease-generation ACK: Redis `inflight` hashes stay intact until PG18
+    /// commits; on DB failure, reclaims claimed Redis keys (by `lease_gen`) and re-adds local entries.
     pub async fn flush_pending_billing(
         &self,
         batch_size: usize,
     ) -> Result<BillingFlushReport, StoreError> {
-        let (entries, reclaimed) = self.pop_dirty_billing_entries(batch_size).await;
-        if entries.is_empty() {
+        let batch = self.claim_dirty_billing_entries(batch_size).await;
+        if batch.entries.is_empty() {
             return Ok(BillingFlushReport {
                 flushed: 0,
                 failed: 0,
-                reclaimed,
+                reclaimed: batch.reclaimed,
             });
         }
         let now_ms = current_time_ms();
         let now_iso_str = ms_to_iso(now_ms);
         match self
-            .apply_billing_batch_to_db(&entries, now_ms, &now_iso_str, false)
+            .apply_billing_batch_to_db(&batch.entries, now_ms, &now_iso_str, false)
             .await
         {
             Ok(updated_rows) => {
-                for entry in &entries {
+                if !batch.redis_claims.is_empty() {
+                    let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
+                }
+                for entry in &batch.entries {
                     self.subtract_local_overlay(entry);
                 }
                 let mut exhausted_cache_keys = Vec::new();
@@ -1689,13 +1870,20 @@ impl GatewayAuthStore {
                         .await;
                 }
                 Ok(BillingFlushReport {
-                    flushed: entries.len(),
+                    flushed: batch.entries.len(),
                     failed: 0,
-                    reclaimed,
+                    reclaimed: batch.reclaimed,
                 })
             }
             Err(err) => {
-                self.readd_dirty_entries(&entries).await;
+                if !batch.redis_claims.is_empty() {
+                    let _ = self
+                        .reclaim_claimed_billing_entries(&batch.redis_claims)
+                        .await;
+                }
+                if !batch.local_entries.is_empty() {
+                    self.readd_dirty_entries(&batch.local_entries).await;
+                }
                 Err(err)
             }
         }
