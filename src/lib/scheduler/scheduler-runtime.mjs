@@ -226,6 +226,9 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
 export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
+// syncConfig 失败（超时等）后的自愈重试间隔：10s 起翻倍，封顶 60s，避免调度器持续不可用时每个遥测 tick 都整包重建快照。
+const CONFIG_SYNC_RETRY_MIN_MS = 10_000
+const CONFIG_SYNC_RETRY_MAX_MS = 60_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
@@ -986,6 +989,57 @@ export function buildGeminiModelGroupQuotas(account, now = Date.now(), { models 
     }
   }
   return out
+}
+
+/**
+ * Extract the earliest future quota reset timestamp (ms) from a Gemini environment
+ * so auto weight tier calculation aligns with `settings/pool` (`reset_priority`) SSOT.
+ */
+export function resolveGeminiAutoResetAtMs(env, now = Date.now()) {
+  if (!env || typeof env !== 'object') return null
+  let earliest = null
+  const consider = (raw) => {
+    const ms = typeof raw === 'string' && raw ? Date.parse(raw) : Number(raw)
+    if (Number.isFinite(ms) && ms > now) {
+      earliest = earliest == null ? Math.floor(ms) : Math.min(earliest, Math.floor(ms))
+    }
+  }
+  const quotas = buildGeminiModelGroupQuotas(env.account, now, { models: env.models || [] })
+  for (const entry of Object.values(quotas)) {
+    if (entry && entry.reset_at_ms != null) consider(entry.reset_at_ms)
+  }
+  consider(env?.account?.quota?.reset_at)
+  consider(env?.quota_reset_at)
+  consider(env?.reset_7d)
+  consider(env?.reset_at)
+  return earliest
+}
+
+/**
+ * Resolve Gemini node schedule level using the shared `resolveCredentialScheduleLevel` SSOT:
+ * - Explicit manual lock (`pref.schedule_level` or `env.schedule_level` in manual mode) -> `manual` (1..10).
+ * - Unset / `auto` -> `auto` (1..7 driven by `routing.pool.reset_priority` & earliest quota reset).
+ */
+export function resolveGeminiNodeScheduleLevel({
+  env = null,
+  pref = null,
+  now = Date.now(),
+  resetPriority = true,
+} = {}) {
+  const manualLevel =
+    pref?.schedule_level != null
+      ? pref.schedule_level
+      : env?.schedule_level_mode === 'manual' && env?.schedule_level != null
+        ? env.schedule_level
+        : env?.schedule_level_mode == null && env?.schedule_level != null
+          ? env.schedule_level
+          : null
+  return resolveCredentialScheduleLevel({
+    manualLevel,
+    resetAt: resolveGeminiAutoResetAtMs(env, now),
+    now,
+    resetPriority,
+  })
 }
 
 function buildAccountLookup(accountQuota) {
@@ -1868,6 +1922,9 @@ export class SchedulerRuntime {
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
   #lastGeminiMembersById = null
+  #configSyncDirty = false
+  #configSyncRetryAt = 0
+  #configSyncRetryDelayMs = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -3155,7 +3212,10 @@ export class SchedulerRuntime {
       const owner = normalizeOwnerId(env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)) || PLATFORM_OWNER_SENTINEL
       const maxConc = clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
       const maxSessions = clampInt(env?.max_sessions ?? pref?.max_sessions, 1, 256, defaultGeminiSessions)
-      const weightTier = clampInt(pref?.schedule_level ?? env?.schedule_level, 1, 10, 5)
+      const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now: nowMs, resetPriority })
+      if (schedInfo.mode === 'auto') {
+        autoTierParts.push(`${node_key}:${schedInfo.level}`)
+      }
       const subWeight = clampInt(pref?.weight ?? env?.weight, 1, 100, DEFAULT_GEMINI_WEIGHT)
       const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
 
@@ -3167,16 +3227,16 @@ export class SchedulerRuntime {
         protocol: 'google',
         owner_id: owner,
         plan_tier: env?.plan_tier || env?.tier || null,
-        weight_tier_mode: 'manual',
-        weight_tier: weightTier,
-        auto_weight_tier: null,
+        weight_tier_mode: schedInfo.mode === 'auto' ? 'auto7d_reset' : 'manual',
+        weight_tier: clampInt(schedInfo.level, 1, 10, schedInfo.mode === 'auto' ? 1 : 5),
+        auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
         sub_weight: subWeight,
         supported_models: [],
         capacity: {
           max_concurrency: maxConc,
           max_sessions: maxSessions,
-          max_primary_sessions: null,
-          max_subagents_per_session: null,
+          max_primary_sessions: defaultPrimarySessions,
+          max_subagents_per_session: defaultSubagents,
           max_rpm: null,
         },
         enabled,
@@ -3361,7 +3421,12 @@ export class SchedulerRuntime {
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
     const stickyRouting = routing.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
     const virtualSessionStickyEnabled = stickyRouting.enabled !== false
-    const virtualSessionStickyTtl = clampInt(stickyRouting.ttl_seconds, 60, 604_800, 86_400)
+    const virtualSessionStickyTtl = clampInt(
+      stickyRouting.session_ttl_seconds ?? stickyRouting.ttl_seconds,
+      60,
+      604_800,
+      86_400,
+    )
     const virtualMachineStickyEnabled =
       stickyRouting.machine_enabled !== undefined ? Boolean(stickyRouting.machine_enabled) : virtualSessionStickyEnabled
     const virtualMachineStickyTtl = clampInt(
@@ -3388,11 +3453,42 @@ export class SchedulerRuntime {
       : virtualSessionBusyWaitMs > 0
         ? 'wait_then_spill'
         : 'spill_immediately'
-    const geminiVirtualStrategy = normalizeGeminiPoolStrategy(geminiRouting.pool.strategy, 'balanced')
-    const geminiVirtualQueueWaitMs = clampInt(geminiRouting.pool.queue_timeout_ms, 0, 600_000, virtualQueueWaitMs)
-    const geminiVirtualQueueMax = clampInt(geminiRouting.pool.max_queue, 1, 999, virtualQueueMax)
-    const geminiStickyTtlSeconds = clampInt(geminiRouting.sticky.ttl_seconds, 0, 604_800, 1_800)
-    const geminiSessionStickyEnabled = Boolean(geminiRouting.sticky.enabled && geminiStickyTtlSeconds > 0)
+    // Gemini virtual pool inherits `settings/pool` + `settings/sticky` as SSOT;
+    // explicit non-null fields under `routing.gemini.{pool,sticky}` remain optional overrides.
+    const rawGeminiPool = routing.gemini?.pool && typeof routing.gemini.pool === 'object' ? routing.gemini.pool : {}
+    const rawGeminiSticky =
+      routing.gemini?.sticky && typeof routing.gemini.sticky === 'object' ? routing.gemini.sticky : {}
+    const hasExplicitGeminiStrategy =
+      typeof rawGeminiPool.strategy === 'string' && rawGeminiPool.strategy.trim().length > 0
+    const geminiVirtualStrategy = hasExplicitGeminiStrategy
+      ? normalizeGeminiPoolStrategy(rawGeminiPool.strategy, virtualStrategy)
+      : virtualStrategy
+    const hasExplicitGeminiQueueWait =
+      rawGeminiPool.queue_timeout_ms != null && Number.isFinite(Number(rawGeminiPool.queue_timeout_ms))
+    const geminiVirtualQueueWaitMs = hasExplicitGeminiQueueWait
+      ? clampInt(rawGeminiPool.queue_timeout_ms, 0, 600_000, virtualQueueWaitMs)
+      : virtualQueueWaitMs
+    const hasExplicitGeminiQueueMax =
+      rawGeminiPool.max_queue != null && Number.isFinite(Number(rawGeminiPool.max_queue))
+    const geminiVirtualQueueMax = hasExplicitGeminiQueueMax
+      ? clampInt(rawGeminiPool.max_queue, 1, 999, virtualQueueMax)
+      : virtualQueueMax
+    const hasExplicitGeminiStickyTtl =
+      rawGeminiSticky.ttl_seconds != null && Number.isFinite(Number(rawGeminiSticky.ttl_seconds))
+    const geminiStickyTtlSeconds = hasExplicitGeminiStickyTtl
+      ? clampInt(rawGeminiSticky.ttl_seconds, 0, 604_800, virtualSessionStickyTtl)
+      : virtualSessionStickyTtl
+    const geminiSessionStickyEnabled =
+      rawGeminiSticky.enabled !== undefined
+        ? Boolean(rawGeminiSticky.enabled && geminiStickyTtlSeconds > 0)
+        : Boolean(virtualSessionStickyEnabled && geminiStickyTtlSeconds > 0)
+    const geminiMachineStickyEnabled =
+      rawGeminiSticky.machine_enabled !== undefined
+        ? Boolean(rawGeminiSticky.machine_enabled)
+        : virtualMachineStickyEnabled
+    const geminiIdleFirstWindowSeconds = hasVirtualIdleFirstWindow
+      ? clampInt(rawVirtualIdleFirstWindow, 0, 86_400, 300)
+      : 0
     const makeVirtualPool = (id, name, providerScope, promptMode, members, overrides = null) => {
       const mainPool = mainPoolForProviderScope(providerScope)
       return {
@@ -3453,10 +3549,10 @@ export class SchedulerRuntime {
         intra_tier_strategy: geminiVirtualStrategy,
         queue_wait_ms: geminiVirtualQueueWaitMs,
         queue_max: geminiVirtualQueueMax,
-        machine_sticky_enabled: false,
+        machine_sticky_enabled: geminiMachineStickyEnabled,
         session_sticky_enabled: geminiSessionStickyEnabled,
-        session_ttl_seconds: geminiStickyTtlSeconds > 0 ? geminiStickyTtlSeconds : 1_800,
-        unbound_idle_first_window_seconds: 0,
+        session_ttl_seconds: geminiStickyTtlSeconds > 0 ? geminiStickyTtlSeconds : virtualSessionStickyTtl,
+        unbound_idle_first_window_seconds: geminiIdleFirstWindowSeconds,
       }),
       makeVirtualPool(VIRTUAL_POOL_IDS.api, 'Virtual Legacy API', 'api', 'inherit_global', apiMembers, {
         unbound_idle_first_window_seconds: 0,
@@ -4158,6 +4254,9 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#configSyncDirty = false
+          this.#configSyncRetryAt = 0
+          this.#configSyncRetryDelayMs = 0
           this.#lastPushedTelemetryByKey.clear()
           this.#lastFullTelemetryPushAt = 0
         }
@@ -4171,6 +4270,13 @@ export class SchedulerRuntime {
     let promise
     promise = run()
       .catch((err) => {
+        // buildConfigSnapshot 已提前更新 #lastSnapshot / 成员 / auto-tier 签名，各漂移检测会误以为已同步；
+        // 这里记下“未提交”，由遥测 tick 退避重试（#3573）。
+        this.#configSyncDirty = true
+        this.#configSyncRetryDelayMs = this.#configSyncRetryDelayMs
+          ? Math.min(CONFIG_SYNC_RETRY_MAX_MS, this.#configSyncRetryDelayMs * 2)
+          : CONFIG_SYNC_RETRY_MIN_MS
+        this.#configSyncRetryAt = Date.now() + this.#configSyncRetryDelayMs
         this.#onError?.(err, { phase: 'sync_config', reason })
         throw err
       })
@@ -4283,6 +4389,17 @@ export class SchedulerRuntime {
         parts.push(`${nodeKey}:${schedInfo.level}`)
       }
     }
+    const geminiEnvs = this.#loadGeminiEnvs({ now })
+    const geminiPrefs = this.#geminiSlotPrefs?.all?.() || this.#geminiSlotPrefs?.getAll?.() || {}
+    for (const env of geminiEnvs) {
+      const nodeId = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
+      if (!nodeId) continue
+      const pref = geminiPrefs?.[nodeId] || null
+      const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now, resetPriority })
+      if (schedInfo.mode === 'auto') {
+        parts.push(`${formatNodeKey('gemini_env', nodeId)}:${schedInfo.level}`)
+      }
+    }
     return `${resetPriority ? '1' : '0'}|${parts.join(',')}`
   }
 
@@ -4306,6 +4423,9 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ now, snapshot })
+      if (this.#configSyncDirty && !this.isStandby && !this.#syncInFlight && now >= this.#configSyncRetryAt) {
+        await this.syncConfigNow('config_sync_retry').catch(() => {})
+      }
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {

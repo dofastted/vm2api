@@ -1,8 +1,9 @@
-import test from 'node:test'
+import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   DEFAULT_TIER_POLICIES,
   accountTierKey,
@@ -10,12 +11,42 @@ import {
   normalizeTiers,
   resolveTierKey,
   resolveTierPolicy,
+  syncTierConcurrencyIfInherited,
 } from '../../src/lib/pool/quota-tiers.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
+import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
+import { resolveSlotTier } from '../../src/lib/pool/slot-model-gate.mjs'
+import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+
+let pg = null
+const tmpDirs = []
+const quotas = []
+
+before(async () => {
+  pg = await openTestDatabase({ prefix: 'quota_tiers', global: true })
+})
+
+after(async () => {
+  for (const q of quotas) {
+    await q.close().catch(() => {})
+  }
+  for (const dir of tmpDirs) {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  await pg?.close()
+})
 
 function tmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tiers-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tiers-'))
+  tmpDirs.push(dir)
+  return dir
+}
+
+function makeQuota(opts) {
+  const q = new AccountQuota(opts)
+  quotas.push(q)
+  return q
 }
 
 test('normalizeTiers fills product defaults', () => {
@@ -142,7 +173,7 @@ test('buildRouting exposes normalized batch_group config to the panel', async ()
 })
 
 test('canAccept uses per-tier 5h and weekly lines', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: {
       quota: { block_on_5h: true, block_on_7d: true, gate_overshoot: 0 },
@@ -171,7 +202,7 @@ test('canAccept uses per-tier 5h and weekly lines', () => {
 })
 
 test('reloadConfig picks up saved weekly line without process restart shape', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = makeQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'p' })
   q.setAccountTier('p', 'pro')
   // Pro default 7d line 0.80 + default 0.05 overshoot.
@@ -185,7 +216,7 @@ test('reloadConfig picks up saved weekly line without process restart shape', ()
 })
 
 test('applyTierConcurrency writes only the matching tier', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: { concurrency: { default_max_per_account: 20 } },
     accounts: [
@@ -205,7 +236,7 @@ test('applyTierConcurrency writes only the matching tier', () => {
 })
 
 test('applyTierRpm writes only the matching tier and skips override', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: {},
     accounts: [
@@ -240,7 +271,7 @@ test('resolveTierPolicy reads live config', () => {
 })
 
 test('saving Pro 5h=80% lands on policyFor limit_5h', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: {
       quota: { block_on_5h: true, block_on_7d: true, gate_overshoot: 0 },
@@ -257,7 +288,7 @@ test('saving Pro 5h=80% lands on policyFor limit_5h', () => {
 })
 
 test('Pro 95% runs one call at a time from 90% and blocks at line + overshoot', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: {
       quota: { block_on_5h: true, block_on_7d: true },
@@ -289,7 +320,7 @@ test('Pro 95% runs one call at a time from 90% and blocks at line + overshoot', 
 })
 
 test('reloadConfig applies conc and rpm without rewriting account rows', () => {
-  const q = new AccountQuota({
+  const q = makeQuota({
     dataDir: tmpDir(),
     config: {
       quota: { block_on_5h: true, block_on_7d: true },
@@ -309,7 +340,7 @@ test('reloadConfig applies conc and rpm without rewriting account rows', () => {
 })
 
 test('manual conc and rpm pins ignore live tier', () => {
-  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  const q = makeQuota({ dataDir: tmpDir(), config: {} })
   q.ensure({ account_id: 'pin' })
   q.setMaxConcurrency('pin', 1, { override: true })
   q.setMaxRpm('pin', 2, { override: true })
@@ -319,4 +350,282 @@ test('manual conc and rpm pins ignore live tier', () => {
   })
   assert.equal(q.limitFor(q.repo.get('pin')), 1)
   assert.equal(q.rpmLimitFor(q.repo.get('pin')), 2)
+})
+
+test('syncTierConcurrencyIfInherited syncs both inherited concurrency and RPM while respecting individual pins (#2801)', () => {
+  const concCalls = []
+  const rpmCalls = []
+  const routingConfig = {
+    tiers: {
+      pro: { max_concurrency: 2, max_rpm: 15 },
+      max: { max_concurrency: 10, max_rpm: 60 },
+    },
+  }
+
+  const changedBoth = syncTierConcurrencyIfInherited({
+    vm: { id: 'vm-max', policy: { maxConcurrency: 2, concurrencyOverride: false, maxRpm: 15, rpmOverride: false } },
+    vmId: 'vm-max',
+    tier: 'max',
+    routingConfig,
+    applyVmConcurrency: (id, v, opts) => concCalls.push([id, v, opts]),
+    applyVmRpm: (id, v, opts) => rpmCalls.push([id, v, opts]),
+  })
+  assert.equal(changedBoth, true)
+  assert.deepEqual(concCalls, [['vm-max', 10, { override: false }]])
+  assert.deepEqual(rpmCalls, [['vm-max', 60, { override: false }]])
+
+  // When concurrency is pinned by hand (`concurrencyOverride: true`) and RPM is inherited, only RPM updates.
+  concCalls.length = 0
+  rpmCalls.length = 0
+  const changedRpmOnly = syncTierConcurrencyIfInherited({
+    vm: { id: 'vm-pin-conc', policy: { maxConcurrency: 4, concurrencyOverride: true, maxRpm: 15, rpmOverride: false } },
+    vmId: 'vm-pin-conc',
+    tier: 'max',
+    routingConfig,
+    applyVmConcurrency: (id, v, opts) => concCalls.push([id, v, opts]),
+    applyVmRpm: (id, v, opts) => rpmCalls.push([id, v, opts]),
+  })
+  assert.equal(changedRpmOnly, true)
+  assert.deepEqual(concCalls, [])
+  assert.deepEqual(rpmCalls, [['vm-pin-conc', 60, { override: false }]])
+
+  // When RPM is pinned by hand (`rpmOverride: true`) and concurrency is inherited, only concurrency updates.
+  concCalls.length = 0
+  rpmCalls.length = 0
+  const changedConcOnly = syncTierConcurrencyIfInherited({
+    vm: { id: 'vm-pin-rpm', policy: { maxConcurrency: 2, concurrencyOverride: false, maxRpm: 7, rpmOverride: true } },
+    vmId: 'vm-pin-rpm',
+    tier: 'max',
+    routingConfig,
+    applyVmConcurrency: (id, v, opts) => concCalls.push([id, v, opts]),
+    applyVmRpm: (id, v, opts) => rpmCalls.push([id, v, opts]),
+  })
+  assert.equal(changedConcOnly, true)
+  assert.deepEqual(concCalls, [['vm-pin-rpm', 10, { override: false }]])
+  assert.deepEqual(rpmCalls, [])
+
+  // Already matching values produce zero writes.
+  concCalls.length = 0
+  rpmCalls.length = 0
+  const unchanged = syncTierConcurrencyIfInherited({
+    vm: { id: 'vm-match', policy: { maxConcurrency: 10, concurrencyOverride: false, maxRpm: 60, rpmOverride: false } },
+    vmId: 'vm-match',
+    tier: 'max',
+    routingConfig,
+    applyVmConcurrency: (id, v, opts) => concCalls.push([id, v, opts]),
+    applyVmRpm: (id, v, opts) => rpmCalls.push([id, v, opts]),
+  })
+  assert.equal(unchanged, false)
+  assert.deepEqual(concCalls, [])
+  assert.deepEqual(rpmCalls, [])
+})
+
+test('routing tier concurrency/RPM push and inheritVmScheduling follow the scheduler tier: unconfirmed pro/default stays Pro until a probe confirms Max (#2801)', (t) => {
+  const root = tmpDir()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = {
+    tiers: normalizeTiers({
+      pro: { max_concurrency: 2, max_rpm: 12 },
+      max: { max_concurrency: 10, max_rpm: 60 },
+    }),
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+
+  const writeSlot = (
+    id,
+    claude,
+    policy = { maxConcurrency: 5, concurrencyOverride: false, maxRpm: 0, rpmOverride: false },
+  ) => {
+    const dir = path.join(root, 'vms')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(
+      path.join(dir, `${id}.json`),
+      JSON.stringify({
+        id,
+        name: id,
+        status: 'running',
+        claude: { has_access: true, has_refresh: true, ...claude },
+        policy,
+      }),
+    )
+  }
+
+  // Slot A: unconfirmed `pro / default` in vm.json; passive Fable 7d_oi headers look like Max, but the scheduler
+  // (`resolveSlotTier`) vetoes that with the explicit Pro classification, so limits must stay Pro.
+  writeSlot('vm-a', {
+    account_uuid: 'acc-a',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+    rate_limit_tier: 'default_claude_max_5x',
+  })
+  // Slot B: unconfirmed `pro / default` in vm.json with `usage_has_fable: true` in accountQuota: same veto.
+  writeSlot('vm-b', {
+    account_uuid: 'acc-b',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+  })
+  // Slot D: stale Max evidence on the account row (`max / usage`, e.g. left over from an earlier credential) while
+  // vm.json explicitly says `pro / default`. This is exactly what the scheduler's Pro veto exists for.
+  writeSlot('vm-d', {
+    account_uuid: 'acc-d',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+  })
+  // Slot N: no credential and no stored tier. It keeps the account-derived `default` tier policy (RPM 0), not Pro.
+  writeSlot('vm-n', { account_uuid: 'acc-n', has_access: false, has_refresh: false })
+  // Slot F: vm.json still says `pro / default`, but the account row already carries a verified `max / profile`
+  // (the probe updated the account before vm.json was rewritten): the scheduler already treats it as Max.
+  writeSlot('vm-f', {
+    account_uuid: 'acc-f',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+  })
+  // Slot E: no stored tier at all. The scheduler is fed `listVms` summaries, and `summarizeVm` fills in
+  // `account_tier: 'pro'` for a slot with a token, which `resolveSlotTier` treats as an explicit Pro: Fable
+  // usage evidence alone does not lift it, so inherited limits stay Pro there as well.
+  writeSlot('vm-e', { account_uuid: 'acc-e' })
+  // Slot M: confirmed Max (`max / profile`).
+  writeSlot('vm-m', {
+    account_uuid: 'acc-m',
+    account_tier: 'max',
+    account_tier_source: 'profile',
+    rate_limit_tier: 'default_claude_max_5x',
+  })
+  // Slot P: verified Pro (`default_claude_ai` rate metadata vetoes unverified Fable headers).
+  writeSlot('vm-p', {
+    account_uuid: 'acc-p',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+    rate_limit_tier: 'default_claude_ai',
+  })
+
+  const accounts = new Map([
+    [
+      'acc-a',
+      {
+        account_id: 'acc-a',
+        unified: {
+          headers: {
+            '7d_oi': { utilization: 0.15, status: 'allowed', reset: '2026-12-14T00:00:00.000Z' },
+          },
+        },
+      },
+    ],
+    [
+      'acc-b',
+      {
+        account_id: 'acc-b',
+        unified: { usage_has_fable: true },
+      },
+    ],
+    ['acc-m', { account_id: 'acc-m', unified: {} }],
+    ['acc-n', { account_id: 'acc-n', unified: {} }],
+    [
+      'acc-d',
+      { account_id: 'acc-d', unified: { account_tier: 'max', account_tier_source: 'usage', usage_has_fable: true } },
+    ],
+    [
+      'acc-f',
+      { account_id: 'acc-f', unified: { account_tier: 'max', account_tier_source: 'profile', usage_has_fable: true } },
+    ],
+    [
+      'acc-e',
+      {
+        account_id: 'acc-e',
+        unified: {
+          usage_has_fable: true,
+          headers: { '7d_oi': { utilization: 0.1, status: 'allowed', reset: '2026-12-14T00:00:00.000Z' } },
+        },
+      },
+    ],
+    [
+      'acc-p',
+      {
+        account_id: 'acc-p',
+        unified: {
+          headers: {
+            '7d_oi': { utilization: 0.15, status: 'allowed', reset: '2026-12-14T00:00:00.000Z' },
+          },
+        },
+      },
+    ],
+  ])
+
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    accountQuota: {
+      repo: { get: (id) => accounts.get(id) || null },
+      setMaxConcurrency() {},
+      setMaxConcurrencyForVm() {},
+      setMaxRpm() {},
+      setMaxRpmForVm() {},
+      applyTierConcurrency() {},
+      applyTierRpm() {},
+    },
+  })
+
+  const concApplied = runtime.applyRoutingTierConcurrency(routingConfig.tiers)
+  // vm-n starts at concurrency 5 and the default tier says 2, so it is rewritten.
+  assert.deepEqual(concApplied, { default: 1, pro: 5, max: 2, skipped: 0 })
+  const rpmApplied = runtime.applyRoutingTierRpm(routingConfig.tiers)
+  // vm-n is `default` tier whose RPM policy is 0, the same as its starting value, so it is not rewritten.
+  assert.deepEqual(rpmApplied, { default: 0, pro: 5, max: 2, skipped: 0 })
+
+  const readPolicy = (id) => JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8')).policy
+  for (const id of ['vm-a', 'vm-b', 'vm-p', 'vm-e', 'vm-d']) {
+    assert.equal(readPolicy(id).maxConcurrency, 2, `${id} unconfirmed/Pro keeps Pro concurrency`)
+    assert.equal(readPolicy(id).maxRpm, 12, `${id} unconfirmed/Pro keeps Pro RPM`)
+  }
+  assert.equal(readPolicy('vm-n').maxConcurrency, 2, 'no credential: default tier concurrency, not Pro and not Max')
+  assert.equal(readPolicy('vm-n').maxRpm, 0, 'no credential: default tier RPM')
+  for (const id of ['vm-m', 'vm-f']) {
+    assert.equal(readPolicy(id).maxConcurrency, 10, `${id} is Max for the scheduler, so Max concurrency`)
+    assert.equal(readPolicy(id).maxRpm, 60, `${id} is Max for the scheduler, so Max RPM`)
+  }
+
+  // Same tier as the scheduler computes from the same `listVms` summaries it is fed (server.mjs getVms).
+  const tiers = {}
+  for (const vm of listVms(root)) {
+    if (vm.id === 'vm-n') continue
+    const acc = accounts.get(vm.claude?.account_uuid || vm.account_uuid)
+    tiers[vm.id] = resolveSlotTier(vm, acc)
+    assert.equal(runtime.vmTierKey(vm), tiers[vm.id], vm.id)
+  }
+  // The one deliberate difference: a slot with no credential and no tier is not a schedulable Claude node, so it
+  // keeps dev's account-derived `default` tier policy here instead of the scheduler's blanket `pro`.
+  const vmN = listVms(root).find((vm) => vm.id === 'vm-n')
+  assert.equal(resolveSlotTier(vmN, accounts.get('acc-n')), 'pro')
+  assert.equal(runtime.vmTierKey(vmN), 'default')
+  assert.deepEqual(tiers, {
+    'vm-a': 'pro',
+    'vm-b': 'pro',
+    'vm-p': 'pro',
+    'vm-e': 'pro',
+    'vm-d': 'pro',
+    'vm-m': 'max',
+    'vm-f': 'max',
+  })
+
+  // Once a probe confirms Max (`max / usage` persisted), the next push moves vm-a to Max.
+  const vmAFile = path.join(root, 'vms', 'vm-a.json')
+  const vmA = JSON.parse(fs.readFileSync(vmAFile, 'utf8'))
+  vmA.claude.account_tier = 'max'
+  vmA.claude.account_tier_source = 'usage'
+  fs.writeFileSync(vmAFile, JSON.stringify(vmA))
+  runtime.applyRoutingTierConcurrency(routingConfig.tiers)
+  runtime.applyRoutingTierRpm(routingConfig.tiers)
+  assert.equal(readPolicy('vm-a').maxConcurrency, 10)
+  assert.equal(readPolicy('vm-a').maxRpm, 60)
+
+  // Pin vm-a manually to 3 concurrency / 7 rpm, then drop pin via inheritVmScheduling -> back to Max (10 / 60).
+  runtime.applyVmConcurrency('vm-a', 3, { override: true })
+  runtime.applyVmRpm('vm-a', 7, { override: true })
+  assert.equal(readPolicy('vm-a').maxConcurrency, 3)
+  assert.equal(readPolicy('vm-a').maxRpm, 7)
+  runtime.inheritVmScheduling('vm-a', { concurrency: true, rpm: true })
+  assert.equal(readPolicy('vm-a').maxConcurrency, 10)
+  assert.equal(readPolicy('vm-a').maxRpm, 60)
 })

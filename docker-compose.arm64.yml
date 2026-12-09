@@ -7,6 +7,9 @@ services:
   redis:
     platform: linux/arm64
 
+  redis-state:
+    platform: linux/arm64
+
   vm2api:
     image: ${VM2API_ARM64_IMAGE:-vm2api-arm64-control:local}
     platform: linux/arm64

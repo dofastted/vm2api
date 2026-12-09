@@ -153,29 +153,46 @@ function quotaPrefixDigest(body, count) {
   return hash.digest('hex')
 }
 
+// A miss watermark is just the dispatch time of the newest verified request that did not show a large
+// cache read. It lives outside the evidence LRU so a flood of misses cannot push usable warm evidence
+// out of it. No expiry is needed: a watermark only rejects requests dispatched no later than itself, and
+// those are already past the five-minute lifetime (and rejected by the ttl check) once it would expire.
+const MAX_MISS_WATERMARKS = 4096
+
 export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
+  #misses = new Map()
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
     const key = JSON.stringify([request.readScope, accountId])
     const previous = this.#reads.get(key, now).value
     if (previous && previous.startedAt > request.startedAt) return
+    // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
+    const missedAt = this.#misses.get(key)
+    if (missedAt !== undefined && missedAt >= request.startedAt) return
     const read = Number(usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? 0)
     const uncached =
       Number(usage?.input_tokens) + Number(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? 0)
     const count = (request.body.messages?.length || 0) - 1
     // Expire from dispatch using the shortest Anthropic cache lifetime.
     const ttl = request.startedAt + 5 * 60_000 - now
+    if (ttl <= 0) {
+      this.#reads.delete(key)
+      return
+    }
     if (
-      ttl <= 0 ||
       count < 1 ||
       !Number.isFinite(uncached) ||
       uncached < 0 ||
       !Number.isFinite(read) ||
       read < largeColdThresholdOf(quota)
     ) {
+      // Keep the newest miss's dispatch time so an older in-flight hit cannot restore stale evidence.
       this.#reads.delete(key)
+      this.#misses.delete(key)
+      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
+      this.#misses.set(key, request.startedAt)
       return
     }
     // Count the previous final message (often a tool result) again on the next

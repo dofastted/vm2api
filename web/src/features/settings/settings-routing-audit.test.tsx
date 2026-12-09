@@ -16,6 +16,7 @@ import { RedactionPane } from './redaction-pane'
 import {
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
   FAILOVER_DEFAULTS,
+  POOL_DEFAULTS,
   REDACTION_RULE_LIMIT,
   REDACTION_WORD_LIMIT,
   buildRoutingSavePayload,
@@ -1190,6 +1191,76 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(openaiHtml).toContain('OpenAI 主池调度策略')
     expect(openaiHtml).toContain('跟随全局')
     expect(openaiHtml).toContain('缓存优先')
+  })
+
+  it('tracks and normalizes pool.unbound_idle_first_window_seconds (0..86400 or null default)', () => {
+    const server = {
+      pool: { strategy: 'cache_first', reset_priority: true },
+    }
+    const draftZero = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 0,
+      },
+    }
+    expect(computePendingCards(draftZero, server).pool.strategy).toBe(true)
+    const { body } = buildRoutingSavePayload(draftZero, server)
+    expect(
+      (body.pool as Record<string, unknown>).unbound_idle_first_window_seconds
+    ).toBe(0)
+
+    // The effective runtime default is 300s (Claude / mixed pools); a draft equal to it is not a change,
+    // and the old 3600 is now an explicit override.
+    const draftDefault = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 300,
+      },
+    }
+    expect(computePendingCards(draftDefault, server).pool.strategy).toBe(false)
+    const draftLegacyDefault = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 3600,
+      },
+    }
+    expect(computePendingCards(draftLegacyDefault, server).pool.strategy).toBe(
+      true
+    )
+    expect(POOL_DEFAULTS.unbound_idle_first_window_seconds).toBe(300)
+
+    // Out-of-range values are clamped to 0..86400 before they reach the API.
+    const clamped = buildRoutingSavePayload(
+      {
+        pool: {
+          strategy: 'cache_first',
+          reset_priority: true,
+          unbound_idle_first_window_seconds: 999999,
+        },
+      },
+      server
+    ).body
+    expect(
+      (clamped.pool as Record<string, unknown>)
+        .unbound_idle_first_window_seconds
+    ).toBe(86400)
+    const clampedLow = buildRoutingSavePayload(
+      {
+        pool: {
+          strategy: 'cache_first',
+          reset_priority: true,
+          unbound_idle_first_window_seconds: -5,
+        },
+      },
+      server
+    ).body
+    expect(
+      (clampedLow.pool as Record<string, unknown>)
+        .unbound_idle_first_window_seconds
+    ).toBe(0)
   })
 
   it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {

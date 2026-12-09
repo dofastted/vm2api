@@ -65,3 +65,44 @@ test('loadConfig keeps bind host separate from public base_url', () => {
     }
   }
 })
+
+test('embedded mode uses KIN_GATEWAY_LISTEN_PORT for public base_url instead of internal PORT', () => {
+  const embeddedEnv = {
+    KIN_GATEWAY_EMBEDDED: '1',
+    KIN_GATEWAY_LISTEN_PORT: '8787',
+    HOST: '127.0.0.1',
+    PORT: '8788',
+    PUBLIC_HOST: 'gateway.example',
+    PUBLIC_SCHEME: 'http',
+  }
+  assert.equal(resolvePublicBaseUrl(embeddedEnv), 'http://gateway.example:8787')
+
+  const saved = {
+    VM2API_API_KEY: process.env.VM2API_API_KEY,
+    KIN_GATEWAY_EMBEDDED: process.env.KIN_GATEWAY_EMBEDDED,
+    KIN_GATEWAY_LISTEN_PORT: process.env.KIN_GATEWAY_LISTEN_PORT,
+    HOST: process.env.HOST,
+    PORT: process.env.PORT,
+    PUBLIC_HOST: process.env.PUBLIC_HOST,
+    PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
+    PUBLIC_SCHEME: process.env.PUBLIC_SCHEME,
+  }
+  try {
+    process.env.VM2API_API_KEY = 'unit-test-embedded-public-url-key'
+    process.env.KIN_GATEWAY_EMBEDDED = '1'
+    process.env.KIN_GATEWAY_LISTEN_PORT = '8787'
+    process.env.HOST = '127.0.0.1'
+    process.env.PORT = '8788'
+    process.env.PUBLIC_HOST = 'gateway.example'
+    process.env.PUBLIC_SCHEME = 'http'
+    delete process.env.PUBLIC_BASE_URL
+    const cfg = loadConfig()
+    assert.equal(cfg.port, 8788)
+    assert.equal(cfg.base_url, 'http://gateway.example:8787')
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})

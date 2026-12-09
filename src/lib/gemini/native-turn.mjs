@@ -48,7 +48,7 @@ function normalizeGatewayPolicy(policy) {
   const out = {}
   for (const key of POLICY_KEYS) {
     if (policy[key] === undefined) continue
-    if (!Number.isSafeInteger(policy[key]) || policy[key] < 100 || policy[key] > 600_000) unsupported()
+    if (!Number.isSafeInteger(policy[key]) || policy[key] < 100 || policy[key] > 3_600_000) unsupported()
     out[key] = policy[key]
   }
   return Object.keys(out).length ? out : undefined

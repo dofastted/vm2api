@@ -1926,12 +1926,24 @@ export class ApiKeyStore {
 
   /**
    * Drain up to `batchSize` dirty API key usage deltas and persist in a single batch.
-   * Re-adds entries back to the dirty set on failure so zero usage is lost.
+   * Holds Redis inflight leases until PG/SQLite persistence commits (`claimDirtyKeyUsage` ->
+   * DB write -> `ackDirtyKeyUsage`), and reclaims/re-adds on failure so zero usage is lost.
    */
   flushPendingUsage(batchSize = DEFAULT_USAGE_FLUSH_BATCH_SIZE) {
     const run = async () => {
       const cache = getCacheRuntime()
-      const entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      const useTwoPhase = typeof cache.billing.claimDirtyKeyUsage === 'function'
+      let entries
+      let redisClaims = []
+      let localEntries = []
+      if (useTwoPhase) {
+        const claimed = await cache.billing.claimDirtyKeyUsage(batchSize)
+        entries = claimed.entries
+        redisClaims = claimed.redisClaims
+        localEntries = claimed.localEntries
+      } else {
+        entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      }
       if (!entries.length) return { flushed: 0, failed: 0 }
 
       const nowMs = Date.now()
@@ -1942,6 +1954,10 @@ export class ApiKeyStore {
           pgPool && typeof pgPool.query === 'function'
             ? await this._applyUsageBatchToPg(pgPool, entries, nowIsoStr)
             : this._applyUsageBatchToSqlite(entries, nowMs, nowIsoStr)
+
+        if (useTwoPhase && redisClaims.length > 0) {
+          await cache.billing.ackDirtyKeyUsage(redisClaims).catch(() => {})
+        }
 
         for (const entry of entries) {
           this._subtractLocalPendingUsage(entry)
@@ -1982,7 +1998,16 @@ export class ApiKeyStore {
             errMsg,
           )
         }
-        await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        if (useTwoPhase) {
+          if (redisClaims.length > 0) {
+            await cache.billing.reclaimDirtyKeyUsage(redisClaims).catch(() => {})
+          }
+          if (localEntries.length > 0) {
+            await cache.billing.readdDirtyKeyUsage(localEntries).catch(() => {})
+          }
+        } else {
+          await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        }
         return { flushed: 0, failed: entries.length, error: errMsg }
       }
     }

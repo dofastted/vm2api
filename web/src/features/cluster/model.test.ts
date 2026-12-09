@@ -7,6 +7,12 @@ import type {
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import {
+  filterMachinesByCreator,
+  machineCreatorLabel,
+  vpsCreatorKey,
+  vpsCreatorOptions,
+} from '@/features/cluster/creator-filter'
+import {
   buildLocalMachine,
   buildMachines,
   buildRemoteMachine,
@@ -28,6 +34,8 @@ import {
   sortSlots,
   tierSummary,
 } from '@/features/cluster/model'
+import type { ClusterMachine } from '@/features/cluster/model'
+import { clusterNodesQueryOptions } from '@/features/cluster/queries'
 
 const G = GiB
 const M = 1024 ** 2
@@ -388,5 +396,85 @@ describe('remove node', () => {
     expect(
       removeNodeHint(buildRemoteMachine(api({ state: 'backoff' }), slots))
     ).toContain('勾选「节点不可达」只删面板记录')
+  })
+})
+
+function creatorNode(id: string, created_by?: ClusterApiNode['created_by']) {
+  return { id, created_by } as ClusterApiNode
+}
+
+function creatorMachine(remote?: ClusterApiNode) {
+  return {
+    id: remote?.id || 'local',
+    role: remote ? 'remote' : 'local',
+    remote,
+  } as ClusterMachine
+}
+
+describe('VPS creator filter', () => {
+  const alice = creatorNode('alpha', {
+    source: 'session',
+    user_id: 'alice-id',
+    username: 'Alice',
+  })
+  const bob = creatorNode('beta', {
+    source: 'session',
+    user_id: 'bob-id',
+    username: 'Bob',
+  })
+  const recycled = creatorNode('new-account', {
+    source: 'session',
+    user_id: 'alice-new-id',
+    username: 'Alice',
+  })
+  const master = creatorNode('automated', {
+    source: 'master_key',
+    user_id: null,
+    username: null,
+  })
+  const legacy = creatorNode('legacy', null)
+  const local = creatorMachine()
+  const machines = [
+    local,
+    creatorMachine(alice),
+    creatorMachine(bob),
+    creatorMachine(recycled),
+    creatorMachine(master),
+    creatorMachine(legacy),
+  ]
+
+  it('filters by account ID and offers separate legacy and master-key choices', () => {
+    expect(filterMachinesByCreator(machines, undefined)).toBe(machines)
+    expect(
+      filterMachinesByCreator(machines, vpsCreatorKey(alice)).map((m) => m.id)
+    ).toEqual(['alpha'])
+    expect(
+      filterMachinesByCreator(machines, vpsCreatorKey(legacy)).map((m) => m.id)
+    ).toEqual(['legacy'])
+    expect(
+      filterMachinesByCreator(machines, vpsCreatorKey(master)).map((m) => m.id)
+    ).toEqual(['automated'])
+    expect(filterMachinesByCreator(machines, 'user:absent')).toEqual([])
+    expect(machineCreatorLabel(local)).toBe('—')
+    expect(machineCreatorLabel(creatorMachine(legacy))).toBe('未记录')
+    expect(machineCreatorLabel(creatorMachine(master))).toBe('主密钥 API')
+    expect(vpsCreatorKey(master)).not.toBe(vpsCreatorKey(legacy))
+  })
+
+  it('distinguishes accounts with a recycled username and ignores the local machine', () => {
+    const options = vpsCreatorOptions(machines)
+    expect(options).toHaveLength(5)
+    const matching = options.filter((option) => option.name.startsWith('Alice'))
+    expect(matching).toHaveLength(2)
+    expect(matching[0].name).not.toEqual(matching[1].name)
+  })
+
+  it('isolates administrator list caches from the shared list and other accounts', () => {
+    expect(clusterNodesQueryOptions(5000, 'alice').queryKey).not.toEqual(
+      clusterNodesQueryOptions(5000).queryKey
+    )
+    expect(clusterNodesQueryOptions(5000, 'alice').queryKey).not.toEqual(
+      clusterNodesQueryOptions(5000, 'bob').queryKey
+    )
   })
 })

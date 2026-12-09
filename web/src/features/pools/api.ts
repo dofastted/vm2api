@@ -16,6 +16,7 @@ import {
   normalizeIntraTierStrategy,
   normalizePoolPromptPreset,
   normalizeProviderScope,
+  normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
 } from './pool-rules'
 
@@ -96,6 +97,9 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     session_overflow_policy:
       (raw.session_overflow_policy as SchedulerPool['session_overflow_policy']) ||
       POOL_LOCKED_DEFAULTS.session_overflow_policy,
+    unbound_idle_first_window_seconds: normalizeOptionalIdleFirstWindowSeconds(
+      raw.unbound_idle_first_window_seconds
+    ),
     system_prompt_mode: locked
       ? 'passthrough'
       : (raw.system_prompt_mode as SchedulerPool['system_prompt_mode']) ||

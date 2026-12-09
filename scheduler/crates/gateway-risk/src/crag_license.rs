@@ -1451,6 +1451,16 @@ fn slot_license_dir(
 }
 
 fn default_slot_run_dir(project_root: &Path, vm: &VmRuntimeRecord) -> PathBuf {
+    // The token file lives in the slot's run dir (`worker_run_dir`, as JS `workerPaths`
+    // resolves it). A cluster-node slot's kernel socket is a relay under
+    // `data/cluster/<node>/slots/<id>/`, which holds no `crag-license`.
+    if let Some(ref token) = vm.worker_token_file {
+        if let Some(parent) = token.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
     if let Some(ref sock) = vm.kernel_socket {
         if let Some(parent) = sock.parent() {
             return parent.to_path_buf();
@@ -2753,6 +2763,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slot_run_dir_prefers_token_dir_over_cluster_relay_socket() {
+        let root = Path::new("/srv/vm2api");
+        let relay = VmRuntimeRecord {
+            vm_id: CompactString::const_new("cf-node"),
+            dataplane: CompactString::const_new("crag"),
+            kernel_socket: Some(PathBuf::from(
+                "/srv/vm2api/data/cluster/node-1/slots/cf-node/kernel.sock",
+            )),
+            worker_token_file: Some(PathBuf::from("/srv/vm2api/vms/cf-node/run/internal.token")),
+            ..VmRuntimeRecord::default()
+        };
+        assert_eq!(
+            default_slot_run_dir(root, &relay),
+            PathBuf::from("/srv/vm2api/vms/cf-node/run")
+        );
+        let socket_only = VmRuntimeRecord {
+            worker_token_file: None,
+            ..relay.clone()
+        };
+        assert_eq!(
+            default_slot_run_dir(root, &socket_only),
+            PathBuf::from("/srv/vm2api/data/cluster/node-1/slots/cf-node")
+        );
+        // A token path without a directory part has no run dir to offer; fall back to the socket's parent.
+        let dirless_token = VmRuntimeRecord {
+            worker_token_file: Some(PathBuf::from("internal.token")),
+            ..relay.clone()
+        };
+        assert_eq!(
+            default_slot_run_dir(root, &dirless_token),
+            PathBuf::from("/srv/vm2api/data/cluster/node-1/slots/cf-node")
+        );
+        let bare = VmRuntimeRecord {
+            kernel_socket: None,
+            ..socket_only
+        };
+        assert_eq!(
+            default_slot_run_dir(root, &bare),
+            PathBuf::from("/srv/vm2api/vms/cf-node/run")
+        );
     }
 
     #[test]
