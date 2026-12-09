@@ -8464,22 +8464,28 @@ export function createPanelHandler(ctx) {
           }
           rawBody = null
         }
+        const ident = panelIdentity(req)
         const { doc, options } = unwrapPackageEnvelope(rawBody)
         const proxyIdOverride =
           typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
+        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
+        const allowPlatformProxyFallback =
+          ident.role === 'admin' && afoBackendModeStore.getConfig().allow_platform_proxy_fallback === true
         const result = await commitVmPackage({
           projectRoot: cfg.paths.project,
-          parsed: parseVmPackage(doc),
+          parsed: parseVmPackage(doc, { ignoreProxy: Boolean(proxyIdOverride || autoAllocateProxy) }),
           mode: 'update',
           targetId: id,
-          owner: { role: panelIdentity(req).role, userId: req.panelUserId },
+          owner: { role: ident.role, userId: req.panelUserId },
           proxyPool,
           proxyIdOverride,
+          autoAllocateProxy,
+          allowPlatformProxyFallback,
           slotRegistry,
           lifecycleTracker,
           routingConfig: ctx.routingConfig,
           codexKernelOps: ctx.codexKernelOps,
-          actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
+          actor: ident.user || ident.role || 'operator',
           loadSource: 'vm_package_update',
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
@@ -8540,7 +8546,13 @@ export function createPanelHandler(ctx) {
         }
         const { doc, options } = unwrapPackageEnvelope(rawBody)
         const forceStateless = Boolean(req[INTEGRATION_DELEGATED] || options.stateless === true)
-        const parsed = parseVmPackage(doc, { forceStateless })
+        const proxyIdOverride =
+          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
+        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
+        const parsed = parseVmPackage(doc, {
+          forceStateless,
+          ignoreProxy: Boolean(proxyIdOverride || autoAllocateProxy),
+        })
         let ownerOverride = null
         let hasSupplierInput = false
         if (parsed.ok && ident.role === 'admin') {
@@ -8593,9 +8605,6 @@ export function createPanelHandler(ctx) {
           { id: a.account_id },
         ])
         const pending = pendingVmIdsIn(vmsDir).map((id) => ({ id }))
-        const proxyIdOverride =
-          typeof options.proxy_id === 'string' && options.proxy_id.trim() ? options.proxy_id.trim() : null
-        const autoAllocateProxy = !proxyIdOverride && options.auto_allocate_proxy === true
         const allowPlatformProxyFallback =
           ident.role === 'admin' && afoBackendModeStore.getConfig().allow_platform_proxy_fallback === true
         const result = await commitVmPackage({
@@ -9706,7 +9715,8 @@ export function createPanelHandler(ctx) {
         const apiKeyRaw = body.api_key || body.apiKey || ''
         const requestedType = body.type || body.credential_mode || body.scope || ''
         const vmId = body.vm_id || body.id || null
-        const exportDoc = body.sub2api || body.account || body
+        const exportDoc =
+          [body.sub2api, body.account, body].find((candidate) => isSub2apiAccountExport(candidate)) || null
         try {
           if (!vmId) {
             return json(res, 400, { ok: false, error: { message: 'vm_id required (先创建虚拟机)' } })
@@ -9773,7 +9783,7 @@ export function createPanelHandler(ctx) {
             looksLikeConsoleApiKey(apiKeyRaw || sessionKey || accessToken) ||
             String(requestedType).toLowerCase() === 'apikey' ||
             String(requestedType).toLowerCase() === 'console'
-          const hasSub2apiExport = isSub2apiAccountExport(exportDoc)
+          const hasSub2apiExport = Boolean(exportDoc)
           if (!wantsApiKey && !sessionKey && !hasSub2apiExport && !accessToken) {
             return json(res, 400, { ok: false, error: { message: 'sessionKey or access_token required' } })
           }
@@ -9787,7 +9797,7 @@ export function createPanelHandler(ctx) {
           const proxyUrl = slotProxy.proxyUrl
           let oauth = null
           let oauthFromVm = false
-          if (wantsApiKey) {
+          if (wantsApiKey && (apiKeyRaw || sessionKey || accessToken || !exportDoc)) {
             const apiKey = String(apiKeyRaw || sessionKey || accessToken).trim()
             if (!looksLikeConsoleApiKey(apiKey)) {
               return json(res, 400, { ok: false, error: { message: '需要 sk-ant-api03-… Console API Key' } })

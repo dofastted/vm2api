@@ -36,6 +36,15 @@ function record(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>
 }
 
+function classifyPackagePlatform(raw: unknown): string | null {
+  const value = textOf(raw, 24).toLowerCase()
+  if (!value) return null
+  if (value === 'gemini') return 'gemini'
+  if (['openai', 'codex', 'gpt', 'chatgpt'].includes(value)) return 'openai'
+  if (['anthropic', 'claude'].includes(value)) return 'anthropic'
+  return `unknown:${value}`
+}
+
 function extractEmail(
   root: Record<string, unknown>,
   credential: Record<string, unknown> | null
@@ -162,19 +171,26 @@ export function readPackageFacts(text: string): PackageRead | null {
       proxyText = endpoint ? `${scheme}://${endpoint}` : scheme.toUpperCase()
     }
   }
-  const rawPlatform = textOf(vm.platform || vm.family).toLowerCase()
-  const credPlatform = textOf(credential?.platform).toLowerCase()
-  const isGemini =
-    rawPlatform === 'gemini' ||
-    textOf(vm.family).toLowerCase() === 'gemini' ||
-    credPlatform === 'gemini'
-  const isCodex =
-    !isGemini &&
-    (['openai', 'codex', 'gpt', 'chatgpt'].includes(
-      textOf(vm.platform).toLowerCase()
-    ) ||
-      ['codex', 'openai', 'gpt'].includes(textOf(vm.family).toLowerCase()) ||
-      credPlatform === 'openai')
+  const vmPlatformKind = classifyPackagePlatform(vm.platform)
+  const vmFamilyKind = classifyPackagePlatform(vm.family)
+  if (vmPlatformKind && vmFamilyKind && vmPlatformKind !== vmFamilyKind) {
+    return { ok: false, error: 'vm.platform 与 vm.family 冲突' }
+  }
+  const explicitPlatform = vmPlatformKind || vmFamilyKind
+  const credPlatform = textOf(credential?.platform, 24).toLowerCase()
+  const credPlatformKind = classifyPackagePlatform(credential?.platform)
+  const resolvedPlatform =
+    explicitPlatform === 'gemini' ||
+    explicitPlatform === 'openai' ||
+    explicitPlatform === 'anthropic'
+      ? explicitPlatform
+      : explicitPlatform
+        ? 'anthropic'
+        : credPlatformKind === 'gemini' || credPlatformKind === 'openai'
+          ? credPlatformKind
+          : 'anthropic'
+  const isGemini = resolvedPlatform === 'gemini'
+  const isCodex = resolvedPlatform === 'openai'
 
   let credentialText = '无凭证'
   if (credential) {
@@ -184,7 +200,7 @@ export function readPackageFacts(text: string): PackageRead | null {
       ).toLowerCase()
       credentialText =
         authMethod === 'api_key' ? 'Gemini API Key' : 'Gemini OAuth'
-    } else if (credPlatform === 'openai' || isCodex) {
+    } else if (credPlatformKind === 'openai' || isCodex) {
       credentialText = 'Codex 凭证'
     } else {
       const exp = record(credential.export)
@@ -200,7 +216,9 @@ export function readPackageFacts(text: string): PackageRead | null {
           : 'Claude OAuth'
     }
   }
-  const platform = textOf(vm.platform || vm.family) || '—'
+  const platform =
+    textOf(vm.platform || vm.family) ||
+    (isGemini ? 'gemini' : isCodex ? 'openai' : '—')
   const rawRuntime = textOf(
     root.runtime_type ?? vm.runtime_type ?? environment?.runtime_type
   ).toLowerCase()

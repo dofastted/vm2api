@@ -2793,4 +2793,49 @@ test('POST /package restores Gemini fingerprint, inline proxy, sequential g-01/g
   assert.equal(rAuto.body.data.environment.slot_code, 'g-03')
   assert.equal(rAuto.body.data.environment.name, 'g-03')
   assert.equal(pool.snapshot().proxies.length, countBeforeAuto)
+
+  // Explicit proxy_id / auto_allocate_proxy skips invalid/local package.proxy; unoverridden envelope fails closed
+  const rBadEnvNoOverride = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: { package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'ftp', host: 'bad' } } },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rBadEnvNoOverride.status, 400)
+
+  const overridePx2 = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.45', port: 1080 })
+  const rOverrideLocal = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: {
+        package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'local' } },
+        proxy_id: overridePx2.proxy.id,
+      },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rOverrideLocal.status, 201, JSON.stringify(rOverrideLocal.body))
+  assert.equal(rOverrideLocal.body.data.environment.proxy_id, overridePx2.proxy.id)
+
+  const autoPx2 = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.46', port: 1080 })
+  pool.update(autoPx2.proxy.id, { geo_ip: '198.51.100.46', geo_timezone: 'America/Los_Angeles' })
+  const rAutoBadProxy = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: {
+        package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'ftp', host: 'bad', port: -1 } },
+        auto_allocate_proxy: true,
+      },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rAutoBadProxy.status, 201, JSON.stringify(rAutoBadProxy.body))
+  assert.equal(rAutoBadProxy.body.data.environment.proxy_id, autoPx2.proxy.id)
 })

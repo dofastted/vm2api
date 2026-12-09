@@ -40,6 +40,12 @@ function unwrapClaudeDoc(doc = {}) {
     const pkgAccount = isPlainObject(doc.account) ? doc.account : null
     return { root: inner, pkgAccount }
   }
+  if (
+    isPlainObject(doc.account) &&
+    (isPlainObject(doc.claudeAiOauth) || isPlainObject(doc.anthropicApiKey) || isPlainObject(doc.credentials))
+  ) {
+    return { root: doc, pkgAccount: doc.account }
+  }
   return { root: doc, pkgAccount: null }
 }
 
@@ -244,10 +250,12 @@ export function isSub2apiAccountExport(doc, depth = 0) {
   if (doc.type === 'vm2api-vm-package') {
     const cred = doc.credential
     if (!isPlainObject(cred)) return false
-    const platform = String(cred.platform || doc.vm?.platform || '')
-      .trim()
-      .toLowerCase()
-    if (platform && platform !== 'anthropic' && platform !== 'claude') return false
+    for (const rawTag of [cred.platform, doc.vm?.platform, doc.vm?.family]) {
+      const tag = String(rawTag || '')
+        .trim()
+        .toLowerCase()
+      if (tag && tag !== 'anthropic' && tag !== 'claude') return false
+    }
     const target = cred.export || cred
     return isSub2apiAccountExport(target, depth + 1) || credHasToken(target, depth + 1)
   }
