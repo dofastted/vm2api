@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.10-worker-cc337",
-  "crag_release": "payload-2026.12.10-crag-6.0.11",
+  "crag_release": "payload-2026.12.10-crag-6.0.12",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.11-crag-v2",
-      "size": 824496,
-      "sha256": "cdea424398eef1f566c69afee8e57b325fa32bddcd510e6cb611531c2acff922"
+      "asset": "crag-v2-amd64-v6.0.12-crag-v2",
+      "size": 824512,
+      "sha256": "1b60cb0f4bbd17bd26aa3e608d0c26b5a91794d55a75f5d36393f52911d15bfd"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.11-crag-v2.payload.enc",
-      "size": 9600852,
-      "sha256": "3c80b6f5fd61f7137833b6714d07b582159153b6d2cc3695af247cc2a762757a"
+      "asset": "crag-v2-amd64-v6.0.12-crag-v2.payload.enc",
+      "size": 9601444,
+      "sha256": "1ccf64006514d65717ef8f6543275266c3ec7f2ee8c01f3d8558eec516d94cf1"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.11-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.12-manifest.json",
       "size": 3311,
-      "sha256": "15eb8c9f0b447a8fdbf4dd477f99bed596d94d3423beeaeef2bc18222ab92ab4"
+      "sha256": "4f7eaf6d79af5643f7c785f779a02dd83894623ac15af8253b26062e8f33adae"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204015329,
-      "sha256": "284d34f806e16417ffcf3abb96de92e1bee51c8c2be4466ba684c97dbbf998ad"
+      "size": 204016268,
+      "sha256": "291e41aeded8c9c6b641c9286efb17aad35360272e52d147b16ac7b76e215cfd"
     }
   ]
 }
