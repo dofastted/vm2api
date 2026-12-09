@@ -29,6 +29,7 @@ import {
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import {
+  collectAuthorizedClaudeVmIds,
   keyAllowsAgentSessions,
   keyAllowsVm,
   keyScopeFromRequest,
@@ -326,24 +327,19 @@ export function createHandleAgentSessions(deps = {}) {
     const projectRoot = cfg?.paths?.project || ''
     const allVms = listVms(projectRoot) || []
     const ownerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-    const scope = keyScopeFromRequest(req)
-    const poolDenial = vmPoolDenial(scope)
-    if (poolDenial) {
-      stats.errors++
-      logBag.error_code = poolDenial.code
-      logBag.error_message = poolDenial.message
-      logBag.final_state = 'rejected'
-      return json(
-        res,
-        403,
-        makeError({ type: ErrorType.PERMISSION, code: poolDenial.code, message: poolDenial.message, status: 403 }).body,
-      )
-    }
-
-    const poolAccess = resolvePoolAccessForKey({
-      key: req.apiKeyRecord || null,
+    const rawScope = keyScopeFromRequest(req)
+    const requestedPoolId = requestedPoolIdFromHeaders(req.headers || {})
+    const keyRec = req.apiKeyRecord || null
+    const explicitPoolIntent = Boolean(
+      requestedPoolId ||
+        keyRec?.pool_binding_mode === 'strict_pool' ||
+        keyRec?.default_pool_id ||
+        (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0),
+    )
+    let poolAccess = resolvePoolAccessForKey({
+      key: keyRec,
       apiKeyKind: req.apiKeyKind || null,
-      requestedPoolId: requestedPoolIdFromHeaders(req.headers || {}),
+      requestedPoolId,
       model: logBag.model,
       vms: allVms,
       poolsRepo: poolsRepo || null,
@@ -351,7 +347,42 @@ export function createHandleAgentSessions(deps = {}) {
       apiEndpoints: apiEndpointStore?.listRaw?.() || null,
       ownerScope,
     })
+    if (
+      !poolAccess.ok &&
+      poolAccess.reason === 'missing' &&
+      !explicitPoolIntent &&
+      rawScope.vm_pool_id &&
+      !rawScope.vm_pool_error
+    ) {
+      poolAccess = {
+        ok: true,
+        legacy: true,
+        mode: 'legacy_scope',
+        originPool: null,
+        effectivePool: null,
+        allowedMembers: null,
+      }
+    }
     if (!poolAccess.ok) {
+      if (!explicitPoolIntent) {
+        const legacyDenial = vmPoolDenial(rawScope)
+        if (legacyDenial) {
+          stats.errors++
+          logBag.error_code = legacyDenial.code
+          logBag.error_message = legacyDenial.message
+          logBag.final_state = 'rejected'
+          return json(
+            res,
+            403,
+            makeError({
+              type: ErrorType.PERMISSION,
+              code: legacyDenial.code,
+              message: legacyDenial.message,
+              status: 403,
+            }).body,
+          )
+        }
+      }
       stats.errors++
       const status = poolAccess.status || 403
       logBag.error_code = poolAccess.code || 'pool_unavailable'
@@ -363,18 +394,38 @@ export function createHandleAgentSessions(deps = {}) {
         makeError({ type: ErrorType.PERMISSION, code: logBag.error_code, message: logBag.error_message, status }).body,
       )
     }
-    const poolAllowedVmSet =
-      !poolAccess.legacy && Array.isArray(poolAccess.allowedMembers)
-        ? new Set(poolAccess.allowedMembers.filter((m) => m.node_type === 'claude_vm').map((m) => m.node_id))
-        : null
-    const hasFallbackPool = Boolean(!poolAccess.legacy && poolAccess.effectivePool?.fallback_pool_id)
+    const poolAllowedVmSet = !poolAccess.legacy ? collectAuthorizedClaudeVmIds(poolAccess, { poolsRepo }) : null
+    const scope =
+      !poolAccess.legacy && poolAccess.effectivePool
+        ? {
+            ...rawScope,
+            vm_pool_id: poolAccess.effectivePool.id,
+            vm_pool_error: null,
+            allowed_vms: [...poolAllowedVmSet],
+          }
+        : rawScope
+    if (poolAccess.legacy) {
+      const poolDenial = vmPoolDenial(scope)
+      if (poolDenial) {
+        stats.errors++
+        logBag.error_code = poolDenial.code
+        logBag.error_message = poolDenial.message
+        logBag.final_state = 'rejected'
+        return json(
+          res,
+          403,
+          makeError({ type: ErrorType.PERMISSION, code: poolDenial.code, message: poolDenial.message, status: 403 })
+            .body,
+        )
+      }
+    }
 
     const scopedCragSlots = allVms.filter((vm) => {
       if (!vm?.id || isCodexVm(vm) || isNativeNodeVm(vm)) return false
       if (resolveKernelDataplane(vm, routing) !== 'crag' || resolveCragKernelVersion(vm, routing) !== 'v2') return false
       if (!keyAllowsVm(scope, vm)) return false
       if (!vmMatchesOwnerScope(vm, ownerScope)) return false
-      if (poolAllowedVmSet && !hasFallbackPool && !poolAllowedVmSet.has(vm.id)) return false
+      if (poolAllowedVmSet && !poolAllowedVmSet.has(vm.id)) return false
       return true
     })
 
