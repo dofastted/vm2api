@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.09-crag-6.0.8',
+    label:
+      '6.0.8（推荐）CC 内存侧原生组装（零 400K 二次 JSON 解析/序列化、零重编换 Claude ELF、字节级 TTL 补齐、下行 SSE 原始直通与冷采样 singleflight），密钥零轮换',
+    size: 203704579,
+    manifestSha256: '7a79df7bdd75c43a9b816528a05740dd0089391a96a62b0cb02af3c461f5cd28',
+    sha256: 'a3e548dffa7b2582b0d61fd48dd7a43e127e3d77e555d57658badc6caafdbf99',
+  },
+  {
     tag: 'payload-2026.12.08-crag-6.0.7',
     label:
-      '6.0.7（推荐）补齐 CC 2.1.337 全链路对齐（Config 1/2 提示词分段与锁、Haiku 4.5 11-beta、结构化输出/Compaction/Advisor/Subagent 透传与零双重前缀），密钥零轮换',
+      '6.0.7（历史）补齐 CC 2.1.337 全链路对齐（Config 1/2 提示词分段与锁、Haiku 4.5 11-beta、结构化输出/Compaction/Advisor/Subagent 透传与零双重前缀），密钥零轮换',
     size: 203419742,
     manifestSha256: '5f26e23d000c60325020b11f464f29a8ad1417f7de909909a91973263b48ad9f',
     sha256: 'f305926b177d2bcbf9126c64a29077caf0a60a3757faa1a7408315933b40ea64',
