@@ -137,10 +137,28 @@ export function resolvePublicHost(env = process.env) {
 }
 
 /**
+ * Outer endpoint of the Rust `kin-gateway` that hosts this process (`KIN_GATEWAY_EMBEDDED=1`).
+ * The supervisor injects `KIN_GATEWAY_LISTEN_HOST` / `KIN_GATEWAY_LISTEN_PORT`; this process
+ * itself listens on the internal `PORT` (e.g. 8788) behind it. Not embedded, or no valid
+ * port injected → null (callers keep using their own `PORT`).
+ */
+export function embeddedGatewayEndpoint(env = process.env) {
+  if (String(env?.KIN_GATEWAY_EMBEDDED || '').trim() !== '1') return null
+  const raw = String(env?.KIN_GATEWAY_LISTEN_PORT ?? '').trim()
+  const port = Number(raw)
+  if (raw === '' || !Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host: String(env?.KIN_GATEWAY_LISTEN_HOST ?? '').trim(), port }
+}
+
+/**
  * Client-facing base URL for /health, /v1/meta, and panel snapshots.
  * PUBLIC_BASE_URL wins; else build from PUBLIC_HOST. Unconfigured → null.
+ * Behind an embedded Rust gateway the advertised port is the gateway's, not the internal `PORT`.
  */
-export function resolvePublicBaseUrl(env = process.env, port = Number(env.PORT || 8787)) {
+export function resolvePublicBaseUrl(
+  env = process.env,
+  port = embeddedGatewayEndpoint(env)?.port ?? Number(env.PORT || 8787),
+) {
   const explicit = trimPublicBaseUrl(env.PUBLIC_BASE_URL)
   if (explicit) return explicit
 
@@ -225,7 +243,7 @@ export function loadConfig() {
   const port = Number(process.env.PORT || 8787)
   const host = process.env.HOST || '0.0.0.0'
   const publicHost = resolvePublicHost(process.env)
-  const base_url = resolvePublicBaseUrl(process.env, port)
+  const base_url = resolvePublicBaseUrl(process.env)
 
   const cfg = {
     port,

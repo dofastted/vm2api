@@ -110,7 +110,8 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
             UNIT_APPARMOR_PROFILE=unit_apparmor_profile,
         )
         return subprocess.run(
-            ["/usr/bin/bash", "-c", DEFINITIONS + "\n" + body],
+            ["/usr/bin/bash", "-s"],
+            input=DEFINITIONS + "\n" + body,
             env=env,
             text=True,
             capture_output=True,
@@ -191,7 +192,8 @@ class InstallerGeminiAppArmorTests(unittest.TestCase):
         systemctl_path.chmod(0o755)
         env["PATH"] = f"{fake_bin}:{self.root / 'fake-bin'}:{os.environ.get('PATH', '')}"
         result = subprocess.run(
-            ["/usr/bin/bash", "-c", DEFINITIONS + '\nprepare_gemini_apparmor "$TEST_ROOT" "$TEST_UNIT"'],
+            ["/usr/bin/bash", "-s"],
+            input=DEFINITIONS + '\nprepare_gemini_apparmor "$TEST_ROOT" "$TEST_UNIT"',
             env=env,
             text=True,
             capture_output=True,

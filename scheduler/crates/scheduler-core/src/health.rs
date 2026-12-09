@@ -7,7 +7,9 @@ use crate::admission::{
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
-use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::node_state::{
+    ModelCooldownEntry, NodeRuntimeState, is_dataplane_hard_unschedulable_reason,
+};
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -1343,7 +1345,12 @@ pub fn unrest_node(
                     st.node_cooldown_step = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
-                    if st.dataplane_locked_unschedulable {
+                    if st.dataplane_locked_unschedulable
+                        || (!st.schedulable
+                            && is_dataplane_hard_unschedulable_reason(
+                                st.unschedulable_reason.as_deref(),
+                            ))
+                    {
                         st.dataplane_locked_unschedulable = false;
                         if !st.schedulable {
                             st.schedulable = true;
