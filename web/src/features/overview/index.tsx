@@ -23,6 +23,8 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
+import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { ErrorCollectionSummary } from '@/features/overview/error-collection-summary'
 import {
   HealthBar,
@@ -35,6 +37,7 @@ import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
 
@@ -66,6 +69,9 @@ function AlertChip({
 
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin' || me.data?.role === 'super'
+  const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
   const d = dash.data || {}
   const vms: Vm[] = d.vms || []
   const summary = (d.summary || {}) as Record<string, unknown>
@@ -80,7 +86,13 @@ export function OverviewPage() {
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
-  const poolCounts = mainPoolCounts(vms)
+  const geminiSlots: Vm[] =
+    isAdmin && gemini.data?.available
+      ? gemini.data.environments.map((environment) =>
+          geminiSlot(environment, gemini.data)
+        )
+      : []
+  const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
   const score = healthScore(vms)
   const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =

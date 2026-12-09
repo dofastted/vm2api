@@ -25,11 +25,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import type { GeminiInventory } from '@/features/import/gemini-environments'
-import {
-  GEMINI_INVENTORY_KEY,
-  GEMINI_ROOT,
-} from '@/features/import/gemini-operations'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import {
   GEMINI_CONFIG_KEY,
   geminiConfigQueryOptions,
@@ -478,12 +475,7 @@ export function GeminiConfigPane({
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
   const configQuery = useQuery(geminiConfigQueryOptions())
-  const inventoryQuery = useQuery({
-    queryKey: GEMINI_INVENTORY_KEY,
-    queryFn: ({ signal }) =>
-      api<GeminiInventory>(`${GEMINI_ROOT}/environments`, { signal }),
-    retry: false,
-  })
+  const inventoryQuery = useQuery(geminiInventoryOptions())
   const daemonAction = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api('/api/panel/gemini/daemon-action', {
