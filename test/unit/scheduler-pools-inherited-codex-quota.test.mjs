@@ -126,6 +126,82 @@ test('pool members fall back to built-in Codex quota defaults when routing has n
   assert.equal(byNode.get('vm-codex-override').max_concurrency, 3)
 })
 
+test('POST /api/panel/pools inherits only the global sticky TTLs (clamped), keeps the enabled switches at pool defaults, and PATCH never re-inherits (#2793)', {
+  skip: !getTestPgUrl(),
+}, async (t) => {
+  const routing = {
+    sticky: {
+      enabled: false,
+      machine_enabled: false,
+      machine_ttl_seconds: 172_800,
+      session_ttl_seconds: 7_200,
+      ttl_seconds: 86_400,
+    },
+  }
+  const h = await makeHarness(t, { routing })
+
+  const inherited = await h.call('POST', '/api/panel/pools', {
+    name: 'Inherited Global Sticky',
+    provider_scope: 'anthropic',
+  })
+  assert.equal(inherited.status, 201, JSON.stringify(inherited.body))
+  const p1 = inherited.body.data.pool
+  assert.equal(p1.machine_ttl_seconds, 172_800)
+  assert.equal(p1.session_ttl_seconds, 7_200)
+  // 全局粘性开关关闭不会把新池的开关一并关掉。
+  assert.equal(p1.machine_sticky_enabled, true)
+  assert.equal(p1.session_sticky_enabled, true)
+
+  // 全局值之后变化，已建池的 PATCH 不再重新继承。
+  routing.sticky = { enabled: true, machine_ttl_seconds: 86_400, session_ttl_seconds: 3_600 }
+  const patched = await h.call('PATCH', `/api/panel/pools/${p1.id}`, { description: 'keep persisted sticky settings' })
+  assert.equal(patched.status, 200, JSON.stringify(patched.body))
+  assert.equal(patched.body.data.pool.machine_ttl_seconds, 172_800)
+  assert.equal(patched.body.data.pool.session_ttl_seconds, 7_200)
+
+  // 显式传入的池级值优先于全局值。
+  const explicit = await h.call('POST', '/api/panel/pools', {
+    name: 'Explicit Pool Sticky',
+    provider_scope: 'anthropic',
+    machine_sticky_enabled: false,
+    machine_ttl_seconds: 259_200,
+    session_sticky_enabled: false,
+    session_ttl_seconds: 14_400,
+  })
+  assert.equal(explicit.status, 201, JSON.stringify(explicit.body))
+  assert.equal(explicit.body.data.pool.machine_ttl_seconds, 259_200)
+  assert.equal(explicit.body.data.pool.session_ttl_seconds, 14_400)
+  assert.equal(explicit.body.data.pool.machine_sticky_enabled, false)
+  assert.equal(explicit.body.data.pool.session_sticky_enabled, false)
+
+  // 全局值越界时夹到池级 TTL 的合法范围（machine 60..2_592_000，session 60..604_800）。
+  routing.sticky = { machine_ttl_seconds: 9_999_999, session_ttl_seconds: 1 }
+  const clamped = await h.call('POST', '/api/panel/pools', {
+    name: 'Clamped Global Sticky',
+    provider_scope: 'anthropic',
+  })
+  assert.equal(clamped.status, 201, JSON.stringify(clamped.body))
+  assert.equal(clamped.body.data.pool.machine_ttl_seconds, 2_592_000)
+  assert.equal(clamped.body.data.pool.session_ttl_seconds, 60)
+  routing.sticky = { machine_ttl_seconds: 10, session_ttl_seconds: 9_999_999 }
+  const clampedOpposite = await h.call('POST', '/api/panel/pools', {
+    name: 'Clamped Opposite',
+    provider_scope: 'anthropic',
+  })
+  assert.equal(clampedOpposite.body.data.pool.machine_ttl_seconds, 60)
+  assert.equal(clampedOpposite.body.data.pool.session_ttl_seconds, 604_800)
+
+  // 旧别名：只有 device_ttl_seconds / ttl_seconds 的存量配置同样生效；全局无 sticky 段时回落到池级缺省。
+  routing.sticky = { device_ttl_seconds: 345_600, ttl_seconds: 5_400 }
+  const legacy = await h.call('POST', '/api/panel/pools', { name: 'Legacy Alias Sticky', provider_scope: 'anthropic' })
+  assert.equal(legacy.body.data.pool.machine_ttl_seconds, 345_600)
+  assert.equal(legacy.body.data.pool.session_ttl_seconds, 5_400)
+  delete routing.sticky
+  const bare = await h.call('POST', '/api/panel/pools', { name: 'No Global Sticky', provider_scope: 'anthropic' })
+  assert.equal(bare.body.data.pool.machine_ttl_seconds, 604_800)
+  assert.equal(bare.body.data.pool.session_ttl_seconds, 86_400)
+})
+
 function makeMockRes() {
   const headers = {}
   return {

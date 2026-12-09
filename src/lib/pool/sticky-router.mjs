@@ -92,7 +92,7 @@ export function mergeStickyConfig(config) {
   return {
     enabled: sticky.enabled !== false,
     mode: sticky.mode || 'conversation',
-    ttl_seconds: sticky.ttl_seconds || 86400,
+    ttl_seconds: (sticky.session_ttl_seconds ?? sticky.ttl_seconds) || 86400,
     header_keys: headerKeys,
     body_keys: Array.isArray(sticky.body_keys) && sticky.body_keys.length ? sticky.body_keys : DEFAULT_STICKY_BODY_KEYS,
     outbound_session: outboundSession,

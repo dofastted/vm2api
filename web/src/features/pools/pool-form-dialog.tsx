@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   IntraTierStrategy,
   JevProfile,
@@ -97,6 +97,7 @@ export function PoolFormDialog({
   open,
   onOpenChange,
   initial,
+  defaultOverrides,
   pending,
   onSubmit,
 }: {
@@ -104,11 +105,14 @@ export function PoolFormDialog({
   open: boolean
   onOpenChange: (open: boolean) => void
   initial?: SchedulerPool | null
+  defaultOverrides?: Partial<SchedulerPoolDraft>
   pending: boolean
   onSubmit: (payload: Record<string, unknown>) => void
 }) {
+  const defaultOverridesRef = useRef(defaultOverrides)
+  defaultOverridesRef.current = defaultOverrides
   const [draft, setDraft] = useState<SchedulerPoolDraft>(() =>
-    createDefaultPoolDraft()
+    createDefaultPoolDraft(defaultOverrides)
   )
   const [slugTouched, setSlugTouched] = useState(false)
   const [customTag, setCustomTag] = useState('')
@@ -124,7 +128,7 @@ export function PoolFormDialog({
       setDraft(poolToDraft(initial))
       setSlugTouched(true)
     } else {
-      setDraft(createDefaultPoolDraft())
+      setDraft(createDefaultPoolDraft(defaultOverridesRef.current))
       setSlugTouched(false)
     }
   }, [open, mode, initial])
