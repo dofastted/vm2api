@@ -982,3 +982,47 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
     activeBoundKeysCount,
   }
 }
+
+function clampPoolStickyTtl(
+  raw: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  if (
+    raw === undefined ||
+    raw === null ||
+    raw === '' ||
+    typeof raw === 'boolean'
+  ) {
+    return fallback
+  }
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 从全局 `/api/panel/routing` 的 `sticky` 段提取新建分组池的默认 TTL（开关不拷贝，保持池级缺省）。 */
+export function resolveGlobalStickyPoolDefaults(
+  routing: Record<string, unknown> | null | undefined
+): Pick<SchedulerPoolDraft, 'machine_ttl_seconds' | 'session_ttl_seconds'> {
+  const rawSticky = routing?.sticky
+  const sticky =
+    rawSticky && typeof rawSticky === 'object' && !Array.isArray(rawSticky)
+      ? (rawSticky as Record<string, unknown>)
+      : {}
+  return {
+    machine_ttl_seconds: clampPoolStickyTtl(
+      sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
+      MACHINE_TTL_MIN_SECONDS,
+      MACHINE_TTL_MAX_SECONDS,
+      POOL_LOCKED_DEFAULTS.machine_ttl_seconds
+    ),
+    session_ttl_seconds: clampPoolStickyTtl(
+      sticky.session_ttl_seconds ?? sticky.ttl_seconds,
+      SESSION_TTL_MIN_SECONDS,
+      SESSION_TTL_MAX_SECONDS,
+      POOL_LOCKED_DEFAULTS.session_ttl_seconds
+    ),
+  }
+}

@@ -226,6 +226,9 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
 export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
+// syncConfig 失败（超时等）后的自愈重试间隔：10s 起翻倍，封顶 60s，避免调度器持续不可用时每个遥测 tick 都整包重建快照。
+const CONFIG_SYNC_RETRY_MIN_MS = 10_000
+const CONFIG_SYNC_RETRY_MAX_MS = 60_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
@@ -1868,6 +1871,9 @@ export class SchedulerRuntime {
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
   #lastGeminiMembersById = null
+  #configSyncDirty = false
+  #configSyncRetryAt = 0
+  #configSyncRetryDelayMs = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -3361,7 +3367,12 @@ export class SchedulerRuntime {
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
     const stickyRouting = routing.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
     const virtualSessionStickyEnabled = stickyRouting.enabled !== false
-    const virtualSessionStickyTtl = clampInt(stickyRouting.ttl_seconds, 60, 604_800, 86_400)
+    const virtualSessionStickyTtl = clampInt(
+      stickyRouting.session_ttl_seconds ?? stickyRouting.ttl_seconds,
+      60,
+      604_800,
+      86_400,
+    )
     const virtualMachineStickyEnabled =
       stickyRouting.machine_enabled !== undefined ? Boolean(stickyRouting.machine_enabled) : virtualSessionStickyEnabled
     const virtualMachineStickyTtl = clampInt(
@@ -4158,6 +4169,9 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#configSyncDirty = false
+          this.#configSyncRetryAt = 0
+          this.#configSyncRetryDelayMs = 0
           this.#lastPushedTelemetryByKey.clear()
           this.#lastFullTelemetryPushAt = 0
         }
@@ -4171,6 +4185,13 @@ export class SchedulerRuntime {
     let promise
     promise = run()
       .catch((err) => {
+        // buildConfigSnapshot 已提前更新 #lastSnapshot / 成员 / auto-tier 签名，各漂移检测会误以为已同步；
+        // 这里记下“未提交”，由遥测 tick 退避重试（#3573）。
+        this.#configSyncDirty = true
+        this.#configSyncRetryDelayMs = this.#configSyncRetryDelayMs
+          ? Math.min(CONFIG_SYNC_RETRY_MAX_MS, this.#configSyncRetryDelayMs * 2)
+          : CONFIG_SYNC_RETRY_MIN_MS
+        this.#configSyncRetryAt = Date.now() + this.#configSyncRetryDelayMs
         this.#onError?.(err, { phase: 'sync_config', reason })
         throw err
       })
@@ -4306,6 +4327,9 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ now, snapshot })
+      if (this.#configSyncDirty && !this.isStandby && !this.#syncInFlight && now >= this.#configSyncRetryAt) {
+        await this.syncConfigNow('config_sync_retry').catch(() => {})
+      }
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {
