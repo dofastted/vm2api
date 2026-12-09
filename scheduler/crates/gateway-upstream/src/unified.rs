@@ -3125,7 +3125,9 @@ fn resolve_slot_prompt_flags(
     target_channel: TargetChannel,
     is_official_cc: bool,
     is_official_aux: bool,
+    is_official_agy: bool,
     official_cc_passthrough_enabled: bool,
+    gemini_official_passthrough_enabled: bool,
     vm_persona_preset: Option<&str>,
     global_persona_preset: Option<&str>,
     gemini_persona_preset: Option<&str>,
@@ -3152,7 +3154,12 @@ fn resolve_slot_prompt_flags(
                 .map(CompactString::from)
                 .or_else(|| prompt_policy.preset.clone()),
         };
-        return (preset, false, false);
+        let gemini_passthrough = match pool_mode {
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => false,
+            SystemPromptMode::Passthrough => true,
+            _ => is_official_agy && gemini_official_passthrough_enabled,
+        };
+        return (preset, gemini_passthrough, false);
     }
 
     let is_cc_native = matches!(
@@ -3625,7 +3632,8 @@ fn run_sanitizer_with_prefix_cache(
                 target_channel,
                 TargetChannel::ApiDirect(WireProtocol::Gemini)
             );
-            let is_official_agy = draft.facts().client_origin.is_agy_cli();
+            let is_official_agy =
+                draft.facts().client_origin.is_agy_cli() && slot_ctx.official_passthrough;
             let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
             let scoped_key = session_seed
                 .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
@@ -5460,6 +5468,7 @@ impl FailoverRunner {
                 sticky_switched || acquired.sticky_generation > 1 || acquired.reset_generation > 0;
 
             let is_official_cc = facts.client_origin.is_verified_official_cc();
+            let is_official_agy = facts.client_origin.is_agy_cli();
             let is_official_aux = matches!(
                 facts.client_origin,
                 ClientOrigin::OfficialClaudeCode {
@@ -5472,7 +5481,9 @@ impl FailoverRunner {
                     target_channel,
                     is_official_cc,
                     is_official_aux,
+                    is_official_agy,
                     official_cc_passthrough_enabled,
+                    gemini_waf_cfg.official_passthrough,
                     vm_rec.as_ref().and_then(|v| v.persona_preset.as_deref()),
                     global_persona_preset.as_deref(),
                     gemini_waf_cfg.persona_preset.as_deref(),
@@ -10962,7 +10973,9 @@ mod tests {
                 TargetChannel::CcNativeCrag,
                 true,  // is_official_cc
                 false, // is_official_aux
+                false, // is_official_agy
                 true,  // official_cc_passthrough_enabled
+                true,  // gemini_official_passthrough_enabled
                 None,
                 Some(preset),
                 None,
@@ -10981,6 +10994,8 @@ mod tests {
             TargetChannel::CcNativeShm,
             true,
             false,
+            false,
+            true,
             true,
             Some("official"),
             Some("official_full"),
@@ -11005,6 +11020,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            true,
             None,
             Some("official"),
             None,
@@ -11020,6 +11037,8 @@ mod tests {
             true,
             true,
             false,
+            false,
+            true,
             Some("official"),
             Some("official"),
             None,
@@ -11048,6 +11067,8 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
+                true,
                 None,
                 Some("official_full"),
                 None,
@@ -11062,6 +11083,8 @@ mod tests {
                 TargetChannel::CcNativeCrag,
                 true,
                 false,
+                false,
+                true,
                 true,
                 Some("official"),
                 Some("official_full"),
@@ -11072,6 +11095,78 @@ mod tests {
             assert!(!pt_vm_ov);
             assert!(fixed_vm_ov);
         }
+
+        // 4c. `TargetChannel::GeminiCrag` wires `gemini.official_passthrough` cleanly!
+        let (pg_on, pt_g_on, fixed_g_on) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true, // is_official_agy
+            false,
+            true, // gemini_official_passthrough_enabled
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert_eq!(pg_on.as_deref(), Some("official_full"));
+        assert!(
+            pt_g_on,
+            "verified official agycli with gemini.official_passthrough=true must enable passthrough"
+        );
+        assert!(!fixed_g_on);
+
+        let (_, pt_g_off, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true, // is_official_agy
+            false,
+            false, // gemini_official_passthrough_enabled = false
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert!(
+            !pt_g_off,
+            "gemini.official_passthrough=false must disable passthrough"
+        );
+
+        let (_, pt_g_3p, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            false, // third-party client (not official agycli)
+            false,
+            true,
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert!(!pt_g_3p, "third-party client must not get agy passthrough");
+
+        let (pg_zero, pt_g_zero, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true,
+            false,
+            true,
+            None,
+            None,
+            Some("official_full"),
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::ZeroInject,
+                source: PromptPolicySource::Pool,
+                preset: None,
+                text: None,
+                client_system_policy: None,
+            },
+        );
+        assert_eq!(pg_zero.as_deref(), Some("zero"));
+        assert!(!pt_g_zero, "ZeroInject pool mode must disable passthrough");
 
         // 5. `failover::resolve_crag_prompt_spec_for_dispatch` respects Config 1 vs Config 2 sections.
         let spec = gateway_proto::spec::ClaudeCodeSpec::embedded();
@@ -11247,11 +11342,13 @@ mod tests {
         assert!(!extra_cc.contains_key("acp_admission_v1"));
         assert!(!extra_cc.contains_key("target_protocol_capabilities"));
 
-        let (preset, _, _) = resolve_slot_prompt_flags(
+        let (preset, pt_zero, _) = resolve_slot_prompt_flags(
             TargetChannel::GeminiCrag,
             false,
             false,
             false,
+            false,
+            true,
             None,
             None,
             None,
@@ -11264,6 +11361,7 @@ mod tests {
             },
         );
         assert_eq!(preset.as_deref(), Some("zero"));
+        assert!(!pt_zero);
 
         let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
             WireProtocol::Gemini,

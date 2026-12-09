@@ -318,6 +318,8 @@ pub struct GeminiWafConfig {
     #[serde(default)]
     pub prompt_normalization: PromptNormalizationMode,
     #[serde(default = "default_true")]
+    pub official_passthrough: bool,
+    #[serde(default = "default_true")]
     pub waf_enabled: bool,
     #[serde(default = "default_true")]
     pub strip_billing_headers: bool,
@@ -358,6 +360,7 @@ impl Default for GeminiWafConfig {
             global_prompt: None,
             persona_preset: None,
             prompt_normalization: PromptNormalizationMode::Auto,
+            official_passthrough: true,
             waf_enabled: true,
             strip_billing_headers: true,
             strip_sdk_intro: true,
@@ -399,8 +402,27 @@ impl GeminiWafConfig {
         // Also support flat `craggemini_*` keys directly on `obj`
         self.apply_compatibility_fields(obj);
 
-        // 2. Nested `gemini.waf_sanitizer` and `gemini.acp_spec` sections
+        // 2. Nested `gemini.official_passthrough`, `gemini.protocols`, `gemini.waf_sanitizer`,
+        //    and `gemini.acp_spec` sections
         if let Some(gem) = obj.get("gemini").and_then(Value::as_object) {
+            if let Some(opt) = gem
+                .get("official_passthrough")
+                .or_else(|| gem.get("officialPassthrough"))
+                .and_then(Value::as_bool)
+            {
+                self.official_passthrough = opt;
+            }
+            if gem
+                .get("protocols")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("google.gemini"))
+                .and_then(Value::as_object)
+                .and_then(|g| g.get("mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("convert"))
+            {
+                self.official_passthrough = false;
+            }
             if let Some(waf) = gem.get("waf_sanitizer").and_then(Value::as_object) {
                 self.apply_waf_sanitizer_fields(waf);
             }
@@ -409,6 +431,13 @@ impl GeminiWafConfig {
                     self.escape_slashes = parse_slash_escape_mode(esc, self.escape_slashes);
                 }
             }
+        }
+        if let Some(opt) = obj
+            .get("official_passthrough")
+            .or_else(|| obj.get("officialPassthrough"))
+            .and_then(Value::as_bool)
+        {
+            self.official_passthrough = opt;
         }
         if let Some(waf) = obj
             .get("waf_sanitizer")
@@ -921,10 +950,13 @@ impl GeminiWafPreSanitizer {
                         | OfficialHarnessKind::OfficialAttributionBlock
                 )
             );
-            let stripped = strip_inbound_official_text(&dir.text, strip_cc_codex);
-            let next = if is_agy_origin && is_agy_cli_system_text(&stripped) {
-                String::new()
-            } else if is_cc_origin && strip_cc_codex && stripped == dir.text {
+            // Classify raw directive text BEFORE stripping `<identity>` / `<user_information>` /
+            // `<skills>` (otherwise `is_agy_cli_system_text` sees already-stripped text and fails).
+            let raw_is_agy = is_agy_cli_system_text(&dir.text);
+            let strip_full_agy = raw_is_agy || is_agy_origin || origin_is_agy;
+            let stripped =
+                strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy);
+            let next = if is_cc_origin && strip_cc_codex && stripped == dir.text {
                 // Pure official CC/Env/Attribution block that did not carry mixed custom remainder.
                 String::new()
             } else {
@@ -966,32 +998,55 @@ impl GeminiWafPreSanitizer {
 
         // 2. Strip official prompts inside user-message `is_system_context` items and paired
         //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
-        //    code and benign custom prose intact.
+        //    code and benign custom prose intact. For verified `AgyCli` traffic, also unwrap
+        //    `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`, and strip
+        //    nested `Created At / Completed At` wrappers on inbound tool results so outer
+        //    `agy 1.5.20` never double-wraps them.
         let mut item_updates: Vec<(usize, String)> = Vec::new();
+        let mut tool_result_updates: Vec<(usize, String)> = Vec::new();
         for (idx, it) in draft.items().iter().enumerate() {
-            if it.readonly_protected || it.role != FlatRole::User {
+            if it.readonly_protected {
                 continue;
             }
-            if let FlatBlock::Text {
-                text,
-                signature: None,
-            } = &it.block
-            {
-                let cleaned = strip_inbound_official_from_user_item(
+            match &it.block {
+                FlatBlock::Text {
                     text,
-                    it.is_system_context,
-                    strip_cc_codex,
-                );
-                if cleaned != *text {
-                    item_updates.push((idx, cleaned));
+                    signature: None,
+                } if it.role == FlatRole::User => {
+                    let mut cleaned = strip_inbound_official_from_user_item(
+                        text,
+                        it.is_system_context,
+                        strip_cc_codex,
+                    );
+                    if origin_is_agy {
+                        cleaned = strip_agy_cli_user_envelopes(&cleaned);
+                    }
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
                 }
+                FlatBlock::ToolResult { output_text, .. } if origin_is_agy => {
+                    if output_text.contains("Created At:") && output_text.contains("Completed At:")
+                    {
+                        let cleaned = strip_agy_tool_result_timestamps(output_text);
+                        if cleaned != *output_text {
+                            tool_result_updates.push((idx, cleaned));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        if !item_updates.is_empty() {
+        if !item_updates.is_empty() || !tool_result_updates.is_empty() {
             let items = draft.items_mut();
             for (idx, updated) in item_updates {
                 if let FlatBlock::Text { text, .. } = &mut items[idx].block {
                     *text = updated;
+                }
+            }
+            for (idx, updated) in tool_result_updates {
+                if let FlatBlock::ToolResult { output_text, .. } = &mut items[idx].block {
+                    *output_text = updated;
                 }
             }
             retain_items_with_remap(draft, |_idx, it| {
@@ -1656,12 +1711,13 @@ impl GeminiWafPreSanitizer {
         // 3. Hoist `Thinking` items to the start of each contiguous `Assistant` segment.
         hoist_thinking_blocks_first(draft);
 
-        // 4. Resolve agy bridge `toolSummary` root parameter collisions (#1915).
-        remap_tool_summary_collisions(draft);
-
-        // 5. Register deterministic 55-byte CRAGGemini wire tool names in `draft.id_map` so long
-        //    (>55B) or special-char tool names round-trip losslessly across tool turns without
-        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 64B).
+        // 4. Register deterministic 46-byte CRAGGemini wire tool names in `draft.id_map` so long
+        //    (>46B) or special-char tool names round-trip losslessly across tool turns without
+        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 55B, and even a
+        //    defensive `mcp_crag_<8hex>_<wire>` <= 64B).
+        //    NOTE: Do NOT rename `toolSummary` -> `_client_toolSummary` outbound; CRAGGemini
+        //    strips/recovers client `toolSummary` natively so Google sees only official `agy`
+        //    `toolSummary` with zero `_client_toolSummary` fingerprint.
         register_crag_gemini_wire_tool_names(draft);
     }
 }
@@ -1686,6 +1742,8 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let existing_gp = detach_existing_global_prompt(draft, ctx, &cfg);
         let had_caller_leading_system = has_caller_leading_system_before_policy(draft, ctx, &cfg);
         let skip_contents_system_waf = self.apply_agy_cli_strip(draft);
+        let official_agy_passthrough =
+            ctx.official_passthrough && draft.facts().client_origin.is_agy_cli();
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to
         // caller directives, apply StrictPure strip, and insert operator `global_prompt` as a
@@ -1718,14 +1776,19 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Step D (WAF v2): three-track sanitization (`Header` / `System` / `Anchored` + `Tools`),
         // scrubbing ALL `Leading` directives (`global_prompt` + caller system) with
         // `deconflict_system_host_tags` and guarding Turn-1 user prose via `had_caller_leading_system`.
-        self.apply_waf_v2_internal(
-            draft,
-            ctx,
-            &cfg,
-            skip_contents_system_waf,
-            had_caller_leading_system,
-            Some(&mut is_operator_leading),
-        )?;
+        // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
+        // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
+        // still enforce official tag/envelope stripping and wire hygiene.
+        if !official_agy_passthrough {
+            self.apply_waf_v2_internal(
+                draft,
+                ctx,
+                &cfg,
+                skip_contents_system_waf,
+                had_caller_leading_system,
+                Some(&mut is_operator_leading),
+            )?;
+        }
 
         // Step B2 (Place post-WAF): relocate post-WAF caller leading directives into Turn-1
         // `<attached_system_prompt>` when `effective_placement == UserAttachment`, respecting
@@ -2047,8 +2110,215 @@ fn strip_cc_structural_sections(seg: &str) -> String {
     }
 }
 
-fn strip_agy_tag_blocks(text: &str) -> String {
-    let mut current = Cow::Borrowed(text);
+const AGY_OFFICIAL_SECTION_TAGS: &[&str] = &[
+    "identity",
+    "terminal_sandbox",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "subagents",
+    "cli_overrides",
+    "work_efficiently",
+    "skills",
+    "user_information",
+    "user_rules",
+    "mcp_servers",
+    "workflows",
+];
+
+const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"];
+
+static RE_AGY_TOOL_TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*(?:Created At|Completed At):[ \t]*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\r\n]*[ \t]*(?:\r?\n|$)",
+    )
+    .unwrap()
+});
+
+/// Finds an opening XML tag `<tag>` or `<tag ...>` starting at `pos` (where `bytes[pos] == b'<'`),
+/// returning `(open_end, is_self_closing)` if it matches `tag` (ASCII case-insensitive).
+fn match_open_xml_tag(text: &str, pos: usize, tag: &str) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let start = pos + 1;
+    if start + tag_bytes.len() >= bytes.len() {
+        return None;
+    }
+    if !bytes[start..start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
+        return None;
+    }
+    let after_name = start + tag_bytes.len();
+    let next_b = bytes[after_name];
+    if next_b != b'>' && next_b != b'/' && !next_b.is_ascii_whitespace() {
+        return None;
+    }
+    let rel_gt = text[after_name..].find('>')?;
+    let gt_pos = after_name + rel_gt;
+    let is_self_closing = gt_pos > after_name && bytes[gt_pos - 1] == b'/';
+    Some((gt_pos + 1, is_self_closing))
+}
+
+/// Finds a closing XML tag `</tag>` starting at `pos` (where `bytes[pos] == b'<'`),
+/// returning `close_end` if it matches `tag` (ASCII case-insensitive).
+fn match_close_xml_tag(text: &str, pos: usize, tag: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    if pos + 2 + tag_bytes.len() >= bytes.len() || bytes[pos + 1] != b'/' {
+        return None;
+    }
+    let start = pos + 2;
+    if !bytes[start..start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
+        return None;
+    }
+    let mut cur = start + tag_bytes.len();
+    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if cur < bytes.len() && bytes[cur] == b'>' {
+        Some(cur + 1)
+    } else {
+        None
+    }
+}
+
+/// Finds the matching closing tag span `(close_start, close_end)` for an opening tag whose inner
+/// content starts at `after_open`, tracking same-name nesting depth.
+fn find_matching_close_xml_tag(text: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut scan = after_open;
+    while let Some(rel) = text[scan..].find('<') {
+        let lt = scan + rel;
+        if let Some(close_end) = match_close_xml_tag(text, lt, tag) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((lt, close_end));
+            }
+            scan = close_end;
+            continue;
+        }
+        if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+            if !is_self_closing {
+                depth += 1;
+            }
+            scan = open_end;
+            continue;
+        }
+        scan = lt + 1;
+    }
+    None
+}
+
+fn strip_named_xml_blocks(text: &str, tags: &[&str]) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut mutated = false;
+    while let Some(rel) = text[cursor..].find('<') {
+        let lt = cursor + rel;
+        let mut matched: Option<usize> = None;
+        for tag in tags {
+            if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+                if is_self_closing {
+                    matched = Some(open_end);
+                    break;
+                }
+                if let Some((_, close_end)) = find_matching_close_xml_tag(text, open_end, tag) {
+                    matched = Some(close_end);
+                    break;
+                }
+            }
+        }
+        if let Some(skip_to) = matched {
+            out.push_str(&text[cursor..lt]);
+            cursor = skip_to;
+            mutated = true;
+        } else {
+            out.push_str(&text[cursor..lt + 1]);
+            cursor = lt + 1;
+        }
+    }
+    if !mutated {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn unwrap_named_xml_blocks(text: &str, tag: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut current = text.to_owned();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        let mut mutated = false;
+        while let Some(rel) = current[cursor..].find('<') {
+            let lt = cursor + rel;
+            if let Some((open_end, is_self_closing)) = match_open_xml_tag(&current, lt, tag) {
+                if is_self_closing {
+                    out.push_str(&current[cursor..lt]);
+                    cursor = open_end;
+                    mutated = true;
+                    continue;
+                }
+                if let Some((close_start, close_end)) =
+                    find_matching_close_xml_tag(&current, open_end, tag)
+                {
+                    out.push_str(&current[cursor..lt]);
+                    out.push_str(current[open_end..close_start].trim());
+                    cursor = close_end;
+                    mutated = true;
+                    continue;
+                }
+            }
+            out.push_str(&current[cursor..lt + 1]);
+            cursor = lt + 1;
+        }
+        if !mutated {
+            break;
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+    current
+}
+
+fn strip_agy_cli_user_envelopes(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let transformed = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+        let stripped = strip_named_xml_blocks(seg, AGY_USER_STRIP_ENVELOPE_TAGS);
+        let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
+        Cow::Owned(unwrapped)
+    });
+    if transformed == text {
+        return text.to_owned();
+    }
+    let collapsed = RE_MULTI_NEWLINE.replace_all(transformed.as_ref(), "\n\n");
+    collapsed.trim().to_owned()
+}
+
+fn strip_agy_tool_result_timestamps(text: &str) -> String {
+    let stripped = RE_AGY_TOOL_TIMESTAMP_LINE.replace_all(text, "");
+    if stripped == text {
+        return text.to_owned();
+    }
+    stripped.trim_matches(['\r', '\n']).to_owned()
+}
+
+fn strip_agy_tag_blocks_with_mode(text: &str, strip_full_agy: bool) -> String {
+    let mut current = if strip_full_agy {
+        Cow::Owned(strip_named_xml_blocks(text, AGY_OFFICIAL_SECTION_TAGS))
+    } else {
+        Cow::Borrowed(text)
+    };
     if current.contains("<identity") || current.contains("<IDENTITY") {
         let next = RE_AGY_IDENTITY_TAG_BLOCK.replace_all(&current, |caps: &Captures| {
             let inner = &caps[1];
@@ -2099,8 +2369,16 @@ fn strip_agy_tag_blocks(text: &str) -> String {
     current.into_owned()
 }
 
-fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
-    let mut cur = strip_agy_tag_blocks(seg);
+fn strip_agy_tag_blocks(text: &str) -> String {
+    strip_agy_tag_blocks_with_mode(text, false)
+}
+
+fn strip_official_from_unprotected_with_agy(
+    seg: &str,
+    strip_cc_codex: bool,
+    strip_full_agy: bool,
+) -> String {
+    let mut cur = strip_agy_tag_blocks_with_mode(seg, strip_full_agy);
     if cur.contains("Antigravity") || cur.contains("antigravity") {
         cur = RE_AGY_OPENING_SENTENCE.replace_all(&cur, "").into_owned();
     }
@@ -2129,12 +2407,24 @@ fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
     cur
 }
 
-fn strip_inbound_official_text(text: &str, strip_cc_codex: bool) -> String {
+fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
+    strip_official_from_unprotected_with_agy(seg, strip_cc_codex, false)
+}
+
+fn strip_inbound_official_text_with_agy(
+    text: &str,
+    strip_cc_codex: bool,
+    strip_full_agy: bool,
+) -> String {
     if text.trim().is_empty() {
         return text.to_owned();
     }
     let stripped = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
-        Cow::Owned(strip_official_from_unprotected(seg, strip_cc_codex))
+        Cow::Owned(strip_official_from_unprotected_with_agy(
+            seg,
+            strip_cc_codex,
+            strip_full_agy,
+        ))
     });
     if stripped == text {
         return text.to_owned();
@@ -6074,103 +6364,6 @@ fn hoist_thinking_blocks_first(draft: &mut AttemptDraft) {
     apply_staged_items_with_remap(draft, len, staged);
 }
 
-fn remap_tool_summary_collisions(draft: &mut AttemptDraft) {
-    const RESERVED_KEY: &str = "toolSummary";
-    const BASE_ALIAS: &str = "_client_toolSummary";
-
-    let mut remapped_tools: Vec<(usize, String, String, Value)> = Vec::new();
-    for (t_idx, tool) in draft.tools().iter().enumerate() {
-        let Some(schema_obj) = tool.input_schema.as_object() else {
-            continue;
-        };
-        let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
-            continue;
-        };
-        if !props.contains_key(RESERVED_KEY) {
-            continue;
-        }
-
-        let mut alias = BASE_ALIAS.to_owned();
-        let mut suffix = 2usize;
-        while props.contains_key(&alias) {
-            alias = format!("{BASE_ALIAS}_{suffix}");
-            suffix += 1;
-        }
-
-        let mut new_schema = schema_obj.clone();
-        let mut new_props = props.clone();
-        if let Some(prop_val) = new_props.remove(RESERVED_KEY) {
-            new_props.insert(alias.clone(), prop_val);
-        }
-        new_schema.insert("properties".to_owned(), Value::Object(new_props));
-
-        if let Some(req_arr) = new_schema.get_mut("required").and_then(Value::as_array_mut) {
-            for entry in req_arr.iter_mut() {
-                if entry.as_str() == Some(RESERVED_KEY) {
-                    *entry = Value::String(alias.clone());
-                }
-            }
-        }
-
-        remapped_tools.push((t_idx, tool.name.clone(), alias, Value::Object(new_schema)));
-    }
-
-    if remapped_tools.is_empty() {
-        return;
-    }
-
-    let mut alias_by_tool: HashMap<String, String> = HashMap::with_capacity(remapped_tools.len());
-    {
-        let tools_mut = draft.tools_mut();
-        for (t_idx, tool_name, alias, updated_schema) in remapped_tools {
-            tools_mut[t_idx].input_schema = updated_schema;
-            alias_by_tool.insert(tool_name, alias);
-        }
-    }
-
-    for (tool_name, alias) in &alias_by_tool {
-        draft
-            .id_map
-            .record_tool_param_name(tool_name.clone(), RESERVED_KEY, alias.clone());
-    }
-
-    // Rewrite unsigned historical `ToolCall.args_json` for tools with remapped `toolSummary`.
-    let mut call_updates: Vec<(usize, String)> = Vec::new();
-    for (idx, item) in draft.items().iter().enumerate() {
-        if item.readonly_protected {
-            continue;
-        }
-        if let FlatBlock::ToolCall {
-            name,
-            args_json,
-            signature: None,
-            ..
-        } = &item.block
-        {
-            if let Some(alias) = alias_by_tool.get(name) {
-                if args_json.contains(RESERVED_KEY) {
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(args_json) {
-                        if let Some(val) = obj.remove(RESERVED_KEY) {
-                            obj.insert(alias.clone(), val);
-                            if let Ok(serialized) = serde_json::to_string(&Value::Object(obj)) {
-                                call_updates.push((idx, serialized));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !call_updates.is_empty() {
-        let items_mut = draft.items_mut();
-        for (idx, updated_args) in call_updates {
-            if let FlatBlock::ToolCall { args_json, .. } = &mut items_mut[idx].block {
-                *args_json = updated_args;
-            }
-        }
-    }
-}
-
 fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
     use gateway_proto::wire::gemini::{
         MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, make_gemini_wire_tool_name,
@@ -6787,7 +6980,8 @@ mod tests {
         }
         assert_eq!(draft.items()[2].block, FlatBlock::text("Calling bash now"));
 
-        // Tools description + nested property description scrubbed; `name` untouched; `toolSummary` remapped
+        // Tools description + nested property description scrubbed; `name` untouched;
+        // ZERO `_client_toolSummary` outbound fingerprint (CRAGGemini handles `toolSummary` natively).
         let tool = &draft.tools()[0];
         assert_eq!(tool.name, "bash");
         assert_eq!(
@@ -6798,22 +6992,17 @@ mod tests {
             tool.input_schema["properties"]["command"]["description"],
             "as an assistant: run command"
         );
-        assert!(tool.input_schema["properties"].get("toolSummary").is_none());
+        assert!(tool.input_schema["properties"].get("toolSummary").is_some());
         assert!(
             tool.input_schema["properties"]
                 .get("_client_toolSummary")
-                .is_some()
+                .is_none()
         );
         assert_eq!(
             tool.input_schema["required"],
-            json!(["command", "_client_toolSummary"])
+            json!(["command", "toolSummary"])
         );
-        assert_eq!(
-            draft
-                .id_map
-                .to_client_tool_param("bash", "_client_toolSummary"),
-            "toolSummary"
-        );
+        assert!(!draft.id_map.has_tool_param_rewrites());
 
         // Regression (#43 P1-3): `clean_tool_output_billing_leaks` must NOT truncate `git diff` / source
         // lines containing `x-anthropic-billing-header:` mid-line, while still scrubbing standalone header lines!
@@ -8739,5 +8928,172 @@ mod tests {
         let cfg = GeminiWafConfig::default();
         let mask = compute_pool_operator_directive_mask(&draft, &ctx, &cfg);
         assert_eq!(mask, vec![true, false]);
+    }
+
+    #[test]
+    fn agy_cli_strip_classifies_before_stripping_full_official_tags_and_envelopes() {
+        let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        facts.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.5.27")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: concat!(
+                "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+                "<terminal_sandbox>\nSandbox rules.\n</terminal_sandbox>\n",
+                "<artifacts>\nArtifact instructions.\n</artifacts>\n",
+                "<conversation_transcript>\nTranscript path.\n</conversation_transcript>\n",
+                "<guidelines>\nBehavioral guidelines.\n</guidelines>\n",
+                "<communication_style>\nConcise.\n</communication_style>\n",
+                "<slash_commands>\n/plan\n</slash_commands>\n",
+                "<messaging>\nReactive wakeup.\n</messaging>\n",
+                "<subagents>\nSubagent rules.\n</subagents>\n",
+                "<cli_overrides>\n1.5.27 cli override leakage test.\n</cli_overrides>\n",
+                "<work_efficiently>\nWork efficiently and batch independent calls.\n</work_efficiently>\n",
+                "<skills>\nAvailable skills: /home/u/.gemini/antigravity-cli/builtin/skills\n</skills>\n",
+                "<user_rules>\nGlobal rules.\n</user_rules>\n",
+                "<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>"
+            )
+            .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(
+            0,
+            concat!(
+                "<ADDITIONAL_METADATA>\nCurrent time: 2026-12-09T16:00:00Z\n</ADDITIONAL_METADATA>\n",
+                "<USER_SETTINGS_CHANGE>\nmode=auto\n</USER_SETTINGS_CHANGE>\n",
+                "<USER_REQUEST>\nInspect Cargo.toml and keep `as Codex` untouched under passthrough.\n</USER_REQUEST>"
+            ),
+        ));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_1".to_owned(),
+                name: "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit".to_owned(),
+                args_json: r#"{"path":"Cargo.toml","toolSummary":"read Cargo.toml"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_1".to_owned(),
+                tool_name: Some(
+                    "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit".to_owned(),
+                ),
+                output_text: concat!(
+                    "Created At: 2026-12-09T16:00:01Z\n",
+                    "Completed At: 2026-12-09T16:00:02Z\n",
+                    "[package]\nname = \"demo\"\n",
+                    "Created At: 2026-12-09T16:00:03Z\n",
+                    "Completed At: 2026-12-09T16:00:04Z"
+                )
+                .to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.tools.push(FlatToolDef::function(
+            "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit",
+            Some("Prefer read_file over cat in codemode".to_owned()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "toolSummary": { "type": "string" }
+                },
+                "required": ["path", "toolSummary"]
+            }),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = make_gemini_ctx();
+        ctx.official_passthrough = true;
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &ctx)
+            .unwrap();
+
+        // 1. All official `agycli` 1.5.20/1.5.27 system prompt tags stripped completely;
+        //    ZERO `<cli_overrides>` or `<attached_system_prompt>` dumped into `contents[0]`.
+        assert!(
+            draft.directives().is_empty(),
+            "expected all official agycli directives stripped, got: {:?}",
+            draft.directives()
+        );
+        let FlatBlock::Text { text: user0, .. } = &draft.items()[0].block else {
+            panic!("expected user text item 0");
+        };
+        assert!(!user0.contains("<attached_system_prompt>"));
+        assert!(!user0.contains("<cli_overrides>"));
+        assert!(!user0.contains("<work_efficiently>"));
+        assert!(!user0.contains("<ADDITIONAL_METADATA>"));
+        assert!(!user0.contains("<USER_SETTINGS_CHANGE>"));
+        assert!(!user0.contains("<USER_REQUEST>"));
+        assert_eq!(
+            user0,
+            "Inspect Cargo.toml and keep `as Codex` untouched under passthrough."
+        );
+
+        // 2. Nested `Created At / Completed At` wrappers stripped from tool result.
+        let FlatBlock::ToolResult { output_text, .. } = &draft.items()[2].block else {
+            panic!("expected tool result item 2");
+        };
+        assert_eq!(output_text, "[package]\nname = \"demo\"");
+
+        // 3. `official_passthrough=true` skips Step D brand-scrubbing on tool descriptions,
+        //    ZERO `_client_toolSummary` outbound, and wire tool name <= 46B.
+        let tool = &draft.tools()[0];
+        assert_eq!(
+            tool.description.as_deref(),
+            Some("Prefer read_file over cat in codemode")
+        );
+        assert!(
+            tool.input_schema["properties"]
+                .get("_client_toolSummary")
+                .is_none()
+        );
+        let wire_name = draft.id_map.to_upstream_tool_name(&tool.name);
+        assert!(
+            wire_name.len() <= 46,
+            "wire tool name `{wire_name}` exceeds 46B budget"
+        );
+    }
+
+    #[test]
+    fn gemini_waf_config_parses_official_passthrough_and_convert_mode() {
+        let def = GeminiWafConfig::from_routing_json(&json!({}));
+        assert!(def.official_passthrough);
+
+        let off = GeminiWafConfig::from_routing_json(&json!({
+            "gemini": { "official_passthrough": false }
+        }));
+        assert!(!off.official_passthrough);
+
+        let convert = GeminiWafConfig::from_routing_json(&json!({
+            "gemini": {
+                "official_passthrough": true,
+                "protocols": { "google.gemini": { "mode": "convert" } }
+            }
+        }));
+        assert!(!convert.official_passthrough);
     }
 }

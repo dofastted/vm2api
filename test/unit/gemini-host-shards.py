@@ -2314,3 +2314,67 @@ assert usage_payload == {
     "error": "gemini_egress_setup_failed",
 }, usage_payload
 print("EGRESS_REASON_2912_OK")
+
+# 15. Outbound alignment: machine-id unification (new seed + rev<=1 self-heal, preserving rev>=2),
+#     jetski_state.pbtxt installation_uuid alignment, default Linux platform, and no redundant SSH_CONNECTION.
+with tempfile.TemporaryDirectory(prefix="gemini-outbound-align-") as oa_tmp:
+    oa_root = Path(oa_tmp)
+    h_oa = impl.Host.__new__(impl.Host)
+    h_oa.directory = oa_root
+
+    # 15a. Missing platform defaults to "linux"
+    assert impl._sanitize_computer_profile({"schema_version": 1})["platform"] == "linux"
+    assert impl._sanitize_computer_profile({"schema_version": 1, "platform": "windows"})["platform"] == "windows"
+
+    # 15b. New env without env_dir/machine-id seeds from computer/system/etc/machine-id
+    env_new_id = "gemini-newmid000000000000000000"
+    env_new_dir = oa_root / env_new_id
+    (env_new_dir / "computer" / "system" / "etc").mkdir(parents=True)
+    comp_mid = "c" * 32
+    (env_new_dir / "computer" / "system" / "etc" / "machine-id").write_text(comp_mid + "\n", encoding="ascii")
+    env_new = {"id": env_new_id, "computer_profile": {"fingerprint_rev": 1, "device": {"machine_id": comp_mid}}}
+    seeded_mid_path = h_oa.ensure_env_machine_id(env_new)
+    assert seeded_mid_path.read_text(encoding="ascii").strip() == comp_mid
+
+    # 15c. Existing env_dir/machine-id self-heals mismatched computer/system/etc/machine-id when rev<=1
+    env_old_id = "gemini-oldmid000000000000000000"
+    env_old_dir = oa_root / env_old_id
+    (env_old_dir / "computer" / "system" / "etc").mkdir(parents=True)
+    env_mid_file = env_old_dir / "machine-id"
+    env_mid_file.write_text("d" * 32 + "\n", encoding="ascii")
+    (env_old_dir / "computer" / "system" / "etc" / "machine-id").write_text("e" * 32 + "\n", encoding="ascii")
+    (env_old_dir / "computer" / "computer-profile.json").write_text(
+        json.dumps({"fingerprint_rev": 1, "device": {"machine_id": "e" * 32}}) + "\n", encoding="utf-8"
+    )
+    h_oa._align_computer_machine_id_to_env(
+        env_old_dir, {"id": env_old_id, "computer_profile": {"fingerprint_rev": 1}}, env_mid_file
+    )
+    assert (env_old_dir / "computer" / "system" / "etc" / "machine-id").read_text(encoding="ascii").strip() == "d" * 32
+    assert json.loads((env_old_dir / "computer" / "computer-profile.json").read_text(encoding="utf-8"))["device"]["machine_id"] == "d" * 32
+
+    # 15d. Explicit reset (fingerprint_rev >= 2) is NOT overwritten
+    (env_old_dir / "computer" / "system" / "etc" / "machine-id").write_text("f" * 32 + "\n", encoding="ascii")
+    h_oa._align_computer_machine_id_to_env(
+        env_old_dir, {"id": env_old_id, "computer_profile": {"fingerprint_rev": 2}}, env_mid_file
+    )
+    assert (env_old_dir / "computer" / "system" / "etc" / "machine-id").read_text(encoding="ascii").strip() == "f" * 32
+
+    # 15e. _write_agy_installation_ids aligns jetski_state.pbtxt installation_uuid while preserving other lines
+    home_oa = oa_root / "home"
+    cli_dir = home_oa / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    (cli_dir / "jetski_state.pbtxt").write_text(
+        'first_run: false\ninstallation_uuid: "00000000-0000-4000-8000-000000000000"\n',
+        encoding="utf-8",
+    )
+    uid_oa = os.getuid()
+    new_iid = "66666666-6666-4666-8666-666666666601"
+    assert impl._write_agy_installation_ids(home_oa, uid_oa, new_iid, anchor_dir=oa_root) is True
+    pbtxt = (cli_dir / "jetski_state.pbtxt").read_text(encoding="utf-8")
+    assert f'installation_uuid: "{new_iid}"' in pbtxt
+    assert "first_run: false" in pbtxt
+
+    # 15f. No redundant SSH_CONNECTION=127.0.0.1 12345 127.0.0.1 22 in gemini-host.py
+    host_src = (ROOT / "scripts" / "gemini-host.py").read_text(encoding="utf-8")
+    assert "127.0.0.1 12345 127.0.0.1 22" not in host_src
+print("OUTBOUND_ALIGN_HOST_OK")
