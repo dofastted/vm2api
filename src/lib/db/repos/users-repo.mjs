@@ -64,6 +64,21 @@ const COLUMNS = [
   'deleted_at',
 ]
 
+function toFiniteNumber(val, fallback = 0) {
+  if (val == null || val === '' || typeof val === 'boolean') return fallback
+  const n = Number(val)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function toPgInt32(val, fallback = 0) {
+  if (val == null || val === '' || typeof val === 'boolean') return fallback
+  const n = Number(val)
+  if (!Number.isFinite(n)) return fallback
+  const t = Math.trunc(n)
+  if (t < -2147483648 || t > 2147483647) return fallback
+  return t
+}
+
 function rowToRec(row) {
   if (!row) return null
   return {
@@ -72,9 +87,9 @@ function rowToRec(row) {
     username: row.username,
     password_hash: row.password_hash,
     role: row.role,
-    balance: Number(row.balance) || 0,
-    concurrency: Number(row.concurrency) || 0,
-    vm_create_quota: Number(row.vm_create_quota) || 0,
+    balance: toFiniteNumber(row.balance, 0),
+    concurrency: toPgInt32(row.concurrency, 0),
+    vm_create_quota: toPgInt32(row.vm_create_quota, 0),
     status: row.status,
     enabled: row.status === 'active',
     notes: row.notes ?? '',
@@ -92,12 +107,22 @@ function statusOf(rec) {
 }
 
 function valueForColumn(rec, c) {
-  if (c === 'email') return rec.email ?? `${rec.username}@panel.local`
+  if (c === 'username') return rec.username == null ? null : String(rec.username).trim()
+  if (c === 'email') {
+    const rawEmail = rec.email == null ? '' : String(rec.email).trim()
+    if (rawEmail) return rawEmail
+    const uname = rec.username == null ? '' : String(rec.username).trim()
+    return `${uname}@panel.local`
+  }
+  if (c === 'role') {
+    const rawRole = rec.role == null ? '' : String(rec.role).trim()
+    return rawRole || 'user'
+  }
   if (c === 'status') return statusOf(rec)
-  if (c === 'balance') return rec.balance ?? 0
-  if (c === 'concurrency') return rec.concurrency ?? 5
-  if (c === 'vm_create_quota') return rec.vm_create_quota ?? 0
-  if (c === 'notes') return rec.notes ?? ''
+  if (c === 'balance') return toFiniteNumber(rec.balance, 0)
+  if (c === 'concurrency') return toPgInt32(rec.concurrency, 5)
+  if (c === 'vm_create_quota') return toPgInt32(rec.vm_create_quota, 0)
+  if (c === 'notes') return rec.notes == null ? '' : String(rec.notes)
   if (c === 'deleted_at') return null
   return rec[c] ?? null
 }
@@ -248,8 +273,9 @@ export class UsersRepo {
       PG_INSERT_SQL,
       COLUMNS.map((c) => valueForColumn(rec, c)),
     )
-    this.invalidateUser({ id: rec.id, username: rec.username })
-    return rowToRec(res?.rows?.[0] || null)
+    const created = rowToRec(res?.rows?.[0] || null)
+    this.invalidateUser({ id: rec.id, username: created?.username ?? rec.username })
+    return created
   }
 
   update(rec) {
@@ -265,8 +291,9 @@ export class UsersRepo {
     if (!pgPool) return this.update(rec)
     const prev = await this.getByIdAsync(rec.id)
     const res = await pgPool.query(PG_UPDATE_SQL, [...UPDATE_COLUMNS.map((c) => valueForColumn(rec, c)), rec.id])
-    this.invalidateUser({ id: rec.id, username: rec.username, prevUsername: prev?.username })
-    return rowToRec(res?.rows?.[0] || null)
+    const updated = rowToRec(res?.rows?.[0] || null)
+    this.invalidateUser({ id: rec.id, username: updated?.username ?? rec.username, prevUsername: prev?.username })
+    return updated
   }
 
   /** Record a sign-in timestamp without touching balance, credentials, role, status, or updated_at. */
@@ -338,21 +365,26 @@ export class UsersRepo {
 
   /** Atomic balance credit/debit (redeem, billing). Negative delta = charge. */
   addBalance(id, delta) {
+    if (!id) return null
     const prev = this.getById(id)
-    this._addBalance.run(Number(delta) || 0, new Date().toISOString(), id)
+    const d = toFiniteNumber(delta, 0)
+    this._addBalance.run(d, new Date().toISOString(), id)
     this.invalidateUser({ id, username: prev?.username })
     return this.getById(id)
   }
 
   async addBalanceAsync(id, delta) {
+    if (!id) return null
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.addBalance(id, delta)
     const prev = await this.getByIdAsync(id)
+    const d = toFiniteNumber(delta, 0)
     const res = await pgPool.query(
       'UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL RETURNING *',
-      [Number(delta) || 0, new Date().toISOString(), id],
+      [d, new Date().toISOString(), id],
     )
-    this.invalidateUser({ id, username: prev?.username })
-    return rowToRec(res?.rows?.[0] || null)
+    const updated = rowToRec(res?.rows?.[0] || null)
+    this.invalidateUser({ id, username: updated?.username || prev?.username })
+    return updated
   }
 }

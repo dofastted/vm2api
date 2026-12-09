@@ -8,6 +8,7 @@ import { toUsageLogRow } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import {
   isOfficialClaudeCodeTraffic,
   CRS_OFFICIAL_SYSTEM,
@@ -610,4 +611,72 @@ test('toUsageLogRow computes actualInputTokens from cached + raw upstream attemp
     ],
   )
   assert.equal(openaiRow.actualInputTokens, 3223)
+})
+
+test('UsersRepo PG18 + sync: trims username/email, coerces INTEGER/DOUBLE columns, and blocks NaN/Infinity balance poisoning', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-users-repo-pg18-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'users_repo_pg18' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const repo = new UsersRepo(testDb.db, { pgPool: testDb.pgPool })
+  const syncRepo = new UsersRepo(testDb.db)
+  const nowIso = new Date().toISOString()
+
+  // 1. Trimmed username + blank email fallback avoids unique('') collision and matches getByUsernameAsync
+  const u1 = await repo.insertAsync({
+    id: 'u-trim-1',
+    username: '  tenant_trim_1  ',
+    email: '   ',
+    password_hash: 'hash1',
+    role: '  ',
+    balance: Number.POSITIVE_INFINITY,
+    concurrency: 7.9,
+    vm_create_quota: 'not-an-int',
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+  assert.equal(u1.username, 'tenant_trim_1')
+  assert.equal(u1.email, 'tenant_trim_1@panel.local')
+  assert.equal(u1.role, 'user')
+  assert.equal(u1.balance, 0)
+  assert.equal(u1.concurrency, 7)
+  assert.equal(u1.vm_create_quota, 0)
+
+  const u2 = syncRepo.insert({
+    id: 'u-trim-2',
+    username: '  tenant_trim_2  ',
+    email: '',
+    password_hash: 'hash2',
+    concurrency: 9_999_999_999,
+    balance: 15,
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+  assert.equal(u2.username, 'tenant_trim_2')
+  assert.equal(u2.email, 'tenant_trim_2@panel.local')
+  assert.equal(u2.concurrency, 5)
+  assert.equal((await repo.getByUsernameAsync('TENANT_TRIM_1'))?.id, 'u-trim-1')
+  assert.equal(syncRepo.getByUsername('tenant_trim_2')?.id, 'u-trim-2')
+
+  // 2. Non-finite deltas never write IEEE-754 Infinity/NaN into PG18 DOUBLE PRECISION
+  await repo.addBalanceAsync('u-trim-1', 20)
+  await repo.addBalanceAsync('u-trim-1', Number.POSITIVE_INFINITY)
+  await repo.addBalanceAsync('u-trim-1', Number.NaN)
+  syncRepo.addBalance('u-trim-1', Number.NEGATIVE_INFINITY)
+  const afterDebit = await repo.addBalanceAsync('u-trim-1', -23.5)
+  assert.equal(afterDebit.balance, -3.5)
+  assert.equal((await repo.getByIdAsync('u-trim-1'))?.balance, -3.5)
+
+  // 3. Rename trims new username and invalidates old username lookup
+  const renamed = await repo.updateAsync({
+    ...afterDebit,
+    username: '  tenant_renamed_1  ',
+    email: '',
+  })
+  assert.equal(renamed.username, 'tenant_renamed_1')
+  assert.equal(renamed.email, 'tenant_renamed_1@panel.local')
+  assert.equal(await repo.getByUsernameAsync('tenant_trim_1'), null)
+  assert.equal((await repo.getByUsernameAsync('tenant_renamed_1'))?.id, 'u-trim-1')
 })
