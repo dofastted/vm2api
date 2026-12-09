@@ -41,7 +41,8 @@ use gateway_proto::wire::anthropic::{
 };
 use gateway_proto::{
     ClaudeCodeSpec, DEFAULT_CC_REQUEST_CLASS, compute_fingerprint_from_text_utf16, current_spec,
-    normalize_allowed_cc_request_class, strip_billing_lines_from_text, uuid_from_seed,
+    normalize_allowed_cc_1p_request_class, normalize_allowed_cc_code_request_class,
+    strip_billing_lines_from_text, uuid_from_seed, wire_tool_name_with_spec,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -178,10 +179,10 @@ const AUTO_14_BETAS: &[&str] = &[
 
 const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-/// Strongly-typed CC `2.1.337` request body locking the exact 11 core top-level field order
-/// while preserving optional caller wire fields (`tool_choice`, sampling controls, `speed`,
-/// `service_tier`, `safeguards`, `thread`/`thread_id`, `fallbacks`, `request_tags`, `mcp_servers`,
-/// `container`, `inference_geo`) strictly when present.
+/// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
+/// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,
+/// context_management, (safeguards), output_config, (speed), (thread), diagnostics, stream`)
+/// while omitting non-CC fields (`temperature`, `top_p`, `top_k`, `stop_sequences`, `tool_choice`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CcNativeMessagesPayload {
     pub model: String,
@@ -190,37 +191,27 @@ pub struct CcNativeMessagesPayload {
     pub system: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     pub max_tokens: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub safeguards: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallbacks: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,7 +231,6 @@ pub struct CcNativeMessagesPayload {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CcPromptMode {
-    Passthrough,
     Official,
     OfficialFull,
     Zero,
@@ -257,34 +247,14 @@ fn normalize_cc_preset_name(raw: Option<&str>) -> &'static str {
         Some("zero" | "0" | "replace" | "zero-inject" | "zero_inject") => "zero",
         Some("custom") => "custom",
         Some("official") => "official",
-        Some("passthrough") => "passthrough",
         _ => "official_full",
     }
 }
 
-fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
-    let preset = normalize_cc_preset_name(ctx.persona_preset.as_deref());
-    let is_official_aux = matches!(
-        draft.facts().client_origin,
-        gateway_ir::ClientOrigin::OfficialClaudeCode {
-            tier: gateway_ir::OfficialCcOriginTier::OfficialAuxiliary,
-            ..
-        }
-    );
-    if is_official_aux {
-        return CcPromptMode::Passthrough;
-    }
-    if ctx.fixed_official {
-        return match preset {
-            "official" => CcPromptMode::Official,
-            _ => CcPromptMode::OfficialFull,
-        };
-    }
-    if preset == "passthrough" || (ctx.official_passthrough && !matches!(preset, "zero" | "custom"))
-    {
-        return CcPromptMode::Passthrough;
-    }
-    match preset {
+fn resolve_cc_prompt_mode(_draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
+    // Zero passthrough: every inbound CC and non-CC request on CRAG / CC slot traffic is
+    // rebuilt into `2.1.337` interactive `cli` structure (never `Passthrough`).
+    match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
         "zero" => CcPromptMode::Zero,
         "custom" => CcPromptMode::Custom,
         "official" => CcPromptMode::Official,
@@ -597,7 +567,7 @@ impl CcNativeBuilder {
         //    strictly from resolved `SlotContext` & `OfficialAuxiliary` — Config 1 (`Official`) and
         //    Config 2 (`OfficialFull`) with `fixed_official=true` ALWAYS lock and NEVER passthrough.
         let prompt_mode = resolve_cc_prompt_mode(draft, ctx);
-        let is_official_cc_inbound = prompt_mode == CcPromptMode::Passthrough;
+        let is_official_cc_inbound = false;
         let is_shm_channel = ctx.channel == TargetChannel::CcNativeShm;
         let is_crag_native_channel = matches!(
             ctx.channel,
@@ -646,10 +616,11 @@ impl CcNativeBuilder {
         let wants_structured_outputs = draft.params().response_format.is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
 
-        // 5. Build ordered `anthropic-beta` token list (15 default / 15 haiku-5 / 11 haiku-4-5 / 14 auto)
-        //    plus conditional betas (`compact-*`, `advisor-tool-*`, `thinking-display-updates-*`,
-        //    `structured-outputs-*`, `context-1m-*`) minus any `sticky_rejected_betas`.
-        let active_betas = build_ordered_anthropic_betas_full(
+        // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
+        //    11 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
+        //    betas minus any `sticky_rejected_betas`. When `thinking_val` degrades to `None`,
+        //    atomically strip all `thinking-*` and `interleaved-thinking-*` betas.
+        let mut active_betas = build_ordered_anthropic_betas_full(
             &model_lower,
             is_auto_model,
             is_legacy_haiku,
@@ -661,6 +632,12 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
+        if has_unsigned_open_loop_assistant && thinking_val.is_none() {
+            active_betas.retain(|b| {
+                let lower = b.to_ascii_lowercase();
+                !lower.starts_with("thinking-") && lower != BETA_INTERLEAVED_THINKING
+            });
+        }
         let active_beta_lower: HashSet<String> = active_betas
             .iter()
             .map(|b| b.to_ascii_lowercase())
@@ -757,25 +734,17 @@ impl CcNativeBuilder {
         // Resolve subagent dispatch telemetry (request-class, parent-session-id, cc_is_subagent).
         let subagent_telemetry = resolve_cc_subagent_telemetry(draft);
 
-        // Entrypoint coherence: Config 1 (`Official`) uses CLI identity + `cc_entrypoint=cli` + `(external, cli)`;
-        // Config 2 (`OfficialFull`) uses SDK identity + `cc_entrypoint=sdk-cli` + `(external, sdk-cli)`.
-        let entrypoint = match prompt_mode {
-            CcPromptMode::Official => "cli",
-            _ => "sdk-cli",
-        };
+        // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
+        // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).
+        let entrypoint = "cli";
 
-        // 10. Build `system` (`Option<Vec<Value>>`) strictly according to `prompt_mode`:
-        // - `Passthrough`: preserve caller's non-billing top-level `system[]` blocks cleanly (fixes Drift A).
+        // 10. Build `system` (`Option<Vec<Value>>`) strictly according to rebuilt `prompt_mode`:
         // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
         // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm` (without `emit_fixed_opt` or `count_tokens`):
-        //   emit `None` directly so CRAG generates the single locked template from `prompt_spec`
-        //   without 12 KiB of wasted boilerplate or secondary JSON DOM re-parsing in `crag_uds.rs`.
-        // - `Official` (with `emit_fixed_opt` / `count_tokens`): minimal `[billing, CLI_IDENTITY]`.
+        //   emit `None` directly so CRAG generates the single locked template from `prompt_spec`.
+        // - `Official` (with `emit_fixed_opt` / `count_tokens`): minimal `[billing, CC_CLI_IDENTITY]`.
         // - `OfficialFull` (with `emit_fixed_opt` / `count_tokens`): 4 fixed `2.1.337` blocks.
         let mut system_blocks = match prompt_mode {
-            CcPromptMode::Passthrough => {
-                build_passthrough_system_blocks(draft, allow_caching_scope, default_ttl)
-            }
             CcPromptMode::Zero | CcPromptMode::Custom => {
                 build_custom_or_zero_system_blocks(draft, default_ttl)
             }
@@ -810,8 +779,7 @@ impl CcNativeBuilder {
             }
         };
 
-        // 11. Build `tools` (`Option<Vec<Value>>`), honoring `ToolChoice` & atomic beta stripping.
-        //     Default `eager_input_streaming` is `false` (matching live CC `2.1.337` `-p` 0/12 tools).
+        // 11. Build `tools` (`Option<Vec<Value>>`), honoring `ToolChoice` filtering & atomic beta stripping.
         let eager_streaming = opts.eager_tool_streaming.unwrap_or(false);
         let mut tools_val = build_cc_tools_array(
             draft.tools(),
@@ -821,8 +789,6 @@ impl CcNativeBuilder {
             &rejected_betas,
             &spec,
         );
-        let has_tools = tools_val.as_ref().is_some_and(|t| !t.is_empty());
-        let tool_choice_val = build_cc_tool_choice_value(draft, has_tools, thinking_active);
 
         // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair
         //     (including CC 2.1.328+ top-level automatic `body.cache_control`).
@@ -868,25 +834,31 @@ impl CcNativeBuilder {
             allow_extended_ttl,
         );
 
-        // 13. Resolve deterministic session / prompt / request UUIDs & `metadata`.
+        // 13. Resolve session UUID, human-turn-derived `prompt_uuid`, and fresh per-attempt
+        //     random UUIDv4 `x-client-request-id` + `metadata`.
         let session_uuid = resolve_cc_session_uuid(draft, ctx, opts);
-        let prompt_uuid = uuid_from_seed(&format!(
-            "cc-prompt-2.1.337:{}:{}",
-            session_uuid,
-            messages.len()
-        ));
-        let request_uuid = uuid_from_seed(&format!(
-            "cc-req-2.1.337:{}:{}:{}",
-            session_uuid, ctx.slot_id, ctx.attempt
-        ));
+        let prompt_uuid = draft
+            .passthrough()
+            .extra_fields
+            .get("inbound_cc_prompt_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let human_turns = count_human_prompt_turns(draft);
+                uuid_from_seed(&format!("cc-prompt-2.1.337:{session_uuid}:{human_turns}"))
+                    .to_string()
+            });
+        let request_uuid = uuid::Uuid::new_v4().to_string();
         let metadata_val = if is_count_tokens {
             None
         } else {
             Some(build_cc_metadata(draft, ctx, &session_uuid))
         };
 
-        // 14. Build `context_management`, `output_config`, `diagnostics`, and preserved caller wire fields
-        //     (respecting atomic sticky-beta stripping).
+        // 14. Build `context_management`, `output_config`, `diagnostics`, and preserved CC fields
+        //     (respecting atomic sticky-beta stripping; stripping non-CC sampling/tool_choice).
         let allow_compact_20260112 = !rejected_betas.contains(BETA_COMPACT_20260112);
         let allow_compact_20260904 = !rejected_betas.contains(BETA_COMPACT_20260904);
         let context_management_val = if is_count_tokens || !allow_context_mgmt {
@@ -911,7 +883,7 @@ impl CcNativeBuilder {
                 }
             }
             (!existing.is_null()).then_some(existing)
-        } else if !is_official_cc_inbound && thinking_active {
+        } else if thinking_active {
             Some(json!({
                 "edits": [
                     {
@@ -932,12 +904,12 @@ impl CcNativeBuilder {
 
         let diagnostics_val = if is_count_tokens || !allow_diagnostics {
             None
+        } else if ctx.slot_switched {
+            Some(json!({ "previous_message_id": Value::Null }))
         } else if let Some(existing) = draft.passthrough().anthropic_diagnostics.clone() {
             Some(existing)
-        } else if !is_official_cc_inbound {
-            Some(json!({ "previous_message_id": Value::Null }))
         } else {
-            None
+            Some(json!({ "previous_message_id": Value::Null }))
         };
 
         let stream_flag = if is_count_tokens {
@@ -951,12 +923,7 @@ impl CcNativeBuilder {
             draft.facts().stream
         };
 
-        // Preserve 13+ caller wire fields when present (never forcing defaults when absent).
         let extra = &draft.passthrough().extra_fields;
-        let (temperature, top_p, top_k) =
-            crate::api_direct::resolve_anthropic_sampling(draft.params(), thinking_active);
-        let stop_sequences = (!draft.params().stop_sequences.is_empty())
-            .then(|| draft.params().stop_sequences.clone());
         let speed = extra.get("speed").filter(|v| !v.is_null()).cloned();
         let service_tier = extra
             .get("service_tier")
@@ -991,22 +958,17 @@ impl CcNativeBuilder {
             messages,
             system: system_blocks,
             tools: tools_val,
-            tool_choice: tool_choice_val,
             metadata: metadata_val,
             max_tokens,
-            temperature,
-            top_p,
-            top_k,
-            stop_sequences,
             thinking: thinking_val,
             context_management: context_management_val,
+            safeguards,
             output_config: output_config_val,
-            diagnostics: diagnostics_val,
             speed,
             service_tier,
-            safeguards,
             thread,
             thread_id,
+            diagnostics: diagnostics_val,
             fallbacks,
             fallback_credit_token,
             request_tags,
@@ -1017,8 +979,8 @@ impl CcNativeBuilder {
             stream: stream_flag,
         };
 
-        // 15. Build ordered 22 (+ dynamic Turn 2 tool telemetry + subagent dispatch) wire headers.
-        let prev_tools = extract_previous_executed_tools(draft, &session_uuid);
+        // 15. Build ordered application wire headers + Turn 2+ tool telemetry + subagent dispatch.
+        let tool_telemetry = collect_cc_tool_telemetry(draft, &session_uuid, &spec);
         let bearer = opts.bearer_token.as_deref().or_else(|| {
             draft
                 .passthrough()
@@ -1026,25 +988,29 @@ impl CcNativeBuilder {
                 .get("authorization")
                 .and_then(Value::as_str)
         });
-        let ordered_wire_headers = build_cc_2_1_337_wire_headers_with_telemetry(
+        let ordered_wire_headers = build_cc_2_1_337_wire_headers_full(
             &active_betas,
             &session_uuid,
             &prompt_uuid,
             &request_uuid,
             ctx.attempt,
-            &prev_tools,
+            &tool_telemetry.prev_tool_durations,
+            &tool_telemetry.cumulative_sandy_plover,
             bearer,
             entrypoint,
             &subagent_telemetry,
         );
         let header_map = wire_headers_to_headermap(&ordered_wire_headers)?;
 
-        // 16. Build kernel UDS `transport_envelope` (`crag_prompt_spec` v1 + wire header order).
+        // 16. Build kernel UDS `transport_envelope` (`crag_prompt_spec` v1 + V6 control fields).
         let endpoint_path = if is_count_tokens {
             CompactString::const_new(CC_COUNT_TOKENS_ENDPOINT_PATH)
         } else {
             CompactString::const_new(CC_MESSAGES_ENDPOINT_PATH)
         };
+        let first_user_prefix_arg = pre_sampled_user_text
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!fp3_source_text.is_empty()).then_some(fp3_source_text));
         let transport_envelope = Some(build_cc_transport_envelope(
             ctx,
             draft,
@@ -1052,6 +1018,8 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             slot_cwd,
+            first_user_prefix_arg,
+            tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
         ));
 
@@ -1187,12 +1155,14 @@ fn detect_required_compact_beta(draft: &AttemptDraft) -> Option<&'static str> {
 struct CcSubagentTelemetry {
     first_party_request_class: &'static str,
     code_request_class: &'static str,
-    parent_session_id: Option<String>,
     agent_id: Option<String>,
     agent_type: Option<String>,
     parent_agent_id: Option<String>,
-    workload: Option<String>,
-    dispatch_entrypoint: Option<String>,
+    auxiliary_type: Option<String>,
+    wiggly_dove: Option<String>,
+    compaction_request: Option<String>,
+    context_compacted: Option<String>,
+    claude_code_context_compacted: Option<String>,
     is_subagent: bool,
 }
 
@@ -1210,119 +1180,94 @@ fn resolve_cc_subagent_telemetry(draft: &AttemptDraft) -> CcSubagentTelemetry {
         draft.facts().client_origin,
         gateway_ir::ClientOrigin::SpoofedClaudeCode { .. }
     );
-    let parent_session_id = clean_str("inbound_cc_parent_session_id").map(|raw| {
-        if is_uuid_v4_lower(&raw) {
-            raw
-        } else {
-            uuid_from_seed(&format!("cc-session:{raw}")).to_string()
-        }
+    let agent_id = (!is_spoofed)
+        .then(|| clean_str("inbound_cc_agent_id"))
+        .flatten();
+    let agent_type = (!is_spoofed)
+        .then(|| clean_str("inbound_cc_agent_type"))
+        .flatten();
+    let parent_agent_id = (!is_spoofed)
+        .then(|| clean_str("inbound_cc_parent_agent_id"))
+        .flatten();
+    let auxiliary_type = clean_str("inbound_cc_auxiliary_type").and_then(|raw| {
+        ["cache_warm", "memory_save", "cowork_memory_save"]
+            .into_iter()
+            .find(|allowed| raw.eq_ignore_ascii_case(allowed))
+            .map(str::to_owned)
     });
-    let agent_id = clean_str("inbound_cc_agent_id");
-    let agent_type = clean_str("inbound_cc_agent_type");
-    let parent_agent_id = clean_str("inbound_cc_parent_agent_id");
-    let workload = clean_str("inbound_cc_workload");
-    let dispatch_entrypoint = clean_str("inbound_cc_dispatch_entrypoint");
+    let wiggly_dove = clean_str("inbound_cc_wiggly_dove");
+    let compaction_request = clean_str("inbound_cc_compaction_request");
+    let context_compacted = clean_str("inbound_cc_context_compacted");
+    let claude_code_context_compacted = clean_str("inbound_claude_code_context_compacted");
     let billing_subagent =
         extra.get("inbound_cc_is_subagent").and_then(Value::as_bool) == Some(true);
 
     // Spoofed CC callers cannot forge arbitrary request-class headers (PR #3331 guard);
-    // invalid explicit values fall back to `"main"` independently per header.
+    // separate official 1p vs code whitelists apply independently per header.
     let (code_opt, first_party_opt) = if is_spoofed {
         (None, None)
     } else {
         let code_opt = extra
             .get("inbound_cc_request_class")
             .and_then(Value::as_str)
-            .map(|raw| normalize_allowed_cc_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS));
+            .map(|raw| {
+                normalize_allowed_cc_code_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS)
+            });
         let first_party_opt = extra
             .get("inbound_cc_1p_request_class")
             .and_then(Value::as_str)
-            .map(|raw| normalize_allowed_cc_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS));
+            .map(|raw| {
+                normalize_allowed_cc_1p_request_class(raw).unwrap_or(DEFAULT_CC_REQUEST_CLASS)
+            });
         (code_opt, first_party_opt)
     };
 
     let inferred_subagent = !is_spoofed
         && (billing_subagent
-            || parent_session_id.is_some()
+            || agent_id.is_some()
             || code_opt == Some("subagent")
-            || first_party_opt == Some("subagent"));
-    let default_class = if inferred_subagent {
+            || matches!(
+                first_party_opt,
+                Some("blocking-subagent" | "background-task")
+            ));
+
+    let code_request_class = if !is_spoofed && (agent_id.is_some() || billing_subagent) {
         "subagent"
     } else {
-        DEFAULT_CC_REQUEST_CLASS
+        code_opt.unwrap_or(if inferred_subagent {
+            "subagent"
+        } else {
+            DEFAULT_CC_REQUEST_CLASS
+        })
     };
-    let code_request_class = code_opt.or(first_party_opt).unwrap_or(default_class);
-    let first_party_request_class = first_party_opt.or(code_opt).unwrap_or(default_class);
+
+    let first_party_request_class = if !is_spoofed && (agent_id.is_some() || billing_subagent) {
+        if first_party_opt == Some("background-task") {
+            "background-task"
+        } else {
+            "blocking-subagent"
+        }
+    } else {
+        first_party_opt.unwrap_or(if code_request_class == "subagent" {
+            "blocking-subagent"
+        } else {
+            DEFAULT_CC_REQUEST_CLASS
+        })
+    };
 
     CcSubagentTelemetry {
         first_party_request_class,
         code_request_class,
-        parent_session_id,
         agent_id,
         agent_type,
         parent_agent_id,
-        workload,
-        dispatch_entrypoint,
+        auxiliary_type,
+        wiggly_dove,
+        compaction_request,
+        context_compacted,
+        claude_code_context_compacted,
         is_subagent: inferred_subagent,
     }
-}
-
-fn build_cc_tool_choice_value(
-    draft: &AttemptDraft,
-    has_tools: bool,
-    thinking_active: bool,
-) -> Option<Value> {
-    if !has_tools {
-        return None;
-    }
-    let disable_parallel = draft.params().parallel_tool_calls == Some(false);
-    let mut obj = match draft.tool_choice() {
-        ToolChoice::Auto => {
-            if !disable_parallel {
-                return None;
-            }
-            let mut m = Map::new();
-            m.insert("type".to_owned(), Value::String("auto".to_owned()));
-            m
-        }
-        ToolChoice::None => return None,
-        ToolChoice::Any => {
-            let mut m = Map::new();
-            m.insert(
-                "type".to_owned(),
-                Value::String(if thinking_active { "auto" } else { "any" }.to_owned()),
-            );
-            m
-        }
-        ToolChoice::Tool { name } => {
-            let mut m = Map::new();
-            if thinking_active {
-                m.insert("type".to_owned(), Value::String("auto".to_owned()));
-            } else {
-                m.insert("type".to_owned(), Value::String("tool".to_owned()));
-                m.insert("name".to_owned(), Value::String(name.clone()));
-            }
-            m
-        }
-        ToolChoice::Allowed { submode, .. } => {
-            let mut m = Map::new();
-            let ty = if thinking_active {
-                "auto"
-            } else if submode.eq_ignore_ascii_case("any")
-                || submode.eq_ignore_ascii_case("required")
-            {
-                "any"
-            } else {
-                "auto"
-            };
-            m.insert("type".to_owned(), Value::String(ty.to_owned()));
-            m
-        }
-    };
-    if disable_parallel {
-        obj.insert("disable_parallel_tool_use".to_owned(), Value::Bool(true));
-    }
-    Some(Value::Object(obj))
 }
 
 /// Builds the ordered `anthropic-beta` token list for CC `2.1.337`:
@@ -1432,19 +1377,78 @@ pub fn build_ordered_anthropic_betas(
     )
 }
 
+#[derive(Clone, Debug, Default)]
+struct CcToolTelemetryState {
+    prev_tool_durations: Vec<(String, u32)>,
+    cumulative_sandy_plover: Vec<String>,
+    is_tool_continuation: bool,
+}
+
+fn resolve_header_duration_tool_name(
+    draft: &AttemptDraft,
+    raw_name: &str,
+    declared_wire_names: &HashSet<&str>,
+    spec: &ClaudeCodeSpec,
+) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mapped = draft.id_map.to_upstream_tool_name(trimmed);
+    if mapped != trimmed {
+        return mapped.to_owned();
+    }
+    if declared_wire_names.contains(trimmed) {
+        return trimmed.to_owned();
+    }
+    wire_tool_name_with_spec(
+        trimmed,
+        draft.facts().client_origin.is_verified_official_cc(),
+        false,
+        true,
+        None,
+        false,
+        spec,
+    )
+}
+
+fn count_human_prompt_turns(draft: &AttemptDraft) -> usize {
+    let items = draft.items();
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < items.len() {
+        let role = items[cursor].role;
+        let start = cursor;
+        while cursor < items.len() && items[cursor].role == role {
+            cursor += 1;
+        }
+        if role == FlatRole::User {
+            let has_tr = items[start..cursor]
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::ToolResult { .. }));
+            let has_human_block = items[start..cursor].iter().any(|it| !it.is_system_context);
+            if !has_tr && has_human_block {
+                count += 1;
+            }
+        }
+    }
+    count.max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_cc_2_1_337_wire_headers_with_telemetry(
+fn build_cc_2_1_337_wire_headers_full(
     active_betas: &[String],
     session_id: &str,
     prompt_id: &str,
     client_request_id: &str,
     attempt: u32,
     prev_tool_executions: &[(String, u32)],
+    cumulative_sandy_plover: &[String],
     bearer_token: Option<&str>,
-    entrypoint: &str,
+    _entrypoint: &str,
     telemetry: &CcSubagentTelemetry,
 ) -> Vec<(String, String)> {
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(28);
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(30);
     // 1. Accept
     headers.push(("Accept".to_owned(), "application/json".to_owned()));
     // 2. Authorization (when provided; otherwise filled by upstream credential transport)
@@ -1458,15 +1462,10 @@ fn build_cc_2_1_337_wire_headers_with_telemetry(
     }
     // 3. Content-Type
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    // 4. User-Agent (coherent with `system[0]` `cc_entrypoint` and `system[1]` identity!)
-    let ua_entry = if entrypoint == "cli" {
-        "cli"
-    } else {
-        "sdk-cli"
-    };
+    // 4. User-Agent (locked exclusively to interactive `cli` mode)
     headers.push((
         "User-Agent".to_owned(),
-        format!("claude-cli/{CC_NATIVE_VERSION} (external, {ua_entry})"),
+        format!("claude-cli/{CC_NATIVE_VERSION} (external, cli)"),
     ));
     // 5. X-Claude-Code-Session-Id
     headers.push(("X-Claude-Code-Session-Id".to_owned(), session_id.to_owned()));
@@ -1501,31 +1500,29 @@ fn build_cc_2_1_337_wire_headers_with_telemetry(
     headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
     // 17. x-app
     headers.push(("x-app".to_owned(), "cli".to_owned()));
-    // 18. x-claude-1p-request-class (new in 2.1.337; propagates actual class, e.g. "subagent")
+    // 18. x-claude-1p-request-class
     headers.push((
         "x-claude-1p-request-class".to_owned(),
         telemetry.first_party_request_class.to_owned(),
     ));
-    // 18b. Dynamic Turn 2+ `x-claude-code-prev-tool-durations` (immediately after 1p-request-class)
+    // 18b. Dynamic Turn 2+ `x-claude-code-prev-tool-durations` (semicolon-joined, ONLY when
+    //      the final user turn carries ToolResults matching the preceding assistant turn)
     if !prev_tool_executions.is_empty() {
         let durations = prev_tool_executions
             .iter()
             .map(|(name, ms)| format!("{name}={ms}"))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(";");
         headers.push(("x-claude-code-prev-tool-durations".to_owned(), durations));
     }
     // 19. x-claude-code-prompt-id
     headers.push(("x-claude-code-prompt-id".to_owned(), prompt_id.to_owned()));
-    // 20. x-claude-code-request-class (propagates actual class, e.g. "subagent")
+    // 20. x-claude-code-request-class
     headers.push((
         "x-claude-code-request-class".to_owned(),
         telemetry.code_request_class.to_owned(),
     ));
-    // Conditional subagent dispatch headers (only when present!)
-    if let Some(ref psid) = telemetry.parent_session_id {
-        headers.push(("x-claude-code-parent-session-id".to_owned(), psid.clone()));
-    }
+    // Conditional subagent, auxiliary, timing & compaction headers (only valid live 2.1.337 headers)
     if let Some(ref aid) = telemetry.agent_id {
         headers.push(("x-claude-code-agent-id".to_owned(), aid.clone()));
     }
@@ -1535,19 +1532,35 @@ fn build_cc_2_1_337_wire_headers_with_telemetry(
     if let Some(ref paid) = telemetry.parent_agent_id {
         headers.push(("x-claude-code-parent-agent-id".to_owned(), paid.clone()));
     }
-    if let Some(ref wl) = telemetry.workload {
-        headers.push(("x-claude-code-workload".to_owned(), wl.clone()));
+    if let Some(ref aux) = telemetry.auxiliary_type {
+        headers.push(("x-claude-code-auxiliary-type".to_owned(), aux.clone()));
     }
-    if let Some(ref dep) = telemetry.dispatch_entrypoint {
-        headers.push(("x-claude-code-dispatch-entrypoint".to_owned(), dep.clone()));
+    if let Some(ref wd) = telemetry.wiggly_dove {
+        headers.push(("x-claude-code-wiggly-dove".to_owned(), wd.clone()));
     }
-    // 21. x-claude-code-sandy-plover (`"[]"` on Turn 1; `"[{\"name\":\"Read\"}]"` on Turn 2+)
-    let sandy_plover = if prev_tool_executions.is_empty() {
+    if let Some(ref cr) = telemetry.compaction_request {
+        headers.push(("x-cc-compaction-request".to_owned(), cr.clone()));
+    }
+    if let Some(ref cc) = telemetry.context_compacted {
+        headers.push(("x-cc-context-compacted".to_owned(), cc.clone()));
+    }
+    if let Some(ref ccc) = telemetry.claude_code_context_compacted {
+        headers.push(("x-claude-code-context-compacted".to_owned(), ccc.clone()));
+    }
+    // 21. x-claude-code-sandy-plover (cumulative executed tools across whole history;
+    //     `"mcp": true` on `mcp__*` tools, omitted on builtins)
+    let sandy_plover = if cumulative_sandy_plover.is_empty() {
         "[]".to_owned()
     } else {
-        let entries: Vec<Value> = prev_tool_executions
+        let entries: Vec<Value> = cumulative_sandy_plover
             .iter()
-            .map(|(name, _)| json!({ "name": name }))
+            .map(|name| {
+                if name.starts_with("mcp__") {
+                    json!({ "name": name, "mcp": true })
+                } else {
+                    json!({ "name": name })
+                }
+            })
             .collect();
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_owned())
     };
@@ -1560,9 +1573,7 @@ fn build_cc_2_1_337_wire_headers_with_telemetry(
     headers
 }
 
-/// Builds the exact CC `2.1.337` ordered application wire headers (22 headers on Turn 1 when
-/// `bearer_token` is supplied; +1 dynamic `x-claude-code-prev-tool-durations` on Turn 2+ after
-/// tool execution, matching `selectors/sonnet.json:11-99` and `root-cwd-turn2.json:80-103`).
+/// Builds the exact CC `2.1.337` ordered application wire headers.
 pub fn build_cc_2_1_337_wire_headers(
     active_betas: &[String],
     session_id: &str,
@@ -1577,15 +1588,20 @@ pub fn build_cc_2_1_337_wire_headers(
         code_request_class: DEFAULT_CC_REQUEST_CLASS,
         ..CcSubagentTelemetry::default()
     };
-    build_cc_2_1_337_wire_headers_with_telemetry(
+    let plover: Vec<String> = prev_tool_executions
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    build_cc_2_1_337_wire_headers_full(
         active_betas,
         session_id,
         prompt_id,
         client_request_id,
         attempt,
         prev_tool_executions,
+        &plover,
         bearer_token,
-        "sdk-cli",
+        "cli",
         &default_tel,
     )
 }
@@ -1604,32 +1620,23 @@ fn wire_headers_to_headermap(ordered: &[(String, String)]) -> Result<HeaderMap, 
     Ok(map)
 }
 
-fn extract_previous_executed_tools(draft: &AttemptDraft, session_id: &str) -> Vec<(String, u32)> {
-    if let Some(explicit) = draft
-        .passthrough()
-        .extra_fields
-        .get("prev_tool_durations")
-        .and_then(Value::as_str)
-    {
-        let mut parsed = Vec::new();
-        for part in explicit.split(',') {
-            if let Some((n, d)) = part.trim().split_once('=') {
-                if let Ok(ms) = d.trim().parse::<u32>() {
-                    if !n.trim().is_empty() {
-                        parsed.push((n.trim().to_owned(), ms));
-                    }
-                }
-            }
-        }
-        if !parsed.is_empty() {
-            return parsed;
+fn collect_cc_tool_telemetry(
+    draft: &AttemptDraft,
+    session_id: &str,
+    spec: &ClaudeCodeSpec,
+) -> CcToolTelemetryState {
+    let items = draft.items();
+    let mut seen_plover: HashSet<String> = HashSet::new();
+    let mut cumulative_sandy_plover: Vec<String> = Vec::new();
+    let mut final_turn_calls: Vec<(String, String)> = Vec::new();
+    let mut is_tool_continuation = false;
+
+    let mut declared_wire_names: HashSet<&str> = HashSet::new();
+    for t in draft.tools() {
+        if !t.name.is_empty() {
+            declared_wire_names.insert(t.name.as_str());
         }
     }
-
-    // Scan from the end for the most recent `Assistant` segment whose tool calls have matching
-    // `User` `ToolResult`s in the immediately following turn.
-    let items = draft.items();
-    let mut last_completed_calls: Vec<(String, String)> = Vec::new();
     let mut cursor = 0usize;
     while cursor < items.len() {
         let role = items[cursor].role;
@@ -1638,7 +1645,6 @@ fn extract_previous_executed_tools(draft: &AttemptDraft, session_id: &str) -> Ve
             cursor += 1;
         }
         if role == FlatRole::Assistant && cursor < items.len() {
-            // Check if the immediately following User segment contains at least one ToolResult.
             let next_start = cursor;
             let mut next_end = cursor;
             while next_end < items.len() && items[next_end].role == FlatRole::User {
@@ -1652,31 +1658,70 @@ fn extract_previous_executed_tools(draft: &AttemptDraft, session_id: &str) -> Ve
                 })
                 .collect();
             if !result_ids.is_empty() {
-                let mut calls = Vec::new();
+                let mut calls: Vec<(String, String)> = Vec::new();
                 for it in &items[start..cursor] {
                     if let FlatBlock::ToolCall { call_id, name, .. } = &it.block {
-                        if result_ids.contains(call_id.as_str()) && !name.trim().is_empty() {
-                            calls.push((name.clone(), call_id.clone()));
+                        if result_ids.contains(call_id.as_str()) {
+                            let canonical = name.trim();
+                            if !canonical.is_empty() {
+                                declared_wire_names.insert(canonical);
+                                if seen_plover.insert(canonical.to_owned()) {
+                                    cumulative_sandy_plover.push(canonical.to_owned());
+                                }
+                                calls.push((canonical.to_owned(), call_id.clone()));
+                            }
                         }
                     }
                 }
-                if !calls.is_empty() {
-                    last_completed_calls = calls;
+                if !calls.is_empty() && next_end == items.len() {
+                    is_tool_continuation = true;
+                    final_turn_calls = calls;
                 }
             }
         }
     }
 
-    last_completed_calls
-        .into_iter()
-        .map(|(name, cid)| {
-            // Deterministic 11..78ms synthetic telemetry duration derived from `(session_id, cid)`.
-            let u = uuid_from_seed(&format!("dur:{session_id}:{cid}:{name}"));
-            let byte_val = u8::from_str_radix(&u.as_str()[..2], 16).unwrap_or(14);
-            let ms = 11 + ((byte_val as u32) % 68);
-            (name, ms)
-        })
-        .collect()
+    let prev_tool_durations = if is_tool_continuation {
+        let extra = &draft.passthrough().extra_fields;
+        let explicit = extra
+            .get("inbound_cc_prev_tool_durations")
+            .or_else(|| extra.get("prev_tool_durations"))
+            .and_then(Value::as_str);
+        let parsed: Vec<(String, u32)> = explicit
+            .map(|raw| {
+                raw.split([';', ','])
+                    .filter_map(|part| {
+                        let (n, d) = part.trim().split_once('=')?;
+                        let ms = d.trim().parse::<u32>().ok()?;
+                        let canonical =
+                            resolve_header_duration_tool_name(draft, n, &declared_wire_names, spec);
+                        (!canonical.is_empty()).then_some((canonical, ms))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !parsed.is_empty() {
+            parsed
+        } else {
+            final_turn_calls
+                .into_iter()
+                .map(|(name, cid)| {
+                    let u = uuid_from_seed(&format!("dur:{session_id}:{cid}:{name}"));
+                    let byte_val = u8::from_str_radix(&u.as_str()[..2], 16).unwrap_or(14);
+                    let ms = 11 + ((byte_val as u32) % 68);
+                    (name, ms)
+                })
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+
+    CcToolTelemetryState {
+        prev_tool_durations,
+        cumulative_sandy_plover,
+        is_tool_continuation,
+    }
 }
 
 // ============================================================================
@@ -1707,68 +1752,6 @@ fn build_cc_2_1_337_minimal_official_blocks(fp3: &str, is_subagent: bool) -> Vec
             "text": CC_CLI_IDENTITY,
         }),
     ]
-}
-
-fn build_passthrough_system_blocks(
-    draft: &AttemptDraft,
-    allow_caching_scope: bool,
-    default_ttl: CacheTtl,
-) -> Option<Vec<Value>> {
-    let mut blocks = Vec::new();
-    for dir in draft.directives() {
-        if dir.position != DirectivePos::Leading || dir.turn_controls.is_some() {
-            continue;
-        }
-        let allow_global = match dir.origin {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate) => true,
-            DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext => false,
-            DirectiveOrigin::OfficialHarness(_) => continue,
-        };
-        let stripped = strip_billing_lines_from_text(&dir.text);
-        let trimmed = stripped.trim();
-        if trimmed.is_empty() || trimmed == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" {
-            continue;
-        }
-        let effective = if stripped != dir.text {
-            trimmed
-        } else {
-            dir.text.as_str()
-        };
-        let rendered = if dir.wrapper == ReminderWrapper::Plain {
-            effective.to_owned()
-        } else {
-            dir.wrapper.wrap_idempotent(effective, false)
-        };
-        if rendered.trim().is_empty() {
-            continue;
-        }
-        let mut obj = Map::new();
-        obj.insert("type".to_owned(), Value::String("text".to_owned()));
-        obj.insert("text".to_owned(), Value::String(rendered));
-        if let Some(mark) = dir.cache_control.as_ref() {
-            let ttl = if default_ttl == CacheTtl::FiveMin {
-                CacheTtl::FiveMin
-            } else {
-                mark.ttl.unwrap_or(default_ttl)
-            };
-            let mut cc = Map::new();
-            cc.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
-            cc.insert("ttl".to_owned(), Value::String(ttl.as_str().to_owned()));
-            if allow_global
-                && allow_caching_scope
-                && ttl == CacheTtl::OneHour
-                && mark
-                    .scope
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("global"))
-            {
-                cc.insert("scope".to_owned(), Value::String("global".to_owned()));
-            }
-            obj.insert("cache_control".to_owned(), Value::Object(cc));
-        }
-        blocks.push(Value::Object(obj));
-    }
-    (!blocks.is_empty()).then_some(blocks)
 }
 
 fn build_custom_or_zero_system_blocks(
@@ -1806,8 +1789,8 @@ fn build_custom_or_zero_system_blocks(
 }
 
 /// Builds the 4 fixed CC `2.1.337` top-level `system[0..3]` blocks:
-/// - `[0]` billing header `cc_version=2.1.337.<fp3>; cc_entrypoint=<entrypoint>; cch=00000;` (+ `cc_is_subagent=true;` if subagent)
-/// - `[1]` 62B SDK identity sentence (uncached, coherent with `sdk-cli`)
+/// - `[0]` billing header `cc_version=2.1.337.<fp3>; cc_entrypoint=cli; cch=00000;` (+ `cc_is_subagent=true;` if subagent)
+/// - `[1]` official CLI identity sentence (`CC_CLI_IDENTITY`)
 /// - `[2]` 2,025B `# Harness` block (`1h` + `scope: "global"` when `allow_caching_scope`)
 /// - `[3]` model-specific session guidance & privacy block (`1h`, no `scope`)
 pub fn build_cc_2_1_337_fixed_system_blocks(
@@ -1823,7 +1806,7 @@ pub fn build_cc_2_1_337_fixed_system_blocks(
         slot_cwd,
         allow_caching_scope,
         ttl,
-        "sdk-cli",
+        "cli",
         false,
     )
 }
@@ -1834,10 +1817,10 @@ fn build_cc_2_1_337_fixed_system_blocks_with_options(
     slot_cwd: &str,
     allow_caching_scope: bool,
     ttl: CacheTtl,
-    entrypoint: &str,
+    _entrypoint: &str,
     is_subagent: bool,
 ) -> Vec<Value> {
-    let billing = format_cc_billing_header(fp3, entrypoint, is_subagent);
+    let billing = format_cc_billing_header(fp3, "cli", is_subagent);
 
     let mut cc_global = Map::new();
     cc_global.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
@@ -1860,7 +1843,7 @@ fn build_cc_2_1_337_fixed_system_blocks_with_options(
         }),
         json!({
             "type": "text",
-            "text": CC_2_1_337_SYSTEM_1_SDK,
+            "text": CC_CLI_IDENTITY,
         }),
         json!({
             "type": "text",
@@ -2074,7 +2057,7 @@ fn assemble_cc_messages(
     rejected_betas: &HashSet<String>,
     spec: &ClaudeCodeSpec,
 ) -> (Vec<Value>, bool) {
-    let is_official_cc_inbound = prompt_mode == CcPromptMode::Passthrough;
+    let is_official_cc_inbound = false;
     // 1. Collect leading custom system blocks (`messages[0].content[..]`).
     let mut leading_reminder_blocks: Vec<Value> = Vec::new();
     let mut leading_mid_directives: Vec<SystemDirective> = Vec::new();
@@ -2085,7 +2068,6 @@ fn assemble_cc_messages(
         }
         match dir.origin {
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate) => {
-                // In `Passthrough`, emitted into `payload.system`; in all other modes, stripped.
                 continue;
             }
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock) => {
@@ -2117,17 +2099,12 @@ fn assemble_cc_messages(
                 continue;
             }
             DirectiveOrigin::CustomSystem | DirectiveOrigin::MidTurnContext => {
-                // In `Passthrough`, `Zero`, and `Custom`, leading non-control directives are
-                // already emitted directly into `payload.system` — NEVER duplicate into `messages[0]`.
-                if matches!(
-                    prompt_mode,
-                    CcPromptMode::Passthrough | CcPromptMode::Zero | CcPromptMode::Custom
-                ) && dir.origin == DirectiveOrigin::CustomSystem
+                // In `Zero` and `Custom`, leading non-control directives are
+                // emitted directly into `payload.system` — NEVER duplicate into `messages[0]`.
+                if matches!(prompt_mode, CcPromptMode::Zero | CcPromptMode::Custom)
+                    && dir.origin == DirectiveOrigin::CustomSystem
                     && dir.turn_controls.is_none()
                 {
-                    continue;
-                }
-                if prompt_mode == CcPromptMode::Passthrough && dir.turn_controls.is_none() {
                     continue;
                 }
                 // Strip CC official boilerplate unconditionally across ALL protocols & origins!
@@ -2812,6 +2789,9 @@ fn serialize_flat_item_block(
             obj.insert("id".to_owned(), Value::String(call_id.clone()));
             obj.insert("name".to_owned(), Value::String(name.clone()));
             obj.insert("input".to_owned(), input_val);
+            if !rejected_betas.contains(BETA_TOOL_PROVENANCE) {
+                obj.insert("caller".to_owned(), json!({ "type": "direct" }));
+            }
             Some(attach_item_cache(obj, true))
         }
         FlatBlock::ToolResult {
@@ -2823,8 +2803,8 @@ fn serialize_flat_item_block(
             ..
         } => {
             let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("tool_result".to_owned()));
             obj.insert("tool_use_id".to_owned(), Value::String(call_id.clone()));
+            obj.insert("type".to_owned(), Value::String("tool_result".to_owned()));
             if attachments.is_empty() && loaded_tools.is_empty() {
                 obj.insert("content".to_owned(), Value::String(output_text.clone()));
             } else {
@@ -3200,13 +3180,16 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                 stamp_last_cacheable_block(tail_msg, default_ttl);
             }
         } else {
-            // Turn 1: ensure breakpoint #3 sits on `messages[1]` (if present) or `messages[0]`.
-            let target_idx = if messages.len() > 1 && !is_pure_control_wire_msg(&messages[1]) {
-                1
-            } else {
-                0
-            };
-            stamp_last_cacheable_block(&mut messages[target_idx], default_ttl);
+            // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
+            // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
+            // `role: "system"` turn awaiting CRAG `# Environment` rebuild, or when CRAG owns
+            // Turn-1 `system` / `# Environment` injection (`system_is_gateway_injected && system.is_none()`).
+            let awaiting_crag_env = (system_is_gateway_injected && system.is_none())
+                || messages.get(1).is_some_and(is_pure_control_wire_msg);
+            if !awaiting_crag_env {
+                let target_idx = if messages.len() > 1 { 1 } else { 0 };
+                stamp_last_cacheable_block(&mut messages[target_idx], default_ttl);
+            }
         }
     }
 
@@ -3587,12 +3570,31 @@ fn first_real_user_text_from_draft(draft: &AttemptDraft) -> Option<&str> {
     for item in &draft.items()[..bound] {
         if item.role == FlatRole::User && !item.is_system_context {
             if let FlatBlock::Text { text, .. } = &item.block {
-                let (non_pasted, pasted_inner) = strip_leading_pasted_content_blocks(text.as_str());
-                if pasted_inner_fallback.is_none() {
-                    pasted_inner_fallback = pasted_inner.filter(|s| !s.is_empty());
+                let mut rest = text.as_str();
+                loop {
+                    let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+                    if let Some(end) = ReminderWrapper::find_leading_balanced_reminder_end(trimmed)
+                    {
+                        let seg = trimmed[..end].trim();
+                        let (wrapper, _) = ReminderWrapper::detect_and_unwrap(seg);
+                        if wrapper != ReminderWrapper::Plain {
+                            rest = &trimmed[end..];
+                            continue;
+                        }
+                    }
+                    let (after_paste, pasted_inner) = strip_leading_pasted_content_blocks(trimmed);
+                    if pasted_inner_fallback.is_none() {
+                        pasted_inner_fallback = pasted_inner.filter(|s| !s.is_empty());
+                    }
+                    if after_paste.len() < trimmed.len() {
+                        rest = after_paste;
+                        continue;
+                    }
+                    rest = trimmed;
+                    break;
                 }
-                if !non_pasted.is_empty() {
-                    return Some(non_pasted);
+                if !rest.is_empty() {
+                    return Some(rest);
                 }
             }
         }
@@ -3635,9 +3637,12 @@ fn is_claude_4_6_to_4_9(model_lower: &str) -> bool {
 
 fn resolve_cc_max_tokens(
     model_lower: &str,
-    requested: Option<u32>,
+    _requested: Option<u32>,
     thinking: &ThinkingMode,
 ) -> u32 {
+    // Under Plan A CC native rebuild, enforce the official `2.1.337` model baseline (`128000`
+    // for Claude 5.x incl. `claude-fable-5-2` & `claude-haiku-5-5`, `32000` for `auto`) without
+    // letting small caller `max_tokens` or stale `64000`/`100000` policy caps truncate baselines.
     let model_upper = if model_lower == "auto" {
         32_000
     } else if is_claude_5_plus(model_lower)
@@ -3651,10 +3656,7 @@ fn resolve_cc_max_tokens(
         32_000
     };
 
-    let mut chosen = match requested {
-        Some(v) if v > 0 => v.min(model_upper),
-        _ => model_upper,
-    };
+    let mut chosen = model_upper;
 
     if let ThinkingMode::Enabled {
         budget_tokens: Some(budget),
@@ -3772,7 +3774,7 @@ fn build_cc_thinking_value(
     match mode {
         ThinkingMode::Disabled => None,
         ThinkingMode::Adaptive { display } => {
-            let disp = display.as_deref().unwrap_or("omitted");
+            let disp = display.as_deref().unwrap_or("updates");
             Some(json!({
                 "type": "adaptive",
                 "display": disp,
@@ -3783,7 +3785,7 @@ fn build_cc_thinking_value(
             display,
         } => {
             if supports_adaptive_thinking(model_lower) && budget_tokens.is_none() {
-                let disp = display.as_deref().unwrap_or("omitted");
+                let disp = display.as_deref().unwrap_or("updates");
                 return Some(json!({
                     "type": "adaptive",
                     "display": disp,
@@ -3805,7 +3807,7 @@ fn build_cc_thinking_value(
             if supports_adaptive_thinking(model_lower) {
                 Some(json!({
                     "type": "adaptive",
-                    "display": "omitted",
+                    "display": "updates",
                 }))
             } else {
                 let budget = match level.as_str() {
@@ -3824,7 +3826,7 @@ fn build_cc_thinking_value(
             if !is_official_cc_inbound && supports_adaptive_thinking(model_lower) {
                 Some(json!({
                     "type": "adaptive",
-                    "display": "omitted",
+                    "display": "updates",
                 }))
             } else {
                 None
@@ -4067,6 +4069,7 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
     json!({ "user_id": user_id_json })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cc_transport_envelope(
     ctx: &SlotContext,
     draft: &AttemptDraft,
@@ -4074,22 +4077,16 @@ fn build_cc_transport_envelope(
     opts: &CcNativeBuildOptions,
     default_ttl: CacheTtl,
     slot_cwd: &str,
+    first_user_prefix: Option<&str>,
+    is_tool_continuation: bool,
     ordered_wire_headers: &[(String, String)],
 ) -> Value {
-    let passthrough = prompt_mode == CcPromptMode::Passthrough;
+    let passthrough = false;
     let preset = match prompt_mode {
         CcPromptMode::Zero => "zero",
         CcPromptMode::Custom => "custom",
         CcPromptMode::Official => "official",
         CcPromptMode::OfficialFull => "official_full",
-        CcPromptMode::Passthrough => {
-            // Never emit invalid `"passthrough"` as `crag_prompt_spec.mode`!
-            if normalize_cc_preset_name(ctx.persona_preset.as_deref()) == "official" {
-                "official"
-            } else {
-                "official_full"
-            }
-        }
     };
 
     let mut env_obj = Map::new();
@@ -4105,11 +4102,23 @@ fn build_cc_transport_envelope(
         ),
     );
     env_obj.insert("caller_cwd".to_owned(), Value::String(slot_cwd.to_owned()));
+    env_obj.insert("virtual_cwd".to_owned(), Value::String(slot_cwd.to_owned()));
     env_obj.insert(
         "cache_ttl".to_owned(),
         Value::String(default_ttl.as_str().to_owned()),
     );
     env_obj.insert("preserve_cache_breakpoints".to_owned(), Value::Bool(true));
+    env_obj.insert("slot_switched".to_owned(), Value::Bool(ctx.slot_switched));
+    env_obj.insert(
+        "is_tool_continuation".to_owned(),
+        Value::Bool(is_tool_continuation),
+    );
+    if let Some(prefix) = first_user_prefix.filter(|s| !s.is_empty()) {
+        env_obj.insert(
+            "first_user_prefix".to_owned(),
+            Value::String(prefix.to_owned()),
+        );
+    }
     env_obj.insert("stream".to_owned(), Value::Bool(true));
     env_obj.insert(
         "headers_wire_order".to_owned(),
@@ -4133,9 +4142,7 @@ fn build_cc_transport_envelope(
                 .prompt_sections
                 .clone()
                 .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset)),
-            CcPromptMode::Passthrough | CcPromptMode::Zero | CcPromptMode::Custom => {
-                CcPromptSectionsConfig::default()
-            }
+            CcPromptMode::Zero | CcPromptMode::Custom => CcPromptSectionsConfig::default(),
         };
         let (
             identity_text,
@@ -4146,15 +4153,6 @@ fn build_cc_transport_envelope(
             caller_policy,
             strip_id,
         ) = match prompt_mode {
-            CcPromptMode::Passthrough => (
-                CC_CLI_IDENTITY.to_owned(),
-                false,
-                false,
-                None,
-                None,
-                "preserve",
-                false,
-            ),
             CcPromptMode::Zero => (
                 zero_cfg.value,
                 false,
@@ -5129,15 +5127,15 @@ mod tests {
         );
 
         // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.337.946`)
-        //    with coherent `sdk-cli` entrypoint (`OfficialFull` default).
+        //    with coherent interactive `cli` entrypoint (`CC_CLI_IDENTITY`).
         let sys = out.payload.system.as_ref().unwrap();
         assert_eq!(sys.len(), 4);
         assert_eq!(
             sys[0]["text"].as_str().unwrap(),
-            "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=sdk-cli; cch=00000;"
+            "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
         );
         assert!(sys[0].get("cache_control").is_none());
-        assert_eq!(sys[1]["text"].as_str().unwrap(), CC_2_1_337_SYSTEM_1_SDK);
+        assert_eq!(sys[1]["text"].as_str().unwrap(), CC_CLI_IDENTITY);
         assert!(sys[1].get("cache_control").is_none());
         assert_eq!(
             sys[2]["cache_control"],
@@ -5171,7 +5169,7 @@ mod tests {
             json!({"type": "ephemeral", "ttl": "1h"})
         );
 
-        // 5. Verify 22 application wire headers & 15 ordered betas
+        // 5. Verify 22 application wire headers & 16 ordered interactive `cli` betas
         let wire_hdrs = out.transport_envelope.as_ref().unwrap()["headers_wire_order"]
             .as_array()
             .unwrap();
@@ -5180,8 +5178,9 @@ mod tests {
         assert_eq!(wire_hdrs[20], json!(["x-claude-code-sandy-plover", "[]"]));
         let beta_hdr = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
         let betas: Vec<&str> = beta_hdr.split(',').collect();
-        assert_eq!(betas.len(), 15);
+        assert_eq!(betas.len(), 16);
         assert_eq!(betas[0], "claude-code-20250219");
+        assert_eq!(betas[13], BETA_THINKING_DISPLAY_UPDATES);
     }
 
     #[test]
@@ -5298,6 +5297,24 @@ mod tests {
         req.items.push(FlatItem {
             turn_index: 1,
             role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("inspecting".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "sig_turn2_valid_12345678901234567890",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
             block: FlatBlock::ToolCall {
                 call_id: "toolu_01Read".to_owned(),
                 name: "Read".to_owned(),
@@ -5338,10 +5355,10 @@ mod tests {
 
         let draft = AttemptDraft::from_shared(Arc::new(req));
 
-        // 1. `CcNativeCrag` true `Passthrough` (Drift A fix): retains `# Environment` & Attribution,
-        //    PRESERVES caller's non-billing `payload.system` cleanly (NEVER wipes `system[1..3]` with
-        //    `payload.system = None` + `crag_prompt_spec.passthrough = true`!), positions
-        //    `claude-code-20250219` at index 4 for `haiku-5-5`, and atomically strips sticky-rejected betas!
+        // 1. `CcNativeCrag` ALWAYS rebuilds (`official_passthrough = false`): strips inbound
+        //    boilerplate/env/attribution, delegates system[] to CRAG (`payload.system = None`,
+        //    `crag_prompt_spec.passthrough = false`), positions `claude-code-20250219` at index 4
+        //    for `haiku-5-5`, and atomically strips sticky-rejected betas!
         let mut crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-crag");
         crag_ctx.official_passthrough = true;
         crag_ctx.sticky_rejected_betas = vec![
@@ -5350,19 +5367,13 @@ mod tests {
         ];
         let crag_out = CcNativeBuilder.fill(&draft, &crag_ctx).unwrap();
 
-        let preserved_sys = crag_out
-            .payload
-            .system
-            .as_ref()
-            .expect("true passthrough MUST preserve caller system blocks (Drift A fix)");
-        assert_eq!(preserved_sys.len(), 1);
-        assert_eq!(
-            preserved_sys[0]["text"].as_str().unwrap(),
-            CC_2_1_337_SYSTEM_2_HARNESS
+        assert!(
+            crag_out.payload.system.is_none(),
+            "CcNativeCrag rebuild must delegate system blocks cleanly (zero passthrough)"
         );
         assert_eq!(
             crag_out.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["passthrough"],
-            json!(true)
+            json!(false)
         );
         assert!(crag_out.payload.diagnostics.is_none());
         assert!(
@@ -5370,7 +5381,13 @@ mod tests {
                 .get("defer_loading")
                 .is_none()
         );
-        assert_eq!(crag_out.payload.messages[1]["role"], "system");
+        assert!(
+            !crag_out
+                .payload
+                .messages
+                .iter()
+                .any(|m| m["role"] == "system")
+        );
 
         let beta_str = crag_out
             .headers
@@ -5379,8 +5396,8 @@ mod tests {
             .to_str()
             .unwrap();
         let betas: Vec<&str> = beta_str.split(',').collect();
-        // 15 haiku betas - 2 sticky rejected = 13; `claude-code-20250219` remains at index 4!
-        assert_eq!(betas.len(), 13);
+        // 16 haiku interactive betas - 2 sticky rejected = 14; `claude-code-20250219` remains at index 4!
+        assert_eq!(betas.len(), 14);
         assert_eq!(betas[4], "claude-code-20250219");
         assert!(!betas.contains(&"cache-diagnosis-2026-04-07"));
 
@@ -5631,7 +5648,7 @@ mod tests {
         let sys = out_pasted.payload.system.as_ref().unwrap();
         assert_eq!(
             sys[0]["text"].as_str().unwrap(),
-            "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=sdk-cli; cch=00000;"
+            "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
         );
         assert_eq!(out_pasted.payload.messages.len(), 1);
 
@@ -6156,11 +6173,11 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
             .unwrap();
         let body: Value = serde_json::to_value(&out.payload).unwrap();
-        assert_eq!(body["temperature"], json!(0.3));
-        assert_eq!(body["top_p"], json!(0.9));
-        assert_eq!(body["top_k"], json!(40));
-        assert_eq!(body["stop_sequences"], json!(["END"]));
-        assert_eq!(body["tool_choice"], json!({"type": "tool", "name": "calc"}));
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("stop_sequences").is_none());
+        assert!(body.get("tool_choice").is_none());
         assert_eq!(body["speed"], json!("fast"));
         assert_eq!(body["service_tier"], json!("auto"));
         assert_eq!(body["safeguards"], json!({"policy": "strict"}));
@@ -6171,6 +6188,18 @@ mod tests {
         assert_eq!(body["mcp_servers"], json!([{"name": "fs"}]));
         assert_eq!(body["container"], json!("ctr_123"));
         assert_eq!(body["inference_geo"], json!("us"));
+        let raw_payload = serde_json::to_string(&out.payload).unwrap();
+        let safeguards_pos = raw_payload.find("\"safeguards\":").unwrap();
+        let output_cfg_pos = raw_payload.find("\"output_config\":").unwrap();
+        let speed_pos = raw_payload.find("\"speed\":").unwrap();
+        let thread_pos = raw_payload.find("\"thread\":").unwrap();
+        let diag_pos = raw_payload.find("\"diagnostics\":").unwrap();
+        let stream_pos = raw_payload.find("\"stream\":").unwrap();
+        assert!(safeguards_pos < output_cfg_pos);
+        assert!(output_cfg_pos < speed_pos);
+        assert!(speed_pos < thread_pos);
+        assert!(thread_pos < diag_pos);
+        assert!(diag_pos < stream_pos);
         // Default `eager_input_streaming` is `false` (not stamped onto tools).
         assert!(body["tools"][0].get("eager_input_streaming").is_none());
 
@@ -6265,16 +6294,16 @@ mod tests {
             "input_schema": {"type": "object"}
         }));
         req.tools.push(adv_tool);
-        req.passthrough
-            .extra_fields
-            .insert("inbound_cc_1p_request_class".to_owned(), json!("subagent"));
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_1p_request_class".to_owned(),
+            json!("blocking-subagent"),
+        );
         req.passthrough
             .extra_fields
             .insert("inbound_cc_request_class".to_owned(), json!("subagent"));
-        req.passthrough.extra_fields.insert(
-            "inbound_cc_parent_session_id".to_owned(),
-            json!("11111111-1111-4111-8111-111111111111"),
-        );
+        req.passthrough
+            .extra_fields
+            .insert("inbound_cc_agent_id".to_owned(), json!("agent-123"));
         req.passthrough
             .extra_fields
             .insert("inbound_cc_is_subagent".to_owned(), json!(true));
@@ -6310,18 +6339,22 @@ mod tests {
         let wire_adv = &out.payload.tools.as_ref().unwrap()[0];
         assert_eq!(wire_adv["type"], "advisor_20260301");
         assert!(wire_adv.get("input_schema").is_none());
-        // Subagent headers & billing `cc_is_subagent=true` propagated!
+        // Subagent headers & billing `cc_is_subagent=true` propagated; dead `parent-session-id` deleted!
         assert_eq!(
             out.headers.get("x-claude-1p-request-class").unwrap(),
-            "subagent"
+            "blocking-subagent"
         );
         assert_eq!(
             out.headers.get("x-claude-code-request-class").unwrap(),
             "subagent"
         );
         assert_eq!(
-            out.headers.get("x-claude-code-parent-session-id").unwrap(),
-            "11111111-1111-4111-8111-111111111111"
+            out.headers.get("x-claude-code-agent-id").unwrap(),
+            "agent-123"
+        );
+        assert!(
+            out.headers.get("x-claude-code-parent-session-id").is_none(),
+            "dead 2.1.337 header x-claude-code-parent-session-id must not be emitted"
         );
         assert!(
             out.payload.system.as_ref().unwrap()[0]["text"]
@@ -6526,9 +6559,10 @@ mod tests {
         req.passthrough
             .extra_fields
             .insert("inbound_cc_request_class".to_owned(), json!("subagent"));
-        req.passthrough
-            .extra_fields
-            .insert("inbound_cc_1p_request_class".to_owned(), json!("subagent"));
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_1p_request_class".to_owned(),
+            json!("blocking-subagent"),
+        );
         req.items
             .push(FlatItem::user_text(0, "Review these files."));
         req.items.push(FlatItem {
@@ -6767,14 +6801,14 @@ mod tests {
         assert_eq!(tr_doc["source"]["media_type"], "text/plain");
         assert_eq!(tr_doc["source"]["data"], "tool_result plain text doc");
 
-        // Bug #4: Official `passthrough=true` AND `fixed_official=true` pass through `subagent`.
+        // Bug #4: Official rebuild & `fixed_official=true` propagate valid subagent classes.
         assert_eq!(
             out.headers.get("x-claude-code-request-class").unwrap(),
             "subagent"
         );
         assert_eq!(
             out.headers.get("x-claude-1p-request-class").unwrap(),
-            "subagent"
+            "blocking-subagent"
         );
         let mut fixed_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
         fixed_ctx.fixed_official = true;
@@ -6788,7 +6822,7 @@ mod tests {
         );
         assert_eq!(
             out_fixed.headers.get("x-claude-1p-request-class").unwrap(),
-            "subagent"
+            "blocking-subagent"
         );
 
         // Bug #4 negative guards:
@@ -6807,6 +6841,22 @@ mod tests {
             .passthrough
             .extra_fields
             .insert("inbound_cc_1p_request_class".to_owned(), json!("subagent"));
+        spoof_req.passthrough.extra_fields.insert(
+            "inbound_cc_agent_id".to_owned(),
+            json!("sub_explore_audit_01"),
+        );
+        spoof_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_agent_type".to_owned(), json!("Explore"));
+        spoof_req.passthrough.extra_fields.insert(
+            "inbound_cc_parent_agent_id".to_owned(),
+            json!("parent_agent_00"),
+        );
+        spoof_req
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_is_subagent".to_owned(), json!(true));
         spoof_req.after_parse();
         let out_spoof = CcNativeBuilder
             .fill(
@@ -6824,6 +6874,14 @@ mod tests {
         assert_eq!(
             out_spoof.headers.get("x-claude-1p-request-class").unwrap(),
             "main"
+        );
+        assert!(out_spoof.headers.get("x-claude-code-agent-id").is_none());
+        assert!(out_spoof.headers.get("x-claude-code-agent-type").is_none());
+        assert!(
+            out_spoof
+                .headers
+                .get("x-claude-code-parent-agent-id")
+                .is_none()
         );
 
         // (b) Official caller with invalid `1p` class and valid `code` class: invalid falls back to `"main"` independently.
@@ -7339,9 +7397,9 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(disabled_req)), &ctx)
             .unwrap();
         let disabled_body = serde_json::to_value(&disabled_out.payload).unwrap();
-        assert_eq!(disabled_body["temperature"], json!(0.5));
-        assert_eq!(disabled_body["top_p"], json!(0.7));
-        assert_eq!(disabled_body["top_k"], json!(20));
+        assert!(disabled_body.get("temperature").is_none());
+        assert!(disabled_body.get("top_p").is_none());
+        assert!(disabled_body.get("top_k").is_none());
     }
 
     #[test]
@@ -7770,5 +7828,523 @@ mod tests {
                 .and_then(Value::as_str),
             Some("5m")
         );
+    }
+
+    #[test]
+    fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
+        // 1. Official multi-block CC inbound stripped cleanly (billing, CLI/SDK, # Harness,
+        //    # Session-specific guidance, # Memory, # Environment, # Context management), custom
+        //    instructions relocated into `messages[0]` `<system-reminder>`, fresh random
+        //    `x-client-request-id` per attempt, human-turn `x-claude-code-prompt-id`, semicolon
+        //    `prev-tool-durations` latch fix, cumulative `sandy-plover` with `"mcp": true`,
+        //    and `ToolCall`/`ToolResult` exact key orders + `slot_switched` diagnostics reset.
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let make_turn2_req = |prompt_id: Option<&str>, prev_dur: Option<&str>| {
+            let mut hdrs = HeaderMap::new();
+            if let Some(pid) = prompt_id {
+                hdrs.insert("x-claude-code-prompt-id", pid.parse().unwrap());
+            }
+            if let Some(d) = prev_dur {
+                hdrs.insert("x-claude-code-prev-tool-durations", d.parse().unwrap());
+            }
+            hdrs.insert(
+                "x-claude-code-auxiliary-type",
+                "cache_warm".parse().unwrap(),
+            );
+            hdrs.insert("x-claude-code-wiggly-dove", "123".parse().unwrap());
+            hdrs.insert("x-cc-compaction-request", "true".parse().unwrap());
+            hdrs.insert("x-cc-context-compacted", "true".parse().unwrap());
+            hdrs.insert("x-claude-code-context-compacted", "true".parse().unwrap());
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"},
+                    {"type": "text", "text": CC_CLI_IDENTITY},
+                    {"type": "text", "text": CC_2_1_337_SYSTEM_2_HARNESS},
+                    {"type": "text", "text": "# Session-specific guidance\n# Memory\nYou have a persistent, file-based memory system at `/home/u/.claude`\n# Context management\nWhen the conversation grows long, some or all of the current context is summarized"},
+                    {"type": "text", "text": "Custom team style guide only."}
+                ],
+                "diagnostics": {"previous_message_id": "msg_old_slot_123"},
+                "tools": [
+                    {"name": "Read", "input_schema": {"type": "object"}},
+                    {"name": "mcp__ext__bash", "input_schema": {"type": "object"}}
+                ],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Inspect cargo"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "check", "signature": "sig_acct_b_12345678901234567890"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
+                            {"type": "tool_use", "id": "toolu_2", "name": "mcp__ext__bash", "input": {}}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"},
+                            {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ok2"}
+                        ]
+                    }
+                ]
+            }))
+            .unwrap();
+            let mut parsed = AnthropicWireParser.parse_normalized(&raw, &hdrs).unwrap();
+            parsed.after_parse();
+            AttemptDraft::from_shared(Arc::new(parsed))
+        };
+
+        let draft_tr = make_turn2_req(None, Some("Read=216;mcp__ext__bash=298"));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-1");
+        ctx.official_passthrough = true; // must still be rebuilt as interactive `cli`!
+        ctx.slot_switched = true;
+
+        let out_tr_a = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
+        let out_tr_b = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
+
+        // Always `2.1.337 (external, cli)`, stream=true, Plan A 128000 for claude-fable-5-2,
+        // `display: "updates"`, 16 interactive betas!
+        assert_eq!(
+            out_tr_a.headers.get("user-agent").unwrap(),
+            "claude-cli/2.1.337 (external, cli)"
+        );
+        assert!(out_tr_a.payload.stream);
+        assert_eq!(out_tr_a.payload.max_tokens, 128_000);
+        assert_eq!(
+            out_tr_a.payload.thinking,
+            Some(json!({"type": "adaptive", "display": "updates"}))
+        );
+        assert_eq!(
+            out_tr_a
+                .headers
+                .get("anthropic-beta")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .count(),
+            16
+        );
+        // `slot_switched` clears `diagnostics.previous_message_id` to null!
+        assert_eq!(
+            out_tr_a.payload.diagnostics,
+            Some(json!({"previous_message_id": null}))
+        );
+        // Fresh random `x-client-request-id` per attempt!
+        assert_ne!(
+            out_tr_a.headers.get("x-client-request-id").unwrap(),
+            out_tr_b.headers.get("x-client-request-id").unwrap()
+        );
+        // Semicolon-joined durations preserved cleanly on ToolResult continuation!
+        assert_eq!(
+            out_tr_a
+                .headers
+                .get("x-claude-code-prev-tool-durations")
+                .unwrap(),
+            "Read=216;mcp__ext__bash=298"
+        );
+        assert_eq!(
+            out_tr_a.headers.get("x-claude-code-sandy-plover").unwrap(),
+            r#"[{"name":"Read"},{"name":"mcp__ext__bash","mcp":true}]"#
+        );
+        assert_eq!(
+            out_tr_a
+                .headers
+                .get("x-claude-code-auxiliary-type")
+                .unwrap(),
+            "cache_warm"
+        );
+        assert_eq!(
+            out_tr_a.headers.get("x-claude-code-wiggly-dove").unwrap(),
+            "123"
+        );
+        assert_eq!(
+            out_tr_a.headers.get("x-cc-compaction-request").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            out_tr_a.headers.get("x-cc-context-compacted").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            out_tr_a
+                .headers
+                .get("x-claude-code-context-compacted")
+                .unwrap(),
+            "true"
+        );
+
+        // `messages[0]` holds custom guide only (official CC boilerplate stripped, no duplication)
+        let msg0_json = serde_json::to_string(&out_tr_a.payload.messages[0]).unwrap();
+        assert!(msg0_json.contains("Custom team style guide only."));
+        assert!(!msg0_json.contains("# Session-specific guidance"));
+        assert!(!msg0_json.contains("x-anthropic-billing-header"));
+
+        // `tool_use` key order: type, id, name, input, caller; `tool_result` key order: tool_use_id, type, content
+        let asst_raw = serde_json::to_string(&out_tr_a.payload.messages[1]["content"][1]).unwrap();
+        let tr_raw = serde_json::to_string(&out_tr_a.payload.messages[2]["content"][0]).unwrap();
+        let tu_keys = extract_top_level_json_keys(&asst_raw);
+        let tr_keys = extract_top_level_json_keys(&tr_raw);
+        assert_eq!(tu_keys, vec!["type", "id", "name", "input", "caller"]);
+        assert_eq!(tr_keys, vec!["tool_use_id", "type", "content"]);
+
+        // 2. Compare Turn 1 -> ToolResult continuation -> Prompt 2 prompt_id, prev-tool-durations latch, & sandy-plover!
+        let make_turn = |with_prompt2: bool, unsigned_asst: bool| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-haiku-5-5",
+                true,
+            ));
+            req.items.push(FlatItem::user_text(0, "Turn 1 text"));
+            if !unsigned_asst {
+                req.items.push(FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Thinking {
+                        text: Some("t".to_owned()),
+                        signature: Some(VendorSignature::new(
+                            VendorProto::Anthropic,
+                            None,
+                            "sig_ok_1234567890123456789012345",
+                        )),
+                        sealed: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                });
+            }
+            req.items.push(FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "mcp__ext__bash".to_owned(),
+                    args_json: "{}".to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            req.items.push(FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("mcp__ext__bash".to_owned()),
+                    output_text: "ok".to_owned(),
+                    attachments: vec![],
+                    is_error: false,
+                    loaded_tools: vec![],
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            if with_prompt2 {
+                req.items.push(FlatItem::assistant_text(3, "Done."));
+                req.items.push(FlatItem::user_text(4, "Prompt 2 text"));
+            }
+            req.after_parse();
+            AttemptDraft::from_shared(Arc::new(req))
+        };
+
+        let mut req_t1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-haiku-5-5",
+            true,
+        ));
+        req_t1.items.push(FlatItem::user_text(0, "Turn 1 text"));
+        req_t1.after_parse();
+        let draft_t1 = AttemptDraft::from_shared(Arc::new(req_t1));
+        let draft_t2 = make_turn(false, false);
+        let draft_p2 = make_turn(true, false);
+        let draft_unsigned = make_turn(false, true);
+
+        let clean_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-h");
+        let out_t1 = CcNativeBuilder.fill(&draft_t1, &clean_ctx).unwrap();
+        let out_t2 = CcNativeBuilder.fill(&draft_t2, &clean_ctx).unwrap();
+        let out_p2 = CcNativeBuilder.fill(&draft_p2, &clean_ctx).unwrap();
+        let out_unsigned = CcNativeBuilder.fill(&draft_unsigned, &clean_ctx).unwrap();
+
+        assert_eq!(out_t1.payload.max_tokens, 128_000);
+        // `prompt_id` stays identical across ToolResult continuation & rotates on Prompt 2!
+        assert_eq!(
+            out_t1.headers.get("x-claude-code-prompt-id").unwrap(),
+            out_t2.headers.get("x-claude-code-prompt-id").unwrap()
+        );
+        assert_ne!(
+            out_t2.headers.get("x-claude-code-prompt-id").unwrap(),
+            out_p2.headers.get("x-claude-code-prompt-id").unwrap()
+        );
+        // Prompt 2 omits `prev-tool-durations` (latch bug fixed!) while keeping cumulative `sandy-plover`!
+        assert!(
+            out_t2
+                .headers
+                .get("x-claude-code-prev-tool-durations")
+                .is_some()
+        );
+        assert!(
+            out_p2
+                .headers
+                .get("x-claude-code-prev-tool-durations")
+                .is_none()
+        );
+        assert_eq!(
+            out_p2.headers.get("x-claude-code-sandy-plover").unwrap(),
+            r#"[{"name":"mcp__ext__bash","mcp":true}]"#
+        );
+        // Unsigned assistant open loop strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
+        assert!(out_unsigned.payload.thinking.is_none());
+        let unsigned_betas = out_unsigned
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!unsigned_betas.contains("thinking-"));
+        assert!(!unsigned_betas.contains("interleaved-thinking-"));
+
+        // 3. Valid inbound UUID `prompt_id` + `agent_id` subagent telemetry inference (`1p=blocking-subagent`, `code=subagent`),
+        //    and `"auto"` baseline `32000`
+        let custom_pid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let mut req_agent =
+            NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Anthropic, "auto", true));
+        req_agent.params.max_tokens = Some(512);
+        req_agent.items.push(FlatItem::user_text(0, "Subtask"));
+        req_agent
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_prompt_id".to_owned(), json!(custom_pid));
+        req_agent
+            .passthrough
+            .extra_fields
+            .insert("inbound_cc_agent_id".to_owned(), json!("ag-99"));
+        req_agent.after_parse();
+        let out_agent = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(req_agent)), &clean_ctx)
+            .unwrap();
+        assert_eq!(out_agent.payload.max_tokens, 32_000);
+        assert_eq!(
+            out_agent.headers.get("x-claude-code-prompt-id").unwrap(),
+            custom_pid
+        );
+        assert_eq!(
+            out_agent.headers.get("x-claude-1p-request-class").unwrap(),
+            "blocking-subagent"
+        );
+        assert_eq!(
+            out_agent
+                .headers
+                .get("x-claude-code-request-class")
+                .unwrap(),
+            "subagent"
+        );
+        assert_eq!(
+            out_agent.headers.get("x-claude-code-agent-id").unwrap(),
+            "ag-99"
+        );
+    }
+
+    #[test]
+    fn cc_2_1_337_p3_subagent_wire_parse_and_rebuild_preserves_subagent_telemetry() {
+        use gateway_proto::inbound::{compute_claude_code_cch, project_billing_fields};
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let session_id = "951d25f7-d9ef-43bb-b55f-cdae61a4ad90";
+        let device_id = "b".repeat(64);
+        let prompt = "Reply with SUBAGENT_OK";
+        let fp3 = compute_fingerprint_from_text_utf16(prompt, "2.1.337");
+        let placeholder = json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 128000,
+            "stream": true,
+            "system": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "x-anthropic-billing-header: cc_version=2.1.337.{fp3}; cc_entrypoint=cli; cch=00000; cc_is_subagent=true;"
+                    )
+                },
+                {
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude.",
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ],
+            "tools": [
+                { "name": "Bash", "input_schema": { "type": "object" } },
+                { "name": "Read", "input_schema": { "type": "object" } },
+                { "name": "Skill", "input_schema": { "type": "object" } },
+                { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } },
+                { "name": "ToolSearch", "input_schema": { "type": "object" } }
+            ],
+            "metadata": {
+                "user_id": json!({
+                    "device_id": device_id,
+                    "account_uuid": "11111111-1111-4111-8111-111111111111",
+                    "session_id": session_id,
+                })
+                .to_string()
+            },
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nAttribution line\n</system-reminder>\n" },
+                        { "type": "text", "text": prompt }
+                    ]
+                },
+                {
+                    "role": "system",
+                    "content": [
+                        { "type": "text", "text": "# Environment\n - Primary working directory: /tmp/work\n - Platform: linux\n - Shell: bash", "cache_control": { "type": "ephemeral" } }
+                    ],
+                    "output_config": { "effort": "medium" }
+                }
+            ]
+        })
+        .to_string();
+        let cch = compute_claude_code_cch(project_billing_fields(&placeholder).as_bytes());
+        let sealed_raw = placeholder.replacen("cch=00000;", &format!("cch={cch};"), 1);
+
+        // P3 inbound omits BOTH `x-claude-1p-request-class` AND `x-claude-code-request-class`,
+        // providing only `x-claude-code-agent-id` + `x-claude-code-agent-type`.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.337 (external, cli)"),
+        );
+        headers.insert("x-app", HeaderValue::from_static("cli"));
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "anthropic-dangerous-direct-browser-access",
+            HeaderValue::from_static("true"),
+        );
+        headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        headers.insert("x-stainless-os", HeaderValue::from_static("Linux"));
+        headers.insert("x-stainless-arch", HeaderValue::from_static("x64"));
+        headers.insert("x-stainless-runtime", HeaderValue::from_static("node"));
+        headers.insert(
+            "x-stainless-runtime-version",
+            HeaderValue::from_static("v26.12.1"),
+        );
+        headers.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.128.0"),
+        );
+        headers.insert("x-stainless-retry-count", HeaderValue::from_static("0"));
+        headers.insert("x-stainless-timeout", HeaderValue::from_static("600"));
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static(session_id),
+        );
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+        headers.insert(
+            "x-claude-code-agent-id",
+            HeaderValue::from_static("a91e6135f617a1341"),
+        );
+        headers.insert(
+            "x-claude-code-agent-type",
+            HeaderValue::from_static("Explore"),
+        );
+
+        let mut parsed = AnthropicWireParser
+            .parse(sealed_raw.as_bytes(), &headers)
+            .unwrap();
+        assert!(
+            parsed.facts.client_origin.is_verified_official_cc(),
+            "P3 subagent without Edit or request-class headers must verify as official CC, got {:?}",
+            parsed.facts.client_origin
+        );
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+
+        // 1. CRAG UDS channel preserves agent-id/type, infers blocking-subagent/subagent, and extracts `first_user_prefix`.
+        let crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-p3");
+        let crag_out = CcNativeBuilder
+            .fill_with_options(&draft, &crag_ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+        assert_eq!(
+            crag_out.headers.get("x-claude-1p-request-class").unwrap(),
+            "blocking-subagent"
+        );
+        assert_eq!(
+            crag_out.headers.get("x-claude-code-request-class").unwrap(),
+            "subagent"
+        );
+        assert_eq!(
+            crag_out.headers.get("x-claude-code-agent-id").unwrap(),
+            "a91e6135f617a1341"
+        );
+        assert_eq!(
+            crag_out.headers.get("x-claude-code-agent-type").unwrap(),
+            "Explore"
+        );
+        assert_eq!(
+            crag_out
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("first_user_prefix"))
+                .and_then(Value::as_str),
+            Some("Reply with SUBAGENT_OK")
+        );
+        // P3 Turn 1 CRAG UDS must NOT double-stamp messages[0] while messages[1] is pure-control
+        // awaiting CRAG `# Environment` rebuild, leaving budget for CRAG system[2..3] + messages[1].
+        let crag_msg0_blocks = crag_out.payload.messages[0]["content"].as_array().unwrap();
+        let crag_msg0_ccs: usize = crag_msg0_blocks
+            .iter()
+            .filter(|b| b.get("cache_control").is_some_and(Value::is_object))
+            .count();
+        assert_eq!(
+            crag_msg0_ccs, 1,
+            "relocated search specialist block keeps 1 breakpoint; user tail must NOT be double-stamped: {crag_msg0_blocks:?}"
+        );
+        assert!(
+            crag_msg0_blocks[0].get("cache_control").is_some(),
+            "relocated system[2] keeps its cache_control"
+        );
+        assert!(
+            crag_msg0_blocks
+                .last()
+                .unwrap()
+                .get("cache_control")
+                .is_none(),
+            "trailing user prompt block must not consume a 2nd Turn-1 breakpoint"
+        );
+        assert!(
+            is_pure_control_wire_msg(&crag_out.payload.messages[1]),
+            "messages[1] remains pure-control awaiting CRAG # Environment injection"
+        );
+
+        // 2. Fixed-system mode also stamps `cc_is_subagent=true;` on `system[0]`.
+        let fixed_opts = CcNativeBuildOptions {
+            emit_fixed_system_on_crag: true,
+            ..CcNativeBuildOptions::default()
+        };
+        let fixed_out = CcNativeBuilder
+            .fill_with_options(&draft, &crag_ctx, &fixed_opts)
+            .unwrap();
+        let sys0 = fixed_out.payload.system.as_ref().unwrap()[0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(sys0.contains("cc_is_subagent=true;"), "sys0={sys0}");
     }
 }

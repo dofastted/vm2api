@@ -509,6 +509,12 @@ pub struct CragDispatchRequest {
     pub stream_idle_timeout_ms: u64,
     pub native_handoff_v1: bool,
     pub provider_result_v2: bool,
+    pub cache_ttl: Option<String>,
+    pub preserve_cache_breakpoints: Option<bool>,
+    pub virtual_cwd: Option<String>,
+    pub first_user_prefix: Option<String>,
+    pub slot_switched: Option<bool>,
+    pub is_tool_continuation: Option<bool>,
     /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
     pub now_sec: Option<i64>,
 }
@@ -536,6 +542,20 @@ impl CragDispatchRequest {
             headers: &'a BTreeMap<String, String>,
             gateway_policy: CragGatewayPolicy,
             #[serde(skip_serializing_if = "Option::is_none")]
+            cache_ttl: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preserve_cache_breakpoints: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            virtual_cwd: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            caller_cwd: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            first_user_prefix: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            slot_switched: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            is_tool_continuation: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             prompt_spec: Option<&'a CragPromptSpec>,
         }
 
@@ -547,6 +567,7 @@ impl CragDispatchRequest {
             native_handoff_v1: self.native_handoff_v1,
             provider_result_v2: self.provider_result_v2,
         };
+        let vcwd = self.virtual_cwd.as_deref().filter(|s| !s.is_empty());
         let prefix = EnvelopePrefix {
             request_id: self.request_id.as_str(),
             stream: self.stream,
@@ -556,6 +577,13 @@ impl CragDispatchRequest {
             },
             headers: &self.headers,
             gateway_policy: policy,
+            cache_ttl: self.cache_ttl.as_deref().filter(|s| !s.is_empty()),
+            preserve_cache_breakpoints: self.preserve_cache_breakpoints,
+            virtual_cwd: vcwd,
+            caller_cwd: vcwd,
+            first_user_prefix: self.first_user_prefix.as_deref().filter(|s| !s.is_empty()),
+            slot_switched: self.slot_switched,
+            is_tool_continuation: self.is_tool_continuation,
             prompt_spec: clean_spec.as_ref(),
         };
 
@@ -1506,6 +1534,12 @@ mod tests {
             stream_idle_timeout_ms: 5_000,
             native_handoff_v1: false,
             provider_result_v2: true,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         }
     }
@@ -2019,5 +2053,29 @@ mod tests {
         let fast_val: serde_json::Value = serde_json::from_slice(&fast_env_bytes).unwrap();
         let legacy_val: serde_json::Value = serde_json::from_slice(&legacy_env_bytes).unwrap();
         assert_eq!(fast_val, legacy_val);
+
+        // 3. Top-level V6 control overrides (`cache_ttl`, `preserve_cache_breakpoints`,
+        //    `virtual_cwd` / `caller_cwd`, `first_user_prefix`, `slot_switched`,
+        //    `is_tool_continuation`) serialize cleanly with 0 DOM reparses.
+        let mut ctrl_req = sample_req(raw_with_escape);
+        ctrl_req.cache_ttl = Some("1h".to_owned());
+        ctrl_req.preserve_cache_breakpoints = Some(true);
+        ctrl_req.virtual_cwd = Some("/home/slot/proj".to_owned());
+        ctrl_req.first_user_prefix = Some("Inspect repo layout".to_owned());
+        ctrl_req.slot_switched = Some(true);
+        ctrl_req.is_tool_continuation = Some(true);
+        reset_thread_dom_reparse_count();
+        let ctrl_bytes = ctrl_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .unwrap();
+        assert_eq!(thread_dom_reparse_count(), 0);
+        let ctrl_val: serde_json::Value = serde_json::from_slice(&ctrl_bytes).unwrap();
+        assert_eq!(ctrl_val["cache_ttl"], "1h");
+        assert_eq!(ctrl_val["preserve_cache_breakpoints"], true);
+        assert_eq!(ctrl_val["virtual_cwd"], "/home/slot/proj");
+        assert_eq!(ctrl_val["caller_cwd"], "/home/slot/proj");
+        assert_eq!(ctrl_val["first_user_prefix"], "Inspect repo layout");
+        assert_eq!(ctrl_val["slot_switched"], true);
+        assert_eq!(ctrl_val["is_tool_continuation"], true);
     }
 }

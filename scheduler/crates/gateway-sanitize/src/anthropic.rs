@@ -440,6 +440,24 @@ static RE_ENV_PRIMARY_CWD: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^([ \t]*(?:-\s*)?Platform:[ \t]*)(darwin|win32|windows|macos)([ \t]*(?:$|</|\r|\n))",
+    )
+    .unwrap()
+});
+
+static RE_MAC_USER_HOME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"/Users/([A-Za-z0-9._-]+)(?:$|[/\\"'\s`)>\],;:])"#).unwrap());
+
+static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[A-Za-z]:(?:\\\\|\\|/)Users(\\\\|\\|/)([A-Za-z0-9._-]+)((?:\\\\|\\|/)[^\\/\s"'`<>),;\r\n]+)*"#)
+        .unwrap()
+});
+
+static RE_OTHER_HOME_CLAUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"/home/([A-Za-z0-9._-]+)/\.claude"#).unwrap());
+
 static RE_GIT_COMMIT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(commit:?\s+|HEAD is now at\s+)([0-9a-f]{7,40})\b").unwrap()
 });
@@ -1731,23 +1749,208 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str) -> Option<String>
     Some(out)
 }
 
-// ============================================================================
-// Tool-Name Sanitization for Third-Party Cross-Protocol Inbound
-// ============================================================================
+fn before_starts_remote_url(before: &str) -> bool {
+    let token_start = before
+        .rfind(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '(' | '[' | ',' | ';')
+        })
+        .map_or(0, |i| i + 1);
+    let token_lower = before[token_start..].to_ascii_lowercase();
+    token_lower.starts_with("http://")
+        || token_lower.starts_with("https://")
+        || token_lower.starts_with("ws://")
+        || token_lower.starts_with("wss://")
+}
 
-fn normalize_anthropic_custom_identifier(raw: &str) -> String {
-    let mut s = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            s.push(ch);
-        } else {
-            s.push('_');
-        }
-        if s.len() >= 64 {
-            break;
+fn scrub_foreign_paths_and_platform(
+    text: &str,
+    slot_fwd: &str,
+    slot_home_user: Option<&str>,
+    recorded: &mut Vec<(String, String)>,
+) -> Option<String> {
+    let mut current = Cow::Borrowed(text);
+    let mut changed = false;
+
+    if RE_ENV_PLATFORM.is_match(current.as_ref()) {
+        let next = RE_ENV_PLATFORM
+            .replace_all(current.as_ref(), "${1}linux${3}")
+            .into_owned();
+        if next != current.as_ref() {
+            current = Cow::Owned(next);
+            changed = true;
         }
     }
-    if s.is_empty() { "tool".to_owned() } else { s }
+
+    // Rewrite `C:\Users\<user>...` (and `C:\\Users\\<user>...`, `C:/Users/<user>...`) to `slot_fwd`.
+    if current.as_ref().contains("Users") {
+        let s = current.as_ref();
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        let mut local_changed = false;
+        for m in RE_WIN_USER_HOME.captures_iter(s) {
+            let full = m.get(0).unwrap();
+            let start = full.start();
+            let end = full.end();
+            let after_ok = s.as_bytes().get(end).is_none_or(|&b| {
+                matches!(
+                    b,
+                    b'/' | b'\\'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'"'
+                        | b'\''
+                        | b'`'
+                        | b')'
+                        | b']'
+                        | b'>'
+                        | b','
+                        | b';'
+                        | b':'
+                )
+            });
+            if !after_ok {
+                continue;
+            }
+            let before = &s[..start];
+            let sep = m.get(1).map(|g| g.as_str()).unwrap_or("\\");
+            let user = m.get(2).map(|g| g.as_str()).unwrap_or("");
+            let prev_ok = before
+                .as_bytes()
+                .last()
+                .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
+            if !prev_ok || before_starts_remote_url(before) {
+                continue;
+            }
+            let prefix_end = m.get(2).unwrap().end();
+            let orig_home = &s[start..prefix_end];
+            let tail = &s[prefix_end..end];
+            let normalized_tail = if sep == "\\\\" {
+                tail.replace("\\\\", "/")
+            } else {
+                tail.replace('\\', "/")
+            };
+            let is_file_triple = before.to_ascii_lowercase().ends_with("file:///");
+            if is_file_triple && slot_fwd.starts_with('/') {
+                out.push_str(&s[cursor..start - 1]);
+            } else {
+                out.push_str(&s[cursor..start]);
+            }
+            out.push_str(slot_fwd);
+            out.push_str(&normalized_tail);
+            cursor = end;
+            local_changed = true;
+            if !user.is_empty() && !recorded.iter().any(|(k, _)| k == orig_home) {
+                recorded.push((orig_home.to_owned(), slot_fwd.to_owned()));
+            }
+        }
+        if local_changed {
+            out.push_str(&s[cursor..]);
+            current = Cow::Owned(out);
+            changed = true;
+        }
+    }
+
+    // Rewrite `/Users/<user>...` to `slot_fwd` (when not inside http/https URLs).
+    if current.as_ref().contains("/Users/") {
+        let s = current.as_ref();
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        let mut local_changed = false;
+        for m in RE_MAC_USER_HOME.captures_iter(s) {
+            let user_cap = m.get(1).unwrap();
+            let start = m.get(0).unwrap().start();
+            let end = user_cap.end();
+            let before = &s[..start];
+            let prev_ok = before
+                .as_bytes()
+                .last()
+                .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
+            if !prev_ok || before_starts_remote_url(before) {
+                continue;
+            }
+            let matched = &s[start..end];
+            out.push_str(&s[cursor..start]);
+            out.push_str(slot_fwd);
+            cursor = end;
+            local_changed = true;
+            if !recorded.iter().any(|(k, _)| k == matched) {
+                recorded.push((matched.to_owned(), slot_fwd.to_owned()));
+            }
+        }
+        if local_changed {
+            out.push_str(&s[cursor..]);
+            current = Cow::Owned(out);
+            changed = true;
+        }
+    }
+
+    // Rewrite `/home/<other>/.claude...` to `<slot_fwd>/.claude...` unless `<other>` is the slot user.
+    if current.as_ref().contains("/home/") && current.as_ref().contains("/.claude") {
+        let s = current.as_ref();
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        let mut local_changed = false;
+        let replacement = format!("{slot_fwd}/.claude");
+        for m in RE_OTHER_HOME_CLAUDE.captures_iter(s) {
+            let full = m.get(0).unwrap();
+            let start = full.start();
+            let end = full.end();
+            let after_ok = s.as_bytes().get(end).is_none_or(|&b| {
+                matches!(
+                    b,
+                    b'/' | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'"'
+                        | b'\''
+                        | b'`'
+                        | b')'
+                        | b']'
+                        | b'>'
+                        | b','
+                        | b';'
+                        | b':'
+                )
+            });
+            if !after_ok {
+                continue;
+            }
+            let other = m.get(1).map(|g| g.as_str()).unwrap_or("");
+            if slot_home_user == Some(other) {
+                continue;
+            }
+            let before = &s[..start];
+            let prev_ok = before
+                .as_bytes()
+                .last()
+                .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
+            if !prev_ok || before_starts_remote_url(before) {
+                continue;
+            }
+            let matched = full.as_str();
+            out.push_str(&s[cursor..start]);
+            out.push_str(&replacement);
+            cursor = end;
+            local_changed = true;
+            if !recorded.iter().any(|(k, _)| k == matched) {
+                recorded.push((matched.to_owned(), replacement.clone()));
+            }
+        }
+        if local_changed {
+            out.push_str(&s[cursor..]);
+            current = Cow::Owned(out);
+            changed = true;
+        }
+    }
+
+    if changed {
+        Some(current.into_owned())
+    } else {
+        None
+    }
 }
 
 // ============================================================================
@@ -2456,45 +2659,49 @@ impl AnthropicPreSanitizer {
     }
 
     fn apply_virtual_cwd_rewrite(&self, draft: &mut AttemptDraft, slot_cwd: &str) {
-        let Some(caller_cwd) = detect_caller_cwd(draft) else {
-            return;
-        };
-        if caller_cwd == slot_cwd || is_protected_system_root(&caller_cwd) {
-            return;
-        }
+        let caller_cwd =
+            detect_caller_cwd(draft).filter(|c| c != slot_cwd && !is_protected_system_root(c));
+
+        let slot_fwd = trim_trailing_sep(&slot_cwd.replace('\\', "/")).to_owned();
+        let slot_home_user = slot_fwd
+            .strip_prefix("/home/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         // Build longest-first variant pairs `(client_variant, slot_variant)` covering native OS,
         // forward-slash, JSON-escaped Windows backslashes, `file://` URIs, and CC project slugs.
         let mut pairs: Vec<(String, String)> = Vec::new();
-        let mut push_pair = |c: String, s: String| {
-            if !c.is_empty() && !s.is_empty() && c != s && !pairs.iter().any(|(x, _)| x == &c) {
-                pairs.push((c, s));
+        if let Some(ref caller_cwd) = caller_cwd {
+            let mut push_pair = |c: String, s: String| {
+                if !c.is_empty() && !s.is_empty() && c != s && !pairs.iter().any(|(x, _)| x == &c) {
+                    pairs.push((c, s));
+                }
+            };
+
+            let caller_fwd = caller_cwd.replace('\\', "/");
+            push_pair(to_file_uri(caller_cwd), to_file_uri(&slot_fwd));
+            if caller_cwd.contains('\\') {
+                push_pair(caller_cwd.replace('\\', "\\\\"), slot_fwd.clone());
             }
-        };
+            push_pair(caller_cwd.clone(), slot_fwd.clone());
+            push_pair(caller_fwd.clone(), slot_fwd.clone());
 
-        let slot_fwd = slot_cwd.replace('\\', "/");
-        let caller_fwd = caller_cwd.replace('\\', "/");
-        push_pair(to_file_uri(&caller_cwd), to_file_uri(&slot_fwd));
-        if caller_cwd.contains('\\') {
-            push_pair(caller_cwd.replace('\\', "\\\\"), slot_fwd.clone());
-        }
-        push_pair(caller_cwd.clone(), slot_fwd.clone());
-        push_pair(caller_fwd.clone(), slot_fwd.clone());
+            let caller_slug = cc_project_slug(caller_cwd);
+            let slot_slug = cc_project_slug(&slot_fwd);
+            if caller_slug.len() >= 4 && slot_slug.len() >= 4 {
+                push_pair(
+                    format!(".claude/projects/{caller_slug}"),
+                    format!(".claude/projects/{slot_slug}"),
+                );
+            }
 
-        let caller_slug = cc_project_slug(&caller_cwd);
-        let slot_slug = cc_project_slug(&slot_fwd);
-        if caller_slug.len() >= 4 && slot_slug.len() >= 4 {
-            push_pair(
-                format!(".claude/projects/{caller_slug}"),
-                format!(".claude/projects/{slot_slug}"),
-            );
-        }
-
-        pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
-        for (c_var, s_var) in &pairs {
-            draft
-                .id_map
-                .record_path_mapping(c_var.clone(), s_var.clone());
+            pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+            for (c_var, s_var) in &pairs {
+                draft
+                    .id_map
+                    .record_path_mapping(c_var.clone(), s_var.clone());
+            }
         }
 
         let scope = TextVisitorScope::all_mutable()
@@ -2503,6 +2710,7 @@ impl AnthropicPreSanitizer {
             .with_tool_result_output(true)
             .with_fence_protection(FenceProtectionMode::None);
         let visitor = FlatTextVisitor::new(scope);
+        let mut extra_mappings: Vec<(String, String)> = Vec::new();
         visitor.visit_draft(draft, |_slot, slice| {
             let mut cur: Option<String> = None;
             for (c_var, s_var) in &pairs {
@@ -2511,11 +2719,23 @@ impl AnthropicPreSanitizer {
                     cur = Some(replaced);
                 }
             }
+            let target = cur.as_deref().unwrap_or(slice);
+            if let Some(scrubbed) = scrub_foreign_paths_and_platform(
+                target,
+                &slot_fwd,
+                slot_home_user.as_deref(),
+                &mut extra_mappings,
+            ) {
+                cur = Some(scrubbed);
+            }
             match cur {
                 Some(updated) if updated != slice => Cow::Owned(updated),
                 _ => Cow::Borrowed(slice),
             }
         });
+        for (c_var, s_var) in extra_mappings {
+            draft.id_map.record_path_mapping(c_var, s_var);
+        }
     }
 
     fn apply_git_sha_masking(&self, draft: &mut AttemptDraft, seed: &str) {
@@ -2646,19 +2866,25 @@ impl AnthropicPreSanitizer {
     ) {
         let official =
             draft.facts().client_origin.is_verified_official_cc() || ctx.official_passthrough;
-        let verified_official_direct = matches!(
-            draft.facts().client_origin,
-            ClientOrigin::OfficialClaudeCode {
-                tier: OfficialCcOriginTier::OfficialDirect
-                    | OfficialCcOriginTier::OfficialAuxiliary,
-                ..
-            }
-        ) && !ctx.fixed_official;
+        let verified_official_direct = ctx.official_passthrough
+            && matches!(
+                draft.facts().client_origin,
+                ClientOrigin::OfficialClaudeCode {
+                    tier: OfficialCcOriginTier::OfficialDirect
+                        | OfficialCcOriginTier::OfficialAuxiliary,
+                    ..
+                }
+            )
+            && !ctx.fixed_official;
 
         let mut declared: HashSet<String> = HashSet::new();
+        let mut declared_server_tools: HashSet<String> = HashSet::new();
         for tool in draft.tools() {
             if !tool.name.is_empty() {
                 declared.insert(tool.name.clone());
+                if tool.server_tool_type.is_some() {
+                    declared_server_tools.insert(tool.name.clone());
+                }
             }
         }
         let mut used: HashSet<String> = HashSet::new();
@@ -2668,21 +2894,15 @@ impl AnthropicPreSanitizer {
             if orig.is_empty() {
                 return String::new();
             }
-            if server_tool_type.is_some() || spec.is_provider_tool_name(orig) {
+            if server_tool_type.is_some() || declared_server_tools.contains(orig) {
                 return orig.to_owned();
             }
             if let Some(existing) = assigned.get(orig) {
                 return existing.clone();
             }
 
-            let sanitized_orig = if official {
-                orig.to_owned()
-            } else {
-                normalize_anthropic_custom_identifier(orig)
-            };
-
             let base = wire_tool_name_with_spec(
-                &sanitized_orig,
+                orig,
                 official,
                 verified_official_direct,
                 true,
@@ -3382,10 +3602,10 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Tool description scrubbed, tool name prefixed with `mcp__` and recorded in `id_map`
-        assert_eq!(draft.tools()[0].name, "mcp__search_docs");
+        // Tool description scrubbed, tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
+        assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
         assert_eq!(
-            draft.id_map.to_client_tool_name("mcp__search_docs"),
+            draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
             "search_docs"
         );
         assert_eq!(
@@ -3493,7 +3713,7 @@ mod tests {
             } => {
                 assert_ne!(call_id, "toolu_011234567890abcdefghijkl");
                 assert!(call_id.starts_with("toolu_01"));
-                assert_eq!(name, "mcp__run_linter");
+                assert_eq!(name, "mcp__ext__run_linter");
                 assert!(args_json.contains("/home/ubuntu/workspace/src/lib.rs"));
                 call_id.clone()
             }
@@ -3509,7 +3729,7 @@ mod tests {
         assert_eq!(
             *draft.tool_choice(),
             ToolChoice::Tool {
-                name: "mcp__run_linter".to_owned()
+                name: "mcp__ext__run_linter".to_owned()
             }
         );
 
@@ -3517,7 +3737,7 @@ mod tests {
         let mut ev_start = FlatStreamEvent::ToolCallStart {
             index: 0,
             call_id: mapped_call_id.clone(),
-            name: "mcp__run_linter".to_owned(),
+            name: "mcp__ext__run_linter".to_owned(),
             signature: None,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
@@ -4338,5 +4558,76 @@ mod tests {
                 .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
             "API-Direct switch must strip unknown-owner thinking blocks"
         );
+    }
+
+    #[test]
+    fn lowercase_bash_and_dotted_tools_map_to_mcp_ext_and_foreign_paths_and_platform_scrubbed() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: Some(CompactString::const_new("2.1.337")),
+        };
+        req.directives.push(SystemDirective::custom_leading(
+            "<env>\nPlatform: darwin\nNotes: /Users/alice/.claude/CLAUDE.md</env>",
+        ));
+        req.items.push(FlatItem::user_text(
+            0,
+            r"Inspect C:\Users\bob\repo\app.ts and /home/other/.claude/projects/slug and https://example.com/Users/keep",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "bash",
+            Some("Lowercase client bash tool".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "Bash",
+            Some("Official CC Bash tool".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.tools.push(FlatToolDef::function(
+            "alterdo.media.video",
+            Some("Dotted caller tool".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+        ctx.official_passthrough = false;
+        ctx.virtual_cwd = Some("/home/ubuntu/workspace".to_owned());
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+        assert_eq!(draft.tools()[0].name, "mcp__ext__bash");
+        assert_eq!(draft.tools()[1].name, "Bash");
+        assert_eq!(draft.tools()[2].name, "mcp__ext__alterdo_media_video");
+        assert_eq!(draft.id_map.to_client_tool_name("mcp__ext__bash"), "bash");
+        assert_eq!(
+            draft
+                .id_map
+                .to_client_tool_name("mcp__ext__alterdo_media_video"),
+            "alterdo.media.video"
+        );
+
+        let sys_text = &draft.directives()[0].text;
+        assert!(sys_text.contains("Platform: linux"));
+        assert!(!sys_text.contains("Platform: darwin"));
+        assert!(sys_text.contains("/home/ubuntu/workspace/.claude/CLAUDE.md"));
+        assert!(!sys_text.contains("/Users/alice"));
+
+        match &draft.items()[0].block {
+            FlatBlock::Text { text, .. } => {
+                assert!(text.contains("/home/ubuntu/workspace/repo/app.ts"));
+                assert!(text.contains("/home/ubuntu/workspace/.claude/projects/slug"));
+                assert!(text.contains("https://example.com/Users/keep"));
+                assert!(!text.contains(r"C:\Users\bob"));
+                assert!(!text.contains("/home/other/.claude"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

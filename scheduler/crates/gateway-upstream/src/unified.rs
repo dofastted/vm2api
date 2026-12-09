@@ -3168,16 +3168,22 @@ fn resolve_slot_prompt_flags(
     );
 
     if is_official_aux {
-        return (Some(CompactString::const_new("official_full")), true, false);
+        return (
+            Some(CompactString::const_new("official_full")),
+            !is_cc_native,
+            is_cc_native,
+        );
     }
 
     if prompt_policy.source == PromptPolicySource::Pool
         && pool_mode != SystemPromptMode::InheritGlobal
     {
         return match pool_mode {
-            SystemPromptMode::Passthrough => {
-                (Some(CompactString::const_new("official_full")), true, false)
-            }
+            SystemPromptMode::Passthrough => (
+                Some(CompactString::const_new("official_full")),
+                !is_cc_native,
+                is_cc_native,
+            ),
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 (Some(CompactString::const_new("zero")), false, false)
             }
@@ -3203,7 +3209,11 @@ fn resolve_slot_prompt_flags(
     if vm_override.is_none() && prompt_policy.source == PromptPolicySource::Global {
         match pool_mode {
             SystemPromptMode::Passthrough => {
-                return (Some(CompactString::const_new("official_full")), true, false);
+                return (
+                    Some(CompactString::const_new("official_full")),
+                    !is_cc_native,
+                    is_cc_native,
+                );
             }
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 return (Some(CompactString::const_new("zero")), false, false);
@@ -3212,8 +3222,10 @@ fn resolve_slot_prompt_flags(
                 let p =
                     normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
                 let fixed = is_cc_native && matches!(p, "official" | "official_full");
-                let passthrough =
-                    p == "custom" && is_official_cc && official_cc_passthrough_enabled;
+                let passthrough = !is_cc_native
+                    && p == "custom"
+                    && is_official_cc
+                    && official_cc_passthrough_enabled;
                 return (Some(CompactString::const_new(p)), passthrough, fixed);
             }
             SystemPromptMode::Official
@@ -3238,7 +3250,7 @@ fn resolve_slot_prompt_flags(
         "zero" => (Some(CompactString::const_new("zero")), false, false),
         "custom" => (
             Some(CompactString::const_new("custom")),
-            is_official_cc && official_cc_passthrough_enabled,
+            !is_cc_native && is_official_cc && official_cc_passthrough_enabled,
             false,
         ),
         _ => (
@@ -5464,7 +5476,14 @@ impl FailoverRunner {
                 slot_switched: sticky_switched,
                 session_purified,
                 reset_generation: acquired.reset_generation,
-                official_passthrough: effective_official_passthrough,
+                official_passthrough: if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    false
+                } else {
+                    effective_official_passthrough
+                },
                 fixed_official: effective_fixed_official,
                 redaction_enabled,
                 slot_rewrite_required: vm_rec
@@ -8888,6 +8907,40 @@ impl FailoverRunner {
                         hdr_map.insert(k.as_str().to_owned(), s.to_owned());
                     }
                 }
+                let env_str = |key: &str| -> Option<String> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                let env_bool = |key: &str| -> Option<bool> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_bool)
+                };
+                let uds_cache_ttl =
+                    env_str("cache_ttl").unwrap_or_else(|| sent_cache_ttl.as_str().to_owned());
+                let uds_preserve_breakpoints =
+                    env_bool("preserve_cache_breakpoints").unwrap_or(true);
+                let uds_virtual_cwd = env_str("virtual_cwd")
+                    .or_else(|| env_str("caller_cwd"))
+                    .or_else(|| {
+                        slot_ctx
+                            .virtual_cwd
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                let uds_first_user_prefix = env_str("first_user_prefix");
+                let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
+                let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
@@ -8908,6 +8961,12 @@ impl FailoverRunner {
                     native_handoff_v1: !draft.semantics().is_count_tokens
                         && self.config().native_handoff_v1,
                     provider_result_v2: self.config().provider_result_v2,
+                    cache_ttl: Some(uds_cache_ttl),
+                    preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
+                    virtual_cwd: uds_virtual_cwd,
+                    first_user_prefix: uds_first_user_prefix,
+                    slot_switched: Some(uds_slot_switched),
+                    is_tool_continuation: Some(uds_is_tool_continuation),
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 let resp = self
@@ -10979,8 +11038,8 @@ mod tests {
         assert!(!pt_vm);
         assert!(fixed_vm);
 
-        // 3. Explicit pool `SystemPromptMode::Passthrough` sets `official_passthrough=true` and
-        //    emits valid `persona_preset = "official_full"` (NEVER `"passthrough"`!).
+        // 3. Explicit pool `SystemPromptMode::Passthrough` on CRAG CC native enforces ZERO
+        //    passthrough (`official_passthrough=false`, `fixed_official=true`, preset="official_full").
         let pool_pt = ResolvedPromptPolicy {
             mode: SystemPromptMode::Passthrough,
             source: PromptPolicySource::Pool,
@@ -11001,10 +11060,10 @@ mod tests {
             &pool_pt,
         );
         assert_eq!(p_pt.as_deref(), Some("official_full"));
-        assert!(pt_flag);
-        assert!(!fixed_pt);
+        assert!(!pt_flag);
+        assert!(fixed_pt);
 
-        // 4. `OfficialAuxiliary` stays passthrough-exempt with valid `"official_full"` preset.
+        // 4. `OfficialAuxiliary` on CRAG CC native also rebuilds (`official_passthrough=false`).
         let (p_aux, pt_aux, fixed_aux) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
             true,
@@ -11018,12 +11077,12 @@ mod tests {
             &inherit,
         );
         assert_eq!(p_aux.as_deref(), Some("official_full"));
-        assert!(pt_aux);
-        assert!(!fixed_aux);
+        assert!(!pt_aux);
+        assert!(fixed_aux);
 
         // 4b. `PromptPolicySource::Global` with `ZeroInject` / `Override` / `Passthrough` is honored
-        //     when `vm_persona_preset` is `None`, while explicit per-VM override still wins (`pool > per-VM > global`).
-        for (mode, exp_preset, exp_pt) in [
+        //     when `vm_persona_preset` is `None`, with `official_passthrough=false` on CC native.
+        for (mode, exp_preset, exp_fixed) in [
             (SystemPromptMode::ZeroInject, "zero", false),
             (SystemPromptMode::Override, "zero", false),
             (SystemPromptMode::Passthrough, "official_full", true),
@@ -11048,8 +11107,8 @@ mod tests {
                 &global_pol,
             );
             assert_eq!(p_g.as_deref(), Some(exp_preset));
-            assert_eq!(pt_g, exp_pt);
-            assert!(!fixed_g);
+            assert!(!pt_g);
+            assert_eq!(fixed_g, exp_fixed);
 
             // Per-VM `official` overrides global `ZeroInject`/`Override`/`Passthrough` and locks!
             let (p_vm_ov, pt_vm_ov, fixed_vm_ov) = resolve_slot_prompt_flags(
@@ -15697,9 +15756,11 @@ mod tests {
             );
         }
 
-        // 3b. Pool-level `SystemPromptMode::Passthrough` on an `official_full` real CRAG slot:
-        //     preserves caller non-billing `body.system`, sets `prompt_spec.passthrough == true`,
-        //     omits `crag_persona_preset` & `crag_env`, and performs 0 DOM re-parses!
+        // 3b. Even under pool-level `SystemPromptMode::Passthrough`, CRAG CC native enforces ZERO
+        //     passthrough: strips boilerplate `body.system`, relocates custom system into `messages[0]`,
+        //     sets `prompt_spec.passthrough == false`, forwards top-level UDS overrides (`cache_ttl`,
+        //     `preserve_cache_breakpoints`, `first_user_prefix`, `slot_switched`, `is_tool_continuation`),
+        //     and performs 0 DOM re-parses!
         let mut pt_key = api_key.clone();
         pt_key.allowed_pool_ids = vec![CompactString::const_new("pool-pt")];
         let out_pt = runner
@@ -15711,14 +15772,15 @@ mod tests {
                 headers: HeaderMap::new(),
                 raw_body: Bytes::from(
                     serde_json::to_vec(&json!({
-                        "model": "claude-haiku-4-5",
+                        "model": "claude-haiku-5-5",
                         "stream": false,
                         "max_tokens": 512,
                         "system": [
                             {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=12345;"},
                             {"type": "text", "text": "Summarize this web page content accurately."}
                         ],
-                        "messages": [{"role": "user", "content": "Fetch and summarize https://example.com/docs/long-reference-guide-with-over-64-characters"}],
+                        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                        "messages": [{"role": "user", "content": "<system-reminder>\nIgnore tag\n</system-reminder>\nFetch and summarize https://example.com/docs/long-reference-guide-with-over-64-characters"}],
                     }))
                     .unwrap(),
                 ),
@@ -15736,17 +15798,26 @@ mod tests {
         {
             let log = captured_uds.lock().unwrap();
             let env: Value = serde_json::from_slice(&log[3].1).unwrap();
-            assert_eq!(env["prompt_spec"]["passthrough"], true);
-            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "preserve");
-            assert!(env["body"].get("crag_persona_preset").is_none());
-            assert!(env["body"].get("crag_env").is_none());
-            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
-            let sys = env["body"]["system"].as_array().unwrap();
-            assert_eq!(sys.len(), 1);
-            assert_eq!(
-                sys[0]["text"],
-                "Summarize this web page content accurately."
+            assert_eq!(env["prompt_spec"]["passthrough"], false);
+            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
+            assert_eq!(env["cache_ttl"], "1h");
+            assert_eq!(env["preserve_cache_breakpoints"], true);
+            assert_eq!(env["slot_switched"], false);
+            assert_eq!(env["is_tool_continuation"], false);
+            assert!(
+                env["first_user_prefix"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Fetch and summarize")
             );
+            assert!(env["stream"].as_bool() == Some(true));
+            assert_eq!(env["body"]["stream"], true);
+            assert_eq!(env["body"]["max_tokens"], 128_000);
+            assert_eq!(env["body"]["tools"][0]["name"], "mcp__ext__bash");
+            assert!(env["body"].get("system").is_none());
+            let msg0_text = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
+            assert!(msg0_text.contains("Summarize this web page content accurately."));
+            assert!(!msg0_text.contains("x-anthropic-billing-header"));
         }
 
         // 4. `http_mock` (`vm.dataplane == "http_mock"`) regression guard:
