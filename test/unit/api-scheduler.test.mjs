@@ -468,3 +468,31 @@ test('forwardDirectHttp stops and aborts an upstream response once it exceeds th
   assert.equal(requestSignal.aborted, true)
   assert.equal(yielded, 65, 'stop after the first chunk that exceeds 64 MiB')
 })
+
+test('forwardDirectHttp rejects a declared oversize content-length before reading any body bytes', async () => {
+  let requestSignal
+  let read = 0
+  const response = {
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(64 * 1024 * 1024 + 1) : null) },
+    body: {
+      async *[Symbol.asyncIterator]() {
+        read += 1
+        yield Buffer.alloc(16)
+      },
+    },
+  }
+
+  await assert.rejects(
+    forwardDirectHttp({
+      url: 'https://upstream.invalid/declared-large',
+      fetchImpl: async (_url, init) => {
+        requestSignal = init.signal
+        return response
+      },
+    }),
+    { code: 'api_body_too_large' },
+  )
+  assert.equal(read, 0, 'no body bytes are read when the declared length is already over the limit')
+  assert.equal(requestSignal.aborted, true)
+})
