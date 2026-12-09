@@ -798,10 +798,11 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
     } else {
         meta.phase.as_str()
     };
-    let owner_user_id = meta
-        .owner_id
+    let vm_owner_user_id = meta
+        .vm_owner_user_id
         .as_deref()
-        .or(meta.vm_owner_user_id.as_deref());
+        .filter(|id| !id.is_empty() && *id != crate::models::PLATFORM_OWNER_SENTINEL);
+    let owner_user_id = meta.owner_id.as_deref().or(vm_owner_user_id);
     let session_key = meta
         .session_id
         .as_deref()
@@ -813,9 +814,10 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
         "path": meta.path.as_deref(),
         "endpoint": meta.path.as_deref(),
         "api_key_id": meta.api_key_id.as_deref(),
+        "group_id": meta.group_id,
         "user_id": meta.owner_id.as_deref(),
         "owner_user_id": owner_user_id,
-        "vm_owner_user_id": meta.vm_owner_user_id.as_deref(),
+        "vm_owner_user_id": vm_owner_user_id,
         "protocol": meta.protocol.as_str(),
         "model": meta.model.as_str(),
         "requested_model": meta.model.as_str(),
@@ -3185,6 +3187,7 @@ mod tests {
             request_id: CompactString::from("gw_live_1"),
             api_key_id: Some(CompactString::from("key_9")),
             owner_id: Some(CompactString::from("usr_7")),
+            group_id: Some(46),
             protocol: CompactString::from("anthropic.messages"),
             model: CompactString::from("claude-sonnet-4-6"),
             session_id: Some(CompactString::from("sess_in_1")),
@@ -3215,6 +3218,17 @@ mod tests {
         assert_eq!(v["account_id"], "acct_42");
         assert_eq!(v["outbound_session_id"], "sess_out_1");
         assert_eq!(v["vm_owner_user_id"], "usr_vm_owner");
+        assert_eq!(v["group_id"], 46);
+
+        let mut platform_meta = meta.clone();
+        platform_meta.owner_id = None;
+        platform_meta.vm_owner_user_id =
+            Some(CompactString::from(crate::models::PLATFORM_OWNER_SENTINEL));
+        let platform_raw =
+            format_live_inflight_json("gw_live_2", &platform_meta, platform_meta.started_at_ms);
+        let pv: serde_json::Value = serde_json::from_str(&platform_raw).unwrap();
+        assert!(pv["vm_owner_user_id"].is_null());
+        assert!(pv["owner_user_id"].is_null());
         assert_eq!(v["stream"], true);
         assert_eq!(v["has_tools"], true);
         assert_eq!(v["method"], "POST");

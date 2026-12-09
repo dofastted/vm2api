@@ -3908,7 +3908,7 @@ mod tests {
                     node_id: CompactString::const_new("genv-a"),
                     provider: Provider::Google,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 10,
@@ -3933,7 +3933,7 @@ mod tests {
                     node_id: CompactString::const_new("genv-b"),
                     provider: Provider::Google,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 5,
@@ -3958,7 +3958,7 @@ mod tests {
                     node_id: CompactString::const_new("cvm-a"),
                     provider: Provider::Anthropic,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 10,
@@ -4071,6 +4071,7 @@ mod tests {
                 ..VmRuntimeRecord::default()
             }),
         );
+        fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
         let risk_store = Arc::new(MemRiskStore {
@@ -4099,6 +4100,8 @@ mod tests {
         let api_key = ApiKeyAuthRecord {
             id: CompactString::const_new("key_w3_ban"),
             rate_multiplier: 1.0,
+            owner_id: Some(CompactString::const_new("owner-w3")),
+            tier_policy: Some(serde_json::json!({ "group_id": 9 })),
             ..ApiKeyAuthRecord::default()
         };
 
@@ -4251,8 +4254,88 @@ mod tests {
         );
         {
             let usage_rows = log_sink.usage.lock().unwrap();
+            assert_eq!(
+                usage_rows.len(),
+                4,
+                "both upstream 429 stop-loss and Stage 3 refusal_guard blocks must persist UsageLogRow"
+            );
+            let r1 = &usage_rows[0];
+            assert_eq!(r1.request_id, "req_gem_429_1");
+            assert_eq!(r1.status, Some(400));
+            assert_eq!(r1.upstream_status, Some(429));
+            assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
+            assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
+            assert_eq!(r1.attempt_count, Some(1));
+            assert_eq!(r1.via.as_deref(), Some("craggemini"));
+            assert_eq!(r1.group_id, Some(9));
+            assert_eq!(r1.vm_owner_user_id.as_deref(), Some("owner-w3"));
+            let r1_details: serde_json::Value =
+                serde_json::from_str(r1.error_details.as_deref().unwrap()).unwrap();
+            assert_eq!(r1_details["upstream_status"], 429);
+            assert!(
+                r1_details["ban_session_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("gemfp_")
+            );
+
+            let r2 = &usage_rows[1];
+            assert_eq!(r2.request_id, "req_gem_429_2");
+            assert_eq!(r2.status, Some(400));
+            assert_eq!(r2.upstream_status, None);
+            assert_eq!(r2.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r2.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
+            assert_eq!(r2.final_state.as_deref(), Some("refusal_session"));
+            assert_eq!(r2.via.as_deref(), Some("refusal-guard"));
+            assert_eq!(r2.attempt_count, Some(0));
+            assert_eq!(r2.group_id, Some(9));
+
+            let r3 = &usage_rows[2];
+            assert_eq!(r3.request_id, "req_gem_shared_1");
+            assert_eq!(r3.status, Some(400));
+            assert_eq!(r3.upstream_status, Some(429));
+            assert_eq!(r3.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r3.final_state.as_deref(), Some("refusal_session"));
+
+            assert_eq!(usage_rows.last().unwrap().request_id, "req_claude_shared_2");
             assert_eq!(usage_rows.last().unwrap().stream, Some(0));
             assert_eq!(usage_rows.last().unwrap().cache_creation_1h_tokens, 12);
+
+            let attempt_rows = log_sink.attempts.lock().unwrap();
+            assert_eq!(
+                attempt_rows
+                    .iter()
+                    .filter(|a| a.request_id == "req_gem_429_1")
+                    .count(),
+                1,
+                "upstream Gemini 429 stop-loss must record RequestAttemptRow"
+            );
+            assert_eq!(
+                attempt_rows
+                    .iter()
+                    .filter(|a| a.request_id == "req_gem_429_2")
+                    .count(),
+                0,
+                "Stage 3 pre-dispatch block must not record RequestAttemptRow"
+            );
+
+            let debug_rows = log_sink.debug.lock().unwrap();
+            let d1 = debug_rows
+                .iter()
+                .find(|d| d.request_id == "req_gem_429_1")
+                .expect("expected debug row for req_gem_429_1");
+            let d1_json: serde_json::Value = serde_json::from_str(&d1.record_json).unwrap();
+            assert!(!d1_json["inbound_body"].is_null());
+            assert!(!d1_json["outbound_body"].is_null());
+            assert_eq!(d1_json["response"]["status"], 400);
+            let d2 = debug_rows
+                .iter()
+                .find(|d| d.request_id == "req_gem_429_2")
+                .expect("expected debug row for req_gem_429_2");
+            let d2_json: serde_json::Value = serde_json::from_str(&d2.record_json).unwrap();
+            assert!(!d2_json["inbound_body"].is_null());
+            assert_eq!(d2_json["response"]["status"], 400);
         }
 
         genv_a_srv.abort();
@@ -5015,6 +5098,14 @@ mod tests {
                 stream_req: false,
                 expect_failover_ok: true,
             },
+            Case {
+                name: "sse_nonstream_real_google_429_bans",
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}\n\n",
+                stream_req: false,
+                expect_failover_ok: false,
+            },
         ];
 
         for Case {
@@ -5193,11 +5284,12 @@ mod tests {
                 Arc::clone(&risk_store) as Arc<dyn RiskDataStore>,
             ));
             let obs_sink = Arc::new(MemObsSink::default());
+            let log_sink = Arc::new(MockLogSink::default());
             let runner = FailoverRunner::new(
                 Arc::clone(&engine),
                 Arc::new(MockAuthStore::default()),
                 Arc::clone(&fleet_arc),
-                Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+                Arc::clone(&log_sink) as Arc<dyn LogSink>,
                 pre_gate,
                 Arc::new(CragUdsClient::new(
                     PathBuf::from("/virtual"),
@@ -5227,6 +5319,7 @@ mod tests {
                     api_key: ApiKeyAuthRecord {
                         id: CompactString::const_new("key_nb"),
                         rate_multiplier: 1.0,
+                        tier_policy: Some(serde_json::json!({ "group_id": 9 })),
                         ..ApiKeyAuthRecord::default()
                     },
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
@@ -5302,6 +5395,34 @@ mod tests {
                 assert!(
                     String::from_utf8_lossy(&resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
                     "{name}"
+                );
+                let usage_rows = log_sink.usage.lock().unwrap();
+                assert_eq!(
+                    usage_rows.len(),
+                    1,
+                    "{name}: Gemini 429 stop-loss must enqueue UsageLogRow"
+                );
+                assert_eq!(usage_rows[0].status, Some(400), "{name}");
+                assert_eq!(
+                    usage_rows[0].group_id,
+                    Some(9),
+                    "{name}: stop-loss row must carry the key group_id"
+                );
+                assert_eq!(usage_rows[0].upstream_status, Some(429), "{name}");
+                assert_eq!(
+                    usage_rows[0].error_code.as_deref(),
+                    Some("refusal_guard"),
+                    "{name}"
+                );
+                assert_eq!(
+                    usage_rows[0].final_state.as_deref(),
+                    Some("refusal_session"),
+                    "{name}"
+                );
+                assert_eq!(
+                    log_sink.attempts.lock().unwrap().len(),
+                    1,
+                    "{name}: Gemini 429 stop-loss must enqueue RequestAttemptRow"
                 );
             }
             a_srv.abort();
@@ -6564,6 +6685,7 @@ mod tests {
             id: CompactString::const_new("key_blocked_403"),
             owner_id: Some(CompactString::const_new("user_blocked_403")),
             rate_multiplier: 1.5,
+            tier_policy: Some(json!({ "group_id": 7 })),
             ..ApiKeyAuthRecord::default()
         };
         let out = runner
@@ -6613,6 +6735,8 @@ mod tests {
         assert_eq!(row.via.as_deref(), Some("crag-uds"));
         assert_eq!(row.upstream_type, None);
         assert_eq!(row.user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.vm_owner_user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.group_id, Some(7));
         assert_eq!(row.ip_address.as_deref(), Some("198.51.100.7"));
         assert_eq!(row.inbound_device_id.as_deref(), Some("dev-blocked-403"));
 

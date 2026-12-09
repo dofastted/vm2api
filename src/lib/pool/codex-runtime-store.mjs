@@ -236,11 +236,13 @@ export class CodexRuntimeStore {
     this.redisTtlMs = Math.max(10_000, Number(redisTtlMs) || DEFAULT_REDIS_TTL_MS)
 
     this._l1 = new Map() // vmId -> decoded runtime record
-    this._criticalIds = new Set() // notify peers only after the corresponding PG batch commits
     this._dirtyIds = new Set()
+    this._pendingCriticalIds = new Set()
+    this._pendingRedisWrites = new Set()
     this._flushTimer = null
     this._flushInFlight = null
     this._refreshInFlight = null
+    this._refreshQueued = false
     this._lastFlushErrorLogAt = 0
     this._closed = false
 
@@ -273,7 +275,7 @@ export class CodexRuntimeStore {
       if (reason === 'invalidate_all') {
         this._l1.clear()
         this._dirtyIds.clear()
-        this._criticalIds.clear()
+        this._pendingCriticalIds.clear()
         void this.refreshFromRemote().catch(() => {})
       }
     })
@@ -411,7 +413,24 @@ export class CodexRuntimeStore {
     const cache = this._resolveCacheRuntime()
     if (!cache?.client?.hasRedis) return
     this._stats.redis_writes += 1
-    cache.client.setRaw(`${REDIS_CODEX_KEY_PREFIX}${vmId}`, JSON.stringify(decoded), this.redisTtlMs).catch(() => {})
+    let p = null
+    p = Promise.resolve(
+      cache.client.setRaw(`${REDIS_CODEX_KEY_PREFIX}${vmId}`, JSON.stringify(decoded), this.redisTtlMs),
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (p) this._pendingRedisWrites.delete(p)
+      })
+    this._pendingRedisWrites.add(p)
+  }
+
+  _invalidateLocalScheduler() {
+    // Local-only: bumps this instance's revision once. The cross-instance broadcast
+    // (Redis rev bump + L2 delete + Pub/Sub) waits for the PG commit in flush().
+    this._resolveCacheRuntime()?.scheduler?.invalidateSchedulingSnapshot?.({
+      broadcast: false,
+      eventType: 'codex_runtime_critical',
+    })
   }
 
   _broadcastCritical(vmId) {
@@ -454,7 +473,8 @@ export class CodexRuntimeStore {
     if (this.isPgAsyncMode) {
       this._dirtyIds.add(id)
       if (isCritical) {
-        this._criticalIds.add(id)
+        this._pendingCriticalIds.add(id)
+        this._invalidateLocalScheduler()
         void this.flush().catch(() => {})
       } else {
         this._scheduleFlush()
@@ -496,18 +516,22 @@ export class CodexRuntimeStore {
     const id = String(vmId)
     this._l1.delete(id)
     this._dirtyIds.delete(id)
-    this._criticalIds.delete(id)
+    this._pendingCriticalIds.delete(id)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
       cache.client.delRaw(`${REDIS_CODEX_KEY_PREFIX}${id}`).catch(() => {})
     }
     if (this.isPgAsyncMode) {
-      return deleteCodexRuntimePgAsync(this._resolvePgPool(), id).catch(() => false)
+      const removed = await deleteCodexRuntimePgAsync(this._resolvePgPool(), id).catch(() => false)
+      if (removed) this._broadcastCritical(id)
+      return removed
     }
     const repo = this._resolveRepo()
     if (!repo) return false
     try {
-      return repo.delete(id)
+      const removed = repo.delete(id)
+      if (removed) this._broadcastCritical(id)
+      return removed
     } catch {
       return false
     }
@@ -519,7 +543,7 @@ export class CodexRuntimeStore {
     if (!src || !dst || src === dst) return
     const existing = this._l1.get(src)
     const wasDirty = this._dirtyIds.delete(src)
-    const wasCritical = this._criticalIds.delete(src)
+    const wasCritical = this._pendingCriticalIds.delete(src)
     this._l1.delete(src)
     const cache = this._resolveCacheRuntime()
     if (cache?.client?.hasRedis) {
@@ -531,7 +555,7 @@ export class CodexRuntimeStore {
       this._mirrorRedisAsync(dst, moved)
       if (wasDirty && this.isPgAsyncMode) {
         this._dirtyIds.add(dst)
-        if (wasCritical) this._criticalIds.add(dst)
+        if (wasCritical) this._pendingCriticalIds.add(dst)
         this._scheduleFlush()
       }
     }
@@ -556,23 +580,35 @@ export class CodexRuntimeStore {
 
   async refreshFromRemote() {
     if (this._closed) return 0
-    if (this._refreshInFlight) return this._refreshInFlight
-    const p = (async () => {
-      this._stats.remote_refreshes += 1
-      if (this.isPgAsyncMode) {
-        const rows = await listAllCodexRuntimeAsync(this._resolvePgPool())
-        return this.adoptSnapshot(rows)
-      }
-      const repo = this._resolveRepo()
-      if (!repo) return 0
+    if (this._refreshInFlight) {
+      this._refreshQueued = true
+      return this._refreshInFlight
+    }
+    let p = null
+    p = (async () => {
       try {
-        return this.adoptSnapshot(repo.listMap())
-      } catch {
-        return 0
+        let adopted = 0
+        do {
+          this._refreshQueued = false
+          this._stats.remote_refreshes += 1
+          if (this.isPgAsyncMode) {
+            const rows = await listAllCodexRuntimeAsync(this._resolvePgPool())
+            adopted = this.adoptSnapshot(rows)
+          } else {
+            const repo = this._resolveRepo()
+            if (!repo) return 0
+            try {
+              adopted = this.adoptSnapshot(repo.listMap())
+            } catch {
+              adopted = 0
+            }
+          }
+        } while (this._refreshQueued && !this._closed)
+        return adopted
+      } finally {
+        if (this._refreshInFlight === p) this._refreshInFlight = null
       }
-    })().finally(() => {
-      if (this._refreshInFlight === p) this._refreshInFlight = null
-    })
+    })()
     this._refreshInFlight = p
     return p
   }
@@ -691,15 +727,21 @@ export class CodexRuntimeStore {
       while (this._dirtyIds.size > 0) {
         const ids = [...this._dirtyIds]
         this._dirtyIds.clear()
+        // Critical transitions are broadcast to peers only after their rows commit,
+        // otherwise a peer's refreshFromRemote() can read the pre-commit snapshot.
+        const criticalIds = []
+        for (const id of ids) {
+          if (this._pendingCriticalIds.delete(id)) criticalIds.push(id)
+        }
         const batch = []
         for (const id of ids) {
           const rec = this._l1.get(id)
           if (rec) batch.push(rec)
         }
-        if (!batch.length) break
-        // Capture notifications with this batch. Updates arriving during the
-        // write retain their own notification for the next committed batch.
-        const criticalIds = batch.map((rec) => rec.vm_id).filter((id) => this._criticalIds.delete(id))
+        if (!batch.length) {
+          for (const cid of criticalIds) this._broadcastCritical(cid)
+          break
+        }
         const t0 = performance.now()
         try {
           let count = 0
@@ -709,16 +751,16 @@ export class CodexRuntimeStore {
             const repo = this._resolveRepo()
             count = repo ? repo.upsertBatch(batch) : 0
           }
-          for (const id of criticalIds) this._broadcastCritical(id)
           totalFlushed += count
           this._stats.flushes += 1
           this._stats.flushed_rows += count
           this._stats.last_flush_at = new Date().toISOString()
           this._stats.last_flush_ms = Math.round((performance.now() - t0) * 100) / 100
+          for (const cid of criticalIds) this._broadcastCritical(cid)
         } catch (err) {
-          for (const id of criticalIds) this._criticalIds.add(id)
           this._stats.flush_errors += 1
           for (const rec of batch) this._dirtyIds.add(rec.vm_id)
+          for (const cid of criticalIds) this._pendingCriticalIds.add(cid)
           const now = Date.now()
           if (now - this._lastFlushErrorLogAt >= FLUSH_ERROR_LOG_THROTTLE_MS) {
             this._lastFlushErrorLogAt = now
@@ -756,6 +798,8 @@ export class CodexRuntimeStore {
 
   async close() {
     await this.flush().catch(() => {})
+    // Redis mirrors are fire-and-forget on the hot path; only shutdown waits for them.
+    await Promise.allSettled([...this._pendingRedisWrites])
     this.stop()
     if (activeCodexRuntimeStore === this) {
       activeCodexRuntimeStore = null

@@ -5571,3 +5571,159 @@ async fn legacy_session_id_dual_read_migrates_sticky_to_v2_and_derived_skip_gate
     release_ok(&eng, &l_conc_a.lease_id);
     release_ok(&eng, &l_foreign.lease_id);
 }
+
+#[tokio::test]
+async fn builtin_virtual_pool_empty_members_returns_retryable_503_and_recovers_after_sync() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mk_virtual_gemini = |members: Vec<PoolMemberConfig>| PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        name: "Virtual Legacy Gemini".into(),
+        provider_scope: ProviderScope::Google,
+        enabled: true,
+        queue_wait_ms: 500,
+        queue_max: 8,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 1800,
+        system_prompt_mode: SystemPromptMode::Passthrough,
+        members,
+        ..Default::default()
+    };
+    let custom_empty_pool = PoolConfig {
+        id: CompactString::const_new("pool_custom_empty"),
+        members: vec![],
+        ..Default::default()
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![mk_virtual_gemini(vec![]), custom_empty_pool.clone()],
+            nodes: vec![],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. Authorized request to empty built-in __virtual_gemini__ returns retryable 503 PoolExhausted
+    //    (NOT non-retryable 403 PoolUnavailable) and fails fast without blocking in PoolAdmissionQueue.
+    let mut r_virt = base_req(
+        "req-virt-empty",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-virt-1",
+        None,
+    );
+    r_virt.protocol = CompactString::const_new("google");
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(r_virt).await.err().unwrap();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    assert_eq!(err.http_status_code(), 503);
+    assert!(err.retry_after_sec().unwrap_or(0) >= 1);
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "empty virtual pool must fail fast with 503 instead of stalling in PoolAdmissionQueue"
+    );
+
+    // 2. Unauthorized StrictPool caller hitting empty __virtual_gemini__ still gets 403 PoolForbidden.
+    let mut r_unauth = base_req(
+        "req-virt-unauth",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-virt-unauth",
+        None,
+    );
+    r_unauth.protocol = CompactString::const_new("google");
+    r_unauth.api_key_scope.default_pool_id = None;
+    r_unauth.api_key_scope.allowed_pool_ids = vec![CompactString::const_new("other_pool")];
+    let err_unauth = eng.acquire(r_unauth).await.err().unwrap();
+    assert_eq!(err_unauth.code(), ErrorCode::PoolForbidden);
+    assert_eq!(err_unauth.http_status_code(), 403);
+
+    // 3. Explicit custom empty pool preserves 403 PoolUnavailable contract.
+    let err_custom = eng
+        .acquire(base_req(
+            "req-custom-empty",
+            "pool_custom_empty",
+            "m",
+            ModelFamily::Claude,
+            "sess-c1",
+            None,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_custom.code(), ErrorCode::PoolUnavailable);
+    assert_eq!(err_custom.http_status_code(), 403);
+
+    // 4. After sync_config populates an enabled gemini_env member, scheduling and PoolAdmissionQueue both work.
+    let g1 = node_cfg(
+        "gemini_env:g1",
+        NodeType::GeminiEnv,
+        "g1",
+        Provider::Google,
+        5,
+        1,
+        1,
+    );
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![
+                mk_virtual_gemini(vec![member_cfg(
+                    "gemini_env:g1",
+                    NodeType::GeminiEnv,
+                    "g1",
+                    0,
+                )]),
+                custom_empty_pool,
+            ],
+            nodes: vec![g1],
+            ..Default::default()
+        },
+    });
+
+    let mut r_ok1 = base_req(
+        "req-virt-ok1",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-q1",
+        None,
+    );
+    r_ok1.protocol = CompactString::const_new("google");
+    let l1 = eng.acquire(r_ok1).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+
+    // Second concurrent request queues in PoolAdmissionQueue and wakes when l1 releases.
+    let eng2 = Arc::clone(&eng);
+    let mut r_ok2 = base_req(
+        "req-virt-ok2",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-q2",
+        None,
+    );
+    r_ok2.protocol = CompactString::const_new("google");
+    let waiter = tokio::spawn(async move { eng2.acquire(r_ok2).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    release_ok(&eng, &l1.lease_id);
+
+    let l2 = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("queued request must wake from PoolAdmissionQueue")
+        .unwrap()
+        .unwrap();
+    assert_eq!(l2.selected_node.node_key, "gemini_env:g1");
+    release_ok(&eng, &l2.lease_id);
+}

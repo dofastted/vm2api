@@ -7786,15 +7786,24 @@ export function createGeminiPublicHandler({
           : responses
             ? 'openai-responses'
             : 'gemini-session'
-    if (typeof getRoutingConfig === 'function') {
-      const allowed = isGeminiProtocolAllowed(logProtocolName(protocol), getRoutingConfig())
-      if (!allowed.ok) {
-        return json(
-          res,
-          allowed.status || 403,
-          protocolErrorBody(protocol, allowed.status || 403, allowed.code, allowed.message),
-        )
-      }
+    const healthMonitor = typeof getHealthMonitor === 'function' ? getHealthMonitor() : null
+    const hpCfg = healthMonitor?.getConfig?.()
+    const globalProbeDefaultEnabled = hpCfg?.cache_default?.enabled === true
+    const geminiProtocolAllowed =
+      typeof getRoutingConfig === 'function'
+        ? isGeminiProtocolAllowed(logProtocolName(protocol), getRoutingConfig())
+        : { ok: true }
+    if (!geminiProtocolAllowed.ok && (!globalProbeDefaultEnabled || protocol === 'gemini-session')) {
+      return json(
+        res,
+        geminiProtocolAllowed.status || 403,
+        protocolErrorBody(
+          protocol,
+          geminiProtocolAllowed.status || 403,
+          geminiProtocolAllowed.code,
+          geminiProtocolAllowed.message,
+        ),
+      )
     }
     const routeStream = google ? google.stream : undefined
     const modelFromPath = google ? google.model : null
@@ -7962,6 +7971,71 @@ export function createGeminiPublicHandler({
     logBag.session_id = inboundSessionId
     logBag.outbound_session_id = inboundSessionId
 
+    const denied = keyModelError(req, targetModel, { anthropic: messages })
+    if (denied) {
+      logBag.error_code = denied.body.error.code
+      logBag.error_message = denied.body.error.message
+      logBag.final_state = 'failed'
+      return respondJson(
+        denied.status,
+        protocolErrorBody(protocol, denied.status, denied.body.error.code, denied.body.error.message),
+      )
+    }
+
+    const tryServeGeminiHealthProbe = () => {
+      if (!healthMonitor || panelDiagnostics || protocol === 'gemini-session') return false
+      if (!isGeminiSeriesId(targetModel) && !globalProbeDefaultEnabled) return false
+      const canonicalProtocol = logProtocolName(protocol)
+      const healthBody =
+        body && typeof body === 'object' && !Array.isArray(body)
+          ? { ...body, model: targetModel }
+          : { model: targetModel }
+      const healthDecision = healthMonitor.decide?.(req.headers, healthBody, canonicalProtocol, { model: targetModel })
+      if (healthDecision?.action !== 'cache') return false
+      const currentHpCfg = healthMonitor.getConfig?.()
+      const cached = synthesizeProtocolResponse(
+        canonicalProtocol,
+        healthBody,
+        healthDecision.snapshot || {},
+        currentHpCfg,
+      )
+      if (!cached) return false
+      const snapUsage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
+      logBag.via = healthDecision.via
+      logBag.attempt_count = 0
+      logBag.vm_id = healthDecision.snapshot?.vm_id || null
+      logBag.upstream_model = healthDecision.snapshot?.model || targetModel
+      logBag.usage = {
+        input_tokens: snapUsage.input_tokens || 0,
+        output_tokens: snapUsage.output_tokens || 0,
+      }
+      logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
+      logBag.final_state = healthDecision.via
+      logBag.first_token_ms = Math.max(0, Date.now() - startedAt)
+      if (wantStream) {
+        const sse = formatHealthSse(canonicalProtocol, healthBody, healthDecision.snapshot || {}, currentHpCfg)
+        writeStream(res, [sse])
+        if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
+        return true
+      }
+      respondJson(200, cached)
+      return true
+    }
+
+    if (globalProbeDefaultEnabled && tryServeGeminiHealthProbe()) {
+      return
+    }
+    if (!geminiProtocolAllowed.ok) {
+      return respondJson(
+        geminiProtocolAllowed.status || 403,
+        protocolErrorBody(
+          protocol,
+          geminiProtocolAllowed.status || 403,
+          geminiProtocolAllowed.code,
+          geminiProtocolAllowed.message,
+        ),
+      )
+    }
     if (
       keyGroupType === 'all' &&
       !panelDiagnostics &&
@@ -7972,17 +8046,6 @@ export function createGeminiPublicHandler({
       logBag.error_message = msg
       logBag.final_state = 'failed'
       return respondJson(404, protocolErrorBody(protocol, 404, 'gemini_model_unavailable', msg))
-    }
-
-    const denied = keyModelError(req, targetModel, { anthropic: messages })
-    if (denied) {
-      logBag.error_code = denied.body.error.code
-      logBag.error_message = denied.body.error.message
-      logBag.final_state = 'failed'
-      return respondJson(
-        denied.status,
-        protocolErrorBody(protocol, denied.status, denied.body.error.code, denied.body.error.message),
-      )
     }
 
     // Fail-Closed pool authorization BEFORE JEV and BEFORE Gemini slot admission.
@@ -8123,45 +8186,8 @@ export function createGeminiPublicHandler({
       if (gateDecision.scores) logBag._jevPassScores = gateDecision.scores
     }
 
-    const healthMonitor = typeof getHealthMonitor === 'function' ? getHealthMonitor() : null
-    const hpCfg = healthMonitor?.getConfig?.()
-    if (
-      healthMonitor &&
-      !panelDiagnostics &&
-      protocol !== 'gemini-session' &&
-      (isGeminiSeriesId(targetModel) || hpCfg?.cache_default?.enabled === true)
-    ) {
-      const canonicalProtocol = logProtocolName(protocol)
-      const healthBody =
-        body && typeof body === 'object' && !Array.isArray(body)
-          ? { ...body, model: targetModel }
-          : { model: targetModel }
-      const healthDecision = healthMonitor.decide?.(req.headers, healthBody, canonicalProtocol, { model: targetModel })
-      if (healthDecision?.action === 'cache') {
-        const hpCfg = healthMonitor.getConfig?.()
-        const cached = synthesizeProtocolResponse(canonicalProtocol, healthBody, healthDecision.snapshot || {}, hpCfg)
-        if (cached) {
-          const snapUsage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
-          logBag.via = healthDecision.via
-          logBag.attempt_count = 0
-          logBag.vm_id = healthDecision.snapshot?.vm_id || null
-          logBag.upstream_model = healthDecision.snapshot?.model || targetModel
-          logBag.usage = {
-            input_tokens: snapUsage.input_tokens || 0,
-            output_tokens: snapUsage.output_tokens || 0,
-          }
-          logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
-          logBag.final_state = healthDecision.via
-          logBag.first_token_ms = Math.max(0, Date.now() - startedAt)
-          if (wantStream) {
-            const sse = formatHealthSse(canonicalProtocol, healthBody, healthDecision.snapshot || {}, hpCfg)
-            const out = writeStream(res, [sse])
-            if (ownLogCtx && !hasFinishHook) finishOwnLog(200)
-            return out
-          }
-          return respondJson(200, cached)
-        }
-      }
+    if (!globalProbeDefaultEnabled && tryServeGeminiHealthProbe()) {
+      return
     }
 
     const controller = new AbortController()

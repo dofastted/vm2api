@@ -200,6 +200,48 @@ impl SchedulerEngine {
         self.config.load_full()
     }
 
+    /// Resolve the tenant `owner_user_id` of a dispatched VM or Gemini environment
+    /// (matching Node `UsageLogsRepo.vmOwnerOf`: returns `None` for `"__platform__"`,
+    /// empty owners, or `api_endpoint` IDs).
+    pub fn resolve_vm_owner_user_id(&self, vm_id: Option<&str>) -> Option<String> {
+        let raw = vm_id?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let snap = self.config.load();
+        let lookup = |prefix: &str, id: &str| -> Option<&BackendNodeConfig> {
+            let total = prefix.len() + id.len();
+            if total <= 256 {
+                let mut buf = [0u8; 256];
+                buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                buf[prefix.len()..total].copy_from_slice(id.as_bytes());
+                let key = std::str::from_utf8(&buf[..total]).ok()?;
+                snap.get_node(key)
+            } else {
+                let mut key = String::with_capacity(total);
+                key.push_str(prefix);
+                key.push_str(id);
+                snap.get_node(&key)
+            }
+        };
+        let candidate = if let Some(env_id) = raw.strip_prefix("gemini:") {
+            let env_trim = env_id.trim();
+            if env_trim.is_empty() {
+                return None;
+            }
+            lookup("gemini_env:", env_trim)
+        } else {
+            lookup("claude_vm:", raw)
+                .or_else(|| lookup("codex_vm:", raw))
+                .or_else(|| lookup("gemini_env:", raw))
+        }?;
+        let owner = candidate.owner_id.as_deref()?.trim();
+        if owner.is_empty() || owner == "__platform__" {
+            return None;
+        }
+        Some(owner.to_owned())
+    }
+
     fn next_lease_id(&self) -> LeaseId {
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
         CompactString::from(format!(
@@ -1463,10 +1505,8 @@ impl SchedulerEngine {
             .remove_if(session_key, |_, v| v.pinned_node == *node_key)
             .is_some();
         if removed {
-            let idx_key = (session_key.model_family, session_key.session_id.clone());
-            self.session_latest_stick.remove_if(&idx_key, |_, v| {
-                v.pool_id == session_key.pool_id && v.node_key == *node_key
-            });
+            // Preserve `session_latest_stick` (matching `unbind_sticks_matching`) so the replacement
+            // attempt & subsequent turns still see `prior_node_key` and monotonic `sticky_generation`.
             self.remove_node_recent_session(node_key, &session_key.session_id);
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                 scope_kind: StickyScopeKind::Session,

@@ -51,6 +51,21 @@ pub fn api_key_kind_for_log(api_key: &ApiKeyAuthRecord) -> &'static str {
     }
 }
 
+/// Billing group ID aligned with Node `req.apiKeyRecord?.group_id ?? 1`.
+pub fn group_id_for_log(api_key: &ApiKeyAuthRecord) -> Option<i64> {
+    let parsed = api_key
+        .tier_policy
+        .as_ref()
+        .and_then(|tp| tp.get("group_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|&g| g > 0)
+        .unwrap_or(1);
+    Some(parsed)
+}
+
 /// Extract `(session_id, device_id)` from Anthropic `metadata.user_id`, supporting both:
 /// 1. Modern JSON string: `{"device_id":"...","account_uuid":"...","session_id":"..."}`
 /// 2. Legacy string: `user_<hex>_account_<uuid>_session_<id>`
@@ -964,5 +979,29 @@ mod tests {
             Some(1)
         );
         assert_eq!(compute_model_mismatch("", "claude-opus-5-5"), None);
+    }
+
+    #[test]
+    fn group_id_for_log_reads_tier_policy_and_defaults_to_one() {
+        let default_key = ApiKeyAuthRecord::default();
+        assert_eq!(group_id_for_log(&default_key), Some(1));
+
+        let group2_key = ApiKeyAuthRecord {
+            tier_policy: Some(json!({ "group_id": 2 })),
+            ..Default::default()
+        };
+        assert_eq!(group_id_for_log(&group2_key), Some(2));
+
+        let str_group_key = ApiKeyAuthRecord {
+            tier_policy: Some(json!({ "group_id": "7" })),
+            ..Default::default()
+        };
+        assert_eq!(group_id_for_log(&str_group_key), Some(7));
+
+        let invalid_group_key = ApiKeyAuthRecord {
+            tier_policy: Some(json!({ "group_id": 0 })),
+            ..Default::default()
+        };
+        assert_eq!(group_id_for_log(&invalid_group_key), Some(1));
     }
 }

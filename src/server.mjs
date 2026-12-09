@@ -201,7 +201,7 @@ import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
 import { initVmDbSync, stopVmWatch } from './lib/vm/vm-db-sync.mjs'
 import { BackupService } from './lib/admin/backup-service.mjs'
-import { ensureRedaction } from './lib/redaction/runtime.mjs'
+import { ensureRedaction, stopRedaction } from './lib/redaction/runtime.mjs'
 import { ClusterNodesRepo } from './lib/db/repos/cluster-nodes-repo.mjs'
 import { ClusterManager } from './lib/cluster/cluster-manager.mjs'
 import { createHostMemoryPressure, installHostMemoryPressure } from './lib/cluster/host-memory-pressure.mjs'
@@ -398,7 +398,36 @@ async function activateStandby(reason = 'signal') {
     try {
       await schedulerRuntime.promoteToLeader({ rebootstrap: true, startDrain: true })
     } catch (e) {
-      console.warn('[standby] scheduler-runtime promote failed', e?.message || e)
+      console.warn('[standby] scheduler-runtime promote failed; scheduling backoff retry', e?.message || e)
+      const retryDelaysMs = [1_000, 2_000, 4_000, 8_000, 15_000]
+      let retryIdx = 0
+      let cancelled = false
+      let retryTimer = null
+      onLeaderStop(() => {
+        cancelled = true
+        if (retryTimer) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
+      })
+      const schedulePromoteRetry = () => {
+        if (cancelled || retryIdx >= retryDelaysMs.length) return
+        const delayMs = retryDelaysMs[retryIdx]
+        retryIdx += 1
+        retryTimer = setTimeout(async () => {
+          retryTimer = null
+          if (cancelled) return
+          try {
+            await schedulerRuntime.promoteToLeader({ rebootstrap: true, startDrain: true })
+            console.log(`[standby] scheduler-runtime promote recovered on retry #${retryIdx}`)
+          } catch (retryErr) {
+            console.warn(`[standby] scheduler-runtime promote retry #${retryIdx} failed`, retryErr?.message || retryErr)
+            schedulePromoteRetry()
+          }
+        }, delayMs)
+        retryTimer.unref?.()
+      }
+      schedulePromoteRetry()
     }
   }
   console.log(JSON.stringify({ event: 'standby-activated' }))
@@ -1839,6 +1868,7 @@ const responsesWs = createResponsesWsHandler({
   get schedulerRuntime() {
     return schedulerRuntime
   },
+  getHealthMonitor: () => healthMonitor,
 })
 
 /**
@@ -2605,6 +2635,7 @@ const gracefulShutdown = createGracefulShutdown({
       { name: 'write-behind', fn: () => flushWrites() },
       { name: 'issued-tool-replay', fn: () => issuedToolReplayStore?.flush?.() },
       { name: 'panel-sessions', fn: () => flushPanelSessionsAsync() },
+      { name: 'redaction', fn: () => stopRedaction() },
       {
         name: 'request-log',
         fn: async () => {
@@ -3164,7 +3195,9 @@ const pub = {
   },
 }
 // Never persist the raw API key. Public snapshot only.
-fs.writeFileSync(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), JSON.stringify(pub, null, 2))
+runAtActivation('gateway-public-config', () => {
+  atomicWriteJson(path.join(cfg.paths.root, 'config', 'gateway-v2.public.json'), pub)
+})
 
 process.on('uncaughtException', (e) => console.error('[uncaught]', e))
 process.on('unhandledRejection', (e) => console.error('[unhandled]', e))
@@ -3449,8 +3482,23 @@ server.listen(cfg.port, cfg.host, () => {
     // Keep authorized CRAGGemini native kernels & resident agy slots warm across restarts.
     if (process.env.KIN_CRS_MOCK !== '1') {
       let warmingGemini = false
+      let geminiLeaderStopped = false
+      let startupWarmRetryTimer = null
+      const syncGeminiEnvsToScheduler = async (view, reason, { forceConfigSync = false } = {}) => {
+        if (!Array.isArray(view?.environments)) return 0
+        const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
+        slotRegistry.backfillSlots({ geminiEnvs: enriched })
+        syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
+        lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
+        schedulerRuntime?.invalidateGeminiEnvsCache?.()
+        if (forceConfigSync) {
+          await schedulerRuntime?.syncConfigNow?.(reason).catch(() => {})
+          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
+        }
+        return enriched.length
+      }
       const warmGemini = async () => {
-        if (warmingGemini) return
+        if (warmingGemini || geminiLeaderStopped) return
         warmingGemini = true
         try {
           await warmGeminiEnvironments({
@@ -3458,6 +3506,22 @@ server.listen(cfg.port, cfg.host, () => {
             proxyPool: () => proxyPool,
             geminiOwnersRepo: geminiOwnersProxy,
           })
+          // Keep geminiScheduler.lastEnvironments and Rust ConfigSnapshot reconciled
+          // across vm2api-gemini restarts and standby activations.
+          const prevCount = Array.isArray(geminiScheduler?.listEnvironments?.())
+            ? geminiScheduler.listEnvironments().length
+            : 0
+          const view =
+            typeof geminiScheduler?.warmEnvironments === 'function'
+              ? await geminiScheduler.warmEnvironments()
+              : await callGeminiHost('list', {})
+          const count = await syncGeminiEnvsToScheduler(view, 'gemini_periodic_warm_recovered', {
+            forceConfigSync: prevCount === 0 && Array.isArray(view?.environments) && view.environments.length > 0,
+          })
+          if (count > 0 && startupWarmRetryTimer) {
+            clearTimeout(startupWarmRetryTimer)
+            startupWarmRetryTimer = null
+          }
         } catch {
           // Host daemon may be absent on non-Gemini installs; stay silent.
         } finally {
@@ -3465,25 +3529,40 @@ server.listen(cfg.port, cfg.host, () => {
         }
       }
       void warmGemini()
-      void (
-        typeof geminiScheduler?.warmEnvironments === 'function'
-          ? geminiScheduler.warmEnvironments()
-          : callGeminiHost('list', {})
-      )
-        .then(async (view) => {
-          if (!Array.isArray(view?.environments)) return
-          const enriched = mergeGeminiSlotPrefsIntoEnvs(view.environments, geminiSlotPrefs)
-          slotRegistry.backfillSlots({ geminiEnvs: enriched })
-          syncGeminiSlotPrefsFromRegistry(enriched, slotRegistry, geminiSlotPrefs)
-          lifecycleTracker.backfillExistingSlots({ geminiEnvs: enriched })
-          schedulerRuntime?.invalidateGeminiEnvsCache?.()
-          await schedulerRuntime?.syncConfigNow?.('gemini_startup_warm').catch(() => {})
-          await schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
-        })
-        .catch(() => {})
+      const startupRetryDelaysMs = [5_000, 10_000, 20_000]
+      let startupRetryIdx = 0
+      const runStartupGeminiWarm = async () => {
+        if (geminiLeaderStopped) return
+        try {
+          const view =
+            typeof geminiScheduler?.warmEnvironments === 'function'
+              ? await geminiScheduler.warmEnvironments()
+              : await callGeminiHost('list', {})
+          const count = await syncGeminiEnvsToScheduler(view, 'gemini_startup_warm', { forceConfigSync: true })
+          if (count > 0) return
+        } catch {
+          // Host daemon may still be booting; schedule quick bounded retries below.
+        }
+        if (geminiLeaderStopped || startupRetryIdx >= startupRetryDelaysMs.length) return
+        const delayMs = startupRetryDelaysMs[startupRetryIdx]
+        startupRetryIdx += 1
+        startupWarmRetryTimer = setTimeout(() => {
+          startupWarmRetryTimer = null
+          void runStartupGeminiWarm()
+        }, delayMs)
+        startupWarmRetryTimer.unref?.()
+      }
+      void runStartupGeminiWarm()
       const timer = setInterval(warmGemini, 30_000)
       timer.unref()
-      onLeaderStop(() => clearInterval(timer))
+      onLeaderStop(() => {
+        geminiLeaderStopped = true
+        clearInterval(timer)
+        if (startupWarmRetryTimer) {
+          clearTimeout(startupWarmRetryTimer)
+          startupWarmRetryTimer = null
+        }
+      })
 
       // Periodic Gemini account status, auth, eligibility, and quota replenishment checker.
       let checkingGeminiAccounts = false

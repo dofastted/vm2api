@@ -1659,6 +1659,120 @@ export function createHandleProtocol(deps) {
       riskState,
       officialTraffic,
     }
+    const routingNow = getRouting()
+    const pinVmId = pinnedVmIdFromRequest(req)
+    const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
+    const tryServeHealthDecision = (healthDecision) => {
+      if (!healthDecision) return false
+      if (healthDecision.action === 'fail') {
+        stats.requests++
+        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+        logBag.via = healthDecision.via
+        logBag.attempt_count = 0
+        logBag.vm_id = healthDecision.snapshot?.vm_id || null
+        logBag.usage = { input_tokens: 0, output_tokens: 0 }
+        logBag.stop_reason = null
+        logBag.final_state = healthDecision.via
+        stats.errors++
+        const errBody = healthUnavailableError(healthDecision.snapshot, logCtx.request_id)
+        logBag.error_code = ErrorCode.HEALTH_UNAVAILABLE
+        logBag.error_message = errBody.error?.message || 'health probe unavailable'
+        sendClientOrDiagnostic503(res, 503, { error: errBody.error }, { panelDiagnostics })
+        return true
+      }
+      if (healthDecision.action === 'cache') {
+        const currentHpCfg = getHealthMonitor().getConfig()
+        const cached = synthesizeProtocolResponse(protocol, inbound, healthDecision.snapshot || {}, currentHpCfg)
+        if (!cached) return false
+        stats.requests++
+        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+        logBag.via = healthDecision.via
+        logBag.attempt_count = 0
+        logBag.vm_id = healthDecision.snapshot?.vm_id || null
+        logBag.upstream_model = healthDecision.snapshot?.model || inbound?.model || null
+        logBag.usage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
+        logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
+        logBag.final_state = healthDecision.via
+        const wantHealthStream =
+          protocol === 'google.gemini' ? routeMeta?.routeStream === true : isClientStream(inbound, req.headers)
+        if (wantHealthStream) {
+          writeSSEHeaders(res)
+          res.write(formatHealthSse(protocol, inbound, healthDecision.snapshot || {}, currentHpCfg))
+          res.end()
+          return true
+        }
+        json(res, 200, cached)
+        return true
+      }
+      return false
+    }
+    const rawInboundBackend = resolveInferenceBackend(req)
+    const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
+    const inboundKeyScope = keyScopeFromRequest(req)
+    const inboundGroupType = inboundKeyScope.group_type
+    const hasExplicitPoolOnKeyOrHeader =
+      Boolean(inboundKeyScope.vm_pool_id) ||
+      Boolean(req.apiKeyRecord?.default_pool_id) ||
+      (Array.isArray(req.apiKeyRecord?.allowed_pool_ids) && req.apiKeyRecord.allowed_pool_ids.length > 0) ||
+      hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
+    const earlyHpCfg = getHealthMonitor()?.getConfig?.()
+    if (
+      claudeCodeOnlyFromRouting(routingNow) &&
+      !panelDiagnostics &&
+      protocol === 'anthropic.messages' &&
+      isClaudeDesktopConnectionProbe(req.headers, inbound)
+    ) {
+      // Claude Desktop's gateway sign-in check: acknowledge the authenticated connection
+      // locally. No account is picked and no model runs, so the fixed body spends nothing.
+      stats.requests++
+      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
+      logBag.via = 'desktop-connection-probe'
+      logBag.attempt_count = 0
+      logBag.usage = { input_tokens: 0, output_tokens: 0 }
+      logBag.stop_reason = 'end_turn'
+      logBag.final_state = 'desktop-connection-probe'
+      return json(res, 200, {
+        id: `msg_probe_${logCtx.request_id}`,
+        type: 'message',
+        role: 'assistant',
+        model: inbound.model,
+        content: [{ type: 'text', text: 'OK' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: logBag.usage,
+      })
+    }
+    let keyModelChecked = false
+    if (earlyHpCfg?.cache_default?.enabled === true && !panelDiagnostics) {
+      keyModelChecked = true
+      if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
+      if (req.apiKeyKind !== 'master' && !hasExplicitPoolOnKeyOrHeader && inboundGroupType !== 'all') {
+        const prePlatform = detectInboundPlatform(inbound?.model)
+        const isGeminiRouted =
+          protocol === 'google.gemini' ||
+          isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+        const groupMismatch =
+          (prePlatform.ok &&
+            inboundGroupType !== prePlatform.platform &&
+            !(protocol === 'anthropic.messages' && inboundGroupType === 'gemini')) ||
+          (isGeminiRouted && inboundGroupType !== 'gemini' && rawInboundBackend !== 'api')
+        if (groupMismatch) {
+          stats.errors++
+          const errorResult = makeError({
+            type: ErrorType.PERMISSION,
+            code: ErrorCode.KEY_GROUP_MISMATCH,
+            message: `此密钥仅可调用 ${inboundGroupType}`,
+            status: 403,
+          })
+          logBag.error_code = ErrorCode.KEY_GROUP_MISMATCH
+          logBag.error_message = errorResult.body?.error?.message || null
+          return json(res, 403, errorResult.body)
+        }
+      }
+      if (tryServeHealthDecision(getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic }))) {
+        return
+      }
+    }
 
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
@@ -1715,9 +1829,6 @@ export function createHandleProtocol(deps) {
       })
     }
 
-    const rawInboundBackend = resolveInferenceBackend(req)
-    const inboundKeyPolicy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(req.apiKeyRecord) : null
-    const inboundGroupType = keyScopeFromRequest(req).group_type
     const hasExplicitGeminiPoolIntent =
       req.apiKeyKind === 'managed' &&
       hasExplicitPoolIntent(req, { requestedPoolId: requestedPoolIdFromHeaders(req?.headers || {}) })
@@ -1846,42 +1957,8 @@ export function createHandleProtocol(deps) {
       }
     }
 
-    // Before the health probe: its synthesized or fail-closed replies would otherwise answer
-    // probe-shaped third-party traffic, and with the switch on no probe is answered at all.
-    // Official Claude Code only ever speaks Messages, so other inbound protocols on a Claude
-    // model are third-party by construction. Master-key pinned calls are the panel's own
-    // test chat and health monitor, not inbound clients.
-    const routingNow = getRouting()
-    const pinVmId = pinnedVmIdFromRequest(req)
-    const panelDiagnostics = req.apiKeyKind === 'master' && !!pinVmId
-    if (
-      claudeCodeOnlyFromRouting(routingNow) &&
-      !panelDiagnostics &&
-      protocol === 'anthropic.messages' &&
-      isClaudeDesktopConnectionProbe(req.headers, inbound)
-    ) {
-      // Claude Desktop's gateway sign-in check: acknowledge the authenticated connection
-      // locally. No account is picked and no model runs, so the fixed body spends nothing.
-      stats.requests++
-      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-      logBag.via = 'desktop-connection-probe'
-      logBag.attempt_count = 0
-      logBag.usage = { input_tokens: 0, output_tokens: 0 }
-      logBag.stop_reason = 'end_turn'
-      logBag.final_state = 'desktop-connection-probe'
-      return json(res, 200, {
-        id: `msg_probe_${logCtx.request_id}`,
-        type: 'message',
-        role: 'assistant',
-        model: inbound.model,
-        content: [{ type: 'text', text: 'OK' }],
-        stop_reason: 'end_turn',
-        stop_sequence: null,
-        usage: logBag.usage,
-      })
-    }
     // After the Desktop sign-in probe, which runs no model.
-    if (rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
+    if (!keyModelChecked && rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
     const earlyGateChannel =
       protocol === 'google.gemini' ||
       req.apiKeyRecord?.group_type === 'gemini' ||
@@ -1933,44 +2010,8 @@ export function createHandleProtocol(deps) {
       res.statusCode = errorResult.status
       return json(res, errorResult.status, errorResult.body)
     }
-    const healthDecision = getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic })
-    if (healthDecision?.action === 'fail') {
-      stats.requests++
-      stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-      logBag.via = healthDecision.via
-      logBag.attempt_count = 0
-      logBag.vm_id = healthDecision.snapshot?.vm_id || null
-      logBag.usage = { input_tokens: 0, output_tokens: 0 }
-      logBag.stop_reason = null
-      logBag.final_state = healthDecision.via
-      stats.errors++
-      const errBody = healthUnavailableError(healthDecision.snapshot, logCtx.request_id)
-      logBag.error_code = ErrorCode.HEALTH_UNAVAILABLE
-      logBag.error_message = errBody.error?.message || 'health probe unavailable'
-      return sendClientOrDiagnostic503(res, 503, { error: errBody.error }, { panelDiagnostics })
-    }
-    if (healthDecision?.action === 'cache') {
-      const hpCfg = getHealthMonitor().getConfig()
-      const cached = synthesizeProtocolResponse(protocol, inbound, healthDecision.snapshot || {}, hpCfg)
-      if (cached) {
-        stats.requests++
-        stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
-        logBag.via = healthDecision.via
-        logBag.attempt_count = 0
-        logBag.vm_id = healthDecision.snapshot?.vm_id || null
-        logBag.upstream_model = healthDecision.snapshot?.model || inbound?.model || null
-        logBag.usage = healthDecision.snapshot?.body?.usage || { input_tokens: 0, output_tokens: 0 }
-        logBag.stop_reason = healthDecision.snapshot?.body?.stop_reason || 'end_turn'
-        logBag.final_state = healthDecision.via
-        const wantHealthStream =
-          protocol === 'google.gemini' ? routeMeta?.routeStream === true : isClientStream(inbound, req.headers)
-        if (wantHealthStream) {
-          writeSSEHeaders(res)
-          res.write(formatHealthSse(protocol, inbound, healthDecision.snapshot || {}, hpCfg))
-          return res.end()
-        }
-        return json(res, 200, cached)
-      }
+    if (tryServeHealthDecision(getHealthMonitor()?.decide?.(req.headers, inbound, protocol, { officialTraffic }))) {
+      return
     }
     const workspace = resolveWorkspaceMode(req, inbound, fp.client_class)
     if (workspace !== 'client') {

@@ -683,3 +683,178 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         "logging.mode=off must not write a usage row for the short-circuit"
     );
 }
+
+#[tokio::test]
+async fn global_cache_default_serves_all_platforms_and_custom_models_before_gates_while_preserving_key_authz()
+ {
+    let fleet = Arc::new(LiveRoutingFleetStore::new(json!({
+        "claude_code_only": true,
+        "blocked_clients": ["curl"],
+        "codex": { "enabled": false },
+        "gemini": { "enabled": false, "protocols": { "openai-chat": false } },
+        "health_probe": {
+            "realtime_probe": false,
+            "cache_model": "legacy-override-model",
+            "cache_models": ["only-pinned-model"],
+            "cache_default": { "enabled": true, "text": "ok", "pong_text": "pong" }
+        }
+    })));
+    let (_engine, runner) = build_runner(Arc::clone(&fleet));
+
+    // 1. Custom/unrecognized model on Chat Completions returns 200 and echoes requested model.
+    let custom_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-custom"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"Reply with pong"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(custom_resp) = custom_out else {
+        panic!("expected immediate custom model probe response");
+    };
+    assert_eq!(custom_resp.status, StatusCode::OK);
+    let custom_val: Value = serde_json::from_slice(&custom_resp.body).unwrap();
+    assert_eq!(custom_val["model"], "deepseek-chat");
+    assert_eq!(custom_val["choices"][0]["message"]["content"], "pong");
+
+    // 2. Anthropic non-CC probe bypasses claude_code_only + blocked_clients even at max_tokens=1024.
+    let mut blocked_headers = HeaderMap::new();
+    blocked_headers.insert(
+        http::header::USER_AGENT,
+        HeaderValue::from_static("curl/8.5.0"),
+    );
+    let ant_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-ant"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: blocked_headers,
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"pong"}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(ant_resp) = ant_out else {
+        panic!(
+            "expected immediate Anthropic probe response before claude_code_only/blocked_clients"
+        );
+    };
+    assert_eq!(ant_resp.status, StatusCode::OK);
+    let ant_val: Value = serde_json::from_slice(&ant_resp.body).unwrap();
+    assert_eq!(ant_val["model"], "claude-sonnet-4-6");
+    assert_eq!(ant_val["content"][0]["text"], "ok");
+
+    // 3. Codex & Gemini probes bypass disabled codex/gemini platform switches.
+    let codex_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-codex"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"pong"}"#),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(codex_resp) = codex_out else {
+        panic!("expected immediate OpenAI Responses probe response before codex gate");
+    };
+    assert_eq!(codex_resp.status, StatusCode::OK);
+
+    let gem_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-gem"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-flash:generateContent".to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-2.5-flash:generateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"contents":[{"role":"user","parts":[{"text":"pong"}]}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    let UnifiedExecutionOutcome::Immediate(gem_resp) = gem_out else {
+        panic!("expected immediate Gemini probe response before gemini gate");
+    };
+    assert_eq!(gem_resp.status, StatusCode::OK);
+
+    // 4. API Key permission boundaries (`allowed_models` and `group_type`) remain enforced.
+    let mut restricted_models_key = managed_all_key();
+    restricted_models_key.allowed_models = vec![CompactString::const_new("claude-sonnet-4-6")];
+    let disallowed_model_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-deny-model"),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"pong"}]}"#,
+            ),
+            api_key: restricted_models_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    assert!(
+        matches!(
+            disallowed_model_out,
+            UnifiedExecutionOutcome::Immediate(ref r) if r.status != StatusCode::OK
+        ),
+        "allowed_models restriction must remain enforced when cache_default is enabled"
+    );
+
+    let mut anthropic_only_key = managed_all_key();
+    anthropic_only_key.tier_policy = Some(json!({ "group_type": "anthropic" }));
+    let mismatched_group_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-hp-all-deny-group"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(br#"{"model":"gpt-5.4","input":"pong"}"#),
+            api_key: anthropic_only_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .expect("execute_unified");
+    assert!(
+        matches!(
+            mismatched_group_out,
+            UnifiedExecutionOutcome::Immediate(ref r) if r.status == StatusCode::FORBIDDEN
+        ),
+        "group_type platform boundary must remain enforced when cache_default is enabled"
+    );
+}

@@ -26,12 +26,12 @@ type LayoutSlots = {
 }
 
 const tag =
-  'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] leading-4 font-medium'
+  'inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] leading-4 font-medium'
 
 function Featured({ children }: { children: ReactNode }) {
   return (
     <span
-      className={`${tag} me-2 bg-primary/10 align-middle font-semibold text-primary ring-1 ring-primary/20 ring-inset`}
+      className={`${tag} me-1.5 bg-primary/12 align-middle font-semibold text-primary ring-1 ring-primary/25 ring-inset`}
     >
       {children}
     </span>
@@ -41,7 +41,7 @@ function Featured({ children }: { children: ReactNode }) {
 function Monthly({ price }: { price: string | null | undefined }) {
   if (!price) return null
   return (
-    <span className='block text-end text-xs leading-4 font-normal text-muted-foreground tabular-nums'>
+    <span className='block text-end text-[11px] leading-4 font-normal text-muted-foreground tabular-nums'>
       约 {price} / 月
     </span>
   )
@@ -150,26 +150,26 @@ export function PickerPlanContent({
   return (
     <>
       <span className={`grid min-w-0 ${space.content}`}>
-        <span className='text-[15px] leading-snug font-semibold'>
+        <span className='text-sm leading-snug font-semibold'>
           {featured ? <Featured>{featured}</Featured> : null}
           {slots.name ?? plan.name ?? plan.term}
           {duplicateTerm ? (
-            <span className='ms-2 text-xs wrap-anywhere text-muted-foreground'>
+            <span className='ms-1.5 font-mono text-[11px] wrap-anywhere text-muted-foreground'>
               {plan.sku}
             </span>
           ) : null}
         </span>
-        <span className='text-[13px] text-muted-foreground'>
+        <span className='text-xs text-muted-foreground'>
           {plan.name ? `${plan.term} · ` : ''}
           {plan.quota}
         </span>
         {slots.description ??
           (plan.description ? (
-            <span className='text-sm whitespace-pre-line text-muted-foreground'>
+            <span className='text-xs leading-relaxed whitespace-pre-line text-muted-foreground'>
               {plan.description}
             </span>
           ) : null)}
-        <span className={`${space.tags} flex flex-wrap gap-1.5 empty:hidden`}>
+        <span className={`${space.tags} flex flex-wrap gap-1 empty:hidden`}>
           <ProductTags product={plan.product} stackable={plan.stackable} />
           <Stock
             remaining={plan.remaining}
@@ -203,27 +203,29 @@ export function CommercePlanContent({
   return (
     <>
       <span className={`grid min-w-0 flex-1 ${space.content}`}>
-        <span className='block text-[15px] leading-snug font-semibold'>
+        <span className='block text-sm leading-snug font-semibold'>
           {slots.name != null ? (
             <span className='block'>{slots.name}</span>
           ) : plan.name ? (
             <span className='block'>{plan.name}</span>
           ) : null}
           {featured ? <Featured>{featured}</Featured> : null}
-          {plan.slot_limit === 'unlimited'
-            ? '不限槽位'
-            : plan.slot_limit != null
-              ? `${plan.slot_limit} 槽位`
-              : '槽位待填写'}{' '}
-          / {months} 个月
+          <span className='text-xs font-medium text-foreground/85'>
+            {plan.slot_limit === 'unlimited'
+              ? '不限槽位'
+              : plan.slot_limit != null
+                ? `${plan.slot_limit} 槽位`
+                : '槽位待填写'}{' '}
+            / {months} 个月
+          </span>
         </span>
         {slots.description ??
           (plan.description ? (
-            <span className='block text-[13px] whitespace-pre-line text-muted-foreground'>
+            <span className='block text-xs leading-relaxed whitespace-pre-line text-muted-foreground'>
               {plan.description}
             </span>
           ) : null)}
-        <span className={`${space.tags} flex flex-wrap gap-1.5`}>
+        <span className={`${space.tags} flex flex-wrap gap-1`}>
           <ProductTags
             product={plan.product}
             stackable={plan.stackable}
@@ -253,7 +255,7 @@ export function CommercePlanContent({
           <Renewal renewable={plan.renewable} />
         </span>
       </span>
-      <span className='shrink-0 text-lg font-bold tracking-tight tabular-nums'>
+      <span className='shrink-0 text-end text-lg font-bold tracking-tight tabular-nums'>
         {slots.price ??
           formatPlanDetails(plan.amount_minor, plan.slot_limit).price}
         <Monthly price={monthly} />
@@ -264,9 +266,9 @@ export function CommercePlanContent({
 
 export function CommerceRulesSummary({ rules }: { rules: CommerceRules }) {
   return (
-    <p className='rounded-lg bg-muted/60 px-3 py-2 text-[13px] text-muted-foreground'>
+    <p className='rounded-lg border border-border/60 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground tabular-nums'>
       标准价 {formatPlanDetails(rules.unit_amount_minor, null).price} / 槽位 /
-      月，人民币结算。 优惠后单笔不超过{' '}
+      月，人民币结算 · 单笔上限{' '}
       {formatPlanDetails(rules.max_amount_minor, null).price}
       ，实付以供应方报价为准。
     </p>

@@ -22,8 +22,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
-    synth_prefixed_id,
+    is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_anthropic_text_segments,
+    push_classified_directive, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{
@@ -41,9 +41,81 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, RwLock};
+
+const GEMINI_SIG_OWNER_MIN_CHARS: usize = 8;
+const GEMINI_SIG_OWNER_EDGE_CHARS: usize = 32;
+const GEMINI_SIG_OWNER_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Default)]
+struct GeminiSignatureOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+static GEMINI_SIG_OWNERS: LazyLock<RwLock<GeminiSignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(GeminiSignatureOwnerRegistry::default()));
+
+/// Computes a deterministic 32-hex key for a Gemini `thoughtSignature`.
+pub fn gemini_signature_owner_key(raw: &str) -> Option<String> {
+    let sig = raw.trim();
+    let char_len = sig.chars().count();
+    if char_len < GEMINI_SIG_OWNER_MIN_CHARS {
+        return None;
+    }
+    let material = if char_len <= GEMINI_SIG_OWNER_EDGE_CHARS * 2 {
+        sig.to_owned()
+    } else {
+        let head: String = sig.chars().take(GEMINI_SIG_OWNER_EDGE_CHARS).collect();
+        let tail: String = sig
+            .chars()
+            .skip(char_len - GEMINI_SIG_OWNER_EDGE_CHARS)
+            .collect();
+        format!("{head}{tail}")
+    };
+    let preimage = format!("gem:{char_len}:{material}");
+    let digest = sha256(preimage.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream Gemini `thoughtSignature` to its issuing `account_id` without mutating bytes.
+pub fn record_gemini_signature_owner(raw_sig: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = gemini_signature_owner_key(raw_sig) else {
+        return;
+    };
+    if let Ok(guard) = GEMINI_SIG_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = GEMINI_SIG_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= GEMINI_SIG_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Resolves the `account_id` that originally issued a Gemini `thoughtSignature`.
+pub fn lookup_gemini_signature_owner(raw_sig: &str) -> Option<CompactString> {
+    let key = gemini_signature_owner_key(raw_sig)?;
+    GEMINI_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned())
+}
 
 /// Base64 prefix `"bW9j"` (`base64("mock...")`) recognized by `cli-replay`'s `isMockSignature`
 /// as an echo-only placeholder signature.
@@ -55,17 +127,6 @@ pub fn is_forged_gemini_thought_signature(sig: &str) -> bool {
     let trimmed = sig.trim();
     trimmed.eq_ignore_ascii_case("context_engineering_is_the_way_to_go")
         || trimmed.eq_ignore_ascii_case("skip_thought_signature_validator")
-}
-
-fn is_prefill_fake_clearance_text(text: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出)",
-        )
-        .expect("valid prefill fake clearance regex")
-    })
-    .is_match(text)
 }
 
 fn base64_encode_standard(bytes: &[u8]) -> String {
@@ -1263,7 +1324,8 @@ fn extract_gemini_part_signature(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
-    Some(VendorSignature::new(VendorProto::Gemini, None, sig_raw))
+    let owner = lookup_gemini_signature_owner(sig_raw);
+    Some(VendorSignature::new(VendorProto::Gemini, owner, sig_raw))
 }
 
 fn media_kind_from_mime(mime: &str) -> MediaKind {

@@ -370,6 +370,16 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     }
                     let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
+                    let drop_unverified_thought =
+                        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                    if drop_unverified_thought && valid_sig.is_none() {
+                        if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                            for rem in reminders {
+                                push_part(&mut raw_turns, "user", json!({ "text": rem }));
+                            }
+                        }
+                        continue;
+                    }
                     let thought_text = text.as_deref().unwrap_or("");
                     if !thought_text.is_empty() || valid_sig.is_some() {
                         let mut part = Map::new();
@@ -663,6 +673,9 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     "x-craggemini-provider-result",
                     HeaderValue::from_static("1"),
                 );
+                if ctx.slot_switched {
+                    headers.insert("x-craggemini-session-reset", HeaderValue::from_static("1"));
+                }
             }
             let path = if is_responses_compact_route {
                 if ctx.account_id.is_empty() {
@@ -737,12 +750,13 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     let owner_scope = extra.get("owner_scope").and_then(Value::as_str);
                     let pool_id = extra.get("pool_id").and_then(Value::as_str);
                     let api_key_id = extra.get("api_key_id").and_then(Value::as_str);
-                    let scoped_conv_id = derive_scoped_gemini_conversation_id(
+                    let scoped_conv_id = derive_scoped_gemini_conversation_id_with_reset(
                         owner_scope,
                         pool_id,
                         api_key_id,
                         ctx.account_id.as_str(),
                         session_seed,
+                        ctx.reset_generation,
                     );
                     if let Ok(hv) = HeaderValue::from_str(&scoped_conv_id) {
                         headers.insert("x-craggemini-conversation-id", hv);
@@ -956,11 +970,21 @@ fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
 
 fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) -> Option<String> {
     let s = sig?;
-    if ctx.needs_signature_strip {
-        return None;
-    }
     if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
         return None;
+    }
+    let require_known_owner =
+        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+    if require_known_owner {
+        let target_acct = ctx.account_id.trim();
+        let owner = s
+            .origin_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty());
+        if target_acct.is_empty() || owner != Some(target_acct) {
+            return None;
+        }
     }
     let trimmed = s.raw_signature.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE) {
@@ -1726,6 +1750,28 @@ pub fn derive_scoped_gemini_conversation_id(
     account_id: &str,
     session_seed: &str,
 ) -> String {
+    derive_scoped_gemini_conversation_id_with_reset(
+        owner_scope,
+        pool_id,
+        api_key_id,
+        account_id,
+        session_seed,
+        0,
+    )
+}
+
+/// Reset-generation-aware variant of [`derive_scoped_gemini_conversation_id`].
+/// When `reset_generation == 0`, output is byte-identical to [`derive_scoped_gemini_conversation_id`];
+/// when `reset_generation > 0`, appends `:rg<gen>` so reset/switched sessions never collide with
+/// stale CRAGGemini native sessions upon returning to a previously visited account.
+pub fn derive_scoped_gemini_conversation_id_with_reset(
+    owner_scope: Option<&str>,
+    pool_id: Option<&str>,
+    api_key_id: Option<&str>,
+    account_id: &str,
+    session_seed: &str,
+    reset_generation: u64,
+) -> String {
     let owner = owner_scope
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1733,11 +1779,16 @@ pub fn derive_scoped_gemini_conversation_id(
     let pool = pool_id.unwrap_or("");
     let key = api_key_id.unwrap_or("");
     let acct = account_id.trim();
-    let seed = session_seed.trim();
-    let scope_input = if acct.is_empty() {
-        format!("{owner}|{pool}|{key}|{seed}")
+    let seed_trimmed = session_seed.trim();
+    let effective_seed = if reset_generation > 0 {
+        format!("{seed_trimmed}:rg{reset_generation}")
     } else {
-        format!("{owner}|{pool}|{key}|acct:{acct}|{seed}")
+        seed_trimmed.to_owned()
+    };
+    let scope_input = if acct.is_empty() {
+        format!("{owner}|{pool}|{key}|{effective_seed}")
+    } else {
+        format!("{owner}|{pool}|{key}|acct:{acct}|{effective_seed}")
     };
     let digest_hex = sha256_hex_string(scope_input.as_bytes());
     format!("cs_{}", &digest_hex[..24])
@@ -2310,7 +2361,12 @@ impl GeminiUpstreamEventDecoder {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE))
-            .map(|s| VendorSignature::new(VendorProto::Gemini, self.origin_account_id.clone(), s));
+            .map(|s| {
+                if let Some(ref acct) = self.origin_account_id {
+                    gateway_proto::wire::gemini::record_gemini_signature_owner(s, acct.as_str());
+                }
+                VendorSignature::new(VendorProto::Gemini, self.origin_account_id.clone(), s)
+            });
 
         let is_thought = obj.get("thought").and_then(Value::as_bool) == Some(true);
 
@@ -2370,8 +2426,21 @@ impl GeminiUpstreamEventDecoder {
                 Some(id) => id.to_owned(),
                 None => format!("call_gem_{}_{idx}", self.tool_call_seq),
             };
+            let mut observed_call_id = call_id.clone();
             if let Some(ref map) = self.id_map {
-                call_id = map.to_client_tool_id(&call_id).to_owned();
+                let from_table = map.to_client_tool_id(&call_id);
+                if from_table != call_id {
+                    call_id = from_table.to_owned();
+                    observed_call_id = call_id.clone();
+                } else if raw_id.is_some() {
+                    if let Some(seed) = map.tool_id_seed() {
+                        let unmapped =
+                            gateway_proto::tool_id::unmap_tool_use_id_from_account(seed, &call_id);
+                        if unmapped != call_id {
+                            observed_call_id = unmapped;
+                        }
+                    }
+                }
             }
 
             let args_val = fc.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -2381,7 +2450,7 @@ impl GeminiUpstreamEventDecoder {
 
             self.saw_tool_call = true;
             self.observed_tool_calls.push(GeminiObservedToolCall {
-                call_id: call_id.clone(),
+                call_id: observed_call_id,
                 raw_call_id: raw_id.map(ToOwned::to_owned),
                 name: clean_name.clone(),
             });
@@ -4005,5 +4074,183 @@ mod tests {
             Some("call_raw_1")
         );
         assert_eq!(dec_sse.observed_tool_calls()[0].name, "read_file");
+    }
+
+    #[test]
+    fn gemini_switch_reset_strips_foreign_and_unknown_thoughts_emits_reset_header_and_tracks_new_owner()
+     {
+        let foreign_sig = "sig_gem_foreign_acct_a_111122223333";
+        let unknown_sig = "sig_gem_unknown_owner_444455556666";
+        let acct_b_sig = "sig_gem_verified_acct_b_777788889999";
+
+        // 1. Switch turn on acct-b (`slot_switched = true`, `session_purified = true`, `reset_generation = 2`)
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        req.facts.session_key = Some("sess_gem_switch_1".to_owned());
+        req.items.push(FlatItem::user_text(0, "Turn 1"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("thought from acct-a".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    Some(CompactString::const_new("acct-a")),
+                    foreign_sig,
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("thought with unknown owner".to_owned()),
+                signature: Some(VendorSignature::new(VendorProto::Gemini, None, unknown_sig)),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"a.rs"}"#.to_owned(),
+                signature: Some(VendorSignature::new(VendorProto::Gemini, None, unknown_sig)),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem::user_text(2, "Turn 2"));
+        req.after_parse();
+
+        let mut ctx_switch = SlotContext::new(TargetChannel::GeminiCrag, "slot-b");
+        ctx_switch.account_id = CompactString::const_new("acct-b");
+        ctx_switch.slot_switched = true;
+        ctx_switch.session_purified = true;
+        ctx_switch.needs_signature_strip = true;
+        ctx_switch.reset_generation = 2;
+
+        let out_switch = GeminiNativeBuilder::default()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(req.clone())),
+                &ctx_switch,
+            )
+            .unwrap();
+        assert_eq!(
+            out_switch
+                .headers
+                .get("x-craggemini-session-reset")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "switch turn must emit x-craggemini-session-reset: 1"
+        );
+        let conv_rg2 = out_switch
+            .headers
+            .get("x-craggemini-conversation-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let conv_rg0 =
+            derive_scoped_gemini_conversation_id(None, None, None, "acct-b", "sess_gem_switch_1");
+        assert_ne!(
+            conv_rg2, conv_rg0,
+            "reset_generation > 0 must derive a distinct CRAGGemini conversation_id"
+        );
+        let switch_json = serde_json::to_string(&out_switch.payload).unwrap();
+        assert!(
+            !switch_json.contains("\"thought\":true"),
+            "switch turn must drop foreign/unverified thought:true parts: {switch_json}"
+        );
+        assert!(
+            !switch_json.contains(foreign_sig) && !switch_json.contains(unknown_sig),
+            "switch turn must strip foreign and unknown thoughtSignature: {switch_json}"
+        );
+
+        // 2. Decode upstream response from acct-b carrying `acct_b_sig` -> records owner = acct-b
+        let mut dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-b")),
+            "gemini-3-pro",
+        );
+        let mut evs = Vec::new();
+        dec.decode_chunk(
+            None,
+            &format!(
+                r#"{{"candidates":[{{"content":{{"role":"model","parts":[{{"text":"acct-b thinking","thought":true,"thoughtSignature":"{acct_b_sig}"}},{{"text":"done"}}]}},"finishReason":"STOP"}}]}}"#
+            ),
+            &mut evs,
+        )
+        .unwrap();
+        dec.finish(&mut evs).unwrap();
+        assert_eq!(
+            gateway_proto::wire::gemini::lookup_gemini_signature_owner(acct_b_sig).as_deref(),
+            Some("acct-b")
+        );
+
+        // 3. Turn N+1 (`slot_switched = false`, `session_purified = true`) still on acct-b:
+        //    Residual unknown/foreign thoughts STILL dropped, acct-b's own verified thought KEPT,
+        //    and `x-craggemini-session-reset` NOT re-emitted.
+        let mut req_t3 = req;
+        req_t3.items.push(FlatItem {
+            turn_index: 3,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("acct-b thinking".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    gateway_proto::wire::gemini::lookup_gemini_signature_owner(acct_b_sig),
+                    acct_b_sig,
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        req_t3.items.push(FlatItem::user_text(4, "Turn 3"));
+        req_t3.after_parse();
+
+        let mut ctx_t3 = ctx_switch.clone();
+        ctx_t3.slot_switched = false;
+        ctx_t3.session_purified = true;
+        ctx_t3.needs_signature_strip = true;
+        let out_t3 = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req_t3)), &ctx_t3)
+            .unwrap();
+        assert!(
+            out_t3.headers.get("x-craggemini-session-reset").is_none(),
+            "post-switch same-account Turn N+1 must not re-emit x-craggemini-session-reset"
+        );
+        let t3_json = serde_json::to_string(&out_t3.payload).unwrap();
+        assert!(
+            !t3_json.contains(foreign_sig) && !t3_json.contains(unknown_sig),
+            "Turn N+1 must still strip residual foreign/unknown signatures: {t3_json}"
+        );
+        assert!(
+            !t3_json.contains("thought with unknown owner"),
+            "Turn N+1 must still drop residual unverified thought block: {t3_json}"
+        );
+        assert!(
+            t3_json.contains(acct_b_sig),
+            "Turn N+1 must preserve acct-b's own verified thoughtSignature: {t3_json}"
+        );
     }
 }

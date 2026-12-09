@@ -462,6 +462,36 @@ impl ApiKeyAuthRecord {
         (mode, explicit_default, allowed)
     }
 
+    fn model_matches_allowlist(&self, req_trimmed: &str) -> bool {
+        if self
+            .allowed_models
+            .iter()
+            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
+            return true;
+        }
+        let req_base = strip_cc_1m_suffix(req_trimmed);
+        let req_lower = req_trimmed.to_ascii_lowercase();
+        self.allowed_models.iter().any(|entry| {
+            let entry_trimmed = entry.trim();
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+                return true;
+            }
+            let pat_lower = entry_trimmed.to_ascii_lowercase();
+            pat_lower
+                .strip_suffix('*')
+                .is_some_and(|prefix| req_lower.starts_with(prefix))
+        })
+    }
+
+    pub fn allows_model(&self, requested_model: &str) -> bool {
+        if self.is_master_session() || self.allowed_models.is_empty() {
+            return true;
+        }
+        let req_trimmed = requested_model.trim();
+        !req_trimmed.is_empty() && self.model_matches_allowlist(req_trimmed)
+    }
+
     /// 1:1 port of `keyAllowsModel` (`[1m]` suffix normalization) + wildcard prefix expansion
     /// (`src/lib/admin/key-models.mjs:68-74` & `src/lib/scheduler/scheduler-runtime.mjs:1079-1084`).
     pub fn effective_scheduler_allowed_models(&self, requested_model: &str) -> Vec<CompactString> {
@@ -472,27 +502,13 @@ impl ApiKeyAuthRecord {
         if req_trimmed.is_empty() {
             return self.allowed_models.clone();
         }
-        let exact_hit = self
-            .allowed_models
-            .iter()
-            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed));
-        if exact_hit {
-            return self.allowed_models.clone();
-        }
-        let req_base = strip_cc_1m_suffix(req_trimmed);
-        let req_lower = req_trimmed.to_ascii_lowercase();
-        let matched = self.allowed_models.iter().any(|entry| {
-            let entry_trimmed = entry.trim();
-            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
-                return true;
-            }
-            let pat_lower = entry_trimmed.to_ascii_lowercase();
-            pat_lower
-                .strip_suffix('*')
-                .is_some_and(|prefix| req_lower.starts_with(prefix))
-        });
+        let matched = self.model_matches_allowlist(req_trimmed);
         let mut out = self.allowed_models.clone();
-        if matched {
+        if matched
+            && !out
+                .iter()
+                .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
             out.push(CompactString::from(req_trimmed));
         }
         out
@@ -953,6 +969,8 @@ pub struct InflightMeta {
     pub request_id: CompactString,
     pub api_key_id: Option<CompactString>,
     pub owner_id: Option<CompactString>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
     pub protocol: CompactString,
     pub model: CompactString,
     pub session_id: Option<CompactString>,

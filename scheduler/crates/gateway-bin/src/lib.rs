@@ -329,6 +329,55 @@ mod tests {
         ws_task.abort();
     }
 
+    #[tokio::test]
+    async fn gateway_http_proxy_preserves_client_host_header() {
+        let seen_host = Arc::new(tokio::sync::Mutex::new(None::<String>));
+        let seen_host_clone = Arc::clone(&seen_host);
+        let upstream_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = Arc::clone(&seen_host_clone);
+            async move {
+                let host = req
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *seen.lock().await = host;
+                (StatusCode::OK, "ok")
+            }
+        });
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+        let state = GatewayHttpState::new(handover, DataplaneMode::Off, up_addr.to_string(), None);
+        let app = build_gateway_router(state);
+        let gw_task = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(gw_addr).await.unwrap();
+        let raw_req = "POST /api/panel/crag-subscription/redeem HTTP/1.1\r\nHost: panel.example.com:8787\r\nOrigin: http://panel.example.com:8787\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}";
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "got: {resp_str}");
+        assert_eq!(
+            seen_host.lock().await.as_deref(),
+            Some("panel.example.com:8787"),
+            "proxied panel requests must preserve client Host header for sameOriginPost checks"
+        );
+
+        gw_task.abort();
+        up_task.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn embedded_scheduler_uds_serves_health_and_cache_invalidate() {
@@ -1461,5 +1510,635 @@ mod tests {
             .stop_background_jobs_graceful(Duration::from_secs(2))
             .await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn gateway_echoes_x_request_id_generates_uuid_v4_fallback_and_stamps_error_request_id() {
+        use crate::config::DataplanePlatforms;
+        use async_trait::async_trait;
+        use gateway_store::{
+            ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, RpmCheckResult,
+            StoreError,
+        };
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        struct InMemoryAuth {
+            inner: Arc<dyn AuthStore>,
+            keys: HashMap<String, ApiKeyAuthRecord>,
+        }
+
+        #[async_trait]
+        impl AuthStore for InMemoryAuth {
+            async fn authenticate_api_key(
+                &self,
+                raw_key: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(self.keys.get(raw_key).cloned())
+            }
+
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner.acquire_concurrency(key_id, max).await
+            }
+
+            async fn acquire_key_and_user_concurrency(
+                &self,
+                key_id: &str,
+                key_max: u32,
+                user_id: Option<&str>,
+                user_max: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                self.inner
+                    .acquire_key_and_user_concurrency(key_id, key_max, user_id, user_max)
+                    .await
+            }
+
+            async fn check_and_incr_rpm(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_and_incr_rpm(key_id, limit, now_ms).await
+            }
+
+            async fn check_rpm_peek(
+                &self,
+                key_id: &str,
+                limit: u32,
+                now_ms: u64,
+            ) -> Result<RpmCheckResult, StoreError> {
+                self.inner.check_rpm_peek(key_id, limit, now_ms).await
+            }
+
+            async fn peek_rpm_count(&self, key_id: &str, now_ms: u64) -> u32 {
+                self.inner.peek_rpm_count(key_id, now_ms).await
+            }
+
+            async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+                self.inner.rollback_rpm(key_id, reset_at_ms).await;
+            }
+
+            async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+                self.inner.record_billing_delta(delta).await
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gw-reqid-ssot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir,
+            routing_file: tmp.join("config").join("routing.json"),
+            db_driver: gateway_store::DbBackend::Postgres,
+            database_url: Some("postgresql://vm2api:test@127.0.0.1:1/vm2api".to_owned()),
+            pg_connect_timeout_ms: 1_000,
+            redis_url: None,
+            redis_state_url: None,
+            ..GatewayConfig::default()
+        };
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let mut runtime = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+
+        let mut keys = HashMap::new();
+        keys.insert(
+            "sk-reqid-ok".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_reqid_ok".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "all" })),
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+        keys.insert(
+            "sk-reqid-gem".to_owned(),
+            ApiKeyAuthRecord {
+                id: "ak_reqid_gem".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({ "group_type": "gemini" })),
+                ..ApiKeyAuthRecord::default()
+            },
+        );
+        let mut dp = runtime.dataplane.clone();
+        dp.auth_store = Arc::new(InMemoryAuth {
+            inner: Arc::clone(&runtime.dataplane.auth_store),
+            keys,
+        });
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                "127.0.0.1:9",
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: true,
+                gemini: true,
+                api: true,
+            }),
+        );
+
+        // 1. Missing `x-request-id` on Anthropic 401 -> canonical lowercase UUID v4 in header & `error.request_id`.
+        let r_unauth = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+        let hdr_id = r_unauth
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header must be present")
+            .to_owned();
+        let parsed_uuid = uuid::Uuid::parse_str(&hdr_id).expect("fallback must be RFC 4122 UUID");
+        assert_eq!(parsed_uuid.get_version_num(), 4);
+        assert_eq!(parsed_uuid.to_string(), hdr_id);
+        let unauth_json: Value =
+            serde_json::from_slice(&r_unauth.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(unauth_json["type"], "error");
+        assert_eq!(unauth_json["error"]["request_id"], hdr_id);
+        assert!(unauth_json.get("request_id").is_none());
+
+        // 2. Inbound `x-request-id` with surrounding whitespace -> trimmed & echoed on 2xx AND 403 `claude_code_only`.
+        let r_models = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/models")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("x-request-id", "  req-custom-200  ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_models.status(), StatusCode::OK);
+        assert_eq!(
+            r_models
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("req-custom-200")
+        );
+
+        let r_sched = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("x-request-id", "  req-sched-503  ")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sched.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r_sched
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("req-sched-503")
+        );
+        let sched_json: Value =
+            serde_json::from_slice(&r_sched.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sched_json["error"]["request_id"], "req-sched-503");
+
+        // 3. Oversized inbound `x-request-id` (> 128 bytes) -> replaced by canonical UUID v4 (matching Node `newRequestId`).
+        let oversized = "x".repeat(129);
+        let r_over = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-request-id", oversized.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_over.status(), StatusCode::UNAUTHORIZED);
+        let over_hdr = r_over
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(over_hdr, oversized);
+        assert!(uuid::Uuid::parse_str(&over_hdr).is_ok());
+        let over_json: Value =
+            serde_json::from_slice(&r_over.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(over_json["error"]["request_id"], over_hdr);
+
+        // 4. Gemini wire protocol (`/v1beta/models/...:generateContent`) echoes `x-request-id` header
+        //    without mutating Google's strict `{"error":{"code","message","status"}}` schema.
+        let r_gem = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro:generateContent")
+                    .header("x-request-id", "gem-req-401")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gem.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r_gem
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("gem-req-401")
+        );
+        let gem_json: Value =
+            serde_json::from_slice(&r_gem.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(gem_json["error"]["status"], "UNAUTHENTICATED");
+        assert!(gem_json["error"].get("request_id").is_none());
+
+        // 5. Every Rust-owned entry point (not just `/v1/messages`) stamps one id on header and error body.
+        for (method, uri, body) in [
+            (Method::GET, "/v1/me/quota", ""),
+            (Method::GET, "/v1/me/usage", ""),
+            (Method::GET, "/v1/usage?platform=claude", ""),
+            (Method::POST, "/v1/alpha/search", r#"{"query":"x"}"#),
+            (
+                Method::POST,
+                "/v1/images/generations",
+                r#"{"model":"gpt-image-1","prompt":"x"}"#,
+            ),
+            (Method::POST, "/v1/agent/sessions", r#"{"prompt":"x"}"#),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-request-id", "rid-entry-point")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok()),
+                Some("rid-entry-point"),
+                "{uri}"
+            );
+            let json: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(json["error"]["request_id"], "rid-entry-point", "{uri}");
+        }
+
+        // 6. Responses streamed back from hosted Node stay exactly as Node produced them: Node owns
+        //    its response ids, so Rust adds neither a header nor an `error.request_id` of its own.
+        //    (This Node answers without `x-request-id`, which is what tells "untouched" apart from
+        //    "stamped with a Rust id".)
+        let node_app = Router::new().fallback(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": { "type": "node_error", "message": "from node" } })),
+            )
+        });
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_srv = tokio::spawn(async move {
+            let _ = axum::serve(node_listener, node_app).await;
+        });
+        let app_fallback = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: false,
+                gemini: false,
+                api: false,
+            }),
+        );
+        for (uri, key, body) in [
+            // Gemini wire endpoint with no enabled platform: pre-body fast fallback.
+            (
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                "sk-reqid-ok",
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ),
+            // Model family disabled: pre-auth fallback.
+            (
+                "/v1/chat/completions",
+                "sk-reqid-ok",
+                r#"{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            // `FallbackToNode` returned by the failover runner after auth.
+            (
+                "/v1/messages",
+                "sk-reqid-gem",
+                r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+        ] {
+            let resp = app_fallback
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("x-api-key", key)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert!(resp.headers().get("x-request-id").is_none(), "{uri}");
+            let json: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                json,
+                json!({ "error": { "type": "node_error", "message": "from node" } }),
+                "{uri}"
+            );
+        }
+
+        // `/v1/images/*` only reaches the handler when codex or gemini is on; with Gemini off, a
+        // Gemini image model falls back to Node from inside `handle_images_inner`.
+        let app_images = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: false,
+                codex: true,
+                gemini: false,
+                api: false,
+            }),
+        );
+        let resp = app_images
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-3.1-flash-image","prompt":"x"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp.headers().get("x-request-id").is_none());
+        let json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            json,
+            json!({ "error": { "type": "node_error", "message": "from node" } })
+        );
+        node_srv.abort();
+
+        runtime
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_request_id_matches_node_new_request_id() {
+        use crate::proxy::resolve_request_id;
+        let with = |v: &[u8]| {
+            let mut h = HeaderMap::new();
+            h.insert("x-request-id", HeaderValue::from_bytes(v).unwrap());
+            resolve_request_id(&h)
+        };
+        let is_fresh_uuid = |s: &str| {
+            let u = uuid::Uuid::parse_str(s).unwrap();
+            u.get_version_num() == 4 && u.to_string() == s
+        };
+
+        assert_eq!(with(b"  req-1  "), "req-1");
+        // Node keeps ids up to and including 128 characters and replaces longer ones.
+        let at_limit = "a".repeat(128);
+        assert_eq!(with(at_limit.as_bytes()), at_limit.as_str());
+        assert!(is_fresh_uuid(&with("a".repeat(129).as_bytes())));
+        // Empty / whitespace-only / non-ASCII values and a missing header all fall back to a UUID v4.
+        assert!(is_fresh_uuid(&with(b"   ")));
+        assert!(is_fresh_uuid(&with("请求".as_bytes())));
+        assert!(is_fresh_uuid(&resolve_request_id(&HeaderMap::new())));
+        assert_ne!(
+            resolve_request_id(&HeaderMap::new()),
+            resolve_request_id(&HeaderMap::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_dataplane_response_buffers_only_small_sized_json_errors() {
+        use crate::proxy::{mark_node_proxied, stamp_dataplane_response};
+        use axum::response::Response;
+        use gateway_ir::WireProtocol;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// Reports an exact size but fails on first read.
+        struct FailingBody;
+        impl hyper::body::Body for FailingBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+                Poll::Ready(Some(Err(std::io::Error::other("boom"))))
+            }
+            fn size_hint(&self) -> hyper::body::SizeHint {
+                hyper::body::SizeHint::with_exact(16)
+            }
+        }
+
+        fn json_resp(status: u16, body: Body, len: Option<usize>) -> Response {
+            let mut b = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            if let Some(len) = len {
+                b = b.header("content-length", len.to_string());
+            }
+            b.body(body).unwrap()
+        }
+        fn sized(status: u16, json: &Value) -> Response {
+            let bytes = serde_json::to_vec(json).unwrap();
+            let len = bytes.len();
+            json_resp(status, Body::from(bytes), Some(len))
+        }
+        async fn body_json(resp: Response) -> Value {
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap()
+        }
+        fn rid(resp: &Response) -> Option<&str> {
+            resp.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+        }
+        let proto = Some(WireProtocol::OpenAiChat);
+
+        // Small sized JSON error: header + `error.request_id`, `Content-Length` follows the rewrite.
+        let r = stamp_dataplane_response(
+            sized(500, &json!({ "error": { "message": "boom" } })),
+            proto,
+            "rid-1",
+        )
+        .await;
+        assert_eq!(rid(&r), Some("rid-1"));
+        let new_len = r.headers().get("content-length").cloned().unwrap();
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(new_len.to_str().unwrap(), b.len().to_string());
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["error"]["request_id"], "rid-1");
+
+        // An existing `error.request_id` is never overwritten.
+        let r = stamp_dataplane_response(
+            sized(500, &json!({ "error": { "request_id": "kept" } })),
+            proto,
+            "rid-2",
+        )
+        .await;
+        assert_eq!(body_json(r).await["error"]["request_id"], "kept");
+
+        // Success, Gemini and encoded bodies get the header only.
+        let ok = json!({ "error": { "message": "not really an error" } });
+        let r = stamp_dataplane_response(sized(200, &ok), proto, "rid-3").await;
+        assert_eq!(rid(&r), Some("rid-3"));
+        assert_eq!(body_json(r).await, ok);
+        let r =
+            stamp_dataplane_response(sized(500, &ok), Some(WireProtocol::Gemini), "rid-4").await;
+        assert_eq!(rid(&r), Some("rid-4"));
+        assert_eq!(body_json(r).await, ok);
+        let mut enc = sized(500, &ok);
+        enc.headers_mut()
+            .insert("content-encoding", HeaderValue::from_static("gzip"));
+        let r = stamp_dataplane_response(enc, proto, "rid-5").await;
+        assert_eq!(rid(&r), Some("rid-5"));
+        assert_eq!(body_json(r).await, ok);
+
+        // Bodies over 64 KiB or of unknown size are passed through unread, byte for byte.
+        let big = json!({ "error": { "message": "x".repeat(70_000) } });
+        let big_bytes = serde_json::to_vec(&big).unwrap();
+        let r = stamp_dataplane_response(sized(500, &big), proto, "rid-6").await;
+        assert_eq!(rid(&r), Some("rid-6"));
+        assert_eq!(
+            r.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from(big_bytes)
+        );
+        let streamed = Body::from_stream(stream::iter([Ok::<_, Infallible>(Bytes::from(
+            r#"{"error":{"message":"streamed"}}"#,
+        ))]));
+        let r = stamp_dataplane_response(json_resp(500, streamed, None), proto, "rid-7").await;
+        assert_eq!(rid(&r), Some("rid-7"));
+        assert_eq!(
+            body_json(r).await,
+            json!({ "error": { "message": "streamed" } })
+        );
+
+        // A response that already carries its own `x-request-id` keeps it.
+        let mut own = sized(500, &ok);
+        own.headers_mut()
+            .insert("x-request-id", HeaderValue::from_static("already-set"));
+        let r = stamp_dataplane_response(own, proto, "rid-13").await;
+        assert_eq!(rid(&r), Some("already-set"));
+
+        // The 64 KiB limit is inclusive: exactly 65_536 bytes is stamped, one more byte is not.
+        let padded = |total: usize| {
+            let base = serde_json::to_vec(&json!({ "error": { "message": "" } })).unwrap();
+            let pad = "x".repeat(total - base.len());
+            json!({ "error": { "message": pad } })
+        };
+        let at_limit = padded(65_536);
+        assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 65_536);
+        let r = stamp_dataplane_response(sized(500, &at_limit), proto, "rid-10").await;
+        assert_eq!(body_json(r).await["error"]["request_id"], "rid-10");
+        let over_limit = padded(65_537);
+        assert_eq!(serde_json::to_vec(&over_limit).unwrap().len(), 65_537);
+        let r = stamp_dataplane_response(sized(500, &over_limit), proto, "rid-11").await;
+        assert_eq!(rid(&r), Some("rid-11"));
+        assert!(body_json(r).await["error"].get("request_id").is_none());
+
+        // Only `application/json` bodies are rewritten, even if the text happens to parse as JSON.
+        let mut text = sized(500, &ok);
+        text.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        let r = stamp_dataplane_response(text, proto, "rid-12").await;
+        assert_eq!(rid(&r), Some("rid-12"));
+        assert_eq!(body_json(r).await, ok);
+
+        // A body that cannot be read must not keep a `Content-Length` it no longer matches.
+        let r = stamp_dataplane_response(
+            json_resp(502, Body::new(FailingBody), Some(16)),
+            proto,
+            "rid-8",
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(rid(&r), Some("rid-8"));
+        assert!(r.headers().get("content-length").is_none());
+
+        // Responses proxied from hosted Node are left untouched.
+        let r = stamp_dataplane_response(mark_node_proxied(sized(500, &ok)), proto, "rid-9").await;
+        assert_eq!(rid(&r), None);
+        assert_eq!(body_json(r).await, ok);
     }
 }

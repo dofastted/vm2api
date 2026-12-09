@@ -2,6 +2,8 @@ import type { VmProxySnap } from '@/types/panel-vm'
 import {
   Activity,
   CheckSquare,
+  Copy,
+  Loader2,
   Globe,
   Network,
   Power,
@@ -18,6 +20,7 @@ import {
   type ProxyBatchAction,
   type ProxyBatchPermissions,
 } from '@/features/proxies/proxy-batch-model'
+import { copyableProxies } from './proxy-batch-copy'
 
 export function ProxyBatchBar({
   visibleProxies,
@@ -28,6 +31,8 @@ export function ProxyBatchBar({
   onClear,
   onTrigger,
   onExit,
+  onCopy,
+  copying = false,
   className,
 }: {
   visibleProxies: readonly VmProxySnap[]
@@ -37,9 +42,12 @@ export function ProxyBatchBar({
   onSelectIds: (ids: string[], mode: 'replace' | 'toggle-all') => void
   onClear: () => void
   onTrigger: (action: ProxyBatchAction) => void
+  onCopy?: () => void
+  copying?: boolean
   onExit: () => void
   className?: string
 }) {
+  const copyCount = copyableProxies(selectedProxies).length
   const visibleIds = visibleProxies.map((p) => p.id || '').filter(Boolean)
   const selectedIdSet = new Set(
     selectedProxies.map((p) => p.id || '').filter(Boolean)
@@ -136,6 +144,26 @@ export function ProxyBatchBar({
       </div>
 
       <div className='ms-auto flex flex-wrap items-center gap-1.5'>
+        {onCopy ? (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='h-7 gap-1 px-2.5 text-xs'
+            disabled={copyCount === 0 || copying}
+            title='复制所选外部代理的完整地址（含账密），每行一条，可直接批量导入；自动跳过本地代理'
+            onClick={onCopy}
+          >
+            {copying ? (
+              <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />
+            ) : (
+              <Copy className='size-3.5' aria-hidden='true' />
+            )}
+            {copying
+              ? '复制中…'
+              : `复制地址${copyCount > 0 ? ` (${copyCount})` : ''}`}
+          </Button>
+        ) : null}
         {perms.probe ? (
           <Button
             type='button'
