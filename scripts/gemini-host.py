@@ -947,7 +947,7 @@ def _sanitize_computer_profile(raw):
         "schema_version": int(raw["schema_version"])
         if type(raw.get("schema_version")) is int and 1 <= raw["schema_version"] <= 16
         else 1,
-        "platform": _clean_profile_text(raw.get("platform"), 32) or "windows",
+        "platform": _clean_profile_text(raw.get("platform"), 32) or "linux",
     }
     seed_id = _clean_profile_text(raw.get("seed_id"), 160)
     if seed_id:
@@ -1466,6 +1466,44 @@ def _atomic_write_bytes(target, data, *, mode=0o644, uid=None, anchor_dir=None, 
         os.close(dir_fd)
 
 
+_JETSKI_INSTALL_UUID_RE = re.compile(
+    r'(?m)^([ \t]*installation_uuid[ \t]*:[ \t]*)"[^"]*"([ \t]*)$'
+)
+
+
+def _align_jetski_state_pbtxt_in_dir_fd(sub_fd, valid_id, uid):
+    existing = ""
+    try:
+        rfd = os.open("jetski_state.pbtxt", _FILE_READ_FLAGS, dir_fd=sub_fd)
+    except FileNotFoundError:
+        rfd = None
+    if rfd is not None:
+        with os.fdopen(rfd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SYSFILE_BYTES:
+                raise OSError(errno.EINVAL, "invalid jetski_state.pbtxt")
+            existing = stream.read(_MAX_SYSFILE_BYTES + 1).decode("utf-8", errors="replace")
+    target_line = f'installation_uuid: "{valid_id}"'
+    if existing:
+        if _JETSKI_INSTALL_UUID_RE.search(existing):
+            updated = _JETSKI_INSTALL_UUID_RE.sub(
+                rf'\1"{valid_id}"\2', existing, count=1
+            )
+        else:
+            sep = "" if existing.endswith("\n") else "\n"
+            updated = f"{existing}{sep}{target_line}\n"
+    else:
+        updated = f"{target_line}\n"
+    if updated != existing:
+        _atomic_write_bytes_in_dir_fd(
+            sub_fd,
+            "jetski_state.pbtxt",
+            updated.encode("utf-8"),
+            mode=0o600,
+            uid=uid,
+        )
+
+
 def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=None):
     valid_id = _valid_installation_id(installation_id)
     if not valid_id:
@@ -1488,6 +1526,8 @@ def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=No
                     _atomic_write_bytes_in_dir_fd(
                         sub_fd, "installation_id", payload, mode=0o600, uid=uid
                     )
+                    if subdir == "antigravity-cli":
+                        _align_jetski_state_pbtxt_in_dir_fd(sub_fd, valid_id, uid)
                 finally:
                     os.close(sub_fd)
         finally:
@@ -3732,9 +3772,6 @@ class Agy:
             "--setenv",
             "SSH_TTY",
             "/dev/tty",
-            "--setenv",
-            "SSH_CONNECTION",
-            "127.0.0.1 12345 127.0.0.1 22",
             "--",
         ]
         if self.profile is not None:
@@ -4881,9 +4918,6 @@ class NativeAgy(Agy):
                 "--bind",
                 str(self.native_dir),
                 "/tmp/craggemini",
-                "--setenv",
-                "SSH_CONNECTION",
-                "127.0.0.1 12345 127.0.0.1 22",
                 "--setenv",
                 "CRAGGEMINI_SESSION_ID",
                 self.attempt,
@@ -10379,6 +10413,85 @@ class Host:
         ):
             pass
 
+    def _read_computer_machine_id(self, env_dir, env):
+        comp_mid = env_dir / "computer" / "system" / "etc" / "machine-id"
+        try:
+            if comp_mid.is_file() and not comp_mid.is_symlink():
+                val = _valid_machine_id(comp_mid.read_text(encoding="ascii", errors="ignore"))
+                if val:
+                    return val
+        except OSError:
+            pass
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict):
+            dev = cp.get("device")
+            if isinstance(dev, dict):
+                val = _valid_machine_id(dev.get("machine_id"))
+                if val:
+                    return val
+        return None
+
+    def _align_computer_machine_id_to_env(self, env_dir, env, env_mid_path):
+        cp = env.get("computer_profile")
+        fp_rev = cp.get("fingerprint_rev", 1) if isinstance(cp, dict) else 1
+        if isinstance(fp_rev, int) and fp_rev >= 2:
+            return
+        try:
+            canonical_mid = _valid_machine_id(
+                env_mid_path.read_text(encoding="ascii", errors="ignore")
+            )
+        except OSError:
+            return
+        if not canonical_mid:
+            return
+        comp_dir = env_dir / "computer"
+        if not comp_dir.is_dir() or comp_dir.is_symlink():
+            return
+        env_fd = None
+        comp_fd = None
+        sys_fd = None
+        etc_fd = None
+        try:
+            env_fd = _open_dir_fd_nofollow(env_dir)
+            comp_fd = os.open("computer", _DIR_OPEN_FLAGS, dir_fd=env_fd)
+            sys_fd = os.open("system", _DIR_OPEN_FLAGS, dir_fd=comp_fd)
+            etc_fd = os.open("etc", _DIR_OPEN_FLAGS, dir_fd=sys_fd)
+            cur_mid = None
+            try:
+                rfd = os.open("machine-id", _FILE_READ_FLAGS, dir_fd=etc_fd)
+                with os.fdopen(rfd, "rb") as stream:
+                    cur_mid = _valid_machine_id(stream.read(128).decode("ascii", errors="ignore"))
+            except FileNotFoundError:
+                cur_mid = None
+            if cur_mid != canonical_mid:
+                _atomic_write_bytes_in_dir_fd(
+                    etc_fd,
+                    "machine-id",
+                    (canonical_mid + "\n").encode("ascii"),
+                    mode=0o644,
+                )
+            try:
+                pfd = os.open("computer-profile.json", _FILE_READ_FLAGS, dir_fd=comp_fd)
+                with os.fdopen(pfd, "rb") as stream:
+                    raw_prof = json.loads(stream.read(_MAX_SYSFILE_BYTES).decode("utf-8"))
+                if isinstance(raw_prof, dict) and isinstance(raw_prof.get("device"), dict):
+                    if raw_prof["device"].get("machine_id") != canonical_mid:
+                        raw_prof["device"]["machine_id"] = canonical_mid
+                        _atomic_write_bytes_in_dir_fd(
+                            comp_fd,
+                            "computer-profile.json",
+                            (json.dumps(raw_prof, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                            mode=0o644,
+                        )
+            except (FileNotFoundError, ValueError):
+                pass
+        except OSError:
+            pass
+        finally:
+            for fd in (etc_fd, sys_fd, comp_fd, env_fd):
+                if fd is not None:
+                    os.close(fd)
+
     def ensure_env_machine_id(self, env):
         env_dir = self.directory / env["id"]
         env_dir.mkdir(mode=0o711, exist_ok=True)
@@ -10388,13 +10501,15 @@ class Host:
             info = target.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 raise Failure(503, "license_invalid")
+            self._align_computer_machine_id_to_env(env_dir, env, target)
             return target
+        initial_mid = self._read_computer_machine_id(env_dir, env) or secrets.token_hex(16)
         staging = env_dir / f".machine-id.{secrets.token_hex(8)}"
         try:
             with os.fdopen(
                 os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w"
             ) as out:
-                out.write(secrets.token_hex(16) + "\n")
+                out.write(initial_mid + "\n")
                 out.flush()
                 os.fsync(out.fileno())
             os.chmod(staging, 0o644)
