@@ -165,7 +165,7 @@ test('docker args always run packaged native Claude Code', () => {
   assert.equal(args.includes('CI=1'), false)
   const cmdStart = args.indexOf('kin-30') + 1
   assert.deepEqual(args.slice(cmdStart, cmdStart + 4), ['sh', '-c', 'ulimit -c 0 2>/dev/null; exec "$@"', '_'])
-  assert.equal(args[cmdStart + 4], '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+  assert.equal(args[cmdStart + 4], '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
   assert.equal(args.includes('--append-system-prompt'), false)
   const usageArgs = buildOfficialCcDockerArgs({
     vmId: 'vm-30',
@@ -193,8 +193,8 @@ test('native bootstrap uses the same packaged CLI on local and cluster slots', (
     assert.equal(
       args[cmdStart + 4],
       vm.node_id
-        ? '/opt/kin-live/crag-v2/claude-code-2.1.321/claude'
-        : '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude',
+        ? '/opt/kin-live/crag-v2/claude-code-2.1.337/claude'
+        : '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude',
     )
     assert.equal(
       args.some((arg) => arg.startsWith('CLAUDE_CODE_VERSION=')),
