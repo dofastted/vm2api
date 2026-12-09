@@ -911,3 +911,122 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('scopeLifecycleDetailForRole: tenant keeps its own slot current lifecycle even when the row has no owner_user_id, never leaks foreign or ownerless history', async () => {
+  const { scopeLifecycleDetailForRole } = await import('../../src/lib/admin/panel-api.mjs')
+  const detail = {
+    credential_lifecycle: { id: 'lc-cur', owner_user_id: null, actor: 'ops-admin', status: 'active' },
+    credential_aggregate: { total_cost: 12 },
+    credential_history: [
+      { id: 'h-mine', owner_user_id: 'u-alice', actor: 'ops-admin' },
+      { id: 'h-null', owner_user_id: null, actor: 'ops-admin' },
+      { id: 'h-blank', owner_user_id: '  ', actor: 'ops-admin' },
+      { id: 'h-bob', owner_user_id: 'u-bob', actor: 'ops-root' },
+    ],
+  }
+  const asAlice = (extra = {}) =>
+    scopeLifecycleDetailForRole(detail, { role: 'user', ownerUserId: 'u-alice', vmOwnerUserId: 'u-alice', ...extra })
+
+  // 本人槽位 + 当前记录 owner 为空：判为本人，actor 被抹掉。
+  const own = asAlice()
+  assert.equal(own.credential_lifecycle.id, 'lc-cur')
+  assert.equal(own.credential_lifecycle.actor, null)
+  // 历史记录只留 owner 明确等于本人的行：空 owner、空白 owner、别人的行都不外泄。
+  assert.deepEqual(
+    own.credential_history.map((r) => ({ id: r.id, actor: r.actor })),
+    [{ id: 'h-mine', actor: null }],
+  )
+  // 租户不保留 credential_aggregate（产品取舍，见 PR 正文）。
+  assert.equal(own.credential_aggregate, null)
+
+  // 槽位属主不是调用者：owner 为空的当前记录不能借槽位身份放行。
+  assert.equal(asAlice({ vmOwnerUserId: 'u-bob' }).credential_lifecycle, null)
+  assert.equal(asAlice({ vmOwnerUserId: null }).credential_lifecycle, null)
+  // 当前记录 owner 明确是别人：即使槽位是本人的也不放行。
+  const foreignCurrent = scopeLifecycleDetailForRole(
+    { ...detail, credential_lifecycle: { id: 'lc-bob', owner_user_id: 'u-bob', actor: 'x' } },
+    { role: 'user', ownerUserId: 'u-alice', vmOwnerUserId: 'u-alice' },
+  )
+  assert.equal(foreignCurrent.credential_lifecycle, null)
+  // 缺失租户 ID：失败即拒绝，哪怕槽位 owner 也为空。
+  for (const missing of [null, undefined, '', '   ']) {
+    const r = scopeLifecycleDetailForRole(detail, { role: 'user', ownerUserId: missing, vmOwnerUserId: missing })
+    assert.equal(r.credential_lifecycle, null)
+    assert.deepEqual(r.credential_history, [])
+    assert.equal(r.credential_aggregate, null)
+  }
+  // 管理侧与空值原样透传。
+  assert.equal(scopeLifecycleDetailForRole(detail, { role: 'admin' }), detail)
+  assert.equal(scopeLifecycleDetailForRole(detail, { role: 'super', ownerUserId: 'u-alice' }), detail)
+  assert.equal(scopeLifecycleDetailForRole(null, { role: 'user', ownerUserId: 'u-alice' }), null)
+})
+
+test('PATCH /api/panel/vms/:id is admin-only and its detail response keeps the full lifecycle; a tenant is refused before buildVmDetail runs', async () => {
+  const os = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vm-patch-detail-'))
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'vms'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpDir, 'vms', 'vm-alice-1.json'),
+      JSON.stringify({
+        id: 'vm-alice-1',
+        name: 'old',
+        platform: 'anthropic',
+        status: 'running',
+        owner_user_id: 'u-alice',
+        claude: { account_tier: 'pro' },
+      }),
+    )
+    let detailCalls = 0
+    const lifecycleTracker = {
+      getActiveLifecycleMapAsync: async () => new Map(),
+      getSlotLifecycleDetailAsync: async () => {
+        detailCalls += 1
+        return {
+          credential_lifecycle: { id: 'lc-cur', owner_user_id: 'u-alice', actor: 'ops-admin' },
+          credential_aggregate: { total_cost: 7 },
+          credential_history: [{ id: 'lc-cur', owner_user_id: 'u-alice', actor: 'ops-admin' }],
+        }
+      },
+    }
+    const patch = async (role, userId) => {
+      const response = {}
+      const handlePanel = createPanelHandler({
+        cfg: { paths: { project: tmpDir, data: tmpDir }, limits: { max_body_bytes: 1024 * 1024 } },
+        routingConfig: {},
+        poolScheduler: { snapshot: () => ({}), nodePenalties: () => null },
+        lifecycleTracker,
+        readBody: async () => ({ name: 'renamed' }),
+        requireAuth(req) {
+          req.panelRole = role
+          req.panelUser = role
+          req.panelUserId = userId
+          if (role === 'admin') req.apiKeyKind = 'master'
+          return true
+        },
+        json(_res, status, payload) {
+          response.status = status
+          response.body = payload
+        },
+      })
+      const req = Readable.from([])
+      req.method = 'PATCH'
+      req.headers = {}
+      await handlePanel(req, { setHeader() {} }, new URL('http://localhost/api/panel/vms/vm-alice-1'))
+      return response
+    }
+
+    const tenant = await patch('user', 'u-alice')
+    assert.equal(tenant.status, 403)
+    assert.equal(detailCalls, 0, 'tenant must be refused before any lifecycle detail is built')
+
+    const admin = await patch('admin', 'u-admin')
+    assert.equal(admin.status, 200)
+    assert.equal(admin.body.data.credential_aggregate?.total_cost, 7)
+    assert.equal(admin.body.data.credential_lifecycle?.actor, 'ops-admin')
+    assert.equal(admin.body.data.credential_history.length, 1)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

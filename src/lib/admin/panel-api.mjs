@@ -64,7 +64,7 @@ import { queryClaudeResetCredits, redeemClaudeResetCredit } from '../oauth/claud
 import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
-import { filterVmsForPanel } from './resource-owner.mjs'
+import { filterVmsForPanel, normalizeOwnerId } from './resource-owner.mjs'
 import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
@@ -1260,7 +1260,11 @@ export async function buildVmDetail({
     prefetchCodexObservabilityAsync(listed, { fresh: bypass }),
     lifecycleTracker ? Promise.resolve(lifecycleTracker.getSlotLifecycleDetailAsync?.(id)).catch(() => null) : null,
   ])
-  const lcDetail = scopeLifecycleDetailForRole(lcDetailRaw, { role, ownerUserId })
+  const lcDetail = scopeLifecycleDetailForRole(lcDetailRaw, {
+    role,
+    ownerUserId,
+    vmOwnerUserId: vm.owner_user_id,
+  })
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
   const liveNodesByKey = new Map()
   if (Array.isArray(liveSnap?.nodes)) {
@@ -3154,16 +3158,24 @@ function autoStopForRole(autoStop, role) {
   return rest
 }
 
-export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null } = {}) {
+export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null, vmOwnerUserId = null } = {}) {
   if (!detail || role !== 'user') return detail
-  const owner = ownerUserId == null ? '' : String(ownerUserId).trim()
-  const own = (row) => Boolean(row) && owner !== '' && String(row.owner_user_id ?? '').trim() === owner
+  const owner = normalizeOwnerId(ownerUserId)
+  const slotIsMine = owner !== null && normalizeOwnerId(vmOwnerUserId) === owner
+  // 当前记录：owner_user_id 缺失的历史行，以槽位自身属主为准（调用者拥有该槽位才算本人）。
+  const ownCurrent = (row) => {
+    if (!row || owner === null) return false
+    const rowOwner = normalizeOwnerId(row.owner_user_id)
+    return rowOwner === null ? slotIsMine : rowOwner === owner
+  }
+  // 历史记录：只留 owner_user_id 明确等于本人的行，owner 为空的历史行不外泄。
+  const ownHistory = (row) => Boolean(row) && owner !== null && normalizeOwnerId(row.owner_user_id) === owner
   const strip = (row) => (row ? { ...row, actor: null } : row)
   return {
     ...detail,
-    credential_lifecycle: own(detail.credential_lifecycle) ? strip(detail.credential_lifecycle) : null,
+    credential_lifecycle: ownCurrent(detail.credential_lifecycle) ? strip(detail.credential_lifecycle) : null,
     credential_aggregate: null,
-    credential_history: (detail.credential_history || []).filter(own).map(strip),
+    credential_history: (detail.credential_history || []).filter(ownHistory).map(strip),
   }
 }
 
