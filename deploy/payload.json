@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.10-worker-cc337",
-  "crag_release": "payload-2026.12.10-crag-6.0.10",
+  "crag_release": "payload-2026.12.10-crag-6.0.11",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.10-crag-v2",
-      "size": 824512,
-      "sha256": "b5094f34c1282eac64f03321d07d7c3396c806b3fe526a6667f5f8307b994b31"
+      "asset": "crag-v2-amd64-v6.0.11-crag-v2",
+      "size": 824496,
+      "sha256": "cdea424398eef1f566c69afee8e57b325fa32bddcd510e6cb611531c2acff922"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.10-crag-v2.payload.enc",
-      "size": 9601004,
-      "sha256": "7559d83d4db54f1cd9809969481a7e6e248d0de1415b77f8090cc5358423b888"
+      "asset": "crag-v2-amd64-v6.0.11-crag-v2.payload.enc",
+      "size": 9600852,
+      "sha256": "3c80b6f5fd61f7137833b6714d07b582159153b6d2cc3695af247cc2a762757a"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.10-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.11-manifest.json",
       "size": 3311,
-      "sha256": "c99ecf63e11bf304c3a6d1a12cf6821b0ba2e95f6e0fc89aca49615c6f56af1b"
+      "sha256": "15eb8c9f0b447a8fdbf4dd477f99bed596d94d3423beeaeef2bc18222ab92ab4"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204016459,
-      "sha256": "2dcad9526b71067e6c00793050e8d56aec856ef5ae8a6cc7a798ca324aef1f2f"
+      "size": 204015329,
+      "sha256": "284d34f806e16417ffcf3abb96de92e1bee51c8c2be4466ba684c97dbbf998ad"
     }
   ]
 }
