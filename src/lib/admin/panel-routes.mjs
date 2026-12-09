@@ -956,8 +956,15 @@ async function teardownSlot(
 ) {
   try {
     return subscription?.teardown ? await subscription.teardown(vm, destroy) : await destroy(false)
-  } catch {
-    return { ok: false, code: 'vm_teardown_unconfirmed', error: 'Could not safely finish VM teardown' }
+  } catch (error) {
+    // Keep the reason: a bare "could not finish" hid a deterministic id problem.
+    const code = typeof error?.code === 'string' && /^[a-z0-9_]{1,64}$/.test(error.code) ? error.code : null
+    console.warn('[vm-teardown]', vm?.id, code || String(error?.message || error).slice(0, 200))
+    return {
+      ok: false,
+      code: 'vm_teardown_unconfirmed',
+      error: code ? `Could not safely finish VM teardown (${code})` : 'Could not safely finish VM teardown',
+    }
   }
 }
 
