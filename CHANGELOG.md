@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.111 — 2026-12-09 · 无状态 v2 包导入 / 导出加固：平台判定、换号清理与失败回滚、权限归一化、前端拒绝误导入（#3629）
+
+- **#3591 的后续加固**（#3629，15 个文件，集中在 `vm-package.mjs`）：
+  - 改前：前后端对缺省 `vm.platform` / `vm.family`、平台别名、两者冲突的判定不一致；`POST /vms/import` 对含顶层 `account` 的 v2 包误取 `body.account` 报 400；严格 `umask 077` 下恢复的指纹与 machine-id 权限过严；`PUT /vms/:id/package` 换号时可能残留旧 `subscriptionType` 与旧身份字段，代理绑定与凭据写入失败缺少整槽回滚；`gemini-host.py` 读取系统文件的字节预算没计入 JSON 键名与转义膨胀；前端把 `vm2api-vm-package` 当 Gemini 账号导入会静默抽出 Refresh Token 并丢弃环境指纹与代理。
+  - 改后：平台与家族冲突统一返回 `409 credential_kind_mismatch`；导入按 `isSub2apiAccountExport` 择优提取；恢复的目录与文件显式归一化 `0755` / `0644`；换号判定更严格，写凭据时比对 `org_uuid` 阻断跨组织继承 `subscriptionType`，同步 `vm.profile_reseed_nonce`，`PUT` 失败回滚 `vm.json`、目录、`machine-id`、代理绑定与相关 flag；`gemini-host.py` 按 JSON 编码字节计费，总响应低于 512 KiB；前端显式拒绝 `vm2api-vm-package` 并提示改走“导入 JSON 包”。
+  - 影响提示：同一个包里 `vm.platform` 与 `vm.family` 冲突时，导入 / 写包现在返回 409 而不是各处自行判断。
+  - 已知缺口：手破 11 项拦下 6 项、存活 5 项（换号的 uuid / org / apikey 互换三条信号没有被分别钉住，用例只在 email 变化时会红；身份根目录 0755、画像文件 0644 的归一化没有用例走到）。
+- **验证**：
+  - 验证树为上一版的验证树再合入 #3629（无冲突，15 个文件）：`node --check` + `biome format` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 112 个文件 0 失败（PG18 + Redis 8）；Web `tsc -b`、`prettier --check` 通过，两个 web 测试文件 20/20；`py_compile` 与两个 Python 对齐脚本通过。
+  - 未验证：真实 `gemini-host.py` UDS 守护进程、真实 Docker / KVM 容器、浏览器手工点击、`ph24`；`uid=0` 宿主下的跨 UID `chown` 回滚。
+
 ## 2.0.110 — 2026-12-09 · 代理仓库去重与 PG18 列类型归一、Codex 运行时记录秘密剥离与批量顺序（#3619, #3620）
 
 - **`ProxiesRepo` 去重与 PG18 列类型归一**（#3619）：
