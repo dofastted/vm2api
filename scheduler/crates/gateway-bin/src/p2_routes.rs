@@ -3211,6 +3211,7 @@ async fn run_pre_dispatch_gate(
         client_ip,
         headers: flatten_headers_lowercase(headers),
         messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
+        is_auto_mode_classifier: false,
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
         Ok(PreDispatchDecision::Allow) => Ok((None, None)),
