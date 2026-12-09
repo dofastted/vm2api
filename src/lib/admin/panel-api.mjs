@@ -1671,6 +1671,7 @@ export async function buildProbeOne({
   slotRegistry = null,
   lifecycleTracker = null,
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1969,6 +1970,7 @@ export async function buildProbeOne({
         routingConfig,
         accountQuota,
         applyVmConcurrency,
+        applyVmRpm,
       })
     } catch {}
   }
@@ -2092,11 +2094,21 @@ export async function buildProbeAll({
   force = true,
   routingConfig = {},
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vms = listVms(cfg.paths.project, routingConfig)
   const items = []
   for (const s of vms) {
-    const one = await buildProbeOne({ cfg, accountQuota, id: s.id, hop, force, routingConfig, applyVmConcurrency })
+    const one = await buildProbeOne({
+      cfg,
+      accountQuota,
+      id: s.id,
+      hop,
+      force,
+      routingConfig,
+      applyVmConcurrency,
+      applyVmRpm,
+    })
     if (one.ok === false || one.status) {
       const err = one.body?.error || one
       items.push({ vm_id: s.id, ok: false, error: err?.message || err?.code || String(err || 'probe_failed') })

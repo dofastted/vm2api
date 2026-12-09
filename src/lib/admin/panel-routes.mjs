@@ -1485,6 +1485,7 @@ export function createPanelHandler(ctx) {
       slotRegistry,
       lifecycleTracker,
       applyVmConcurrency,
+      applyVmRpm,
     })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
@@ -2784,6 +2785,7 @@ export function createPanelHandler(ctx) {
         slotRegistry,
         lifecycleTracker,
         applyVmConcurrency,
+        applyVmRpm,
       })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
@@ -2797,6 +2799,7 @@ export function createPanelHandler(ctx) {
         hop,
         routingConfig: ctx.routingConfig,
         applyVmConcurrency,
+        applyVmRpm,
       })
       return json(res, 200, result)
     }
@@ -6974,6 +6977,7 @@ export function createPanelHandler(ctx) {
           slotRegistry,
           lifecycleTracker,
           applyVmConcurrency,
+          applyVmRpm,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -10558,6 +10562,7 @@ export function createPanelHandler(ctx) {
           force,
           routingConfig: ctx.routingConfig,
           applyVmConcurrency,
+          applyVmRpm,
         })
         return json(res, 200, result)
       }

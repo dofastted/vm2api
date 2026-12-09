@@ -29,6 +29,7 @@ import {
 } from '../core/config.mjs'
 
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { resolveSlotTier } from '../pool/slot-model-gate.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
@@ -206,13 +207,13 @@ export function createRoutingRuntime(ctx) {
     return v
   }
 
+  // Inherited concurrency/RPM follow the tier the scheduler gates on (`resolveSlotTier`), so they cannot drift
+  // from dispatch: an unconfirmed `pro/default` slot keeps Pro limits until a probe confirms Max.
   function vmTierKey(vm) {
-    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
-    if (stored === 'pro' || stored === 'max') return stored
     const acc = ctx.accountQuota.repo.get(vm.claude?.account_uuid || vm.account_uuid || vm.id)
-    const accountTier = accountTierKey(acc)
-    if (accountTier !== 'default') return accountTier
-    return vm.claude?.has_access || vm.has_token ? 'pro' : accountTier
+    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
+    if (!vm.claude?.has_access && !vm.has_token && stored !== 'pro' && stored !== 'max') return accountTierKey(acc)
+    return resolveSlotTier(vm, acc)
   }
 
   function applyRoutingTierConcurrency(tiers, { preserveExisting = false } = {}) {
