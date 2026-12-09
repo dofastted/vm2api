@@ -1,9 +1,11 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { getDb } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
@@ -25,6 +27,7 @@ import { persistOauthToVm } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { clearScheduleHold, setVmSchedulable, setActiveVm } from '../../src/lib/vm/vm-registry.mjs'
 
 let project
+let closeTestDb = null
 
 function seedVmFile(id = 'vm-t1', extra = {}) {
   const dir = path.join(project, 'vms')
@@ -49,17 +52,21 @@ function seedVmFile(id = 'vm-t1', extra = {}) {
   return vm
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmsync-'))
-  openDatabase({ dataDir: path.join(project, 'data') })
+  const opened = await openTestDatabase({ global: true })
+  closeTestDb = opened.close
 })
 
-afterEach(() => {
+afterEach(async () => {
   stopVmWatch()
   setVmWriteHook(null)
   setVmDbSyncPgPool(null)
   resetVmDbSyncState()
-  closeDatabase()
+  if (closeTestDb) {
+    await closeTestDb()
+    closeTestDb = null
+  }
   fs.rmSync(project, { recursive: true, force: true })
   delete process.env.KIN_DB_SECRET
 })
@@ -81,7 +88,7 @@ test('initVmDbSync reconciles existing vm files into DB (credentials included)',
   assert.equal(repo.getActiveVmId(), 'vm-t1')
 })
 
-test('startup reclaims deleted users assigned VMs, including DB-only restored records', () => {
+test('startup reclaims deleted users assigned VMs, including DB-only restored records', async () => {
   process.env.KIN_DB_SECRET = 'reclaim-test-secret'
   const users = new UsersRepo(getDb())
   for (const id of ['deleted-owner', 'live-owner', 'disabled-owner']) {
@@ -100,6 +107,7 @@ test('startup reclaims deleted users assigned VMs, including DB-only restored re
   fs.rmSync(path.join(project, 'vms', 'restored.json'))
 
   const result = initVmDbSync(project, { watch: false })
+  await flushVmDbSyncAsync()
   assert.deepEqual(result.reclaimed_vm_ids.sort(), ['assigned', 'legacy', 'restored'])
   for (const id of result.reclaimed_vm_ids) {
     const vm = JSON.parse(fs.readFileSync(path.join(project, 'vms', `${id}.json`), 'utf8'))
@@ -126,7 +134,7 @@ test('startup reclaims deleted users assigned VMs, including DB-only restored re
   assert.equal(fs.readFileSync(path.join(project, 'vms', 'assigned.json'), 'utf8'), before)
 })
 
-test('startup ownership recovery skips an unreadable slot and continues with valid assignments', (t) => {
+test('startup ownership recovery skips an unreadable slot and continues with valid assignments', async (t) => {
   const users = new UsersRepo(getDb())
   users.insert({ id: 'deleted-owner', username: 'deleted', password_hash: 'unused', role: 'user' })
   users.remove('deleted-owner')
@@ -136,6 +144,7 @@ test('startup ownership recovery skips an unreadable slot and continues with val
   t.mock.method(console, 'warn', (message) => warnings.push(message))
 
   const result = initVmDbSync(project, { watch: false })
+  await flushVmDbSyncAsync()
   assert.deepEqual(result.reclaimed_vm_ids, ['assigned'])
   assert.ok(warnings.some((message) => /ownership recovery skipped broken.json/.test(message)))
   assert.equal(new VmsRepo(getDb()).get('assigned').vm.owner_user_id, null)
@@ -159,10 +168,11 @@ test('write-through hook mirrors persistOauthToVm into DB', () => {
   assert.equal(row.vm.claude.access_token, undefined)
 })
 
-test('vm-registry writes are mirrored (setVmSchedulable)', () => {
+test('vm-registry writes are mirrored (setVmSchedulable)', async () => {
   seedVmFile('vm-t3')
   initVmDbSync(project, { watch: false })
   setVmSchedulable(project, 'vm-t3', false, 'proxy_desynced')
+  await flushVmDbSyncAsync()
   const row = new VmsRepo(getDb()).get('vm-t3')
   assert.equal(row.schedulable, false)
   assert.equal(row.vm.schedule_disabled_reason, 'proxy_desynced')
@@ -233,10 +243,11 @@ test('reconcile prunes pool members whose slot vanished outside the panel', () =
   assert.deepEqual(pools.get(pool.id).vm_ids, ['vm-p7'])
 })
 
-test('removeVmFromDb drops the row', () => {
+test('removeVmFromDb drops the row', async () => {
   seedVmFile('vm-t5')
   initVmDbSync(project, { watch: false })
   assert.equal(removeVmFromDb('vm-t5'), true)
+  await flushVmDbSyncAsync()
   assert.equal(new VmsRepo(getDb()).get('vm-t5'), null)
 })
 
@@ -264,9 +275,12 @@ test('secure round-trip + tamper detection', () => {
   assert.equal(decryptString('plain-value', 's3cret'), 'plain-value')
 })
 
-test('syncVmFile no-ops safely when DB is closed', () => {
+test('syncVmFile no-ops safely when DB is closed', async () => {
   seedVmFile('vm-t7')
-  closeDatabase()
+  if (closeTestDb) {
+    await closeTestDb()
+    closeTestDb = null
+  }
   assert.equal(syncVmFile(path.join(project, 'vms', 'vm-t7.json')), false)
   assert.equal(removeVmFromDb('vm-t7'), false)
   // atomicWriteJson still works without a hook/DB
@@ -454,6 +468,7 @@ test('atomicWriteJson hook passes object to syncVmFile without re-reading disk a
     return origReadFileSync.call(this, p, ...rest)
   })
   atomicWriteJson(targetFile, { id: 'vm-bulk-1', name: 'direct-pass', status: 'running', claude: { has_access: true } })
+  await flushVmDbSyncAsync()
   assert.equal(readTargetCount, 0, 'write-through syncVmFile must skip re-reading vm.json when object is passed')
   assert.equal(new VmsRepo(getDb()).get('vm-bulk-1').name, 'direct-pass')
 
@@ -562,4 +577,21 @@ test('PG mode removeVmFromDb re-queues failed DELETE and succeeds once PG recove
   assert.equal(r5.upserted, 1)
   assert.equal(r5.deleted, 0)
   assert.equal(pgRows.has('vm-del-recreate'), true, 'recreated VM must survive stale failed DELETE')
+})
+
+test('decryptString enforces 3-part enc:v1 format, 12-byte IV, and 16-byte GCM auth tag against truncation', () => {
+  const secret = 'unit-secret-key-gcm'
+  const cipher = encryptString('top-secret-token', secret)
+  assert.equal(decryptString(cipher, secret), 'top-secret-token')
+
+  assert.throws(() => decryptString('enc:v1:onlyone', secret), /invalid encrypted payload format/)
+  assert.throws(() => decryptString('enc:v1:a:b:c:d', secret), /invalid encrypted payload format/)
+
+  const [ivB64, , ctB64] = cipher.slice('enc:v1:'.length).split(':')
+  const shortTagB64 = crypto.randomBytes(4).toString('base64')
+  assert.throws(() => decryptString(`enc:v1:${ivB64}:${shortTagB64}:${ctB64}`, secret), /auth tag length/)
+
+  const shortIvB64 = crypto.randomBytes(8).toString('base64')
+  const validTagB64 = crypto.randomBytes(16).toString('base64')
+  assert.throws(() => decryptString(`enc:v1:${shortIvB64}:${validTagB64}:${ctB64}`, secret), /IV length/)
 })
