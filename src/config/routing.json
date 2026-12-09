@@ -312,7 +312,7 @@
       "timeout_ms": 60000
     },
     "match": {
-      "max_tokens": 48,
+      "max_tokens": 1024,
       "max_prompt_chars": 80,
       "prompts": [
         "hi",

@@ -676,10 +676,14 @@ export function createResponsesWsHandler({
   preDispatch = null,
   schedulerRuntime = null,
   getSchedulerRuntime = null,
+  healthMonitor = null,
+  getHealthMonitor = null,
   poolsRepo = null,
 } = {}) {
   const resolveSchedulerRuntime = () =>
     (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
+  const resolveHealthMonitor = () =>
+    (typeof getHealthMonitor === 'function' ? getHealthMonitor() : healthMonitor) || null
   const wss = new WebSocketServer({ noServer: true, maxPayload: maxBodyBytes })
 
   function handshakeRes(socket) {
@@ -816,107 +820,117 @@ export function createResponsesWsHandler({
           if (activeRt) req._schedulerRuntime = activeRt
           currentReq = req
 
-          // Frame-level pre-dispatch JEV gate: every `response.create` frame
-          // must clear JEV BEFORE handleProtocol/slot admission. Blocked frames
-          // receive a standardized WS error frame while the socket stays alive.
-          const detected = detectInboundPlatform(hopBody?.model)
-          const framePlatform = detected?.ok ? detected.platform : ''
-          const rawBackend = resolveInferenceBackend(req)
-          const frameBackend = rawBackend === 'api' ? 'api' : 'oauth'
-          const frameKeyScope = keyScopeFromRequest(req)
-          const frameOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
-          const frameCandidates =
-            frameBackend === 'api' || !cfg?.paths?.project
-              ? null
-              : projectCandidateAccounts({
-                  projectRoot: cfg.paths.project,
-                  keyScope: frameKeyScope,
-                  ownerScope: frameOwnerScope,
-                  platform: framePlatform,
-                  accountQuota,
-                })
-          const frameChannel =
-            framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic'
-          let frameEffectivePool = req._poolAccess?.effectivePool || null
-          if (!frameEffectivePool && (poolsRepo || isDbOpen())) {
-            try {
-              const access = resolvePoolAccessForKey({
-                key: req.apiKeyRecord || null,
-                apiKeyKind: req.apiKeyKind || null,
-                requestedPoolId: requestedPoolIdFromHeaders(req.headers),
-                model: hopBody?.model || null,
-                poolsRepo,
-                ownerScope: frameOwnerScope,
-              })
-              if (access?.ok) frameEffectivePool = access.effectivePool || null
-            } catch {}
-          }
-          const zeroInject = isPoolZeroInjectMode(frameEffectivePool, routing, {
-            nodeProvider: framePlatform || frameChannel,
-          })
+          const activeHealthMonitor = resolveHealthMonitor()
+          const activeHpCfg = activeHealthMonitor?.getConfig?.()
+          const panelDiagnostics =
+            req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
           const official = isOfficialClaudeCodeTraffic(req.headers, hopBody)
-          const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
-          const preDispatchInput = {
-            req,
-            inbound: hopBody,
-            body: hopBody,
-            headers: req.headers,
-            official,
-            zeroInject,
-            distillRules: cfg?.distill,
-            policy: riskState.policy,
-            settings,
-            repo: riskState.repo,
-            devices: riskState.devices,
-            sessions: riskState.sessions,
-            candidateAccounts: frameCandidates,
-            poolJevProfile:
-              frameEffectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
-            channel: frameChannel,
-            backend: frameBackend,
-            openaiPlatform: framePlatform === 'openai',
+          const healthProbeBypass =
+            activeHpCfg?.cache_default?.enabled === true &&
+            !panelDiagnostics &&
+            activeHealthMonitor?.decide?.(req.headers, hopBody, 'openai.responses', { officialTraffic: official })
+              ?.action === 'cache'
+
+          if (!healthProbeBypass) {
+            // Frame-level pre-dispatch JEV gate: every `response.create` frame
+            // must clear JEV BEFORE handleProtocol/slot admission. Blocked frames
+            // receive a standardized WS error frame while the socket stays alive.
+            const detected = detectInboundPlatform(hopBody?.model)
+            const framePlatform = detected?.ok ? detected.platform : ''
+            const rawBackend = resolveInferenceBackend(req)
+            const frameBackend = rawBackend === 'api' ? 'api' : 'oauth'
+            const frameKeyScope = keyScopeFromRequest(req)
+            const frameOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+            const frameCandidates =
+              frameBackend === 'api' || !cfg?.paths?.project
+                ? null
+                : projectCandidateAccounts({
+                    projectRoot: cfg.paths.project,
+                    keyScope: frameKeyScope,
+                    ownerScope: frameOwnerScope,
+                    platform: framePlatform,
+                    accountQuota,
+                  })
+            const frameChannel =
+              framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic'
+            let frameEffectivePool = req._poolAccess?.effectivePool || null
+            if (!frameEffectivePool && (poolsRepo || isDbOpen())) {
+              try {
+                const access = resolvePoolAccessForKey({
+                  key: req.apiKeyRecord || null,
+                  apiKeyKind: req.apiKeyKind || null,
+                  requestedPoolId: requestedPoolIdFromHeaders(req.headers),
+                  model: hopBody?.model || null,
+                  poolsRepo,
+                  ownerScope: frameOwnerScope,
+                })
+                if (access?.ok) frameEffectivePool = access.effectivePool || null
+              } catch {}
+            }
+            const zeroInject = isPoolZeroInjectMode(frameEffectivePool, routing, {
+              nodeProvider: framePlatform || frameChannel,
+            })
+            const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
+            const preDispatchInput = {
+              req,
+              inbound: hopBody,
+              body: hopBody,
+              headers: req.headers,
+              official,
+              zeroInject,
+              distillRules: cfg?.distill,
+              policy: riskState.policy,
+              settings,
+              repo: riskState.repo,
+              devices: riskState.devices,
+              sessions: riskState.sessions,
+              candidateAccounts: frameCandidates,
+              poolJevProfile:
+                frameEffectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
+              channel: frameChannel,
+              backend: frameBackend,
+              openaiPlatform: framePlatform === 'openai',
+            }
+            let frameDecision = null
+            try {
+              frameDecision =
+                typeof preDispatch === 'function'
+                  ? await preDispatch(preDispatchInput)
+                  : await runUnifiedPreDispatch(preDispatchInput)
+            } catch (error) {
+              console.warn('[responses-ws] pre-dispatch gate error', error?.code || error?.name || 'unknown_error')
+              currentReq = null
+              sendFrame(
+                ws,
+                responsesWsErrorFrame({
+                  status: panelDiagnostics ? 503 : 429,
+                  type: ErrorType.OVERLOADED,
+                  code: 'policy_gate_error',
+                  message: panelDiagnostics ? 'Pre-dispatch policy check failed' : CLIENT_OVERLOAD_429_MESSAGE,
+                  ...(!panelDiagnostics ? { details: { retry_after_sec: 1 } } : {}),
+                }),
+              )
+              continue
+            }
+            if (closed) return
+            if (frameDecision?.action === 'block') {
+              currentReq = null
+              const clientErr = clientBlockErrorOf(frameDecision)
+              sendFrame(
+                ws,
+                responsesWsErrorFrame({
+                  status: clientErr.status,
+                  type: clientErr.type,
+                  code: clientErr.code,
+                  message: clientErr.message,
+                  details: clientErr.details,
+                  requestId: clientErr.requestId,
+                }),
+              )
+              continue
+            }
+            if (frameDecision) req._preDispatchDecision = frameDecision
           }
-          let frameDecision = null
-          try {
-            frameDecision =
-              typeof preDispatch === 'function'
-                ? await preDispatch(preDispatchInput)
-                : await runUnifiedPreDispatch(preDispatchInput)
-          } catch (error) {
-            console.warn('[responses-ws] pre-dispatch gate error', error?.code || error?.name || 'unknown_error')
-            currentReq = null
-            const panelDiagnostics =
-              req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
-            sendFrame(
-              ws,
-              responsesWsErrorFrame({
-                status: panelDiagnostics ? 503 : 429,
-                type: ErrorType.OVERLOADED,
-                code: 'policy_gate_error',
-                message: panelDiagnostics ? 'Pre-dispatch policy check failed' : CLIENT_OVERLOAD_429_MESSAGE,
-                ...(!panelDiagnostics ? { details: { retry_after_sec: 1 } } : {}),
-              }),
-            )
-            continue
-          }
-          if (closed) return
-          if (frameDecision?.action === 'block') {
-            currentReq = null
-            const clientErr = clientBlockErrorOf(frameDecision)
-            sendFrame(
-              ws,
-              responsesWsErrorFrame({
-                status: clientErr.status,
-                type: clientErr.type,
-                code: clientErr.code,
-                message: clientErr.message,
-                details: clientErr.details,
-                requestId: clientErr.requestId,
-              }),
-            )
-            continue
-          }
-          if (frameDecision) req._preDispatchDecision = frameDecision
 
           let hopClientAborted = false
           const res = createProtocolRes()
