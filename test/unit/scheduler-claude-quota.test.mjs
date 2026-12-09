@@ -4,6 +4,7 @@ import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { resolveCredentialScheduleLevel } from '../../src/lib/pool/credential-weight.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { mergeStickyConfig } from '../../src/lib/pool/sticky-router.mjs'
 import {
   VIRTUAL_POOL_IDS,
   buildGeminiModelGroupQuotas,
@@ -346,4 +347,13 @@ test('virtual pools take their session TTL from sticky.session_ttl_seconds, fall
 
   const neither = virtualClaude(build({ enabled: true }))
   assert.equal(neither.session_ttl_seconds, 86_400)
+})
+
+test('mergeStickyConfig prefers sticky.session_ttl_seconds over ttl_seconds and defaults to 24h (#2793)', () => {
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 1_800, ttl_seconds: 86_400 } }).ttl_seconds, 1_800)
+  assert.equal(mergeStickyConfig({ sticky: { ttl_seconds: 5_400 } }).ttl_seconds, 5_400)
+  assert.equal(mergeStickyConfig({ sticky: {} }).ttl_seconds, 86_400)
+  assert.equal(mergeStickyConfig({}).ttl_seconds, 86_400)
+  // 0 / 空值仍落回 24h，行为与旧实现一致。
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 0 } }).ttl_seconds, 86_400)
 })
