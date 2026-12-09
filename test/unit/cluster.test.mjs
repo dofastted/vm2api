@@ -6,6 +6,8 @@ import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
+import fs from 'node:fs'
+import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import ssh2 from 'ssh2'
 import { createAuthHandler } from '../../src/lib/cluster/ssh-auth.mjs'
@@ -28,6 +30,7 @@ import {
 import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 import { createClusterRoutes } from '../../src/lib/cluster/cluster-routes.mjs'
+import { tarBuffer } from '../../src/lib/cluster/tar.mjs'
 import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const { Server, utils } = ssh2
@@ -1058,4 +1061,34 @@ test('inspectExec forwards timeoutMs, openExecTty marks hijacked stream long, an
   const opened = await openExecTty(connect, 'kin-01', { cmd: ['/bin/sh'] })
   opened.stream.destroy()
   assert.deepEqual(callOpts, [null, { long: true }])
+})
+
+test('tarBuffer handles empty-string and UTF-8 string bodies, S_IFREG mode bits, and exact file sizes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tar-test-'))
+  try {
+    const filePath = path.join(tmpDir, 'sample.txt')
+    fs.writeFileSync(filePath, 'hello-ustar')
+    const st = fs.statSync(filePath)
+
+    const archive = await tarBuffer([
+      { name: 'empty.txt', body: '' },
+      { name: 'utf8.txt', body: '你好世界\n' },
+      { name: 'statmode.txt', src: filePath, mode: st.mode },
+    ])
+
+    assert.equal(archive.length, 512 + 1024 + 1024 + 1024)
+
+    const emptySizeOctal = archive.subarray(124, 135).toString('ascii')
+    assert.equal(Number.parseInt(emptySizeOctal, 8), 0)
+
+    const utf8Header = archive.subarray(512, 1024)
+    const utf8Size = Number.parseInt(utf8Header.subarray(124, 135).toString('ascii'), 8)
+    assert.equal(utf8Size, Buffer.byteLength('你好世界\n', 'utf8'))
+    assert.equal(archive.subarray(1024, 1024 + utf8Size).toString('utf8'), '你好世界\n')
+
+    const statHeader = archive.subarray(1536, 2048)
+    assert.equal(statHeader.subarray(108, 116).toString('ascii'), '0000000\0')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })
