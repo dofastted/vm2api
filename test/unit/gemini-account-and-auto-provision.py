@@ -1597,10 +1597,12 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
     assert st2 == 0 and "proxy_url" in d2.get("_transport_error", "")
     assert curl_called == []
 
-    # 2. Both post_form_json and get_json inject Antigravity native UA (never default curl/x.y) and socks5h://
+    # 2. Both post_form_json and get_json inject Go-http-client/1.1 UA + --http1.1 (never fake vscode/1.X.X) and socks5h://
     seen_curl_configs = []
+    seen_curl_cmds = []
 
     def fake_curl_run(cmd, *, input=None, **_kwargs):
+        seen_curl_cmds.append(list(cmd))
         seen_curl_configs.append(input.decode("utf-8"))
         return SimpleNamespace(returncode=0, stdout=b'{"ok":true}\n200', stderr=b"")
 
@@ -1616,8 +1618,10 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
             "Authorization: Bearer ya29.test",
         )
     assert st_post == 200 and st_get == 200
+    assert account_mod.NATIVE_OAUTH_USER_AGENT == "Go-http-client/1.1"
     assert len(seen_curl_configs) == 2
-    for cfg in seen_curl_configs:
+    for cmd, cfg in zip(seen_curl_cmds, seen_curl_configs):
+        assert "--http1.1" in cmd, f"expected --http1.1 in curl cmd: {cmd}"
         assert 'proxy = "socks5h://198.51.100.10:1080"' in cfg
         assert f"User-Agent: {account_mod.NATIVE_OAUTH_USER_AGENT}" in cfg
 

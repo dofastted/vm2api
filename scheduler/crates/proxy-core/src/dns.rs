@@ -847,12 +847,25 @@ struct DomainTableInner {
     by_ip: HashMap<IpAddr, DomainSlot>,
 }
 
+/// Outcome of looking up an observed `IP -> hostname` mapping for `domain_forward`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DomainRewrite {
+    Literal(String),
+    Unique(String),
+    Ambiguous {
+        dest: String,
+        ip: IpAddr,
+        port: u16,
+        candidates: Vec<CompactString>,
+    },
+}
+
 /// Per-exit bounded LRU observed DNS `IP -> hostname` table for `domain_forward`.
 ///
-/// Lifts Go's shared-mode ban by living strictly inside each `ExitState`, while
-/// preserving the fail-closed invariant: if more than one distinct fresh `qname`
-/// maps to the same IP, `rewrite()` returns `Err(ProxyError::AmbiguousDomain)`
-/// instead of guessing a CDN name or falling back to the bare IP literal.
+/// Lifts Go's shared-mode ban by living strictly inside each `ExitState`.
+/// Unique mappings rewrite directly; shared/ambiguous IPs return all observed
+/// candidate hostnames so the TCP path can disambiguate via TLS SNI / HTTP Host
+/// or fall back cleanly to the literal IP instead of failing closed with RST.
 pub struct DomainTable {
     inner: Mutex<DomainTableInner>,
 }
@@ -958,17 +971,17 @@ impl DomainTable {
         }
     }
 
-    /// Rewrite `ip:port` to `hostname:port` when uniquely associated within this exit.
+    /// Resolve `ip:port` against this exit's observed DNS associations.
     /// Lazily prunes only the matched `ip` slot (O(1) hot path; full-table prune runs only on capacity).
-    /// - 0 names -> keep original `dest`
-    /// - 1 name -> `hostname:port`
-    /// - >=2 distinct fresh names -> **fail-closed** `Err(ProxyError::AmbiguousDomain)`
-    pub fn rewrite(&self, dest: &str, now_ms: u64) -> Result<String, ProxyError> {
+    /// - 0 names or non-IP -> `DomainRewrite::Literal(dest)`
+    /// - 1 name -> `DomainRewrite::Unique(hostname:port)`
+    /// - >=2 distinct fresh names -> `DomainRewrite::Ambiguous { candidates, .. }`
+    pub fn resolve(&self, dest: &str, now_ms: u64) -> DomainRewrite {
         let Ok((host, port)) = crate::config::split_host_port(dest) else {
-            return Ok(dest.to_owned());
+            return DomainRewrite::Literal(dest.to_owned());
         };
         let Ok(ip) = host.parse::<IpAddr>() else {
-            return Ok(dest.to_owned());
+            return DomainRewrite::Literal(dest.to_owned());
         };
         let ip = crate::config::unmap_ip(ip);
 
@@ -977,22 +990,36 @@ impl DomainTable {
         let tick = inner.tick;
 
         let Some(slot) = inner.by_ip.get_mut(&ip) else {
-            return Ok(dest.to_owned());
+            return DomainRewrite::Literal(dest.to_owned());
         };
         slot.names.retain(|_, exp| *exp > now_ms);
         if slot.names.is_empty() {
             inner.by_ip.remove(&ip);
-            return Ok(dest.to_owned());
+            return DomainRewrite::Literal(dest.to_owned());
         }
         slot.last_used_tick = tick;
         match slot.names.len() {
-            0 => Ok(dest.to_owned()),
+            0 => DomainRewrite::Literal(dest.to_owned()),
             1 => {
                 let name = slot.names.keys().next().expect("len == 1");
-                Ok(crate::config::format_host_port(name, port))
+                DomainRewrite::Unique(crate::config::format_host_port(name, port))
             }
-            _ => Err(ProxyError::AmbiguousDomain {
+            _ => DomainRewrite::Ambiguous {
                 dest: dest.to_owned(),
+                ip,
+                port,
+                candidates: slot.names.keys().cloned().collect(),
+            },
+        }
+    }
+
+    /// Rewrite `ip:port` to `hostname:port` when uniquely associated within this exit.
+    /// Returns `Err(ProxyError::AmbiguousDomain)` when >=2 distinct fresh names map to the IP.
+    pub fn rewrite(&self, dest: &str, now_ms: u64) -> Result<String, ProxyError> {
+        match self.resolve(dest, now_ms) {
+            DomainRewrite::Literal(d) | DomainRewrite::Unique(d) => Ok(d),
+            DomainRewrite::Ambiguous { dest, ip, .. } => Err(ProxyError::AmbiguousDomain {
+                dest,
                 ip: ip.to_string(),
             }),
         }

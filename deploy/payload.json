@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.09-worker-hardening",
+  "release": "payload-2026.12.10-worker-egress-rst",
   "crag_release": "payload-2026.12.08-crag-6.0.7",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -83,8 +83,8 @@
     {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 6262968,
-      "sha256": "622394564d7518e78fe87f23935648477ede4335c699166d0e96fd713a86db66"
+      "size": 6291640,
+      "sha256": "c9198d38766ee2af21e6c98e7728607c0f5641b4f12e6c9b2cfc83f5f2941adf"
     },
     {
       "path": "bin/kin-slot-gate",

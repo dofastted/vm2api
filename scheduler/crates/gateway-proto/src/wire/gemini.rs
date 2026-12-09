@@ -169,11 +169,11 @@ fn is_mock_thought_signature(sig: &str) -> bool {
 /// (matching Node `src/lib/protocol/gemini-convert.mjs::NAME_LEAD`).
 pub const GEMINI_WIRE_TOOL_NAME_LEAD: &str = "_x_";
 
-/// Maximum wire tool name length for CRAGGemini ACP (`55` bytes leaves room for the 9-byte
-/// `mcp_crag_` prefix so `mcp_crag_<wire>` fits inside `agy`'s 64-byte `ValidateToolName` ceiling).
-/// Matches Node `src/lib/protocol/gemini-convert.mjs::MAX_WIRE_TOOL_NAME_LEN` and CRAGGemini
-/// `src/schema.rs::MAX_MCP_TOOL_SAFE_NAME_LEN`.
-pub const MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN: usize = 55;
+/// Maximum wire tool name length for CRAGGemini ACP (`46` bytes leaves room for the 9-byte
+/// `mcp_crag_` prefix -> 55B AND even a defensive 18-byte `mcp_crag_<8hex>_` collision prefix -> 64B,
+/// staying strictly inside `agy`'s 64-byte `ValidateToolName` ceiling).
+/// Matches CRAGGemini `src/schema.rs::MAX_MCP_TOOL_SAFE_NAME_LEN`.
+pub const MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN: usize = 46;
 
 /// Maximum wire tool name length for direct Gemini API (`64` bytes).
 pub const MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN: usize = 64;
@@ -197,7 +197,7 @@ pub fn is_synthetic_auto_call_id(call_id: &str) -> bool {
 /// (`^[A-Za-z_][A-Za-z0-9_-]{0,max_len-1}$`), matching Node
 /// `src/lib/protocol/gemini-convert.mjs::makeWireToolName`.
 ///
-/// Names exceeding `max_len` (55B for CRAGGemini, 64B for direct Gemini) are truncated with an
+/// Names exceeding `max_len` (46B for CRAGGemini, 64B for direct Gemini) are truncated with an
 /// 8-hex SHA-256 suffix (`<prefix>_<sha256_8>`) so long tool names sharing a common prefix never
 /// collide and can be losslessly round-tripped via `AttemptIdMap`.
 pub fn make_gemini_wire_tool_name(
@@ -275,20 +275,35 @@ pub fn make_gemini_wire_tool_name(
 }
 
 /// Strip CRAGGemini MCP prefixes (`mcp__craggemini__`, `mcp_craggemini_`, `mcp__crag__`,
-/// `mcp_crag_`) and Gemini namespace prefixes (`default_api:`, `default_api.`) without prematurely
-/// stripping `_x_` (so `AttemptIdMap` can restore `_x_*` wire names first).
+/// `mcp_crag_`, and defensive `mcp_crag_<8hex>_`) and Gemini namespace prefixes (`default_api:`,
+/// `default_api.`) without prematurely stripping `_x_` (so `AttemptIdMap` can restore `_x_*` wire
+/// names first).
 pub fn strip_gemini_tool_transport_prefixes(raw: &str) -> &str {
     let mut s = raw.trim();
-    for prefix in [
-        "mcp__craggemini__",
-        "mcp_craggemini_",
-        "mcp__crag__",
-        "mcp_crag_",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            if !rest.is_empty() {
+    if let Some(rest) = s.strip_prefix("mcp__craggemini__") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp_craggemini_") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp__crag__") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp_crag_") {
+        if !rest.is_empty() {
+            let bytes = rest.as_bytes();
+            if bytes.len() > 9
+                && bytes[8] == b'_'
+                && bytes[..8]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                s = &rest[9..];
+            } else {
                 s = rest;
-                break;
             }
         }
     }
@@ -3118,5 +3133,23 @@ mod tests {
         assert!(s.contains("\"groundingMetadata\""));
         assert!(s.contains("\"webSearchQueries\""));
         assert!(s.contains("\"finishReason\":\"STOP\""));
+    }
+
+    #[test]
+    fn crag_wire_tool_name_budget_is_46_and_strips_collision_prefix() {
+        assert_eq!(MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, 46);
+        let long_name = "mcp_custom_very_long_tool_name_that_exceeds_forty_six_bytes_easily";
+        let wire = make_gemini_wire_tool_name(long_name, MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, None);
+        assert_eq!(wire.len(), 46);
+        assert!(9 + wire.len() <= 64);
+        assert!(18 + wire.len() <= 64);
+        assert_eq!(
+            strip_gemini_tool_transport_prefixes("mcp_crag_deadbeef_read_file"),
+            "read_file"
+        );
+        assert_eq!(
+            strip_gemini_tool_transport_prefixes("mcp_crag_read_file"),
+            "read_file"
+        );
     }
 }
