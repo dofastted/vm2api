@@ -22,7 +22,9 @@ import {
   publishKvmCragSubscription,
   publishLocalKvmCragLicense,
 } from '../../src/lib/vm/kvm-crag-subscription.mjs'
+import { publishKvmCragLicense } from '../../src/lib/vm/kvm-crag-license.mjs'
 import { ensureSlotAgentToken } from '../../src/lib/vm/kvm-slot-agent-client.mjs'
+import { createRemoteKvmAgentRpc } from '../../src/lib/vm/remote-kvm-agent.mjs'
 import {
   issueHostEntitlement,
   issueSlotPermit,
@@ -676,3 +678,84 @@ linuxTest(
     assert.deepEqual(coldOps, ['status', 'block:host', 'publish:license', 'publish:host'])
   },
 )
+
+linuxTest(
+  'remote crag-debian13 KVM publishes through the node agent relay, not the upstream stdin bundle',
+  async (t) => {
+    const { root, vm: local, rights } = createFixture(t)
+    const vm = { ...local, node_id: 'node-remote' }
+    const ops = []
+    const agentClient = {
+      status: async () => {
+        ops.push('status')
+        return { ok: true, result: { tmpfs_ok: true, machine_id: vm.fingerprint.guest_machine_id } }
+      },
+      blockSubscription: async (p) => {
+        ops.push(`block:${p.scope}`)
+        return { ok: true, result: {} }
+      },
+      publishSubscription: async (p) => {
+        ops.push(`publish:${p.scope}:${p.files.map((f) => f.rel).join(',')}`)
+        return { ok: true, result: {} }
+      },
+      clearSubscription: async (p) => {
+        ops.push(`clear:${p.scope}`)
+        return { ok: true, result: {} }
+      },
+    }
+    const run = () => assert.fail('remote crag-debian13 must not exec the upstream kin-crag-license bundle')
+    assert.equal(await publishKvmCragLicense(root, vm, { agentClient, run }), true)
+    assert.deepEqual(ops, [
+      'status',
+      'block:host',
+      'publish:license:device.json,registration.code',
+      'publish:host:host_id,entitlement.code',
+    ])
+    assert.equal(await publishKvmCragLicense(root, vm, { agentClient, run }), true)
+    assert.equal(ops.length, 4, 'unchanged grants are not re-sent')
+    rights({ revision: 2 })
+    assert.equal(await publishKvmCragLicense(root, vm, { agentClient, run }), true)
+    assert.equal(ops.length, 8, 'a renewed entitlement is re-sent')
+    const wrongGuest = {
+      ...agentClient,
+      status: async () => ({ ok: true, result: { tmpfs_ok: true, machine_id: '0'.repeat(31) + '1' } }),
+    }
+    await assert.rejects(publishKvmCragLicense(root, vm, { agentClient: wrongGuest, run, force: true }))
+  },
+)
+
+test('remote KVM agent relay keeps the token on the node and returns the reply with the request id', async () => {
+  const calls = []
+  const run = (bin, argv, options, callback) => {
+    calls.push({ bin, argv, options })
+    let input = ''
+    return {
+      stdin: {
+        on() {},
+        end(value) {
+          input = value
+          const request = JSON.parse(input)
+          assert.equal(Object.hasOwn(request, 'token'), false)
+          callback(null, JSON.stringify({ id: request.id, ok: true, result: { op: request.op } }))
+        },
+      },
+    }
+  }
+  const rpc = createRemoteKvmAgentRpc(
+    { id: 'cf-remote', node_id: 'node-x', runtime: { type: 'kvm' } },
+    { run, dockerEnv: () => ({}) },
+  )
+  const reply = await rpc({ op: 'status', params: {}, id: 'req-1', timeoutMs: 2000 })
+  assert.deepEqual(reply, { id: 'req-1', ok: true, result: { op: 'status' } })
+  assert.deepEqual(calls[0].argv.slice(0, 6), ['exec', '-i', '-u', '0', 'kin-cf-remote', 'python3'])
+  assert.match(calls[0].argv.at(-1), /\.agent-token/)
+  const failed = await createRemoteKvmAgentRpc(
+    { id: 'cf-remote', node_id: 'node-x', runtime: { type: 'kvm' } },
+    {
+      dockerEnv: () => ({}),
+      run: (_b, _a, _o, cb) => ({ stdin: { on() {}, end: () => cb(Object.assign(new Error('x'), { code: 3 })) } }),
+    },
+  )({ op: 'status', id: 'req-2' })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.error, 'agent_timeout')
+})
