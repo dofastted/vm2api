@@ -498,7 +498,7 @@ export function PoolPane({
                 )}s`
               : ''
           }${resetPriority ? ' · 临近重置优先' : ''}`}
-          desc='Anthropic / Claude 账号池默认选号策略（OpenAI 未单独覆盖时一并沿用）'
+          desc='全局账号池默认选号策略（Claude / OpenAI / Gemini 未单独覆盖时一并沿用）'
           pending={pendingCards ? !!pendingCards.strategy : pending}
           disabled={saving}
           buttonRef={(node) => {
@@ -976,7 +976,7 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
                   value={draftAccountCap}
                   min={1}
                   max={3}

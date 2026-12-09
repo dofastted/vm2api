@@ -283,7 +283,8 @@ test('Rust takeover config & telemetry: Gemini model_group_quotas propagation/re
   assert.equal(codexPool.unbound_idle_first_window_seconds, 0)
   assert.equal(geminiPool.intra_tier_strategy, 'cache_first')
   assert.equal(geminiPool.queue_wait_ms, 90_000)
-  assert.equal(geminiPool.unbound_idle_first_window_seconds, 0)
+  // Since #3729 the virtual Gemini pool inherits the global idle-first window (300 here) instead of a hard-coded 0.
+  assert.equal(geminiPool.unbound_idle_first_window_seconds, 300)
 
   const claudeNode = snap.nodes.find((n) => n.node_key === 'claude_vm:vm-reset-1')
   const codexNode = snap.nodes.find((n) => n.node_key === 'codex_vm:vm-codex-1')
