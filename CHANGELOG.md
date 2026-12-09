@@ -1,6 +1,21 @@
 # Changelog
 
 
+## 2.0.133 — 2026-12-09 · 槽位盘点按审查意见重写：真只读、与服务端同一套数据库配置、逐表隔离（#3711、#3754）
+
+- **槽位盘点重写**（#3711，作者 panjinhe，直接合入作者提交）：这是 v2.0.129 里 #3728（接管 #3711 的第一版）的后续。
+  - **更正 v2.0.129 的说明**：当时写“只报告不修改”，但第一版读 Gemini 清单走的是 `GET /api/panel/gemini`，缓存未命中时它会触发席位对账（`reconcileEnvironmentSeats`），并非严格只读；这是我没有核实就写进说明的（Codex 评审的 P1 是对的）。本版改读 Gemini 宿主自己的 `list` 操作，不再经面板接口。
+  - 数据库配置与服务端一致（`resolveDbDriver` / `resolvePgConfig`），不再回落到 SQLite；整个读取在一个 `BEGIN READ ONLY` 事务里（语句超时 30 秒、锁超时 2 秒、结束 `ROLLBACK`），每张表各用一个 SAVEPOINT：一张表读失败只让它自己记为 `null`，依赖它的检查在 `coverage` 里标成 skipped，不会把“读不到”当成“没有”；Gemini 清单读不到时记为“未知”而不是零。
+  - Docker 只发 `GET /containers/json?all=1` 与 `GET /images/json`；槽类型、凭据、运行时、死因改用共享函数；`api_endpoint` 等非槽节点不再被误报为孤儿；过期的 sticky 行在 SQL 里按毫秒时间戳过滤（`BIGINT` 在 pg 里是字符串，原先的过期判断永远不成立，会把所有过期行报成 D1）；G1 不再把建新槽要用的系统基础镜像报成无引用。
+  - `GET /api/panel/lifecycle/reconcile?run=1` 在子进程里后台运行、立刻返回 202、同一时刻只跑一份，不再通过公网地址回调自己；结果落盘 `<data>/slot-inventory/last.json`（蓝绿两边与重启后读到同一份）。仅 admin 可访问。
+  - **影响提示**：`?run=1` 是一个带副作用的 GET（拉起一个只读子进程），没有 CSRF 保护，最坏后果是被诱导多跑一次只读盘点；控制面唯一的写入是上面那个报告文件。
+- **验证**：
+  - 验证树为 `origin/dev`（v2.0.132 的发版提交）合入 #3711：`slot-inventory.test.mjs` 23/23（含“每条盘点查询都在真实 PG18 schema 上跑通”）、`sticky-router.test.mjs` 54/54（dev 基线 4/54）；`npm run test:ci` 核心集 295/295；除该测试文件外没有其它测试或前端代码引用盘点模块。
+  - 手破 16 项，15 项被拦下，存活 1 项：子进程 5 分钟超时是否设置没有用例（假 `exec` 不检查选项），不是安全门，未补。
+  - 未验证：真实多节点集群套接字、真实 Gemini 宿主 `list`（用例里是假宿主；“宿主 `list` 无副作用”只读了面板侧调用方式，没读 Python 宿主实现）、`ph24`、Node 22 容器复跑。
+- **测试修复**（#3754，我）：`test/unit/sticky-router.test.mjs` 是 SQLite 移除之前写的，`StickyRouter` / `ProxyPool` 现在必须拿到已打开的 PG 库，dev 上 54 例里 50 例因缺库失败（4/54）；每个用例改为通过共享夹具 `test/lib/pg-test-db.mjs` 打开独立 schema，用例本身未改，基线 4/54 → 54/54。无生产代码改动。该文件不在 `test:ci` 核心集里，所以此前一直红着没被发现。
+
+
 ## 2.0.132 — 2026-12-09 · 控制面性能：重启后复用 CRAG 包成员摘要、面板按环境增量重投影、owner 快照（#3740、#3750）
 
 - **持久化 CRAG 包成员摘要缓存**（#3740，接管外部作者 panjinhe 的 #3734；作者实现原样保留，我只补测试）：

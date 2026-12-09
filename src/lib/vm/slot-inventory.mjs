@@ -3,29 +3,32 @@
  *
  * `buildInventory(snapshot)` is a pure function: it takes everything a collector
  * read (slot files, DB rows, docker listings, Gemini environments, CRAG intent
- * files) and returns orphans and dead slots. It never touches the filesystem,
- * the database, docker or the network, so the same checks back the CLI
+ * files, egress residue) and returns orphans and dead slots. It never touches the
+ * filesystem, the database, docker or the network, so the same checks back the CLI
  * (`scripts/slot-inventory.mjs`) and the panel endpoint.
+ *
+ * Anything the collector could not read is `null` in the snapshot, and every check
+ * that depends on it is reported as skipped instead of turning the gap into orphans.
  *
  * Check ids: A* proxies/egress, B* runtime/files,
  * C* CRAG, D* scheduler/pool state, E* DB mirror, F* slot health, G* images.
  */
+import { hasCredentialPresence } from '../oauth/oauth-credentials.mjs'
+import { deathLifecycleStatusOf } from './dead-slot-reaper.mjs'
+import { parseBoundVmIds } from './proxy-pool.mjs'
+import { isHostRuntime, usesHostCodexRuntime } from './runtime-kind.mjs'
+import { normalizeVmKind } from './vm-kind.mjs'
 
-export const INVENTORY_VERSION = 1
-
-/** Terminal death reasons, mirrored from dead-slot-reaper TERMINAL_DEATH_REASONS. */
-export const TERMINAL_REASONS = Object.freeze({
-  anthropic: new Set(['oauth_revoked', 'oauth_invalid_grant', 'organization_disabled', 'oauth_no_refresh']),
-  openai: new Set(['oauth_revoked', 'organization_disabled']),
-  gemini: new Set(['reauth_required', 'account_suspended', 'account_tos_disabled', 'permanent_ban']),
-})
+export const INVENTORY_VERSION = 2
 
 /** Account-level evidence (design §3.2): everything else terminal is token-level. */
-const ACCOUNT_LEVEL = new Set(['organization_disabled', 'account_suspended', 'account_tos_disabled', 'permanent_ban'])
+/** Scheduler node types that name a slot; others (api_endpoint, …) live in their own registries. */
+const VM_NODE_TYPES = new Set(['claude_vm', 'codex_vm'])
 
 export const CHECKS = Object.freeze({
   A1: '代理绑定指向不存在的槽',
   A2: '本机 egress 容器的代理已无人绑定',
+  A2_full: '已删代理留下的 egress 网络 / 运行目录 / iptables / 网桥',
   A3: '未绑定、会被自动分配的代理（出口 IP 可能曾被占用）',
   B1: '容器没有对应的槽记录',
   B2: '槽记录在，运行容器不在（且不是已停机）',
@@ -43,57 +46,27 @@ export const CHECKS = Object.freeze({
 
 /** Checks that need in-process state the read-only inventory cannot see. */
 export const NOT_COVERED = Object.freeze({
-  A2_full: 'iptables / bridge / 运行目录残留：另跑 `node scripts/egress-maintenance.mjs verify`',
   B4: 'force 删槽留在节点上的残留要等退役流水线记录 deferred_remote 后才能单独列出（现在归入 B1）',
   C2: 'watchdog / kernelFaults 只在控制面进程内存里，需要进程内接口',
   E2: 'Rust 调度器没有列节点的接口（engine.rs 只增不删），等 forget-node 接口',
   F4: 'Gemini 换代理清封要看事件流，盘点只列当前状态',
-  H1: '归档目录还没有',
 })
-
-/** Names under vms/ that are not slots (vm-file RESERVED_VM_IDS + the shared codex run dir). */
-const RESERVED_NAMES = new Set(['active', 'create', 'create-options', 'import', 'package', 'run'])
 
 const HOUR = 3600_000
 const DAY = 24 * HOUR
 
 const str = (v) => (v == null ? '' : String(v))
+const truthy = (v) => v === true || v === 1 || v === '1' || v === 't'
 const ms = (v) => {
   if (v == null || v === '') return null
   if (typeof v === 'number') return v > 1e12 ? v : v * 1000
+  if (/^\d+$/.test(v)) return ms(Number(v)) // BIGINT columns come back from pg as strings
   const t = Date.parse(v)
   return Number.isFinite(t) ? t : null
 }
 
-/** docker's human size ("1.59GB", "512MB") → bytes; null when unparseable. */
-export function parseSize(v) {
-  const m = /^([\d.]+)\s*([kmgt]?b)$/i.exec(str(v).trim())
-  if (!m) return null
-  const mult = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12 }[m[2].toLowerCase()]
-  return Math.round(Number(m[1]) * mult)
-}
-
-/** `proxies.bound_vm_id` is a single id or a JSON array of ids. */
-export function parseBoundIds(raw) {
-  if (raw == null) return []
-  if (Array.isArray(raw)) return raw.map(str).filter(Boolean)
-  const s = String(raw).trim()
-  if (!s) return []
-  if (s.startsWith('[')) {
-    try {
-      const arr = JSON.parse(s)
-      return Array.isArray(arr) ? arr.map(str).filter(Boolean) : []
-    } catch {
-      return []
-    }
-  }
-  return [s]
-}
-
 export function vmProvider(vm) {
-  const kind = str(vm?.kind || vm?.platform || vm?.provider).toLowerCase()
-  if (kind === 'codex' || kind === 'openai' || vm?.codex) return 'openai'
-  return 'anthropic'
+  return normalizeVmKind(vm).platform
 }
 
 function vmEmail(vm) {
@@ -101,14 +74,12 @@ function vmEmail(vm) {
 }
 
 function vmHasCredential(vm) {
-  const c = vm?.claude || vm?.codex || {}
-  return Boolean(c.has_access || c.has_refresh || vm?.has_token || vm?.has_refresh)
+  return hasCredentialPresence(vm?.claude || {}) || hasCredentialPresence(vm?.codex || {}) || Boolean(vm?.has_token)
 }
 
-/** Runtimes with no docker container of their own (host codex, macOS native). */
+/** Host Codex and host runtimes run no container of their own. */
 function hasContainer(vm) {
-  const type = str(vm?.runtime?.type || vm?.runtime_type).toLowerCase()
-  return !['host', 'native', 'macos', 'host-codex'].includes(type)
+  return !isHostRuntime(vm) && !usesHostCodexRuntime(vm)
 }
 
 function isStoppedOnPurpose(vm) {
@@ -116,6 +87,16 @@ function isStoppedOnPurpose(vm) {
   return (
     ['stopped', 'disabled'].includes(status) || vm?.runtime?.stopped === true || vm?.auto_stop?.state === 'completed'
   )
+}
+
+/** One classification for Claude, Codex and Gemini (design §3.1). */
+function deathClass(provider, reason, { autoStopped = false, since = null, now, extra = null } = {}) {
+  const ended = reason ? deathLifecycleStatusOf(provider, reason) : null
+  if (ended) return ended === 'banned' ? 'dead_account' : 'dead_token'
+  if (autoStopped) return 'auto_stopped'
+  if (extra) return extra
+  if (reason && since != null && now - since > DAY) return 'unknown_unschedulable_24h'
+  return null
 }
 
 function slotSummary(vm, extra = {}) {
@@ -131,6 +112,9 @@ function slotSummary(vm, extra = {}) {
   }
 }
 
+/** Docker lists images by full id, containers by name, short id or full id: compare on the bare hex. */
+const imageKey = (v) => str(v).replace(/^sha256:/, '')
+
 /**
  * @param {object} s snapshot (see scripts/slot-inventory.mjs collectSnapshot)
  * @param {{ now?: number }} [opts]
@@ -142,25 +126,32 @@ export function buildInventory(s, { now = Date.now() } = {}) {
   const mark = (check, value) => {
     if (!(check in coverage)) coverage[check] = value
   }
+  const skip = (checks, why) => checks.forEach((c) => mark(c, `skipped: ${why}`))
 
   const vms = Array.isArray(s.vms) ? s.vms : []
   const vmById = new Map(vms.map((v) => [v.id, v]))
   const geminiEnvs = Array.isArray(s.gemini?.environments) ? s.gemini.environments : null
   const geminiIds = new Set((geminiEnvs || []).map((e) => e.id))
-  const known = (id) => vmById.has(id) || geminiIds.has(id)
-  const has = (key) => s[key] !== undefined && s[key] !== null
-  const skip = (checks, why) => checks.forEach((c) => mark(c, `skipped: ${why}`))
+  /** true / false, or null when the id is Gemini-shaped and the Gemini list was not read. */
+  const known = (id, provider = null) => {
+    if (vmById.has(id) || geminiIds.has(id)) return true
+    const gemini = provider === 'gemini' || str(id).startsWith('gemini')
+    return gemini && geminiEnvs === null ? null : false
+  }
+  const db = s.db || null
+  const table = (name) => (db && Array.isArray(db[name]) ? db[name] : null)
+  const proxies = table('proxies')
 
-  // ---- A1 / A3 / F3 proxies
+  // ---- A1 / A3 proxies
   const boundBy = new Map() // proxy id -> vm ids
-  if (has('proxies')) {
+  if (proxies) {
     mark('A1', 'ok')
     mark('A3', 'ok')
-    for (const p of s.proxies) {
+    for (const p of proxies) {
       if (p.deleted_at) continue
-      const ids = parseBoundIds(p.bound_vm_id)
+      const ids = parseBoundVmIds(p.bound_vm_id)
       boundBy.set(p.id, ids)
-      const missing = ids.filter((id) => !known(id) && !(geminiEnvs === null && id.startsWith('gemini-')))
+      const missing = ids.filter((id) => known(id) === false)
       if (missing.length) {
         add('A1', p.id, {
           missing_vm_ids: missing,
@@ -169,8 +160,7 @@ export function buildInventory(s, { now = Date.now() } = {}) {
           exit_ip: p.geo_ip || null,
         })
       }
-      const enabled = p.enabled === true || p.enabled === 1 || p.enabled === '1'
-      if (!ids.length && enabled && str(p.status) !== 'dead' && !p.retired_for) {
+      if (!ids.length && truthy(p.enabled) && str(p.status) !== 'dead' && !p.retired_for) {
         add('A3', p.id, {
           owner_user_id: p.owner_user_id || null,
           platform_pool: !p.owner_user_id,
@@ -180,15 +170,25 @@ export function buildInventory(s, { now = Date.now() } = {}) {
         })
       }
     }
-  } else skip(['A1', 'A3'], 'no proxies')
+  } else skip(['A1', 'A3'], 'proxies not read')
+
+  // ---- A2_full egress residue of deleted proxies (egress-residue scanResidue)
+  if (s.egressResidue) {
+    const r = s.egressResidue
+    mark('A2_full', r.unavailable?.length ? `partial: unreadable ${r.unavailable.join(',')}` : 'ok')
+    for (const it of r.items || [])
+      add('A2_full', it.name || it.key || null, { kind: it.kind, reason: it.reason || null })
+  } else skip(['A2_full'], 'egress residue not scanned')
 
   // ---- containers: B1 / B2 / A2 / F3 / G1
   const hosts = Array.isArray(s.hosts) ? s.hosts : null
   if (hosts) {
     mark('B1', 'ok')
     mark('B2', 'ok')
-    mark('A2', 'ok')
     mark('F3', 'ok')
+    mark('G1', 'ok')
+    if (proxies) mark('A2', 'ok')
+    else skip(['A2'], 'proxies not read')
     const slotContainers = new Map() // vm id -> [{host, name, state}]
     for (const h of hosts) {
       if (h.error) {
@@ -202,16 +202,17 @@ export function buildInventory(s, { now = Date.now() } = {}) {
         if (vmId) {
           if (!slotContainers.has(vmId)) slotContainers.set(vmId, [])
           slotContainers.get(vmId).push({ host: h.id, name: c.name, state: c.state })
-          if (!known(vmId))
+          if (known(vmId) === false)
             add('B1', vmId, { host: h.id, container: c.name, state: c.state, role: 'slot', image: c.image })
         } else if (egressVm) {
-          if (!known(egressVm)) add('B1', egressVm, { host: h.id, container: c.name, state: c.state, role: 'egress' })
+          if (known(egressVm) === false)
+            add('B1', egressVm, { host: h.id, container: c.name, state: c.state, role: 'egress' })
           else {
             const vm = vmById.get(egressVm)
             if (vm && isStoppedOnPurpose(vm) && str(c.state) === 'running')
               add('F3', egressVm, { host: h.id, container: c.name })
           }
-        } else if (egressProxy && has('proxies')) {
+        } else if (egressProxy && proxies) {
           const ids = boundBy.get(egressProxy)
           if (ids === undefined)
             add('A2', egressProxy, { host: h.id, container: c.name, state: c.state, reason: '代理行不存在' })
@@ -233,32 +234,31 @@ export function buildInventory(s, { now = Date.now() } = {}) {
       const found = (slotContainers.get(vm.id) || []).filter((c) => c.host === host)
       if (!found.length) add('B2', vm.id, slotSummary(vm, { expected_host: host }))
     }
-    // G1 images: only kin images no container on that host references.
-    mark('G1', 'ok')
+    // G1 images: kin images no container on that host uses, other than the base images new slots build from.
+    const baseImages = new Set(s.baseImages || [])
     for (const h of hosts) {
       if (h.error || !Array.isArray(h.images)) continue
-      const used = new Set((h.containers || []).flatMap((c) => [c.image, c.image_id]).filter(Boolean))
+      const used = new Set((h.containers || []).flatMap((c) => [c.image, imageKey(c.image_id)]).filter(Boolean))
       for (const img of h.images) {
-        const ref = img.repository && img.tag ? `${img.repository}:${img.tag}` : null
-        if (!/kin|vm2api|crag/i.test(str(img.repository))) continue
-        if (used.has(img.id) || (ref && used.has(ref))) continue
+        const tags = img.tags || []
+        if (!tags.some((t) => /kin|vm2api|crag/i.test(t))) continue
+        if (used.has(imageKey(img.id)) || tags.some((t) => used.has(t) || baseImages.has(t))) continue
         add('G1', img.id, {
           host: h.id,
-          kind: /\/vm2api[:@]|\/vm2api$/.test(str(img.repository)) ? 'control_plane' : 'slot',
-          ref,
-          size: img.size || null,
-          bytes: parseSize(img.size),
+          kind: tags.some((t) => /\/vm2api:/.test(t)) ? 'control_plane' : 'slot',
+          ref: tags[0] || null,
+          bytes: img.bytes ?? null,
           created: img.created || null,
         })
       }
     }
   } else skip(['A2', 'B1', 'B2', 'F3', 'G1'], 'no docker listing')
 
-  // ---- B3 slot dirs vs records
+  // ---- B3 slot dirs vs records (the collector already drops reserved names)
   if (Array.isArray(s.vmDirs)) {
     mark('B3', 'ok')
     const dirs = new Set(s.vmDirs)
-    for (const d of dirs) if (!vmById.has(d) && !RESERVED_NAMES.has(d)) add('B3', d, { kind: 'dir_without_record' })
+    for (const d of dirs) if (!vmById.has(d)) add('B3', d, { kind: 'dir_without_record' })
     for (const vm of vms) if (!dirs.has(vm.id)) add('B3', vm.id, { kind: 'record_without_dir', ...slotSummary(vm) })
     for (const c of s.chatFiles || []) if (!vmById.has(c)) add('B3', c, { kind: 'chat_without_record' })
   } else skip(['B3'], 'no vm dir listing')
@@ -278,85 +278,105 @@ export function buildInventory(s, { now = Date.now() } = {}) {
       if (st.redeem_intent) add('C1', null, { scope, kind: 'redeem_intent', blocks_host: true })
       if (st.sync_pending) add('C1', null, { scope, kind: 'sync_pending', blocks_host: true })
       for (const d of st.deferred_releases || [])
-        add('C1', d.vm_id || null, { scope, kind: 'deferred_release', slot_exists: known(d.vm_id), entry: d })
+        add('C1', d.vm_id || null, {
+          scope,
+          kind: 'deferred_release',
+          slot_exists: known(d.vm_id, scope === 'gemini' ? 'gemini' : null),
+          entry: d,
+        })
     }
   } else skip(['C1'], 'no crag files')
 
-  // ---- D1 / D2 scheduler + pool state
-  if (s.db) {
-    mark('D1', 'ok')
-    mark('D2', 'ok')
-    mark('E1', 'ok')
-    const d = s.db
-    const nodeKnown = (type, id) =>
-      type === 'gemini_env' ? geminiEnvs === null || geminiIds.has(id) || geminiIds.has(`gemini-${id}`) : vmById.has(id)
-    const tally = new Map()
-    const bump = (table, id, extra) => {
-      const key = `${table}:${id}`
-      if (!tally.has(key)) tally.set(key, { table, id, rows: 0, ...extra })
-      tally.get(key).rows++
+  // ---- D1 / D2 / E1 scheduler + pool state + DB mirror
+  if (db) {
+    const unread = (names) => names.filter((n) => table(n) === null)
+    /** Slot-typed node ids are checked; Gemini only when its list was read; other types are not slots. */
+    const nodeKnown = (type, id) => {
+      if (VM_NODE_TYPES.has(type)) return vmById.has(id)
+      if (type === 'gemini_env') return geminiEnvs === null || geminiIds.has(id) || geminiIds.has(`gemini-${id}`)
+      return true
     }
-    for (const r of d.vm_pool_members || [])
-      if (!vmById.has(r.vm_id)) bump('vm_pool_members', r.vm_id, { pool_id: r.pool_id })
-    for (const r of d.scheduler_pool_members || [])
-      if (!nodeKnown(r.node_type, r.node_id))
-        bump('scheduler_pool_members', r.node_id, { node_type: r.node_type, pool_id: r.pool_id })
-    for (const r of d.scheduler_node_penalties || [])
-      if (!nodeKnown(r.node_type, r.node_id)) bump('scheduler_node_penalties', r.node_id, { node_type: r.node_type })
-    for (const r of d.scheduler_sticky_bindings || [])
-      if (!nodeKnown(r.node_type, r.node_id)) bump('scheduler_sticky_bindings', r.node_id, { node_type: r.node_type })
-    for (const r of d.sticky_sessions || []) if (r.vm_id && !vmById.has(r.vm_id)) bump('sticky_sessions', r.vm_id)
-    for (const r of d.accounts || [])
-      if (r.vm_id && !known(r.vm_id)) bump('accounts', r.vm_id, { last_used_at: r.last_used_at || null })
-    for (const r of d.account_runtime || []) if (r.vm_id && !known(r.vm_id)) bump('account_runtime', r.vm_id)
-    for (const r of d.slot_identities || []) {
-      const active = r.active === true || r.active === 1 || r.active === '1'
-      const raw = r.raw_id || r.slot_id
-      if (active && !known(raw) && !known(r.slot_id) && !known(str(r.slot_id).replace(/^gemini:/, '')))
-        bump('slot_identities(active)', raw, { provider: r.provider, slot_code: r.slot_code })
+    const node = (r, extra) => !nodeKnown(r.node_type, r.node_id) && [r.node_id, { node_type: r.node_type, ...extra }]
+    /** table → row → [slot id, extra, label] when the row points at a slot that is gone. Expired sticky rows are filtered in SQL. */
+    const d1Rules = {
+      vm_pool_members: (r) => !vmById.has(r.vm_id) && [r.vm_id, { pool_id: r.pool_id }],
+      scheduler_pool_members: (r) => node(r, { pool_id: r.pool_id }),
+      scheduler_node_penalties: (r) => node(r),
+      scheduler_sticky_bindings: (r) => node(r),
+      sticky_sessions: (r) => r.vm_id && !vmById.has(r.vm_id) && [r.vm_id],
+      accounts: (r) => r.vm_id && known(r.vm_id) === false && [r.vm_id, { last_used_at: r.last_used_at || null }],
+      account_runtime: (r) => r.vm_id && known(r.vm_id) === false && [r.vm_id],
+      slot_identities: (r) => {
+        if (!truthy(r.active)) return null
+        const raw = r.raw_id || r.slot_id
+        const provider = str(r.provider) === 'gemini' ? 'gemini' : null
+        const states = [raw, r.slot_id, str(r.slot_id).replace(/^gemini:/, '')].map((id) => known(id, provider))
+        if (states.includes(true) || states.includes(null)) return null
+        return [raw, { provider: r.provider, slot_code: r.slot_code }, 'slot_identities(active)']
+      },
+    }
+    const d1Tables = Object.keys(d1Rules)
+    const d1Missing = unread(d1Tables)
+    mark('D1', d1Missing.length ? `partial: unread ${d1Missing.join(',')}` : 'ok')
+    const tally = new Map()
+    for (const [tbl, rule] of Object.entries(d1Rules)) {
+      for (const r of table(tbl) || []) {
+        const hit = rule(r)
+        if (!hit) continue
+        const [id, extra, label = tbl] = hit
+        const key = `${label}:${id}`
+        if (!tally.has(key)) tally.set(key, { table: label, id, rows: 0, ...extra })
+        tally.get(key).rows++
+      }
     }
     for (const t of tally.values()) add('D1', t.id, t)
 
-    const memberCount = new Map()
-    // Only members that still exist count: a pool holding nothing but orphans is empty.
-    for (const r of d.vm_pool_members || [])
-      if (vmById.has(r.vm_id)) memberCount.set(r.pool_id, (memberCount.get(r.pool_id) || 0) + 1)
-    for (const r of d.scheduler_pool_members || [])
-      if (nodeKnown(r.node_type, r.node_id)) memberCount.set(r.pool_id, (memberCount.get(r.pool_id) || 0) + 1)
-    const anyMember = new Set([...(d.vm_pool_members || []), ...(d.scheduler_pool_members || [])].map((r) => r.pool_id))
-    const pools = new Map()
-    for (const p of [...(d.vm_pools || []), ...(d.scheduler_pools || [])]) pools.set(p.id, p)
-    const boundPools = new Set((d.api_key_pool_bindings || []).map((b) => b.pool_id))
-    for (const p of pools.values()) {
-      const n = memberCount.get(p.id) || 0
-      const enabled = !(p.enabled === false || p.enabled === 0 || p.enabled === '0')
-      if (!n || !enabled)
-        add('D2', p.id, {
-          name: p.name || null,
-          members: n,
-          orphan_members: anyMember.has(p.id) && !n,
-          enabled,
-          api_key_bound: boundPools.has(p.id),
-        })
+    const d2Missing = unread(['vm_pools', 'scheduler_pools', 'vm_pool_members', 'scheduler_pool_members'])
+    if (d2Missing.length) skip(['D2'], `unread ${d2Missing.join(',')}`)
+    else {
+      mark('D2', 'ok')
+      const memberCount = new Map()
+      // Only members that still exist count: a pool holding nothing but orphans is empty.
+      for (const r of table('vm_pool_members'))
+        if (vmById.has(r.vm_id)) memberCount.set(r.pool_id, (memberCount.get(r.pool_id) || 0) + 1)
+      for (const r of table('scheduler_pool_members'))
+        if (nodeKnown(r.node_type, r.node_id)) memberCount.set(r.pool_id, (memberCount.get(r.pool_id) || 0) + 1)
+      const anyMember = new Set([...table('vm_pool_members'), ...table('scheduler_pool_members')].map((r) => r.pool_id))
+      const pools = new Map([...table('vm_pools'), ...table('scheduler_pools')].map((p) => [p.id, p]))
+      const boundPools = new Set((table('api_key_pool_bindings') || []).map((b) => b.pool_id))
+      for (const p of pools.values()) {
+        const n = memberCount.get(p.id) || 0
+        const enabled = !(p.enabled === false || p.enabled === 0 || p.enabled === '0')
+        if (!n || !enabled)
+          add('D2', p.id, {
+            name: p.name || null,
+            members: n,
+            orphan_members: anyMember.has(p.id) && !n,
+            enabled,
+            api_key_bound: boundPools.has(p.id),
+          })
+      }
+      for (const poolId of anyMember)
+        if (!pools.has(poolId)) add('D2', poolId, { members: memberCount.get(poolId) || 0, kind: 'pool_missing' })
     }
-    for (const poolId of anyMember)
-      if (!pools.has(poolId)) add('D2', poolId, { members: memberCount.get(poolId) || 0, kind: 'pool_missing' })
 
-    // E1 DB mirror vs files
-    const dbIds = new Set((d.vms || []).map((r) => r.id))
-    for (const r of d.vms || [])
-      if (!vmById.has(r.id))
-        add('E1', r.id, {
-          kind: 'db_row_without_file',
-          status: r.status || null,
-          email: r.email || null,
-          risk: '重启 reconcile 会把它复活',
-        })
-    for (const vm of vms) if (!dbIds.has(vm.id)) add('E1', vm.id, { kind: 'file_without_db_row' })
+    if (table('vms')) {
+      mark('E1', 'ok')
+      const dbIds = new Set(table('vms').map((r) => r.id))
+      for (const r of table('vms'))
+        if (!vmById.has(r.id))
+          add('E1', r.id, {
+            kind: 'db_row_without_file',
+            status: r.status || null,
+            email: r.email || null,
+            risk: '重启 reconcile 会把它复活',
+          })
+      for (const vm of vms) if (!dbIds.has(vm.id)) add('E1', vm.id, { kind: 'file_without_db_row' })
+    } else skip(['E1'], 'vms not read')
   } else skip(['D1', 'D2', 'E1'], 'no db')
 
   // ---- D3 tags / test schedule / active pointer
-  {
+  if (db && db.settings) {
     mark('D3', 'ok')
     for (const key of Object.keys(s.supplierTags || {})) {
       const m = /^(vm|gemini):(.+)$/.exec(key)
@@ -372,94 +392,81 @@ export function buildInventory(s, { now = Date.now() } = {}) {
       if (geminiEnvs !== null && !geminiIds.has(id) && pref && Object.keys(pref).length)
         add('D3', id, { kind: 'gemini_slot_prefs' })
     }
-  }
+  } else skip(['D3'], 'settings not read')
 
-  // ---- F1 / F2 slot health (Claude / Codex)
+  // ---- F1 / F2 slot health
   const dead = []
   mark('F1', 'ok')
   mark('F2', 'ok')
-  const lastUsed = new Map((s.db?.accounts || []).filter((a) => a.vm_id).map((a) => [a.vm_id, a.last_used_at || null]))
-  const pools = new Map()
-  for (const r of s.db?.vm_pool_members || []) {
-    if (!pools.has(r.vm_id)) pools.set(r.vm_id, [])
-    pools.get(r.vm_id).push(r.pool_id)
+  const lastUsed = new Map(
+    (table('accounts') || []).filter((a) => a.vm_id).map((a) => [a.vm_id, a.last_used_at || null]),
+  )
+  const poolsOf = new Map()
+  for (const r of table('vm_pool_members') || []) {
+    if (!poolsOf.has(r.vm_id)) poolsOf.set(r.vm_id, [])
+    poolsOf.get(r.vm_id).push(r.pool_id)
   }
-  for (const vm of vms) {
-    const provider = vmProvider(vm)
-    const created = ms(vm.created_at)
-    const age = created == null ? null : now - created
-    const reason = str(vm.unschedulable?.reason) || null
-    const since = ms(vm.unschedulable?.at) ?? ms(vm.auto_stop?.detected_at) ?? null
-    const base = slotSummary(vm, {
-      provider,
-      pools: pools.get(vm.id) || [],
+  // Claude/Codex slots and Gemini environments go through one classification.
+  const health = vms.map((vm) => ({
+    base: slotSummary(vm, {
+      provider: vmProvider(vm),
+      pools: poolsOf.get(vm.id) || [],
       proxy_id: vm.proxy?.id || vm.proxy_id || null,
       last_used_at: lastUsed.get(vm.id) || null,
       supplier: s.supplierTags?.[`vm:${vm.id}`] || null,
+    }),
+    vm,
+    reason: str(vm.unschedulable?.reason) || null,
+    since: ms(vm.unschedulable?.at) ?? ms(vm.auto_stop?.detected_at),
+    autoStopped: vm.auto_stop?.state === 'completed',
+    extra: {
+      refresh_error: str(vm.claude?.refresh_error || vm.refresh_error) || null,
+      auto_stop: vm.auto_stop?.state || null,
+      schedule_off: vm.schedule_off === true,
+    },
+  }))
+  if (!geminiEnvs) mark('F2_gemini', 'skipped: gemini environments not read')
+  for (const e of geminiEnvs || []) {
+    const pref = s.gemini?.prefs?.[e.id] || {}
+    const accountState = str(e.account?.state) || null
+    health.push({
+      base: {
+        ...slotSummary(e, { provider: 'gemini', proxy_id: e.proxy_id || null }),
+        // The host list nests these; same fallbacks as the panel's Gemini view.
+        email: e.email || e.account?.email || e.account?.principal_email || null,
+        slot_code: pref.slot_code || e.slot_code || null,
+      },
+      reason: str(pref.unschedulable?.reason || e.unschedulable_reason || e.unschedulable?.reason) || null,
+      since: ms(pref.unschedulable?.at) ?? ms(e.updated_at),
+      autoStopped: (e.auto_stop || pref.auto_stop)?.state === 'completed',
+      other: str(e.status) === 'disabled' && accountState === 'error' ? 'disabled_account_error' : null,
+      extra: { supplier: s.supplierTags?.[`gemini:${e.id}`] || null, account_state: accountState },
     })
-    if (!vmHasCredential(vm) && age != null && age > 2 * HOUR) {
-      add('F1', vm.id, { ...base, kind: 'no_credential', age_hours: Math.round(age / HOUR) })
+  }
+  for (const h of health) {
+    const { base, vm, reason, since } = h
+    const created = vm ? ms(vm.created_at) : null
+    const stale = created != null && now - created > 2 * HOUR
+    if (vm && stale && !vmHasCredential(vm)) {
+      add('F1', vm.id, { ...base, kind: 'no_credential', age_hours: Math.round((now - created) / HOUR) })
       continue
     }
-    if (!vm.proxy?.id && !vm.proxy_id && age != null && age > 2 * HOUR && provider === 'anthropic') {
-      add('F1', vm.id, { ...base, kind: 'no_proxy', age_hours: Math.round(age / HOUR) })
+    if (vm && stale && base.provider === 'anthropic' && !base.proxy_id) {
+      add('F1', vm.id, { ...base, kind: 'no_proxy', age_hours: Math.round((now - created) / HOUR) })
     }
-    const terminal = reason && TERMINAL_REASONS[provider]?.has(reason)
-    const refreshErr = str(vm.claude?.refresh_error || vm.refresh_error)
-    let cls = null
-    if (terminal) cls = ACCOUNT_LEVEL.has(reason) ? 'dead_account' : 'dead_token'
-    else if (vm.auto_stop?.state === 'completed') cls = 'auto_stopped'
-    else if (reason && since != null && now - since > DAY) cls = 'unknown_unschedulable_24h'
+    const cls = deathClass(base.provider, reason, { autoStopped: h.autoStopped, since, now, extra: h.other })
     if (!cls) continue
     const entry = {
       ...base,
+      ...h.extra,
       class: cls,
       reason,
-      refresh_error: refreshErr || null,
       since: since ? new Date(since).toISOString() : null,
       days: since ? Math.round(((now - since) / DAY) * 10) / 10 : null,
-      auto_stop: vm.auto_stop?.state || null,
-      schedule_off: vm.schedule_off === true,
     }
     dead.push(entry)
-    add('F2', vm.id, entry)
+    add('F2', base.id, entry)
   }
-
-  // ---- F2 Gemini
-  if (geminiEnvs) {
-    for (const e of geminiEnvs) {
-      const pref = s.gemini?.prefs?.[e.id] || {}
-      const reason = str(pref.unschedulable?.reason || e.unschedulable_reason || e.unschedulable?.reason) || null
-      const accountState = str(e.account?.state)
-      const terminal = reason && TERMINAL_REASONS.gemini.has(reason)
-      let cls = null
-      if (terminal) cls = ACCOUNT_LEVEL.has(reason) ? 'dead_account' : 'dead_token'
-      else if ((e.auto_stop || pref.auto_stop)?.state === 'completed') cls = 'auto_stopped'
-      else if (str(e.status) === 'disabled' && accountState === 'error') cls = 'disabled_account_error'
-      if (!cls) continue
-      const since = ms(pref.unschedulable?.at) ?? ms(e.updated_at)
-      const entry = {
-        id: e.id,
-        provider: 'gemini',
-        slot_code: e.slot_code || null,
-        email: e.email || null,
-        status: e.status || null,
-        owner_user_id: e.owner_user_id || null,
-        supplier: e.supplier_name || e.supplier_id || null,
-        proxy_id: e.proxy_id || null,
-        class: cls,
-        reason,
-        account_state: accountState || null,
-        unavailable_reasons: e.unavailable_reasons || [],
-        since: since ? new Date(since).toISOString() : null,
-        days: since ? Math.round(((now - since) / DAY) * 10) / 10 : null,
-        last_inference: e.last_inference || null,
-        requests: e.usage?.requests ?? null,
-      }
-      dead.push(entry)
-      add('F2', e.id, entry)
-    }
-  } else mark('F2_gemini', 'skipped: no gemini environments')
 
   const summary = {}
   for (const it of items) summary[it.check] = (summary[it.check] || 0) + 1
@@ -474,7 +481,7 @@ export function buildInventory(s, { now = Date.now() } = {}) {
     totals: {
       vms: vms.length,
       gemini_environments: geminiEnvs ? geminiEnvs.length : null,
-      proxies: has('proxies') ? s.proxies.length : null,
+      proxies: proxies ? proxies.length : null,
       hosts: hosts
         ? hosts.map((h) => ({ id: h.id, containers: h.containers?.length ?? null, error: h.error || null }))
         : null,
