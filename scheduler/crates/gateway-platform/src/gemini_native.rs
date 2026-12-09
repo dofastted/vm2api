@@ -920,7 +920,7 @@ fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
             let inner = s[open_paren + 1..s.len() - 1].trim().to_ascii_lowercase();
             if matches!(
                 inner.as_str(),
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "auto"
             ) {
                 implied_effort = Some(inner);
                 s = s[..open_paren].trim();
@@ -1602,7 +1602,7 @@ fn normalize_gemini3_level(raw: &str, is_flash: bool) -> &'static str {
         }
         "low" => "low",
         "medium" => "medium",
-        "xhigh" | "max" | "high" | "auto" => "high",
+        "xhigh" | "max" | "ultra" | "high" | "auto" => "high",
         _ => "high",
     }
 }
@@ -1614,7 +1614,7 @@ fn effort_to_gemini25_budget(raw: &str) -> u32 {
         "low" => 4_096,
         "medium" => 8_192,
         "high" | "auto" => 16_384,
-        "xhigh" | "max" => 24_576,
+        "xhigh" | "max" | "ultra" => 24_576,
         _ => 8_192,
     }
 }
@@ -2814,6 +2814,26 @@ mod tests {
                 .get("tools")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn builder_maps_ultra_model_suffix_to_supported_gemini_fields() {
+        for (model, expected) in [
+            ("gemini-3-pro(ultra)", json!({"thinkingLevel": "high"})),
+            ("gemini-2.5-pro(ultra)", json!({"thinkingBudget": 24576})),
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Gemini, model, true));
+            req.items.push(FlatItem::user_text(0, "hello"));
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+            let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+            let config = out.payload.generation_config.unwrap();
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&config["thinkingConfig"][key], value, "{model}");
+            }
+        }
     }
 
     #[test]

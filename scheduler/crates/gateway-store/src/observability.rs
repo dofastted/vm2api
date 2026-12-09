@@ -2008,6 +2008,11 @@ pub fn format_live_recent_from_usage_log(
     insert_opt(&mut m, "speed", row.speed.as_deref());
     insert_opt(&mut m, "long_context", row.long_context);
     insert_opt(&mut m, "reasoning_effort", row.reasoning_effort.as_deref());
+    insert_opt(
+        &mut m,
+        "actual_reasoning_effort",
+        row.actual_reasoning_effort.as_deref(),
+    );
     insert_opt(&mut m, "status", row.status);
     insert_opt(&mut m, "upstream_status", row.upstream_status);
     insert_opt(
@@ -2497,6 +2502,8 @@ mod tests {
             jev_state: Some("x".repeat(5_000)),
             ..UsageLogRow::default()
         };
+        row.reasoning_effort = Some("ultra".to_string());
+        row.actual_reasoning_effort = Some("xhigh".to_string());
         row.session_id = Some("sess-live-1".to_string());
         row.user_id = Some("user-live-1".to_string());
         row.ip_address = Some("203.0.113.9".to_string());
@@ -2506,6 +2513,8 @@ mod tests {
         assert_eq!(recent.completed_at_ms, 1_796_612_400_000);
 
         let parsed: Value = serde_json::from_str(&recent.payload_json).unwrap();
+        assert_eq!(parsed["reasoning_effort"], "ultra");
+        assert_eq!(parsed["actual_reasoning_effort"], "xhigh");
         assert_eq!(parsed["in_flight"], false);
         assert_eq!(parsed["ttft_ms"], 110);
         assert_eq!(parsed["session_key"], "sess-live-1");

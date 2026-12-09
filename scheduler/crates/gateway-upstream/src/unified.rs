@@ -5225,7 +5225,7 @@ impl FailoverRunner {
                     };
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
-                let attempt_reasoning_effort = attempt_meta.reasoning_effort;
+                let attempt_reasoning_effort = attempt_meta.actual_reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 inflight_guard.update_phase(|m| {
@@ -5577,7 +5577,7 @@ impl FailoverRunner {
                             scheduler_session_id: session_id_for_log(
                                 effective_pre_session_id.as_deref(),
                             ),
-                            reasoning_effort: attempt_reasoning_effort.clone(),
+                            actual_reasoning_effort: attempt_reasoning_effort.clone(),
                             inbound_device_id: session_id_for_log(effective_device_id.as_deref()),
                             ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                             user_agent,
@@ -5857,7 +5857,7 @@ impl FailoverRunner {
                                         inbound_device_id: effective_device_id
                                             .as_ref()
                                             .map(|s| s.to_string()),
-                                        reasoning_effort: attempt_reasoning_effort.clone(),
+                                        actual_reasoning_effort: attempt_reasoning_effort.clone(),
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_idx as i32,
                                         attempt_no: total_hops as i32,
@@ -6047,7 +6047,7 @@ impl FailoverRunner {
                                     inbound_device_id: effective_device_id
                                         .as_ref()
                                         .map(|s| s.to_string()),
-                                    reasoning_effort: attempt_reasoning_effort.clone(),
+                                    actual_reasoning_effort: attempt_reasoning_effort.clone(),
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_idx as i32,
                                     attempt_no: total_hops as i32,
@@ -6671,7 +6671,7 @@ impl FailoverRunner {
                                     scheduler_session_id: scheduler_session_clone,
                                     outbound_session_id: outbound_session_clone,
                                     inbound_device_id: device_id_clone,
-                                    reasoning_effort: reasoning_effort_clone,
+                                    actual_reasoning_effort: reasoning_effort_clone,
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_count_val,
                                     attempt_no: attempt_no_val,
@@ -7194,7 +7194,7 @@ impl FailoverRunner {
                                 scheduler_session_id: scheduler_session_clone,
                                 outbound_session_id: outbound_session_clone,
                                 inbound_device_id: device_id_clone,
-                                reasoning_effort: reasoning_effort_clone,
+                                actual_reasoning_effort: reasoning_effort_clone,
                                 has_tools: attempt_has_tools,
                                 attempt_count: attempt_count_val,
                                 attempt_no: attempt_no_val,
@@ -7526,9 +7526,9 @@ impl FailoverRunner {
                     outbound.payload.output_config.as_ref(),
                     Some(&outbound.payload.messages),
                     outbound.payload.thinking.as_ref(),
-                    inbound_val.as_ref(),
-                    &upstream_model,
-                    Some(routing_raw),
+                    None,
+                    "",
+                    None,
                 );
                 let has_tools = !draft.tools().is_empty()
                     || outbound
@@ -7549,7 +7549,7 @@ impl FailoverRunner {
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
-                    reasoning_effort,
+                    actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: Some(sent_cache_ttl),
@@ -7770,10 +7770,8 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
-                let reasoning_effort = resolve_codex_logged_reasoning_effort(
-                    envelope.body.reasoning.as_ref(),
-                    inbound_val.as_ref(),
-                );
+                let reasoning_effort =
+                    resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None);
                 let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
@@ -7784,7 +7782,7 @@ impl FailoverRunner {
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
-                    reasoning_effort,
+                    actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
@@ -7835,9 +7833,9 @@ impl FailoverRunner {
                     .and_then(|s| session_id_for_log(Some(s)));
                 let reasoning_effort = resolve_gemini_logged_reasoning_effort(
                     outbound.payload.generation_config.as_ref(),
-                    inbound_val.as_ref(),
-                    draft.facts().requested_model.as_str(),
-                    &upstream_model,
+                    None,
+                    "",
+                    "",
                     None,
                 );
                 let has_tools = !draft.tools().is_empty()
@@ -7881,7 +7879,7 @@ impl FailoverRunner {
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model: upstream_model.clone(),
                     outbound_session_id,
-                    reasoning_effort,
+                    actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
@@ -7946,9 +7944,9 @@ impl FailoverRunner {
                             outbound.payload.output_config.as_ref(),
                             None,
                             outbound.payload.thinking.as_ref(),
-                            inbound_val.as_ref(),
-                            &upstream_model,
-                            Some(routing_raw),
+                            None,
+                            "",
+                            None,
                         );
                         let has_tools = !draft.tools().is_empty()
                             || outbound
@@ -7987,7 +7985,7 @@ impl FailoverRunner {
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
-                            reasoning_effort,
+                            actual_reasoning_effort: reasoning_effort,
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: Some(sent_cache_ttl),
@@ -8034,24 +8032,12 @@ impl FailoverRunner {
                             OpenAiApiDirectPayload::ChatCompletions {
                                 reasoning_effort, ..
                             } => normalize_reasoning_effort(reasoning_effort.as_deref())
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    inbound_val
-                                        .as_ref()
-                                        .and_then(reasoning_effort_of_inbound)
-                                        .map(str::to_owned)
-                                }),
+                                .map(str::to_owned),
                             OpenAiApiDirectPayload::Responses { reasoning, .. } => {
-                                resolve_codex_logged_reasoning_effort(
-                                    reasoning.as_ref(),
-                                    inbound_val.as_ref(),
-                                )
+                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
                             }
                             OpenAiApiDirectPayload::StandardResponses(sr) => {
-                                resolve_codex_logged_reasoning_effort(
-                                    sr.reasoning.as_ref(),
-                                    inbound_val.as_ref(),
-                                )
+                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
                             }
                         };
                         let body_bytes =
@@ -8073,7 +8059,7 @@ impl FailoverRunner {
                                     .as_deref()
                                     .or(fallback_session_seed),
                             ),
-                            reasoning_effort,
+                            actual_reasoning_effort: reasoning_effort,
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
@@ -8132,24 +8118,12 @@ impl FailoverRunner {
                             OpenAiApiDirectPayload::ChatCompletions {
                                 reasoning_effort, ..
                             } => normalize_reasoning_effort(reasoning_effort.as_deref())
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    inbound_val
-                                        .as_ref()
-                                        .and_then(reasoning_effort_of_inbound)
-                                        .map(str::to_owned)
-                                }),
+                                .map(str::to_owned),
                             OpenAiApiDirectPayload::Responses { reasoning, .. } => {
-                                resolve_codex_logged_reasoning_effort(
-                                    reasoning.as_ref(),
-                                    inbound_val.as_ref(),
-                                )
+                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
                             }
                             OpenAiApiDirectPayload::StandardResponses(sr) => {
-                                resolve_codex_logged_reasoning_effort(
-                                    sr.reasoning.as_ref(),
-                                    inbound_val.as_ref(),
-                                )
+                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
                             }
                         };
                         let body_bytes =
@@ -8165,7 +8139,7 @@ impl FailoverRunner {
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id,
-                            reasoning_effort,
+                            actual_reasoning_effort: reasoning_effort,
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
@@ -8209,9 +8183,9 @@ impl FailoverRunner {
                             .unwrap_or_else(|| draft.effective_model().to_owned());
                         let reasoning_effort = resolve_gemini_logged_reasoning_effort(
                             outbound.payload.generation_config.as_ref(),
-                            inbound_val.as_ref(),
-                            draft.facts().requested_model.as_str(),
-                            &upstream_model,
+                            None,
+                            "",
+                            "",
                             None,
                         );
                         let has_tools = !draft.tools().is_empty()
@@ -8229,7 +8203,7 @@ impl FailoverRunner {
                         let attempt_meta = DispatchedAttemptMeta {
                             upstream_model: upstream_model.clone(),
                             outbound_session_id: session_id_for_log(fallback_session_seed),
-                            reasoning_effort,
+                            actual_reasoning_effort: reasoning_effort,
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: None,
@@ -8846,7 +8820,7 @@ fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
 struct DispatchedAttemptMeta {
     upstream_model: String,
     outbound_session_id: Option<String>,
-    reasoning_effort: Option<String>,
+    actual_reasoning_effort: Option<String>,
     has_tools: bool,
     outbound_capture: Option<DebugOutboundCapture>,
     effective_cache_ttl: Option<ProtoCacheTtl>,
@@ -8858,7 +8832,7 @@ struct UnifiedUsageLogMeta {
     scheduler_session_id: Option<String>,
     outbound_session_id: Option<String>,
     inbound_device_id: Option<String>,
-    reasoning_effort: Option<String>,
+    actual_reasoning_effort: Option<String>,
     has_tools: bool,
     attempt_count: i32,
     attempt_no: i32,
@@ -9078,7 +9052,12 @@ async fn record_usage_and_billing_standalone(
         session_id: session_id_for_log(meta.client_session_id.as_deref()),
         outbound_session_id: session_id_for_log(meta.outbound_session_id.as_deref()),
         scheduler_session_id: session_id_for_log(meta.scheduler_session_id.as_deref()),
-        reasoning_effort: meta.reasoning_effort,
+        reasoning_effort: serde_json::from_slice::<Value>(&ctx.raw_body)
+            .ok()
+            .as_ref()
+            .and_then(reasoning_effort_of_inbound)
+            .map(str::to_owned),
+        actual_reasoning_effort: meta.actual_reasoning_effort,
         inbound_device_id: session_id_for_log(
             meta.inbound_device_id
                 .as_deref()
@@ -9992,7 +9971,7 @@ mod tests {
             method: "POST".to_owned(),
             path: "/v1/messages".to_owned(),
             headers: crag_headers,
-            raw_body: Bytes::from_static(b"{}"),
+            raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
@@ -10027,7 +10006,7 @@ mod tests {
                 client_session_id: Some("caller-sess-1".to_owned()),
                 scheduler_session_id: Some("caller-sess-1".to_owned()),
                 outbound_session_id: Some("48818d6c-aaaa-4bbb-8ccc-1234567890ab".to_owned()),
-                reasoning_effort: Some("xhigh".to_owned()),
+                actual_reasoning_effort: Some("xhigh".to_owned()),
                 inbound_device_id: Some("dev-abc-123".to_owned()),
                 has_tools: true,
                 attempt_count: 1,
@@ -10054,7 +10033,7 @@ mod tests {
             method: "POST".to_owned(),
             path: "/v1/responses".to_owned(),
             headers: HeaderMap::new(),
-            raw_body: Bytes::from_static(b"{}"),
+            raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
             client_ip: None,
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
@@ -10082,7 +10061,7 @@ mod tests {
                 client_session_id: Some("codex-client-1".to_owned()),
                 scheduler_session_id: Some("codex-client-1".to_owned()),
                 outbound_session_id: Some("4b71b0d3-1111-4222-8333-444444444444".to_owned()),
-                reasoning_effort: Some("high".to_owned()),
+                actual_reasoning_effort: Some("high".to_owned()),
                 inbound_device_id: None,
                 has_tools: false,
                 attempt_count: 1,
@@ -10113,7 +10092,7 @@ mod tests {
             method: "POST".to_owned(),
             path: "/v1beta/models/gemini-3.1-pro:streamGenerateContent".to_owned(),
             headers: HeaderMap::new(),
-            raw_body: Bytes::from_static(b"{}"),
+            raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
             client_ip: None,
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
@@ -10141,7 +10120,7 @@ mod tests {
                 client_session_id: None,
                 scheduler_session_id: Some("gemfp_1234567890".to_owned()),
                 outbound_session_id: Some("cs_5f53cb8f12345678".to_owned()),
-                reasoning_effort: Some("medium".to_owned()),
+                actual_reasoning_effort: Some("medium".to_owned()),
                 inbound_device_id: None,
                 has_tools: false,
                 attempt_count: 1,
@@ -10173,7 +10152,8 @@ mod tests {
             r_crag.scheduler_session_id.as_deref(),
             Some("caller-sess-1")
         );
-        assert_eq!(r_crag.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(r_crag.reasoning_effort.as_deref(), Some("ultra"));
+        assert_eq!(r_crag.actual_reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(r_crag.inbound_device_id.as_deref(), Some("dev-abc-123"));
         assert_eq!(r_crag.user_agent.as_deref(), Some("claude-cli/2.1.100"));
         assert_eq!(r_crag.has_tools, Some(1));
@@ -10196,7 +10176,8 @@ mod tests {
             r_codex.outbound_session_id.as_deref(),
             Some("4b71b0d3-1111-4222-8333-444444444444")
         );
-        assert_eq!(r_codex.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(r_codex.reasoning_effort.as_deref(), Some("ultra"));
+        assert_eq!(r_codex.actual_reasoning_effort.as_deref(), Some("high"));
         assert_eq!(r_codex.api_key_kind.as_deref(), Some("master"));
 
         let r_gem = &rows[2];
@@ -10218,7 +10199,8 @@ mod tests {
             r_gem.outbound_session_id.as_deref(),
             Some("cs_5f53cb8f12345678")
         );
-        assert_eq!(r_gem.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(r_gem.reasoning_effort.as_deref(), Some("ultra"));
+        assert_eq!(r_gem.actual_reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(r_gem.model_mismatch, Some(0));
 
         let attempts = log_sink.take_attempt_rows();

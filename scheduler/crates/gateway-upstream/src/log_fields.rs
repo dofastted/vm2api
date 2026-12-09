@@ -657,6 +657,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn outbound_only_effort_does_not_invent_a_requested_or_model_default() {
+        assert_eq!(resolve_codex_logged_reasoning_effort(None, None), None);
+        assert_eq!(
+            resolve_anthropic_logged_reasoning_effort(None, None, None, None, "", None),
+            None
+        );
+        assert_eq!(
+            resolve_gemini_logged_reasoning_effort(None, None, "", "", None),
+            None
+        );
+        assert_eq!(
+            reasoning_effort_of_inbound(&json!({"reasoning": {"effort": "ultra"}})),
+            Some("ultra")
+        );
+        assert_eq!(
+            resolve_codex_logged_reasoning_effort(Some(&json!({"effort": "xhigh"})), None)
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            resolve_anthropic_logged_reasoning_effort(
+                None,
+                None,
+                Some(&json!({"type": "disabled"})),
+                None,
+                "",
+                None
+            )
+            .as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            resolve_gemini_logged_reasoning_effort(
+                Some(&json!({"thinkingConfig": {"thinkingLevel": "high"}})),
+                None,
+                "",
+                "",
+                None
+            )
+            .as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
     fn parse_anthropic_metadata_extracts_session_and_device_from_json_and_legacy() {
         let modern = json!({
             "user_id": r#"{"device_id":"8cd2bdff","account_uuid":"174d","session_id":"48818d6c-b5c3-4909-a163-8b38d358bc65"}"#

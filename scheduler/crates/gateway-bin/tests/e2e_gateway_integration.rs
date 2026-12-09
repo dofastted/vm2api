@@ -347,6 +347,7 @@ async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_url: &str) 
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,

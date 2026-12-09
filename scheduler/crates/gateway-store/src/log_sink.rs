@@ -113,7 +113,7 @@ end
 return next
 "#;
 
-/// Exact 77 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+/// Exact 78 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("id", "text"),
     ("request_id", "text"),
@@ -177,6 +177,7 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("outbound_session_id", "text"),
     ("scheduler_session_id", "text"),
     ("reasoning_effort", "text"),
+    ("actual_reasoning_effort", "text"),
     ("inbound_device_id", "text"),
     ("upstream_status", "integer"),
     ("upstream_400_message", "text"),
@@ -2080,6 +2081,7 @@ async fn exec_usage_unnest_pg(
     let mut outbound_session_id = Vec::with_capacity(n);
     let mut scheduler_session_id = Vec::with_capacity(n);
     let mut reasoning_effort = Vec::with_capacity(n);
+    let mut actual_reasoning_effort = Vec::with_capacity(n);
     let mut inbound_device_id = Vec::with_capacity(n);
     let mut upstream_status = Vec::with_capacity(n);
     let mut upstream_400_message = Vec::with_capacity(n);
@@ -2174,6 +2176,7 @@ async fn exec_usage_unnest_pg(
         outbound_session_id.push(strip_nul_opt(&r.outbound_session_id));
         scheduler_session_id.push(strip_nul_opt(&r.scheduler_session_id));
         reasoning_effort.push(strip_nul_opt(&r.reasoning_effort));
+        actual_reasoning_effort.push(strip_nul_opt(&r.actual_reasoning_effort));
         inbound_device_id.push(strip_nul_opt(&r.inbound_device_id));
         upstream_status.push(r.upstream_status);
         upstream_400_message.push(strip_nul_opt(&r.upstream_400_message));
@@ -2191,7 +2194,7 @@ async fn exec_usage_unnest_pg(
         error_details.push(strip_nul_opt(&r.error_details));
     }
 
-    let params: [&(dyn ToSql + Sync); 77] = [
+    let params: [&(dyn ToSql + Sync); 78] = [
         &id,
         &request_id,
         &created_at,
@@ -2254,6 +2257,7 @@ async fn exec_usage_unnest_pg(
         &outbound_session_id,
         &scheduler_session_id,
         &reasoning_effort,
+        &actual_reasoning_effort,
         &inbound_device_id,
         &upstream_status,
         &upstream_400_message,
