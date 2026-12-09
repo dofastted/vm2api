@@ -810,6 +810,7 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
         detected_at: new Date(now - 30_000).toISOString(),
         due_at: new Date(now + 570_000).toISOString(),
         delay_sec: 600,
+        last_error: 'docker stop vm-alice-1: exit 125 (host path /srv/slots/alice)',
       },
       claude: { account_tier: 'pro', email: 'alice@example.test' },
     }
@@ -876,15 +877,22 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
     assert.equal(tenantList.body.data.items.length, 1)
     assert.equal(tenantList.body.data.items[0].auto_stop?.state, 'pending')
     assert.equal(tenantList.body.data.items[0].auto_stop?.reason, 'oauth_revoked')
+    assert.equal(
+      Object.hasOwn(tenantList.body.data.items[0].auto_stop, 'last_error'),
+      false,
+      'tenant must not receive the host stop error text',
+    )
 
     const adminList = await callVms('/api/panel/vms?refresh=1', { role: 'admin', userId: 'u-admin' })
     assert.equal(adminList.status, 200)
     assert.deepEqual(adminList.body.data.main_pools, fleetMainPools)
     assert.equal(adminList.body.data.items[0].auto_stop?.state, 'pending')
+    assert.match(adminList.body.data.items[0].auto_stop?.last_error, /exit 125/)
 
     const tenantDetail = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'user', userId: 'u-alice' })
     assert.equal(tenantDetail.status, 200)
     assert.equal(tenantDetail.body.data.vm.auto_stop?.state, 'pending')
+    assert.equal(Object.hasOwn(tenantDetail.body.data.vm.auto_stop, 'last_error'), false)
     assert.equal(tenantDetail.body.data.credential_aggregate, null)
     assert.equal(tenantDetail.body.data.credential_lifecycle?.id, 'lc-cur')
     assert.equal(tenantDetail.body.data.credential_lifecycle?.actor, null)
@@ -895,6 +903,7 @@ test('GET /api/panel/vms and /vms/:id expose auto_stop while isolating fleet mai
 
     const adminDetail = await callVms('/api/panel/vms/vm-alice-1?refresh=1', { role: 'admin', userId: 'u-admin' })
     assert.equal(adminDetail.status, 200)
+    assert.match(adminDetail.body.data.vm.auto_stop?.last_error, /exit 125/)
     assert.equal(adminDetail.body.data.credential_aggregate?.total_cost, 99.5)
     assert.equal(adminDetail.body.data.credential_lifecycle?.actor, 'ops-admin')
     assert.equal(adminDetail.body.data.credential_history.length, 2)

@@ -3142,8 +3142,16 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     schedule_off: v.schedule_off === true,
     schedule_hold: v.schedule_hold || null,
     created_at: v.created_at || null,
-    auto_stop: v.auto_stop ?? null,
+    auto_stop: autoStopForRole(v.auto_stop, extras.role),
   }
+}
+
+// auto_stop 里的 last_error 是宿主停机报错原文，只给管理侧看；租户只拿状态、原因与时间。
+function autoStopForRole(autoStop, role) {
+  if (!autoStop || typeof autoStop !== 'object') return autoStop ?? null
+  if (role !== 'user') return autoStop
+  const { last_error: _omit, ...rest } = autoStop
+  return rest
 }
 
 export function scopeLifecycleDetailForRole(detail, { role = 'admin', ownerUserId = null } = {}) {
