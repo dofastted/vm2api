@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.110 — 2026-12-09 · 代理仓库去重与 PG18 列类型归一、Codex 运行时记录秘密剥离与批量顺序（#3619, #3620）
+
+- **`ProxiesRepo` 去重与 PG18 列类型归一**（#3619）：
+  - 改前：批量 upsert 对重复 id 不去重、不裁剪空白；`port` / `latency_ms` / `consecutive_failures` 取原值，布尔或空串写进整数列会在 PG18 报类型错；非 PG 回退路径写后不通知缓存。
+  - 改后：upsert / 删除前统一 `trim`、按 id 去重排序；新增 `toNullableInt`（空、空串、布尔、非有限数为 `null`，其余取整），`consecutive_failures` 夹到不小于 0；非 PG 引擎写入后通知 `proxies` 表变更。
+  - 已知缺口：手破 7 项拦下 2 项、存活 5 项（删除路径裁剪、布尔转空、`consecutive_failures` 夹取两处、回退路径缓存通知均无用例）。
+- **`CodexRuntimeRepo` 秘密剥离与批量顺序**（#3620）：
+  - 改前：写记录时只剔除顶层秘密键，嵌套对象里的 OAuth token 会原样落库；批量 upsert 同一 vm_id 多条时后来者无条件覆盖；批量逐条写不在事务里；`cleanPct` / `cleanMs` 会把布尔当数字。
+  - 改后：`sanitizeJsonValue` 递归剔除秘密键与 `__proto__` / `constructor` / `prototype`，深度上限 12、识别环引用；批量去重只在新记录的 `updated_at` 不早于已有时覆盖；批量写入包在事务里；`cleanPct` / `cleanMs` 把布尔当空。
+  - 影响提示：嵌套 JSON 里的秘密键此后不再写进库；已落库的旧数据不做清理。
+  - 已知缺口：手破 8 项拦下 6 项，存活的两项是深度上限（无用例）与环引用识别（被深度上限兜住，冗余）。
+- **验证**：
+  - 验证树为上一版的验证树再合入这 2 个 PR（无冲突，相对上一版 4 个文件）：`node --check` 通过；`npm run test:ci` 13 个核心文件通过；`impact-tests` 关联 3 个文件 0 失败（PG18 + Redis 8）。`biome format` 报 `codex-credential-state.test.mjs` 第 172 行 `//` 前多一个空格 1 处，是 2026-11-26 的既有格式问题，`origin/dev` 同样报，不是本版改动。
+  - 未验证：`ph24` 与真实数据；真实 PG18 的 `proxies` 批量 upsert；Node 22 容器复跑；Rust 与 Go 未改动。
+
 ## 2.0.109 — 2026-12-09 · amd64 Go helper 载荷重钉：`kin-worker`、`kin-egress`、`kin-slot-gate`（#3624）
 
 - **载荷重钉**（#3624）：
