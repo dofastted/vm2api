@@ -1839,11 +1839,12 @@ mod tests {
         }
 
         // 6. Responses streamed back from hosted Node stay exactly as Node produced them: Node owns
-        //    that response's `x-request-id`, and a Rust-generated id in the body would disagree with it.
+        //    its response ids, so Rust adds neither a header nor an `error.request_id` of its own.
+        //    (This Node answers without `x-request-id`, which is what tells "untouched" apart from
+        //    "stamped with a Rust id".)
         let node_app = Router::new().fallback(|| async {
             (
                 StatusCode::BAD_REQUEST,
-                [("x-request-id", "node-owned-id")],
                 axum::Json(json!({ "error": { "type": "node_error", "message": "from node" } })),
             )
         });
@@ -1906,13 +1907,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
-            assert_eq!(
-                resp.headers()
-                    .get("x-request-id")
-                    .and_then(|v| v.to_str().ok()),
-                Some("node-owned-id"),
-                "{uri}"
-            );
+            assert!(resp.headers().get("x-request-id").is_none(), "{uri}");
             let json: Value =
                 serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
@@ -2063,6 +2058,39 @@ mod tests {
             body_json(r).await,
             json!({ "error": { "message": "streamed" } })
         );
+
+        // A response that already carries its own `x-request-id` keeps it.
+        let mut own = sized(500, &ok);
+        own.headers_mut()
+            .insert("x-request-id", HeaderValue::from_static("already-set"));
+        let r = stamp_dataplane_response(own, proto, "rid-13").await;
+        assert_eq!(rid(&r), Some("already-set"));
+
+        // The 64 KiB limit is inclusive: exactly 65_536 bytes is stamped, one more byte is not.
+        let padded = |total: usize| {
+            let base = serde_json::to_vec(&json!({ "error": { "message": "" } })).unwrap();
+            let pad = "x".repeat(total - base.len());
+            json!({ "error": { "message": pad } })
+        };
+        let at_limit = padded(65_536);
+        assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 65_536);
+        let r = stamp_dataplane_response(sized(500, &at_limit), proto, "rid-10").await;
+        assert_eq!(body_json(r).await["error"]["request_id"], "rid-10");
+        let over_limit = padded(65_537);
+        assert_eq!(serde_json::to_vec(&over_limit).unwrap().len(), 65_537);
+        let r = stamp_dataplane_response(sized(500, &over_limit), proto, "rid-11").await;
+        assert_eq!(rid(&r), Some("rid-11"));
+        assert!(body_json(r).await["error"].get("request_id").is_none());
+
+        // Only `application/json` bodies are rewritten, even if the text happens to parse as JSON.
+        let mut text = sized(500, &ok);
+        text.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        let r = stamp_dataplane_response(text, proto, "rid-12").await;
+        assert_eq!(rid(&r), Some("rid-12"));
+        assert_eq!(body_json(r).await, ok);
 
         // A body that cannot be read must not keep a `Content-Length` it no longer matches.
         let r = stamp_dataplane_response(
