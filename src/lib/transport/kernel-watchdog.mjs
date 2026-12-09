@@ -35,6 +35,7 @@ import { clearStaleRuntimeMaintenanceHold, clearUnschedulable, getVm } from '../
 import path from 'node:path'
 import { checkCragLicense } from '../vm/crag-license.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
+import { isRetiring } from '../vm/slot-retire.mjs'
 
 /** A failed observation is not evidence of a dead container. Use the slot's own host, including KVM runners. */
 export async function observeWatchdogContainer(
@@ -441,7 +442,11 @@ export function createKernelWatchdog({
     if (inTick || !config.enabled) return
     inTick = true
     try {
-      const vms = (typeof listTargets === 'function' ? listTargets() || [] : []).filter((vm) => !held.has(vm?.id))
+      // A slot being retired is held through its persisted record,
+      // so the other color or a restarted process never revives it mid-teardown.
+      const vms = (typeof listTargets === 'function' ? listTargets() || [] : []).filter(
+        (vm) => !held.has(vm?.id) && !isRetiring(vm),
+      )
       // Bridges (kin-egress, cluster relays) are cheap host helpers, not containers: outside the restart budget.
       healBridgesOffPath(vms)
       // Panel can change routing.inference.engine without restarting this process.
@@ -507,6 +512,15 @@ export function createKernelWatchdog({
       const owners = held.get(vmId)
       owners?.delete(owner)
       if (owners?.size === 0) held.delete(vmId)
+    },
+    /** A retired slot leaves no per-id state behind: a later slot with the same id starts clean. */
+    forget(vmId) {
+      held.delete(vmId)
+      kernelFaults.delete(vmId)
+      restarts.delete(vmId)
+      faultRetryAt.delete(vmId)
+      nodeProbeFailures.delete(vmId)
+      vmTimeoutTracker?.reset?.(vmId)
     },
     /** Operator recovery: drop the L5 fault and spent budget so the next failure starts fresh. */
     reset(vmId) {

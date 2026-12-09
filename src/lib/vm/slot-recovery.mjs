@@ -55,6 +55,7 @@ import {
   migrateScheduleRecord,
 } from '../pool/schedule-state.mjs'
 import { isCredentialRefreshFailed } from '../pool/availability.mjs'
+import { isRetiring } from './slot-retire.mjs'
 
 const HEALTH_TIMEOUT_MS = 1500
 const BRIDGE_HEAL_MIN_MS = 60_000
@@ -735,7 +736,7 @@ export async function reviveDownSlots({
     if (vm?.status !== 'running') continue
     if (usesHostCodexRuntime(vm)) continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
-    if (watchdog?.isHeld?.(vm.id)) continue
+    if (watchdog?.isHeld?.(vm.id) || isRetiring(vm)) continue
     const nodeId = vmNodeId(vm)
     if (nodeId && !linkReady(nodeId)) continue
     let state

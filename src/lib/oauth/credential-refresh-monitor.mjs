@@ -14,6 +14,7 @@ import {
   hasRefreshPresence,
   needsRefresh,
 } from './oauth-credentials.mjs'
+import { isRetiring } from '../vm/slot-retire.mjs'
 
 export const DEFAULT_CREDENTIAL_REFRESH = Object.freeze({
   enabled: true,
@@ -65,6 +66,8 @@ export function isCredentialRefreshTarget(vm) {
   // 流量随路（rotateIfNeeded）天然覆盖——本网对它只会把 RT 送去 slot-oauth
   // 路径空撞（codex 槽无 kin-worker，必回 credential_required 落脏标）。
   if (isCodexVm(vm)) return false
+  // A retiring slot's credential is frozen: the archive holds exactly what was exported.
+  if (isRetiring(vm)) return false
   if (!hasRefreshPresence(vm.claude) && !vm.has_refresh) return false
   const status = String(vm.status || '').toLowerCase()
   if (HARD_DOWN.has(status)) return false

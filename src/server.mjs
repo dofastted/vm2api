@@ -656,6 +656,8 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let deadSlotReaper = null
+// Retire pipeline executor (docs/slot-lifecycle.md §3); created by the panel handler, run on the leader.
+let slotRetirer = null
 let usageProbeMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
@@ -2322,6 +2324,11 @@ const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
+  onSlotRetirer: (retirer) => {
+    slotRetirer = retirer
+  },
+  // Retire steps run only here, never in a standby or after handover stopped the leader jobs.
+  isLeader: () => handoverRole() === 'leader' && !leaderJobsStopped,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
     return schedulerRuntime
@@ -2478,6 +2485,10 @@ function stopLeaderJobs() {
   } catch {}
   try {
     deadSlotReaper?.stop?.()
+  } catch {}
+  try {
+    // Stops scheduling new steps; a step already running finishes under its lease.
+    void slotRetirer?.stop?.()
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
@@ -3694,6 +3705,11 @@ server.listen(cfg.port, cfg.host, () => {
       deadSlotReaper?.start?.({ immediate: false })
     } catch (e) {
       console.warn('[dead-slot-reaper] start failed', e?.message || e)
+    }
+    try {
+      slotRetirer?.start?.()
+    } catch (e) {
+      console.warn('[slot-retire] start failed', e?.message || e)
     }
     try {
       usageProbeMonitor?.start?.({ immediate: true })

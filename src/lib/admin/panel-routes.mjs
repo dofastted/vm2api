@@ -66,6 +66,7 @@ import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
+import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
   parseCodexImportPayload,
   upsertCodexAccount,
@@ -343,7 +344,7 @@ import {
   validateKernelTargets,
 } from '../vm/kernel-install.mjs'
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
-import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
+import { clearActiveVmFromDb, removeVmFromDbConfirmed } from '../vm/vm-db-sync.mjs'
 import { renameVmIdAsync } from '../vm/vm-rename.mjs'
 import { normalizeCredentialMode } from '../oauth/credential-mode.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, reloadActiveVm } from '../core/config.mjs'
@@ -1032,7 +1033,8 @@ async function runKernelSync({
   // Panel summaries omit private runtime state, including a previously failed restart.
   const selected = (wanted ? all.filter((vm) => wanted.has(vm.id)) : all)
     .map((vm) => getVm(project, vm.id))
-    .filter(Boolean)
+    // A retiring slot takes no new kernel: recreating it would undo the teardown.
+    .filter((vm) => vm && !isRetiring(vm))
   // Local slots bind the new binaries. Cluster slots bake the same kernel, CLIs
   // and OAuth helpers into a content-hashed image, then recreate onto it.
   const localVms = selected.filter((vm) => !slotHost(vm).bakedKernel)
@@ -1333,6 +1335,78 @@ export function createPanelHandler(ctx) {
   const applyVmConcurrency = (...args) => ctx.applyVmConcurrency(...args)
   // Keep the last result per VM so slow SSH cutovers outlive an HTTP request.
   const kernelSwitchJobs = new Map()
+  // Built on first use: some handlers are created without paths (route-only tests, ACL checks).
+  let slotRetirerInstance = null
+  const getSlotRetirer = () => {
+    slotRetirerInstance ||= createPanelSlotRetirer()
+    return slotRetirerInstance
+  }
+  if (ctx.onSlotRetirer && cfg?.paths?.project) ctx.onSlotRetirer(getSlotRetirer())
+  function createPanelSlotRetirer() {
+    const project = cfg.paths.project
+    return createSlotRetirer({
+      projectRoot: project,
+      archiveRoot: path.join(cfg.paths.data || path.join(project, 'data'), 'archive', 'slots'),
+      getVm,
+      patchVm: patchVmRecord,
+      listVms,
+      withVmLock: (id, fn) => withVmLock(path.join(project, 'vms', `${id}.json`), fn),
+      drainTimeoutSec: () => {
+        const v = Number(new SettingsRepo().get('slot_lifecycle', {})?.drain_timeout_sec)
+        return Number.isFinite(v) && v >= 0 && v <= 3600 ? v : DEFAULT_DRAIN_TIMEOUT_SEC
+      },
+      ownerId: `${process.env.VM2API_COLOR || process.env.HOSTNAME || 'vm2api'}:${process.pid}`,
+      isLeader: () => (typeof ctx.isLeader === 'function' ? ctx.isLeader() !== false : true),
+      watchdog: ctx.kernelWatchdog || null,
+      waitForSlotDrain: (ids, opts) => waitForSlotDrain(ctx.poolScheduler, ids, opts),
+      maintenanceHold: {
+        apply: (id, tag) => setScheduleHold(project, id, HOLD_MAINTENANCE, { tag }),
+        clear: (id, tag) => clearScheduleHold(project, id, HOLD_MAINTENANCE, { tag }),
+        restore: (id, hold) => setScheduleHold(project, id, hold.reason, hold.detail),
+      },
+      exportPackage: (id) => exportVmPackage(project, id, proxyPool),
+      teardown: (vm, { force }) =>
+        force ? forgetNodeSlot(vm, ctx.cragSubscription, ctx.clusterManager) : teardownSlot(vm, ctx.cragSubscription),
+      removeCodexAccount: (vm) =>
+        (ctx.codexKernelOps?.removeSharedCodexAccount || removeSharedCodexAccount)(vm.id, { projectRoot: project }),
+      proxyPool,
+      isLocalProxy: (id) => isLocalEgressId(id),
+      stopProxyEgress: (proxyId) => {
+        if (egressEnabled()) stopProxyEgress(project, proxyId)
+      },
+      syncScheduler: async (reason) => {
+        const rt = resolveSchedulerRuntime()
+        if (typeof rt?.syncConfigNow !== 'function') return { ok: true, skipped: 'no_runtime' }
+        return rt.syncConfigNow(reason)
+      },
+      unrestNode: (id) => ctx.poolScheduler?.unrestVmNode?.(id),
+      supplierTags: supplierTagStore,
+      testSchedule: vmTestSchedule,
+      activeVm: {
+        get: () => getActiveVmId(project),
+        clear: () => {
+          clearActiveVm(project)
+          try {
+            clearActiveVmFromDb()
+          } catch {}
+          try {
+            reloadActiveVm(cfg)
+          } catch {}
+        },
+      },
+      removeVmRows: (id) => removeVmFromDbConfirmed(id),
+      markIdentityInactive: (id, provider) => slotRegistry?.markSlotInactive?.(id, provider),
+      recordEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+      onCredentialEnded: (ev) => lifecycleTracker?.onCredentialEnded?.(ev),
+      removeSlotFiles: (vm) => {
+        fs.rmSync(path.join(project, 'vms', vm.id), { recursive: true, force: true })
+        if (isCodexVm(vm)) fs.rmSync(codexComputerDir(project, vm.id), { recursive: true, force: true })
+        fs.rmSync(path.join(project, 'vms', `${vm.id}-chat.json`), { force: true })
+        fs.rmSync(path.join(project, 'vms', `${vm.id}.json`), { force: true })
+      },
+      invalidateVmCache: (id) => invalidateVmSlotReadCache(project, id),
+    })
+  }
   const kernelSwitchWatchdog = {
     ownerKeyedHolds: ctx.kernelWatchdog?.ownerKeyedHolds === true,
     isHeld: (id) => ctx.kernelWatchdog?.isHeld?.(id) === true,
@@ -1361,7 +1435,21 @@ export function createPanelHandler(ctx) {
    * A worker reload finished: lift its maintenance hold. `by` names the operator
    * action that caused the reload; only that may also clear 不可调度.
    */
+  /** 409 for a write that names a retiring slot outside /vms/:id (proxy import/bind); true when answered. */
+  function replySlotRetiring(res, vmId) {
+    const target = vmId && isValidVmId(vmId) ? getVm(cfg.paths.project, vmId) : null
+    if (!isRetiring(target)) return false
+    json(res, 409, {
+      ok: false,
+      error: { code: 'slot_retiring', message: '槽位正在退役，不能再操作' },
+      retire: lifecycleView(target)?.retire || null,
+    })
+    return true
+  }
+
   function restoreSchedulableIfReady(vmId, { by = null } = {}) {
+    // A retiring slot's hold belongs to the retire run (tagged); nothing else lifts it.
+    if (isRetiring(getVm(cfg.paths.project, vmId))) return
     clearScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE)
     const vm = getVm(cfg.paths.project, vmId)
     if (!vmHasSchedulableCredential(vm, cfg.paths.project)) {
@@ -2709,6 +2797,20 @@ export function createPanelHandler(ctx) {
       }
     }
     if (p === '/admin/models/refresh') return false
+
+    // A slot being retired accepts reads, its own DELETE/retire, and nothing else: no start,
+    // reset, schedulable, kernel or proxy changes (an integration retrying a 409 with /start would
+    // otherwise bring a half-removed slot back).
+    if (req.method !== 'GET' && req.method !== 'HEAD' && /^\/api\/panel\/vms\/[^/]+(\/|$)/.test(p)) {
+      const vmIdInPath = p.split('/')[4]
+      const isRetireCall =
+        (req.method === 'DELETE' && /^\/api\/panel\/vms\/[^/]+$/.test(p)) ||
+        (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/retire(\/cancel)?$/.test(p))
+      if (!isRetireCall && isValidVmId(vmIdInPath) && isRetiring(getVm(cfg.paths.project, vmIdInPath))) {
+        if (!(await requireAuthAsync(req, res))) return true
+        return replySlotRetiring(res, vmIdInPath)
+      }
+    }
 
     if (p === '/admin/routing' && req.method === 'GET') {
       if (!(await requireAuthAsync(req, res))) return
@@ -7325,115 +7427,84 @@ export function createPanelHandler(ctx) {
         })
       }
 
-      // DELETE /api/panel/vms/:id — remove VM record, cli-home, unbind proxy.
-      // ?force=1: the slot's node is gone; skip the node teardown, still clean up here.
-      if (req.method === 'DELETE' && /^\/api\/panel\/vms\/[^/]+$/.test(p)) {
+      // POST /api/panel/vms/:id/retire/cancel — put a retiring slot back in service, only before
+      // anything was destroyed (docs/slot-lifecycle.md §3.2).
+      if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/retire\/cancel$/.test(p)) {
+        const id = p.split('/')[4]
+        const vm = isValidVmId(id) ? getVm(cfg.paths.project, id) : null
+        if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+        if (denyIfUserCannotDeleteVm(req, res, vm, json)) return true
+        const actor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+        const result = await getSlotRetirer().cancel(id, { actor })
+        if (!result.ok) {
+          return json(res, result.code === 'vm_not_found' ? 404 : 409, {
+            ok: false,
+            error: { code: result.code, message: result.error || result.code },
+            ...(result.retire ? { retire: result.retire } : {}),
+          })
+        }
+        return json(res, 200, panel.ok({ cancelled: id }))
+      }
+
+      // DELETE /api/panel/vms/:id and POST /api/panel/vms/:id/retire — the retire pipeline
+      // (docs/slot-lifecycle.md §3). Idle slot: runs to the end, 200 {deleted}. Busy slot: 202
+      // {retiring:true} once it is out of scheduling; the leader executor finishes it. ?force=1: the
+      // slot's node is gone. A slot that is already gone answers 404 (integrations treat that as deleted).
+      if (
+        (req.method === 'DELETE' && /^\/api\/panel\/vms\/[^/]+$/.test(p)) ||
+        (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/retire$/.test(p))
+      ) {
         const id = p.split('/')[4]
         if (!isValidVmId(id)) {
           return json(res, 400, { ok: false, error: { message: 'invalid vm id' } })
         }
-        const force = url.searchParams.get('force') === '1'
-        const vmPath = path.join(cfg.paths.project, 'vms', `${id}.json`)
-        return await withVmLock(vmPath, async () => {
-          const vm = getVm(cfg.paths.project, id)
-          if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+        const body = req.method === 'POST' ? await readBody(req, 16 * 1024).catch(() => ({})) : {}
+        const force = url.searchParams.get('force') === '1' || body?.force_remote === true
+        const skipDrain = url.searchParams.get('skip_drain') === '1' || body?.skip_drain === true
+        const vm = getVm(cfg.paths.project, id)
+        if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+        if (!isRetiring(vm)) {
           const active = getActiveVmId(cfg.paths.project)
           if (active === id && listVms(cfg.paths.project).some((slot) => slot.id !== id)) {
             return json(res, 409, { ok: false, error: { message: 'cannot delete active VM, switch active first' } })
           }
           if (denyIfUserCannotDeleteVm(req, res, vm, json)) return true
-          if (isCodexVm(vm)) {
-            await (ctx.codexKernelOps?.removeSharedCodexAccount || removeSharedCodexAccount)(id, {
-              projectRoot: cfg.paths.project,
-            }).catch(() => null)
-          }
-          const gone = force
-            ? await forgetNodeSlot(vm, ctx.cragSubscription, ctx.clusterManager)
-            : await teardownSlot(vm, ctx.cragSubscription)
-          if (!gone.ok) {
-            return json(res, gone.httpStatus || 409, {
+          if (force && !vmNodeId(vm)) {
+            return json(res, 400, {
               ok: false,
-              error: { code: gone.code || 'vm_destroy_failed', message: gone.error || 'VM teardown failed' },
+              error: { code: 'force_delete_local_slot', message: '本机槽位不能强制删除' },
             })
           }
-          // Detach this VM only — do not unbind other slots sharing the SOCKS5.
-          try {
-            proxyPool.unbindVm(id)
-          } catch {}
-          try {
-            fs.rmSync(path.join(cfg.paths.project, 'vms', id), { recursive: true, force: true })
-          } catch {}
-          if (isCodexVm(vm)) {
-            try {
-              fs.rmSync(codexComputerDir(cfg.paths.project, id), { recursive: true, force: true })
-            } catch {}
-          }
-          fs.unlinkSync(vmPath)
-          invalidateVmSlotReadCache(cfg.paths.project, id)
-          try {
-            const provider = isCodexVm(vm) ? 'openai' : 'anthropic'
-            const deleteActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
-            const prevPending = sanitizeAutoStop(vm.auto_stop)
-            if (prevPending?.state === 'pending') {
-              lifecycleTracker?.recordEvent?.({
-                slotId: id,
-                provider,
-                slotCode: vm.slot_code || null,
-                email: (isCodexVm(vm) ? vm.codex?.email : vm.claude?.email) || vm.email || null,
-                ownerUserId: normalizeOwnerId(vm.owner_user_id),
-                eventType: 'auto_close_cancelled',
-                reason: 'vm_deleted',
-                detail: prevPending.reason,
-                actor: deleteActor,
-                meta: {
-                  death_reason: prevPending.reason,
-                  detected_at: prevPending.detected_at,
-                  previous_due_at: prevPending.due_at,
-                },
-                idempotencyKey: `auto_close_cancelled:${id}:${prevPending.detected_at}:vm_deleted`,
-              })
-            }
-            lifecycleTracker?.onCredentialEnded?.({
-              slotId: id,
-              provider,
-              status: 'deleted',
-              reason: 'vm_deleted',
-              actor: deleteActor,
-            })
-            slotRegistry?.markSlotInactive?.(id, provider)
-          } catch {}
-          try {
-            supplierTagStore.remove('vm', id)
-          } catch {}
-          try {
-            vmTestSchedule.remove(id)
-          } catch {}
-          if (active === id) {
-            clearActiveVm(cfg.paths.project)
-            try {
-              clearActiveVmFromDb()
-            } catch {}
-            try {
-              reloadActiveVm(cfg)
-            } catch {}
-          }
-          try {
-            removeVmFromDb(id)
-          } catch {}
-          try {
-            const chat = path.join(cfg.paths.project, 'vms', `${id}-chat.json`)
-            if (fs.existsSync(chat)) fs.unlinkSync(chat)
-          } catch {}
+        } else if (denyIfUserCannotDeleteVm(req, res, vm, json)) return true
+        const actor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+        const result = await getSlotRetirer().retireNow(id, {
+          actor,
+          force,
+          skipDrain,
+          source: req.method === 'DELETE' ? 'panel_delete' : 'panel_retire',
+        })
+        if (!result.ok) {
+          if (result.code === 'vm_not_found') return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          return json(res, result.httpStatus || 409, {
+            ok: false,
+            error: { code: result.code || 'vm_retire_failed', message: result.error || 'slot retire failed' },
+            ...(result.retire ? { retire: result.retire } : {}),
+          })
+        }
+        if (result.archived) {
+          const deferred = result.summary?.deferred_remote
           return json(
             res,
             200,
             panel.ok({
               deleted: id,
-              ...(gone.reclaim_pending && { reclaim_pending: true }),
-              ...(gone.node && { remote_teardown: 'skipped', node_state: gone.node.state }),
+              ...(result.summary?.reclaim_pending && { reclaim_pending: true }),
+              ...(deferred && { remote_teardown: 'skipped', node_state: deferred.state }),
+              ...(result.summary?.archive_missing && { archive_missing: result.summary.archive_missing }),
             }),
           )
-        })
+        }
+        return json(res, 202, panel.ok({ deleted: id, retiring: true, retire: result.retire || null }))
       }
       // POST /api/panel/vms/:id/reset — destroy container + home, recreate same slot
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/reset$/.test(p)) {
@@ -11588,6 +11659,7 @@ export function createPanelHandler(ctx) {
         if (bindVmId && userMissesVmId(req, cfg.paths.project, bindVmId)) {
           return json(res, 404, { ok: false, error: { message: 'vm not found' } })
         }
+        if (replySlotRetiring(res, bindVmId)) return
         // Protocol for lines without their own scheme:// prefix. Reject unknown
         // values rather than silently importing them as SOCKS5.
         const defaultScheme =
@@ -11767,6 +11839,11 @@ export function createPanelHandler(ctx) {
         // like it worked while every bound slot keeps dialing the old proxy.
         const workers = []
         for (const vmId of result.proxy.bound_vm_ids || []) {
+          // A retiring slot keeps its hold and gets no reload; its proxy step releases this exit.
+          if (isRetiring(getVm(cfg.paths.project, vmId))) {
+            workers.push({ vm_id: vmId, ok: false, error: 'slot_retiring' })
+            continue
+          }
           bindVmProxy(cfg.paths.project, vmId, proxyPool.getProxyByIdWithAuth(id))
           await syncCodexProxyIdentityAndKernel({
             cfg,
@@ -11933,6 +12010,7 @@ export function createPanelHandler(ctx) {
             ok: false,
             error: { type: 'invalid_request_error', code: 'missing_field', message: 'vm_id required', param: 'vm_id' },
           })
+        if (replySlotRetiring(res, vmId)) return
         const result = proxyPool.bind(id, vmId)
         if (!result.ok) {
           const message =
