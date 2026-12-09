@@ -37,6 +37,7 @@ import {
   summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
+import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 
 test('slot-code helpers format, parse, and canonicalize across anthropic/openai/gemini', () => {
   assert.equal(formatSlotCode('anthropic', 1), 'vm-a-01')
@@ -1348,4 +1349,78 @@ test('time_field=active retains pre-window live lifecycles across PG18 queries a
   })
   assert.deepEqual(memRes.items.map((r) => r.slot_id).sort(), ['vm-ended-recent', 'vm-mem-old', 'vm-old-live'])
   assert.equal(memRes.summary.by_status.active, 2)
+})
+
+test('StickyRepo PG18 + sync: BIGINT numeric decoding, float/int32 coercion, session_id & :family2: filter parity, and numeric count()', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sticky-repo-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sticky_repo' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const { db, pgPool } = testDb
+  const repo = new StickyRepo(db, { pgPool })
+  const syncRepo = new StickyRepo(db)
+
+  // 1. Float BIGINT timestamps, zero hits, and out-of-range/invalid slot_index coerce cleanly on PG18
+  await repo.upsertAsync('p:anthropic:k1:opaque_hash_1', {
+    account_id: 'acc-1',
+    vm_id: 'vm-1',
+    session_id: 'sess_target_%_1',
+    device_id: 'dev-1',
+    bound_at: 1_796_756_951_000.75,
+    expires_at: 1_796_760_551_000.25,
+    hits: 0,
+    generation: 2.9,
+    slot_index: 9_999_999_999,
+  })
+
+  const got = await repo.getAsync('p:anthropic:k1:opaque_hash_1')
+  assert.ok(got)
+  assert.equal(typeof got.bound_at, 'number')
+  assert.equal(got.bound_at, 1_796_756_951_000)
+  assert.equal(typeof got.expires_at, 'number')
+  assert.equal(got.expires_at, 1_796_760_551_000)
+  assert.equal(typeof got.hits, 'number')
+  assert.strictEqual(got.hits, 0)
+  assert.strictEqual(got.hits + 1, 1, 'hits must be numeric 0, not string "0"')
+  assert.equal(got.generation, 2)
+  assert.equal(got.slot_index, null)
+
+  const allMap = await repo.allAsync()
+  assert.strictEqual(allMap['p:anthropic:k1:opaque_hash_1'].hits, 0)
+  assert.strictEqual(allMap['p:anthropic:k1:opaque_hash_1'].bound_at, 1_796_756_951_000)
+  assert.strictEqual(typeof syncRepo.count(), 'number')
+  assert.strictEqual(syncRepo.count(), 1)
+
+  // 2. removeByFilterAsync & sync removeByFilter match session_id column and :family2:<sid> without wildcard bleed
+  await repo.upsertAsync('p:anthropic:k1:opaque_other', {
+    account_id: 'acc-1',
+    vm_id: 'vm-1',
+    session_id: 'sess_target_X_1',
+    bound_at: 1_796_756_952_000,
+    expires_at: 1_796_760_552_000,
+    hits: 3,
+    slot_index: 'not-an-int',
+  })
+  await repo.upsertAsync('p:anthropic:k1:family2:sess_fam2_target', {
+    account_id: 'acc-2',
+    vm_id: 'vm-2',
+    bound_at: 1_796_756_953_000,
+    expires_at: 1_796_756_954_000,
+    hits: 1,
+    slot_index: 3,
+  })
+
+  const delByCol = await repo.removeByFilterAsync({ sessionId: 'sess_target_%_1' })
+  assert.deepEqual(delByCol, { deleted: 1, keys: ['p:anthropic:k1:opaque_hash_1'] })
+  assert.ok(await repo.getAsync('p:anthropic:k1:opaque_other'), 'LIKE wildcard in sessionId must stay escaped')
+
+  const delFam2Sync = syncRepo.removeByFilter({ identityId: 'sess_fam2_target' })
+  assert.deepEqual(delFam2Sync, { deleted: 1, keys: ['p:anthropic:k1:family2:sess_fam2_target'] })
+
+  // 3. Fractional cutoff in purgeExpiredAsync truncates cleanly without PG18 22P02
+  assert.equal(await repo.purgeExpiredAsync(1_796_760_552_000.9), 0)
+  assert.equal(await repo.purgeExpiredAsync(1_796_760_552_001.9), 1)
+  assert.strictEqual(await repo.countAsync(), 0)
 })

@@ -3,10 +3,42 @@
  */
 
 import { getDb } from '../database.mjs'
-import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 function escapeLikePattern(value) {
   return String(value ?? '').replace(/[\\%_]/g, '\\$&')
+}
+
+function normalizeNullableInt(val) {
+  if (val == null || val === '' || typeof val === 'boolean') return null
+  const n = Number(val)
+  return Number.isFinite(n) ? Math.trunc(n) : null
+}
+
+function normalizeInt(val, fallback = 0) {
+  const n = normalizeNullableInt(val)
+  return n == null ? fallback : n
+}
+
+function normalizePgInt32(val) {
+  const n = normalizeNullableInt(val)
+  if (n == null || n < -2147483648 || n > 2147483647) return null
+  return n
+}
+
+function toUpsertParams(key, ent = {}) {
+  return [
+    String(key ?? ''),
+    ent.account_id ?? null,
+    ent.vm_id ?? null,
+    ent.session_id ?? null,
+    ent.device_id ?? null,
+    normalizeInt(ent.bound_at, Date.now()),
+    normalizeNullableInt(ent.expires_at),
+    normalizeInt(ent.hits, 0),
+    normalizeInt(ent.generation, 0),
+    normalizePgInt32(ent.slot_index),
+  ]
 }
 
 function rowToEntry(row) {
@@ -16,11 +48,11 @@ function rowToEntry(row) {
     vm_id: row.vm_id,
     session_id: row.session_id,
     device_id: row.device_id || null,
-    bound_at: row.bound_at,
-    expires_at: row.expires_at,
-    hits: row.hits || 0,
-    generation: Number(row.generation) || 0,
-    slot_index: row.slot_index == null ? null : Number(row.slot_index),
+    bound_at: normalizeNullableInt(row.bound_at),
+    expires_at: normalizeNullableInt(row.expires_at),
+    hits: normalizeInt(row.hits, 0),
+    generation: normalizeInt(row.generation, 0),
+    slot_index: normalizePgInt32(row.slot_index),
   }
 }
 
@@ -91,55 +123,44 @@ export class StickyRepo {
     return rowToEntry(res?.rows?.[0] || null)
   }
 
-  upsert(key, ent) {
-    this._upsert.run(
-      key,
-      ent.account_id ?? null,
-      ent.vm_id ?? null,
-      ent.session_id ?? null,
-      ent.device_id ?? null,
-      ent.bound_at ?? Date.now(),
-      ent.expires_at ?? null,
-      ent.hits ?? 0,
-      Number(ent.generation) || 0,
-      ent.slot_index == null ? null : Number(ent.slot_index),
-    )
+  upsert(key, ent = {}) {
+    const cleanKey = String(key ?? '')
+    if (!cleanKey) return
+    this._upsert.run(...toUpsertParams(cleanKey, ent))
+    notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
   }
 
-  async upsertAsync(key, ent) {
+  async upsertAsync(key, ent = {}) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.upsert(key, ent)
-    await pgPool.query(PG_UPSERT_SQL, [
-      key,
-      ent.account_id ?? null,
-      ent.vm_id ?? null,
-      ent.session_id ?? null,
-      ent.device_id ?? null,
-      ent.bound_at ?? Date.now(),
-      ent.expires_at ?? null,
-      ent.hits ?? 0,
-      Number(ent.generation) || 0,
-      ent.slot_index == null ? null : Number(ent.slot_index),
-    ])
+    const cleanKey = String(key ?? '')
+    if (!cleanKey) return
+    await pgPool.query(PG_UPSERT_SQL, toUpsertParams(cleanKey, ent))
+    notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
   }
 
   remove(key) {
-    this._delete.run(key)
+    const changed = this._delete.run(key).changes > 0
+    if (changed) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
   }
 
   async removeAsync(key) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.remove(key)
-    await pgPool.query('DELETE FROM sticky_sessions WHERE key = $1', [key])
+    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE key = $1', [key])
+    if ((res?.rowCount || 0) > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
   }
 
   removeByAccount({ accountId = null, vmId = null } = {}) {
     const acct = accountId == null ? '' : String(accountId).trim()
     const vm = vmId == null ? '' : String(vmId).trim()
     if (!acct && !vm) return 0
-    if (acct && vm) return this._deleteByAccount.run(acct, vm).changes
-    if (acct) return this._deleteByAccountOnly.run(acct).changes
-    return this._deleteByVmOnly.run(vm).changes
+    let deleted
+    if (acct && vm) deleted = this._deleteByAccount.run(acct, vm).changes
+    else if (acct) deleted = this._deleteByAccountOnly.run(acct).changes
+    else deleted = this._deleteByVmOnly.run(vm).changes
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   async removeByAccountAsync({ accountId = null, vmId = null } = {}) {
@@ -156,7 +177,9 @@ export class StickyRepo {
     } else {
       res = await pgPool.query('DELETE FROM sticky_sessions WHERE vm_id = $1', [vm])
     }
-    return Number(res?.rowCount) || 0
+    const deleted = Number(res?.rowCount) || 0
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   /**
@@ -175,6 +198,7 @@ export class StickyRepo {
     if (allowAll) {
       const keys = this._all.all().map((r) => r.key)
       const changes = this.db.prepare('DELETE FROM sticky_sessions').run().changes
+      if (changes > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
       return { deleted: changes, keys }
     }
     const sid = String(sessionId || (scopeKind === 'session' ? identityId : '') || '').trim()
@@ -189,10 +213,12 @@ export class StickyRepo {
       if (vm && row?.vm_id !== vm) return false
       if (acct && row?.account_id !== acct) return false
       const matchSession = (target) =>
+        row?.session_id === target ||
         k === `sess:${target}` ||
         k === `family2:${target}` ||
         k.endsWith(`:sess:${target}`) ||
         k.endsWith(`:family:${target}`) ||
+        k.endsWith(`:family2:${target}`) ||
         k === target
       const matchMachine = (target) =>
         row?.device_id === target || k === `dev2:${target}` || k.endsWith(`:dev2:${target}`)
@@ -207,6 +233,7 @@ export class StickyRepo {
       if (matchesRow(row)) keys.push(row.key)
     }
     for (const key of keys) this._delete.run(key)
+    if (keys.length > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
     return { deleted: keys.length, keys }
   }
 
@@ -226,7 +253,9 @@ export class StickyRepo {
     if (allowAll) {
       const res = await pgPool.query('DELETE FROM sticky_sessions RETURNING key')
       const keys = (res?.rows || []).map((r) => r.key)
-      return { deleted: Number(res?.rowCount) || keys.length, keys }
+      const deleted = Number(res?.rowCount) || keys.length
+      if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+      return { deleted, keys }
     }
     const sid = String(sessionId || (scopeKind === 'session' ? identityId : '') || '').trim()
     const mid = String(machineId || (scopeKind === 'machine' ? identityId : '') || '').trim()
@@ -246,7 +275,7 @@ export class StickyRepo {
     if (sid) {
       const escSid = escapeLikePattern(sid)
       clauses.push(
-        `(key = ${push(`sess:${sid}`)} OR key = ${push(`family2:${sid}`)} OR key LIKE ${push(`%:sess:${escSid}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escSid}`)} ESCAPE '\\' OR key = ${push(sid)})`,
+        `(session_id = ${push(sid)} OR key = ${push(`sess:${sid}`)} OR key = ${push(`family2:${sid}`)} OR key LIKE ${push(`%:sess:${escSid}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escSid}`)} ESCAPE '\\' OR key LIKE ${push(`%:family2:${escSid}`)} ESCAPE '\\' OR key = ${push(sid)})`,
       )
     }
     if (mid) {
@@ -258,28 +287,38 @@ export class StickyRepo {
     if (anyId) {
       const escAny = escapeLikePattern(anyId)
       clauses.push(
-        `(key = ${push(`sess:${anyId}`)} OR key = ${push(`family2:${anyId}`)} OR key LIKE ${push(`%:sess:${escAny}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escAny}`)} ESCAPE '\\' OR key = ${push(anyId)} OR device_id = ${push(anyId)} OR key = ${push(`dev2:${anyId}`)} OR key LIKE ${push(`%:dev2:${escAny}`)} ESCAPE '\\')`,
+        `(session_id = ${push(anyId)} OR key = ${push(`sess:${anyId}`)} OR key = ${push(`family2:${anyId}`)} OR key LIKE ${push(`%:sess:${escAny}`)} ESCAPE '\\' OR key LIKE ${push(`%:family:${escAny}`)} ESCAPE '\\' OR key LIKE ${push(`%:family2:${escAny}`)} ESCAPE '\\' OR key = ${push(anyId)} OR device_id = ${push(anyId)} OR key = ${push(`dev2:${anyId}`)} OR key LIKE ${push(`%:dev2:${escAny}`)} ESCAPE '\\')`,
       )
     }
     const res = await pgPool.query(`DELETE FROM sticky_sessions WHERE ${clauses.join(' AND ')} RETURNING key`, params)
     const keys = (res?.rows || []).map((r) => r.key)
-    return { deleted: Number(res?.rowCount) || keys.length, keys }
+    const deleted = Number(res?.rowCount) || keys.length
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return { deleted, keys }
   }
 
   purgeExpired(now = Date.now()) {
-    return this._purge.run(now).changes
+    const cutoff = normalizeInt(now, Date.now())
+    const deleted = this._purge.run(cutoff).changes
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   async purgeExpiredAsync(now = Date.now()) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.purgeExpired(now)
-    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE expires_at < $1', [now])
-    return Number(res?.rowCount) || 0
+    const cutoff = normalizeInt(now, Date.now())
+    const res = await pgPool.query('DELETE FROM sticky_sessions WHERE expires_at < $1', [cutoff])
+    const deleted = Number(res?.rowCount) || 0
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   /** Content fingerprints and device aliases are not conversation slots. */
   dropAliasKeys() {
-    return this._dropAlias.run().changes
+    const deleted = this._dropAlias.run().changes
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   async dropAliasKeysAsync() {
@@ -294,7 +333,9 @@ export class StickyRepo {
         OR key LIKE '%:ch:%'
         OR key LIKE '%:dev:%'
     `)
-    return Number(res?.rowCount) || 0
+    const deleted = Number(res?.rowCount) || 0
+    if (deleted > 0) notifyPrimaryTablesMutated(this.db, ['sticky_sessions'])
+    return deleted
   }
 
   all() {
@@ -313,7 +354,7 @@ export class StickyRepo {
   }
 
   count() {
-    return this._count.get().c
+    return Number(this._count.get()?.c || 0)
   }
 
   async countAsync() {
