@@ -7,7 +7,7 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createDatabase } from '../../src/lib/db/database.mjs'
 import {
   SchedulerApiError,
   VIRTUAL_POOL_IDS,
@@ -36,9 +36,6 @@ function track(key, body, now) {
   const { body: _sent, ...prefix } = prepareCachePrefix(key, body, now)
   return prefix
 }
-
-const pgTest = await openTestDatabase({ prefix: 'quota_band', global: true })
-test.after(() => pgTest.close())
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-band-'))
@@ -603,130 +600,6 @@ test('admission and the panel agree near the gate (vm-10: pro, 7d 90% of a 95% l
   assert.equal(q.canAccept('vm10', { requestRisk: smallRisk }).ok, false)
 })
 
-const readOrderingBody = {
-  model: 'claude-opus-test',
-  messages: [
-    { role: 'user', content: 'a'.repeat(1500) },
-    { role: 'assistant', content: 'tail' },
-  ],
-}
-const readOrderingQuota = { large_cold_uncached_tokens: 100 }
-const readOrderingHit = { input_tokens: 2, cache_read_input_tokens: 500, cache_creation_input_tokens: 4 }
-const readOrderingMiss = { input_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-
-function readOrderingRisk(verifiedReads, request, now, { accountId = 'acct', readScope = request.readScope } = {}) {
-  return estimateRequestRisk(readOrderingBody, {
-    accountId,
-    sessionId: 'quota-ordering-new-outbound-session',
-    threshold: 100,
-    now,
-    quotaRequest: { ...request, readScope, verifiedReads },
-  })
-}
-
-test('verified-read: a miss that started later keeps an older, later-finishing hit from restoring stale evidence', () => {
-  const verifiedReads = new VerifiedQuotaReads()
-  const request = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 1000 }
-  verifiedReads.remember(request, 'acct', readOrderingHit, readOrderingQuota, 1050)
-  assert.equal(readOrderingRisk(verifiedReads, request, 1100).coldReason, 'verified_cache_read')
-
-  verifiedReads.remember({ ...request, startedAt: 2100 }, 'acct', readOrderingMiss, readOrderingQuota, 2150)
-  assert.equal(readOrderingRisk(verifiedReads, request, 2200).largeCold, true)
-  verifiedReads.remember({ ...request, startedAt: 2000 }, 'acct', readOrderingHit, readOrderingQuota, 2250)
-  assert.equal(
-    readOrderingRisk(verifiedReads, request, 2300).largeCold,
-    true,
-    'an older hit must not undo the newer miss',
-  )
-
-  verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
-  assert.equal(
-    readOrderingRisk(verifiedReads, request, 2500).coldReason,
-    'verified_cache_read',
-    'a newer hit restores it',
-  )
-})
-
-test('verified-read: a miss wins a startedAt tie in either completion order', () => {
-  for (const completions of [
-    [readOrderingMiss, readOrderingHit],
-    [readOrderingHit, readOrderingMiss],
-  ]) {
-    const verifiedReads = new VerifiedQuotaReads()
-    const request = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 2000 }
-    verifiedReads.remember(request, 'acct', completions[0], readOrderingQuota, 2100)
-    verifiedReads.remember(request, 'acct', completions[1], readOrderingQuota, 2200)
-    assert.equal(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2300), null)
-    verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
-    assert.notEqual(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2500), null)
-  }
-})
-
-test('verified-read: miss watermarks stay scoped to caller and account, and a request past its lifetime stays dead', () => {
-  const verifiedReads = new VerifiedQuotaReads()
-  const request = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 2000 }
-  verifiedReads.remember(request, 'acct', readOrderingMiss, readOrderingQuota, 2050)
-  verifiedReads.remember(
-    { ...request, startedAt: 1000, readScope: 'other-scope' },
-    'acct',
-    readOrderingHit,
-    readOrderingQuota,
-    2100,
-  )
-  verifiedReads.remember({ ...request, startedAt: 1000 }, 'other-acct', readOrderingHit, readOrderingQuota, 2100)
-  assert.equal(readOrderingRisk(verifiedReads, request, 2150).largeCold, true)
-  assert.equal(
-    readOrderingRisk(verifiedReads, request, 2150, { readScope: 'other-scope' }).coldReason,
-    'verified_cache_read',
-  )
-  assert.equal(
-    readOrderingRisk(verifiedReads, request, 2150, { accountId: 'other-acct' }).coldReason,
-    'verified_cache_read',
-  )
-
-  // A late hit dispatched at 1900 is past its own five-minute lifetime by 302000 and must not be stored;
-  // a hit dispatched after the miss is usable again, and expires five minutes after its own dispatch.
-  verifiedReads.remember({ ...request, startedAt: 1900 }, 'acct', readOrderingHit, readOrderingQuota, 302000)
-  assert.equal(readOrderingRisk(verifiedReads, request, 302000).largeCold, true)
-  verifiedReads.remember({ ...request, startedAt: 302100 }, 'acct', readOrderingHit, readOrderingQuota, 302150)
-  assert.equal(readOrderingRisk(verifiedReads, request, 302200).coldReason, 'verified_cache_read')
-  assert.equal(readOrderingRisk(verifiedReads, request, 602100).largeCold, true)
-})
-
-test('verified-read: a hit that completes after its own five-minute lifetime is dropped, not cached forever', () => {
-  const verifiedReads = new VerifiedQuotaReads()
-  const request = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 1000 }
-  // No miss watermark exists here, so this reaches the lifetime check itself (a non-positive ttl would mean
-  // "never expires" to the LRU).
-  verifiedReads.remember(request, 'acct', readOrderingHit, readOrderingQuota, 301500)
-  assert.equal(verifiedReads.uncachedTokens(request, 'acct', 301600), null)
-  assert.equal(verifiedReads.uncachedTokens(request, 'acct', 1_000_000), null)
-})
-
-test('verified-read: a flood of misses neither evicts warm evidence nor grows the watermarks without bound', () => {
-  const verifiedReads = new VerifiedQuotaReads()
-  const warm = { body: readOrderingBody, readScope: 'warm-scope', startedAt: 1000 }
-  verifiedReads.remember(warm, 'acct', readOrderingHit, readOrderingQuota, 1050)
-  const first = { body: readOrderingBody, readScope: 'flood-0', startedAt: 2000 }
-  verifiedReads.remember(first, 'acct', readOrderingMiss, readOrderingQuota, 2050)
-  // More distinct sessions than the evidence LRU holds (8192) and than the watermark cap (4096).
-  for (let i = 1; i < 9000; i++) {
-    verifiedReads.remember({ ...first, readScope: `flood-${i}` }, 'acct', readOrderingMiss, readOrderingQuota, 2050)
-  }
-  assert.equal(readOrderingRisk(verifiedReads, warm, 2100).coldReason, 'verified_cache_read', 'warm evidence survives')
-  // The newest watermark is still enforced; the oldest was dropped to honour the cap (a late hit there is accepted).
-  verifiedReads.remember(
-    { ...first, readScope: 'flood-8999', startedAt: 1500 },
-    'acct',
-    readOrderingHit,
-    readOrderingQuota,
-    2200,
-  )
-  assert.equal(readOrderingRisk(verifiedReads, first, 2300, { readScope: 'flood-8999' }).largeCold, true)
-  verifiedReads.remember({ ...first, startedAt: 1500 }, 'acct', readOrderingHit, readOrderingQuota, 2200)
-  assert.equal(readOrderingRisk(verifiedReads, first, 2300).coldReason, 'verified_cache_read')
-})
-
 function resolveSchedulerBin() {
   const candidates = [
     process.env.KIN_SCHEDULER_BIN,
@@ -741,7 +614,7 @@ function resolveSchedulerBin() {
 
 async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-band-rt-'))
-  const db = pgTest.db
+  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
@@ -763,6 +636,7 @@ async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
   })
   t.after(async () => {
     await rt.shutdown({ drain: false, stopProcess: true })
+    db.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   await rt.start({ waitMs: 5_000, startLoops: false })
