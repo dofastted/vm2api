@@ -38,11 +38,18 @@ export class SocketRelay {
     this.listening = false
     this.error = null
     this.active = new Set()
+    this._boundIno = null
   }
 
-  /** Listening and the socket file still there: a removed file strands every dialer. */
+  /** Listening and our own bound socket inode is still present at `socketPath`. */
   alive() {
-    return this.listening && fs.existsSync(this.socketPath)
+    if (!this.listening) return false
+    try {
+      const st = fs.lstatSync(this.socketPath)
+      return st.isSocket() && (this._boundIno == null || st.ino === this._boundIno)
+    } catch {
+      return false
+    }
   }
 
   snapshot() {
@@ -76,7 +83,9 @@ export class SocketRelay {
 
   async _listen() {
     if (this.server) return
-    fs.mkdirSync(path.dirname(this.socketPath), { recursive: true, mode: 0o700 })
+    const dir = path.dirname(this.socketPath)
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    fs.chmodSync(dir, 0o700)
     fs.rmSync(this.socketPath, { force: true })
     // Half-open: `docker exec`/attach hijack the connection and half-close their write side
     // after stdin EOF, then read output. Auto-ending here drops every byte of that output.
@@ -84,12 +93,26 @@ export class SocketRelay {
     this.server = server
     await new Promise((resolve, reject) => {
       server.once('error', reject)
-      server.listen(this.socketPath, () => {
-        server.off('error', reject)
-        resolve()
-      })
+      const prevUmask = process.umask(0o077)
+      try {
+        server.listen(this.socketPath, () => {
+          server.off('error', reject)
+          resolve()
+        })
+      } finally {
+        process.umask(prevUmask)
+      }
     })
+    if (this.server !== server) {
+      server.unref?.()
+      return
+    }
     fs.chmodSync(this.socketPath, 0o600)
+    try {
+      this._boundIno = fs.lstatSync(this.socketPath).ino
+    } catch {
+      this._boundIno = null
+    }
     server.on('error', (err) => this.logger.warn(`[cluster] relay ${this.socketPath}: ${err.message}`))
     this.listening = true
   }
@@ -185,7 +208,24 @@ export class SocketRelay {
       server?.unref?.()
       return
     }
+    const boundIno = this._boundIno
+    this._boundIno = null
+    let currentIno = null
+    try {
+      currentIno = fs.lstatSync(this.socketPath).ino
+    } catch {}
+    if (boundIno != null && currentIno != null && currentIno !== boundIno) {
+      // Successor already bound a new inode at `socketPath`; `server.close()` in libuv
+      // unlinks by filename, so leave the old fd unref'd without touching successor's socket.
+      server?.unref?.()
+      return
+    }
     if (server) await new Promise((resolve) => server.close(() => resolve()))
-    fs.rmSync(this.socketPath, { force: true })
+    try {
+      const afterIno = fs.lstatSync(this.socketPath).ino
+      if (boundIno == null || afterIno === boundIno) {
+        fs.rmSync(this.socketPath, { force: true })
+      }
+    } catch {}
   }
 }
