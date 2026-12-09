@@ -2789,6 +2789,15 @@ mod tests {
             default_slot_run_dir(root, &socket_only),
             PathBuf::from("/srv/vm2api/data/cluster/node-1/slots/cf-node")
         );
+        // A token path without a directory part has no run dir to offer; fall back to the socket's parent.
+        let dirless_token = VmRuntimeRecord {
+            worker_token_file: Some(PathBuf::from("internal.token")),
+            ..relay.clone()
+        };
+        assert_eq!(
+            default_slot_run_dir(root, &dirless_token),
+            PathBuf::from("/srv/vm2api/data/cluster/node-1/slots/cf-node")
+        );
         let bare = VmRuntimeRecord {
             kernel_socket: None,
             ..socket_only
