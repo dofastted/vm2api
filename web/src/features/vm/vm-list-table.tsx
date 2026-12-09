@@ -436,25 +436,6 @@ function compactGeminiPlanBadge(plan: string | null): string | null {
   return compact || trimmed
 }
 
-function geminiTelemetryBadge(env: NonNullable<Vm['gemini']>): {
-  enabled: boolean
-  label: '遥测开' | '遥测关'
-  title: string
-} | null {
-  if (typeof env.effective_telemetry_enabled !== 'boolean') return null
-  const override =
-    env.telemetry_enabled === true
-      ? '手动开启'
-      : env.telemetry_enabled === false
-        ? '手动关闭'
-        : '跟随全局'
-  return {
-    enabled: env.effective_telemetry_enabled,
-    label: env.effective_telemetry_enabled ? '遥测开' : '遥测关',
-    title: `Clearcut 遥测：${env.effective_telemetry_enabled ? '开启' : '关闭'}（${override}）`,
-  }
-}
-
 /** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
 const SEC =
   'group-data-[pin=true]/tbl:opacity-100 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 group-aria-expanded:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none'
@@ -943,12 +924,10 @@ const ASC_FIRST: ReadonlySet<SortKey> = new Set(['health'])
 
 function GeminiModelsCell({
   vm,
-  showMeta,
   now,
   theme = 'default',
 }: {
   vm: Vm
-  showMeta: boolean
   now: number
   theme?: VmPageTheme
 }) {
@@ -959,11 +938,9 @@ function GeminiModelsCell({
   const count = availability.total
   const availableCount = availability.availableCount
   const exhaustedCount = availability.exhaustedCount
-  const telemetry = geminiTelemetryBadge(env)
   const geo = env.computer_profile?.egress?.geo ?? null
   const geoChip = formatGeminiGeoChip(geo)
   const geoSource = classifyGeoSource(geo?.source)
-  const metaLabel = telemetry?.label ?? geoChip ?? null
   const displayModelId = (m: (typeof availability.models)[number]): string =>
     m.provider === 'google' ? m.publicId : m.rawId
   const modelDetailLines =
@@ -993,7 +970,6 @@ function GeminiModelsCell({
         : '已拉取模型，但当前无可调用模型'
       : '尚未拉取模型列表',
     ...modelDetailLines,
-    telemetry?.title ?? null,
     geoChip
       ? `出口地区：${formatGeminiGeoLocation(geo)}${geoSource ? `（${geoSource.label}）` : ''}`
       : null,
@@ -1024,18 +1000,6 @@ function GeminiModelsCell({
         <span className={cn('shrink-0', TERT)}>待拉取</span>
       )}
       <GeminiFamilyMiniStrip vm={vm} now={now} theme={theme} />
-      {showMeta && metaLabel ? (
-        <span
-          className={cn(
-            'min-w-0 truncate text-[11px]',
-            telemetry?.enabled
-              ? 'text-[color:var(--status-ok)]'
-              : 'text-muted-foreground'
-          )}
-        >
-          {metaLabel}
-        </span>
-      ) : null}
     </div>
   )
 }
@@ -1108,12 +1072,7 @@ const COLS: Col[] = [
     sort: 'fable',
     cell: (r, now, ctx) =>
       r.vm.gemini ? (
-        <GeminiModelsCell
-          vm={r.vm}
-          showMeta={ctx.pureGemini}
-          now={now}
-          theme={ctx.theme}
-        />
+        <GeminiModelsCell vm={r.vm} now={now} theme={ctx.theme} />
       ) : (
         <QuotaCell
           vm={r.vm}
@@ -1430,7 +1389,7 @@ function AccountBadges({
  * 「次要信息常显」时，账号（邮箱 · 运行方式 · 凭证 · 机器）和出口各占一列，有表头、上下对齐，
  * 不再挤在槽位格里；内容和原来悬停时出现的一样。不常显时账号与出口摘要放在槽位名的悬停提示里，
  * 出口芯片以不占布局宽度的右侧悬浮层保留（悬停 / 聚焦 / 展开时显示并可点击探测）。
- * Gemini 的账号徽章与出口地区、遥测也遵循相同的列 / 浮层契约。
+ * Gemini 的账号徽章与出口地区也遵循相同的列 / 浮层契约。
  */
 function slotAccountSummary(vm: Vm, now: number): string {
   const email = slotRawEmail(vm)
@@ -1533,7 +1492,6 @@ function ExitCell({ vm }: { vm: Vm }) {
         .filter(Boolean)
         .join(' · ')
     : undefined
-  const telemetry = geminiTelemetryBadge(vm.gemini)
   return (
     <>
       <ProxyChip vm={vm} compact />
@@ -1548,19 +1506,6 @@ function ExitCell({ vm }: { vm: Vm }) {
           title={geoTitle}
         >
           {geoChip}
-        </span>
-      ) : null}
-      {telemetry ? (
-        <span
-          className={cn(
-            'shrink-0 rounded-[3px] px-1 text-[10px] leading-[1.5] font-medium',
-            telemetry.enabled
-              ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
-              : 'bg-muted text-muted-foreground'
-          )}
-          title={telemetry.title}
-        >
-          {telemetry.label}
         </span>
       ) : null}
     </>
@@ -2406,7 +2351,7 @@ export function VmTable({
                     : '调度 · 优先级 / Gemini 状态'
                   : c.id === 'fable' && total.gemini > 0
                     ? colCtx.pureGemini
-                      ? '模型 · 遥测'
+                      ? '模型'
                       : 'Fable / 模型'
                     : c.label
               return (

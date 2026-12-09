@@ -555,7 +555,8 @@ describe('VM account column kernel label', () => {
     const hostOnly = renderSlots(<VmTable vms={[gemini]} />)
     expect(hostOnly).toContain('role="switch"')
     expect(hostOnly).not.toContain('24h 无请求')
-    expect(hostOnly).toContain('模型 · 遥测')
+    expect(hostOnly).toContain('>模型<')
+    expect(hostOnly).not.toContain('模型 · 遥测')
     expect(hostOnly).not.toContain('不适用')
   })
 
@@ -1026,7 +1027,8 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).toContain('>95.0%</b>')
     expect(table).toContain('>75%</span>')
     expect(table).toContain('>40%</span>')
-    expect(table).toContain('模型 · 遥测')
+    expect(table).toContain('>模型<')
+    expect(table).not.toContain('模型 · 遥测')
     expect(table).toContain('>可用 1/2 模型</span>')
     expect(table).not.toContain('不适用')
     expect(table).not.toContain('CRAGAnti')
@@ -1534,8 +1536,10 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(pureHtml).toContain('>alice.ultra.ops@gmail.com</span>')
     expect(pureHtml).toContain('>Ultra 20x</span>')
     expect(pureHtml).toContain('>US·CA</span>')
-    expect(pureHtml).toContain('>遥测开</span>')
-    expect(pureHtml).toContain('模型 · 遥测')
+    expect(pureHtml).toContain('>模型<')
+    expect(pureHtml).not.toContain('模型 · 遥测')
+    expect(pureHtml).not.toContain('遥测开')
+    expect(pureHtml).not.toContain('遥测关')
     expect(pureHtml).toContain('>4 模型</span>')
     expect(pureHtml).toContain(
       'gemini-2.5-pro、gemini-2.5-flash、claude-sonnet-4-6、gpt-5'
@@ -1545,7 +1549,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(pureHtml).not.toContain('无凭证')
     expect(pureHtml).not.toContain('不适用')
 
-    // Deduplicates when name equals email; shows 遥测关 when explicitly false
+    // Deduplicates when name equals email; hides telemetry badges even when explicitly false
     const sameNameSlot = geminiSlot({
       ...baseEnv,
       id: 'gem-dedup',
@@ -1555,7 +1559,8 @@ describe('VM table first-column resize and Gemini presentation', () => {
     })
     const dedupHtml = renderTable(<VmTable vms={[sameNameSlot]} />)
     expect(dedupHtml.match(/>alice\.ultra\.ops@gmail\.com</g)).toHaveLength(1)
-    expect(dedupHtml).toContain('>遥测关</span>')
+    expect(dedupHtml).not.toContain('遥测关')
+    expect(dedupHtml).not.toContain('遥测开')
 
     // Unknown telemetry must NOT be disguised as 遥测关; API Key shows API Key badge and 按量
     const unknownTelemetryApiKey = geminiSlot({
@@ -1627,7 +1632,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     expect(exhaustedHtml).toContain('gemini-2.5-flash：余 65%')
   })
 
-  it('renders native Windows computer profile, egress geo, and Clearcut telemetry in VmRowDetail and handles legacy missing profile', () => {
+  it('renders compact Gemini status in VmRowDetail without sprawling computer profile, telemetry, or reset UI', () => {
     const richSlot = geminiSlot({
       id: 'gem-detail-1',
       name: 'Detail Gemini',
@@ -1694,25 +1699,24 @@ describe('VM table first-column resize and Gemini presentation', () => {
         onOpenDetail={() => undefined}
       />
     )
-    expect(detailHtml).toContain('原生电脑画像与遥测')
-    expect(detailHtml).toContain('Windows · v2')
-    expect(detailHtml).toContain('WIN-LAB-09')
-    expect(detailHtml).toContain('AA:BB:CC:DD:EE:FF')
-    expect(detailHtml).toContain('install-…8899')
-    expect(detailHtml).toContain('title="install-00112233445566778899"')
-    expect(detailHtml).toContain('devfp-99…1100')
-    expect(detailHtml).toContain('thinkpad-x1-win11')
-    expect(detailHtml).toContain('203.0.113.9')
-    expect(detailHtml).toContain('绑定 203.0.113.5')
-    expect(detailHtml).toContain('New York · US')
-    expect(detailHtml).toContain('>兜底</span>')
-    expect(detailHtml).toContain('America/New_York')
-    expect(detailHtml).toContain('遥测开')
-    expect(detailHtml).toContain('手动开启')
     expect(detailHtml).toContain('ops.ny@gmail.com')
-    expect(detailHtml).toContain('client-i…nt.com')
-    expect(detailHtml).not.toContain('secret-middle')
-    expect(detailHtml).toContain('已接受')
+    expect(detailHtml).toContain('Google AI Pro')
+    expect(detailHtml).toContain('已发现 1 个模型')
+    expect(detailHtml).toContain('请求健康')
+    expect(detailHtml).toContain('用量窗口')
+    expect(detailHtml).toContain('成本')
+    for (const removed of [
+      '原生电脑画像与遥测',
+      'Clearcut 遥测',
+      '重置硬件指纹',
+      'WIN-LAB-09',
+      'AA:BB:CC:DD:EE:FF',
+      'devfp-99',
+      '遥测开',
+      '遥测关',
+    ]) {
+      expect(detailHtml).not.toContain(removed)
+    }
 
     // Legacy account without computer_profile and unknown telemetry
     const legacySlot = geminiSlot({
@@ -1741,12 +1745,16 @@ describe('VM table first-column resize and Gemini presentation', () => {
         onOpenDetail={() => undefined}
       />
     )
-    expect(legacyHtml).toContain(
-      '尚未生成原生电脑画像（可在导入页重置硬件指纹生成）'
-    )
-    expect(legacyHtml).toContain('遥测未上报')
-    expect(legacyHtml).toContain('跟随全局')
-    expect(legacyHtml).not.toContain('遥测关')
+    expect(legacyHtml).toContain('尚未拉取模型')
+    for (const removed of [
+      '原生电脑画像',
+      '重置硬件指纹',
+      '遥测未上报',
+      '遥测开',
+      '遥测关',
+    ]) {
+      expect(legacyHtml).not.toContain(removed)
+    }
   })
 
   it('handles 3-way daily_session_limit override (inherit null vs 0 unlimited vs positive cap)', () => {
@@ -2194,11 +2202,11 @@ describe('VM list secondary info columns', () => {
         expect(primary).not.toContain(text)
         expect(account).toContain(text)
       }
-      for (const text of ['>US·CA</span>', '>遥测开</span>']) {
-        expect(primary).not.toContain(text)
-        expect(exit).toContain(text)
-        if (pinned) expect(account).not.toContain(text)
-      }
+      expect(primary).not.toContain('>US·CA</span>')
+      expect(exit).toContain('>US·CA</span>')
+      if (pinned) expect(account).not.toContain('>US·CA</span>')
+      expect(html).not.toContain('遥测开')
+      expect(html).not.toContain('遥测关')
       expect(account).not.toContain('当前内核')
       if (pinned) {
         expect(account).not.toContain('gem-layout@example.com')

@@ -22,10 +22,15 @@ import {
 } from './gemini-identity-section'
 import {
   buildGeminiCredentialFilename,
+  defaultGeminiEnvName,
+  ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiProxyAddress,
   geminiProxyOptionLabel,
+  geminiSeats,
+  importGeminiProxyText,
   isGeminiProxy,
+  parseGeminiProxyHint,
   patchGeminiEnvironmentTelemetry,
   probeGeminiEnvironmentUsage,
   reauthorizeGeminiWithRt,
@@ -146,6 +151,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asAdmin).toContain('控制面无权访问 Gemini 控制 socket')
   expect(asAdmin).toContain('设置 → Gemini 维护：诊断与维护')
   expect(asAdmin).not.toContain('创建 Gemini 环境')
+  expect(asAdmin).not.toContain('获取 Google 授权链接并开始导入')
 
   const asUser = showGemini(
     false,
@@ -157,6 +163,7 @@ test('Gemini shows the socket failure without claiming the service is disabled',
   expect(asUser).toContain('控制面无权访问 Gemini 控制 socket')
   expect(asUser).toContain('请联系管理员在「设置 → Gemini 维护」诊断与维护。')
   expect(asUser).not.toContain('创建 Gemini 环境')
+  expect(asUser).not.toContain('获取 Google 授权链接并开始导入')
 })
 
 test('VM details distinguish missing Antigravity files from OAuth host prerequisites', () => {
@@ -184,16 +191,31 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
   expect(sandboxHtml).toContain('宿主机非特权沙箱（bwrap）不可用')
 })
 
-test('Gemini import only displays eligible platform SOCKS5 and leaves inventory management to VM', () => {
+test('Gemini import renders streamlined 2-choice OAuth / RT-JSON flow without API key or clutter', () => {
   const html = showGemini(true)
   expect(html).toContain('不创建虚拟机')
   expect(html).toContain('兑换当前版本的 CRAGGemini 内核')
-  expect(html).toContain('Gemini API Key')
-  expect(html).toContain('导入账号 JSON / Refresh Token')
+  expect(html).toContain('配置或选择出口代理')
+  expect(html).toContain('粘贴代理配置')
+  expect(html).toContain('导入并选用')
+  expect(html).toContain('获取 Google 授权链接并开始导入')
+  expect(html).toContain('Google 授权')
+  expect(html).toContain('使用 RT 或者 JSON 格式导入')
+  expect(html.match(/name="gemini-auth-method"/g)).toHaveLength(2)
+  expect(html).not.toContain('Gemini API Key')
+  expect(html).not.toContain('gemini-api-key')
+  expect(html).not.toContain('导入 Gemini API Key')
   expect(html).toContain('允许的平台代理')
   expect(html).not.toContain('租户代理')
   expect(html).not.toContain('宿主直连')
   expect(html).not.toContain('fixture@example.test')
+  expect(html).not.toContain('gemini-name')
+  expect(html).not.toContain('环境名称')
+  expect(html).not.toContain('Clearcut 遥测')
+  expect(html).not.toContain('设备指纹与 Clearcut 遥测')
+  expect(html).not.toContain('重置硬件指纹')
+  expect(html).not.toContain('重置指纹')
+  expect(html).not.toContain('重置环境')
 })
 
 test('VM page renders Gemini inventory and measured data without treating the host as a VM slot', () => {
@@ -958,16 +980,10 @@ test('Gemini telemetry & fingerprint API helpers match frozen backend routes and
   }
 })
 
-test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint, egress IP/Geo badges, and reset button', () => {
+test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keeping core account controls', () => {
   const fullInstallId = '9f86d081-884c-4d65-9a2f-e0123456789a'
   const client = new QueryClient()
   client.setQueryData(['panel', 'me'], { role: 'admin' })
-  client.setQueryData(['panel', 'gemini', 'config'], {
-    ok: true,
-    telemetry_enabled: false,
-    default_platform: 'windows',
-    fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
-  })
   client.setQueryData(['panel', 'gemini-environments'], {
     available: true,
     payload_state: 'installed',
@@ -982,6 +998,9 @@ test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint,
         runtime_ready: true,
         billing_ready: true,
         kernel_version: '0.5.5',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-02T00:00:00Z',
+        models_discovered: true,
         models: ['gemini-2.5-pro'],
         telemetry_enabled: true,
         effective_telemetry_enabled: true,
@@ -1009,108 +1028,331 @@ test('Gemini detail renders per-account Clearcut telemetry, Windows fingerprint,
             source_profile: 'dell-optiplex-win11',
           },
         },
-        account: null,
-      },
-      {
-        id: 'gemini-fallback',
-        name: '兜底地理环境',
-        proxy_id: 'px-one',
-        auth_state: 'authorized',
-        auth_method: 'oauth',
-        runtime_ready: true,
-        billing_ready: false,
-        kernel_version: '0.5.5',
-        models: [],
-        telemetry_enabled: null,
-        effective_telemetry_enabled: false,
-        computer_profile: {
-          platform: 'windows',
-          fingerprint_rev: 1,
-          egress: {
-            bound_ip: '203.0.113.9',
-            geo: {
-              country: 'United States',
-              iso3166: 'US',
-              region: 'New York',
-              city: 'New York',
-              timezone: 'America/New_York',
-              source: 'fallback_random',
-            },
-          },
-          device: {
-            hostname: 'DESKTOP-NY01',
-            mac_address: 'D4:5D:64:12:34:56',
-            installation_id: '11223344-5566-4777-8888-99aabbccddee',
-          },
+        account: {
+          state: 'ok',
+          checked_at: '2026-12-02T00:00:00Z',
+          email: 'win@example.test',
+          project_id: 'proj-win',
+          region: 'US',
+          plan: 'Google AI Pro',
+          expires_at: null,
+          quotas: [],
+          credits: [],
         },
-        account: null,
       },
+    ],
+  })
+  client.setQueryData(['panel', 'gemini-egress-options'], {
+    proxies: [
       {
-        id: 'gemini-legacy',
-        name: '旧环境无指纹',
-        proxy_id: 'px-one',
-        auth_state: 'authorized',
-        auth_method: 'oauth',
-        runtime_ready: true,
-        billing_ready: false,
-        kernel_version: '0.5.0',
-        models: [],
-        account: null,
+        id: 'px-one',
+        label: '允许的平台代理',
+        host: '45.67.89.10',
+        port: 1080,
+        enabled: true,
+        status: 'ok',
+        kind: 'socks5',
+        address_family: 4,
       },
     ],
   })
 
-  const importHtml = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <GeminiEnvironments />
-    </QueryClientProvider>
-  )
-  expect(importHtml).toContain('Clearcut 遥测')
-  expect(importHtml).toContain('跟随全局（关闭）')
-
-  const measuredHtml = renderToStaticMarkup(
+  const detailHtml = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <GeminiEnvironments environmentId='gemini-win' />
     </QueryClientProvider>
   )
-  expect(measuredHtml).toContain('设备指纹与 Clearcut 遥测')
-  expect(measuredHtml).toContain('Windows · v2')
-  expect(measuredHtml).toContain('遥测生效：开启')
-  expect(measuredHtml).toContain('单账号覆写')
-  expect(measuredHtml).toContain('198.51.100.77')
-  expect(measuredHtml).toContain('Los Angeles, California · US')
-  expect(measuredHtml).toContain('>实测<')
-  expect(measuredHtml).toContain('America/Los_Angeles')
-  expect(measuredHtml).toContain('DESKTOP-7K2M9QA')
-  expect(measuredHtml).toContain('00:1B:44:11:3A:B7')
-  expect(measuredHtml).toContain('9f86d081…789a')
-  expect(measuredHtml).toContain('hw-abc12…0xyz')
-  expect(measuredHtml).toContain('fp-98765…1234')
-  expect(measuredHtml).toContain('dell-optiplex-win11')
-  expect(measuredHtml).toContain(`title="${fullInstallId}"`)
-  expect(measuredHtml).toContain('aria-label="复制Installation ID"')
-  expect(measuredHtml).toContain('重置硬件指纹')
-  expect(measuredHtml).toContain('探测额度 (agy /usage)')
+  // Core account & action controls remain available
+  expect(detailHtml).toContain('win@example.test')
+  expect(detailHtml).toContain('45.67.89.10:1080')
+  expect(detailHtml).toContain('gemini-2.5-pro')
+  expect(detailHtml).toContain('探测额度 (agy /usage)')
+  expect(detailHtml).toContain('基础与调度配置')
+  expect(detailHtml).toContain('Win 实测环境')
 
-  const fallbackHtml = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-fallback' />
-    </QueryClientProvider>
-  )
-  expect(fallbackHtml).toContain('遥测生效：关闭')
-  expect(fallbackHtml).toContain('继承全局配置')
-  expect(fallbackHtml).toContain('跟随全局（关闭）')
-  expect(fallbackHtml).toContain('New York · US')
-  expect(fallbackHtml).toContain('>兜底<')
-  expect(fallbackHtml).toContain('America/New_York')
+  // Identity, telemetry, reset, and noisy internal diagnostic rows are removed
+  expect(detailHtml).not.toContain('设备指纹与 Clearcut 遥测')
+  expect(detailHtml).not.toContain('单账号 Clearcut 遥测')
+  expect(detailHtml).not.toContain('遥测生效')
+  expect(detailHtml).not.toContain('DESKTOP-7K2M9QA')
+  expect(detailHtml).not.toContain('9f86d081…789a')
+  expect(detailHtml).not.toContain('重置硬件指纹')
+  expect(detailHtml).not.toContain('重置指纹')
+  expect(detailHtml).not.toContain('重置环境')
+  expect(detailHtml).not.toContain('公共 API 端到端验证')
+  expect(detailHtml).not.toContain('逐回合结算数据')
+  expect(detailHtml).not.toContain('环境 ID')
+  expect(detailHtml).not.toContain('创建 / 更新')
+  expect(detailHtml).not.toContain('状态含义')
+  expect(detailHtml).not.toContain('0.5.5')
+})
 
-  const legacyHtml = renderToStaticMarkup(
-    <QueryClientProvider client={client}>
-      <GeminiEnvironments environmentId='gemini-legacy' />
-    </QueryClientProvider>
+test('Gemini import helpers generate default names, parse proxy hints, import/dedupe proxies, and retry OAuth idempotently', async () => {
+  expect(defaultGeminiEnvName(null, 'custom@example.com')).toBe(
+    'custom@example.com'
   )
-  expect(legacyHtml).toContain('尚未生成原生 Windows 电脑指纹摘要')
-  expect(legacyHtml).toContain('重置硬件指纹')
+  const auto = defaultGeminiEnvName({
+    id: 'px-1',
+    label: '美国节点',
+    host: '1.2.3.4',
+    port: 1080,
+  })
+  expect(auto.startsWith('gemini-美国节点-')).toBe(true)
+  expect(auto.length).toBeLessThanOrEqual(80)
+
+  expect(parseGeminiProxyHint('socks5://u:p@1.2.3.4:1080')).toEqual({
+    host: '1.2.3.4',
+    port: '1080',
+  })
+  expect(parseGeminiProxyHint('http://proxy.example:8080')).toEqual({
+    host: 'proxy.example',
+    port: '8080',
+  })
+  expect(parseGeminiProxyHint('198.51.100.2:1080:user:pass')).toEqual({
+    host: '198.51.100.2',
+    port: '1080',
+  })
+
+  const storage = new Map<string, string>()
+  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+    clear: () => storage.clear(),
+  })
+  setSession('tok-admin')
+
+  const calls: Array<{ url: string; method: string; body?: unknown }> = []
+  let authCallCount = 0
+  const proxy1 = {
+    id: 'px-new',
+    host: '203.0.113.10',
+    port: 1080,
+    enabled: true,
+    kind: 'socks5',
+    address_family: 4,
+    status: 'unknown',
+  }
+  const proxy2 = {
+    id: 'px-alt',
+    host: '203.0.113.20',
+    port: 1080,
+    enabled: true,
+    kind: 'http',
+    address_family: 4,
+    status: 'ok',
+  }
+  let duplicateMode = false
+
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method || 'GET'
+    const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ url, method, body: parsedBody })
+
+    if (url === '/api/panel/proxies/import' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: duplicateMode
+            ? {
+                added: 0,
+                skipped: 1,
+                items: [],
+                skip_details: [
+                  { line: '203.0.113.10:1080', reason: 'duplicate' },
+                ],
+              }
+            : { added: 1, skipped: 0, items: [proxy1], skip_details: [] },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url === '/api/panel/proxies' && method === 'GET') {
+      return new Response(
+        JSON.stringify({ ok: true, data: { proxies: [proxy1, proxy2] } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (url === '/api/panel/gemini/environments' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            id: 'gemini-created-1',
+            name: parsedBody.name,
+            proxy_id: parsedBody.proxy_id,
+            auth_method: 'oauth',
+            auth_state: 'unverified',
+            runtime_ready: false,
+            billing_ready: false,
+            kernel_version: '0.6.0',
+            created_at: null,
+            updated_at: null,
+            models: [],
+            account: null,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (
+      url === '/api/panel/gemini/environments/gemini-created-1/proxy' &&
+      method === 'PUT'
+    ) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            id: 'gemini-created-1',
+            name: 'rebound',
+            proxy_id: parsedBody.proxy_id,
+            auth_method: 'oauth',
+            auth_state: 'unverified',
+            runtime_ready: false,
+            billing_ready: false,
+            kernel_version: '0.6.0',
+            created_at: null,
+            updated_at: null,
+            models: [],
+            account: null,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    if (
+      url === '/api/panel/gemini/environments/gemini-created-1/authorization' &&
+      method === 'POST'
+    ) {
+      authCallCount += 1
+      if (authCallCount === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'gemini_authorization_unavailable',
+              message: '代理连通失败',
+            },
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            attempt_id: 'att-1',
+            url: 'https://accounts.google.com/o/oauth2/auth?state=att-1',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
+    return new Response(
+      JSON.stringify({ ok: false, error: { message: 'unexpected' } }),
+      {
+        status: 500,
+      }
+    )
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  try {
+    const client = new QueryClient()
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      payload_state: 'installed',
+      environments: [],
+    })
+
+    // 1. Fresh proxy import never sends bind_vm_id
+    const fresh = await importGeminiProxyText({
+      client,
+      text: '203.0.113.10:1080:user:pass',
+    })
+    expect(fresh.reused).toBe(false)
+    expect(fresh.proxy.id).toBe('px-new')
+    expect(calls[0]).toEqual({
+      url: '/api/panel/proxies/import',
+      method: 'POST',
+      body: { text: '203.0.113.10:1080:user:pass' },
+    })
+
+    // 2. Duplicate proxy looks up existing row in /api/panel/proxies and checks seats
+    duplicateMode = true
+    const dup = await importGeminiProxyText({
+      client,
+      text: '203.0.113.10:1080:user:pass',
+      seats: geminiSeats(1, []),
+    })
+    expect(dup.reused).toBe(true)
+    expect(dup.proxy.id).toBe('px-new')
+
+    await expect(
+      importGeminiProxyText({
+        client,
+        text: '203.0.113.10:1080:user:pass',
+        seats: geminiSeats(1, [{ id: 'gemini-existing', proxy_id: 'px-new' }]),
+      })
+    ).rejects.toThrow('Gemini 席位已满')
+
+    // 3. Direct OAuth flow: creates env with default name & telemetry_enabled=null,
+    //    caches draft on POST .../authorization failure, rebinds when proxy changes, and never double-creates
+    let draft: { id: string; proxyId: string } | null = null
+    await expect(
+      ensureGeminiOAuthImport({
+        client,
+        proxy: proxy1,
+        draft,
+        onDraft: (next) => {
+          draft = next
+        },
+      })
+    ).rejects.toThrow('代理连通失败')
+    expect(draft).toEqual({ id: 'gemini-created-1', proxyId: 'px-new' })
+
+    const createCall = calls.find(
+      (c) => c.url === '/api/panel/gemini/environments' && c.method === 'POST'
+    )
+    expect(createCall?.body).toMatchObject({
+      proxy_id: 'px-new',
+      auth_method: 'oauth',
+      telemetry_enabled: null,
+    })
+    expect(
+      typeof (createCall?.body as { name?: string })?.name === 'string' &&
+        (createCall?.body as { name: string }).name.length > 0
+    ).toBe(true)
+
+    // Retry after switching proxy -> rebinds existing env instead of POST /environments
+    const retry = await ensureGeminiOAuthImport({
+      client,
+      proxy: proxy2,
+      draft,
+      onDraft: (next) => {
+        draft = next
+      },
+    })
+    expect(retry.environmentId).toBe('gemini-created-1')
+    expect(retry.proxyId).toBe('px-alt')
+    expect(retry.auth.attempt_id).toBe('att-1')
+    expect(
+      calls.filter(
+        (c) => c.url === '/api/panel/gemini/environments' && c.method === 'POST'
+      )
+    ).toHaveLength(1)
+    expect(
+      calls.filter(
+        (c) =>
+          c.url === '/api/panel/gemini/environments/gemini-created-1/proxy' &&
+          c.method === 'PUT'
+      )
+    ).toHaveLength(1)
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })
 
 test('EnvironmentData defensively folds Google tiered models and accepts model_efforts while preserving ag- third-party models', () => {
