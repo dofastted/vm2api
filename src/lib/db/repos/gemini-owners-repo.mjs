@@ -8,14 +8,8 @@
 import { getDb } from '../database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
-function normalizeEnvId(value) {
-  const s = String(value ?? '').trim()
-  if (!s) return ''
-  return s.startsWith('gemini:') ? s.slice('gemini:'.length).trim() : s
-}
-
 function normalizeOwner(value) {
-  const s = String(value ?? '').trim()
+  const s = String(value || '').trim()
   return s || null
 }
 
@@ -44,7 +38,7 @@ export class GeminiOwnersRepo {
   }
 
   getOwner(envId) {
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return null
     try {
       const row = this._get.get(id)
@@ -56,7 +50,7 @@ export class GeminiOwnersRepo {
   }
 
   setOwner(envId, ownerUserId) {
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
@@ -73,7 +67,7 @@ export class GeminiOwnersRepo {
   }
 
   remove(envId) {
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return false
     const removed = (this._delete.run(id)?.changes || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
@@ -84,9 +78,8 @@ export class GeminiOwnersRepo {
     const out = new Map()
     try {
       for (const row of this._list.all()) {
-        const id = normalizeEnvId(row?.env_id)
         const owner = normalizeOwner(row?.owner_user_id)
-        if (id && owner) out.set(id, owner)
+        if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
     } catch (err) {
       if (isMissingTableError(err)) return out
@@ -99,10 +92,7 @@ export class GeminiOwnersRepo {
     const owner = normalizeOwner(ownerUserId)
     if (!owner) return []
     try {
-      return this._listByOwner
-        .all(owner)
-        .map((r) => normalizeEnvId(r.env_id))
-        .filter(Boolean)
+      return this._listByOwner.all(owner).map((r) => String(r.env_id))
     } catch (err) {
       if (isMissingTableError(err)) return []
       throw err
@@ -116,7 +106,7 @@ export class GeminiOwnersRepo {
   async getOwnerAsync(envId) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.getOwner(envId)
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return null
     try {
       const { rows } = await pgPool.query(
@@ -133,7 +123,7 @@ export class GeminiOwnersRepo {
   async setOwnerAsync(envId, ownerUserId) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.setOwner(envId, ownerUserId)
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
@@ -159,7 +149,7 @@ export class GeminiOwnersRepo {
   async removeAsync(envId) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.remove(envId)
-    const id = normalizeEnvId(envId)
+    const id = String(envId || '').trim()
     if (!id) return false
     const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
     const removed = (res?.rowCount || 0) > 0
@@ -174,9 +164,8 @@ export class GeminiOwnersRepo {
     try {
       const { rows } = await pgPool.query('SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners')
       for (const row of rows) {
-        const id = normalizeEnvId(row?.env_id)
         const owner = normalizeOwner(row?.owner_user_id)
-        if (id && owner) out.set(id, owner)
+        if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
     } catch (err) {
       if (isMissingTableError(err)) return out
@@ -195,7 +184,7 @@ export class GeminiOwnersRepo {
         'SELECT env_id, owner_user_id, created_at FROM gemini_environment_owners WHERE owner_user_id = $1',
         [owner],
       )
-      return rows.map((r) => normalizeEnvId(r.env_id)).filter(Boolean)
+      return rows.map((r) => String(r.env_id))
     } catch (err) {
       if (isMissingTableError(err)) return []
       throw err
