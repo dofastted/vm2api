@@ -9,6 +9,8 @@ import { getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
+import { RedeemCodesRepo } from '../../src/lib/db/repos/redeem-codes-repo.mjs'
+import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
 async function tmpRepo(t) {
@@ -596,4 +598,94 @@ test('Gemini bare and canonical vm_id rows merge on PG18 across billing, stats, 
   assert.equal(healthRes.status, 200)
   assert.equal(healthRes.body.data.top_errors[0]?.code, 'gemini_inference_failed')
   assert.equal(healthRes.body.data.top_errors[0]?.count, 1)
+})
+
+test('RedeemCodesRepo PG18 + sync: numeric BIGSERIAL IDs, atomic user credit rollback, fail-closed expiry, and FOR UPDATE concurrency', async (t) => {
+  const { db, testDb } = await tmpRepo(t)
+  const pgPool = testDb.pgPool
+  const users = new UsersRepo(db, { pgPool })
+  const repo = new RedeemCodesRepo(db, { pgPool })
+  const syncRepo = new RedeemCodesRepo(db)
+
+  const nowIso = new Date().toISOString()
+  await users.insertAsync({
+    id: 'u-active-1',
+    username: 'redeem_alice',
+    password_hash: 'h',
+    role: 'user',
+    balance: 10,
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+  await users.insertAsync({
+    id: 'u-active-2',
+    username: 'redeem_bob',
+    password_hash: 'h',
+    role: 'user',
+    balance: 5,
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+  await users.insertAsync({
+    id: 'u-deleted',
+    username: 'redeem_ghost',
+    password_hash: 'h',
+    role: 'user',
+    balance: 0,
+    created_at: nowIso,
+    updated_at: nowIso,
+  })
+
+  // Warm L1 cache for u-deleted, then soft-delete directly in PG to simulate cross-instance race.
+  assert.equal((await users.getByIdAsync('u-deleted'))?.id, 'u-deleted')
+  await pgPool.query('UPDATE users SET deleted_at = $1 WHERE id = $2', [nowIso, 'u-deleted'])
+
+  // 1. Numeric BIGSERIAL id, whitespace code fallback, and safe non-integer removeAsync
+  const created = await repo.createAsync({ value: 25.5, code: '   ', notes: 'promo' })
+  assert.equal(typeof created.id, 'number')
+  assert.match(created.code, /^kin-[0-9a-f]{24}$/)
+  assert.equal(await repo.removeAsync('not-a-bigint'), false)
+  assert.equal(await repo.removeAsync(-1), false)
+
+  // 2. Soft-deleted / missing user rolls back without burning the redeem code
+  const ghostAttempt = await repo.redeemAsync(created.code, 'u-deleted')
+  assert.deepEqual(ghostAttempt, { ok: false, error: 'user_not_found' })
+  assert.equal((await repo.getByCodeAsync(created.code))?.status, 'unused')
+
+  const syncGhostAttempt = syncRepo.redeem(created.code, 'u-nonexistent')
+  assert.deepEqual(syncGhostAttempt, { ok: false, error: 'user_not_found' })
+  assert.equal(syncRepo.getByCode(created.code)?.status, 'unused')
+
+  // 3. Malformed and elapsed expires_at fail closed without burning the code
+  const malformedExp = await repo.createAsync({ value: 10, expires_at: 'not-a-valid-date' })
+  assert.deepEqual(await repo.redeemAsync(malformedExp.code, 'u-active-1'), { ok: false, error: 'code_expired' })
+  assert.equal((await repo.getByCodeAsync(malformedExp.code))?.status, 'unused')
+
+  const pastExp = await repo.createAsync({ value: 10, expires_at: '2020-01-01T00:00:00.000Z' })
+  assert.deepEqual(await repo.redeemAsync(pastExp.code, 'u-active-1'), { ok: false, error: 'code_expired' })
+
+  // 4. Concurrent redeemAsync on the same voucher credits exactly once via FOR UPDATE
+  const [r1, r2] = await Promise.all([
+    repo.redeemAsync(created.code, 'u-active-1'),
+    repo.redeemAsync(created.code, 'u-active-2'),
+  ])
+  const winners = [r1, r2].filter((r) => r.ok)
+  const losers = [r1, r2].filter((r) => !r.ok)
+  assert.equal(winners.length, 1)
+  assert.equal(typeof winners[0].code.id, 'number')
+  assert.deepEqual(losers, [{ ok: false, error: 'code_used' }])
+  assert.equal(await repo.removeAsync(created.id), false, 'used voucher must stay in audit ledger')
+
+  const b1 = (await users.getByIdAsync('u-active-1')).balance
+  const b2 = (await users.getByIdAsync('u-active-2')).balance
+  assert.ok(Math.abs(b1 + b2 - (10 + 5 + 25.5)) < 1e-6, `expected total balance 40.5, got ${b1 + b2}`)
+
+  // 5. Sync redeem credits active user and returns numeric ID
+  const syncVoucher = syncRepo.create({ value: 12, code: '  kin-custom-sync-1  ' })
+  assert.equal(syncVoucher.code, 'kin-custom-sync-1')
+  assert.equal(typeof syncVoucher.id, 'number')
+  const syncRedeemed = syncRepo.redeem('  kin-custom-sync-1  ', 'u-active-1')
+  assert.equal(syncRedeemed.ok, true)
+  assert.equal(syncRedeemed.code.status, 'used')
+  assert.equal(typeof syncRedeemed.code.id, 'number')
 })
