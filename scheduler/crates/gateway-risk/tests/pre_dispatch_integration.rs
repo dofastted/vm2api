@@ -85,6 +85,7 @@ fn make_input<'a>(api_key: &'a ApiKeyAuthRecord, model: &str, text: &str) -> Pre
         client_ip: Some(CompactString::const_new("10.0.0.1")),
         headers: BTreeMap::new(),
         messages_tail_text: text.to_owned(),
+        is_auto_mode_classifier: false,
     }
 }
 
