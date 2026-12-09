@@ -19,15 +19,72 @@ const LIVE_VM_COLUMNS = `id, name, status, schedulable, email, account_uuid, org
   oauth_expires_at, oauth_source, proxy_id, claude_code_version, timezone, locale,
   owner_user_id, origin, vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at`
 
+const CODEX_SECRET_KEYS = new Set([
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'accessToken',
+  'refreshToken',
+  'idToken',
+  'OPENAI_API_KEY',
+  'openai_api_key',
+  'api_key',
+  'apiKey',
+])
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const MAX_SANITIZE_DEPTH = 16
+
+function nonEmptySecret(val) {
+  return typeof val === 'string' && val.trim().length > 0
+}
+
+function sanitizeCodexNode(val, flags, active, depth) {
+  if (depth > MAX_SANITIZE_DEPTH) return null
+  if (val == null || typeof val !== 'object') return val
+  if (active.has(val)) return null
+  active.add(val)
+  try {
+    if (Array.isArray(val)) {
+      return val.map((item) => sanitizeCodexNode(item, flags, active, depth + 1))
+    }
+    const out = {}
+    for (const [k, v] of Object.entries(val)) {
+      if (PROTOTYPE_KEYS.has(k)) continue
+      if (k === 'access_token' || k === 'accessToken') {
+        if (nonEmptySecret(v)) flags.hasAccess = true
+        continue
+      }
+      if (k === 'refresh_token' || k === 'refreshToken') {
+        if (nonEmptySecret(v)) flags.hasRefresh = true
+        continue
+      }
+      if (CODEX_SECRET_KEYS.has(k)) continue
+      out[k] = sanitizeCodexNode(v, flags, active, depth + 1)
+    }
+    return out
+  } finally {
+    active.delete(val)
+  }
+}
+
 function stripCodexSecrets(codex) {
-  if (!codex || typeof codex !== 'object') return codex
-  const hasAccess = Boolean(codex.has_access || codex.access_token)
-  const hasRefresh = Boolean(codex.has_refresh || codex.refresh_token)
-  const next = { ...codex, has_access: hasAccess, has_refresh: hasRefresh }
-  delete next.access_token
-  delete next.refresh_token
-  delete next.id_token
-  return next
+  if (!codex || typeof codex !== 'object' || Array.isArray(codex)) return codex
+  const flags = {
+    hasAccess: Boolean(codex.has_access),
+    hasRefresh: Boolean(codex.has_refresh),
+  }
+  const sanitized = sanitizeCodexNode(codex, flags, new Set(), 0)
+  return {
+    ...sanitized,
+    has_access: flags.hasAccess,
+    has_refresh: flags.hasRefresh,
+  }
+}
+
+function normalizeMtimeMs(val) {
+  if (val == null || val === '' || typeof val === 'boolean') return null
+  const n = Number(val)
+  return Number.isFinite(n) ? Math.floor(n) : null
 }
 
 /**
@@ -43,10 +100,13 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
   })
   const codex = isCodexVm(vm)
   const safeCodex = vm.codex && typeof vm.codex === 'object' ? stripCodexSecrets(vm.codex) : vm.codex
-  const safeVm = {
+  const safeVm = stripCredentialSecrets({
     ...vm,
     claude: safeClaude,
     ...(safeCodex !== undefined ? { codex: safeCodex } : {}),
+  })
+  for (const k of CODEX_SECRET_KEYS) {
+    delete safeVm[k]
   }
   const enc = encryptionEnabled()
   const email = codex ? safeCodex?.email || vm.email || null : (safeClaude.email ?? null)
@@ -72,7 +132,7 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
     origin: vmOriginOf(vm),
     vm_json: enc ? maybeEncrypt(JSON.stringify(safeVm)) : JSON.stringify(safeVm),
     encrypted: enc ? 1 : 0,
-    file_mtime_ms: mtimeMs != null ? Math.floor(mtimeMs) : null,
+    file_mtime_ms: normalizeMtimeMs(mtimeMs),
     synced_at: now,
     created_at: vm.created_at ?? now,
     updated_at: now,
@@ -164,6 +224,7 @@ export class VmsRepo {
     if (!vm?.id) return null
     const p = buildSafeVmRowParams(vm, mtimeMs, new Date().toISOString())
     this._upsert.run(...vmParamArray(p))
+    notifyPrimaryTablesMutated(this.db, ['vms'])
     return this.get(vm.id)
   }
 
@@ -215,7 +276,9 @@ export class VmsRepo {
   }
 
   remove(id) {
-    return this._remove.run(id).changes > 0
+    const removed = this._remove.run(id).changes > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['vms'])
+    return removed
   }
 
   async removeAsync(id) {
@@ -228,7 +291,7 @@ export class VmsRepo {
   }
 
   count() {
-    return this.db.prepare('SELECT COUNT(*) c FROM vms').get().c
+    return Number(this.db.prepare('SELECT COUNT(*) c FROM vms').get()?.c || 0)
   }
 
   async countAsync() {
@@ -274,7 +337,7 @@ export class VmsRepo {
       id: row.id,
       name: row.name,
       status: row.status,
-      schedulable: !!row.schedulable,
+      schedulable: Boolean(row.schedulable) && String(row.schedulable) !== '0',
       email: row.email,
       account_uuid: row.account_uuid,
       org_uuid: row.org_uuid,
@@ -290,8 +353,8 @@ export class VmsRepo {
       locale: row.locale,
       owner_user_id: row.owner_user_id ?? null,
       origin: row.origin ?? null,
-      encrypted: !!row.encrypted,
-      file_mtime_ms: row.file_mtime_ms,
+      encrypted: row.encrypted === true || Number(row.encrypted) === 1,
+      file_mtime_ms: normalizeMtimeMs(row.file_mtime_ms),
       synced_at: row.synced_at,
       created_at: row.created_at,
       updated_at: row.updated_at,
