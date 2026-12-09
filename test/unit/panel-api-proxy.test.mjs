@@ -337,16 +337,11 @@ test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unr
   const until = Date.now() + 45_000
   const nodePenalties = new Map([['vm-c1', { until, reason: 'upstream_500', ladder_step: 2 }]])
   const unrested = []
-  const unrestedCodex = []
   const poolScheduler = {
     nodePenalties: () => nodePenalties,
     unrestVmNode: (vmId) => {
       unrested.push(vmId)
       nodePenalties.delete(vmId)
-      return true
-    },
-    unrestCodexNode: (vmId) => {
-      unrestedCodex.push(vmId)
       return true
     },
   }
@@ -366,13 +361,6 @@ test('VM list exposes Rust node penalty as Claude circuit and resetVmCircuit unr
   assert.equal(reset.data.circuit.state, 'closed')
   assert.equal(reset.data.circuit.failures, 0)
   assert.equal(reset.data.circuit.source, 'rust_scheduler')
-
-  const resetCodex = resetVmCircuit({ cfg, poolScheduler, id: 'vm-x1' })
-  assert.equal(resetCodex.ok, true)
-  assert.deepEqual(unrestedCodex, ['vm-x1'])
-  assert.deepEqual(unrested, ['vm-c1'])
-  assert.equal(resetCodex.data.unrested, true)
-
   assert.equal(resetVmCircuit({ cfg, id: 'nope' }).status, 404)
 })
 

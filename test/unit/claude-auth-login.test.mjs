@@ -332,6 +332,43 @@ test('native login account swap resets and restarts a live CRAG kernel locked to
   assert.deepEqual(unrestCalls, [`claude_vm:${id}`])
 })
 
+test('re-importing a Codex slot credential unrests its codex_vm scheduler node', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auth-login-codex-'))
+  const id = 'vm-codex-reimport'
+  const vmPath = path.join(root, 'vms', `${id}.json`)
+  fs.mkdirSync(path.dirname(vmPath), { recursive: true })
+  const priorMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    if (priorMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = priorMock
+  })
+  const existing = { id, status: 'running', platform: 'openai', family: 'codex', codex_kernel: true, codex: {} }
+  fs.writeFileSync(vmPath, JSON.stringify(existing))
+  const unrestCalls = []
+  const { commitImportedOauth } = createImportCommit({
+    cfg: { paths: { project: root } },
+    schedulerRuntime: {
+      unrestNode: async (nodeKey) => {
+        unrestCalls.push(nodeKey)
+        return { ok: true, unrested: true }
+      },
+    },
+  })
+  const oauth = officialLoginCredentialToOauth({
+    accessToken: 'codex-reimport-access',
+    refreshToken: 'codex-reimport-refresh',
+    expiresAt: Date.now() + 3_600_000,
+    scopes: ['user:profile', 'user:inference'],
+    email: 'codex@example.test',
+    accountUuid: '55555555-5555-4555-8555-555555555555',
+  })
+  const result = await commitImportedOauth({ vmId: id, vmPath, existing, oauth, skipOfficialCc: true })
+  assert.equal(result.ok, true, result.error?.message)
+  assert.deepEqual(unrestCalls, [`codex_vm:${id}`])
+})
+
 test('auth readiness stages and resolves dynamic 2.1.337 Claude binary on fresh install, 2.1.321->2.1.337 upgrade, custom-os and cluster slots', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-auth-login-337-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

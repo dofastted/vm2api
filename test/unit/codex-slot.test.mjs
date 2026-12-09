@@ -411,3 +411,92 @@ test('imported Codex account defaults to unlimited kernel concurrency', () => {
   assert.equal(parsed.account.max_concurrency, 0)
   assert.equal(parsed.account.rpm, 0)
 })
+
+test('panel /schedulable (enable) and /recover await schedulerRuntime.unrestNode for Claude and Codex slots', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-unrest-'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const writeVm = (rec) => {
+    fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+    fs.writeFileSync(path.join(project, 'vms', `${rec.id}.json`), JSON.stringify(rec, null, 2))
+  }
+  writeVm({
+    id: 'vm-31',
+    name: 'vm-31',
+    status: 'running',
+    schedulable: false,
+    schedule_off: true,
+    platform: 'anthropic',
+    family: 'claude',
+    runtime: { type: 'kvm' },
+    claude: { has_access: true, has_refresh: true, account_uuid: 'acct-31' },
+  })
+  writeVm({
+    id: 'vm-c1',
+    name: 'vm-c1',
+    status: 'running',
+    schedulable: false,
+    schedule_off: true,
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'kvm' },
+    codex: { has_access: true, has_refresh: true },
+  })
+
+  const unrestCalls = []
+  let reqBody = {}
+  let response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project }, vm: { id: null } },
+    routingConfig: {},
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response = { status, body: payload }
+      return true
+    },
+    readBody: async () => reqBody,
+    proxyPool: {
+      ensureBoundToVm: () => ({ id: 'px-local', host: 'local', scheme: 'local' }),
+      unbindVm() {},
+    },
+    schedulerRuntime: {
+      unrestNode: async (nodeKey) => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        unrestCalls.push(nodeKey)
+        return { ok: true, unrested: true }
+      },
+    },
+    kernelRecoveryOps: {
+      stopSlot: async () => ({ ok: true, action: 'stopped' }),
+      powerOn: async () => ({ ok: true, boot: { rust_ok: true } }),
+      diagnose: async (vm) => ({ vm_id: vm.id, ok: true, checks: [] }),
+      settleMs: 0,
+    },
+  })
+
+  // 1. Disabling scheduling must NOT call unrestNode.
+  reqBody = { schedulable: false }
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/vm-31/schedulable'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(unrestCalls, [])
+
+  // 2. Enabling scheduling on Claude and Codex awaits unrestNode with the exact node key.
+  reqBody = { schedulable: true }
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/vm-31/schedulable'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(unrestCalls, ['claude_vm:vm-31'])
+
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/vm-c1/schedulable'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(unrestCalls, ['claude_vm:vm-31', 'codex_vm:vm-c1'])
+
+  // 3. POST /recover awaits unrestNode before returning 200 (no fire-and-forget race).
+  reqBody = {}
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/vm-31/recover'))
+  assert.equal(response.status, 200)
+  assert.equal(response.body?.data?.ok, true)
+  assert.deepEqual(unrestCalls, ['claude_vm:vm-31', 'codex_vm:vm-c1', 'claude_vm:vm-31'])
+})
