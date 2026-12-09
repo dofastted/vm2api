@@ -37,6 +37,7 @@ export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
   session_ttl_seconds: 86400,
   session_busy_wait_ms: 0,
   session_overflow_policy: 'spill_immediately',
+  unbound_idle_first_window_seconds: null,
   system_prompt_mode: 'inherit_global',
   system_prompt_preset: 'official_full',
   system_prompt_text: '',
@@ -108,6 +109,12 @@ function encodeJsonStringArray(values, jsonFallback) {
   return '[]'
 }
 
+function normalizeNullableIdleFirstWindow(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.trunc(n) : null
+}
+
 function rowToMember(row) {
   if (!row) return null
   return {
@@ -151,6 +158,8 @@ function rowToPool(row, members = []) {
     session_ttl_seconds: Number(row.session_ttl_seconds),
     session_busy_wait_ms: Number(row.session_busy_wait_ms),
     session_overflow_policy: row.session_overflow_policy,
+    unbound_idle_first_window_seconds:
+      row.unbound_idle_first_window_seconds == null ? null : Number(row.unbound_idle_first_window_seconds),
     system_prompt_mode: row.system_prompt_mode,
     system_prompt_preset: row.system_prompt_preset,
     system_prompt_text: row.system_prompt_text ?? '',
@@ -270,11 +279,11 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
         intra_tier_strategy, session_queue_max, session_queue_timeout_ms, queue_wait_ms,
         queue_max, machine_sticky_enabled, machine_ttl_seconds, session_sticky_enabled,
-        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy,
+        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy, unbound_idle_first_window_seconds,
         system_prompt_mode, system_prompt_preset, system_prompt_text, client_system_policy,
         jev_profile, required_runtime_capabilities_json, config_version, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `,
   _updatePool: `
@@ -301,6 +310,7 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         session_ttl_seconds = ?,
         session_busy_wait_ms = ?,
         session_overflow_policy = ?,
+        unbound_idle_first_window_seconds = ?,
         system_prompt_mode = ?,
         system_prompt_preset = ?,
         system_prompt_text = ?,
@@ -486,6 +496,7 @@ export class SchedulerPoolsRepo {
         Number(input.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds),
         Number(input.session_busy_wait_ms ?? SCHEDULER_POOL_DEFAULTS.session_busy_wait_ms),
         input.session_overflow_policy ?? SCHEDULER_POOL_DEFAULTS.session_overflow_policy,
+        normalizeNullableIdleFirstWindow(input.unbound_idle_first_window_seconds),
         systemPromptMode,
         input.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset,
         input.system_prompt_text ?? SCHEDULER_POOL_DEFAULTS.system_prompt_text,
@@ -550,6 +561,9 @@ export class SchedulerPoolsRepo {
         patch.session_ttl_seconds !== undefined ? Number(patch.session_ttl_seconds) : existing.session_ttl_seconds,
         patch.session_busy_wait_ms !== undefined ? Number(patch.session_busy_wait_ms) : existing.session_busy_wait_ms,
         patch.session_overflow_policy ?? existing.session_overflow_policy,
+        patch.unbound_idle_first_window_seconds !== undefined
+          ? normalizeNullableIdleFirstWindow(patch.unbound_idle_first_window_seconds)
+          : existing.unbound_idle_first_window_seconds,
         systemPromptMode,
         patch.system_prompt_preset ?? existing.system_prompt_preset,
         patch.system_prompt_text !== undefined ? String(patch.system_prompt_text) : existing.system_prompt_text,

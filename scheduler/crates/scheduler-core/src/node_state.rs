@@ -67,6 +67,7 @@ pub struct ModelCooldownEntry {
 #[derive(Clone, Debug)]
 pub struct RecentStickSlot {
     pub session_id: CompactString,
+    pub machine_id: Option<CompactString>,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
 }
@@ -275,6 +276,7 @@ pub struct NodeMutable {
     /// Subset of `live_leases` that have confirmed first-byte / HTTP 200 (`commit()`).
     pub committed_leases: HashSet<LeaseId>,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
+    pub active_session_machines: HashMap<ScopedSessionKey, CompactString>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
@@ -336,6 +338,7 @@ impl Default for NodeMutable {
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
             active_sessions: HashMap::new(),
+            active_session_machines: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             held_seats: HashMap::new(),
@@ -477,6 +480,7 @@ impl NodeMutable {
     pub fn record_recent_session(
         &mut self,
         session_id: &str,
+        machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
         fast: &AtomicNodeFast,
@@ -484,16 +488,23 @@ impl NodeMutable {
         if session_id.is_empty() {
             return;
         }
+        let mid = machine_id
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from);
         if let Some(slot) = self
             .recent_sessions
             .iter_mut()
             .find(|s| s.session_id.as_str() == session_id)
         {
+            if mid.is_some() {
+                slot.machine_id = mid;
+            }
             slot.last_seen_ms = slot.last_seen_ms.max(last_seen_ms);
             slot.expires_at_ms = expires_at_ms;
         } else if self.recent_sessions.len() < 4 {
             self.recent_sessions.push(RecentStickSlot {
                 session_id: CompactString::from(session_id),
+                machine_id: mid,
                 last_seen_ms,
                 expires_at_ms,
             });
@@ -506,6 +517,7 @@ impl NodeMutable {
             if last_seen_ms >= min_slot.last_seen_ms {
                 self.recent_sessions[min_idx] = RecentStickSlot {
                     session_id: CompactString::from(session_id),
+                    machine_id: mid,
                     last_seen_ms,
                     expires_at_ms,
                 };

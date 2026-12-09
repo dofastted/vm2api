@@ -12,6 +12,7 @@ import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { PANEL_STATUS_SYM, readBody } from '../../src/lib/http/respond.mjs'
+import { SchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { createSlotIdentityRegistry } from '../../src/lib/vm/slot-code.mjs'
 import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -825,4 +826,113 @@ test('PG18 pool members convert 0..1 quota utilization ratios to percents and /s
   assert.deepEqual(data.order[0].restrict_reasons, ['rate_limited_429'])
   assert.equal(data.excluded.length, 1)
   assert.equal(data.excluded[0].name, 'Claude CRAG 1')
+})
+
+test('POST/PATCH /api/panel/pools persists unbound_idle_first_window_seconds (0..86400 or null inherit) on PG18 and compiles into ConfigSnapshot', {
+  skip: !getTestPgUrl(),
+}, async () => {
+  const tdb = await openTestDatabase({ global: true, prefix: 'vm2api_pool_idle' })
+  try {
+    const apiKeyStore = new ApiKeyStore({ db: tdb.db })
+    const repo = new SchedulerPoolsRepo(tdb.db)
+    const sampleVms = [
+      {
+        id: 'vm-crag-1',
+        name: 'Claude CRAG 1',
+        platform: 'anthropic',
+        dataplane: 'crag',
+        runtime_kind: 'crag',
+        status: 'running',
+        schedulable: true,
+        policy: { max_concurrency: 6, weight: 20, priority: 3 },
+      },
+    ]
+    const handler = createSchedulerPoolsHandler({
+      getDb: () => tdb.db,
+      getVms: () => sampleVms,
+      apiKeyStore,
+      apiEndpointStore: { listRaw: () => [], list: () => [], get: () => null },
+      geminiScheduler: { listEnvironments: () => [] },
+      json: (_res, status, payload) => ({ status, body: payload }),
+      readBody,
+    })
+    const callPool = async (method, urlPath, body = null) => {
+      const chunks = body == null ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
+      const req = Readable.from(chunks)
+      req.method = method
+      req.url = urlPath
+      req.headers = { 'content-type': 'application/json' }
+      req._testAuth = { role: 'admin', user: 'admin', userId: 'u-admin' }
+      const u = new URL(`http://localhost${urlPath}`)
+      return handler(req, {}, u.pathname, u)
+    }
+
+    const createDefault = await callPool('POST', '/api/panel/pools', {
+      name: 'Idle Window Inherit Pool',
+      provider_scope: 'anthropic',
+      intra_tier_strategy: 'cache_first',
+    })
+    assert.equal(createDefault.status, 201)
+    const poolId = createDefault.body.data.pool.id
+    assert.equal(createDefault.body.data.pool.unbound_idle_first_window_seconds, null)
+    assert.equal(repo.get(poolId).unbound_idle_first_window_seconds, null)
+
+    const patchZero = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: 0,
+    })
+    assert.equal(patchZero.status, 200)
+    assert.equal(patchZero.body.data.pool.unbound_idle_first_window_seconds, 0)
+    assert.equal(repo.get(poolId).unbound_idle_first_window_seconds, 0)
+
+    const rt = new SchedulerRuntime({
+      client: { isReady: () => false },
+      getDb: () => tdb.db,
+      getVms: () => sampleVms,
+      getRoutingConfig: () => ({ pool: { strategy: 'cache_first', unbound_idle_first_window_seconds: 1800 } }),
+    })
+    assert.equal(rt.buildConfigSnapshot().pools.find((p) => p.id === poolId)?.unbound_idle_first_window_seconds, 0)
+
+    const patchCustom = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: 7200,
+    })
+    assert.equal(patchCustom.status, 200)
+    assert.equal(patchCustom.body.data.pool.unbound_idle_first_window_seconds, 7200)
+    assert.equal(rt.buildConfigSnapshot().pools.find((p) => p.id === poolId)?.unbound_idle_first_window_seconds, 7200)
+
+    const patchInherit = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: null,
+    })
+    assert.equal(patchInherit.status, 200)
+    assert.equal(patchInherit.body.data.pool.unbound_idle_first_window_seconds, null)
+    assert.equal(rt.buildConfigSnapshot().pools.find((p) => p.id === poolId)?.unbound_idle_first_window_seconds, 1800)
+
+    const badRange = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: 90_000,
+    })
+    assert.equal(badRange.status, 400)
+    assert.equal(badRange.body.error.code, 'invalid_unbound_idle_first_window_seconds')
+
+    // A PATCH that does not mention the field must leave the stored override untouched.
+    const patchSet = await callPool('PATCH', `/api/panel/pools/${poolId}`, {
+      unbound_idle_first_window_seconds: 900,
+    })
+    assert.equal(patchSet.status, 200)
+    const patchOther = await callPool('PATCH', `/api/panel/pools/${poolId}`, { name: 'Idle Window Renamed Pool' })
+    assert.equal(patchOther.status, 200)
+    assert.equal(patchOther.body.data.pool.unbound_idle_first_window_seconds, 900)
+    assert.equal(repo.get(poolId).unbound_idle_first_window_seconds, 900)
+
+    // POST with an explicit value persists it (not only the null default).
+    const createWithValue = await callPool('POST', '/api/panel/pools', {
+      name: 'Idle Window Explicit Pool',
+      provider_scope: 'anthropic',
+      intra_tier_strategy: 'cache_first',
+      unbound_idle_first_window_seconds: 450,
+    })
+    assert.equal(createWithValue.status, 201)
+    assert.equal(createWithValue.body.data.pool.unbound_idle_first_window_seconds, 450)
+    assert.equal(repo.get(createWithValue.body.data.pool.id).unbound_idle_first_window_seconds, 450)
+  } finally {
+    await tdb.close()
+  }
 })

@@ -488,6 +488,12 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     raw.session_busy_wait_ms !== undefined
       ? parseIntInRange(raw.session_busy_wait_ms, 0, 30_000, 'session_busy_wait_ms')
       : (existing?.session_busy_wait_ms ?? SCHEDULER_POOL_DEFAULTS.session_busy_wait_ms)
+  const unbound_idle_first_window_seconds =
+    raw.unbound_idle_first_window_seconds !== undefined
+      ? raw.unbound_idle_first_window_seconds === null || String(raw.unbound_idle_first_window_seconds).trim() === ''
+        ? null
+        : parseIntInRange(raw.unbound_idle_first_window_seconds, 0, 86_400, 'unbound_idle_first_window_seconds')
+      : (existing?.unbound_idle_first_window_seconds ?? null)
   const sort_order =
     raw.sort_order !== undefined
       ? parseIntInRange(raw.sort_order, -10_000, 10_000, 'sort_order')
@@ -556,6 +562,7 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     session_ttl_seconds,
     session_busy_wait_ms,
     session_overflow_policy,
+    unbound_idle_first_window_seconds,
     system_prompt_mode,
     system_prompt_preset,
     system_prompt_text: isPromptLockedProvider(provider_scope) ? '' : system_prompt_text,
