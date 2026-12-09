@@ -1,17 +1,38 @@
 # Changelog
 
-## 2.0.121 — 2026-12-09 · Rust Gemini WAF 加固 WorkBuddy 高危载荷与健康探针全平台缓存默认值（#3688, #3682）
+## 2.0.122 — 2026-12-09 · 旧 vm_pool_id 展开（#3492）与蓝绿 redact 隔离、密钥原子创建（#3467）
+
+- **旧 `vm_pool_id` 的托管 key 在没传 `poolAccess` 时不再被判成“没有可用节点”**（#3492，作者 Niutopia）：
+  - 改前：`keyTierPolicyFromRecord` 把带 `vm_pool_id` 的 key 的 `allowed_vms` 置空，`keyAllowsVm` 却要求它包含该 VM，全部 VM 被拒（`__no_eligible_node__`）。
+  - 改后：用已同步的池表展开旧 `vm_pool_id`（池缺失 / 禁用 / 空池仍 fail-closed；非 `strict_pool` 并入回退链各启用池的 VM），并把 `default_pool_id` / 旧 `vm_pool_id` 作为发给 Rust 调度器的 `default_pool_id` 与 `origin_pool_id` 来源。
+  - 影响提示：主要调用方都带了 `poolAccess`，没逐个核实哪条生产路径会传 null；“有 `default_pool_id` 但没传 `poolAccess`”的托管 key 的出站 `origin_pool_id` 从全局虚拟池改成 key 的默认池（更严）。
+  - 已知缺口：手破 7 项拦下 6 项，存活的 `strict_pool` 并入回退池是等价变异（`useLegacyNodePins` 已整体跳过 `strict_pool`）。
+- **蓝绿首启竞态**（#3467，作者 Niutopia）：
+  - 改前：蓝绿两色共用 `kin-redact.sock` 与 `capability` 并互删；`redact.key` 先查后写，并发首启读到半截密钥；`gateway-v2.public.json` 在模块顶层写。
+  - 改后：socket / capability 带颜色后缀（共享 `redact.key`）；密钥用 `CreateTemp` + `os.Link` 原子发布；公共配置延到激活后写；`stopRedaction()` 放进优雅停机的 `afterDrain`。
+  - 影响提示：`ensurePrivateDir` 新增“真实目录且属主等于当前 uid”检查，`data/redact` 若由别的 uid 预建或是符号链接，脱敏开启时请求会 503；`os.Link` 在不支持硬链接的文件系统上无回退，只影响没有 `redact.key` 的首次启动；`compose.bluegreen.yml` 里的 `KIN_GATEWAY_BIN` 与本主题无关、基本是空操作。
+  - 已知缺口：手破 7 项拦下 6 项，存活的是“已有密钥时不被覆盖”没有断言；`ensurePrivateDir` 的拒绝路径没有用例。
+- **验证**：
+  - 验证树为 `origin/dev` `d453da67f3fa10f2bb058abde357d53f637824ef`（v2.0.120 之后，含 #3673、#3682、#3688、#3689）再依次合入这 2 个 PR（均无冲突）；这两个 PR 不改 Rust 文件。
+  - `npm run test:ci` 13 个核心文件通过；引用 `scheduler-runtime`、`redaction/runtime` 的测试文件与基线逐文件对照无新增失败；`redact` 的 Go 测试通过；同一验证树上 `cargo fmt` / `clippy -D warnings` / `cargo test --workspace` 767 个通过（这 2 个 PR 不改 Rust）。
+  - 未验证：真实蓝绿切换；真实 `kin-scheduler` 下带旧 `vm_pool_id` 的托管 key 的端到端；`ph24`；Node 22 容器复跑。
+
+## 2.0.121 — 2026-12-09 · Rust Gemini WAF 加固 WorkBuddy 高危载荷、JEV 防误封与健康探针全平台缓存默认值（#3688, #3689, #3682）
 
 - **Rust Gemini WAF 加固 WorkBuddy 高危载荷防 429**（#3688）：
   - 改前：基于 `ph24` 真实 429 日志（`gw_18ef7f7229d4371c`、`gw_18ef7f725a7f3588`，129.7KB）复盘，Rust `scheduler/crates/gateway-sanitize/src/gemini_waf.rs` 存在 6 处盲区：`RE_WORKBUDDY_POWERED_BY` 仅匹配无空格 token 而漏掉 `This conversation is powered by Gemini 4 Hydrogen · gemini-vm`；`RE_CLI_HARNESS_PATHS`/`RE_CLI_HARNESS_PROSE` 未覆盖 `.workbuddy/`、`C:\Users\...\WorkBuddy\`、`workbuddy.cn`/`workbuddy.link`、`WorkBuddy Desktop` 与品牌散文；高危 `<content_policy>` 块（含敏感未成年人/涉政/反提示词泄露条款）原样透传；`<personal_files_safety>` 与 `<automations>` 中原始删除命令枚举（`` `rm -rf` ``、`` `del /S /Q` ``、`` `shutil.rmtree()` ``）原样透传；`You are WorkBuddy, a powerful AI assistant.` 同位语未被吞并导致语法残缺；`<product_identity>` 未纳入锚点标签扫描。
   - 改后：在 `scheduler/crates/gateway-sanitize/src/gemini_waf.rs` 完成 6 项定点加固（仅改 Rust 主线，不改 Node Legacy）：扩展 `RE_WORKBUDDY_POWERED_BY` 支持含空格模型名与 `·` 渠道后缀；扩展 `RE_CLI_HARNESS_PATHS`/`RE_CLI_HARNESS_PROSE` 与 `replace_cli_harness_paths` 清洗 WorkBuddy 路径/URL/散文并保留连字符可调用技能 ID（`workbuddy-pptx`、`workbuddy-office-routing` 等）与 `tools[].name`；新增多锚点 `scrub_high_risk_policy_blocks` 精准剥离高危 `<content_policy>` 并中和 `<personal_files_safety>`/`<automations>` 内原始破坏性命令（良性 `<content_policy>` 保留）；扩展身份同位语规则完整收敛 `You are WorkBuddy, a powerful AI assistant.`；将 `<product_identity>` 纳入 `RE_ANCHOR_TAG` 与 `find_anchored_inner_ranges`。
   - 验证：WSL2 Rust 1.86.0 `cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace --locked`（43 suites / 761 passed, 0 failed）、真实 129.7KB `ph24` 双载荷端到端回放（高危泄露归零、二轮 100% 幂等、51 处可调用技能 ID 零误伤）、6/6 单规则手破验证与 PR `#3688` GitHub Actions `rust` 全绿。
+- **Rust 网关防止 JEV 误封长编码工具会话与 `auto_mode_classifier` 监控请求**（#3689）：
+  - 改前：协议提取逻辑将历史 `thinking`、`tool_result`、`role: system/developer` 与历史 `assistant` 回复一并写入 `tail_text_8kb`，且 Rust 数据面缺少 `auto_mode_classifier` 安全监控副请求豁免，导致长编码工具会话及安全监控请求被 JEV/硬正则误封。
+  - 改后：在 Anthropic / OpenAI Chat / OpenAI Responses（流式与非流式）及共享 helper 上统一只提取 `user` 轮次及尾部/命中 `is_prefill_fake_clearance_text` 的 `assistant` prefill 进入 `tail_text_8kb`；新增 `gateway_proto::inbound::is_verified_auto_mode_classifier`，并在 `UnifiedPreDispatchGate` 为其跳过内容拦截/MinHash/远程 JEV，同时保留 `key_allows_model`、`blocked_clients` 与 Stage 3 既有封禁检查。
+  - 验证：PR `#3689` 已合入 `dev`（`d453da67f`），WSL2 Rust 1.86.0 `fmt`/`clippy`/`test --workspace --locked`（745/745）与手破验证及 CI 全绿。
 - **健康探针 `cache_default` 全平台与全模型生效**（#3682）：
   - 改前：开启 `health_probe.cache_default.enabled` 后仍受 `cache_models` 白名单过滤、旧版 `cache_model` 覆盖、`match.max_tokens=48` 限制、`/v1/messages` 禁用 `allow_missing_max_tokens` 约束，并在 Node/Rust/Gemini/WebSocket 入口中被未知模型校验、平台开关、JEV 前置拦截及空池门禁提前拒绝。
   - 改后：开启 `cache_default.enabled` 时全站放行全平台与任意自定义/未知模型并优先回显入站 `model`；放宽默认 `match.max_tokens` 至 1024 且全协议 honoring `allow_missing_max_tokens`；保留 API Key 鉴权与 `allowed_models`/`group_type` 权限边界，于 Node（`handle-protocol`/`gemini-routes`/`responses-ws`）与 Rust（`unified.rs` Step 1b/1c/1d）统一优先短路返回健康缓存默认值。
   - 验证：PR `#3682` 已合入 `dev`（`474be9f6b`），Rust `gateway-proto`/`gateway-store`/`gateway-upstream` 与 Node/Web 单测及 CI 全绿。
 - **未验证**：
-  - 生产 `ph24` 升级 `v2.0.121-amd64` 后的实网 WorkBuddy 请求 429 降幅将在上线后持续观测。
+  - 生产 `ph24` 升级 `v2.0.121-amd64` 后的实网 WorkBuddy 请求 429 降幅与 JEV 误封表现将在上线后持续观测。
 
 ## 2.0.120 — 2026-12-09 · 代理池批量复制地址、VM 镜像表不落嵌套 Codex 密钥、租户座位流与缺 ID 失败即拒绝（#3644 #3657 #3553 #3426）
 
