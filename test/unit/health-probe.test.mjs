@@ -1468,4 +1468,5 @@ test('CodexRuntimeStore critical path with Redis: local revision bumps once, PG 
   for (const resolve of pendingRedis) resolve(true)
   await closing
   assert.equal(closed, true)
+  assert.equal(store._pendingRedisWrites.size, 0, 'settled Redis mirror writes are dropped from the pending set')
 })
