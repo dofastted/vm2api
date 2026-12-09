@@ -1886,12 +1886,6 @@ mod tests {
                 "sk-reqid-gem",
                 r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
             ),
-            // Images backend platform disabled: fallback before auth.
-            (
-                "/v1/images/generations",
-                "sk-reqid-ok",
-                r#"{"model":"gpt-image-1","prompt":"x"}"#,
-            ),
         ] {
             let resp = app_fallback
                 .clone()
@@ -1917,6 +1911,45 @@ mod tests {
                 "{uri}"
             );
         }
+
+        // `/v1/images/*` only reaches the handler when codex or gemini is on; with Gemini off, a
+        // Gemini image model falls back to Node from inside `handle_images_inner`.
+        let app_images = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: false,
+                codex: true,
+                gemini: false,
+                api: false,
+            }),
+        );
+        let resp = app_images
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/images/generations")
+                    .header("x-api-key", "sk-reqid-ok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-3.1-flash-image","prompt":"x"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(resp.headers().get("x-request-id").is_none());
+        let json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            json,
+            json!({ "error": { "type": "node_error", "message": "from node" } })
+        );
         node_srv.abort();
 
         runtime
