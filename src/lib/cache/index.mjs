@@ -269,6 +269,10 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       entity.invalidateNames('vms').catch(() => {})
       panelNamespaces.add('panel')
       panelNamespaces.add('filter-options')
+    } else if (set.has('gemini_environment_owners')) {
+      entity.invalidateVmOwners().catch(() => {})
+      panelNamespaces.add('panel')
+      panelNamespaces.add('filter-options')
     }
 
     if (set.has('proxies')) {
@@ -313,6 +317,7 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       set.has('account_groups') ||
       set.has('groups') ||
       set.has('vms') ||
+      set.has('gemini_environment_owners') ||
       set.has('vm_pools') ||
       set.has('vm_pool_members') ||
       set.has('scheduler_pools') ||

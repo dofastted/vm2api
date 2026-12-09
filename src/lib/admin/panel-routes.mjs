@@ -3,6 +3,7 @@
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
   previewAnthropicBrandSanitizer,
@@ -1484,6 +1485,7 @@ export function createPanelHandler(ctx) {
       slotRegistry,
       lifecycleTracker,
       applyVmConcurrency,
+      applyVmRpm,
     })
     const probe = probed?.status
       ? { ok: false, error: probed.body?.error?.message || probed.body?.error?.code || 'probe_failed' }
@@ -2783,6 +2785,7 @@ export function createPanelHandler(ctx) {
         slotRegistry,
         lifecycleTracker,
         applyVmConcurrency,
+        applyVmRpm,
       })
       if (result.status) return json(res, result.status, result.body)
       return json(res, 200, { vm_id: id, account_uuid: result.data?.account_uuid, probe: result.data })
@@ -2796,6 +2799,7 @@ export function createPanelHandler(ctx) {
         hop,
         routingConfig: ctx.routingConfig,
         applyVmConcurrency,
+        applyVmRpm,
       })
       return json(res, 200, result)
     }
@@ -6262,6 +6266,7 @@ export function createPanelHandler(ctx) {
           slotRegistry,
           lifecycleTracker,
           role: ident.role,
+          ownerUserId: ident.role === 'user' ? req.panelUserId : null,
           bypass,
         })
         if (result.status) return json(res, result.status, result.body)
@@ -6353,6 +6358,7 @@ export function createPanelHandler(ctx) {
               slotRegistry,
               lifecycleTracker,
               role: panelIdentity(req).role,
+              ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
             })
             return json(res, 200, detail)
           }
@@ -6851,6 +6857,7 @@ export function createPanelHandler(ctx) {
             slotRegistry,
             lifecycleTracker,
             role: panelIdentity(req).role,
+            ownerUserId: panelIdentity(req).role === 'user' ? req.panelUserId : null,
           })
           if (slotPolicyResult && detail?.data) {
             if (slotPolicyResult.reclaim_pending) detail.data.reclaim_pending = true
@@ -6970,6 +6977,7 @@ export function createPanelHandler(ctx) {
           slotRegistry,
           lifecycleTracker,
           applyVmConcurrency,
+          applyVmRpm,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -7208,6 +7216,17 @@ export function createPanelHandler(ctx) {
           lifecycleTracker,
           actor,
         })
+        if (body.schedulable && summary?.schedulable !== false) {
+          const codex = isCodexVm(currentVm)
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          if (typeof rt?.unrestNode === 'function') {
+            await rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id)).catch(() => {})
+          } else if (codex) {
+            ctx.poolScheduler?.unrestCodexNode?.(id)
+          } else {
+            ctx.poolScheduler?.unrestVmNode?.(id)
+          }
+        }
         try {
           const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
           const healthy = summary?.schedulable !== false
@@ -9565,7 +9584,22 @@ export function createPanelHandler(ctx) {
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
           if (result.ok && result.report?.ok === true) {
-            panel.resetVmCircuit({ cfg, poolScheduler: ctx.poolScheduler, schedulerRuntime: ctx.schedulerRuntime, id })
+            const recoveredVm = getVm(cfg.paths.project, id)
+            const codex = isCodexVm(recoveredVm)
+            const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+            if (typeof rt?.unrestNode === 'function') {
+              await rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id)).catch(() => {})
+              try {
+                ctx.poolScheduler?.notifyCapacity?.(recoveredVm?.claude?.account_uuid || id)
+              } catch {}
+            } else {
+              panel.resetVmCircuit({
+                cfg,
+                poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
+                id,
+              })
+            }
             releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
           }
           return result
@@ -10528,6 +10562,7 @@ export function createPanelHandler(ctx) {
           force,
           routingConfig: ctx.routingConfig,
           applyVmConcurrency,
+          applyVmRpm,
         })
         return json(res, 200, result)
       }

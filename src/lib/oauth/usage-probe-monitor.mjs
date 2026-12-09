@@ -123,6 +123,26 @@ export function isUsageProbeDue(account = {}, opts = {}) {
   if (usageProbeBackoffRemainingMs(unified, now) > 0) {
     return { due: false, reason: 'usage_backoff' }
   }
+  const vmSource = String(opts.vm?.account_tier_source ?? opts.vm?.claude?.account_tier_source ?? '').toLowerCase()
+  const unifiedSource = String(unified.account_tier_source || '').toLowerCase()
+  const unconfirmedDefaultTier =
+    vmSource === 'default' &&
+    unifiedSource !== 'profile' &&
+    unifiedSource !== 'usage' &&
+    unified.usage_has_fable == null
+  if (unconfirmedDefaultTier && shouldProbeFable({ fable: unified.fable || {}, quota: unified, now })) {
+    const attemptedAt = Date.parse(
+      account?.last_probe?.at ||
+        unified.last_probe?.at ||
+        unified.last_probe?.probed_at ||
+        unified.fable_probe_attempted_at ||
+        unified.fable?.probed_at ||
+        '',
+    )
+    if (!Number.isFinite(attemptedAt) || now - attemptedAt >= STALE_USAGE_PROBE_GAP_MS) {
+      return { due: true, reason: 'unconfirmed_tier' }
+    }
+  }
   if (
     String(unified.account_tier || '').toLowerCase() === 'pro' &&
     shouldProbeFable({ fable: unified.fable || {}, quota: unified, storedTier: 'pro', now })
@@ -186,6 +206,7 @@ function resetProbeAt(account, vm, config, now) {
 /** Queued probes beyond the running `concurrency` workers; more are dropped, never blocked on. */
 const MAX_QUEUED_PROBES = 64
 const PROBE_BACKOFF_BASE_MS = 60_000
+const MAX_POST_IMPORT_RETRIES = 3
 
 function withTimeout(promise, ms) {
   let timer
@@ -205,8 +226,26 @@ export function createUsageProbeMonitor(opts = {}) {
   // One /usage hop per VM at a time, shared by the timer and 429 events.
   const probing = new Map()
   const backoff = new Map()
+  const retryTimers = new Map()
   const queue = []
   let running = 0
+  const retryBaseMs =
+    Number.isFinite(Number(opts.retryBaseMs)) && Number(opts.retryBaseMs) > 0
+      ? Number(opts.retryBaseMs)
+      : PROBE_BACKOFF_BASE_MS
+
+  const clearRetryTimer = (id) => {
+    const existing = retryTimers.get(id)
+    if (existing) {
+      clearTimeout(existing.timer)
+      retryTimers.delete(id)
+    }
+  }
+
+  const clearAllRetryTimers = () => {
+    for (const entry of retryTimers.values()) clearTimeout(entry.timer)
+    retryTimers.clear()
+  }
 
   const listTargets = () => {
     const vms = typeof opts.listTargets === 'function' ? opts.listTargets() || [] : []
@@ -245,22 +284,37 @@ export function createUsageProbeMonitor(opts = {}) {
       .then(async () => {
         try {
           const result = await withTimeout(Promise.resolve(opts.probeOne(vm)), config.timeout_ms)
-          const ok = result?.ok !== false
-          if (ok) backoff.delete(id)
-          else {
+          const ok =
+            Boolean(result) &&
+            typeof result === 'object' &&
+            result.ok !== false &&
+            result.data?.ok !== false &&
+            result.body?.ok !== false &&
+            !(Number(result.status) >= 400)
+          if (ok) {
+            backoff.delete(id)
+            clearRetryTimer(id)
+          } else {
             const failures = (backoff.get(id)?.failures || 0) + 1
+            const delayMs = Math.min(STALE_USAGE_PROBE_GAP_MS, retryBaseMs * 2 ** (failures - 1))
+            const until = nowFn() + delayMs
             backoff.set(id, {
               failures,
-              until: nowFn() + Math.min(STALE_USAGE_PROBE_GAP_MS, PROBE_BACKOFF_BASE_MS * 2 ** (failures - 1)),
+              until,
             })
+            schedulePostImportRetry(id, reason, failures, delayMs, until)
           }
-          return { vm_id: id, ok, reason, source: result?.source || (ok ? 'oauth-usage' : null) }
+          const source = result?.source || result?.data?.source || (ok ? 'oauth-usage' : null)
+          return { vm_id: id, ok, reason, source: ok ? source : null }
         } catch (error) {
           const failures = (backoff.get(id)?.failures || 0) + 1
+          const delayMs = Math.min(STALE_USAGE_PROBE_GAP_MS, retryBaseMs * 2 ** (failures - 1))
+          const until = nowFn() + delayMs
           backoff.set(id, {
             failures,
-            until: nowFn() + Math.min(STALE_USAGE_PROBE_GAP_MS, PROBE_BACKOFF_BASE_MS * 2 ** (failures - 1)),
+            until,
           })
+          schedulePostImportRetry(id, reason, failures, delayMs, until)
           return { vm_id: id, ok: false, reason, source: null, error: error?.code || 'probe_failed' }
         } finally {
           giveWorker()
@@ -269,6 +323,28 @@ export function createUsageProbeMonitor(opts = {}) {
       .finally(() => probing.delete(id))
     probing.set(id, run)
     return run
+  }
+
+  const schedulePostImportRetry = (vmId, reason, failures, delayMs, scheduledUntil) => {
+    if (reason !== 'post_import' && reason !== 'post_import_retry') return
+    if (failures > MAX_POST_IMPORT_RETRIES) {
+      clearRetryTimer(vmId)
+      return
+    }
+    clearRetryTimer(vmId)
+    const retryTimer = setTimeout(() => {
+      retryTimers.delete(vmId)
+      const current = listTargets().find((item) => item.id === vmId)
+      if (!current) return
+      const src = String(current.account_tier_source ?? current.claude?.account_tier_source ?? 'default').toLowerCase()
+      if (src === 'profile' || src === 'usage') return
+      if (backoff.get(vmId)?.until === scheduledUntil && nowFn() + 50 >= scheduledUntil) {
+        backoff.set(vmId, { failures, until: nowFn() })
+      }
+      probeVm(current, 'post_import_retry').catch(() => {})
+    }, delayMs)
+    retryTimer.unref?.()
+    retryTimers.set(vmId, { timer: retryTimer, failures })
   }
 
   /** Event-driven hop (unknown 429, reset recheck). Same single-flight and bounds as the timer. */
@@ -308,7 +384,7 @@ export function createUsageProbeMonitor(opts = {}) {
             opts.logger?.warn?.(`[usage-probe] isActive failed for ${vm.id}: ${err?.message || err}`)
           }
         }
-        const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active })
+        const decision = isUsageProbeDue(account || {}, { now: nowFn(), staleMs, active, vm })
         if (!decision.due || typeof opts.probeOne !== 'function') {
           items.push({
             vm_id: vm.id,
@@ -350,6 +426,7 @@ export function createUsageProbeMonitor(opts = {}) {
       clearInterval(timer)
       timer = null
     }
+    clearAllRetryTimers()
   }
 
   const start = ({ immediate = false } = {}) => {

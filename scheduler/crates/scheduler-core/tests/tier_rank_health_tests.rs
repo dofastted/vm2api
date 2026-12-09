@@ -5300,3 +5300,542 @@ async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_
     assert_eq!(s2_home.explain.affinity.why, Some(AffinityWhy::SessionHit));
     release_ok(&eng, &s2_home.lease_id);
 }
+
+#[tokio::test]
+async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_overriding_manual_disabled()
+ {
+    let vm1 = node_cfg("claude_vm:vm31", "vm31", 1, 10, 2, 4);
+    let m1 = member("claude_vm:vm31", "vm31", MemberRole::Active, 1);
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_auth_recover"),
+        provider_scope: ProviderScope::Anthropic,
+        members: vec![m1],
+        ..Default::default()
+    };
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![vm1],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    // 1. ControlPlane reports `oauth_revoked` (e.g. OAuth refresh failed in Node).
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("oauth_revoked"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap_revoked = eng.live_snapshot();
+    let n_revoked = snap_revoked
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(!n_revoked.schedulable);
+    assert!(
+        n_revoked
+            .unavailable_reasons
+            .contains(&UnavailableReason::AuthDead),
+        "expected AuthDead while oauth_revoked, got {:?}",
+        n_revoked.unavailable_reasons
+    );
+
+    // 2. Operator re-authorizes slot; ControlPlane reports `schedulable=true, unschedulable_reason=null`.
+    //    Because ControlPlane (not DataPlane) set `oauth_revoked`, it must immediately recover.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap_reauthed = eng.live_snapshot();
+    let n_reauthed = snap_reauthed
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        n_reauthed.schedulable,
+        "ControlPlane must clear its own oauth_revoked state once re-authorized"
+    );
+    assert_eq!(n_reauthed.unschedulable_reason, None);
+    assert!(
+        n_reauthed.unavailable_reasons.is_empty(),
+        "expected empty unavailable_reasons after recovery, got {:?}",
+        n_reauthed.unavailable_reasons
+    );
+
+    // 3. Explicit `/internal/v1/admin/unrest` also clears ControlPlane-written `oauth_revoked`.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("oauth_revoked"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let unrest = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm31"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    assert!(unrest.ok);
+    assert!(unrest.cleared_cooldowns >= 1);
+    let snap_unrested = eng.live_snapshot();
+    let n_unrested = snap_unrested
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        n_unrested.schedulable,
+        "admin unrest must clear stale oauth_revoked unschedulable state"
+    );
+    assert_eq!(n_unrested.unschedulable_reason, None);
+
+    // 4. Guard: manual `disabled` must NOT be flipped open by `/internal/v1/admin/unrest`.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm31"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("disabled"))),
+                ..Default::default()
+            }],
+        },
+    );
+    let unrest_manual = eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm31"),
+        model_scope: None,
+        permanent_only: false,
+    });
+    assert!(unrest_manual.ok);
+    let snap_manual = eng.live_snapshot();
+    let n_manual = snap_manual
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm31")
+        .unwrap();
+    assert!(
+        !n_manual.schedulable,
+        "manual disabled slot must remain unschedulable across admin unrest"
+    );
+    assert_eq!(n_manual.unschedulable_reason.as_deref(), Some("disabled"));
+}
+
+#[tokio::test]
+async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonnet_haiku_schedulable()
+ {
+    let c1 = node_cfg("claude_vm:vm1", "vm1", 10, 10, 4, 8);
+    let c2 = node_cfg("claude_vm:vm2", "vm2", 5, 10, 4, 8);
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_claude_fable_oi"),
+        provider_scope: ProviderScope::Anthropic,
+        members: vec![
+            member("claude_vm:vm1", "vm1", MemberRole::Active, 1),
+            member("claude_vm:vm2", "vm2", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+
+    use scheduler_core::ManualClock;
+
+    let now_ms = 1_700_000_000_000;
+    let clock = Arc::new(ManualClock::new(now_ms));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_fable_oi"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![c1.clone(), c2.clone()],
+            pools: vec![pool.clone()],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. Acquire `claude-fable-5-2` on primary tier-1 `vm1` and report 7d_oi Fable weekly limit 429.
+    let mut r_fable = req(
+        "r_fable_1",
+        "p_claude_fable_oi",
+        "claude-fable-5-2",
+        "sess_f1",
+    );
+    r_fable.is_fable_model = true;
+    let l1 = eng.acquire(r_fable).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "claude_vm:vm1");
+
+    eng.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some("fable_rate_limited".to_owned()),
+        error_message: Some("Fable weekly limit reached".to_owned()),
+        retry_after_sec: Some(100_249),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: Some(QuotaHeaders {
+            quota_util_5h_pct: Some(0.0),
+            quota_util_7d_pct: Some(55.0),
+            resets_at_ms: Some(now_ms + 100_249_000),
+        }),
+        cooldown_scope: Some(CompactString::const_new("group:fable")),
+        exit_id: None,
+    });
+
+    let snap = eng.live_snapshot();
+    let n1 = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(
+        n1.node_cooldown_until_ms, 0,
+        "Fable 7d_oi 429 must NOT apply node-wide (*) cooldown"
+    );
+    assert_eq!(n1.active_model_cooldowns, 1);
+    assert_eq!(n1.model_cooldowns[0].model_scope, "group:fable");
+    assert_eq!(n1.model_cooldowns[0].reason, "quota_exhausted");
+
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(drained.penalty_upserts.len(), 1);
+    assert_eq!(drained.penalty_upserts[0].model_scope, "group:fable");
+    assert!(!drained.penalty_upserts.iter().any(|p| p.model_scope == "*"));
+
+    // 2. Opus, Sonnet, and Haiku remain immediately schedulable on `vm1` and completing them
+    //    must NOT clear `vm1`'s Fable family cooldown.
+    for (idx, regular_model) in ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-5-5"]
+        .into_iter()
+        .enumerate()
+    {
+        let acq = eng
+            .acquire(req(
+                &format!("r_reg_{idx}"),
+                "p_claude_fable_oi",
+                regular_model,
+                &format!("sess_reg_{idx}"),
+            ))
+            .await
+            .expect("regular Claude models must stay schedulable while only 7d_oi is exhausted");
+        assert_eq!(acq.selected_node.node_key, "claude_vm:vm1");
+        eng.commit(CommitRequest {
+            lease_id: acq.lease_id.clone(),
+        });
+        release_ok(&eng, &acq.lease_id);
+    }
+
+    // 3. Any Fable variant (`claude-fable-5-2` or `claude-fable-5-5`) skips `vm1` and routes to `vm2`.
+    for (idx, fable_variant) in ["claude-fable-5-2", "claude-fable-5-5"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rf = req(
+            &format!("r_fable_next_{idx}"),
+            "p_claude_fable_oi",
+            fable_variant,
+            &format!("sess_fn_{idx}"),
+        );
+        rf.is_fable_model = true;
+        let acq_f = eng.acquire(rf).await.unwrap();
+        assert_eq!(
+            acq_f.selected_node.node_key, "claude_vm:vm2",
+            "{fable_variant} must skip group:fable-cooled vm1 and spill to vm2"
+        );
+        release_ok(&eng, &acq_f.lease_id);
+    }
+
+    // 4. Restart hydration from persisted `scheduler_node_penalties` (`model_scope = "group:fable"`)
+    //    keeps `vm1` open for Haiku while blocking Fable.
+    let eng_restarted = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+    eng_restarted.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_fable_oi_2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![c1, c2],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: drained.penalty_upserts,
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    let haiku_after = eng_restarted
+        .acquire(req(
+            "r_haiku_restart",
+            "p_claude_fable_oi",
+            "claude-haiku-5-5",
+            "s_hr",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(haiku_after.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng_restarted, &haiku_after.lease_id);
+
+    let fable_after = eng_restarted
+        .acquire(req(
+            "r_fable_restart",
+            "p_claude_fable_oi",
+            "claude-fable-5-2",
+            "s_fr",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fable_after.selected_node.node_key, "claude_vm:vm2");
+    release_ok(&eng_restarted, &fable_after.lease_id);
+}
+
+/// Two-node Claude pool with a manual clock, used by the Fable `7d_oi` cooldown-scope tests.
+fn boot_fable_scope_engine(
+    controller_epoch: &'static str,
+    now_ms: u64,
+) -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_fable_scope"),
+        provider_scope: ProviderScope::Anthropic,
+        members: vec![
+            member("claude_vm:vm1", "vm1", MemberRole::Active, 1),
+            member("claude_vm:vm2", "vm2", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let clock = Arc::new(scheduler_core::ManualClock::new(now_ms));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new(controller_epoch),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                node_cfg("claude_vm:vm1", "vm1", 10, 10, 4, 8),
+                node_cfg("claude_vm:vm2", "vm2", 5, 10, 4, 8),
+            ],
+            pools: vec![pool],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    (eng, clock)
+}
+
+/// Acquire a Fable request on `vm1`, fail it with a 429 `quota_exhausted` carrying the given
+/// `cooldown_scope` / `error_signature`, and return `vm1`'s node-wide cooldown deadline plus the
+/// model scopes it now holds an active cooldown for.
+async fn fable_429_on_vm1(
+    eng: &Arc<SchedulerEngine>,
+    req_id: &str,
+    cooldown_scope: Option<&str>,
+    error_signature: &str,
+    now_ms: u64,
+) -> (u64, Vec<String>) {
+    let mut r = req(req_id, "p_fable_scope", "claude-fable-5-2", req_id);
+    r.is_fable_model = true;
+    let lease = eng.acquire(r).await.unwrap();
+    assert_eq!(lease.selected_node.node_key, "claude_vm:vm1");
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::QuotaExhausted),
+        error_signature: Some(error_signature.to_owned()),
+        error_message: Some("429".to_owned()),
+        retry_after_sec: Some(100_249),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: Some(QuotaHeaders {
+            quota_util_5h_pct: Some(0.0),
+            quota_util_7d_pct: Some(55.0),
+            resets_at_ms: Some(now_ms + 100_249_000),
+        }),
+        cooldown_scope: cooldown_scope.map(CompactString::from),
+        exit_id: None,
+    });
+    let snap = eng.live_snapshot();
+    let n1 = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    (
+        n1.node_cooldown_until_ms,
+        n1.model_cooldowns
+            .iter()
+            .map(|m| m.model_scope.to_string())
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn fable_429_scope_comes_from_signature_or_explicit_fable_alias_not_from_default() {
+    let now_ms = 1_700_000_000_000;
+
+    // The unified dataplane path reports no `cooldown_scope`, only the classified signature:
+    // `fable_rate_limited` alone must be enough to confine the cooldown to the Fable family.
+    let (eng, _) = boot_fable_scope_engine("ep_fable_sig", now_ms);
+    let (node_cd, scopes) = fable_429_on_vm1(&eng, "sig", None, "fable_rate_limited", now_ms).await;
+    assert_eq!(node_cd, 0, "signature alone must not lock the node");
+    assert_eq!(scopes, vec!["group:fable".to_owned()]);
+    let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(drained.penalty_upserts.len(), 1);
+    assert_eq!(drained.penalty_upserts[0].model_scope, "group:fable");
+
+    // Any other 429 reason with no scope keeps the node-wide default.
+    let (eng, _) = boot_fable_scope_engine("ep_fable_default", now_ms);
+    let (node_cd, scopes) =
+        fable_429_on_vm1(&eng, "default", None, "account_quota_exhausted", now_ms).await;
+    assert!(
+        node_cd > now_ms,
+        "non-Fable quota exhaustion stays node-wide"
+    );
+    assert!(scopes.is_empty());
+
+    // An explicit `fable` / `group:fable` scope (any case) is normalised to the family key,
+    // which is what admission matches; an arbitrary explicit scope is kept as given.
+    for (i, alias) in ["fable", "FABLE", "group:fable"].into_iter().enumerate() {
+        let (eng, _) = boot_fable_scope_engine("ep_fable_alias", now_ms);
+        let (node_cd, scopes) = fable_429_on_vm1(
+            &eng,
+            &format!("alias{i}"),
+            Some(alias),
+            "account_quota_exhausted",
+            now_ms,
+        )
+        .await;
+        assert_eq!(node_cd, 0, "{alias}");
+        assert_eq!(scopes, vec!["group:fable".to_owned()], "{alias}");
+    }
+    // Admission matches the Fable family case-insensitively: a mixed-case model name is still
+    // blocked by a `group:fable` cooldown, while a non-Fable model on the same node is not.
+    let (eng, _) = boot_fable_scope_engine("ep_fable_case", now_ms);
+    let (node_cd, scopes) =
+        fable_429_on_vm1(&eng, "case", None, "fable_rate_limited", now_ms).await;
+    assert_eq!(node_cd, 0);
+    assert_eq!(scopes, vec!["group:fable".to_owned()]);
+    let mut mixed = req("mixed", "p_fable_scope", "Claude-FABLE-5-2", "s_mixed");
+    mixed.is_fable_model = true;
+    let acq = eng.acquire(mixed).await.unwrap();
+    assert_eq!(
+        acq.selected_node.node_key, "claude_vm:vm2",
+        "mixed-case Fable model must skip the group:fable-cooled vm1"
+    );
+    release_ok(&eng, &acq.lease_id);
+    let opus = eng
+        .acquire(req("opus_case", "p_fable_scope", "Claude-Opus-5-5", "s_oc"))
+        .await
+        .unwrap();
+    assert_eq!(opus.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &opus.lease_id);
+
+    let (eng, _) = boot_fable_scope_engine("ep_fable_custom", now_ms);
+    let (node_cd, scopes) = fable_429_on_vm1(
+        &eng,
+        "custom",
+        Some("claude-fable-5-2"),
+        "account_quota_exhausted",
+        now_ms,
+    )
+    .await;
+    assert_eq!(node_cd, 0);
+    assert_eq!(scopes, vec!["claude-fable-5-2".to_owned()]);
+}
+
+#[tokio::test]
+async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable_request() {
+    let now_ms = 1_700_000_000_000;
+    let (eng, clock) = boot_fable_scope_engine("ep_fable_recover", now_ms);
+    let (node_cd, scopes) = fable_429_on_vm1(&eng, "rec", None, "fable_rate_limited", now_ms).await;
+    assert_eq!(node_cd, 0);
+    assert_eq!(scopes, vec!["group:fable".to_owned()]);
+    let first = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert_eq!(first.penalty_upserts.len(), 1);
+    assert!(first.penalty_deletes.is_empty());
+
+    // While active, a successful Opus request does not clear the Fable family cooldown.
+    let opus = eng
+        .acquire(req("opus", "p_fable_scope", "claude-opus-5-5", "s_opus"))
+        .await
+        .unwrap();
+    assert_eq!(opus.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: opus.lease_id.clone(),
+    });
+    release_ok(&eng, &opus.lease_id);
+    let snap = eng.live_snapshot();
+    let n1 = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:vm1")
+        .unwrap();
+    assert_eq!(n1.active_model_cooldowns, 1);
+
+    // Once the window has passed, the next committed Fable request removes the expired
+    // `group:fable` entry and queues the matching persisted-penalty delete.
+    clock.advance_ms(100_249_000 + 1_000);
+    let mut r = req("fable_after", "p_fable_scope", "claude-fable-5-2", "s_fa");
+    r.is_fable_model = true;
+    let acq = eng.acquire(r).await.unwrap();
+    assert_eq!(acq.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: acq.lease_id.clone(),
+    });
+    release_ok(&eng, &acq.lease_id);
+    let second = eng.drain_persistence(DrainRequest::default()).unwrap();
+    assert!(
+        second
+            .penalty_deletes
+            .iter()
+            .any(|d| d.node_key == "claude_vm:vm1" && d.model_scope == "group:fable"),
+        "expected a group:fable penalty delete, got {:?}",
+        second.penalty_deletes
+    );
+}

@@ -48,6 +48,7 @@ import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
+import { routingQueryOptions } from '@/features/settings/queries'
 import {
   createSchedulerPool,
   deleteSchedulerPool,
@@ -65,6 +66,7 @@ import {
   poolSummaryMetrics,
   PRESET_PLAN_TAGS,
   PROVIDER_SCOPE_LABELS,
+  resolveGlobalStickyPoolDefaults,
   SYSTEM_PROMPT_MODE_LABELS,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY, schedulerPoolsQueryOptions } from './queries'
@@ -88,6 +90,11 @@ export function PoolsListPage() {
   const qc = useQueryClient()
   const poolsQ = useQuery(schedulerPoolsQueryOptions(10000))
   const pools = useMemo(() => poolsQ.data || [], [poolsQ.data])
+  const routingQ = useQuery(routingQueryOptions())
+  const createStickyDefaults = useMemo(
+    () => resolveGlobalStickyPoolDefaults(routingQ.data),
+    [routingQ.data]
+  )
 
   const [providerFilter, setProviderFilter] = useState<'all' | ProviderScope>(
     'all'
@@ -756,6 +763,7 @@ export function PoolsListPage() {
 
       <PoolFormDialog
         mode='create'
+        defaultOverrides={createStickyDefaults}
         open={createOpen}
         onOpenChange={setCreateOpen}
         pending={createMut.isPending}

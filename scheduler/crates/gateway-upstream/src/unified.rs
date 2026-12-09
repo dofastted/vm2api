@@ -2395,14 +2395,29 @@ impl PendingAttemptFailure {
             let combined = format!("{} {}", canonical.code, canonical.message).to_ascii_lowercase();
             crate::quota_headers::is_permanent_ban_text(&combined)
         };
-        let error_class = match canonical.status {
-            429 if is_individual_quota => ErrorClass::QuotaExhausted,
-            429 => ErrorClass::RateLimit429,
-            529 => ErrorClass::Overloaded529,
-            401 | 403 if is_perm_ban => ErrorClass::PermanentBan,
-            401 | 403 => ErrorClass::AuthError,
-            400..=499 => ErrorClass::Client4xx,
-            _ => ErrorClass::Server5xx,
+        // Keep these in step with `classify_upstream_http_response`, which sorts the same upstream
+        // failures when they arrive as a plain HTTP error instead of a pre-first-frame SSE error.
+        let lower_msg = canonical.message.to_ascii_lowercase();
+        let error_class = if canonical.is_context_length_exceeded
+            || is_context_length_exceeded_message(&canonical.message)
+        {
+            ErrorClass::ContextTooLong
+        } else if matches!(canonical.status, 408 | 504) {
+            ErrorClass::Timeout
+        } else if canonical.code.as_str() == "runtime_queue_full"
+            || lower_msg.contains("runtime queue is full")
+        {
+            ErrorClass::KernelBusy
+        } else {
+            match canonical.status {
+                429 if is_individual_quota => ErrorClass::QuotaExhausted,
+                429 => ErrorClass::RateLimit429,
+                529 => ErrorClass::Overloaded529,
+                401 | 403 if is_perm_ban => ErrorClass::PermanentBan,
+                401 | 403 => ErrorClass::AuthError,
+                400..=499 => ErrorClass::Client4xx,
+                _ => ErrorClass::Server5xx,
+            }
         };
         Self {
             canonical,
@@ -7377,11 +7392,15 @@ impl FailoverRunner {
                             client_ip: ctx.client_ip.clone(),
                         };
 
+                        let raw_keepalive_interval_ms = gateway_proto::stream_keepalive_ms(
+                            Some(&routing_snap.raw),
+                            Some(15_000),
+                        );
                         let keepalive_chunk = gateway_proto::resolve_raw_stream_keepalive(
-                            if inbound_proto == WireProtocol::OpenAiResponses {
-                                "openai.responses"
-                            } else {
-                                ""
+                            match inbound_proto {
+                                WireProtocol::OpenAiResponses => "openai.responses",
+                                WireProtocol::Gemini => "google.gemini",
+                                _ => "",
                             },
                             ctx.headers
                                 .get("user-agent")
@@ -7397,12 +7416,20 @@ impl FailoverRunner {
                                 None => None,
                             };
                             if committed_first_byte && protocol_error.is_none() {
-                                let mut keepalive_interval =
-                                    tokio::time::interval(Duration::from_secs(15));
-                                keepalive_interval.set_missed_tick_behavior(
-                                    tokio::time::MissedTickBehavior::Delay,
-                                );
-                                let _ = keepalive_interval.tick().await;
+                                let mut keepalive_interval = (raw_keepalive_interval_ms > 0
+                                    && !keepalive_chunk.is_empty())
+                                .then(|| {
+                                    let mut iv = tokio::time::interval(Duration::from_millis(
+                                        raw_keepalive_interval_ms,
+                                    ));
+                                    iv.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    iv
+                                });
+                                if let Some(iv) = keepalive_interval.as_mut() {
+                                    let _ = iv.tick().await;
+                                }
                                 let mut lease_heartbeat = tokio::time::interval(
                                     stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                                 );
@@ -7425,8 +7452,17 @@ impl FailoverRunner {
                                                 lease_ids: vec![lease_guard.lease_id().clone()],
                                             });
                                         }
-                                        _ = keepalive_interval.tick() => {
-                                            if tx_watch.send(keepalive_chunk.clone()).await.is_err() {
+                                        _ = async {
+                                            match keepalive_interval.as_mut() {
+                                                Some(iv) => {
+                                                    iv.tick().await;
+                                                }
+                                                None => std::future::pending::<()>().await,
+                                            }
+                                        } => {
+                                            if !keepalive_chunk.is_empty()
+                                                && tx_watch.send(keepalive_chunk.clone()).await.is_err()
+                                            {
                                                 drop(up_stream);
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
@@ -7435,6 +7471,9 @@ impl FailoverRunner {
                                         chunk_opt = up_stream.next_chunk() => {
                                             match chunk_opt {
                                                 Some(Ok(chunk)) => {
+                                                    if let Some(iv) = keepalive_interval.as_mut() {
+                                                        iv.reset();
+                                                    }
                                                     if let Err(error) = processor.push_chunk(&chunk).await {
                                                         protocol_error = Some(error);
                                                         break;
@@ -7883,6 +7922,8 @@ impl FailoverRunner {
                         client_ip: ctx.client_ip.clone(),
                     };
 
+                    let conv_keepalive_interval_ms =
+                        gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let hb_engine = Arc::clone(self.engine());
                     tokio::spawn(async move {
                         let mut inflight_guard = inflight_guard;
@@ -7952,10 +7993,18 @@ impl FailoverRunner {
 
                         if !stream_already_eof {
                             let mut keepalive_interval =
-                                tokio::time::interval(Duration::from_secs(15));
-                            keepalive_interval
-                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            let _ = keepalive_interval.tick().await;
+                                (conv_keepalive_interval_ms > 0).then(|| {
+                                    let mut iv = tokio::time::interval(Duration::from_millis(
+                                        conv_keepalive_interval_ms,
+                                    ));
+                                    iv.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    iv
+                                });
+                            if let Some(iv) = keepalive_interval.as_mut() {
+                                let _ = iv.tick().await;
+                            }
                             let mut lease_heartbeat = tokio::time::interval(
                                 stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()),
                             );
@@ -7987,7 +8036,14 @@ impl FailoverRunner {
                                             lease_ids: vec![lease_guard.lease_id().clone()],
                                         });
                                     }
-                                    _ = keepalive_interval.tick() => {
+                                    _ = async {
+                                        match keepalive_interval.as_mut() {
+                                            Some(iv) => {
+                                                iv.tick().await;
+                                            }
+                                            None => std::future::pending::<()>().await,
+                                        }
+                                    } => {
                                         let mut hb = BytesMut::new();
                                         encoder.keepalive(&mut hb);
                                         if !hb.is_empty() {
@@ -8005,6 +8061,9 @@ impl FailoverRunner {
                                     chunk_opt = up_stream.next_chunk() => {
                                         match chunk_opt {
                                             Some(Ok(chunk)) => {
+                                                if let Some(iv) = keepalive_interval.as_mut() {
+                                                    iv.reset();
+                                                }
                                                 let mut raw_evs = Vec::new();
                                                 if upstream_is_sse {
                                                     for (ev_name, data) in framer.push_bytes(&chunk) {
@@ -14797,6 +14856,116 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_pre_commit_exits() {
+        let mk = |status: u16, code: &str, message: &str, ctx: bool| CanonicalStreamError {
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            status,
+            retryable: status >= 500 || status == 429 || status == 408,
+            is_context_length_exceeded: ctx,
+        };
+        let class_of = |status: u16, code: &str, message: &str, ctx: bool| {
+            PendingAttemptFailure::from_canonical(mk(status, code, message, ctx), None, true)
+                .error_class
+        };
+
+        // The kernel's own queue saturation is not a node fault, whatever status the decoder gave it.
+        assert_eq!(
+            class_of(503, "api_error", "CRAG runtime queue is full", false),
+            ErrorClass::KernelBusy
+        );
+        assert_eq!(
+            class_of(502, "runtime_queue_full", "busy", false),
+            ErrorClass::KernelBusy
+        );
+        // A 503 without that text is still an ordinary upstream failure.
+        assert_eq!(
+            class_of(503, "api_error", "backend unavailable", false),
+            ErrorClass::Server5xx
+        );
+        // The text match ignores case, like `classify_upstream_http_response`.
+        assert_eq!(
+            class_of(503, "api_error", "CRAG Runtime Queue Is Full", false),
+            ErrorClass::KernelBusy
+        );
+        // `408 | 504` is decided first, as on the HTTP path: a gateway timeout that happens to
+        // mention a full queue is still a timeout, not kernel saturation.
+        assert_eq!(
+            class_of(504, "api_error", "upstream runtime queue is full", false),
+            ErrorClass::Timeout
+        );
+
+        // 408 / 504 are timeouts (same mapping as `classify_upstream_http_response`).
+        assert_eq!(
+            class_of(504, "timeout_error", "deadline", false),
+            ErrorClass::Timeout
+        );
+        assert_eq!(
+            class_of(408, "api_error", "request timed out", false),
+            ErrorClass::Timeout
+        );
+        assert_eq!(
+            class_of(502, "api_error", "bad gateway", false),
+            ErrorClass::Server5xx
+        );
+
+        // A prompt-too-long failure is the request's fault and must not penalise the node.
+        assert_eq!(
+            class_of(400, "invalid_request_error", "bad input", true),
+            ErrorClass::ContextTooLong
+        );
+        assert_eq!(
+            class_of(
+                400,
+                "invalid_request_error",
+                "prompt is too long: 250000 tokens",
+                false
+            ),
+            ErrorClass::ContextTooLong
+        );
+        assert_eq!(
+            class_of(400, "invalid_request_error", "invalid temperature", false),
+            ErrorClass::Client4xx
+        );
+
+        // Existing mappings are unchanged.
+        assert_eq!(
+            class_of(529, "overloaded_error", "overloaded", false),
+            ErrorClass::Overloaded529
+        );
+        assert_eq!(
+            class_of(429, "rate_limit_error", "slow down", false),
+            ErrorClass::RateLimit429
+        );
+        assert_eq!(
+            class_of(
+                429,
+                "rate_limit_error",
+                "Individual quota reached. Resets in 2m0s.",
+                false
+            ),
+            ErrorClass::QuotaExhausted
+        );
+        assert_eq!(
+            class_of(401, "authentication_error", "bad key", false),
+            ErrorClass::AuthError
+        );
+        assert_eq!(
+            class_of(
+                403,
+                "permission_error",
+                "Account disabled for TOS_VIOLATION",
+                false
+            ),
+            ErrorClass::PermanentBan
+        );
+        assert_eq!(
+            class_of(404, "not_found_error", "nope", false),
+            ErrorClass::Client4xx
+        );
     }
 
     #[test]

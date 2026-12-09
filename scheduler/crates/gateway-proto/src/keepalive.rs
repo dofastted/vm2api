@@ -30,8 +30,14 @@ pub fn build_codex_responses_keepalive() -> Bytes {
     )
 }
 
-/// Stateless raw-stream heartbeat selection; other protocols retain SSE comments.
+/// Stateless raw-stream heartbeat selection; Gemini disables SSE comments
+/// (matching `src/lib/protocol/stream-keepalive.mjs`), Codex Responses uses
+/// `response.in_progress`, and other protocols retain SSE comments.
 pub fn resolve_raw_stream_keepalive(protocol: &str, user_agent: &str) -> Bytes {
+    let norm = protocol.trim().to_ascii_lowercase();
+    if norm == "google.gemini" || norm == "gemini" {
+        return Bytes::new();
+    }
     if protocol == "openai.responses" && should_use_codex_responses_keepalive(user_agent) {
         build_codex_responses_keepalive()
     } else {

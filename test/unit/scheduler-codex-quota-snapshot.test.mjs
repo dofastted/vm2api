@@ -725,3 +725,136 @@ test('P1-4: telemetry loop re-entrancy guard prevents overlapping slow pushTelem
   assert.ok(totalCalls >= 2, `expected >= 2 serialized pushes, got ${totalCalls}`)
   assert.equal(peakInFlight, 1, `telemetry loop must never overlap slow pushes (peak=${peakInFlight})`)
 })
+
+function makeSyncRetryFixture(t, { geminiEnvs = [] } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const state = { envs: geminiEnvs, failSync: false, standby: false, attempts: 0, committed: [], gate: null }
+  const fakeClient = {
+    stopped: false,
+    get isStandby() {
+      return state.standby
+    },
+    async start() {
+      return { ok: true }
+    },
+    async syncConfig({ config_version, config_snapshot }) {
+      state.attempts += 1
+      if (state.gate) await state.gate
+      if (state.failSync) throw new Error('scheduler request timeout after 5000ms')
+      state.committed.push((config_snapshot.nodes || []).map((n) => n.node_key))
+      return { ok: true, applied: true, config_version }
+    },
+    async liveSnapshot() {
+      return { nodes: [] }
+    },
+    async pushTelemetry(payload) {
+      return { ok: true, updated: Array.isArray(payload) ? payload.length : payload?.nodes?.length || 0 }
+    },
+  }
+  const runtime = createSchedulerRuntime({
+    client: fakeClient,
+    getDb: () => null,
+    getVms: () => [],
+    geminiScheduler: { listEnvironments: () => state.envs },
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: false })
+  })
+  return { runtime, state }
+}
+
+test('#3573: a timed-out membership sync is retried from the telemetry tick after the 10s backoff and commits the late gemini_env', async (t) => {
+  const { runtime, state } = makeSyncRetryFixture(t)
+  await runtime.syncConfigNow('initial')
+  assert.deepEqual(state.committed, [[]])
+
+  // vm2api-gemini finishes warming; the membership sync from the tick times out.
+  state.envs = [{ id: 'gem-late', enabled: true, schedulable: true, max_concurrency: 4 }]
+  runtime.invalidateGeminiEnvsCache()
+  state.failSync = true
+  await runtime.pushTelemetryNow()
+  assert.equal(state.attempts, 2)
+  assert.equal(state.committed.length, 1)
+
+  // buildConfigSnapshot already recorded the new members, so the membership check no longer fires; only the
+  // dirty flag can heal it, and not before the backoff elapses.
+  state.failSync = false
+  t.mock.timers.tick(9_999)
+  await runtime.pushTelemetryNow()
+  assert.equal(state.attempts, 2, 'must not retry inside the 10s backoff window')
+  t.mock.timers.tick(1)
+  await runtime.pushTelemetryNow()
+  assert.equal(state.attempts, 3)
+  assert.ok(state.committed[1].includes('gemini_env:gem-late'))
+
+  // Committed: no further syncs on later ticks.
+  await runtime.pushTelemetryNow()
+  t.mock.timers.tick(120_000)
+  await runtime.pushTelemetryNow()
+  assert.equal(state.attempts, 3)
+})
+
+test('#3573: config sync retry backoff doubles from 10s, caps at 60s, and restarts at 10s after a successful sync', async (t) => {
+  const { runtime, state } = makeSyncRetryFixture(t)
+  await runtime.syncConfigNow('initial')
+  state.failSync = true
+  await assert.rejects(() => runtime.syncConfigNow('manual'), /timeout/)
+  let attempts = state.attempts
+  assert.equal(attempts, 2)
+
+  const expectRetryAfter = async (delayMs) => {
+    t.mock.timers.tick(delayMs - 1)
+    await runtime.pushTelemetryNow()
+    assert.equal(state.attempts, attempts, `no retry before ${delayMs}ms`)
+    t.mock.timers.tick(1)
+    await runtime.pushTelemetryNow()
+    attempts += 1
+    assert.equal(state.attempts, attempts, `retry at ${delayMs}ms`)
+  }
+  await expectRetryAfter(10_000)
+  await expectRetryAfter(20_000)
+  await expectRetryAfter(40_000)
+  await expectRetryAfter(60_000)
+  await expectRetryAfter(60_000)
+
+  state.failSync = false
+  await expectRetryAfter(60_000)
+  const committedAfterRecovery = state.committed.length
+  await runtime.pushTelemetryNow()
+  assert.equal(state.committed.length, committedAfterRecovery)
+
+  // The backoff restarts from 10s after a successful commit.
+  state.failSync = true
+  await assert.rejects(() => runtime.syncConfigNow('manual'), /timeout/)
+  attempts = state.attempts
+  await expectRetryAfter(10_000)
+})
+
+test('#3573: standby nodes and an already running sync do not trigger the config sync retry', async (t) => {
+  const { runtime, state } = makeSyncRetryFixture(t)
+  await runtime.syncConfigNow('initial')
+  state.failSync = true
+  await assert.rejects(() => runtime.syncConfigNow('manual'), /timeout/)
+  assert.equal(state.attempts, 2)
+  state.failSync = false
+
+  state.standby = true
+  t.mock.timers.tick(10_000)
+  await runtime.pushTelemetryNow()
+  assert.equal(state.attempts, 2, 'a standby node must not push config')
+
+  state.standby = false
+  let release
+  state.gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const first = runtime.pushTelemetryNow()
+  const second = runtime.pushTelemetryNow()
+  release()
+  state.gate = null
+  await Promise.all([first, second])
+  assert.equal(state.attempts, 3, 'a tick during an in-flight retry must not queue another pass')
+  assert.equal(state.committed.length, 2)
+})
