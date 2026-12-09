@@ -28,6 +28,7 @@ import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { DEFAULT_TIMEOUTS } from '../../src/lib/transport/scheduler-client.mjs'
 import {
   PLATFORM_OWNER_SENTINEL,
   SchedulerApiError,
@@ -3135,4 +3136,79 @@ test('M3 runtime: unavailable Google credentials never get scheduled and sticky 
   const sticksOnB = await runtime.client.querySticky({ session_id: sessionId })
   assert.equal(sticksOnB.total, 1)
   assert.equal(sticksOnB.bindings[0].node_key, 'gemini_env:gem-live-b')
+})
+
+test('M3 runtime: empty __virtual_gemini__ returns retryable 503 and auto-reconciles when gemini envs recover', async (t) => {
+  assert.ok(DEFAULT_TIMEOUTS.bootstrap >= 10_000, 'standby/cold bootstrap timeout must tolerate PG + snapshot load')
+  assert.ok(DEFAULT_TIMEOUTS.syncConfig >= 3_000, 'syncConfig timeout must tolerate burst config pushes')
+
+  const tmp = makeTempDir('vm2api-m3-gem-empty-recover-')
+  const fx = await openTestDatabase({ prefix: 'm3_gem_empty_recover' })
+  const geminiEnvs = []
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', queue_wait_ms: 250 } } }),
+    geminiScheduler: { listEnvironments: () => geminiEnvs },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 30_000,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-empty-recover.sock'),
+      tokenPath: path.join(tmp, 'gem-empty-recover.token'),
+      capFile: path.join(tmp, 'gem-empty-recover.cap.json'),
+      autoRestart: false,
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 1. Before vm2api-gemini finishes booting, __virtual_gemini__ has 0 members -> retryable 503 (NOT 403).
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        requestId: 'gem-empty-1',
+        originPoolId: VIRTUAL_POOL_IDS.gemini,
+        apiKeyKind: 'master',
+        model: 'gemini-2.5-pro',
+        modelFamily: 'gemini',
+        protocol: 'google',
+        sessionId: 'sess-gem-empty-1',
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 2. Gemini envs appear without manual cache invalidation or manual syncConfigNow:
+  //    #loadGeminiEnvs must not pin empty [] and pushTelemetryNow must detect membership drift and sync.
+  geminiEnvs.push({
+    id: 'gem-recovered',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 5,
+    max_concurrency: 2,
+    models: ['gemini-2.5-pro'],
+  })
+  await runtime.pushTelemetryNow()
+
+  const lease = await runtime.acquireNode({
+    requestId: 'gem-recovered-1',
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    modelFamily: 'gemini',
+    protocol: 'google',
+    sessionId: 'sess-gem-recovered-1',
+  })
+  assert.equal(lease.selected_node.node_key, 'gemini_env:gem-recovered')
+  await runtime.releaseLease(lease.lease_id, 'ok')
 })

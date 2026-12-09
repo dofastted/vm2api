@@ -1863,6 +1863,7 @@ export class SchedulerRuntime {
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
+  #lastGeminiMembersById = null
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -2645,11 +2646,44 @@ export class SchedulerRuntime {
     try {
       const list = gSched.listEnvironments?.() || gSched.snapshot?.()?.accounts || []
       const result = Array.isArray(list) ? list : []
-      if (cacheable) this.#geminiEnvsCache = { value: result, loadedAt: now }
+      // Never cache an empty list: when vm2api-gemini boots or recovers after startup/standby,
+      // newly discovered environments must become visible to ConfigSnapshot immediately.
+      if (cacheable && result.length > 0) {
+        this.#geminiEnvsCache = { value: result, loadedAt: now }
+      } else if (result.length === 0) {
+        this.#geminiEnvsCache = null
+      }
       return result
     } catch {
       return []
     }
+  }
+
+  #collectGeminiMembersById(envs = null) {
+    const list = Array.isArray(envs) ? envs : this.#loadGeminiEnvs({ forceRefresh: false })
+    const map = new Map()
+    for (const env of list) {
+      const nodeId = String(env?.id || env?.name || '').trim()
+      if (!nodeId) continue
+      const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
+      map.set(nodeId, enabled)
+    }
+    return map
+  }
+
+  #needsGeminiMembersConfigSync(envs) {
+    const prev = this.#lastGeminiMembersById
+    if (!prev) return false
+    const cur = this.#collectGeminiMembersById(envs)
+    if (cur.size !== prev.size) return true
+    for (const [nodeId, enabled] of cur) {
+      if (!prev.has(nodeId)) return true
+      // Telemetry alone cannot re-enable a member marked `enabled: false` in ConfigSnapshot.
+      // Leaving `true -> false` to telemetry preserves `not_schedulable/disabled` affinity notes
+      // without unnecessary config_version bumps.
+      if (enabled && prev.get(nodeId) === false) return true
+    }
+    return false
   }
 
   #loadGeminiOwnerMap({ forceRefresh = false, now = Date.now() } = {}) {
@@ -3456,6 +3490,7 @@ export class SchedulerRuntime {
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
     this.#lastAutoTierCheckedAt = Date.now()
+    this.#lastGeminiMembersById = this.#collectGeminiMembersById(geminiEnvs)
     this.#lastSnapshot = snapshot
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
@@ -4278,6 +4313,10 @@ export class SchedulerRuntime {
             JSON.stringify(normalizeDailySessionGate(prevDailyGate || {}))
         if (dailyGateChanged) {
           await this.syncConfigNow('daily_session_gate_changed').catch(() => {})
+        } else if (this.#needsGeminiMembersConfigSync(this.#loadGeminiEnvs({ now }))) {
+          // Reconcile __virtual_gemini__ membership when gemini_env nodes are added/removed
+          // or re-enabled (e.g., vm2api-gemini starts/recovers after standby activation).
+          await this.syncConfigNow('gemini_env_membership_changed').catch(() => {})
         } else if (
           this.#lastAutoTierSignature &&
           (!diff ||
