@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.09-crag-6.0.9',
+    label:
+      '6.0.9（推荐）调优 glibc mallopt（M_MMAP_THRESHOLD=128KiB / M_ARENA_MAX=2）、封顶 Tokio worker 线程并新增空闲限频 malloc_trim(0)，重负载 tool_use 链空闲 PSS 由 ~28.2 MiB 回落至 ~9.9 MiB，密钥零轮换',
+    size: 203696647,
+    manifestSha256: 'd701645cc1e31ae87dcccdcbe35450f692f432b6ffbae00645471c184e241448',
+    sha256: '685d0c4935007dadcd5541023a4f316d9e969bb99466ccf71cdc7938689e53c7',
+  },
+  {
     tag: 'payload-2026.12.09-crag-6.0.8',
     label:
-      '6.0.8（推荐）CC 内存侧原生组装（零 400K 二次 JSON 解析/序列化、零重编换 Claude ELF、字节级 TTL 补齐、下行 SSE 原始直通与冷采样 singleflight），密钥零轮换',
+      '6.0.8（历史）CC 内存侧原生组装（零 400K 二次 JSON 解析/序列化、零重编换 Claude ELF、字节级 TTL 补齐、下行 SSE 原始直通与冷采样 singleflight），密钥零轮换',
     size: 203704579,
     manifestSha256: '7a79df7bdd75c43a9b816528a05740dd0089391a96a62b0cb02af3c461f5cd28',
     sha256: 'a3e548dffa7b2582b0d61fd48dd7a43e127e3d77e555d57658badc6caafdbf99',
