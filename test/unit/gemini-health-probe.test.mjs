@@ -899,3 +899,61 @@ test('createGeminiPublicHandler serves Google & ag-* probes from global cache_de
 
   monitor.stop()
 })
+
+test('createGeminiPublicHandler bypasses gemini protocol gate, empty pool, and custom model restriction when cache_default is on while enforcing key allowed_models', async () => {
+  const monitor = createHealthProbeMonitor({
+    config: {
+      cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      realtime_probe: false,
+      cache_models: ['only-one'],
+      cache_model: 'legacy-override',
+    },
+  })
+  const handler = createGeminiPublicHandler({
+    json: sendJson,
+    readBody: async (req) => req.body,
+    getRoutingConfig: () => ({ gemini: { enabled: true, protocols: { 'openai-chat': false, gemini: false } } }),
+    scheduler: {
+      catalog: async () => ({ accounts: [], models: [] }),
+      stream: async () => {
+        throw new Error('empty pool must not be called for cached probe')
+      },
+    },
+    preDispatch: async () => ({ action: 'block', status: 429, error_code: 'rate_limited', message: 'blocked by JEV' }),
+    getHealthMonitor: () => monitor,
+  })
+
+  // 1. Disallowed protocol + empty pool + custom unknown model + JEV block still returns cached pong with requested model echoed.
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1/chat/completions'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k-all', group_type: 'all' }
+    req.body = { model: 'deepseek-chat', messages: [{ role: 'user', content: 'Reply with pong' }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    const data = res.bodyJson()
+    assert.equal(data.model, 'deepseek-chat')
+    assert.equal(data.choices[0].message.content, 'pong')
+  }
+
+  // 2. Key allowed_models restriction remains strictly enforced.
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/gemini-2.5-flash:generateContent'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k-restricted', group_type: 'gemini', allowed_models: ['gemini-3-flash'] }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 400)
+    assert.match(res.bodyJson().error.message, /gemini-2\.5-flash/)
+  }
+
+  monitor.stop()
+})
