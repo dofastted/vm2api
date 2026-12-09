@@ -5858,5 +5858,13 @@ async fn idle_first_exempts_same_machine_id_under_skip_session_gate_and_without_
         Some(AffinityWhy::UnboundIdleFirst)
     );
     release_ok(&eng, &s_foreign.lease_id);
+
+    // s1 is still in flight on vm1 with machine mach_1; releasing it must also drop its machine mapping,
+    // otherwise the side map grows without bound while `active_sessions` is the only thing queried.
+    assert_eq!(eng.node_active_sessions("claude_vm:vm1"), 1);
+    assert_eq!(eng.node_active_session_machines("claude_vm:vm1"), 1);
     release_ok(&eng, &s1_active.lease_id);
+    assert_eq!(eng.node_active_sessions("claude_vm:vm1"), 0);
+    assert_eq!(eng.node_active_session_machines("claude_vm:vm1"), 0);
+    assert_eq!(eng.node_active_session_machines("claude_vm:vm2"), 0);
 }

@@ -45,7 +45,7 @@ export const READONLY_ROUTING_KEYS = new Set([
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
-  unbound_idle_first_window_seconds: 3600,
+  unbound_idle_first_window_seconds: 300,
 }
 
 export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {

@@ -16,6 +16,7 @@ import { RedactionPane } from './redaction-pane'
 import {
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
   FAILOVER_DEFAULTS,
+  POOL_DEFAULTS,
   REDACTION_RULE_LIMIT,
   REDACTION_WORD_LIMIT,
   buildRoutingSavePayload,
@@ -1209,14 +1210,27 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       (body.pool as Record<string, unknown>).unbound_idle_first_window_seconds
     ).toBe(0)
 
+    // The effective runtime default is 300s (Claude / mixed pools); a draft equal to it is not a change,
+    // and the old 3600 is now an explicit override.
     const draftDefault = {
+      pool: {
+        strategy: 'cache_first',
+        reset_priority: true,
+        unbound_idle_first_window_seconds: 300,
+      },
+    }
+    expect(computePendingCards(draftDefault, server).pool.strategy).toBe(false)
+    const draftLegacyDefault = {
       pool: {
         strategy: 'cache_first',
         reset_priority: true,
         unbound_idle_first_window_seconds: 3600,
       },
     }
-    expect(computePendingCards(draftDefault, server).pool.strategy).toBe(false)
+    expect(computePendingCards(draftLegacyDefault, server).pool.strategy).toBe(
+      true
+    )
+    expect(POOL_DEFAULTS.unbound_idle_first_window_seconds).toBe(300)
   })
 
   it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {

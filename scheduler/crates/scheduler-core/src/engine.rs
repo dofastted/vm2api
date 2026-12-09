@@ -4684,6 +4684,14 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
+    /// Helper for tests & observability to inspect how many active sessions on a node carry a machine id.
+    pub fn node_active_session_machines(&self, node_key: &str) -> usize {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().active_session_machines.len())
+            .unwrap_or(0)
+    }
+
     /// Helper for tests to inspect whether a node is currently in cooldown or sunk.
     pub fn node_health_snapshot(&self, node_key: &str) -> (u64, u64, bool, u32) {
         self.nodes
