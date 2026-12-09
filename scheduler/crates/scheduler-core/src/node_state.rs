@@ -589,7 +589,10 @@ impl NodeMutable {
             }
             if let Some(reason) = &upd.unschedulable_reason {
                 self.unschedulable_reason = reason.clone();
-                self.unschedulable_reason_from_control_plane = false;
+                // Only the data plane's own verdict is a dataplane reason. `Full` is what a (re)bootstrap uses
+                // to replay Node's `initial_telemetry`, which is the control plane's verdict too.
+                self.unschedulable_reason_from_control_plane =
+                    reason.is_some() && source != TelemetrySource::DataPlane;
             }
             if source == TelemetrySource::DataPlane {
                 if upd.schedulable == Some(false)
