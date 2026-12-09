@@ -1264,7 +1264,7 @@ prepare_gemini_apparmor() {
 GEMINI_DEFAULT_FETCH_FILES=(
   scripts/fetch-default-gemini.py
   scripts/fetch-artifact-grant.mjs
-  src/lib/admin/artifact-grant.mjs
+  src/lib/gemini/artifact-grant.mjs
 )
 
 prepare_gemini_maintenance() (
