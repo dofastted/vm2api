@@ -8,7 +8,7 @@
  *
  * A fix needs all of:
  *   - its class switched on in `settings.slot_lifecycle.reconcile.autofix.<class>`;
- *   - the orphan seen in two scans in a row at least 10 minutes apart (claudify binds a proxy
+ *   - the orphan seen in two scans in a row at least 10 minutes apart (a provisioning integration binds a proxy
  *     before it writes the slot, so one scan can catch a slot that is being created);
  *   - the slot (or proxy) still in the orphan state when the fix runs (read again, not taken
  *     from the report);
