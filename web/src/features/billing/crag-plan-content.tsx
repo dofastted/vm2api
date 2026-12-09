@@ -179,7 +179,7 @@ export function PickerPlanContent({
           <Renewal renewable={plan.renewable} />
         </span>
       </span>
-      <span className='text-end text-base font-bold tracking-tight whitespace-nowrap tabular-nums sm:text-lg'>
+      <span className='text-end text-lg font-bold tracking-tight whitespace-nowrap tabular-nums'>
         {slots.price ?? plan.price}
         <Monthly price={monthly} />
       </span>
@@ -255,7 +255,7 @@ export function CommercePlanContent({
           <Renewal renewable={plan.renewable} />
         </span>
       </span>
-      <span className='shrink-0 text-end text-base font-bold tracking-tight tabular-nums sm:text-lg'>
+      <span className='shrink-0 text-end text-lg font-bold tracking-tight tabular-nums'>
         {slots.price ??
           formatPlanDetails(plan.amount_minor, plan.slot_limit).price}
         <Monthly price={monthly} />
