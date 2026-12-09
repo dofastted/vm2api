@@ -22,6 +22,7 @@ export type ViewId =
   | 'settings'
   | 'users'
   | 'wrap'
+  | 'slots'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
@@ -45,6 +46,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   settings: '设置',
   users: '用户',
   wrap: '内核',
+  slots: '槽位生命周期',
 }
 
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
@@ -78,6 +80,8 @@ export const ROUTE_VIEWS = {
   '/vm': 'vm',
   // 账号生命周期页面对所有拥有虚拟机视图的角色开放（admin / super / user），租户后端按归属隔离。
   '/lifecycles': 'vm',
+  // 槽位生命周期（隔离、退役、对账）只给管理员。
+  '/slot-lifecycle': 'slots',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',

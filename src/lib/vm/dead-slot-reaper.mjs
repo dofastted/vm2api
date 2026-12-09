@@ -510,6 +510,8 @@ export function createDeadSlotReaper({
   getGeminiOwner = null,
   syncSchedulerConfig = null,
   onLifecycleEvent = null,
+  /** The lifecycle breaker (docs/slot-lifecycle.md §10-11) pauses automatic stops. */
+  paused = () => false,
   concurrency = 2,
   drainTimeoutMs = 15_000,
   retryBackoffSec = DEAD_SLOT_RETRY_BACKOFF_SEC,
@@ -1212,12 +1214,13 @@ export function createDeadSlotReaper({
     inflight = (async () => {
       const startedMs = now()
       const cfg = resolveConfig()
-      if (!cfg.enabled) {
+      const halted = !cfg.enabled ? 'disabled' : paused() ? 'lifecycle_breaker' : null
+      if (halted) {
         return {
           at: new Date(startedMs).toISOString(),
           duration_ms: 0,
           skipped: true,
-          reason: 'disabled',
+          reason: halted,
           vms: [],
           gemini: [],
         }

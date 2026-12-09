@@ -42,6 +42,12 @@ export function lifecycleView(vm) {
   return {
     state: lc.state,
     since: lc.since || null,
+    ...(lc.reason ? { reason: lc.reason } : {}),
+    ...(lc.class ? { class: lc.class } : {}),
+    ...(lc.recheck ? { recheck: lc.recheck } : {}),
+    ...(lc.heal ? { heal: lc.heal } : {}),
+    ...(lc.manual ? { manual: lc.manual } : {}),
+    ...(lc.migrated ? { migrated: true } : {}),
     ...(r
       ? {
           retire: {

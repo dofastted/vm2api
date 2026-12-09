@@ -1,0 +1,491 @@
+/**
+ * Slot death judge, quarantine and self-heal (docs/slot-lifecycle.md §6, phase 5).
+ *
+ * `classifySlot` is pure: from the signals already on the record (and the Rust node view) it
+ * returns one class. The leader runs `createSlotJudge().tick()` every minute:
+ *
+ *   terminal     an official terminal death reason → quarantined at once (stays out of
+ *                scheduling; dead_slot_reap stops it later), early recheck after 7 minutes
+ *   control_lock Rust holds a hard auth reason while the record says the slot is fine and has a
+ *                fresh credential → degraded, `unrest` the node (capped; a relock stops it)
+ *   proxy / runtime / quota_long → degraded (the existing loops heal them; we only record)
+ *   quota        → nothing (it clears by itself)
+ *   unknown      → nothing; listed for a person
+ *
+ * Quarantine is separate from the schedule switch: while quarantined (or retiring) no operator
+ * switch, push or background refresh clears the slot's `unschedulable` (schedule-state.mjs).
+ * It ends only by an early recheck that finds the slot alive, an operator credential import, or
+ * the restore call (which rechecks first).
+ *
+ * Gemini environments are not judged here (§10-6: their own phase).
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { TERMINAL_DEATH_REASONS } from './dead-slot-reaper.mjs'
+import { lifecycleView } from './slot-retire.mjs'
+import { normalizeVmKind } from './vm-kind.mjs'
+
+export const JUDGE_INTERVAL_MS = 60_000
+export const RECHECK_AFTER_MS = 7 * 60_000
+export const HEAL_MAX_PER_DAY = 6
+export const RELOCK_WINDOW_MS = 2 * 60_000
+export const QUOTA_LONG_MS = 8 * 86_400_000
+export const KEEPALIVE_MS = 24 * 3600_000
+export const GRACE_DAYS_DEFAULT = 7
+export const RETIRE_MAX_PER_HOUR = 6
+const EVIDENCE_MAX = 10
+const DAY = 86_400_000
+const HOUR = 3600_000
+
+const RUNTIME_REASONS = new Set([
+  'runtime_start_failed',
+  'vm_dead',
+  'vm_error',
+  'maintenance_failed',
+  'circuit_escalated',
+])
+/**
+ * Rust keeps `auth_dead` after the control plane re-allowed the slot (a reason it took from the control plane
+ * and will not drop, see the lock fixed upstream in the scheduler). Only this exact code is a lock: cooldowns
+ * stay with Rust.
+ */
+const RUST_HARD = /(^|\s)auth_dead(\s|$)/
+const RUST_RUNTIME = /kernel_faulted|worker_unhealthy|kernel_timeout|vm_dead/i
+const PROXY = /proxy|egress/i
+const QUOTA = /quota|rate_limited|weekly_split|fable_split/i
+/** Reasons whose death a refresh can disprove (request-path text matches). */
+const REFRESH_CHECKED = new Set(['oauth_invalid_grant', 'oauth_revoked'])
+const ACCOUNT_LEVEL = new Set(['organization_disabled'])
+
+const providerOf = (vm) => normalizeVmKind(vm).platform // anthropic | openai
+const isGemini = (vm) => /^gemini[-:]/.test(String(vm?.id || ''))
+
+export const isQuarantined = (vm) => vm?.lifecycle?.state === 'quarantined'
+
+function liveReasons(liveNode) {
+  if (!liveNode) return ''
+  return [
+    liveNode.unschedulable_reason,
+    ...(liveNode.unavailable_reasons || []).map((r) => (typeof r === 'string' ? r : r?.code || r?.reason)),
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+function restrictReasons(liveNode) {
+  return (liveNode?.restrict_reasons || [])
+    .map((r) => (typeof r === 'string' ? r : r?.code || r?.reason))
+    .filter(Boolean)
+    .join(' ')
+}
+
+/**
+ * @param {object} vm raw slot record
+ * @param {{ liveNode?: object|null, now?: number }} [opts]
+ * @returns {{ class: string, reason: string|null, evidence: object|null }}
+ */
+export function classifySlot(vm, { liveNode = null, now = Date.now() } = {}) {
+  const at = new Date(now).toISOString()
+  const bad = vm?.unschedulable?.reason || null
+  const provider = providerOf(vm)
+  if (bad && TERMINAL_DEATH_REASONS[provider]?.has(bad))
+    return {
+      class: 'terminal',
+      reason: bad,
+      evidence: {
+        at,
+        source: 'record',
+        code: bad,
+        since: vm.unschedulable.at || null,
+        detail: String(vm.unschedulable.detail || vm.claude?.refresh_error || '').slice(0, 512) || null,
+      },
+    }
+  if (bad === 'no_credential') return { class: 'no_credential', reason: bad, evidence: null }
+  if (bad && RUNTIME_REASONS.has(bad))
+    return { class: 'runtime', reason: bad, evidence: { at, source: 'record', code: bad } }
+  if (bad) return { class: 'unknown', reason: bad, evidence: { at, source: 'record', code: bad } }
+
+  const rust = liveReasons(liveNode)
+  const expires = Date.parse(vm?.claude?.expires_at || vm?.codex?.expires_at || '')
+  // No expiry on the record (a long-lived token) counts as fresh; an expired one does not.
+  const freshCredential = !Number.isFinite(expires) || expires > now
+  if (rust && RUST_HARD.test(rust) && vm?.schedule_off !== true && !vm?.schedule_hold && freshCredential)
+    return {
+      class: 'control_lock',
+      reason: 'rust_hard_lock',
+      evidence: { at, source: 'rust', code: rust.slice(0, 200) },
+    }
+  if (rust && RUST_RUNTIME.test(rust))
+    return { class: 'runtime', reason: rust.slice(0, 64), evidence: { at, source: 'rust', code: rust.slice(0, 200) } }
+  if (PROXY.test(vm?.schedule_hold?.reason || '') || PROXY.test(restrictReasons(liveNode)))
+    return { class: 'proxy', reason: vm?.schedule_hold?.reason || 'proxy', evidence: null }
+  if (QUOTA.test(restrictReasons(liveNode)))
+    return { class: 'quota', reason: restrictReasons(liveNode), evidence: null }
+  return { class: 'healthy', reason: null, evidence: null }
+}
+
+export function createSlotJudge(deps) {
+  const {
+    listVmIds,
+    getVm,
+    patchVm,
+    liveNodes = async () => new Map(),
+    refreshCredential,
+    probe,
+    unrest,
+    clearUnschedulable,
+    setUnschedulable,
+    beginRetire = null,
+    recordEvent = null,
+    getSettings = () => ({}),
+    isLeader = () => true,
+    stateFile,
+    now = () => Date.now(),
+    log = console,
+  } = deps
+  let timer = null
+  let stopped = true
+  let inflight = null
+  let startedAt = null
+  let lastTick = null
+
+  const readState = () => {
+    try {
+      return JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    } catch {
+      return {}
+    }
+  }
+  const writeState = (s) => {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s), { mode: 0o600 })
+    fs.renameSync(`${stateFile}.tmp`, stateFile)
+  }
+  const settings = () => {
+    const s = getSettings() || {}
+    const grace = Number(s.quarantine_grace_days)
+    return {
+      enabled: s.enabled !== false,
+      autoRetire: s.auto_retire === 'account_level' ? 'account_level' : 'off',
+      graceMs: (Number.isFinite(grace) && grace >= 1 ? grace : GRACE_DAYS_DEFAULT) * DAY,
+    }
+  }
+  const iso = (ms = now()) => new Date(ms).toISOString()
+
+  function event(vm, type, extra = {}) {
+    try {
+      recordEvent?.({
+        slotId: vm.id,
+        provider: providerOf(vm),
+        slotCode: vm.slot_code || null,
+        eventType: type,
+        actor: extra.actor || 'system',
+        reason: extra.reason || null,
+        meta: extra.meta || null,
+        idempotencyKey: extra.idempotencyKey || null,
+      })
+    } catch {}
+  }
+
+  /** Write a lifecycle state change and its event. */
+  function transition(id, to, fields = {}, { actor = 'system', meta = {} } = {}) {
+    let from = null
+    let saved = null
+    patchVm(id, (rec) => {
+      if (rec.lifecycle?.state === 'retiring') return false
+      from = rec.lifecycle?.state || 'active'
+      const evidence = [...(fields.evidence ? [fields.evidence] : []), ...(rec.lifecycle?.evidence || [])].slice(
+        0,
+        EVIDENCE_MAX,
+      )
+      const { evidence: _e, ...rest } = fields
+      rec.lifecycle = {
+        ...(to === from ? rec.lifecycle : {}),
+        state: to,
+        since: to === from ? rec.lifecycle?.since || iso() : iso(),
+        ...rest,
+        evidence,
+      }
+      saved = rec
+    })
+    if (saved && from !== to)
+      event(saved, `lifecycle_${to}`, {
+        actor,
+        reason: fields.reason || null,
+        meta: { from, to, ...meta },
+        idempotencyKey: `lifecycle:${id}:${to}:${saved.lifecycle.since}`,
+      })
+    return saved
+  }
+
+  /** Recheck a quarantined slot by the method its death reason allows. */
+  async function recheck(vm) {
+    const reason = vm.lifecycle?.reason || vm.unschedulable?.reason
+    const manual = Boolean(vm.lifecycle?.manual)
+    const method = !manual && providerOf(vm) === 'anthropic' && REFRESH_CHECKED.has(reason) ? 'refresh' : 'probe'
+    let r
+    try {
+      r = method === 'refresh' ? await refreshCredential(vm) : await probe(vm)
+    } catch (e) {
+      r = { ok: false, error: String(e?.message || e) }
+    }
+    const text = `${r?.code || ''} ${r?.error || ''}`.slice(0, 512)
+    let result
+    if (r?.ok) result = 'alive'
+    else if (method === 'refresh' && /invalid_grant|revoked|refresh_token/i.test(text)) result = 'dead'
+    else if (method === 'probe' && reason && new RegExp(reason.replace(/^oauth_/, ''), 'i').test(text)) result = 'dead'
+    else result = 'inconclusive'
+    return {
+      method,
+      result,
+      done_at: iso(),
+      ...(result === 'dead' ? { death_level: ACCOUNT_LEVEL.has(reason) ? 'account' : 'token' } : {}),
+      detail: text.trim() || null,
+    }
+  }
+
+  /** Leave quarantine: lifecycle back to active and the slot schedulable again (if nothing else holds it). */
+  function release(id, why, actor = 'system') {
+    const saved = transition(id, 'active', { reason: why, recheck: null }, { actor })
+    clearUnschedulable(id)
+    unrest(id)
+    return saved
+  }
+
+  async function onQuarantined(vm, st, cfg, at) {
+    const lc = vm.lifecycle
+    const due = Date.parse(lc.recheck?.due_at || '')
+    if (!lc.recheck?.done_at && Number.isFinite(due) && at >= due) {
+      const res = await recheck(vm)
+      st.rechecks = (st.rechecks || 0) + 1
+      if (res.result === 'alive') {
+        st.false_death = (st.false_death || 0) + 1
+        release(vm.id, 'recheck_alive')
+        log.warn?.(`[slot-judge] ${vm.id} recheck found it alive: released`)
+        return
+      }
+      transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, ...res } })
+      return
+    }
+    // Keep-alive for a slot nobody could confirm dead (or quarantined by hand): one check a day.
+    if (lc.recheck?.done_at && lc.recheck.result !== 'dead') {
+      const last = Date.parse(lc.recheck.done_at)
+      if (at - last >= KEEPALIVE_MS) {
+        const res = await recheck(vm)
+        if (res.result === 'alive' && !lc.manual) {
+          release(vm.id, 'keepalive_alive')
+          return
+        }
+        transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, ...res } })
+      }
+      return
+    }
+    // Automatic retirement: off unless switched on, and then only for account-level deaths.
+    if (
+      cfg.autoRetire === 'account_level' &&
+      beginRetire &&
+      !st.breaker?.tripped &&
+      lc.recheck?.death_level === 'account' &&
+      at - Date.parse(lc.since) >= cfg.graceMs
+    ) {
+      const recent = (st.retired || []).filter((t) => at - t < HOUR)
+      if (recent.length >= RETIRE_MAX_PER_HOUR) return
+      const res = await recheck(vm)
+      if (res.result !== 'dead') {
+        transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, pre_retire: res } })
+        return
+      }
+      const r = await beginRetire(vm.id)
+      if (r?.ok !== false) st.retired = [...recent, at]
+    }
+  }
+
+  async function heal(vm, verdict, st, at) {
+    const h = st.heal?.[vm.id] || { attempts: [], stopped: null }
+    h.attempts = h.attempts.filter((t) => at - t < DAY)
+    if (h.stopped) return
+    const last = h.attempts[h.attempts.length - 1]
+    if (last && at - last < RELOCK_WINDOW_MS) {
+      h.stopped = 'relocked'
+      log.warn?.(`[slot-judge] ${vm.id} locked again right after unrest: self-heal stopped, needs a person`)
+    } else if (h.attempts.length >= HEAL_MAX_PER_DAY) {
+      h.stopped = 'daily_limit'
+    } else {
+      unrest(vm.id)
+      h.attempts.push(at)
+    }
+    st.heal = { ...(st.heal || {}), [vm.id]: h }
+    const view = {
+      action: 'unrest',
+      attempts: h.attempts.length,
+      last_at: h.attempts.length ? iso(h.attempts[h.attempts.length - 1]) : null,
+      stopped: h.stopped,
+    }
+    if (vm.lifecycle?.state === 'degraded' && JSON.stringify(vm.lifecycle.heal) === JSON.stringify(view)) return
+    transition(vm.id, 'degraded', {
+      reason: verdict.reason,
+      class: verdict.class,
+      evidence: verdict.evidence,
+      heal: view,
+    })
+  }
+
+  async function judgeOne(vm, live, st, cfg, at) {
+    const state = vm.lifecycle?.state || 'active'
+    if (state === 'retiring' || isGemini(vm)) return null
+    const verdict = classifySlot(vm, { liveNode: live, now: at })
+    if (state === 'quarantined') {
+      await onQuarantined(vm, st, cfg, at)
+      return verdict
+    }
+    if (verdict.class === 'terminal') {
+      // A death that predates this process is a migration, not a new incident: it does not count for the breaker.
+      const since = Date.parse(vm.unschedulable?.at || '')
+      const migrated = Number.isFinite(since) && since < startedAt - 2 * 60_000
+      if (!migrated) st.quarantines = [...(st.quarantines || []).filter((t) => at - t < HOUR), at]
+      transition(vm.id, 'quarantined', {
+        reason: verdict.reason,
+        class: 'terminal',
+        evidence: verdict.evidence,
+        recheck: { due_at: iso(at + RECHECK_AFTER_MS) },
+        ...(migrated ? { migrated: true } : {}),
+      })
+      return verdict
+    }
+    if (verdict.class === 'control_lock') {
+      await heal(vm, verdict, st, at)
+      return verdict
+    }
+    // Quota that has not cleared for longer than a weekly cycle plus a day.
+    let cls = verdict.class
+    if (cls === 'quota') {
+      const first = st.quota?.[vm.id] || at
+      st.quota = { ...(st.quota || {}), [vm.id]: first }
+      if (at - first > QUOTA_LONG_MS) cls = 'quota_long'
+    } else if (st.quota?.[vm.id]) delete st.quota[vm.id]
+    if (cls === 'proxy' || cls === 'runtime' || cls === 'quota_long') {
+      if (state !== 'degraded' || vm.lifecycle?.class !== cls)
+        transition(vm.id, 'degraded', { reason: verdict.reason, class: cls, evidence: verdict.evidence })
+      return { ...verdict, class: cls }
+    }
+    if (cls === 'healthy' && state === 'degraded') {
+      transition(vm.id, 'active', { reason: 'healed', class: null, heal: null })
+      if (st.heal?.[vm.id]) delete st.heal[vm.id]
+    }
+    return verdict
+  }
+
+  async function tickOnce() {
+    const at = now()
+    const cfg = settings()
+    const st = readState()
+    const ids = listVmIds()
+    const live = await Promise.resolve(liveNodes()).catch(() => new Map())
+    const classes = {}
+    for (const id of ids) {
+      const vm = getVm(id)
+      if (!vm) continue
+      try {
+        const v = await judgeOne(vm, live?.get?.(id) || null, st, cfg, at)
+        if (v) classes[v.class] = (classes[v.class] || 0) + 1
+      } catch (e) {
+        log.warn?.(`[slot-judge] ${id}: ${e?.message || e}`)
+      }
+    }
+    // §10-11: more than max(5, 10% of slots) new quarantines within an hour pauses every automatic action.
+    const recent = (st.quarantines || []).filter((t) => at - t < HOUR)
+    const limit = Math.max(5, Math.ceil(ids.length * 0.1))
+    if (!st.breaker?.tripped && recent.length > limit) {
+      st.breaker = { tripped: true, at: iso(at), count: recent.length, limit }
+      log.warn?.(`[slot-judge] breaker tripped: ${recent.length} new quarantines in an hour (limit ${limit})`)
+    }
+    st.last_tick = { at: iso(at), duration_ms: now() - at, classes }
+    writeState(st)
+    lastTick = st.last_tick
+    return st.last_tick
+  }
+
+  function runNow() {
+    inflight ||= tickOnce()
+      .catch((e) => log.warn?.(`[slot-judge] ${e?.message || e}`))
+      .finally(() => {
+        inflight = null
+      })
+    return inflight
+  }
+
+  return {
+    runNow,
+    tick() {
+      if (stopped || !isLeader() || !settings().enabled) return
+      void runNow()
+    },
+    start() {
+      if (!stopped) return
+      stopped = false
+      startedAt = now()
+      timer = setInterval(() => this.tick(), JUDGE_INTERVAL_MS)
+      timer.unref?.()
+    },
+    stop() {
+      stopped = true
+      clearInterval(timer)
+      timer = null
+    },
+    breaker: () => readState().breaker || null,
+    breakerTripped: () => readState().breaker?.tripped === true,
+    resetBreaker(actor = 'operator') {
+      const st = readState()
+      st.breaker = { tripped: false, reset_at: iso(), reset_by: actor }
+      st.quarantines = []
+      writeState(st)
+      return st.breaker
+    },
+    stats() {
+      const st = readState()
+      return {
+        rechecks: st.rechecks || 0,
+        false_death: st.false_death || 0,
+        breaker: st.breaker || null,
+        last_tick: st.last_tick || lastTick,
+        heal_stopped: Object.entries(st.heal || {})
+          .filter(([, h]) => h.stopped)
+          .map(([id, h]) => ({ id, stopped: h.stopped })),
+      }
+    },
+    /** Operator: quarantine by hand (with a note). */
+    quarantine(id, { actor = 'operator', note = null } = {}) {
+      const vm = getVm(id)
+      if (!vm) return { ok: false, status: 404, code: 'vm_not_found' }
+      if (vm.lifecycle?.state === 'retiring') return { ok: false, status: 409, code: 'slot_retiring' }
+      setUnschedulable(id, 'quarantined', note)
+      const saved = transition(
+        id,
+        'quarantined',
+        {
+          reason: 'manual',
+          class: 'manual',
+          manual: { by: actor, at: iso(), note: note ? String(note).slice(0, 500) : null },
+          evidence: { at: iso(), source: 'operator', code: 'manual', detail: note ? String(note).slice(0, 512) : null },
+          recheck: null,
+        },
+        { actor },
+      )
+      return { ok: true, lifecycle: lifecycleView(saved) }
+    },
+    /** Operator: back to active, but only if a recheck finds the slot alive. */
+    async restore(id, { actor = 'operator', dryRun = false } = {}) {
+      const vm = getVm(id)
+      if (!vm) return { ok: false, status: 404, code: 'vm_not_found' }
+      if (vm.lifecycle?.state !== 'quarantined') return { ok: false, status: 409, code: 'not_quarantined' }
+      const res = await recheck(vm)
+      if (res.result !== 'alive' && !(vm.lifecycle.manual && res.result !== 'dead'))
+        return { ok: false, status: 409, code: 'recheck_failed', recheck: res }
+      if (dryRun) return { ok: true, dry_run: true, recheck: res }
+      const saved = release(id, 'operator_restore', actor)
+      return { ok: true, recheck: res, lifecycle: lifecycleView(saved) }
+    },
+    get lastTick() {
+      return lastTick
+    },
+  }
+}

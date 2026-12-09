@@ -30,6 +30,7 @@ import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedProxiesRouteImport } from './routes/_authenticated/proxies'
 import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/risk'
+import { Route as AuthenticatedSlotLifecycleRouteImport } from './routes/_authenticated/slot-lifecycle'
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
 import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authenticated/statistics'
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
@@ -147,6 +148,12 @@ const AuthenticatedRiskRoute = AuthenticatedRiskRouteImport.update({
   path: '/risk',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSlotLifecycleRoute =
+  AuthenticatedSlotLifecycleRouteImport.update({
+    id: '/slot-lifecycle',
+    path: '/slot-lifecycle',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSpecsRoute = AuthenticatedSpecsRouteImport.update({
   id: '/specs',
   path: '/specs',
@@ -227,6 +234,7 @@ export interface FileRoutesByFullPath {
   '/overview': typeof AuthenticatedOverviewRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
+  '/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
@@ -259,6 +267,7 @@ export interface FileRoutesByTo {
   '/overview': typeof AuthenticatedOverviewRoute
   '/proxies': typeof AuthenticatedProxiesRoute
   '/risk': typeof AuthenticatedRiskRoute
+  '/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
@@ -294,6 +303,7 @@ export interface FileRoutesById {
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/proxies': typeof AuthenticatedProxiesRoute
   '/_authenticated/risk': typeof AuthenticatedRiskRoute
+  '/_authenticated/slot-lifecycle': typeof AuthenticatedSlotLifecycleRoute
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
   '/_authenticated/statistics': typeof AuthenticatedStatisticsRoute
   '/_authenticated/system': typeof AuthenticatedSystemRoute
@@ -330,6 +340,7 @@ export interface FileRouteTypes {
     | '/overview'
     | '/proxies'
     | '/risk'
+    | '/slot-lifecycle'
     | '/specs'
     | '/statistics'
     | '/system'
@@ -362,6 +373,7 @@ export interface FileRouteTypes {
     | '/overview'
     | '/proxies'
     | '/risk'
+    | '/slot-lifecycle'
     | '/specs'
     | '/statistics'
     | '/system'
@@ -396,6 +408,7 @@ export interface FileRouteTypes {
     | '/_authenticated/overview'
     | '/_authenticated/proxies'
     | '/_authenticated/risk'
+    | '/_authenticated/slot-lifecycle'
     | '/_authenticated/specs'
     | '/_authenticated/statistics'
     | '/_authenticated/system'
@@ -567,6 +580,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRiskRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/slot-lifecycle': {
+      id: '/_authenticated/slot-lifecycle'
+      path: '/slot-lifecycle'
+      fullPath: '/slot-lifecycle'
+      preLoaderRoute: typeof AuthenticatedSlotLifecycleRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/specs': {
       id: '/_authenticated/specs'
       path: '/specs'
@@ -663,6 +683,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedProxiesRoute: typeof AuthenticatedProxiesRoute
   AuthenticatedRiskRoute: typeof AuthenticatedRiskRoute
+  AuthenticatedSlotLifecycleRoute: typeof AuthenticatedSlotLifecycleRoute
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
   AuthenticatedStatisticsRoute: typeof AuthenticatedStatisticsRoute
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
@@ -693,6 +714,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedProxiesRoute: AuthenticatedProxiesRoute,
   AuthenticatedRiskRoute: AuthenticatedRiskRoute,
+  AuthenticatedSlotLifecycleRoute: AuthenticatedSlotLifecycleRoute,
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,
   AuthenticatedStatisticsRoute: AuthenticatedStatisticsRoute,
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,

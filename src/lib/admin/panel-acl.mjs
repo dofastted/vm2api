@@ -30,6 +30,7 @@ export const PANEL_VIEWS = [
   'wrap',
   'billing',
   'crag-subscription',
+  'slots',
 ]
 
 const ROLE_VIEWS = {

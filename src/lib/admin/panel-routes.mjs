@@ -75,6 +75,8 @@ import {
   updateSlotArchiveRecord,
 } from '../vm/slot-archive.mjs'
 import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
+import { classifySlot, createSlotJudge } from '../vm/slot-judge.mjs'
+import { backfillRetiredFor } from '../vm/retired-for-backfill.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
   parseCodexImportPayload,
@@ -1356,6 +1358,239 @@ export function createPanelHandler(ctx) {
     return slotReconcilerInstance
   }
   if (ctx.onSlotReconciler && cfg?.paths?.project) ctx.onSlotReconciler(getSlotReconciler())
+  let slotJudgeInstance = null
+  const getSlotJudge = () => {
+    slotJudgeInstance ||= createPanelSlotJudge()
+    return slotJudgeInstance
+  }
+  if (ctx.onSlotJudge && cfg?.paths?.project) ctx.onSlotJudge(getSlotJudge())
+  const lifecycleRuntime = () => ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime || null
+  /** Rust node view by slot id (claude_vm:<id> / codex_vm:<id>). */
+  async function liveNodesBySlot() {
+    const snap = await Promise.resolve(lifecycleRuntime()?.fetchLiveSnapshot?.()).catch(() => null)
+    const out = new Map()
+    for (const n of snap?.nodes || []) {
+      const m = /^(?:claude_vm|codex_vm):(.+)$/.exec(String(n?.node_key || ''))
+      if (m) out.set(m[1], n)
+    }
+    return out
+  }
+  /** One slot as the lifecycle page lists it. */
+  function lifecycleSlotRow(vm, live, { evidence = false } = {}) {
+    const lc = lifecycleView(vm)
+    const verdict = classifySlot(vm, { liveNode: live })
+    return {
+      id: vm.id,
+      name: vm.display_name || vm.name || null,
+      slot_code: vm.slot_code || null,
+      provider: isCodexVm(vm) ? 'openai' : 'anthropic',
+      email: vm.claude?.email || vm.codex?.email || null,
+      owner_user_id: vm.owner_user_id ?? null,
+      status: vm.status || null,
+      schedule_off: vm.schedule_off === true,
+      unschedulable: vm.unschedulable ? { reason: vm.unschedulable.reason, at: vm.unschedulable.at || null } : null,
+      hold: vm.schedule_hold ? { reason: vm.schedule_hold.reason } : null,
+      auto_stop: vm.auto_stop?.state ? { state: vm.auto_stop.state, due_at: vm.auto_stop.due_at || null } : null,
+      lifecycle: lc || { state: 'active', since: null },
+      class: verdict.class,
+      ...(evidence ? { evidence: vm.lifecycle?.evidence || [], verdict } : {}),
+    }
+  }
+
+  async function handleLifecycleRoute(req, res, url, p) {
+    const project = cfg.paths.project
+    const actor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
+    const judge = getSlotJudge()
+    if (req.method === 'GET' && p === '/api/panel/lifecycle/slots') {
+      const live = await liveNodesBySlot()
+      const state = url.searchParams.get('state')
+      const cls = url.searchParams.get('class')
+      const all = listVms(project)
+        .filter((v) => !/^gemini[-:]/.test(String(v.id)))
+        .map((v) => lifecycleSlotRow(getVm(project, v.id) || v, live.get(v.id) || null))
+      const counts = { states: {}, classes: {} }
+      for (const r of all) {
+        counts.states[r.lifecycle.state] = (counts.states[r.lifecycle.state] || 0) + 1
+        counts.classes[r.class] = (counts.classes[r.class] || 0) + 1
+      }
+      const items = all.filter((r) => (!state || r.lifecycle.state === state) && (!cls || r.class === cls))
+      return json(res, 200, panel.ok({ items, counts, judge: judge.stats() }))
+    }
+    let m = /^\/api\/panel\/lifecycle\/slots\/([^/]+)$/.exec(p)
+    if (req.method === 'GET' && m) {
+      const vm = getVm(project, m[1])
+      if (!vm) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+      const live = await liveNodesBySlot()
+      return json(res, 200, panel.ok(lifecycleSlotRow(vm, live.get(vm.id) || null, { evidence: true })))
+    }
+    m = /^\/api\/panel\/lifecycle\/slots\/([^/]+)\/(quarantine|restore|retire)$/.exec(p)
+    if (req.method === 'POST' && m) {
+      const [, id, action] = m
+      if (!isValidVmId(id))
+        return json(res, 400, { ok: false, error: { code: 'invalid_vm_id', message: 'invalid vm id' } })
+      const body = await readBody(req, 8192).catch(() => ({}))
+      let r
+      if (action === 'quarantine') r = judge.quarantine(id, { actor, note: body?.note || null })
+      else if (action === 'restore') r = await judge.restore(id, { actor, dryRun: body?.dry_run === true })
+      else {
+        if (!getVm(project, id))
+          return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+        r = await getSlotRetirer().retireNow(id, { actor, source: 'lifecycle_page' })
+        if (r?.ok !== false)
+          r = { ok: true, retire: lifecycleView(getVm(project, id))?.retire || null, archived: !!r.archived }
+      }
+      if (r?.ok === false)
+        return json(res, r.status || r.httpStatus || 409, {
+          ok: false,
+          error: { code: r.code || 'lifecycle_failed', message: r.error || r.code || 'failed' },
+          ...(r.recheck ? { recheck: r.recheck } : {}),
+        })
+      return json(res, 200, panel.ok(r))
+    }
+    if (req.method === 'POST' && p === '/api/panel/lifecycle/retire') {
+      const body = await readBody(req, 65536).catch(() => ({}))
+      const ids = Array.isArray(body?.ids) ? body.ids.map(String).filter(isValidVmId).slice(0, 200) : []
+      if (!ids.length) return json(res, 400, { ok: false, error: { code: 'ids_required', message: 'ids required' } })
+      const dryRun = body?.dry_run !== false
+      const results = []
+      for (const id of ids) {
+        const vm = getVm(project, id)
+        if (!vm) {
+          results.push({ id, ok: false, code: 'vm_not_found' })
+          continue
+        }
+        if (dryRun) {
+          results.push({
+            id,
+            ok: true,
+            dry_run: true,
+            state: vm.lifecycle?.state || 'active',
+            email: vm.claude?.email || null,
+          })
+          continue
+        }
+        const r = await getSlotRetirer().begin(id, { actor, source: 'lifecycle_batch' })
+        results.push({ id, ok: r?.ok !== false, ...(r?.ok === false ? { code: r.code } : {}) })
+      }
+      return json(res, 200, panel.ok({ dry_run: dryRun, results }))
+    }
+    if (req.method === 'GET' && p === '/api/panel/lifecycle/archived') {
+      const root = path.join(cfg.paths.data || path.join(project, 'data'), 'archive', 'slots')
+      const items = listSlotArchives(root)
+        .reverse()
+        .slice(0, 500)
+        .map((a) => {
+          const rec = readSlotArchiveRecord(a.dir) || {}
+          return {
+            slot_id: a.slot_id,
+            archived_at: rec.retired_at || new Date(a.at).toISOString(),
+            email: rec.vm?.claude?.email || rec.vm?.codex?.email || null,
+            slot_code: rec.vm?.slot_code || null,
+            source: rec.retire?.source || null,
+            actor: rec.retire?.actor || null,
+            missing: rec.missing || [],
+            bytes: rec.bytes || null,
+            proxy_id: rec.proxy?.id || null,
+            deferred_remote: rec.deferred_remote || null,
+          }
+        })
+      return json(res, 200, panel.ok({ items, usage: slotArchiveUsage({ root }) }))
+    }
+    if (req.method === 'POST' && p === '/api/panel/lifecycle/reconcile/fix') {
+      const body = await readBody(req, 8192).catch(() => ({}))
+      const classes = Array.isArray(body?.classes) ? body.classes.map(String) : []
+      if (!classes.length)
+        return json(res, 400, { ok: false, error: { code: 'classes_required', message: 'classes required' } })
+      const reconciler = getSlotReconciler()
+      if (body?.dry_run !== false) {
+        const last = reconciler.runner.readLast()
+        const items = (last?.items || []).filter((it) => classes.includes(it.check) && it.fixable && it.confirmed)
+        return json(res, 200, panel.ok({ dry_run: true, items, at: last?.reconcile?.at || null }))
+      }
+      if (judge.breakerTripped())
+        return json(res, 409, { ok: false, error: { code: 'lifecycle_breaker', message: '熔断中，先复位再修复' } })
+      const report = await reconciler.runNow({ classes })
+      return json(res, 200, panel.ok({ dry_run: false, reconcile: report?.reconcile || null }))
+    }
+    // Reserve exits for accounts retired before `retired_for` existed (docs/slot-lifecycle.md §4).
+    // Body: {entries: [{proxy_id, email?, account_uuid?, slot_id?, at?, provider?}], dry_run}. Dry run
+    // by default. A bound exit, a local one or one that already lists the account is skipped.
+    if (req.method === 'POST' && p === '/api/panel/lifecycle/retired-for/backfill') {
+      const body = await readBody(req, 2 * 1024 * 1024).catch(() => ({}))
+      const entries = Array.isArray(body?.entries) ? body.entries.slice(0, 5000) : []
+      if (!entries.length)
+        return json(res, 400, { ok: false, error: { code: 'entries_required', message: 'entries required' } })
+      const out = await backfillRetiredFor({
+        proxyPool,
+        isLocal: (id) => isLocalEgressId(id),
+        entries,
+        dryRun: body?.dry_run !== false,
+      })
+      if (!out.ok)
+        return json(res, 503, { ok: false, error: { code: 'flush_failed', message: out.error }, counts: out.counts })
+      return json(res, 200, panel.ok(out))
+    }
+    if (req.method === 'POST' && p === '/api/panel/lifecycle/breaker/reset') {
+      return json(res, 200, panel.ok({ breaker: judge.resetBreaker(actor) }))
+    }
+    if (req.method === 'POST' && p === '/api/panel/lifecycle/judge/run') {
+      return json(res, 200, panel.ok({ tick: await judge.runNow(), stats: judge.stats() }))
+    }
+    return false
+  }
+
+  function createPanelSlotJudge() {
+    const project = cfg.paths.project
+    const dataDir = cfg.paths.data || path.join(project, 'data')
+    const unrest = (id) => {
+      const vm = getVm(project, id)
+      const rt = lifecycleRuntime()
+      const key = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)
+      if (typeof rt?.unrestNode === 'function') void rt.unrestNode(key).catch(() => {})
+      else if (isCodexVm(vm)) ctx.poolScheduler?.unrestCodexNode?.(id)
+      else ctx.poolScheduler?.unrestVmNode?.(id)
+    }
+    return createSlotJudge({
+      listVmIds: () => listVms(project).map((v) => v.id),
+      getVm: (id) => getVm(project, id),
+      patchVm: (id, fn) => patchVmRecord(project, id, fn),
+      liveNodes: liveNodesBySlot,
+      refreshCredential: async (vm) => {
+        const d = await refreshWorkerCredentialForVm({
+          vmId: vm.id,
+          vmPath: path.join(project, 'vms', `${vm.id}.json`),
+          homeDir: path.join(project, 'vms', vm.id, 'cli-home'),
+          vm,
+          force: true,
+        })
+        return { ok: !!d?.ok, code: d?.error?.code || d?.refresh_class || null, error: d?.error?.message || null }
+      },
+      probe: async (vm) => {
+        const r = await panel.buildProbeOne({
+          cfg,
+          accountQuota,
+          id: vm.id,
+          hop: true,
+          routingConfig: ctx.routingConfig,
+          slotRegistry,
+          lifecycleTracker,
+          applyVmConcurrency,
+          applyVmRpm,
+        })
+        if (r?.status) return { ok: false, code: r.body?.error?.code || null, error: r.body?.error?.message || null }
+        return { ok: r?.data?.ok !== false, code: r?.data?.error_code || null, error: r?.data?.error || null }
+      },
+      unrest,
+      clearUnschedulable: (id) => clearUnschedulable(project, id, { by: 'lifecycle', lifecycleTracker }),
+      setUnschedulable: (id, reason, note) =>
+        markUnschedulable(project, id, reason, note, { lifecycleTracker, skipLifecycle: true }),
+      beginRetire: (id) => getSlotRetirer().begin(id, { actor: 'system', source: 'lifecycle_auto_retire' }),
+      recordEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+      getSettings: () => new SettingsRepo().get('slot_lifecycle', {})?.judge || {},
+      isLeader: () => (typeof ctx.isLeader === 'function' ? ctx.isLeader() !== false : true),
+      stateFile: path.join(dataDir, 'slot-inventory', 'judge-state.json'),
+    })
+  }
   function createPanelSlotReconciler() {
     const project = cfg.paths.project
     const dataDir = cfg.paths.data || path.join(project, 'data')
@@ -1370,6 +1605,7 @@ export function createPanelHandler(ctx) {
       watchdog: ctx.kernelWatchdog || null,
       unbindProxy: (proxyId, vmId) => proxyPool.unbind(proxyId, vmId),
       removeVmRows: (id) => removeVmFromDbConfirmed(id),
+      paused: () => getSlotJudge().breakerTripped(),
       proxyBoundIds: (id) => proxyPool.getById(id)?.bound_vm_ids ?? null,
       stopEgress: (id) => {
         if (egressEnabled()) stopProxyEgress(project, id)
@@ -5103,6 +5339,10 @@ export function createPanelHandler(ctx) {
         const reconciler = getSlotReconciler()
         if (await handleSlotInventoryRoute({ req, res, url, json, runner: reconciler.runner, reconciler })) return true
       }
+      if (p.startsWith('/api/panel/lifecycle/')) {
+        const handled = await handleLifecycleRoute(req, res, url, p)
+        if (handled !== false) return true
+      }
       if (req.method === 'GET' && p === '/api/panel/backups') {
         const [items, config, nextAutoAt] = await Promise.all([
           typeof backupService.listAsync === 'function' ? backupService.listAsync() : backupService.list(),
@@ -5460,6 +5700,27 @@ export function createPanelHandler(ctx) {
             },
           }
           responseEtag = deriveEtag(entry.etag, 'f', [filterOwner || '', filterSupplier || ''])
+        }
+        // ?include=archived (admin): slots retired in the last 7 days, from the archive records. Retiring
+        // slots are always in `items` (their record still exists) with `lifecycle.state=retiring`.
+        const include = String(url.searchParams.get('include') || '').split(',')
+        if (ident.role === 'admin' && include.includes('archived') && payload?.data) {
+          const since = Date.now() - 7 * 86_400_000
+          const root = path.join(cfg.paths.data || path.join(cfg.paths.project, 'data'), 'archive', 'slots')
+          const archived = listSlotArchives(root)
+            .filter((a) => a.at >= since)
+            .reverse()
+            .map((a) => {
+              const rec = readSlotArchiveRecord(a.dir) || {}
+              return {
+                id: a.slot_id,
+                email: rec.vm?.claude?.email || rec.vm?.codex?.email || null,
+                slot_code: rec.vm?.slot_code || null,
+                lifecycle: { state: 'archived', since: rec.retired_at || new Date(a.at).toISOString() },
+              }
+            })
+          payload = { ...payload, data: { ...payload.data, archived } }
+          responseEtag = deriveEtag(responseEtag, 'a', [String(archived.length), archived[0]?.id || ''])
         }
         return sendCachedJson(req, res, 200, payload, { etag: responseEtag, cacheStatus: entry.cacheStatus })
       }
@@ -7383,6 +7644,15 @@ export function createPanelHandler(ctx) {
           /oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token/i.test(
             `${currentVm?.claude?.refresh_error || ''} ${currentVm?.schedule_disabled_reason || ''}`,
           )
+        if (body.schedulable && currentVm?.lifecycle?.state === 'quarantined') {
+          return json(res, 409, {
+            ok: false,
+            error: {
+              code: 'slot_quarantined',
+              message: '槽位已隔离（凭证失效或账号不可用），请重新授权或在生命周期页恢复',
+            },
+          })
+        }
         if (body.schedulable && credentialFailure) {
           return json(res, 409, {
             ok: false,

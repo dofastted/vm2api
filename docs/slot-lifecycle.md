@@ -17,13 +17,18 @@ switches (those say whether an operator wants the slot used; `lifecycle` says wh
 be used and whether its resources still exist).
 
 ```
-active ──retire──▶ retiring ──all steps done──▶ archived (slot record gone, archive kept)
-                      │
-                      └──cancel (before destroy)──▶ active
+active ◀──healed──▶ degraded
+  │  ▲
+  │  └──early recheck alive / credential import / restore──┐
+  ▼                                                       │
+quarantined ──────────────────────────────────────────────┘
+  │
+  └──retire (operator; automatic only if switched on)──▶ retiring ──all steps done──▶ archived
+active / degraded ──retire──▶ retiring ──cancel (before destroy)──▶ active
 ```
 
-`quarantined`, `degraded` and `provisioning` come with the judge in phase 5. A slot with no
-`lifecycle` is an ordinary active slot.
+A slot with no `lifecycle` is an ordinary active slot. `degraded` and `quarantined` come from the
+judge (§2a). `provisioning` is not written yet.
 
 ```jsonc
 "lifecycle": {
@@ -44,6 +49,42 @@ active ──retire──▶ retiring ──all steps done──▶ archived (sl
   }
 }
 ```
+
+## 2a. Judge (`src/lib/vm/slot-judge.mjs`)
+
+The leader classifies every Claude and Codex slot once a minute (Gemini environments: a later phase):
+
+| Class | Signal | Action |
+|---|---|---|
+| terminal | `unschedulable.reason` is an official terminal death (`oauth_revoked`, `oauth_invalid_grant`, `organization_disabled`, `oauth_no_refresh`) | `quarantined` with evidence; early recheck 7 minutes later |
+| control_lock | Rust reports `auth_dead` while the record has no 不可调度, no switch-off and an unexpired credential | `degraded`; `unrest` the node, at most 6 times a day; locked again within 2 minutes → stop and list it for a person |
+| proxy / runtime | proxy hold or restriction; runtime 不可调度 or a Rust kernel fault | `degraded`; the existing loops heal it |
+| quota | restriction by quota or rate limit | nothing; above 8 days without clearing → `degraded` (`quota_long`) |
+| unknown / no_credential | any other 不可调度 | nothing; listed |
+
+Early recheck: `oauth_invalid_grant` / `oauth_revoked` on a Claude slot → one forced refresh;
+everything else → a probe. Alive → back to `active` and schedulable (counted as a false death).
+Refresh fails with invalid_grant → `death_level=token`; a probe that repeats the reason →
+`death_level` `account` for `organization_disabled`, else `token`. Inconclusive → one more check a
+day.
+
+Quarantine is separate from the schedule switch: while a slot is `quarantined` or `retiring`,
+`applyScheduleOff(false)` and `applyClearUnschedulable` (`schedule-state.mjs`) keep its 不可调度,
+so no batch switch, package push, background refresh or proxy recovery puts it back. The
+single-slot switch and Integration `PATCH schedulable=true` return 409 `slot_quarantined`. Ways
+out: an early recheck that finds it alive, an operator credential import (OAuth import or a package
+with a credential), or `POST /api/panel/lifecycle/slots/:id/restore` (rechecks first).
+
+Breaker (§10-11): more than max(5, 10% of slots) new quarantines in an hour trips it. While tripped,
+the dead-slot reaper does not stop slots and the reconciler does not fix anything; an operator
+resets it. Deaths from before the judge first ran are quarantined with `migrated: true` and do not
+count.
+
+Automatic retirement (`judge.auto_retire = "account_level"`, default off): only account-level
+deaths, after `judge.quarantine_grace_days` (default 7) and a fresh recheck that still says dead, at
+most 6 an hour, never while the breaker is tripped.
+
+State: `data/slot-inventory/judge-state.json` (breaker, recheck counts, heal attempts).
 
 `GET /api/panel/vms` includes the same `lifecycle` view the retire responses carry (state, step,
 done, attempts, last error code, archive gaps) so integrations that already poll the list can see a
@@ -187,7 +228,9 @@ no call to forget a node, and a slot sync only adds nodes.
 
 - `drain_timeout_sec` (default 120);
 - `reconcile.enabled` (default true: the periodic scan; it is read-only);
-- `reconcile.autofix.{A1,A2,A2_full,B4,C2,D1,D3,H1}` (default false).
+- `reconcile.autofix.{A1,A2,A2_full,B4,C2,D1,D3,H1}` (default false);
+- `judge.enabled` (default true), `judge.auto_retire` (`off` | `account_level`, default off),
+  `judge.quarantine_grace_days` (default 7).
 
 Everything else is fixed: lease 120 s, executor every 15 s, 50 attempts, archive retention above,
 reconcile timing above.
@@ -196,8 +239,33 @@ reconcile timing above.
 
 1. Nothing to configure.
 2. Migration 031 only adds a column, so a blue/green deploy is fine.
-3. Existing slots need no migration: no `lifecycle` means active.
+3. Existing slots need no migration: no `lifecycle` means active. On its first run the judge
+   quarantines slots that already carry a terminal death (`migrated: true`).
+
+## 7a. Panel
+
+Admin page 槽位生命周期 (`/slot-lifecycle`): state counts, the slot list with class and reason, a
+detail drawer (evidence, recheck, self-heal, quarantine / restore / retire), archived slots and the
+reconcile report with a per-class fix button. API, all admin-only:
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/panel/lifecycle/slots?state=&class=` | list, counts, judge stats |
+| GET | `/api/panel/lifecycle/slots/:id` | one slot with evidence |
+| POST | `/api/panel/lifecycle/slots/:id/quarantine` | `{note}` |
+| POST | `/api/panel/lifecycle/slots/:id/restore` | rechecks first, 409 `recheck_failed`; `{dry_run}` |
+| POST | `/api/panel/lifecycle/slots/:id/retire` | same pipeline as DELETE |
+| POST | `/api/panel/lifecycle/retire` | `{ids, dry_run}` (dry run by default) |
+| GET | `/api/panel/lifecycle/archived` | archive records and usage |
+| GET | `/api/panel/lifecycle/reconcile[?run=1]` | last report / start a scan |
+| POST | `/api/panel/lifecycle/reconcile/fix` | `{classes, dry_run}` (dry run by default; confirmed items only) |
+| POST | `/api/panel/lifecycle/breaker/reset` | |
+| POST | `/api/panel/lifecycle/judge/run` | run the judge now |
+
+`GET /api/panel/vms?include=archived` adds `data.archived`: slots archived in the last 7 days.
 
 ## 8. Phases
 
-Done: 2 (read-only inventory), 3 (retire pipeline), 4 (reconciler with both autofix batches). Next: 5 death judge with evidence, quarantine, circuit breaker, Gemini environments; 6 panel pages.
+Done: 2 (read-only inventory), 3 (retire pipeline), 4 (reconciler with both autofix batches), 5
+(judge, quarantine, breaker), 6 (panel page and API). Next: Gemini environments; E2 (Rust nodes
+without a slot) needs a forget-node call in the Rust scheduler.

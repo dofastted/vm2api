@@ -128,6 +128,8 @@ export function createSlotReconciler(deps) {
     clearActiveVm = null,
     syncScheduler = async () => {},
     recordEvent = null,
+    /** The lifecycle breaker (§10-11): while it is tripped nothing is fixed, only reported. */
+    paused = () => false,
     now = () => Date.now(),
     log = console,
   } = deps
@@ -250,7 +252,7 @@ export function createSlotReconciler(deps) {
     const residue = []
     for (const it of report.items) {
       it.fixable = fixableItem(it, { dbRowIds }) && (wired[it.check]?.() ?? true)
-      if (!it.fixable || autofix[it.check] !== true || !it.confirmed) continue
+      if (!it.fixable || autofix[it.check] !== true || !it.confirmed || paused()) continue
       // D1 counts slots, not rows: one delete takes every row of the slot.
       const used =
         it.check === 'D1' ? ctx.removedRows.size : done[it.check] + (it.check === 'A2_full' ? residue.length : 0)
@@ -316,7 +318,8 @@ export function createSlotReconciler(deps) {
     }
   }
 
-  async function reconcileOnce({ manual = false } = {}) {
+  /** `classes`: an operator's one-shot fix of those classes (still confirmed items only, still the limits). */
+  async function reconcileOnce({ manual = false, classes = null } = {}) {
     const startedAt = now()
     await runner.start()
     if (runner.lastError) {
@@ -330,7 +333,9 @@ export function createSlotReconciler(deps) {
     addInProcessChecks(report)
     const prev = readState()
     const { state, fresh } = trackSightings(report, prev, startedAt)
-    const { autofix } = settings()
+    const autofix = Array.isArray(classes)
+      ? Object.fromEntries(classes.filter((c) => AUTOFIX_CLASSES.includes(c)).map((c) => [c, true]))
+      : settings().autofix
     const unsafe = scanUnsafe(report, prev)
     const fixed = unsafe ? null : await fix(report, autofix)
     if (unsafe) for (const it of report.items) it.fixable = fixableItem(it) && (wired[it.check]?.() ?? true)
@@ -339,6 +344,7 @@ export function createSlotReconciler(deps) {
       at: new Date(startedAt).toISOString(),
       duration_ms: now() - startedAt,
       manual,
+      ...(classes ? { operator_fix: Object.keys(autofix) } : {}),
       autofix: Object.fromEntries(AUTOFIX_CLASSES.map((c) => [c, autofix[c] === true])),
       fixes_skipped: unsafe,
       fixed,
