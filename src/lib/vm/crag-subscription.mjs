@@ -2214,10 +2214,10 @@ export function createCragSubscription({
   }
 
   function redeem(value, renewal, expectedHost, orderId) {
+    const redemption_code = typeof value === 'string' && value.trim()
+    if (!validVoucher(redemption_code)) return Promise.reject(fail('crag_subscription_invalid_request', 400))
     return exclusive(
       async () => {
-        const redemption_code = typeof value === 'string' && value.trim()
-        if (!validVoucher(redemption_code)) throw fail('crag_subscription_invalid_request', 400)
         const hostId = identity()
         if (expectedHost && hostId !== expectedHost) throw hostIdentityChanged()
         const packageDigest = renewal ? undefined : hostPackageDigest(projectRoot)

@@ -235,6 +235,23 @@ impl IndexedSnapshot {
             .unwrap_or(&[])
     }
 
+    /// Built-in default virtual pools synthesized by `SchedulerRuntime.buildConfigSnapshot`.
+    /// Unlike explicit user-configured pools, these pools always exist in the snapshot even
+    /// while a backend daemon (e.g. `vm2api-gemini`) is still warming up or temporarily has
+    /// zero enabled members. Treating an empty built-in virtual pool as `PoolExhausted` (503)
+    /// rather than `PoolUnavailable` (403) avoids emitting non-retryable 403s during cold
+    /// startup / standby cutover / daemon restart windows.
+    pub fn is_builtin_virtual_pool_id(pool_id: &str) -> bool {
+        matches!(
+            pool_id,
+            "__virtual_claude__"
+                | "__virtual_codex__"
+                | "__virtual_gemini__"
+                | "__virtual_api__"
+                | "__virtual_all__"
+        )
+    }
+
     /// Fail-Closed pool authorization and liveness validation.
     pub fn resolve_authorized_pool(
         &self,
@@ -248,12 +265,6 @@ impl IndexedSnapshot {
         if !pool.enabled {
             return Err(ScheduleError::PoolUnavailable(format!(
                 "pool '{pool_id}' is disabled"
-            )));
-        }
-
-        if !pool.members.iter().any(|m| m.enabled) {
-            return Err(ScheduleError::PoolUnavailable(format!(
-                "pool '{pool_id}' has no enabled members"
             )));
         }
 
@@ -279,6 +290,12 @@ impl IndexedSnapshot {
             return Err(ScheduleError::PoolForbidden(format!(
                 "api key '{}' is not authorized for pool '{pool_id}'",
                 scope.api_key_id
+            )));
+        }
+
+        if !pool.members.iter().any(|m| m.enabled) && !Self::is_builtin_virtual_pool_id(pool_id) {
+            return Err(ScheduleError::PoolUnavailable(format!(
+                "pool '{pool_id}' has no enabled members"
             )));
         }
 
