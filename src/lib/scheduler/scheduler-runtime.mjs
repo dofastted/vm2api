@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import {
+  applyVmPool,
   keyAllowsEndpoint,
   keyAllowsGeminiEnv,
   keyAllowsVm,
@@ -1272,8 +1273,11 @@ export function buildApiKeyScope({
       if (id) allowedPoolSet.add(String(id))
     }
   }
+  const legacyVmPoolId = isMaster ? null : keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null
   const explicitDefault =
-    poolAccess?.originPool?.id || (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || null) || null
+    poolAccess?.originPool?.id ||
+    (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || legacyVmPoolId) ||
+    null
   const default_pool_id = explicitDefault || (originPoolId ? String(originPoolId) : null)
 
   if (pool_binding_mode === 'strict_pool') {
@@ -4421,6 +4425,51 @@ export class SchedulerRuntime {
    * Gemini 3P rules, and legacy key pins are strictly enforced by Rust Stage 0
    * while preserving Stage 4 fallback-pool visibility.
    */
+  #legacyKeyPolicy(apiKeyRecord, fallbackPoolIds = null) {
+    const policy = keyTierPolicyFromRecord(apiKeyRecord)
+    if (!policy?.vm_pool_id) return policy
+    return applyVmPool(policy, (id) => {
+      const pool = this.#poolsById.get(String(id || ''))
+      if (!pool) return null
+      const vmIds = (pool.members || [])
+        .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
+        .map((m) => m.node_id)
+      if (pool.enabled === false || vmIds.length === 0) {
+        return {
+          id: pool.id,
+          enabled: pool.enabled !== false,
+          vm_ids: vmIds,
+        }
+      }
+      if (
+        Array.isArray(fallbackPoolIds) &&
+        fallbackPoolIds.length > 0 &&
+        apiKeyRecord?.pool_binding_mode !== 'strict_pool'
+      ) {
+        const merged = new Set(vmIds)
+        for (const fbId of fallbackPoolIds) {
+          const fbPool = this.#poolsById.get(String(fbId || ''))
+          if (!fbPool || fbPool.enabled === false) continue
+          for (const m of fbPool.members || []) {
+            if (m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm') && m.node_id) {
+              merged.add(m.node_id)
+            }
+          }
+        }
+        return {
+          id: pool.id,
+          enabled: true,
+          vm_ids: [...merged],
+        }
+      }
+      return {
+        id: pool.id,
+        enabled: true,
+        vm_ids: vmIds,
+      }
+    })
+  }
+
   #computeAllowedNodeKeys({
     model,
     requestedEffort,
@@ -4435,13 +4484,14 @@ export class SchedulerRuntime {
     snapshot = null,
     quotaRequest = null,
     requestRisk = null,
+    fallbackPoolIds = null,
   }) {
     const isMaster = apiKeyKind === 'master' || !apiKeyRecord
     const explicitSet = Array.isArray(explicitAllowedNodeKeys)
       ? new Set(explicitAllowedNodeKeys.map((k) => String(k || '').trim()).filter(Boolean))
       : null
     const typeFilter = Array.isArray(nodeTypes) && nodeTypes.length > 0 ? new Set(nodeTypes) : null
-    const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
+    const legacyPolicy = !isMaster && apiKeyRecord ? this.#legacyKeyPolicy(apiKeyRecord, fallbackPoolIds) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
       Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
@@ -4598,8 +4648,18 @@ export class SchedulerRuntime {
     const apiKeyKind = params.apiKeyKind || params.api_key_kind || null
     const ownerScope = params.ownerScope || params.owner_scope || null
 
+    const isMasterKey = apiKeyKind === 'master' || (!apiKeyRecord && !poolAccess)
+    const keyDefaultPoolId = !isMasterKey ? String(apiKeyRecord?.default_pool_id || '').trim() || null : null
+    const legacyVmPoolId =
+      !isMasterKey && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null : null
     let originPoolId = String(
-      params.originPoolId ?? params.origin_pool_id ?? poolAccess?.originPool?.id ?? poolAccess?.effectivePool?.id ?? '',
+      params.originPoolId ??
+        params.origin_pool_id ??
+        poolAccess?.originPool?.id ??
+        poolAccess?.effectivePool?.id ??
+        keyDefaultPoolId ??
+        legacyVmPoolId ??
+        '',
     ).trim()
 
     if (!originPoolId) {
@@ -4631,6 +4691,7 @@ export class SchedulerRuntime {
         pinned: Boolean(pinNodeKey),
         gate,
         snapshot,
+        fallbackPoolIds: fallbackChain,
       })
       api_key_scope = buildApiKeyScope({
         apiKeyRecord,

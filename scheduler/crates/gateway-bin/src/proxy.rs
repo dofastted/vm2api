@@ -1280,11 +1280,11 @@ async fn handle_anthropic_shadow(
                 }
             };
             let gate = evaluate_inbound_gates(&headers, &inbound, &routing.raw, false);
-            let (gate_label, strict_passthrough, device_id) = match &gate {
-                InboundGateOutcome::BlockedClient(m) => (m.id, false, None),
-                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None),
+            let (gate_label, strict_passthrough, device_id, is_official_cc) = match &gate {
+                InboundGateOutcome::BlockedClient(m) => (m.id, false, None, false),
+                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None, false),
                 InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                    ("claude_code_only_rejected", false, None)
+                    ("claude_code_only_rejected", false, None, false)
                 }
                 InboundGateOutcome::Allowed {
                     verdict,
@@ -1294,6 +1294,7 @@ async fn handle_anthropic_shadow(
                     "allowed",
                     *strict_passthrough,
                     extract_device_id(&headers, verdict.user_id.as_ref()),
+                    verdict.official,
                 ),
             };
             let raw_sse = evaluate_raw_sse_gate(&RawSseGateInput {
@@ -1340,6 +1341,11 @@ async fn handle_anthropic_shadow(
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
                     messages_tail_text: shadow_tail_text,
+                    is_auto_mode_classifier:
+                        gateway_proto::inbound::is_verified_auto_mode_classifier(
+                            &inbound.body_json,
+                            is_official_cc,
+                        ),
                 };
                 match dp.pre_dispatch.evaluate(&input).await {
                     Ok(PreDispatchDecision::Allow) => "allow",
