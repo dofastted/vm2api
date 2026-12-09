@@ -95,3 +95,32 @@ test('a generic kernel relay never falls back to Docker on a Docker-only node', 
   await assert.rejects(dockerJson(localDocker(relay.socketPath), { path: '/version', timeoutMs: 1500 }))
   assert.equal(calls.includes('exec docker system dial-stdio'), false)
 })
+
+test('SocketRelay creates 0600 socket without race and preserves rebound successor socket on stop', async (t) => {
+  const shortBase = fs.mkdtempSync('/tmp/ksr-ino-')
+  t.after(() => fs.rmSync(shortBase, { recursive: true, force: true }))
+  const sockPath = path.join(shortBase, 'sub', 'docker.sock')
+
+  const relay1 = new SocketRelay({
+    socketPath: sockPath,
+    remotePath: '/var/run/docker.sock',
+    getClient: () => null,
+  })
+  await relay1.start()
+  const st1 = fs.lstatSync(sockPath)
+  assert.equal(st1.mode & 0o777, 0o600)
+  assert.equal(fs.lstatSync(path.dirname(sockPath)).mode & 0o777, 0o700)
+  assert.equal(relay1.alive(), true)
+
+  await relay1.stop({ unlink: false })
+  fs.rmSync(sockPath, { force: true })
+  const successor = net.createServer()
+  await new Promise((resolve) => successor.listen(sockPath, resolve))
+  t.after(() => successor.close())
+  const successorIno = fs.lstatSync(sockPath).ino
+  assert.notEqual(successorIno, st1.ino)
+
+  await relay1.stop({ unlink: true })
+  assert.equal(fs.existsSync(sockPath), true)
+  assert.equal(fs.lstatSync(sockPath).ino, successorIno)
+})
