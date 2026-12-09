@@ -222,6 +222,15 @@ export function createSlotJudge(deps) {
     const reason = vm.lifecycle?.reason || vm.unschedulable?.reason
     const manual = Boolean(vm.lifecycle?.manual)
     const method = !manual && providerOf(vm) === 'anthropic' && REFRESH_CHECKED.has(reason) ? 'refresh' : 'probe'
+    // A death the refresh itself returned is not retried with the same refresh token: it is final.
+    if (method === 'refresh' && /invalid_grant|revoked/i.test(String(vm.claude?.refresh_error || '')))
+      return {
+        method,
+        result: 'dead',
+        done_at: iso(),
+        death_level: 'token',
+        detail: `refresh_error: ${vm.claude.refresh_error}`.slice(0, 512),
+      }
     let r
     try {
       r = method === 'refresh' ? await refreshCredential(vm) : await probe(vm)

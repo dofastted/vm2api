@@ -339,3 +339,18 @@ test('an operator credential import ends a quarantine; a background refresh does
   assert.equal(op.lifecycle.reason, 'reimported')
   assert.equal(op.unschedulable, undefined)
 })
+
+test('a death the refresh itself returned is confirmed without another refresh', async (t) => {
+  const h = harness({ vms: [claude('a')], refresh: () => ({ ok: true }) })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  h.vm('a').unschedulable = { reason: 'oauth_invalid_grant', at: new Date(T0 + 1).toISOString() }
+  h.vm('a').claude.refresh_error = 'oauth_invalid_grant'
+  h.advance(MIN)
+  await h.judge.runNow()
+  h.advance(RECHECK_AFTER_MS)
+  await h.judge.runNow()
+  assert.deepEqual(h.calls.refresh, [])
+  assert.equal(h.vm('a').lifecycle.recheck.result, 'dead')
+  assert.equal(h.vm('a').lifecycle.recheck.death_level, 'token')
+})

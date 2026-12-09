@@ -1,7 +1,7 @@
 # Slot lifecycle and retirement
 
-Status: phase 2 (read-only inventory, `scripts/slot-inventory.mjs`) and phase 3 (retire pipeline,
-retired exits, credential archive) are implemented. Later phases are listed in §8.
+Status: phases 2 to 6 are implemented (inventory, retire pipeline, reconciler, judge and quarantine,
+panel); what is left is in §8. The design and its reasoning, in Chinese: `slot-lifecycle-design.zh.md`.
 
 ## 1. Why
 
@@ -62,8 +62,8 @@ The leader classifies every Claude and Codex slot once a minute (Gemini environm
 | quota | restriction by quota or rate limit | nothing; above 8 days without clearing → `degraded` (`quota_long`) |
 | unknown / no_credential | any other 不可调度 | nothing; listed |
 
-Early recheck: `oauth_invalid_grant` / `oauth_revoked` on a Claude slot → one forced refresh;
-everything else → a probe. Alive → back to `active` and schedulable (counted as a false death).
+Early recheck: `oauth_invalid_grant` / `oauth_revoked` on a Claude slot → one forced refresh, unless
+the refresh itself returned it (then it is final, `death_level=token`); everything else → a probe. Alive → back to `active` and schedulable (counted as a false death).
 Refresh fails with invalid_grant → `death_level=token`; a probe that repeats the reason →
 `death_level` `account` for `organization_disabled`, else `token`. Inconclusive → one more check a
 day.
