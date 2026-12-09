@@ -121,7 +121,7 @@ pub struct HealthMatchConfig {
 impl Default for HealthMatchConfig {
     fn default() -> Self {
         Self {
-            max_tokens: 48,
+            max_tokens: 1024,
             max_prompt_chars: 80,
             prompts: DEFAULT_PROBE_PROMPTS
                 .iter()
@@ -297,7 +297,7 @@ impl HealthProbeConfig {
 
         let mut match_cfg = HealthMatchConfig::default();
         if let Some(m) = src.get("match").and_then(Value::as_object) {
-            match_cfg.max_tokens = json_u64_clamped(m.get("max_tokens"), 1, 4096, 48);
+            match_cfg.max_tokens = json_u64_clamped(m.get("max_tokens"), 1, 4096, 1024);
             match_cfg.max_prompt_chars =
                 json_u64_clamped(m.get("max_prompt_chars"), 1, 512, 80) as usize;
             if let Some(Value::Array(arr)) = m.get("prompts") {
@@ -456,23 +456,6 @@ pub fn health_platform_of(
         | HealthProbeProtocol::OpenAiResponses => "openai",
         HealthProbeProtocol::AnthropicMessages => "anthropic",
     }
-}
-
-fn inbound_matches_cache_models(body: &Value, cfg: &HealthProbeConfig) -> bool {
-    if cfg.cache_models.is_empty() {
-        return true;
-    }
-    let inbound = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if inbound.is_empty() {
-        return false;
-    }
-    cfg.cache_models
-        .iter()
-        .any(|id| inbound == *id || inbound.starts_with(id) || id.starts_with(&inbound))
 }
 
 fn block_text(val: &Value, out: &mut String) {
@@ -945,15 +928,7 @@ pub fn is_health_shape(
     }
 
     let max_tokens = inbound_max_tokens(body);
-    let gemini_or_openai = matches!(
-        protocol,
-        HealthProbeProtocol::GoogleGemini
-            | HealthProbeProtocol::OpenAiChat
-            | HealthProbeProtocol::OpenAiCompletions
-            | HealthProbeProtocol::OpenAiResponses
-    );
     let missing_ok = match_cfg.allow_missing_max_tokens
-        && gemini_or_openai
         && body.get("max_tokens").is_none_or(Value::is_null)
         && body.get("max_completion_tokens").is_none_or(Value::is_null)
         && body.get("max_output_tokens").is_none_or(Value::is_null)
@@ -1015,9 +990,6 @@ pub fn decide_health_probe_intercept(
     if !is_health_shape(headers, body, &cfg, protocol, official_traffic) {
         return None;
     }
-    if !inbound_matches_cache_models(body, &cfg) {
-        return None;
-    }
 
     let analysis = if cfg.match_cfg.sub2api_account_test
         && protocol != HealthProbeProtocol::OpenAiResponses
@@ -1043,10 +1015,10 @@ pub fn decide_health_probe_intercept(
         .unwrap_or("");
 
     let pinned = cfg.cache_model.trim();
-    let model = if !pinned.is_empty() && (platform != "google" || is_gemini_series_id(pinned)) {
-        pinned.to_owned()
-    } else if !inbound_model.is_empty() {
+    let model = if !inbound_model.is_empty() {
         inbound_model.to_owned()
+    } else if !pinned.is_empty() && (platform != "google" || is_gemini_series_id(pinned)) {
+        pinned.to_owned()
     } else {
         cfg.cache_default
             .model_fallback

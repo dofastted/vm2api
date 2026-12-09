@@ -80,7 +80,7 @@ use gateway_platform::gemini_native::{
 };
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::health_probe::{
-    HEALTH_VIA_CACHE, HealthProbeProtocol, decide_health_probe_intercept,
+    HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
     render_health_probe_http_response, render_health_probe_ws_frames,
 };
 use gateway_proto::wire::anthropic::{
@@ -3864,7 +3864,132 @@ struct Gemini429StopLossLogCtx<'a> {
     outbound_capture: Option<DebugOutboundCapture>,
 }
 
+fn build_health_probe_target(
+    endpoint_kind: &InboundEndpointKind,
+    path: &str,
+    stream: bool,
+) -> Option<(HealthProbeProtocol, Option<String>, bool, bool, bool)> {
+    match endpoint_kind {
+        InboundEndpointKind::AnthropicMessages => Some((
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+            stream,
+            false,
+            false,
+        )),
+        InboundEndpointKind::OpenAiChatCompletions => {
+            let is_legacy_completions = path == "/v1/completions" || path == "/completions";
+            Some((
+                if is_legacy_completions {
+                    HealthProbeProtocol::OpenAiCompletions
+                } else {
+                    HealthProbeProtocol::OpenAiChat
+                },
+                None,
+                stream,
+                false,
+                false,
+            ))
+        }
+        InboundEndpointKind::OpenAiResponsesHttp => Some((
+            HealthProbeProtocol::OpenAiResponses,
+            None,
+            stream,
+            false,
+            false,
+        )),
+        InboundEndpointKind::OpenAiResponsesWs => Some((
+            HealthProbeProtocol::OpenAiResponses,
+            None,
+            true,
+            false,
+            true,
+        )),
+        InboundEndpointKind::Gemini { path_and_query } => {
+            let (gem_parser, alt_sse, is_count_tokens) = parse_gemini_endpoint_path(path_and_query);
+            (!is_count_tokens).then_some((
+                HealthProbeProtocol::GoogleGemini,
+                gem_parser.default_model,
+                gem_parser.default_stream || stream,
+                alt_sse,
+                false,
+            ))
+        }
+        InboundEndpointKind::AnthropicCountTokens
+        | InboundEndpointKind::OpenAiResponsesCompact
+        | InboundEndpointKind::OpenAiResponsesInputTokens => None,
+    }
+}
+
 impl FailoverRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn try_short_circuit_health_probe(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        routing_raw: &Value,
+        official_traffic: Option<bool>,
+        started_at: Instant,
+    ) -> Option<UnifiedExecutionOutcome> {
+        let (hp_proto, model_hint, stream, gemini_alt_sse, is_ws) =
+            build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)?;
+        let requested_or_hint = if facts.requested_model.trim().is_empty() {
+            model_hint.as_deref().unwrap_or("")
+        } else {
+            facts.requested_model.as_str()
+        };
+        if !ctx.api_key.allows_model(requested_or_hint) {
+            return None;
+        }
+        let raw_json = serde_json::from_slice::<Value>(&ctx.raw_body).ok()?;
+        let decision = decide_health_probe_intercept(
+            &ctx.headers,
+            &raw_json,
+            routing_raw,
+            hp_proto,
+            model_hint.as_deref(),
+            official_traffic,
+        )?;
+        let rendered_http = if is_ws {
+            None
+        } else {
+            render_health_probe_http_response(hp_proto, &decision, stream, gemini_alt_sse).ok()
+        };
+        self.record_short_circuit_usage_log(
+            ctx,
+            facts,
+            log_cfg,
+            effective_device_id,
+            HEALTH_VIA_CACHE,
+            decision.input_tokens as i64,
+            decision.output_tokens as i64,
+            started_at,
+            &raw_json,
+            rendered_http.as_ref(),
+        );
+        if is_ws {
+            let frames = render_health_probe_ws_frames(&decision).ok()?;
+            let (tx, rx) = mpsc::channel(frames.len().max(4));
+            for frame in frames {
+                let _ = tx.try_send(frame);
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            return Some(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
+                status: StatusCode::OK,
+                headers,
+                body_rx: rx,
+                selected_node: None,
+            }));
+        }
+        rendered_http.map(UnifiedExecutionOutcome::Immediate)
+    }
+
     /// Usage / debug / sideband logging shared by the local short-circuits (`warmup-intercept`,
     /// `health-probe` cache): both answer before slot acquisition and bill no upstream tokens.
     #[allow(clippy::too_many_arguments)]
@@ -4089,6 +4214,7 @@ impl FailoverRunner {
         }
 
         let routing_snap = self.fleet_store().routing();
+        let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
         let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
         let panel_diagnostics = is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
 
@@ -4104,6 +4230,36 @@ impl FailoverRunner {
         let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
         let key_cat = ctx.api_key.effective_category();
 
+        let can_probe_unrecognized_model = || -> bool {
+            if panel_diagnostics
+                || !hp_cfg.cache_default.enabled
+                || !hp_cfg.intercept_unofficial
+                || !ctx.api_key.allows_model(&facts.requested_model)
+            {
+                return false;
+            }
+            let Some((hp_proto, model_hint, _, _, _)) =
+                build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)
+            else {
+                return false;
+            };
+            let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) else {
+                return false;
+            };
+            let official_traffic =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            decide_health_probe_intercept(
+                &ctx.headers,
+                &raw_json,
+                &routing_snap.raw,
+                hp_proto,
+                model_hint.as_deref(),
+                official_traffic,
+            )
+            .is_some()
+        };
+
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
             &ctx.endpoint_kind,
             &facts.requested_model,
@@ -4117,6 +4273,8 @@ impl FailoverRunner {
                     (ModelFamily::Other, "__virtual_claude__")
                 } else if key_cat == "api" && has_virtual_api_pool {
                     (ModelFamily::Other, "__virtual_api__")
+                } else if can_probe_unrecognized_model() {
+                    (ModelFamily::Other, "__virtual_claude__")
                 } else {
                     let err = CanonicalStreamError {
                         code: CompactString::const_new("model_not_supported"),
@@ -4260,6 +4418,59 @@ impl FailoverRunner {
             }
         }
 
+        let mut effective_device_id = ctx.device_id.clone();
+        if effective_device_id.is_none() {
+            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
+                if let Some(dev) = extract_device_id_from_body(Some(&raw_json)) {
+                    effective_device_id = Some(CompactString::from(dev));
+                }
+            }
+        }
+
+        // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
+        // BEFORE client/protocol routing gates (`codex`, `gemini`, `blocked_client`, `claude_code_only`)
+        // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
+        if !panel_diagnostics
+            && hp_cfg.cache_default.enabled
+            && hp_cfg.intercept_unofficial
+            && ctx.api_key.allows_model(&facts.requested_model)
+        {
+            let mut official_for_probe =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            let mut device_for_probe = effective_device_id.clone();
+            if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
+                if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+                    if let InboundGateOutcome::Allowed { verdict, .. } =
+                        evaluate_inbound_gates(&ctx.headers, &inbound, &routing_snap.raw, false)
+                    {
+                        if device_for_probe.is_none() {
+                            if let Some(ref uid) = verdict.user_id {
+                                if !uid.device_id.is_empty() {
+                                    device_for_probe =
+                                        Some(CompactString::from(uid.device_id.as_str()));
+                                }
+                            }
+                        }
+                        if verdict.official {
+                            official_for_probe = Some(true);
+                        }
+                    }
+                }
+            }
+            if let Some(outcome) = self.try_short_circuit_health_probe(
+                &ctx,
+                &facts,
+                log_cfg,
+                device_for_probe.as_deref(),
+                &routing_snap.raw,
+                official_for_probe,
+                started_at,
+            ) {
+                return Ok(outcome);
+            }
+        }
+
         // Step 1c1c: Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
         // `routing.gemini.{enabled, protocols}` policy gates (`handle-codex.mjs:860-904`,
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
@@ -4281,7 +4492,6 @@ impl FailoverRunner {
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
         // across BOTH `/v1/messages` AND `/v1/messages/count_tokens` (+ cross-protocol checks),
         // honoring `#3141` `panelDiagnostics` master-pin bypass and Gemini-scoped key delegation!
-        let mut effective_device_id = ctx.device_id.clone();
         if matches!(
             ctx.endpoint_kind,
             InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens
@@ -4405,131 +4615,21 @@ impl FailoverRunner {
             }
         }
 
-        if effective_device_id.is_none() {
-            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
-                if let Some(dev) = extract_device_id_from_body(Some(&raw_json)) {
-                    effective_device_id = Some(CompactString::from(dev));
-                }
-            }
-        }
-
-        // Step 1c2b: Global `health_probe.cache_default` short-circuit (`src/lib/admin/health-probe.mjs`).
-        // Answers short health/probe turns (including `pong` and instructional probes) before slot acquisition.
+        // Step 1c2b: Fallback health-probe short-circuit for non-default paths.
         if !panel_diagnostics {
-            let probe_target = match &ctx.endpoint_kind {
-                InboundEndpointKind::AnthropicMessages => Some((
-                    HealthProbeProtocol::AnthropicMessages,
-                    None,
-                    facts.stream,
-                    false,
-                    false,
-                )),
-                InboundEndpointKind::OpenAiChatCompletions => {
-                    let is_legacy_completions =
-                        ctx.path == "/v1/completions" || ctx.path == "/completions";
-                    Some((
-                        if is_legacy_completions {
-                            HealthProbeProtocol::OpenAiCompletions
-                        } else {
-                            HealthProbeProtocol::OpenAiChat
-                        },
-                        None,
-                        facts.stream,
-                        false,
-                        false,
-                    ))
-                }
-                InboundEndpointKind::OpenAiResponsesHttp => Some((
-                    HealthProbeProtocol::OpenAiResponses,
-                    None,
-                    facts.stream,
-                    false,
-                    false,
-                )),
-                InboundEndpointKind::OpenAiResponsesWs => Some((
-                    HealthProbeProtocol::OpenAiResponses,
-                    None,
-                    true,
-                    false,
-                    true,
-                )),
-                InboundEndpointKind::Gemini { path_and_query } => {
-                    let (gem_parser, alt_sse, is_count_tokens) =
-                        parse_gemini_endpoint_path(path_and_query);
-                    (!is_count_tokens).then_some((
-                        HealthProbeProtocol::GoogleGemini,
-                        gem_parser.default_model,
-                        gem_parser.default_stream || facts.stream,
-                        alt_sse,
-                        false,
-                    ))
-                }
-                InboundEndpointKind::AnthropicCountTokens
-                | InboundEndpointKind::OpenAiResponsesCompact
-                | InboundEndpointKind::OpenAiResponsesInputTokens => None,
-            };
-
-            if let Some((hp_proto, model_hint, stream, gemini_alt_sse, is_ws)) = probe_target {
-                if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
-                    let official_traffic =
-                        matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
-                            .then_some(true);
-                    if let Some(decision) = decide_health_probe_intercept(
-                        &ctx.headers,
-                        &raw_json,
-                        &routing_snap.raw,
-                        hp_proto,
-                        model_hint.as_deref(),
-                        official_traffic,
-                    ) {
-                        let rendered_http = if is_ws {
-                            None
-                        } else {
-                            render_health_probe_http_response(
-                                hp_proto,
-                                &decision,
-                                stream,
-                                gemini_alt_sse,
-                            )
-                            .ok()
-                        };
-                        self.record_short_circuit_usage_log(
-                            &ctx,
-                            &facts,
-                            log_cfg,
-                            effective_device_id.as_deref(),
-                            HEALTH_VIA_CACHE,
-                            decision.input_tokens as i64,
-                            decision.output_tokens as i64,
-                            started_at,
-                            &raw_json,
-                            rendered_http.as_ref(),
-                        );
-                        if is_ws {
-                            if let Ok(frames) = render_health_probe_ws_frames(&decision) {
-                                let (tx, rx) = mpsc::channel(frames.len().max(4));
-                                for frame in frames {
-                                    let _ = tx.try_send(frame);
-                                }
-                                let mut headers = HeaderMap::new();
-                                headers.insert(
-                                    CONTENT_TYPE,
-                                    HeaderValue::from_static("application/json; charset=utf-8"),
-                                );
-                                return Ok(UnifiedExecutionOutcome::Stream(
-                                    GatewayStreamResponse {
-                                        status: StatusCode::OK,
-                                        headers,
-                                        body_rx: rx,
-                                        selected_node: None,
-                                    },
-                                ));
-                            }
-                        } else if let Some(rendered) = rendered_http {
-                            return Ok(UnifiedExecutionOutcome::Immediate(rendered));
-                        }
-                    }
-                }
+            let official_traffic =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            if let Some(outcome) = self.try_short_circuit_health_probe(
+                &ctx,
+                &facts,
+                log_cfg,
+                effective_device_id.as_deref(),
+                &routing_snap.raw,
+                official_traffic,
+                started_at,
+            ) {
+                return Ok(outcome);
             }
         }
 
