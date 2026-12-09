@@ -114,8 +114,8 @@ test('runSlotOauth sends count-tokens stdin and preserves worker metadata from r
 
   assert.equal(seen.argv[0], 'oauth')
   assert.equal(seen.argv[1], 'count-tokens')
-  assert.equal(seen.options.panelConfig.oauth_user_agent, 'claude-code/2.1.321')
-  assert.equal(seen.options.panelConfig.cli_version, '2.1.321')
+  assert.equal(seen.options.panelConfig.oauth_user_agent, 'claude-code/2.1.337')
+  assert.equal(seen.options.panelConfig.cli_version, '2.1.337')
   assert.deepEqual(JSON.parse(seen.options.stdin), {
     body: { model: 'claude-test', messages: [{ role: 'user', content: 'hi' }] },
     headers: { 'anthropic-version': '2023-06-01' },

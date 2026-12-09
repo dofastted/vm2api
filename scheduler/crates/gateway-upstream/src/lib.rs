@@ -915,6 +915,12 @@ mod tests {
             stream_idle_timeout_ms: 5_000,
             native_handoff_v1: false,
             provider_result_v2: true,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -1008,6 +1014,12 @@ mod tests {
             stream_idle_timeout_ms: 2_000,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -2041,6 +2053,12 @@ mod tests {
             stream_idle_timeout_ms: 60,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -3035,10 +3053,10 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten tool name (`mcp__custom_calc`) & anonymized Feistel ID.
+        // Upstream received rewritten 3-segment tool name (`mcp__ext__custom_calc`) & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"

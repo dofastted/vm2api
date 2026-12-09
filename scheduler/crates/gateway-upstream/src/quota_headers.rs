@@ -568,6 +568,15 @@ pub fn classify_upstream_http_response(
             reason: CompactString::const_new("provider_timeout"),
             retry_after_sec: signals.retry_after_sec,
         },
+        409 if text_lower.contains("principal_identity_drift") => UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("principal_identity_drift"),
+            retry_after_sec: signals.retry_after_sec,
+        },
         429 => {
             let account_exhausted =
                 signals.rejected_5h || signals.rejected_7d || is_plan_limit_text(&text_lower);
@@ -1366,6 +1375,34 @@ mod tests {
             Some(6)
         );
         assert_eq!(parse_google_retry_after_sec("no delay here"), None);
+    }
+
+    #[test]
+    fn classify_upstream_http_response_fails_over_on_409_principal_identity_drift() {
+        let headers = HeaderMap::new();
+        let drift = classify_upstream_http_response(
+            StatusCode::CONFLICT,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"principal_identity_drift","message":"incoming credential account_uuid (9999) drifted from locked principal (1111)"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(drift.error_class, ErrorClass::AuthError);
+        assert!(drift.retryable);
+        assert!(!drift.retry_same_account);
+        assert!(!drift.auth_dead);
+        assert_eq!(drift.reason.as_str(), "principal_identity_drift");
+
+        let generic_409 = classify_upstream_http_response(
+            StatusCode::CONFLICT,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"conflict_error","message":"resource conflict"}}"#,
+            ),
+            0,
+        );
+        assert!(!generic_409.retryable);
     }
 
     #[test]

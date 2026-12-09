@@ -436,6 +436,62 @@ impl CragPromptSpec {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_DOM_REPARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_thread_dom_reparse_count() {
+    THREAD_DOM_REPARSE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn thread_dom_reparse_count() -> usize {
+    THREAD_DOM_REPARSE_COUNT.with(std::cell::Cell::get)
+}
+
+/// Serializes a strongly-typed outbound body struct in a single pass, optionally appending
+/// CRAG `6.0.7` rolling-compatibility `crag_persona_preset` / `crag_prompt_spec` / `crag_env`
+/// tail fields directly onto the JSON object buffer without any secondary `serde_json::Value`
+/// DOM deserialization or `#[serde(flatten)]` buffering.
+pub fn serialize_crag_body_once_with_rolling_compat<T: Serialize>(
+    payload: &T,
+    clean_spec: Option<&CragPromptSpec>,
+) -> Result<Bytes, GatewayError> {
+    let mut buf = serde_json::to_vec(payload)
+        .map_err(|e| GatewayError::Upstream(format!("serialize outbound payload: {e}")))?;
+    if let Some(spec) = clean_spec {
+        if buf.first() == Some(&b'{') && buf.last() == Some(&b'}') {
+            buf.pop();
+            let mut need_comma = buf.iter().skip(1).any(|b| !b.is_ascii_whitespace());
+            let mut push_key = |buf: &mut Vec<u8>, key_json_prefix: &[u8]| {
+                if need_comma {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(key_json_prefix);
+                need_comma = true;
+            };
+            if !spec.passthrough {
+                push_key(&mut buf, br#""crag_persona_preset":"#);
+                serde_json::to_writer(&mut buf, spec.mode.as_str()).map_err(|e| {
+                    GatewayError::Upstream(format!("serialize crag_persona_preset: {e}"))
+                })?;
+            }
+            push_key(&mut buf, br#""crag_prompt_spec":"#);
+            serde_json::to_writer(&mut buf, spec)
+                .map_err(|e| GatewayError::Upstream(format!("serialize crag_prompt_spec: {e}")))?;
+            if let Some(crag_env) = spec.derive_crag_env() {
+                push_key(&mut buf, br#""crag_env":"#);
+                serde_json::to_writer(&mut buf, &crag_env)
+                    .map_err(|e| GatewayError::Upstream(format!("serialize crag_env: {e}")))?;
+            }
+            buf.push(b'}');
+        }
+    }
+    Ok(Bytes::from(buf))
+}
+
 #[derive(Clone, Debug)]
 pub struct CragDispatchRequest {
     pub request_id: CompactString,
@@ -453,6 +509,12 @@ pub struct CragDispatchRequest {
     pub stream_idle_timeout_ms: u64,
     pub native_handoff_v1: bool,
     pub provider_result_v2: bool,
+    pub cache_ttl: Option<String>,
+    pub preserve_cache_breakpoints: Option<bool>,
+    pub virtual_cwd: Option<String>,
+    pub first_user_prefix: Option<String>,
+    pub slot_switched: Option<bool>,
+    pub is_tool_continuation: Option<bool>,
     /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
     pub now_sec: Option<i64>,
 }
@@ -480,6 +542,20 @@ impl CragDispatchRequest {
             headers: &'a BTreeMap<String, String>,
             gateway_policy: CragGatewayPolicy,
             #[serde(skip_serializing_if = "Option::is_none")]
+            cache_ttl: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preserve_cache_breakpoints: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            virtual_cwd: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            caller_cwd: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            first_user_prefix: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            slot_switched: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            is_tool_continuation: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             prompt_spec: Option<&'a CragPromptSpec>,
         }
 
@@ -491,6 +567,7 @@ impl CragDispatchRequest {
             native_handoff_v1: self.native_handoff_v1,
             provider_result_v2: self.provider_result_v2,
         };
+        let vcwd = self.virtual_cwd.as_deref().filter(|s| !s.is_empty());
         let prefix = EnvelopePrefix {
             request_id: self.request_id.as_str(),
             stream: self.stream,
@@ -500,6 +577,13 @@ impl CragDispatchRequest {
             },
             headers: &self.headers,
             gateway_policy: policy,
+            cache_ttl: self.cache_ttl.as_deref().filter(|s| !s.is_empty()),
+            preserve_cache_breakpoints: self.preserve_cache_breakpoints,
+            virtual_cwd: vcwd,
+            caller_cwd: vcwd,
+            first_user_prefix: self.first_user_prefix.as_deref().filter(|s| !s.is_empty()),
+            slot_switched: self.slot_switched,
+            is_tool_continuation: self.is_tool_continuation,
             prompt_spec: clean_spec.as_ref(),
         };
 
@@ -514,6 +598,8 @@ impl CragDispatchRequest {
 
         if attach_to_body_as_crag_prompt_spec {
             if let Some(ref spec) = clean_spec {
+                #[cfg(test)]
+                THREAD_DOM_REPARSE_COUNT.with(|c| c.set(c.get() + 1));
                 let raw_trimmed = trim_ascii_whitespace(&self.raw_body_bytes);
                 let mut body_val: serde_json::Value =
                     if raw_trimmed.first() == Some(&b'{') && raw_trimmed.last() == Some(&b'}') {
@@ -789,6 +875,8 @@ pub struct CragUdsClient {
     config: CragUdsConfig,
     pool: Arc<UdsPoolMap>,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
+    #[cfg(test)]
+    dom_reparse_count: std::sync::atomic::AtomicUsize,
 }
 
 impl CragUdsClient {
@@ -818,7 +906,15 @@ impl CragUdsClient {
             config,
             pool: Arc::new(DashMap::new()),
             direct_dialer: None,
+            #[cfg(test)]
+            dom_reparse_count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn dom_reparse_count(&self) -> usize {
+        self.dom_reparse_count
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
@@ -1087,6 +1183,11 @@ impl CragUdsClient {
 
         let socket_path = self.resolve_socket_path(vm);
         let token = self.read_internal_token(vm, &socket_path)?;
+        #[cfg(test)]
+        if attach_to_body_as_crag_prompt_spec && prompt_spec.is_some() {
+            self.dom_reparse_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let payload = req.build_envelope_bytes_with_prompt_spec(
             prompt_spec,
             attach_to_body_as_crag_prompt_spec,
@@ -1433,6 +1534,12 @@ mod tests {
             stream_idle_timeout_ms: 5_000,
             native_handoff_v1: false,
             provider_result_v2: true,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         }
     }
@@ -1839,5 +1946,136 @@ mod tests {
         let zero_sys = zero_json["body"]["system"].as_array().unwrap();
         assert_eq!(zero_sys.len(), 1);
         assert_eq!(zero_sys[0]["text"], "Custom rule");
+    }
+
+    #[test]
+    fn crag_400k_raw_splice_fast_path_eliminates_dom_reparse_and_matches_legacy_semantics() {
+        #[derive(Serialize)]
+        struct TypedStubPayload<'a> {
+            model: &'a str,
+            messages: Vec<serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            system: Option<Vec<serde_json::Value>>,
+            max_tokens: u32,
+            stream: bool,
+        }
+
+        // 1. Raw byte-identity proof: `\u0041` inside `raw_body_bytes` would be rewritten to `A`
+        //    if `serde_json::from_slice::<Value>` + `to_writer` ever ran on `raw_body_bytes`.
+        reset_thread_dom_reparse_count();
+        let raw_with_escape =
+            br#"{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"probe-\u0041"}],"max_tokens":1024,"stream":true}"#;
+        let escape_req = sample_req(raw_with_escape);
+        let fixed_spec = CragPromptSpec::fixed_official(
+            CragPromptSpecMode::OfficialFull,
+            CragPromptSectionsSpec {
+                core_prompt: true,
+                behavior_guidance: true,
+                environment: CragEnvironmentSectionSpec {
+                    enabled: true,
+                    instructions: false,
+                    timezone: true,
+                    locale: false,
+                    model_extra: true,
+                    timezone_value: Some("America/New_York".to_owned()),
+                    locale_value: None,
+                },
+            },
+        )
+        .sanitized();
+        let fast_escape_bytes = escape_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .unwrap();
+        assert_eq!(thread_dom_reparse_count(), 0);
+        assert!(
+            std::str::from_utf8(&fast_escape_bytes)
+                .unwrap()
+                .contains(r#"probe-\u0041"#),
+            "fast raw-splice path MUST NOT parse/unescape raw_body_bytes via serde_json::Value"
+        );
+
+        // 2. 400K (~1.6 MiB) single-pass `serialize_crag_body_once_with_rolling_compat` +
+        //    `attach_to_body_as_crag_prompt_spec = false` matches legacy `true` semantics 100%
+        //    with ZERO secondary JSON DOM deserializations.
+        let big_chunk = "x".repeat(32_768);
+        let messages_400k: Vec<serde_json::Value> = (0..52)
+            .map(|i| {
+                serde_json::json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{"type": "text", "text": format!("turn-{i}:{big_chunk}")}],
+                })
+            })
+            .collect();
+
+        // 2a. `OfficialFull` (`Replace`): `system` already `None` in typed struct.
+        reset_thread_dom_reparse_count();
+        let slim_payload = TypedStubPayload {
+            model: "claude-sonnet-5-5",
+            messages: messages_400k.clone(),
+            system: None,
+            max_tokens: 64_000,
+            stream: true,
+        };
+        let slim_body_bytes =
+            serialize_crag_body_once_with_rolling_compat(&slim_payload, Some(&fixed_spec)).unwrap();
+        assert!(
+            slim_body_bytes.len() > 1_600_000,
+            "expected >1.6 MiB (~400K tokens) payload, got {}",
+            slim_body_bytes.len()
+        );
+        let mut fast_req = sample_req(b"{}");
+        fast_req.raw_body_bytes = slim_body_bytes;
+        let fast_env_bytes = fast_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .unwrap();
+        assert_eq!(
+            thread_dom_reparse_count(),
+            0,
+            "400K fast path must perform 0 secondary DOM deserializations"
+        );
+
+        let legacy_payload = TypedStubPayload {
+            model: "claude-sonnet-5-5",
+            messages: messages_400k,
+            system: Some(vec![
+                serde_json::json!({"type": "text", "text": "wasted-boilerplate"}),
+            ]),
+            max_tokens: 64_000,
+            stream: true,
+        };
+        let mut legacy_req = sample_req(b"{}");
+        legacy_req.raw_body_bytes = Bytes::from(serde_json::to_vec(&legacy_payload).unwrap());
+        let legacy_env_bytes = legacy_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), true)
+            .unwrap();
+        assert_eq!(thread_dom_reparse_count(), 1);
+
+        let fast_val: serde_json::Value = serde_json::from_slice(&fast_env_bytes).unwrap();
+        let legacy_val: serde_json::Value = serde_json::from_slice(&legacy_env_bytes).unwrap();
+        assert_eq!(fast_val, legacy_val);
+
+        // 3. Top-level V6 control overrides (`cache_ttl`, `preserve_cache_breakpoints`,
+        //    `virtual_cwd` / `caller_cwd`, `first_user_prefix`, `slot_switched`,
+        //    `is_tool_continuation`) serialize cleanly with 0 DOM reparses.
+        let mut ctrl_req = sample_req(raw_with_escape);
+        ctrl_req.cache_ttl = Some("1h".to_owned());
+        ctrl_req.preserve_cache_breakpoints = Some(true);
+        ctrl_req.virtual_cwd = Some("/home/slot/proj".to_owned());
+        ctrl_req.first_user_prefix = Some("Inspect repo layout".to_owned());
+        ctrl_req.slot_switched = Some(true);
+        ctrl_req.is_tool_continuation = Some(true);
+        reset_thread_dom_reparse_count();
+        let ctrl_bytes = ctrl_req
+            .build_envelope_bytes_with_prompt_spec(Some(&fixed_spec), false)
+            .unwrap();
+        assert_eq!(thread_dom_reparse_count(), 0);
+        let ctrl_val: serde_json::Value = serde_json::from_slice(&ctrl_bytes).unwrap();
+        assert_eq!(ctrl_val["cache_ttl"], "1h");
+        assert_eq!(ctrl_val["preserve_cache_breakpoints"], true);
+        assert_eq!(ctrl_val["virtual_cwd"], "/home/slot/proj");
+        assert_eq!(ctrl_val["caller_cwd"], "/home/slot/proj");
+        assert_eq!(ctrl_val["first_user_prefix"], "Inspect repo layout");
+        assert_eq!(ctrl_val["slot_switched"], true);
+        assert_eq!(ctrl_val["is_tool_continuation"], true);
     }
 }

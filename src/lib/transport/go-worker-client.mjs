@@ -3056,6 +3056,33 @@ export async function callWorkerPost(
   }
 }
 
+function buildActiveCragUsageExec(exec = {}) {
+  if (!exec || typeof exec !== 'object') return null
+  const base = workerPaths(exec)
+  const socketPath = exec?.vm?.runtime?.kernel_socket || (base.runDir ? path.join(base.runDir, 'kernel.sock') : null)
+  if (!socketPath || !fs.existsSync(socketPath)) return null
+  const kernelConfig = exec?.homeDir ? readSlotKernelConfig(exec.homeDir) : null
+  const active =
+    cragV2KernelActive({
+      vm: exec?.vm,
+      health: exec?.workerStatus,
+      kernelConfig,
+    }) || Boolean(exec?.vm?.runtime?.kernel_socket)
+  if (!active) return null
+  return {
+    ...exec,
+    vm: {
+      ...(exec?.vm || {}),
+      runtime: {
+        ...(exec?.vm?.runtime || {}),
+        worker_socket: socketPath,
+        worker_token_file: base.tokenPath,
+        worker_run_dir: base.runDir,
+      },
+    },
+  }
+}
+
 export async function callWorkerGet(
   exec,
   requestPath,
@@ -3126,6 +3153,21 @@ export async function callWorkerGet(
     return runSlotOauth(exec, 'models', { timeoutMs })
   }
   if (requestPath === '/internal/oauth/usage') {
+    const cragExec = buildActiveCragUsageExec(exec)
+    if (cragExec) {
+      const cragResult = await callWorkerGet(cragExec, '/internal/v1/oauth/usage', {
+        timeoutMs,
+        signal,
+        maxResponseBytes,
+        requireInternalToken,
+      })
+      if (!cragResult.transportError && cragResult.status !== 404 && cragResult.status !== 503) {
+        return {
+          ...cragResult,
+          via: String(cragResult.via || 'go-worker').replace(/go-worker/g, 'crag-kernel'),
+        }
+      }
+    }
     return runSlotOauth(exec, 'usage', { timeoutMs })
   }
   try {
