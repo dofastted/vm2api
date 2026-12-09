@@ -457,6 +457,8 @@ describe('VPS creator filter', () => {
     expect(filterMachinesByCreator(machines, 'user:absent')).toEqual([])
     expect(machineCreatorLabel(local)).toBe('—')
     expect(machineCreatorLabel(creatorMachine(legacy))).toBe('未记录')
+    expect(machineCreatorLabel(creatorMachine(master))).toBe('主密钥 API')
+    expect(vpsCreatorKey(master)).not.toBe(vpsCreatorKey(legacy))
   })
 
   it('distinguishes accounts with a recycled username and ignores the local machine', () => {

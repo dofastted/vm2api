@@ -77,6 +77,24 @@ test('the administrator creator projection is isolated from the shared VPS list 
   assert.deepEqual(loadOptions, [true, false])
 })
 
+test('a manager without listAsync still forwards includeCreatedBy to the synchronous list', async () => {
+  const creator = { source: 'master_key', user_id: null, username: null }
+  const loadOptions = []
+  const app = harness({
+    list({ includeCreatedBy }) {
+      loadOptions.push(includeCreatedBy)
+      return [{ id: 'node-a', ...(includeCreatedBy ? { created_by: creator } : {}) }]
+    },
+  })
+  const endpoint = '/api/panel/cluster/nodes'
+  const admin = { panelRole: 'admin', panelUser: 'operator', panelUserId: 'operator-id' }
+  assert.deepEqual((await app.request('GET', `${endpoint}?include_created_by=1`, {}, admin)).body.data.items, [
+    { id: 'node-a', created_by: creator },
+  ])
+  assert.deepEqual((await app.request('GET', endpoint, {}, admin)).body.data.items, [{ id: 'node-a' }])
+  assert.deepEqual(loadOptions, [true, false])
+})
+
 test('node PATCH awaits the update and returns only its public view', async () => {
   const patch = { label: 'Worker A', expected_updated_at: '2026-10-18T00:00:00.000Z' }
   const publicNode = { id: 'node-a', label: 'Worker A', updated_at: '2026-10-18T00:00:00.001Z' }

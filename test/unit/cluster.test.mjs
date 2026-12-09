@@ -1125,6 +1125,8 @@ test('PG18 keeps VPS creator metadata through edits and excludes it from ordinar
   t.mock.method(manager, '_attach', () => {})
   const first = manager.add({ ...spec, host: 'first.example.test', created_by: master }, creator)
   assert.deepEqual(first.created_by, creator)
+  // What was persisted (not just the returned view) is the verified creator, not the submitted one.
+  assert.deepEqual(repo.list({ includeCreatedBy: true }).find((node) => node.id === first.id).created_by, creator)
   const second = await repo.insertAsync(
     { ...spec, id: 'node-second', host: 'second.example.test', created_by: master },
     now,
