@@ -1656,6 +1656,7 @@ export async function buildProbeOne({
   slotRegistry = null,
   lifecycleTracker = null,
   applyVmConcurrency = null,
+  applyVmRpm = null,
 } = {}) {
   const vm = getVm(cfg.paths.project, id)
   if (!vm) {
@@ -1954,6 +1955,7 @@ export async function buildProbeOne({
         routingConfig,
         accountQuota,
         applyVmConcurrency,
+        applyVmRpm,
       })
     } catch {}
   }

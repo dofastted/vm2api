@@ -1,6 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
+import { writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import {
   isUsageProbeDue,
   isUsageProbeTarget,
@@ -386,4 +390,209 @@ test('server.mjs usageProbeActive covers codex slots instead of returning false'
   assert.match(body, /isCodexVm\(vm\)/)
   assert.match(body, /formatNodeKey\('codex_vm'/)
   assert.doesNotMatch(body, /if \(isCodexVm\(vm\)\) return false/)
+})
+
+test('unconfirmed default-tier Claude slots stay due for /usage confirmation even after passive Extra headers (#2801)', () => {
+  const now = Date.parse('2026-12-07T08:00:00.000Z')
+  const vmDefault = { ...live, account_tier: 'pro', account_tier_source: 'default' }
+  const passiveAccount = {
+    unified: {
+      headers: {
+        '5h': { utilization: 0.25, status: 'allowed', reset: '2026-12-07T12:00:00.000Z' },
+      },
+    },
+  }
+  assert.deepEqual(isUsageProbeDue(passiveAccount, { now, vm: vmDefault }), {
+    due: true,
+    reason: 'unconfirmed_tier',
+  })
+
+  // Respects the 15m probe gap after a recent attempt, then stops once tier is confirmed.
+  const recentAttempt = {
+    unified: {
+      ...passiveAccount.unified,
+      last_probe: { at: '2026-12-07T07:55:00.000Z', ok: false },
+    },
+  }
+  assert.equal(isUsageProbeDue(recentAttempt, { now, vm: vmDefault }).due, false)
+
+  const confirmedVm = { ...live, account_tier: 'max', account_tier_source: 'profile' }
+  assert.deepEqual(isUsageProbeDue(passiveAccount, { now, vm: confirmedVm }), {
+    due: false,
+    reason: 'list_passive_only',
+  })
+})
+
+test('post_import probe unwraps buildProbeOne { ok: true, data: { ok: false } } failures, records backoff, and retries (#2801)', async () => {
+  let slot = { ...live, id: 'vm-retry', account_tier: 'pro', account_tier_source: 'default' }
+  let attempts = 0
+  let confirmedResolve
+  const confirmed = new Promise((resolve) => {
+    confirmedResolve = resolve
+  })
+
+  const monitor = createUsageProbeMonitor({
+    config: { enabled: false },
+    retryBaseMs: 30,
+    listTargets: () => [slot],
+    accountForVm: () => ({ unified: {} }),
+    probeOne: async () => {
+      attempts += 1
+      if (attempts < 3) {
+        // Production `panel.buildProbeOne` wraps failed probes in `ok(data)` -> `{ ok: true, data: { ok: false, ... } }`.
+        return {
+          ok: true,
+          data: {
+            ok: false,
+            source: 'vm-oauth-usage',
+            rate_limited: true,
+            error: '官方 /usage 限流，请稍后再试',
+          },
+        }
+      }
+      slot = { ...slot, account_tier: 'max', account_tier_source: 'profile' }
+      confirmedResolve()
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          source: 'vm-oauth-usage',
+          account_tier: 'max',
+        },
+      }
+    },
+  })
+
+  try {
+    assert.deepEqual(monitor.start(), { started: false, reason: 'disabled' })
+    const first = await monitor.probeNow('vm-retry', 'post_import')
+    assert.equal(first.ok, false)
+    assert.equal(first.source, null)
+    assert.equal(attempts, 1)
+
+    // Immediate follow-up hop must observe active exponential backoff from the inner `data.ok === false` failure.
+    const duringBackoff = await monitor.probeNow('vm-retry', 'event')
+    assert.equal(duringBackoff.ok, false)
+    assert.equal(duringBackoff.reason, 'probe_backoff')
+    assert.equal(attempts, 1)
+
+    let waitTimer = null
+    try {
+      await Promise.race([
+        confirmed,
+        new Promise((_, reject) => {
+          waitTimer = setTimeout(() => reject(new Error('timed out waiting for post_import retry')), 800)
+        }),
+      ])
+    } finally {
+      clearTimeout(waitTimer)
+    }
+    assert.equal(attempts, 3)
+    assert.equal(slot.account_tier, 'max')
+    assert.equal(slot.account_tier_source, 'profile')
+  } finally {
+    monitor.stop()
+  }
+})
+
+test('commitImportedOauth schedules fallback post_import probe when scheduled official_cc finishes without confirming tier (#2801)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-import-cc-fallback-'))
+  try {
+    const makeSlot = (vmId) => {
+      const slotDir = path.join(root, 'vms', vmId)
+      fs.mkdirSync(path.join(slotDir, 'cli-home', '.claude'), { recursive: true })
+      const vmPath = path.join(root, 'vms', `${vmId}.json`)
+      const existing = {
+        id: vmId,
+        name: vmId,
+        status: 'running',
+        runtime: { type: 'docker' },
+        proxy: { id: 'px-1', host: '127.0.0.1', port: 1080, url: 'socks5h://127.0.0.1:1080' },
+      }
+      fs.writeFileSync(vmPath, JSON.stringify(existing))
+      return { vmId, vmPath, existing }
+    }
+
+    // Case 1: official_cc was scheduled (`scheduled: true`), failed/exited before `onStats`, tier stayed `default` -> fallback probe fires.
+    const probedIds = []
+    let settleUnconfirmed
+    const slot1 = makeSlot('vm-cc-unconfirmed')
+    const { commitImportedOauth: commit1 } = createImportCommit({
+      cfg: { paths: { project: root } },
+      routingConfig: { official_cc: { enabled: true } },
+      accountQuota: { rebindToVm() {}, clearGrantRevokeLeftover() {}, setAccountTier() {} },
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred)
+        return { ok: true, status: 200 }
+      },
+      probeUsageOne: (id) => {
+        probedIds.push(id)
+      },
+      scheduleOfficialCcBootstrap: (opts) => {
+        settleUnconfirmed = opts.onSettled
+        return { scheduled: true, vmId: opts.vmId }
+      },
+    })
+    const res1 = await commit1({
+      ...slot1,
+      fromNativeLogin: true,
+      oauth: {
+        access_token: 'sk-ant-oat01-CC-1',
+        refresh_token: 'sk-ant-ort01-CC-1',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        email: 'cc1@example.org',
+        account_uuid: 'acct-cc-1',
+        org_uuid: 'org-cc-1',
+      },
+    })
+    assert.equal(res1.ok, true)
+    assert.equal(res1.official_cc_bootstrap?.scheduled, true)
+    assert.deepEqual(probedIds, [], 'must wait for scheduled official_cc before firing fallback probe')
+    await settleUnconfirmed({ ok: false, error: 'hello_timeout' })
+    assert.deepEqual(probedIds, ['vm-cc-unconfirmed'])
+
+    // Case 2: official_cc was scheduled and confirmed tier via `onStats` (`profile`) -> `onSettled` must not double-probe.
+    const probedConfirmed = []
+    let ccHooks
+    const slot2 = makeSlot('vm-cc-confirmed')
+    const { commitImportedOauth: commit2 } = createImportCommit({
+      cfg: { paths: { project: root } },
+      routingConfig: { official_cc: { enabled: true } },
+      accountQuota: {
+        rebindToVm() {},
+        clearGrantRevokeLeftover() {},
+        setAccountTier() {},
+        ingestOAuthUsage() {},
+      },
+      importWorkerCredential: async (exec, cred) => {
+        writeWorkerCredentialFile(exec.homeDir, cred)
+        return { ok: true, status: 200 }
+      },
+      probeUsageOne: (id) => {
+        probedConfirmed.push(id)
+      },
+      scheduleOfficialCcBootstrap: (opts) => {
+        ccHooks = opts
+        return { scheduled: true, vmId: opts.vmId }
+      },
+    })
+    const res2 = await commit2({
+      ...slot2,
+      fromNativeLogin: true,
+      oauth: {
+        access_token: 'sk-ant-oat01-CC-2',
+        refresh_token: 'sk-ant-ort01-CC-2',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+        email: 'cc2@example.org',
+        account_uuid: 'acct-cc-2',
+        org_uuid: 'org-cc-2',
+      },
+    })
+    assert.equal(res2.ok, true)
+    ccHooks.onStats({ account_tier: 'max', account_tier_source: 'profile', limits_present: true })
+    await ccHooks.onSettled({ ok: true })
+    assert.deepEqual(probedConfirmed, [])
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
