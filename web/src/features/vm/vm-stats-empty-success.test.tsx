@@ -1,8 +1,9 @@
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
+import type { CredentialLifecycleSummary, Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { CredentialLifecyclePanel } from './credential-lifecycle-panel'
 import { VmStatsDialog } from './vm-stats-dialog'
 import { shanghaiDay } from './vm-stats-model'
 
@@ -59,5 +60,39 @@ describe('VM stats empty success wording', () => {
     const clean = await render(4, 0)
     expect(clean).toContain('全部成功')
     expect(clean).not.toContain('窗口内无请求')
+  })
+})
+
+describe('CredentialLifecyclePanel dead-credential promotion and zero-sample latency wording', () => {
+  it('promotes a just-revoked or banned credential when current lifecycle is null and hides 0ms averages without samples', () => {
+    const revokedRecord: CredentialLifecycleSummary = {
+      lifecycle_id: 'lc-revoked-1',
+      credential_key: 'claude:revoked-1',
+      provider: 'anthropic',
+      slot_id: 'vm-01',
+      slot_code: 'vm-a-01',
+      email: 'revoked@example.com',
+      status: 'revoked',
+      loaded_at: '2026-12-01T00:00:00.000Z',
+      ended_at: '2026-12-08T00:00:00.000Z',
+      end_reason: 'oauth_revoked',
+      requests: 0,
+      success_requests: 0,
+      error_requests: 0,
+      total_tokens: 0,
+      total_cost: 0,
+      avg_duration_ms: 0,
+      avg_ttft_ms: 0,
+    }
+    const html = renderToStaticMarkup(
+      <CredentialLifecyclePanel lifecycle={null} history={[revokedRecord]} />
+    )
+    expect(html).toContain('上一个凭证全生命周期')
+    expect(html).toContain('已吊销')
+    expect(html).toContain('vm-a-01')
+    expect(html).toContain('结束原因：')
+    expect(html).toContain('按官方价计')
+    expect(html).not.toContain('均值 0ms')
+    expect(html).not.toContain('TTFT 0ms')
   })
 })

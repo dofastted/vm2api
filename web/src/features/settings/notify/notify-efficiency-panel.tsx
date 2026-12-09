@@ -257,8 +257,7 @@ export function NotifyEfficiencyPanel({
                     const available =
                       p?.available ?? (p?.valid ?? 0) + (p?.limited ?? 0)
                     const restricted = p?.restricted ?? p?.limited ?? 0
-                    const unavailable =
-                      p?.unavailable ?? (p?.invalid ?? 0) + (p?.no_token ?? 0)
+                    const unavailable = p?.unavailable ?? p?.invalid ?? 0
                     return (
                       <tr key={row.key}>
                         <td className='px-2.5 py-2 font-medium'>{row.label}</td>
