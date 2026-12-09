@@ -9169,6 +9169,31 @@ async fn record_usage_and_billing_standalone(
 mod tests {
     use super::*;
 
+    /// The conversion encoder is the path a Responses stream actually takes today (the raw
+    /// stream fast path is Anthropic-gated), so the inbound User-Agent must reach it for both
+    /// the HTTP SSE and the WebSocket flavour.
+    #[test]
+    fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
+        let keepalive = |kind: &InboundEndpointKind, user_agent: &str| {
+            let mut encoder = make_client_stream_encoder(kind, user_agent);
+            let mut out = BytesMut::new();
+            encoder.keepalive(&mut out);
+            String::from_utf8(out.to_vec()).unwrap()
+        };
+        for (label, kind) in [
+            ("http", InboundEndpointKind::OpenAiResponsesHttp),
+            ("ws", InboundEndpointKind::OpenAiResponsesWs),
+        ] {
+            let codex = keepalive(&kind, "codex_cli_rs/0.174.0");
+            assert!(codex.contains("response.in_progress"), "{label}: {codex:?}");
+            let other = keepalive(&kind, "other-client/1.0");
+            assert!(
+                !other.contains("response.in_progress"),
+                "{label}: {other:?}"
+            );
+        }
+    }
+
     struct TailOutput {
         restorer: SseRedactionRestorer,
         encoder: OpenAiChatStreamEncoder,
