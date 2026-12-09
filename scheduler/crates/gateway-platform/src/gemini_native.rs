@@ -700,9 +700,22 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 );
             }
             if !is_compact {
+                let explicit_continuation_conv_id = extra
+                    .get("gemini_continuation_conversation_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_valid_gemini_conversation_id(s));
                 let is_ephemeral_probe =
                     extra.get("is_ephemeral_probe").and_then(Value::as_bool) == Some(true);
-                if is_ephemeral_probe {
+                if let Some(conv_id) = explicit_continuation_conv_id {
+                    if let Ok(hv) = HeaderValue::from_str(conv_id) {
+                        headers.insert("x-craggemini-conversation-id", hv);
+                    }
+                    env_obj.insert(
+                        "conversation_id".to_owned(),
+                        Value::String(conv_id.to_owned()),
+                    );
+                } else if is_ephemeral_probe {
                     headers.insert(
                         "x-craggemini-session-ephemeral",
                         HeaderValue::from_static("1"),
@@ -1688,6 +1701,21 @@ fn sanitize_crag_image_generation_fields(cfg: &mut Map<String, Value>) {
     }
 }
 
+/// Validates a CRAGGemini `conversation_id` against Node SSOT (`CONV_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/`).
+pub fn is_valid_gemini_conversation_id(raw: &str) -> bool {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Deterministic per-account CRAGGemini `conversation_id` (`cs_<24hex>`) matching
 /// `src/lib/gemini/scheduler.mjs::scopedConversationId` (`#75 #2`).
 /// Includes `|acct:<account_id>|` so cross-account failover never collides on the same session ID!
@@ -1862,6 +1890,27 @@ fn measure_acp_prompt_text_bytes(payload: &GeminiNativePayload) -> usize {
 // Upstream Event Decoder (`GeminiUpstreamEventDecoder`)
 // ============================================================================
 
+/// Provider-result / continuation telemetry captured from CRAGGemini response headers,
+/// `event: kin_provider_result` frames, inline `craggeminiMeta`, and native `modelVersion`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GeminiProviderResultMeta {
+    pub conversation_id: Option<String>,
+    pub awaiting_tool_results: bool,
+    pub local_tool_drain: bool,
+    pub provider_model_version: Option<String>,
+    pub response_id: Option<String>,
+}
+
+/// Observed Gemini `functionCall` emitted by upstream on this turn (for tool-continuation tracking).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeminiObservedToolCall {
+    pub call_id: String,
+    pub raw_call_id: Option<String>,
+    pub name: String,
+}
+
+const MAX_PROVIDER_RESULT_HEADER_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Default)]
 pub struct GeminiUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
@@ -1884,6 +1933,8 @@ pub struct GeminiUpstreamEventDecoder {
     cum_thoughts_tokens: u64,
     cum_cached_tokens: u64,
     cum_total_tokens: u64,
+    provider_result_meta: GeminiProviderResultMeta,
+    observed_tool_calls: Vec<GeminiObservedToolCall>,
 }
 
 impl GeminiUpstreamEventDecoder {
@@ -1901,6 +1952,86 @@ impl GeminiUpstreamEventDecoder {
     pub fn with_id_map(mut self, id_map: AttemptIdMap) -> Self {
         self.id_map = Some(id_map);
         self
+    }
+
+    pub fn provider_result_meta(&self) -> &GeminiProviderResultMeta {
+        &self.provider_result_meta
+    }
+
+    pub fn observed_tool_calls(&self) -> &[GeminiObservedToolCall] {
+        &self.observed_tool_calls
+    }
+
+    /// Captures CRAGGemini provider-result telemetry from HTTP response headers
+    /// (`x-kin-provider-result` JSON and `x-craggemini-conversation-id`).
+    pub fn observe_response_headers(&mut self, headers: &HeaderMap) {
+        if let Some(raw) = headers
+            .get("x-kin-provider-result")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_PROVIDER_RESULT_HEADER_BYTES)
+        {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+                self.merge_provider_result_object(&obj);
+            }
+        }
+        if let Some(conv_id) = headers
+            .get("x-craggemini-conversation-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| is_valid_gemini_conversation_id(s))
+        {
+            self.provider_result_meta.conversation_id = Some(conv_id.to_owned());
+        }
+    }
+
+    fn merge_provider_result_object(&mut self, obj: &Map<String, Value>) {
+        if let Some(conv_id) = obj
+            .get("conversation_id")
+            .or_else(|| obj.get("conversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_gemini_conversation_id(s))
+        {
+            self.provider_result_meta.conversation_id = Some(conv_id.to_owned());
+        }
+        if obj
+            .get("awaiting_tool_results")
+            .or_else(|| obj.get("awaitingToolResults"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            self.provider_result_meta.awaiting_tool_results = true;
+        }
+        if obj
+            .get("local_tool_drain")
+            .or_else(|| obj.get("localToolDrain"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            self.provider_result_meta.local_tool_drain = true;
+        }
+        if let Some(model_ver) = obj
+            .get("reported_model")
+            .or_else(|| obj.get("reportedModel"))
+            .or_else(|| obj.get("model_version"))
+            .or_else(|| obj.get("modelVersion"))
+            .or_else(|| obj.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.provider_result_meta.provider_model_version = Some(model_ver.to_owned());
+        }
+        if let Some(resp_id) = obj
+            .get("response_id")
+            .or_else(|| obj.get("responseId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.provider_result_meta.response_id = Some(resp_id.to_owned());
+        }
     }
 
     fn alloc_block_index(&mut self) -> u32 {
@@ -1960,10 +2091,19 @@ impl GeminiUpstreamEventDecoder {
         raw_obj: Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        let outer_meta = raw_obj
+            .get("craggeminiMeta")
+            .and_then(Value::as_object)
+            .cloned();
         let chunk = match raw_obj.get("response") {
             Some(inner) if inner.is_object() => inner.clone(),
             _ => raw_obj,
         };
+        if let Some(meta_obj) = outer_meta.as_ref() {
+            self.merge_provider_result_object(meta_obj);
+        } else if let Some(meta_obj) = chunk.get("craggeminiMeta").and_then(Value::as_object) {
+            self.merge_provider_result_object(meta_obj);
+        }
 
         // 1. Upstream error frame check (supports both Google `{"error":{"code":429,...}}`
         //    and CRAGGemini RawEnvelope `{"code":"gemini_quota_exhausted","error":"...","status":429,"upstream_status":429,"message":"..."}`)
@@ -2064,6 +2204,9 @@ impl GeminiUpstreamEventDecoder {
 
         // 2. Provider telemetry frame (`kin_provider_result`)
         if event_hint == Some("kin_provider_result") {
+            if let Some(obj) = chunk.as_object() {
+                self.merge_provider_result_object(obj);
+            }
             if let Some(usage_obj) = chunk
                 .get("usageMetadata")
                 .or_else(|| chunk.get("usage"))
@@ -2072,6 +2215,26 @@ impl GeminiUpstreamEventDecoder {
                 self.emit_normalized_usage(usage_obj, out);
             }
             return Ok(());
+        }
+
+        // Capture native Gemini upstream evidence (`modelVersion` / `responseId`) for #2435 drain guard.
+        if let Some(mv) = chunk
+            .get("modelVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.provider_result_meta.provider_model_version = Some(mv.to_owned());
+        }
+        if self.provider_result_meta.response_id.is_none() {
+            if let Some(rid) = chunk
+                .get("responseId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.provider_result_meta.response_id = Some(rid.to_owned());
+            }
         }
 
         // 3. Candidate parts & grounding
@@ -2217,6 +2380,11 @@ impl GeminiUpstreamEventDecoder {
                 serde_json::to_string(&restored_args).unwrap_or_else(|_| "{}".to_owned());
 
             self.saw_tool_call = true;
+            self.observed_tool_calls.push(GeminiObservedToolCall {
+                call_id: call_id.clone(),
+                raw_call_id: raw_id.map(ToOwned::to_owned),
+                name: clean_name.clone(),
+            });
             out.push(FlatStreamEvent::ToolCallStart {
                 index: idx,
                 call_id: call_id.clone(),
@@ -2360,7 +2528,7 @@ impl GeminiUpstreamEventDecoder {
 
         let prompt = read_u64(&["promptTokenCount", "input_tokens"]);
         let candidates = read_u64(&["candidatesTokenCount", "output_tokens"]);
-        let thoughts = read_u64(&["thoughtsTokenCount", "reasoning_tokens"]);
+        let thoughts = read_u64(&["thoughtsTokenCount", "reasoning_tokens", "thinking_tokens"]);
         let cached = read_u64(&["cachedContentTokenCount", "cache_read_input_tokens"]);
         let total = read_u64(&["totalTokenCount", "total_tokens"]);
 
@@ -3726,5 +3894,116 @@ mod tests {
                 .expect("expected ToolCallStart");
             assert_eq!(called_name, expected_client);
         }
+    }
+
+    #[test]
+    fn builder_prefers_explicit_continuation_conversation_id_over_ephemeral_and_seed() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-3-pro",
+            true,
+        ));
+        req.facts.session_key = Some("sess_should_not_override".to_owned());
+        req.items.push(FlatItem::user_text(0, "continue"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        draft.passthrough_mut().extra_fields.insert(
+            "gemini_continuation_conversation_id".to_owned(),
+            Value::String("conv_existing_42".to_owned()),
+        );
+        draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        ctx.account_id = CompactString::const_new("acct-1");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-conversation-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("conv_existing_42")
+        );
+        assert!(
+            out.headers.get("x-craggemini-session-ephemeral").is_none(),
+            "continuation turn must not emit ephemeral session header"
+        );
+        assert_eq!(
+            out.transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("conversation_id"))
+                .and_then(Value::as_str),
+            Some("conv_existing_42")
+        );
+    }
+
+    #[test]
+    fn decoder_captures_provider_result_headers_sse_craggemini_meta_and_tool_calls() {
+        // 1. HTTP response headers (`x-kin-provider-result` + `x-craggemini-conversation-id`)
+        let mut dec_hdr = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-1")),
+            "gemini-3-pro",
+        );
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-kin-provider-result",
+            HeaderValue::from_static(
+                r#"{"conversation_id":"conv_hdr_1","awaiting_tool_results":true,"local_tool_drain":true}"#,
+            ),
+        );
+        dec_hdr.observe_response_headers(&hdrs);
+        assert_eq!(
+            dec_hdr.provider_result_meta().conversation_id.as_deref(),
+            Some("conv_hdr_1")
+        );
+        assert!(dec_hdr.provider_result_meta().awaiting_tool_results);
+        assert!(dec_hdr.provider_result_meta().local_tool_drain);
+        assert!(
+            dec_hdr
+                .provider_result_meta()
+                .provider_model_version
+                .is_none()
+        );
+
+        // 2. `event: kin_provider_result` + tool call + native `modelVersion`
+        let mut dec_sse = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-1")),
+            "gemini-3-pro",
+        );
+        let mut events = Vec::new();
+        dec_sse
+            .decode_chunk(
+                None,
+                r#"{"response":{"modelVersion":"gemini-3-pro-preview","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_raw_1","name":"read_file","args":{"path":"a.rs"}}}]},"finishReason":"STOP"}]},"craggeminiMeta":{"conversation_id":"conv_meta_2","awaiting_tool_results":true}}"#,
+                &mut events,
+            )
+            .unwrap();
+        dec_sse
+            .decode_chunk(
+                Some("kin_provider_result"),
+                r#"{"conversation_id":"conv_sse_3","awaiting_tool_results":true,"local_tool_drain":true,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0}}"#,
+                &mut events,
+            )
+            .unwrap();
+        dec_sse.finish(&mut events).unwrap();
+
+        let meta = dec_sse.provider_result_meta();
+        assert_eq!(meta.conversation_id.as_deref(), Some("conv_sse_3"));
+        assert!(meta.awaiting_tool_results);
+        assert!(meta.local_tool_drain);
+        assert_eq!(
+            meta.provider_model_version.as_deref(),
+            Some("gemini-3-pro-preview")
+        );
+        assert_eq!(dec_sse.observed_tool_calls().len(), 1);
+        assert_eq!(dec_sse.observed_tool_calls()[0].call_id, "call_raw_1");
+        assert_eq!(
+            dec_sse.observed_tool_calls()[0].raw_call_id.as_deref(),
+            Some("call_raw_1")
+        );
+        assert_eq!(dec_sse.observed_tool_calls()[0].name, "read_file");
     }
 }

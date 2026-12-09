@@ -153,6 +153,12 @@ test('negotiateEncoding follows RFC 9110 quality factors, tie order, and q=0 rej
   assert.equal(negotiateEncoding('br;q=invalid, gzip;q=0.4'), 'gzip')
   assert.equal(negotiateEncoding('br;q=1.5, gzip;q=0.2'), 'gzip')
   assert.equal(negotiateEncoding('br, gzip', ['gzip']), 'gzip')
+  assert.equal(negotiateEncoding('x-gzip'), 'gzip')
+  assert.equal(negotiateEncoding('identity;q=1, gzip;q=0.5, br;q=0.2'), null)
+  assert.equal(negotiateEncoding('identity, *;q=0.5'), null)
+  assert.equal(negotiateEncoding('identity;q=0.5, gzip;q=0.5'), 'gzip')
+  assert.equal(negotiateEncoding('br;q=0x1, gzip;q=0.4'), 'gzip')
+  assert.equal(negotiateEncoding('zstd;q=0.9', ['zstd', 'gzip']), 'zstd')
 })
 
 test('json compresses payloads > 1024B with br/gzip, merges Vary, and skips ineligible responses', (t) => {
@@ -273,6 +279,9 @@ test('json compresses payloads > 1024B with br/gzip, merges Vary, and skips inel
     r.headersSent = headersSent
     json(r, status, largePayload)
     assert.equal(r.headers['content-encoding'], undefined, `${label} must skip compression`)
+    if (label === 'HEAD' || label === 'no accept-encoding') {
+      assert.equal(r.headers.vary, 'Accept-Encoding', `${label} must still advertise Vary: Accept-Encoding`)
+    }
   }
 
   // Incompressible payload where compressed >= raw stays uncompressed (exact equality boundary).

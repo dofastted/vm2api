@@ -202,7 +202,7 @@ export function createKernelWatchdog({
   // Remote transport failures can be relay/gate jitter, not a dead kernel.
   const nodeProbeFailures = new Map()
   // VMs under an operator power cycle: the watchdog must not restart them mid-cycle.
-  const held = new Set()
+  const held = new Map()
   // vmId -> this tick's pending check/restart, so hold() can wait for it to settle.
   const inflight = new Map()
   let healingBridges = false
@@ -484,9 +484,18 @@ export function createKernelWatchdog({
       timer = null
     },
     tick,
+    ownerKeyedHolds: true,
+    isHeld(vmId) {
+      return held.has(vmId)
+    },
     /** Keep the watchdog off a VM; resolves once any check/restart already running for it has settled. */
-    hold(vmId) {
-      held.add(vmId)
+    hold(vmId, owner = 'legacy') {
+      let owners = held.get(vmId)
+      if (!owners) {
+        owners = new Set()
+        held.set(vmId, owners)
+      }
+      owners.add(owner)
       const pending = inflight.get(vmId)
       if (!pending) return Promise.resolve()
       return pending.then(
@@ -494,8 +503,10 @@ export function createKernelWatchdog({
         () => {},
       )
     },
-    release(vmId) {
-      held.delete(vmId)
+    release(vmId, owner = 'legacy') {
+      const owners = held.get(vmId)
+      owners?.delete(owner)
+      if (owners?.size === 0) held.delete(vmId)
     },
     /** Operator recovery: drop the L5 fault and spent budget so the next failure starts fresh. */
     reset(vmId) {

@@ -3,7 +3,7 @@ use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
     InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
     RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal, RoutingSnapshot,
-    RpmCheckResult, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+    RpmCheckResult, ToolContinuationRecord, UsageLogRow, ViolationEvent, VmRuntimeRecord,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -157,6 +157,16 @@ pub trait LogSink: Send + Sync {
     fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
     fn enqueue_attempt(&self, row: RequestAttemptRow);
     fn enqueue_debug(&self, row: RequestDebugRow);
+    /// Fold a zero-token Gemini local tool-continuation drain turn into its parent
+    /// token-bearing request (`usage_logs.duration_ms += duration_ms` and append to
+    /// `request_log_debug.hop_meta.tool_continuations`).
+    fn merge_tool_continuation(
+        &self,
+        _parent_request_id: &str,
+        _duration_ms: i64,
+        _continuation: ToolContinuationRecord,
+    ) {
+    }
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
     fn clear_inflight(&self, req_id: &str);
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;
