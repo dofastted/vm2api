@@ -1283,6 +1283,9 @@ test('CodexRuntimeStore PG async mode broadcasts critical sched: invalidation on
     },
   })
   t.after(async () => {
+    // Open every gate first: a failed assertion must end as a red test, not a hung close().
+    commitUnnest()
+    releaseSelect()
     await storeA.close()
     await storeB.close()
   })
@@ -1423,6 +1426,13 @@ test('CodexRuntimeStore critical path with Redis: local revision bumps once, PG 
     },
     flushIntervalMs: 60_000,
     cacheRuntime: { client, scheduler },
+  })
+
+  t.after(async () => {
+    // Open every gate first: a failed assertion must end as a red test, not a hung close().
+    releasePg()
+    for (const resolve of pendingRedis) resolve(true)
+    await store.close()
   })
 
   const rev0 = scheduler.revision
