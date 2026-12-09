@@ -2840,11 +2840,7 @@ test('POST /package restores Gemini fingerprint, inline proxy, sequential g-01/g
   assert.equal(rAutoBadProxy.body.data.environment.proxy_id, autoPx2.proxy.id)
 })
 
-test('authorize forces domain_forward when the proxy asks for DNS overrides', async () => {
-  // The host rejects dns_empty_types / dns_upstream without domain_forward (503,
-  // surfaced as gemini_authorization_unavailable), and every proxy row with
-  // dns_disable_svcb_https=true contributes dns_empty_types, so authorize has to
-  // promote domain_forward even when the row itself has it off.
+async function authorizeThroughProxy(proxyFlags) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-gemini-dnsfwd-'))
   const sockPath = path.join(tmpDir, 'control.sock')
   const seen = []
@@ -2887,6 +2883,7 @@ test('authorize forces domain_forward when the proxy asks for DNS overrides', as
           url: 'socks5://user:pass@203.0.113.10:1080',
           domain_forward: false,
           dns_disable_svcb_https: true,
+          ...proxyFlags,
         },
       ],
       callHost: callGeminiHost,
@@ -2895,15 +2892,30 @@ test('authorize forces domain_forward when the proxy asks for DNS overrides', as
     const auth = await run('POST', `${root}/environments/gemini-dns-only/authorization`)
     assert.equal(auth.status, 200, JSON.stringify(auth.body) + ' seen=' + JSON.stringify(seen.map((x) => x.op)))
 
-    const authCall = seen.find((c) => c.op === 'authorize')
-    assert.deepEqual(authCall.body.egress_options, {
-      domain_forward: true,
-      dns_empty_types: [64, 65],
-    })
+    return seen.find((c) => c.op === 'authorize')
   } finally {
     if (prevSock === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
     else process.env.KIN_GEMINI_HOST_SOCKET = prevSock
     await new Promise((resolve) => server.close(resolve))
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+}
+
+test('authorize forces domain_forward when the proxy asks for DNS overrides', async () => {
+  // The host rejects dns_empty_types / dns_upstream without domain_forward (503,
+  // surfaced as gemini_authorization_unavailable), and every proxy row with
+  // dns_disable_svcb_https=true contributes dns_empty_types, so authorize has to
+  // promote domain_forward even when the row itself has it off.
+  const authCall = await authorizeThroughProxy({})
+  assert.deepEqual(authCall.body.egress_options, {
+    domain_forward: true,
+    dns_empty_types: [64, 65],
+  })
+})
+
+test('authorize leaves a proxy without any DNS override alone, and keeps an explicit domain_forward', async () => {
+  const plain = await authorizeThroughProxy({ dns_disable_svcb_https: false })
+  assert.equal(plain.body.egress_options, undefined, 'no DNS override means domain_forward is not forced on')
+  const forwarded = await authorizeThroughProxy({ dns_disable_svcb_https: false, domain_forward: true })
+  assert.deepEqual(forwarded.body.egress_options, { domain_forward: true })
 })
