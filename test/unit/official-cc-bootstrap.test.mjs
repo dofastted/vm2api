@@ -446,6 +446,57 @@ test('schedule skips when auto init is disabled', () => {
   assert.equal(r.reason, 'disabled')
 })
 
+test('scheduleOfficialCcBootstrap calls onSettled with the real result, also when the bootstrap fails, and swallows its errors (#2801)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-settled-'))
+  try {
+    const vmId = 'vm-settled'
+    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+    // A setup-token slot cannot run the official init, so the real runOfficialCcBootstrap settles at once with ok:false.
+    fs.writeFileSync(
+      path.join(root, 'vms', `${vmId}.json`),
+      JSON.stringify({ id: vmId, claude: { mode: 'setup-token', has_access: true } }),
+    )
+    const settled = await new Promise((resolve) => {
+      const r = scheduleOfficialCcBootstrap({
+        vmId,
+        projectRoot: root,
+        force: true,
+        credentialMode: 'oauth',
+        config: { enabled: true },
+        onSettled: (res) => resolve({ res, scheduled: r }),
+      })
+    })
+    assert.equal(settled.res.ok, false)
+    assert.match(settled.res.error, /requires full OAuth/)
+
+    // A throwing onSettled must not break the job or leave the vm marked as running.
+    let called = 0
+    scheduleOfficialCcBootstrap({
+      vmId,
+      projectRoot: root,
+      force: true,
+      credentialMode: 'oauth',
+      config: { enabled: true },
+      onSettled: () => {
+        called += 1
+        throw new Error('boom')
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(called, 1)
+    const again = scheduleOfficialCcBootstrap({
+      vmId,
+      projectRoot: root,
+      force: true,
+      credentialMode: 'oauth',
+      config: { enabled: true },
+    })
+    assert.equal(again.scheduled, true, 'the vm is released after a throwing onSettled')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 function writeCompletedOfficialHome(root, vmId, { accountUuid = 'acc-1', email = 'same@example.com' } = {}) {
   const home = path.join(root, 'vms', vmId, 'cli-home')
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true })

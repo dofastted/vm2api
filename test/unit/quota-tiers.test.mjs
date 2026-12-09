@@ -16,6 +16,8 @@ import {
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { buildRouting } from '../../src/lib/admin/panel-api.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
+import { resolveSlotTier } from '../../src/lib/pool/slot-model-gate.mjs'
+import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 
 let pg = null
 const tmpDirs = []
@@ -402,7 +404,7 @@ test('syncTierConcurrencyIfInherited syncs both inherited concurrency and RPM wh
   assert.deepEqual(rpmCalls, [])
 })
 
-test('routing tier concurrency/RPM push and inheritVmScheduling follow inferClaudeTier instead of unconfirmed default pro (#2801)', (t) => {
+test('routing tier concurrency/RPM push and inheritVmScheduling follow the scheduler tier: unconfirmed pro/default stays Pro until a probe confirms Max (#2801)', (t) => {
   const root = tmpDir()
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const routingFile = path.join(root, 'routing.json')
@@ -433,18 +435,37 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow inferClau
     )
   }
 
-  // Slot A: unconfirmed `pro / default` in vm.json, but passive Fable 7d_oi headers prove Max (matches panel Max).
+  // Slot A: unconfirmed `pro / default` in vm.json; passive Fable 7d_oi headers look like Max, but the scheduler
+  // (`resolveSlotTier`) vetoes that with the explicit Pro classification, so limits must stay Pro.
   writeSlot('vm-a', {
     account_uuid: 'acc-a',
     account_tier: 'pro',
     account_tier_source: 'default',
     rate_limit_tier: 'default_claude_max_5x',
   })
-  // Slot B: unconfirmed `pro / default` in vm.json with official `usage_has_fable: true` in accountQuota.
+  // Slot B: unconfirmed `pro / default` in vm.json with `usage_has_fable: true` in accountQuota: same veto.
   writeSlot('vm-b', {
     account_uuid: 'acc-b',
     account_tier: 'pro',
     account_tier_source: 'default',
+  })
+  // Slot F: vm.json still says `pro / default`, but the account row already carries a verified `max / profile`
+  // (the probe updated the account before vm.json was rewritten): the scheduler already treats it as Max.
+  writeSlot('vm-f', {
+    account_uuid: 'acc-f',
+    account_tier: 'pro',
+    account_tier_source: 'default',
+  })
+  // Slot E: no stored tier at all. The scheduler is fed `listVms` summaries, and `summarizeVm` fills in
+  // `account_tier: 'pro'` for a slot with a token, which `resolveSlotTier` treats as an explicit Pro: Fable
+  // usage evidence alone does not lift it, so inherited limits stay Pro there as well.
+  writeSlot('vm-e', { account_uuid: 'acc-e' })
+  // Slot M: confirmed Max (`max / profile`).
+  writeSlot('vm-m', {
+    account_uuid: 'acc-m',
+    account_tier: 'max',
+    account_tier_source: 'profile',
+    rate_limit_tier: 'default_claude_max_5x',
   })
   // Slot P: verified Pro (`default_claude_ai` rate metadata vetoes unverified Fable headers).
   writeSlot('vm-p', {
@@ -471,6 +492,21 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow inferClau
       {
         account_id: 'acc-b',
         unified: { usage_has_fable: true },
+      },
+    ],
+    ['acc-m', { account_id: 'acc-m', unified: {} }],
+    [
+      'acc-f',
+      { account_id: 'acc-f', unified: { account_tier: 'max', account_tier_source: 'profile', usage_has_fable: true } },
+    ],
+    [
+      'acc-e',
+      {
+        account_id: 'acc-e',
+        unified: {
+          usage_has_fable: true,
+          headers: { '7d_oi': { utilization: 0.1, status: 'allowed', reset: '2026-12-14T00:00:00.000Z' } },
+        },
       },
     ],
     [
@@ -503,20 +539,49 @@ test('routing tier concurrency/RPM push and inheritVmScheduling follow inferClau
 
   const concApplied = runtime.applyRoutingTierConcurrency(routingConfig.tiers)
   assert.equal(concApplied.max, 2)
-  assert.equal(concApplied.pro, 1)
+  assert.equal(concApplied.pro, 4)
   const rpmApplied = runtime.applyRoutingTierRpm(routingConfig.tiers)
   assert.equal(rpmApplied.max, 2)
-  assert.equal(rpmApplied.pro, 1)
+  assert.equal(rpmApplied.pro, 4)
 
   const readPolicy = (id) => JSON.parse(fs.readFileSync(path.join(root, 'vms', `${id}.json`), 'utf8')).policy
+  for (const id of ['vm-a', 'vm-b', 'vm-p', 'vm-e']) {
+    assert.equal(readPolicy(id).maxConcurrency, 2, `${id} unconfirmed/Pro keeps Pro concurrency`)
+    assert.equal(readPolicy(id).maxRpm, 12, `${id} unconfirmed/Pro keeps Pro RPM`)
+  }
+  for (const id of ['vm-m', 'vm-f']) {
+    assert.equal(readPolicy(id).maxConcurrency, 10, `${id} is Max for the scheduler, so Max concurrency`)
+    assert.equal(readPolicy(id).maxRpm, 60, `${id} is Max for the scheduler, so Max RPM`)
+  }
+
+  // Same tier as the scheduler computes from the same `listVms` summaries it is fed (server.mjs getVms).
+  const tiers = {}
+  for (const vm of listVms(root)) {
+    const acc = accounts.get(vm.claude?.account_uuid || vm.account_uuid)
+    tiers[vm.id] = resolveSlotTier(vm, acc)
+    assert.equal(runtime.vmTierKey(vm), tiers[vm.id], vm.id)
+  }
+  assert.deepEqual(tiers, {
+    'vm-a': 'pro',
+    'vm-b': 'pro',
+    'vm-p': 'pro',
+    'vm-e': 'pro',
+    'vm-m': 'max',
+    'vm-f': 'max',
+  })
+
+  // Once a probe confirms Max (`max / usage` persisted), the next push moves vm-a to Max.
+  const vmAFile = path.join(root, 'vms', 'vm-a.json')
+  const vmA = JSON.parse(fs.readFileSync(vmAFile, 'utf8'))
+  vmA.claude.account_tier = 'max'
+  vmA.claude.account_tier_source = 'usage'
+  fs.writeFileSync(vmAFile, JSON.stringify(vmA))
+  runtime.applyRoutingTierConcurrency(routingConfig.tiers)
+  runtime.applyRoutingTierRpm(routingConfig.tiers)
   assert.equal(readPolicy('vm-a').maxConcurrency, 10)
   assert.equal(readPolicy('vm-a').maxRpm, 60)
-  assert.equal(readPolicy('vm-b').maxConcurrency, 10)
-  assert.equal(readPolicy('vm-b').maxRpm, 60)
-  assert.equal(readPolicy('vm-p').maxConcurrency, 2)
-  assert.equal(readPolicy('vm-p').maxRpm, 12)
 
-  // Pin vm-a manually to 3 concurrency / 7 rpm, then drop pin via inheritVmScheduling -> returns to Max (10 / 60).
+  // Pin vm-a manually to 3 concurrency / 7 rpm, then drop pin via inheritVmScheduling -> back to Max (10 / 60).
   runtime.applyVmConcurrency('vm-a', 3, { override: true })
   runtime.applyVmRpm('vm-a', 7, { override: true })
   assert.equal(readPolicy('vm-a').maxConcurrency, 3)

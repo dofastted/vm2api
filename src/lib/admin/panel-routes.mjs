@@ -2798,6 +2798,7 @@ export function createPanelHandler(ctx) {
         hop,
         routingConfig: ctx.routingConfig,
         applyVmConcurrency,
+        applyVmRpm,
       })
       return json(res, 200, result)
     }
@@ -10531,6 +10532,7 @@ export function createPanelHandler(ctx) {
           force,
           routingConfig: ctx.routingConfig,
           applyVmConcurrency,
+          applyVmRpm,
         })
         return json(res, 200, result)
       }

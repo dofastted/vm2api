@@ -9,7 +9,7 @@ import {
   writeWorkerCredentialFile,
   ensureSlotSubscriptionType,
 } from '../../src/lib/oauth/oauth-credentials.mjs'
-const { buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
+const { buildProbeAll, buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
 const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
 const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
 
@@ -179,6 +179,53 @@ test('panel serializes quota-only profile provenance ahead of stale VM usage and
   assert.equal(detail.vm.account_tier, 'pro')
   assert.equal(detail.vm.account_tier_source, 'profile')
   assert.equal(detail.vm.subscription_type, 'max', 'subscription metadata stays separate from scheduling inference')
+})
+
+test('probe-all and single probe both sync inherited concurrency and RPM once the tier is confirmed (#2801)', async (t) => {
+  const { getUsageCache } = await import('../../src/lib/oauth/usage-cache.mjs')
+  const confirmedMax = {
+    ok: true,
+    source: 'official-cc-usage',
+    usage_status: 200,
+    limits_present: true,
+    five_hour: { utilization: 0.1 },
+    seven_day: { utilization: 0.2 },
+    seven_day_oi: { utilization: 0.1 },
+    usage_has_fable: true,
+    account_tier: 'max',
+    account_tier_source: 'profile',
+  }
+  const routingConfig = {
+    tiers: { pro: { max_concurrency: 2, max_rpm: 12 }, max: { max_concurrency: 10, max_rpm: 60 } },
+  }
+  for (const mode of ['all', 'one']) {
+    const f = fixture(t, { mode: 'oauth' })
+    const vmFile = path.join(f.args.cfg.paths.project, 'vms/vm-02.json')
+    const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    vm.policy = { maxConcurrency: 2, concurrencyOverride: false, maxRpm: 12, rpmOverride: false }
+    fs.writeFileSync(vmFile, JSON.stringify(vm))
+    const conc = []
+    const rpm = []
+    const sync = {
+      routingConfig,
+      applyVmConcurrency: (id, v, o) => conc.push([id, v, o]),
+      applyVmRpm: (id, v, o) => rpm.push([id, v, o]),
+    }
+    const cache = getUsageCache()
+    const original = cache.load
+    cache.load = async () => confirmedMax
+    t.after(() => {
+      cache.load = original
+    })
+    if (mode === 'all') {
+      await buildProbeAll({ cfg: f.args.cfg, accountQuota: f.quota, hop: true, force: true, ...sync })
+    } else {
+      await buildProbeOne({ ...f.args, accountQuota: f.quota, ...sync })
+    }
+    cache.load = original
+    assert.deepEqual(conc, [['vm-02', 10, { override: false }]], `${mode}: concurrency synced`)
+    assert.deepEqual(rpm, [['vm-02', 60, { override: false }]], `${mode}: RPM synced`)
+  }
 })
 
 function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {}) {
