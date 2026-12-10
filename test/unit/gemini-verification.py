@@ -69,6 +69,71 @@ class VerificationLinkTests(unittest.TestCase):
         self.assertEqual(result.get("validation_url"), URL)
         self.assertNotIn("eligibility", result)
 
+    def test_quota_summary_403_validation_required_does_not_block_active_models(self):
+        def response(proxy, url, header=None, body=None, **kwargs):
+            if url.endswith("/userinfo"):
+                return 200, {"email": "synthetic@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {
+                    "paidTier": {"id": "g1-pro-tier"},
+                    "cloudaicompanionProject": "proj-fixture",
+                }
+            if url.endswith("fetchAvailableModels"):
+                return 200, {"models": {"gemini-4-neon": {}}}
+            if url.endswith("retrieveUserQuotaSummary"):
+                return 403, {
+                    "error": {
+                        "code": 403,
+                        "message": "Verify your account to continue.",
+                        "details": [
+                            {
+                                "reason": "VALIDATION_REQUIRED",
+                                "metadata": {"validation_url": URL},
+                            }
+                        ],
+                    }
+                }
+            raise AssertionError(f"Unexpected transport: {url}")
+
+        with patch.object(account, "get_json", side_effect=response):
+            result = account.probe_oauth_token("socks5h://192.0.2.1:1080", {
+                "token": {"access_token": "synthetic-not-a-secret", "expiry": "2099-01-01T00:00:00Z"}
+            })
+        self.assertEqual(result["state"], "ok")
+        self.assertNotIn("eligibility", result)
+        self.assertNotIn("error_code", result)
+        self.assertNotIn("http_status", result)
+        self.assertEqual(result.get("validation_url"), URL)
+
+    def test_quota_summary_403_tos_violation_still_blocks(self):
+        def response(proxy, url, header=None, body=None, **kwargs):
+            if url.endswith("/userinfo"):
+                return 200, {"email": "synthetic@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {
+                    "paidTier": {"id": "g1-pro-tier"},
+                    "cloudaicompanionProject": "proj-fixture",
+                }
+            if url.endswith("fetchAvailableModels"):
+                return 200, {"models": {"gemini-4-neon": {}}}
+            if url.endswith("retrieveUserQuotaSummary"):
+                return 403, {
+                    "error": {
+                        "code": 403,
+                        "message": "This service has been disabled in this account for violation of Terms of Service.",
+                        "details": [{"reason": "TOS_VIOLATION"}],
+                    }
+                }
+            raise AssertionError(f"Unexpected transport: {url}")
+
+        with patch.object(account, "get_json", side_effect=response):
+            result = account.probe_oauth_token("socks5h://192.0.2.1:1080", {
+                "token": {"access_token": "synthetic-not-a-secret", "expiry": "2099-01-01T00:00:00Z"}
+            })
+        self.assertEqual(result.get("eligibility"), "ineligible")
+        self.assertEqual(result.get("upstream_reason"), "TOS_VIOLATION")
+        self.assertEqual(result.get("http_status"), 403)
+
 
 if __name__ == "__main__":
     unittest.main()

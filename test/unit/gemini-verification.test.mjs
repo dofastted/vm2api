@@ -1,10 +1,168 @@
+import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { Readable } from 'node:stream'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 
 test('Gemini verification links remain available without changing paid-tier eligibility', () => {
   execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-verification.py', import.meta.url))], {
     stdio: 'pipe',
     timeout: 12_000,
   })
+})
+
+function fakeReq(method, url, body = null) {
+  const raw = body == null ? '' : JSON.stringify(body)
+  const req = Readable.from(raw ? [Buffer.from(raw)] : [])
+  req.method = method
+  req.url = url
+  req.headers = { 'content-type': 'application/json' }
+  return req
+}
+
+function fakeRes() {
+  const chunks = []
+  return {
+    statusCode: 0,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[String(k).toLowerCase()] = v
+    },
+    writeHead(code, headers = {}) {
+      this.statusCode = code
+      Object.assign(this.headers, headers)
+    },
+    end(chunk) {
+      if (chunk) chunks.push(Buffer.from(chunk))
+      this.body = Buffer.concat(chunks).toString('utf8')
+      try {
+        this.json = JSON.parse(this.body)
+      } catch {
+        this.json = null
+      }
+    },
+  }
+}
+
+test('panel recover and successful test-chat clear gemini-host eligibility and unschedulable state', async () => {
+  const envId = 'gemini-aabbccdd1122334455667788'
+  const hostCalls = []
+  const clearedRestrictions = []
+  let syncCalls = 0
+  let envState = {
+    id: envId,
+    name: 'test-env',
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models: ['gemini-4-neon'],
+    call_models: ['gemini-4-neon'],
+    account: {
+      state: 'ok',
+      eligibility: 'verification_required',
+      error_code: 'gemini_account_verification_required',
+      http_status: 403,
+      models: [{ id: 'gemini-4-neon' }],
+    },
+  }
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.markUnschedulable(envId, 'verification_required', 'Verify your account to continue.', {
+    upstream_status: 403,
+    upstream_reason: 'VALIDATION_REQUIRED',
+  })
+
+  const handler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(data))
+    },
+    readBody: async (req) => {
+      let s = ''
+      for await (const c of req) s += c
+      return s ? JSON.parse(s) : {}
+    },
+    callHost: async (op, body) => {
+      hostCalls.push({ op, body })
+      if (op === 'get') return envState
+      if (op === 'clear-eligibility') {
+        const had = Boolean(envState.account?.eligibility)
+        envState = {
+          ...envState,
+          account: { state: 'ok', models: envState.account.models },
+        }
+        return { ...envState, cleared: had || Boolean(body?.verified) }
+      }
+      return envState
+    },
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+      getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+    }),
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler: {
+      clearRestriction: async (id) => {
+        clearedRestrictions.push(id)
+      },
+      invalidateCatalogCache: () => {},
+    },
+    syncSchedulerConfig: async () => {
+      syncCalls += 1
+    },
+    testChatLoopback: () => ({
+      baseUrl: 'http://127.0.0.1:18787',
+      apiKey: 'test-key',
+      fetchImpl: async () =>
+        new Response(
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+    }),
+  })
+
+  // 1) Manual recover must notify gemini-host to clear eligibility as well
+  const recoverPath = `/api/panel/gemini/environments/${envId}/recover`
+  const resRecover = fakeRes()
+  await handler(fakeReq('POST', recoverPath), resRecover, recoverPath)
+  assert.equal(resRecover.statusCode, 200)
+  assert.ok(hostCalls.some((c) => c.op === 'clear-eligibility' && c.body?.id === envId && c.body?.verified === false))
+  assert.equal(slotPrefs.resolved(envId)?.unschedulable ?? null, null)
+
+  // 2) Re-mark blocked, then run test-chat; successful loopback inference must auto-recover
+  envState = {
+    ...envState,
+    account: {
+      state: 'ok',
+      eligibility: 'verification_required',
+      error_code: 'gemini_account_verification_required',
+      http_status: 403,
+      models: [{ id: 'gemini-4-neon' }],
+    },
+  }
+  slotPrefs.markUnschedulable(envId, 'verification_required', 'Verify your account to continue.', {
+    upstream_status: 403,
+    upstream_reason: 'VALIDATION_REQUIRED',
+  })
+  hostCalls.length = 0
+  clearedRestrictions.length = 0
+  const beforeSync = syncCalls
+
+  const chatPath = `/api/panel/gemini/environments/${envId}/test-chat`
+  const resChat = fakeRes()
+  await handler(
+    fakeReq('POST', chatPath, {
+      model: 'gemini-4-neon',
+      prompt: 'hi',
+    }),
+    resChat,
+    chatPath,
+  )
+  assert.equal(resChat.statusCode, 200, resChat.body)
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.ok(hostCalls.some((c) => c.op === 'clear-eligibility' && c.body?.id === envId && c.body?.verified === true))
+  assert.equal(slotPrefs.resolved(envId)?.unschedulable ?? null, null)
+  assert.ok(clearedRestrictions.includes(envId))
+  assert.ok(syncCalls > beforeSync)
 })
