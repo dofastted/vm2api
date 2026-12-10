@@ -37,7 +37,10 @@ test('contracts/surfaces.json is self-consistent across crates, web features, ro
   assert.equal(resolveSrcOwner('src/lib/admin/backup-service.mjs', doc)?.ownerId, 'S6-ops')
   assert.equal(resolveSrcOwner('src/lib/transport/scheduler-client.mjs', doc)?.ownerId, 'I2-scheduler-controller')
   assert.equal(resolveSrcOwner('src/lib/transport/slot-oauth.mjs', doc)?.ownerId, 'S7-oauth-credentials')
-  assert.equal(resolveSrcOwner('src/server.mjs', doc)?.ownerId, 'node_shared_core')
+  assert.equal(resolveSrcOwner('src/server.mjs', doc)?.ownerId, 'composition_roots')
+  assert.equal(resolveSrcOwner('src/lib/admin/panel-routes.mjs', doc)?.ownerId, 'composition_roots')
+  assert.equal(resolveSrcOwner('src/lib/admin/panel-api.mjs', doc)?.ownerId, 'composition_roots')
+  assert.equal(resolveSrcOwner('src/lib/admin/panel-tenant.mjs', doc)?.ownerId, 'node_shared_core')
   assert.equal(resolveSrcOwner('src/config/routing.json', doc)?.ownerId, 'shared_schema_and_config')
 })
 

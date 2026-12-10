@@ -34,7 +34,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
 
 const LOCAL_ONLY_SRC_FILES = new Set(['src/lib/oauth/auth.js'])
-const SRC_SHARED_BUCKETS = ['node_shared_core', 'shared_schema_and_config']
+const SRC_SHARED_BUCKETS = ['composition_roots', 'node_shared_core', 'shared_schema_and_config']
 const SCRIPT_BUCKETS = [
   'retained_python_runtime',
   'retained_shell_and_ops',

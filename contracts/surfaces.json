@@ -1,12 +1,14 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
+ "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
  "states": ["node", "porting", "rust-canary", "rust", "retired"],
  "shared_runtime": {
-  "node_shared_core": [
+  "composition_roots": [
    "src/server.mjs",
    "src/lib/admin/panel-api.mjs",
-   "src/lib/admin/panel-routes.mjs",
+   "src/lib/admin/panel-routes.mjs"
+  ],
+  "node_shared_core": [
    "src/lib/admin/panel-tenant.mjs",
    "src/lib/admin/resource-owner.mjs",
    "src/lib/cache/cache-client.mjs",
