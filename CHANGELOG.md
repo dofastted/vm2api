@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.148 — 2026-12-10 · 节点上的 custom-erofs KVM 槽刷新 / 导入凭据后同步进 guest（#3817，接管 #3816）
+
+- **节点 custom KVM 槽的凭据刷新 / 导入现在会经 kin-slot-agent 推进 guest**（#3817，接管外部作者 panjinhe 的 #3816；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：集群节点上的 custom-erofs（`crag-debian13`）KVM 槽，刷新或导入后只经 SFTP 把 `credentials.json` 写到节点；guest 里的 crag-v2 读的是 kin-slot-agent 在启动时写入的那份。作者的描述：首次轮换令牌后每个请求都得到上游 401 `OAuth access token has been revoked.`，对运行中的槽导入凭据则得到 `OAuth access token is not configured`，这些 401 被判成 `auth_dead` / `permanent_ban`，健康账号被锁；作者在生产上见到一个节点 7 个账号数小时内全部不可用，重启 / 恢复（启动时同步）后恢复。我没有复现这条因果。
+  - 改后：`slotHost()` 对节点 custom KVM 槽的 `syncCredentials` / `onImport` 改用 `pushRemoteCustomKvmSlotCredentials`：先照旧推到节点（保留容器内那份与官方 CLI 链接），再经 `createRemoteKvmSlotAgentClient` 把 `credentials`（以及存在时的 `kernel.json`）同步进 guest；语义与本机 custom KVM 槽一致。
+  - **行为变化**：槽容器在运行而 agent 不可达 / 拒绝时，这两个入口现在抛 502（此前静默成功）；容器已停则返回 `slot_stopped` 跳过（下次启动由内核 supervisor 同步）。导入会因此返回 `credential_import_failed`，刷新后的投影重试 2 次后再抛；调用方已有处理，我没有逐个调用点跑真实流量。
+- **测试**：作者 1 条用例并入 `panel-credential-ssot.test.mjs`；我在既有 `cluster-placement.test.mjs` 补 2 条（复用 `fakeNode` 与 `bindPlacement`，不新增测试文件）：经 `slotHost()` 的 `syncCredentials` / `onImport` 先写节点 SFTP 再推 guest agent，非 KVM 节点槽不调 agent；agent 不可达时由节点 docker 回答容器是否在运行（面板记录 `stopped`、容器在跑 → 502；容器已停 → `slot_stopped`）。
+- **验证**：
+  - 验证树为 `origin/dev` 合入本分支：`cluster-placement.test.mjs` dev 基线 33/33、本分支 35/35；`panel-credential-ssot.test.mjs` 9/9 → 10/10；`npm run test:ci` 296/296；12 个关联测试文件对照基线 12 个里 10 个完全相同、另 2 个是新增用例所在的文件。把 `slot-host.mjs` 换回 dev 版本，我的第 1 条用例红。
+  - 手破 9 处（`slot-host.mjs`）：只有作者用例时拦下 3 处，存活 6 处，其中**两处接线去掉（等于回到 dev 的缺陷）作者用例都拦不住**；加上我的 2 条用例后 8 处被拦下（另加 1 处“默认 `isRunning` 恒为 false”也被拦下）；**仍存活 1 处**：节点推送返回 `pushed: false` 时提前返回，它与不提前返回等价（同一个缺失的本地凭据文件下 guest 推送返回同样的 `local_missing`），我没有构造出能区分的输入。
+  - 未验证：真实节点上 custom KVM 槽的刷新 / 导入（作者写了 2.0.146 上的生产验证，我没有复现）；真实 kin-slot-agent 的应答形状（用例用假 `docker` 与本机 http 服务代替，只覆盖 `{ id, ok }`）；`runtime.container_name` 与 `runtime.container` 同时设置且不同的槽；Node 22 容器复跑；`ph24`。
+
 
 ## 2.0.147 — 2026-12-10 · Gemini 原生入口不再因历史里没有名字的 `functionCall` 返回 400（#3813，接管 #3811）
 
