@@ -33,6 +33,14 @@ export const QUOTA_LONG_MS = 8 * 86_400_000
 export const KEEPALIVE_MS = 24 * 3600_000
 export const GRACE_DAYS_DEFAULT = 7
 export const RETIRE_MAX_PER_HOUR = 6
+/** Rechecks and refresh checks per tick; the rest wait for the next tick (a migration makes many due at once). */
+export const MAX_CHECKS_PER_TICK = 10
+/** A refresh that keeps failing for this long, with an expired credential or a Rust auth verdict, is checked. */
+export const REFRESH_FAILING_AFTER_MS = 3600_000
+/** At most one refresh check per slot in this window. */
+export const REFRESH_FAILING_EVERY_MS = 6 * 3600_000
+/** A slot released by a recheck twice within this window stays quarantined for a person (it flaps). */
+export const FLAP_WINDOW_MS = 24 * 3600_000
 const EVIDENCE_MAX = 10
 const DAY = 86_400_000
 const HOUR = 3600_000
@@ -67,6 +75,28 @@ const DEATH_TEXT = {
   oauth_revoked: /revoked/i,
   oauth_invalid_grant: /invalid_grant/i,
   oauth_no_refresh: /no_refresh|refresh[ _]token/i,
+}
+
+/**
+ * A Claude slot whose refresh has failed (not transiently) for over an hour, with an expired credential or a
+ * Rust auth verdict: it cannot serve, and nothing else will tell us why. Returns the evidence, or null.
+ */
+function refreshFailing(vm, { rust, freshCredential, now }) {
+  if (providerOf(vm) !== 'anthropic') return null
+  const code = String(vm?.claude?.refresh_error || '')
+  if (!code || code === 'worker_upgrade_required') return null
+  const d = vm.claude.refresh_error_detail || {}
+  const since = Date.parse(d.since || d.at || '')
+  if (!Number.isFinite(since) || now - since < REFRESH_FAILING_AFTER_MS) return null
+  if (freshCredential && !/(^|\s)(auth_dead|permanent_ban)(\s|$)/.test(rust || '')) return null
+  return {
+    source: 'refresh',
+    code,
+    status: d.status ?? null,
+    upstream_code: d.code ?? null,
+    detail: d.message ? String(d.message).slice(0, 512) : null,
+    since: new Date(since).toISOString(),
+  }
 }
 
 /** The refresh path's own upstream rejection, proven to be the only guarded send of its run. */
@@ -136,6 +166,8 @@ export function classifySlot(vm, { liveNode = null, now = Date.now() } = {}) {
   const expires = Date.parse(vm?.claude?.expires_at || vm?.codex?.expires_at || '')
   // No expiry on the record (a long-lived token) counts as fresh; an expired one does not.
   const freshCredential = !Number.isFinite(expires) || expires > now
+  const failing = refreshFailing(vm, { rust, freshCredential, now })
+  if (failing) return { class: 'refresh_failing', reason: failing.code, evidence: { at, ...failing } }
   if (rust && RUST_HARD.test(rust) && vm?.schedule_off !== true && !vm?.schedule_hold && freshCredential)
     return {
       class: 'control_lock',
@@ -154,7 +186,33 @@ export function classifySlot(vm, { liveNode = null, now = Date.now() } = {}) {
     return { class: 'proxy', reason: vm?.schedule_hold?.reason || 'proxy', evidence: null }
   if (QUOTA.test(restrictReasons(liveNode)))
     return { class: 'quota', reason: restrictReasons(liveNode), evidence: null }
+  // 「开着但用不了」: switched on, nothing above explains it, but the scheduler will not use it.
+  const avail = slotAvailability(vm, liveNode)
+  if (!avail.available && vm?.schedule_off !== true)
+    return {
+      class: 'unavailable',
+      reason: avail.reasons[0] || null,
+      evidence: { at, source: 'rust', reasons: avail.reasons },
+    }
   return { class: 'healthy', reason: null, evidence: null }
+}
+
+/**
+ * Whether the scheduler can use the slot right now (the panel's 「当前可用」), apart from the operator switch
+ * (「调度开关」, `schedule_off`). Without a live node the record decides.
+ */
+export function slotAvailability(vm, liveNode = null) {
+  const reasons = []
+  if (vm?.unschedulable?.reason) reasons.push(String(vm.unschedulable.reason))
+  if (vm?.schedule_hold?.reason) reasons.push(String(vm.schedule_hold.reason))
+  if (liveNode?.availability_state === 'unavailable') {
+    for (const r of liveNode.unavailable_reasons || []) {
+      const code = typeof r === 'string' ? r : r?.code || r?.reason
+      if (code && !reasons.includes(code)) reasons.push(String(code))
+    }
+    if (!reasons.length) reasons.push(String(liveNode.unschedulable_reason || 'unavailable'))
+  }
+  return { available: reasons.length === 0, reasons }
 }
 
 export function createSlotJudge(deps) {
@@ -181,6 +239,8 @@ export function createSlotJudge(deps) {
   let inflight = null
   let startedAt = null
   let lastTick = null
+  // Bumped by resetBreaker: a tick that was running keeps the reset instead of writing its own copy back.
+  let resetGeneration = 0
 
   const readState = () => {
     try {
@@ -305,16 +365,34 @@ export function createSlotJudge(deps) {
     return saved
   }
 
-  async function onQuarantined(vm, st, cfg, at) {
+  /**
+   * Release after a recheck found the slot alive, unless it was released once already in the last day: a slot
+   * that keeps dying and coming back stays quarantined and is listed for a person.
+   */
+  function releaseAlive(vm, why, res, st, at) {
+    const released = (st.released?.[vm.id] || []).filter((t) => at - t < FLAP_WINDOW_MS)
+    if (released.length) {
+      transition(vm.id, 'quarantined', { recheck: { ...vm.lifecycle.recheck, ...res }, review: 'flapping' })
+      log.warn?.(`[slot-judge] ${vm.id} alive again but released within a day already: kept for a person`)
+      return false
+    }
+    st.released = { ...(st.released || {}), [vm.id]: [...released, at] }
+    release(vm.id, why)
+    return true
+  }
+
+  async function onQuarantined(vm, st, cfg, at, ctx) {
     const lc = vm.lifecycle
+    if (lc.review) return
     const due = Date.parse(lc.recheck?.due_at || '')
     if (!lc.recheck?.done_at && Number.isFinite(due) && at >= due) {
+      if (!ctx.take()) return
       const res = await recheck(vm)
       st.rechecks = (st.rechecks || 0) + 1
       if (res.result === 'alive') {
         st.false_death = (st.false_death || 0) + 1
-        release(vm.id, 'recheck_alive')
-        log.warn?.(`[slot-judge] ${vm.id} recheck found it alive: released`)
+        if (releaseAlive(vm, 'recheck_alive', res, st, at))
+          log.warn?.(`[slot-judge] ${vm.id} recheck found it alive: released`)
         return
       }
       transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, ...res } })
@@ -324,9 +402,10 @@ export function createSlotJudge(deps) {
     if (lc.recheck?.done_at && lc.recheck.result !== 'dead') {
       const last = Date.parse(lc.recheck.done_at)
       if (at - last >= KEEPALIVE_MS) {
+        if (!ctx.take()) return
         const res = await recheck(vm)
         if (res.result === 'alive' && !lc.manual) {
-          release(vm.id, 'keepalive_alive')
+          releaseAlive(vm, 'keepalive_alive', res, st, at)
           return
         }
         transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, ...res } })
@@ -342,7 +421,7 @@ export function createSlotJudge(deps) {
       at - Date.parse(lc.since) >= cfg.graceMs
     ) {
       const recent = (st.retired || []).filter((t) => at - t < HOUR)
-      if (recent.length >= RETIRE_MAX_PER_HOUR) return
+      if (recent.length >= RETIRE_MAX_PER_HOUR || !ctx.take()) return
       const res = await recheck(vm)
       if (res.result !== 'dead') {
         transition(vm.id, 'quarantined', { recheck: { ...lc.recheck, pre_retire: res } })
@@ -383,19 +462,20 @@ export function createSlotJudge(deps) {
     })
   }
 
-  async function judgeOne(vm, live, st, cfg, at) {
+  async function judgeOne(vm, live, st, cfg, at, ctx, unavailable = {}) {
     const state = vm.lifecycle?.state || 'active'
     if (state === 'retiring' || isGemini(vm)) return null
     const verdict = classifySlot(vm, { liveNode: live, now: at })
     if (state === 'quarantined') {
-      await onQuarantined(vm, st, cfg, at)
+      await onQuarantined(vm, st, cfg, at, ctx)
       return verdict
     }
     if (verdict.class === 'terminal') {
-      // A death that predates this process is a migration, not a new incident: it does not count for the breaker.
+      // A death from before the judge first ran is a migration, not a new incident: it does not count for the
+      // breaker. The first run is kept in the state file, so a blue/green handover does not move it.
       const since = Date.parse(vm.unschedulable?.at || '')
-      const migrated = Number.isFinite(since) && since < startedAt - 2 * 60_000
-      if (!migrated) st.quarantines = [...(st.quarantines || []).filter((t) => at - t < HOUR), at]
+      const migrated = Number.isFinite(since) && since < Date.parse(st.first_run_at) - 2 * 60_000
+      if (!migrated) countIncident(st, vm.id, at)
       transition(vm.id, 'quarantined', {
         reason: verdict.reason,
         class: 'terminal',
@@ -409,6 +489,7 @@ export function createSlotJudge(deps) {
       await heal(vm, verdict, st, at)
       return verdict
     }
+    if (verdict.class === 'refresh_failing') return onRefreshFailing(vm, verdict, st, at, ctx)
     // Quota that has not cleared for longer than a weekly cycle plus a day.
     let cls = verdict.class
     if (cls === 'quota') {
@@ -425,34 +506,99 @@ export function createSlotJudge(deps) {
       transition(vm.id, 'active', { reason: 'healed', class: null, heal: null })
       if (st.heal?.[vm.id]) delete st.heal[vm.id]
     }
+    // 「开着但用不了」: listed with how long, not acted on.
+    if (cls === 'unavailable') {
+      unavailable[vm.id] = st.unavailable?.[vm.id] || at
+      return { ...verdict, evidence: { ...verdict.evidence, unavailable_since: iso(unavailable[vm.id]) } }
+    }
+    return verdict
+  }
+
+  /** A new incident for the breaker, once per slot per hour. */
+  function countIncident(st, id, at) {
+    const recent = (st.quarantines || []).filter((q) => at - (q?.at ?? q) < HOUR)
+    if (!recent.some((q) => q?.id === id)) recent.push({ id, at })
+    st.quarantines = recent
+  }
+
+  /**
+   * refresh_failing: one forced refresh per slot every 6 hours, run here (the slot need not be running). Its
+   * answer settles the rest: success clears the error; a rejection parks the slot and the next tick quarantines
+   * it (final only for the single guarded send); anything else stays listed with the upstream status.
+   */
+  async function onRefreshFailing(vm, verdict, st, at, ctx) {
+    const state = vm.lifecycle?.state || 'active'
+    if (state !== 'degraded' || vm.lifecycle?.class !== 'refresh_failing') {
+      countIncident(st, vm.id, at)
+      transition(vm.id, 'degraded', { reason: verdict.reason, class: 'refresh_failing', evidence: verdict.evidence })
+    }
+    const last = st.refresh_checks?.[vm.id] || 0
+    if (at - last < REFRESH_FAILING_EVERY_MS || !ctx.take()) return verdict
+    st.refresh_checks = { ...(st.refresh_checks || {}), [vm.id]: at }
+    let r
+    try {
+      r = await refreshCredential(vm)
+    } catch (e) {
+      r = { ok: false, error: String(e?.message || e) }
+    }
+    const evidence = {
+      at: iso(at),
+      source: 'refresh_check',
+      ok: Boolean(r?.ok),
+      code: r?.code || null,
+      exclusive: r?.exclusive === true,
+      detail: r?.error ? String(r.error).slice(0, 512) : null,
+    }
+    if (r?.ok) {
+      delete st.refresh_checks[vm.id]
+      transition(vm.id, 'active', { reason: 'refresh_recovered', class: null, evidence })
+      return { class: 'healthy', reason: null, evidence }
+    }
+    transition(vm.id, 'degraded', { reason: verdict.reason, class: 'refresh_failing', evidence })
     return verdict
   }
 
   async function tickOnce() {
     const at = now()
     const cfg = settings()
+    const generation = resetGeneration
     const st = readState()
+    st.first_run_at ||= iso(startedAt ?? at)
     const ids = listVmIds()
     const live = await Promise.resolve(liveNodes()).catch(() => new Map())
+    const unavailable = {}
+    let budget = MAX_CHECKS_PER_TICK
+    const ctx = { take: () => budget > 0 && budget-- > 0, deferred: 0 }
     const classes = {}
     for (const id of ids) {
+      // A blue/green handover mid-tick: the new leader carries on from here; this copy stops and writes nothing.
+      if (!isLeader()) return null
       const vm = getVm(id)
       if (!vm) continue
       try {
-        const v = await judgeOne(vm, live?.get?.(id) || null, st, cfg, at)
+        const v = await judgeOne(vm, live?.get?.(id) || null, st, cfg, at, ctx, unavailable)
         if (v) classes[v.class] = (classes[v.class] || 0) + 1
       } catch (e) {
         log.warn?.(`[slot-judge] ${id}: ${e?.message || e}`)
       }
     }
-    // §10-11: more than max(5, 10% of slots) new quarantines within an hour pauses every automatic action.
-    const recent = (st.quarantines || []).filter((t) => at - t < HOUR)
+    if (!isLeader()) return null
+    st.unavailable = unavailable
+    // A breaker reset while this tick ran wins over the copy read at its start.
+    if (generation !== resetGeneration) {
+      const fresh = readState()
+      st.breaker = fresh.breaker
+      st.quarantines = fresh.quarantines || []
+    }
+    // §10-11: more than max(5, 10% of slots) new incidents (slots, not events) within an hour pauses every
+    // automatic action.
+    const recent = (st.quarantines || []).filter((q) => at - (q?.at ?? q) < HOUR)
     const limit = Math.max(5, Math.ceil(ids.length * 0.1))
     if (!st.breaker?.tripped && recent.length > limit) {
       st.breaker = { tripped: true, at: iso(at), count: recent.length, limit }
       log.warn?.(`[slot-judge] breaker tripped: ${recent.length} new quarantines in an hour (limit ${limit})`)
     }
-    st.last_tick = { at: iso(at), duration_ms: now() - at, classes }
+    st.last_tick = { at: iso(at), duration_ms: now() - at, classes, checks: MAX_CHECKS_PER_TICK - budget }
     writeState(st)
     lastTick = st.last_tick
     return st.last_tick
@@ -488,6 +634,7 @@ export function createSlotJudge(deps) {
     breaker: () => readState().breaker || null,
     breakerTripped: () => readState().breaker?.tripped === true,
     resetBreaker(actor = 'operator') {
+      resetGeneration++
       const st = readState()
       st.breaker = { tripped: false, reset_at: iso(), reset_by: actor }
       st.quarantines = []
@@ -501,6 +648,7 @@ export function createSlotJudge(deps) {
         false_death: st.false_death || 0,
         breaker: st.breaker || null,
         last_tick: st.last_tick || lastTick,
+        first_run_at: st.first_run_at || null,
         heal_stopped: Object.entries(st.heal || {})
           .filter(([, h]) => h.stopped)
           .map(([id, h]) => ({ id, stopped: h.stopped })),
@@ -537,6 +685,11 @@ export function createSlotJudge(deps) {
       if (dryRun) return { ok: true, dry_run: true, recheck: res }
       const saved = release(id, 'operator_restore', actor)
       return { ok: true, recheck: res, lifecycle: lifecycleView(saved) }
+    },
+    /** id → since (ms) of slots the scheduler cannot use although nothing switched them off. */
+    unavailableSince: () => readState().unavailable || {},
+    get running() {
+      return Boolean(inflight)
     },
     get lastTick() {
       return lastTick

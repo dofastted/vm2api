@@ -75,7 +75,7 @@ import {
   updateSlotArchiveRecord,
 } from '../vm/slot-archive.mjs'
 import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
-import { classifySlot, createSlotJudge, probeOutcome } from '../vm/slot-judge.mjs'
+import { classifySlot, createSlotJudge, probeOutcome, slotAvailability } from '../vm/slot-judge.mjs'
 import { getSlotIdentityPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import { backfillRetiredFor } from '../vm/retired-for-backfill.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
@@ -1377,9 +1377,11 @@ export function createPanelHandler(ctx) {
     return out
   }
   /** One slot as the lifecycle page lists it. */
-  function lifecycleSlotRow(vm, live, { evidence = false } = {}) {
+  function lifecycleSlotRow(vm, live, { evidence = false, unavailableSince = {} } = {}) {
     const lc = lifecycleView(vm)
     const verdict = classifySlot(vm, { liveNode: live })
+    const avail = slotAvailability(vm, live)
+    const since = unavailableSince[vm.id]
     return {
       id: vm.id,
       name: vm.display_name || vm.name || null,
@@ -1394,6 +1396,12 @@ export function createPanelHandler(ctx) {
       auto_stop: vm.auto_stop?.state ? { state: vm.auto_stop.state, due_at: vm.auto_stop.due_at || null } : null,
       lifecycle: lc || { state: 'active', since: null },
       class: verdict.class,
+      // 「调度开关」 is schedule_off; 「当前可用」 is this.
+      availability: {
+        available: avail.available,
+        reasons: avail.reasons,
+        unavailable_since: !avail.available && since ? new Date(since).toISOString() : null,
+      },
       ...(evidence ? { evidence: vm.lifecycle?.evidence || [], verdict } : {}),
     }
   }
@@ -1406,15 +1414,24 @@ export function createPanelHandler(ctx) {
       const live = await liveNodesBySlot()
       const state = url.searchParams.get('state')
       const cls = url.searchParams.get('class')
+      const unavailableSince = judge.unavailableSince()
       const all = listVms(project)
         .filter((v) => !/^gemini[-:]/.test(String(v.id)))
-        .map((v) => lifecycleSlotRow(getVm(project, v.id) || v, live.get(v.id) || null))
-      const counts = { states: {}, classes: {} }
+        .map((v) => lifecycleSlotRow(getVm(project, v.id) || v, live.get(v.id) || null, { unavailableSince }))
+      const counts = { states: {}, classes: {}, on_but_unavailable: 0 }
       for (const r of all) {
         counts.states[r.lifecycle.state] = (counts.states[r.lifecycle.state] || 0) + 1
         counts.classes[r.class] = (counts.classes[r.class] || 0) + 1
+        if (!r.schedule_off && !r.availability.available) counts.on_but_unavailable++
       }
-      const items = all.filter((r) => (!state || r.lifecycle.state === state) && (!cls || r.class === cls))
+      // ?on_unavailable=1: 「开着但用不了」 — switched on, but the scheduler cannot use it.
+      const onUnavailable = url.searchParams.get('on_unavailable') === '1'
+      const items = all.filter(
+        (r) =>
+          (!state || r.lifecycle.state === state) &&
+          (!cls || r.class === cls) &&
+          (!onUnavailable || (!r.schedule_off && !r.availability.available)),
+      )
       return json(res, 200, panel.ok({ items, counts, judge: judge.stats() }))
     }
     let m = /^\/api\/panel\/lifecycle\/slots\/([^/]+)$/.exec(p)
@@ -1422,7 +1439,13 @@ export function createPanelHandler(ctx) {
       const vm = getVm(project, m[1])
       if (!vm) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
       const live = await liveNodesBySlot()
-      return json(res, 200, panel.ok(lifecycleSlotRow(vm, live.get(vm.id) || null, { evidence: true })))
+      return json(
+        res,
+        200,
+        panel.ok(
+          lifecycleSlotRow(vm, live.get(vm.id) || null, { evidence: true, unavailableSince: judge.unavailableSince() }),
+        ),
+      )
     }
     m = /^\/api\/panel\/lifecycle\/slots\/([^/]+)\/(quarantine|restore|retire)$/.exec(p)
     if (req.method === 'POST' && m) {

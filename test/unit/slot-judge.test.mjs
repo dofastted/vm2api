@@ -9,7 +9,10 @@ import {
   createSlotJudge,
   probeOutcome,
   HEAL_MAX_PER_DAY,
+  MAX_CHECKS_PER_TICK,
+  slotAvailability,
   RECHECK_AFTER_MS,
+  REFRESH_FAILING_EVERY_MS,
   RELOCK_WINDOW_MS,
 } from '../../src/lib/vm/slot-judge.mjs'
 
@@ -20,7 +23,16 @@ const claude = (id, extra = {}) => ({ id, platform: 'anthropic', claude: { email
 const dead = (id, reason = 'oauth_revoked', at = new Date(T0).toISOString()) =>
   claude(id, { unschedulable: { reason, at } })
 
-function harness({ vms = [], live = {}, settings = {}, refresh, probe, leader = true } = {}) {
+function harness({
+  vms = [],
+  live = {},
+  settings = {},
+  refresh,
+  probe,
+  leader = true,
+  extra = {},
+  stateFile = null,
+} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-judge-'))
   const store = new Map(vms.map((v) => [v.id, structuredClone(v)]))
   let clock = T0
@@ -60,7 +72,8 @@ function harness({ vms = [], live = {}, settings = {}, refresh, probe, leader = 
     recordEvent: (ev) => calls.events.push(ev),
     getSettings: () => settings,
     isLeader: () => leader,
-    stateFile: path.join(dir, 'judge.json'),
+    stateFile: stateFile || path.join(dir, 'judge.json'),
+    ...extra,
     now: () => clock,
     log: { warn() {} },
   })
@@ -439,4 +452,209 @@ test('a credential import ends a quarantine on every path: Codex, and Claude wit
   const bg = { ...structuredClone(claudeVm), lifecycle: structuredClone(quarantined) }
   restoreScheduleAfterLiveCredential(bg)
   assert.equal(bg.lifecycle.state, 'quarantined', 'a background refresh does not end it')
+})
+
+const HOUR = 3600_000
+const failingVm = (id, { since = T0 - 2 * HOUR, expired = true, code = 'refresh_failed' } = {}) =>
+  claude(id, {
+    claude: {
+      email: `${id}@x`,
+      expires_at: new Date(expired ? T0 - HOUR : T0 + 10 * HOUR).toISOString(),
+      refresh_error: code,
+      refresh_error_detail: {
+        since: new Date(since).toISOString(),
+        status: 400,
+        code,
+        message: 'OAuth refresh failed',
+      },
+    },
+  })
+
+test('classify refresh_failing: a non-transient refresh failure over an hour with an expired credential or a Rust auth verdict', () => {
+  const c = (vm, live = null) => classifySlot(vm, { liveNode: live, now: T0 }).class
+  assert.equal(c(failingVm('a')), 'refresh_failing')
+  assert.equal(c(failingVm('a', { since: T0 - 30 * MIN })), 'healthy', 'under an hour')
+  assert.equal(c(failingVm('a', { expired: false })), 'healthy', 'credential still valid, no Rust verdict')
+  assert.equal(c(failingVm('a', { expired: false }), { unschedulable_reason: 'permanent_ban' }), 'refresh_failing')
+  assert.equal(c(failingVm('a', { code: 'worker_upgrade_required' })), 'healthy')
+  const v = classifySlot(failingVm('a'), { now: T0 })
+  assert.deepEqual([v.evidence.status, v.evidence.upstream_code], [400, 'refresh_failed'])
+})
+
+test('refresh_failing: one forced refresh per 6 hours; success heals it, a rejection quarantines it next tick', async (t) => {
+  let answer = { ok: false, code: 'refresh_failed', error: 'OAuth refresh failed' }
+  const h = harness({ vms: [failingVm('a'), failingVm('b')], refresh: () => answer })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  assert.deepEqual(h.calls.refresh, ['a', 'b'])
+  assert.equal(h.vm('a').lifecycle.state, 'degraded')
+  assert.equal(h.vm('a').lifecycle.class, 'refresh_failing')
+  assert.equal(h.vm('a').lifecycle.evidence[0].source, 'refresh_check')
+  h.advance(HOUR)
+  await h.judge.runNow()
+  assert.equal(h.calls.refresh.length, 2, 'not again within 6 hours')
+  // a: refresh works (the refresh path clears refresh_error itself).
+  answer = { ok: true }
+  h.advance(REFRESH_FAILING_EVERY_MS)
+  h.vm('b').claude.refresh_error_detail.since = new Date(T0 - 2 * HOUR).toISOString()
+  await h.judge.runNow()
+  assert.equal(h.vm('a').lifecycle.state, 'active')
+  assert.equal(h.vm('a').lifecycle.reason, 'refresh_recovered')
+  // b: the next check is rejected; the refresh path parks it and the following tick quarantines it.
+  h.vm('b').lifecycle = { state: 'degraded', class: 'refresh_failing', since: new Date(T0).toISOString() }
+  answer = { ok: false, code: 'invalid_grant', exclusive: true }
+  h.advance(REFRESH_FAILING_EVERY_MS)
+  await h.judge.runNow()
+  h.vm('b').unschedulable = {
+    reason: 'oauth_invalid_grant',
+    at: new Date(T0 + 2 * REFRESH_FAILING_EVERY_MS + HOUR).toISOString(),
+  }
+  h.advance(MIN)
+  await h.judge.runNow()
+  assert.equal(h.vm('b').lifecycle.state, 'quarantined')
+})
+
+test('refresh_failing counts for the breaker: a batch of failing slots trips it', async (t) => {
+  const vms = Array.from({ length: 7 }, (_, i) => failingVm(`f${i}`))
+  const h = harness({ vms, refresh: () => ({ ok: false, code: 'refresh_failed' }) })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  assert.equal(h.judge.breakerTripped(), true)
+})
+
+test('the breaker counts slots, not events: one slot flapping cannot trip it', async (t) => {
+  const h = harness({ vms: [claude('a'), claude('b')], refresh: () => ({ ok: true }) })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  for (let i = 0; i < 8; i++) {
+    h.vm('a').unschedulable = { reason: 'oauth_revoked', at: new Date(T0 + i * 8 * MIN + 1).toISOString() }
+    h.advance(MIN)
+    await h.judge.runNow()
+    h.advance(RECHECK_AFTER_MS)
+    await h.judge.runNow()
+  }
+  assert.equal(h.judge.breakerTripped(), false)
+})
+
+test('a slot released by a recheck twice within a day stays quarantined for a person', async (t) => {
+  const h = harness({ vms: [claude('a')], refresh: () => ({ ok: true }) })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  for (let i = 0; i < 2; i++) {
+    h.vm('a').unschedulable = { reason: 'oauth_revoked', at: new Date(T0 + i * 10 * MIN + 1).toISOString() }
+    h.advance(MIN)
+    await h.judge.runNow()
+    h.advance(RECHECK_AFTER_MS)
+    await h.judge.runNow()
+  }
+  assert.equal(h.vm('a').lifecycle.state, 'quarantined')
+  assert.equal(h.vm('a').lifecycle.review, 'flapping')
+  assert.equal(h.calls.refresh.length, 2)
+  h.advance(2 * 86_400_000)
+  await h.judge.runNow()
+  assert.equal(h.calls.refresh.length, 2, 'no automatic check while a person reviews it')
+})
+
+test('a breaker reset while a tick runs is not overwritten by that tick', async (t) => {
+  let gate = null
+  const h = harness({
+    vms: Array.from({ length: 7 }, (_, i) => claude(`d${i}`)),
+    refresh: () => (gate ? gate.then(() => ({ ok: false, code: 'timeout' })) : { ok: false, code: 'timeout' }),
+  })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  for (let i = 0; i < 7; i++)
+    h.vm(`d${i}`).unschedulable = { reason: 'oauth_revoked', at: new Date(T0 + 1).toISOString() }
+  h.advance(MIN)
+  await h.judge.runNow()
+  assert.equal(h.judge.breakerTripped(), true)
+  // The next tick blocks inside its first recheck; the operator resets meanwhile.
+  let open
+  gate = new Promise((r) => {
+    open = r
+  })
+  h.advance(RECHECK_AFTER_MS)
+  const tick = h.judge.runNow()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(h.judge.running, true)
+  h.judge.resetBreaker('tester')
+  open()
+  await tick
+  assert.equal(h.judge.breakerTripped(), false, 'the reset stays')
+  assert.ok(h.calls.refresh.length >= 1, 'the tick did recheck')
+})
+
+test('at most MAX_CHECKS_PER_TICK rechecks per tick; the rest wait for the next', async (t) => {
+  const vms = Array.from({ length: MAX_CHECKS_PER_TICK + 5 }, (_, i) => claude(`m${i}`))
+  const h = harness({ vms, refresh: () => ({ ok: false, code: 'timeout' }), settings: {} })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  for (const v of vms)
+    h.vm(v.id).unschedulable = { reason: 'oauth_revoked', at: new Date(T0 - 86_400_000).toISOString() }
+  h.advance(MIN)
+  await h.judge.runNow()
+  h.advance(RECHECK_AFTER_MS)
+  await h.judge.runNow()
+  assert.equal(h.calls.refresh.length, MAX_CHECKS_PER_TICK)
+  h.advance(MIN)
+  await h.judge.runNow()
+  assert.equal(h.calls.refresh.length, MAX_CHECKS_PER_TICK + 5)
+})
+
+test('the first run is kept in the state file: a death during a blue/green gap is a new incident', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-judge-first-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const stateFile = path.join(dir, 'judge.json')
+  const a = harness({ vms: [claude('x')], stateFile })
+  await a.judge.runNow()
+  a.cleanup()
+  // The new colour starts 30 minutes later; a slot died 10 minutes before that.
+  const b = harness({ vms: [dead('y', 'oauth_revoked', new Date(T0 + 20 * MIN).toISOString())], stateFile })
+  t.after(b.cleanup)
+  b.advance(30 * MIN)
+  await b.judge.runNow()
+  assert.equal(b.vm('y').lifecycle.state, 'quarantined')
+  assert.equal(b.vm('y').lifecycle.migrated, undefined, 'not migrated: the judge was already running then')
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).first_run_at, new Date(T0).toISOString())
+})
+
+test('a tick that loses leadership midway stops and writes nothing', async (t) => {
+  let leader = true
+  const h = harness({
+    vms: [dead('a'), dead('b')],
+    extra: { isLeader: () => leader },
+    refresh: () => ({ ok: false, code: 'timeout' }),
+  })
+  t.after(h.cleanup)
+  const patched = []
+  const orig = h.store.get.bind(h.store)
+  h.store.get = (id) => {
+    if (id === 'a') leader = false
+    patched.push(id)
+    return orig(id)
+  }
+  await h.judge.runNow()
+  assert.equal(h.vm('b').lifecycle, undefined, 'b was not judged after the handover')
+})
+
+test('「开着但用不了」: a switched-on slot the scheduler cannot use is listed with how long', async (t) => {
+  const h = harness({
+    vms: [claude('a'), claude('b')],
+    live: { a: { availability_state: 'unavailable', unavailable_reasons: ['credential_unavailable'] } },
+  })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  h.advance(3 * HOUR)
+  const tick = await h.judge.runNow()
+  assert.equal(tick.classes.unavailable, 1)
+  assert.equal(tick.classes.healthy, 1)
+  assert.equal(h.judge.unavailableSince().a, T0)
+  assert.equal(h.vm('a').lifecycle, undefined, 'listed only, nothing changed')
+  assert.deepEqual(slotAvailability({ id: 'x', schedule_hold: { reason: 'proxy_down' } }).reasons, ['proxy_down'])
+  // Switched off by the operator is not 「开着但用不了」.
+  const off = classifySlot(claude('c', { schedule_off: true }), {
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['disabled'] },
+    now: T0,
+  })
+  assert.equal(off.class, 'healthy')
 })

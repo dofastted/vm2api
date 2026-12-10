@@ -1711,6 +1711,7 @@ export function markVmRefreshError(
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  const prevDetail = vm.claude?.refresh_error_detail || null
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
   const isFatal = classifyCredentialRefresh(result) === 'fatal'
@@ -1722,6 +1723,8 @@ export function markVmRefreshError(
   // Every failure keeps what upstream said (status, its code, its words), not only our class of it: the
   // lifecycle judge and the panel read it, and `exclusive` says the refresh was this run's only guarded send.
   vm.claude.refresh_error_detail = {
+    // Failing since: kept across failures until a refresh works (persistOauthToVm drops the detail).
+    since: prevDetail?.since || prevDetail?.at || new Date().toISOString(),
     status: Number(result?.status) || null,
     code: String(result?.error?.code || result?.error_code || '').slice(0, 64) || null,
     message: detailMsg,
