@@ -231,6 +231,33 @@ export async function pushCustomKvmSlotCredentials(vm, slotDir, deps = {}) {
   return { pushed: true, synced: synced.synced || ['credentials'] }
 }
 
+/**
+ * Credential projection for a custom-erofs KVM slot on a cluster node. The node
+ * copy (SFTP) feeds the slot container and the official CLI link, but crag-v2 in
+ * the guest only reads what kin-slot-agent wrote; without the agent push a
+ * refresh leaves the guest on the old access token (upstream 401 "has been
+ * revoked") or, after an import, on none ("is not configured").
+ */
+export async function pushRemoteCustomKvmSlotCredentials(vm, slotDir, deps = {}) {
+  const pushNode = deps.pushNodeCredentials || pushSlotCredentials
+  const node = await pushNode(vm, slotDir)
+  if (node && node.pushed === false) return node
+  let client = deps.client
+  if (!client) {
+    const { createRemoteKvmSlotAgentClient } = await import('./remote-kvm-agent.mjs')
+    client = createRemoteKvmSlotAgentClient(vm)
+  }
+  const nodeId = vmNodeId(vm)
+  const guest = await pushCustomKvmSlotCredentials(vm, slotDir, {
+    ...deps,
+    client,
+    isRunning:
+      deps.isRunning ||
+      ((targetVm) => isLocalSlotContainerRunning(targetVm, { dockerApi: () => clusterManager().docker(nodeId) })),
+  })
+  return { ...guest, node: node?.pushed === true }
+}
+
 const LOCAL_HOST = Object.freeze({
   kind: 'local',
   nodeId: null,
@@ -641,7 +668,10 @@ export function slotHost(vm) {
                 onImport: (targetVm, slotDir) => pushCustomKvmSlotCredentials(targetVm || vm, slotDir),
                 afterRefresh: noop,
               }
-            : {}),
+            : {
+                syncCredentials: (targetVm, slotDir) => pushRemoteCustomKvmSlotCredentials(targetVm || vm, slotDir),
+                onImport: (targetVm, slotDir) => pushRemoteCustomKvmSlotCredentials(targetVm || vm, slotDir),
+              }),
         }
       : {}),
     ownsSocketFiles: false,
