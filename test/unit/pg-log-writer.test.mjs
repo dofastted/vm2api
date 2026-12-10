@@ -89,7 +89,7 @@ function parsePgTableColumnTypes(tableName) {
     '006_log_error_details_and_hop_correlation.sql',
     '007_usage_logs_advisor_billing.sql',
     '022_usage_logs_scheduler_session.sql',
-    '031_usage_logs_actual_reasoning_effort.sql',
+    '033_usage_logs_actual_reasoning_effort.sql',
   ]
   for (const f of files) {
     const sql = fs.readFileSync(path.join(PG_MIGRATIONS_DIR, f), 'utf8')
