@@ -867,8 +867,16 @@ test('I2-1: embedded Rust gateway skips direct Node PG writes in unrestNode and 
   })
 
   let pgQueries = 0
+  let penaltySelects = 0
   const fakePgPool = {
-    async query() {
+    async query(sql) {
+      if (/^\s*SELECT\b[\s\S]*scheduler_node_penalties/i.test(String(sql))) {
+        penaltySelects += 1
+        return {
+          rowCount: 1,
+          rows: [{ node_type: 'claude_vm', node_id: 'vm-1', cooldown_until_ms: Date.now() + 60_000 }],
+        }
+      }
       pgQueries += 1
       return { rowCount: 1, rows: [] }
     },
@@ -905,9 +913,17 @@ test('I2-1: embedded Rust gateway skips direct Node PG writes in unrestNode and 
 
   // 1. Embedded mode: Rust owns persistence drain, so Node must NOT dual-write PG.
   process.env.KIN_GATEWAY_EMBEDDED = '1'
+  // Prime the Node-side active-penalties cache: a second read inside the TTL is served from it.
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  assert.equal(penaltySelects, 1, 'a second read inside the TTL must come from the cache')
   const unrestEmbedded = await runtime.unrestNode('claude_vm:vm-1')
   assert.equal(unrestEmbedded.unrested, true)
   assert.equal(unrestEmbedded.db_cleared, 0)
+  // Embedded mode skips the PG delete branch, which used to be the only place the cache was dropped:
+  // the cache must still be gone, so the next read goes back to the database.
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  assert.equal(penaltySelects, 2, 'unrestNode must drop the Node-side penalties cache in embedded mode too')
   const delEmbedded = await runtime.deleteSticky({ pool_id: 'pool_a', session_id: 'sess-1' })
   assert.equal(delEmbedded.deleted, 1)
   assert.equal(delEmbedded.db_deleted, 0)

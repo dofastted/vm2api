@@ -999,4 +999,122 @@ mod tests {
         let _ = standby_coord.unlock_bootstrap_fd();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// The promoted standby must pick up what the outgoing leader flushed to PostgreSQL. Uses a live PG when
+    /// `VM2API_TEST_PG_URL` / `TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
+    /// skipped like the PG-backed tests in `wiring.rs`.
+    #[tokio::test]
+    async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
+        use compact_str::CompactString;
+        use gateway_store::{StoreDatabase, build_pg_pool};
+        use scheduler_proto::{ModelFamily, StickyQuery, StickyScopeKind};
+
+        let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
+            .ok()
+            .or_else(|| std::env::var("TEST_PG_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let schema = format!(
+            "t_handover_hydrate_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = build_pg_pool(&base_pg, 2).expect("admin pg pool");
+        let client = admin.get().await.expect("connect admin pg");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // The columns of `scheduler_sticky_bindings` (migration 008): one live Session binding.
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{schema}\";
+                 SET search_path TO \"{schema}\";
+                 CREATE TABLE scheduler_sticky_bindings (
+                   scope_kind TEXT NOT NULL, pool_id TEXT NOT NULL, model_family TEXT NOT NULL,
+                   identity_id TEXT NOT NULL, node_type TEXT NOT NULL, node_id TEXT NOT NULL,
+                   machine_id TEXT, stood_in INTEGER NOT NULL DEFAULT 0, bound_at_ms BIGINT NOT NULL,
+                   last_seen_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL,
+                   hits BIGINT NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 1,
+                   PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
+                 );
+                 INSERT INTO scheduler_sticky_bindings
+                   (scope_kind, pool_id, model_family, identity_id, node_type, node_id,
+                    bound_at_ms, last_seen_ms, expires_at_ms, hits, generation)
+                 VALUES ('session', 'pool_h', 'claude', 'sess-from-pg', 'claude_vm', 'vm-h1',
+                    {now_ms}, {now_ms}, {}, 1, 1);",
+                now_ms + 3_600_000
+            ))
+            .await
+            .expect("seed sticky binding in an isolated schema");
+        drop(client);
+
+        let sep = if base_pg.contains('?') { '&' } else { '?' };
+        let url = format!("{base_pg}{sep}options=-csearch_path%3D{schema}");
+        let pool = build_pg_pool(&url, 2).expect("isolated pg pool");
+        let store = Arc::new(SchedulerPersistenceStore::new(StoreDatabase::Postgres(
+            pool,
+        )));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-hydrate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_role(Role::Standby);
+        let session_bindings = |e: &SchedulerEngine| {
+            e.query_sticky(&StickyQuery {
+                scope_kind: Some(StickyScopeKind::Session),
+                model_family: Some(ModelFamily::Claude),
+                ..Default::default()
+            })
+            .bindings
+            .iter()
+            .map(|b| b.identity_id.clone())
+            .collect::<Vec<CompactString>>()
+        };
+        // The standby starts without the leader's binding...
+        assert!(session_bindings(&engine).is_empty());
+        assert_eq!(engine.role(), Role::Standby);
+
+        // ...and holds it once promoted, because the promotion re-reads PostgreSQL after taking the flock.
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
+        assert!(
+            coord
+                .handle_sigusr2_with_persistence(None, Some(&engine), Some(&store))
+                .await
+        );
+        assert_eq!(engine.role(), Role::Leader);
+        assert_eq!(
+            session_bindings(&engine),
+            vec![CompactString::const_new("sess-from-pg")],
+            "promotion must hydrate the bindings the outgoing leader flushed"
+        );
+
+        let _ = coord.unlock_bootstrap_fd();
+        let _ = std::fs::remove_dir_all(&tmp);
+        drop(store);
+        if let Ok(admin) = build_pg_pool(&base_pg, 2) {
+            if let Ok(c) = admin.get().await {
+                let _ = c
+                    .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                    .await;
+            }
+        }
+    }
 }
