@@ -1,0 +1,220 @@
+{
+ "schema": 1,
+ "doc": "Business surface registry for the Node-to-Rust migration. Each surface binds its route groups, PostgreSQL tables (from contracts/data-ownership.json), Node source paths, target Rust crates, web panel features, and lifecycle state (node -> porting -> rust-canary -> rust -> retired). scripts/ci/check-surfaces.mjs verifies completeness against routes.json and data-ownership.json, and enforces the freeze rule when a surface enters porting or later.",
+ "states": ["node", "porting", "rust-canary", "rust", "retired"],
+ "surfaces": [
+  {
+   "id": "I1-inference",
+   "phase": 1,
+   "title": "Inference dataplane (Anthropic, OpenAI Chat/Responses, Gemini, Google AI Plan)",
+   "state": "node",
+   "route_groups": ["inference"],
+   "tables": [
+    "request_attempts",
+    "request_log_debug",
+    "sticky_sessions",
+    "thinking_signature_owners",
+    "usage_logs"
+   ],
+   "node_paths": [
+    "src/lib/protocol/",
+    "src/lib/identity/",
+    "src/lib/redaction/"
+   ],
+   "rust_crates": [
+    "gateway-ir",
+    "gateway-proto",
+    "gateway-sanitize",
+    "gateway-platform",
+    "gateway-risk",
+    "gateway-upstream",
+    "gateway-bin"
+   ],
+   "web_features": []
+  },
+  {
+   "id": "I2-scheduler-controller",
+   "phase": 1,
+   "title": "Scheduler controller (ConfigSnapshot compilation, telemetry loop, persistence drain)",
+   "state": "node",
+   "route_groups": [],
+   "tables": [
+    "scheduler_node_penalties",
+    "scheduler_outbox",
+    "scheduler_pool_members",
+    "scheduler_pools",
+    "scheduler_sticky_bindings",
+    "vm_daily_session_creations",
+    "vm_daily_session_reservations"
+   ],
+   "node_paths": [
+    "src/lib/scheduler/",
+    "src/lib/pool/"
+   ],
+   "rust_crates": [
+    "scheduler-proto",
+    "scheduler-core",
+    "scheduler-daemon",
+    "gateway-store",
+    "gateway-bin"
+   ],
+   "web_features": ["pools"]
+  },
+  {
+   "id": "S1-panel-core",
+   "phase": 2,
+   "title": "Panel core (auth, sessions, 2FA, onboarding, health, static web/dist)",
+   "state": "node",
+   "route_groups": ["panel", "other"],
+   "tables": ["panel_sessions", "users"],
+   "node_paths": ["src/lib/http/"],
+   "rust_crates": ["cp-common", "cp-core"],
+   "web_features": ["auth", "welcome", "overview", "account"]
+  },
+  {
+   "id": "S2-config",
+   "phase": 2,
+   "title": "Configuration (settings, routing, model-policy, intercept/distill rules, persona)",
+   "state": "node",
+   "route_groups": ["panel"],
+   "tables": ["settings"],
+   "node_paths": ["src/lib/core/"],
+   "rust_crates": ["cp-config"],
+   "web_features": ["settings", "specs", "models", "anthropic"]
+  },
+  {
+   "id": "S3-logs-stats",
+   "phase": 2,
+   "title": "Logs, usage statistics, dashboard rollups, evidence, JEV and refusal risk",
+   "state": "node",
+   "route_groups": ["panel"],
+   "tables": [
+    "account_lifetime_usage_archive",
+    "evidence_files",
+    "jev_usage_events",
+    "jev_usage_totals",
+    "refusal_device_blocks",
+    "refusal_evidence_logs",
+    "refusal_guards",
+    "refusal_session_blocks",
+    "risk_device_aliases",
+    "usage_dashboard_aggregation_watermark",
+    "usage_dashboard_daily",
+    "usage_dashboard_daily_users",
+    "usage_dashboard_hourly",
+    "usage_dashboard_hourly_accounts",
+    "usage_dashboard_hourly_models",
+    "usage_dashboard_hourly_users"
+   ],
+   "node_paths": ["src/lib/stats/"],
+   "rust_crates": ["cp-logs", "gateway-store"],
+   "web_features": ["logs", "statistics", "errors", "risk"]
+  },
+  {
+   "id": "S4-access-integration",
+   "phase": 2,
+   "title": "Access control and external integration API (users, api-keys, groups, /api/integration/v1)",
+   "state": "node",
+   "route_groups": ["integration", "panel"],
+   "tables": [
+    "api_key_pool_bindings",
+    "api_keys",
+    "auth_cache_invalidation_outbox",
+    "groups",
+    "users"
+   ],
+   "node_paths": ["src/lib/cache/"],
+   "rust_crates": ["cp-access", "gateway-store"],
+   "web_features": ["users", "keys"]
+  },
+  {
+   "id": "S5-accounts-egress",
+   "phase": 2,
+   "title": "Accounts, proxies, and API endpoints",
+   "state": "node",
+   "route_groups": ["panel"],
+   "tables": [
+    "account_allocations",
+    "account_runtime",
+    "accounts",
+    "api_endpoint_keys",
+    "api_endpoint_models",
+    "api_endpoints",
+    "proxies"
+   ],
+   "node_paths": ["src/lib/transport/"],
+   "rust_crates": ["cp-accounts"],
+   "web_features": ["proxies", "api-endpoints"]
+  },
+  {
+   "id": "S6-ops",
+   "phase": 2,
+   "title": "Operations (backups, notify, update/changelog, database, wrap-cli)",
+   "state": "node",
+   "route_groups": ["panel"],
+   "tables": [
+    "backup_records",
+    "notify_deliveries",
+    "notify_incident_state"
+   ],
+   "node_paths": ["src/lib/admin/", "src/lib/db/"],
+   "rust_crates": ["cp-ops"],
+   "web_features": ["database", "system", "wrap"]
+  },
+  {
+   "id": "S7-oauth-credentials",
+   "phase": 2,
+   "title": "OAuth login flows, setup-token, and credential lifecycles",
+   "state": "node",
+   "route_groups": ["oauth"],
+   "tables": [
+    "codex_slot_runtime",
+    "credential_lifecycle_events",
+    "credential_lifecycles"
+   ],
+   "node_paths": ["src/lib/oauth/"],
+   "rust_crates": ["cp-oauth"],
+   "web_features": ["import", "lifecycles"]
+  },
+  {
+   "id": "S8-gemini-host",
+   "phase": 2,
+   "title": "Gemini host management, environments, and subscriptions",
+   "state": "node",
+   "route_groups": ["gemini_host"],
+   "tables": ["gemini_environment_owners"],
+   "node_paths": ["src/lib/gemini/"],
+   "rust_crates": ["cp-gemini", "gateway-bin"],
+   "web_features": []
+  },
+  {
+   "id": "S9-billing-shop",
+   "phase": 2,
+   "title": "Billing, pricing overrides, artifacts, and CRAG shop/subscriptions",
+   "state": "node",
+   "route_groups": ["billing_shop"],
+   "tables": ["crag_shop_orders", "redeem_codes"],
+   "node_paths": [],
+   "rust_crates": ["cp-billing"],
+   "web_features": ["billing"]
+  },
+  {
+   "id": "S10-vm-cluster",
+   "phase": 2,
+   "title": "VM slots, cluster orchestration, AFO, kernels, and desktop/shell WebSockets",
+   "state": "node",
+   "route_groups": ["vm_cluster"],
+   "tables": [
+    "cluster_node_direct_links",
+    "cluster_nodes",
+    "slot_identities",
+    "vm_pool_members",
+    "vm_pools",
+    "vms"
+   ],
+   "node_paths": ["src/lib/vm/", "src/lib/cluster/", "src/lib/afo/"],
+   "rust_crates": ["cp-vm", "cp-cluster"],
+   "web_features": ["vm", "fleet", "cluster", "afo"]
+  }
+ ]
+}
