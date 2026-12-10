@@ -17,7 +17,8 @@ use gateway_store::{
 };
 use gateway_upstream::{
     AgentSessionClient, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
-    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, PriceCatalog,
+    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient,
+    GoogleAiPlanStore, PriceCatalog,
 };
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::router::CacheInvalidationSink;
@@ -762,26 +763,48 @@ impl WiredGatewayRuntime {
             )
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
+        let google_ai_plan_store = match GoogleAiPlanStore::new(
+            cfg.data_dir.clone(),
+            Some(Arc::clone(&store.scheduler_store)),
+        ) {
+            Ok(s) => {
+                s.set_fleet_store(store.runtime_view.clone());
+                if let Err(e) = s.hydrate_from_storage().await {
+                    warn!(error = %e, "initial GoogleAiPlanStore hydration degraded");
+                }
+                s.sync_standalone_envs_to_scheduler(&engine);
+                Some(s)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to initialize GoogleAiPlanStore");
+                None
+            }
+        };
+        let google_ai_plan_client = google_ai_plan_store
+            .as_ref()
+            .map(|s| GoogleAiPlanClient::new(Arc::clone(s), store.runtime_view.clone()));
         let agent_sessions = Arc::new(
             AgentSessionClient::new(Arc::clone(&crag_client))
                 .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let failover = Arc::new(
-            FailoverRunner::new(
-                Arc::clone(&engine),
-                store.auth.clone(),
-                store.runtime_view.clone(),
-                store.logs.clone(),
-                Arc::clone(&pre_dispatch),
-                Arc::clone(&crag_client),
-                api_direct_client,
-            )
-            .with_codex_client(codex_client)
-            .with_gemini_client(gemini_client)
-            .with_spec_registry(Arc::clone(&spec_registry))
-            .with_price_catalog(Arc::clone(&price_catalog))
-            .with_observability(store.observability.clone()),
-        );
+        let mut failover_builder = FailoverRunner::new(
+            Arc::clone(&engine),
+            store.auth.clone(),
+            store.runtime_view.clone(),
+            store.logs.clone(),
+            Arc::clone(&pre_dispatch),
+            Arc::clone(&crag_client),
+            api_direct_client,
+        )
+        .with_codex_client(codex_client)
+        .with_gemini_client(gemini_client)
+        .with_spec_registry(Arc::clone(&spec_registry))
+        .with_price_catalog(Arc::clone(&price_catalog))
+        .with_observability(store.observability.clone());
+        if let Some(ref gap_cli) = google_ai_plan_client {
+            failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
+        }
+        let failover = Arc::new(failover_builder);
         let spec_reload = SpecReloadCoordinator::new(
             Arc::clone(&spec_registry),
             Some(store.runtime_view.clone()),
@@ -887,6 +910,7 @@ impl WiredGatewayRuntime {
             let dialer = Arc::clone(&direct_dialer);
             let fleet = Arc::clone(&store.runtime_view);
             let eng = Arc::clone(&engine);
+            let gap_store_sync = google_ai_plan_store.clone();
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval_at(
@@ -911,6 +935,10 @@ impl WiredGatewayRuntime {
                             if !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
+                            if let Some(ref gs) = gap_store_sync {
+                                let _ = gs.refresh_slot_prefs_from_storage().await;
+                                gs.sync_standalone_envs_to_scheduler(&eng);
+                            }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }
                         _ = ticker.tick() => {
@@ -922,6 +950,10 @@ impl WiredGatewayRuntime {
                             let _ = fleet.refresh_afo_runtime_from_db().await;
                             if !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
+                            }
+                            if let Some(ref gs) = gap_store_sync {
+                                let _ = gs.refresh_slot_prefs_from_storage().await;
+                                gs.sync_standalone_envs_to_scheduler(&eng);
                             }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }

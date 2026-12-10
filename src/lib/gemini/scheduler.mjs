@@ -4518,9 +4518,12 @@ export function createGeminiScheduler({
     const rt = resolveSchedulerRuntime()
     if (!rt?.unrestNode) return
     const nodeKey = formatNodeKey('gemini_env', envId)
+    const isAuthDeadLocked =
+      node.schedulable === false && (unschedReason === 'auth_dead' || unavailReasons.includes('auth_dead'))
     if (hasProtectedModelCooldown) {
-      // Preserve active family/group 429 & `quota_exhausted` cooldowns; only lift non-quota node/model faults.
-      if ((nodeCooldownActive || Number(node.sink_seq) > 0) && !isProtectedNodeCooldown) {
+      // Preserve active family/group 429 & `quota_exhausted` cooldowns; only lift non-quota node/model faults
+      // or a stale dataplane `auth_dead` lock after a healthy metadata check.
+      if (isAuthDeadLocked || ((nodeCooldownActive || Number(node.sink_seq) > 0) && !isProtectedNodeCooldown)) {
         await rt.unrestNode(nodeKey, { modelScope: '*', clearDbPenalties: true })
       }
       for (const entry of activeModelCooldowns) {
@@ -4533,6 +4536,7 @@ export function createGeminiScheduler({
     }
     if (
       node.availability_state === 'available' &&
+      !isAuthDeadLocked &&
       !nodeCooldownActive &&
       !(Number(node.sink_seq) > 0) &&
       activeModelCooldowns.length === 0

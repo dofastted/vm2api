@@ -393,7 +393,11 @@ pub(crate) fn is_node_state_hard_unavailable(
     node_cfg: Option<&BackendNodeConfig>,
     now_ms: u64,
 ) -> bool {
-    if st.permanent_unschedulable || !st.schedulable || !st.proxy_ready || !st.crag_license_ok {
+    if st.permanent_unschedulable
+        || !st.effective_schedulable()
+        || !st.proxy_ready
+        || !st.effective_crag_license_ok()
+    {
         return true;
     }
     if st.node_cooldown_until_ms > now_ms
@@ -974,7 +978,7 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("permanent_ban");
             return (cls, metrics);
         }
-        if !st.schedulable && !is_timed_all_api_keys_cooling(st) {
+        if !st.effective_schedulable() && !is_timed_all_api_keys_cooling(st) {
             cls.push_unavailable(classify_unschedulable_reason(
                 st.unschedulable_reason.as_deref(),
             ));
@@ -995,7 +999,7 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("proxy_not_ready");
             return (cls, metrics);
         }
-        if !st.crag_license_ok {
+        if !st.effective_crag_license_ok() {
             cls.push_unavailable(UnavailableReason::LicenseInvalid);
             cls.exclude_reason = Some(ExcludeReason::LicenseInvalid);
             cls.exclude_detail = Some("crag_license_ok=false".to_owned());

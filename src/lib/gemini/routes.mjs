@@ -3404,6 +3404,34 @@ export function createGeminiPanelHandler({
     const finishRun = () => {
       clearTimeout(timeoutTimer)
       run.deadline = now() + PANEL_TEST_RUN_TTL_MS
+      if (!run.cancelled && run.state === 'completed') {
+        void (async () => {
+          let stateChanged = false
+          try {
+            const clearedRes = await callHost('clear-eligibility', { id: envId, verified: true }).catch(() => null)
+            if (clearedRes?.cleared) stateChanged = true
+          } catch {}
+          try {
+            const prevUnsched = slotPrefs.resolved(envId)?.unschedulable ?? null
+            if (prevUnsched && AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS.has(prevUnsched.reason)) {
+              cancelPendingGeminiAutoStop(envId, {
+                actor: 'system',
+                reason: 'test_chat_recovered',
+                clear: true,
+              })
+              slotPrefs.clearUnschedulable(envId)
+              stateChanged = true
+            }
+          } catch {}
+          try {
+            await geminiScheduler?.clearRestriction?.(envId)
+          } catch {}
+          if (stateChanged) {
+            geminiScheduler?.invalidateCatalogCache?.()
+            await triggerSchedulerSync('gemini_test_chat_recovered').catch(() => {})
+          }
+        })()
+      }
     }
 
     void executeGeminiLoopbackRun({
@@ -5934,6 +5962,9 @@ export function createGeminiPanelHandler({
           clear: true,
         })
         slotPrefs.clearUnschedulable(id)
+        try {
+          await callHost('clear-eligibility', { id, verified: false })
+        } catch {}
         await geminiScheduler?.clearRestriction?.(id)
         try {
           const slotId = canonicalSlotId(id, 'gemini')
@@ -6236,6 +6267,9 @@ export function createGeminiPanelHandler({
           } catch {}
         }
         slotPrefs.clearUnschedulable(id)
+        try {
+          await callHost('clear-eligibility', { id, verified: false })
+        } catch {}
         await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_proxy')

@@ -7,6 +7,7 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;
 pub mod media_materialize;
@@ -24,6 +25,7 @@ pub use craggemini_client::*;
 pub use debug_log::*;
 pub use error::*;
 pub use failover::*;
+pub use google_ai_plan::*;
 pub use lease_guard::*;
 pub use log_fields::*;
 pub use media_materialize::*;
@@ -4298,6 +4300,18 @@ mod tests {
             controller_epoch: CompactString::const_new("ep-w3"),
             role: Role::Leader,
             config_version: Some(1),
+            config_snapshot: snap.clone(),
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let default_engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        default_engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-w3-default-off"),
+            role: Role::Leader,
+            config_version: Some(1),
             config_snapshot: snap,
             active_sticky_bindings: vec![],
             active_penalties: vec![],
@@ -4346,8 +4360,82 @@ mod tests {
         fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-        let risk_store = Arc::new(MemRiskStore {
+        // 0) Default snapshot (`refusal_gemini_429_block_enabled` absent -> false):
+        //    Google 429 must NOT trigger 400 stop-loss or persist any 10m session ban!
+        let default_risk_store = Arc::new(MemRiskStore {
             snap: Arc::new(RefusalPolicySnapshot::default()),
+            persisted_session_bans: Mutex::new(Vec::new()),
+        });
+        let default_pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
+            Arc::clone(&default_risk_store) as Arc<dyn RiskDataStore>,
+        ));
+        let default_runner = FailoverRunner::new(
+            Arc::clone(&default_engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+            default_pre_gate,
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let default_out = default_runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_default_off"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"default off probe"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("key_w3_default_off"),
+                    rate_multiplier: 1.0,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
+                    tier_policy: Some(serde_json::json!({ "group_id": 9 })),
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(default_resp) = default_out else {
+            panic!(
+                "expected Immediate 429 passthrough when gemini_429_block_enabled is default off"
+            );
+        };
+        assert_eq!(default_resp.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !String::from_utf8_lossy(&default_resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
+            "default-off must NOT emit 10m refusal_guard copy"
+        );
+        assert!(
+            default_risk_store
+                .persisted_session_bans
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "default-off must NOT persist any 10m Gemini 429 session ban"
+        );
+        // Reset hit counters for the opt-in test below.
+        genv_a_hits.store(0, Ordering::SeqCst);
+        genv_b_hits.store(0, Ordering::SeqCst);
+
+        let mut opt_in_snap = RefusalPolicySnapshot::default();
+        opt_in_snap.settings.insert(
+            "refusal_gemini_429_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        let risk_store = Arc::new(MemRiskStore {
+            snap: Arc::new(opt_in_snap),
             persisted_session_bans: Mutex::new(Vec::new()),
         });
         let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
@@ -5575,8 +5663,13 @@ mod tests {
                 );
             }
             let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let mut opt_in_snap = RefusalPolicySnapshot::default();
+            opt_in_snap.settings.insert(
+                "refusal_gemini_429_block_enabled".to_owned(),
+                serde_json::json!(true),
+            );
             let risk_store = Arc::new(MemRiskStore {
-                snap: Arc::new(RefusalPolicySnapshot::default()),
+                snap: Arc::new(opt_in_snap),
                 bans: Mutex::new(Vec::new()),
             });
             let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(

@@ -135,6 +135,12 @@ pub trait AuthStore: Send + Sync {
 
 pub trait FleetSnapshotStore: Send + Sync {
     fn routing(&self) -> Arc<RoutingSnapshot>;
+    /// Authoritative path to the live `routing.json` watched by this store (SSOT).
+    fn routing_file_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Immediate forced reload of `routing.json` after local control-plane writes.
+    fn reload_routing_now(&self) {}
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
     fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
     fn list_gemini_envs(&self) -> Vec<Arc<VmRuntimeRecord>> {

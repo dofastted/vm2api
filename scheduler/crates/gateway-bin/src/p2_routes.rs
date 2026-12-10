@@ -1401,6 +1401,12 @@ fn default_gemini_seed_models() -> Vec<Value> {
             &["low", "medium", "high"],
         ),
         (
+            "gemini-3.5-flash-lite",
+            "Gemini 3.5 Flash-Lite",
+            true,
+            &["minimal", "low", "medium", "high"],
+        ),
+        (
             "gemini-3.8-flash",
             "Gemini 3.8 Flash",
             true,
