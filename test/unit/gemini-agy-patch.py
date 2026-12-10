@@ -334,6 +334,55 @@ class AgyCliPatchTests(unittest.TestCase):
                 host._agy_inspect_cache = None
                 self.assertEqual(host.installed_agy_sha256(), newer_sha)
 
+    def test_agy_1527_manifest_upgrade_and_4b_eligibility_patch(self):
+        import tarfile
+
+        agy_1527_raw = build_elf64(0x3E, b"\x90" * 32 + sample_x64_unpatched_seq() + b"\xc3")
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="antigravity")
+            info.size = len(agy_1527_raw)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(agy_1527_raw))
+        archive_bytes = tar_buf.getvalue()
+        archive_sha512 = hashlib.sha512(archive_bytes).hexdigest()
+        archive_url = (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+            "1.5.27-6126849739325440/linux-x64/cli_linux_x64.tar.gz"
+        )
+        manifest_bytes = json.dumps(
+            {
+                "version": "1.5.27",
+                "url": archive_url,
+                "sha512": archive_sha512,
+            }
+        ).encode("utf-8")
+        opener = _FakeOpener(
+            {
+                fetcher.AGY_MANIFEST_URL: manifest_bytes,
+                archive_url: archive_bytes,
+            }
+        )
+        resolved = fetcher.resolve_latest_agy_manifest(opener)
+        self.assertEqual(resolved["version"], "1.5.27")
+        self.assertEqual(resolved["sha512"], archive_sha512)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_agy = Path(tmp) / "agy"
+            with patch.object(fetcher, "detect_agy_version", return_value="1.5.27"):
+                ver, updated = fetcher.upgrade_agy_in_place(dest_agy, opener=opener)
+                self.assertEqual(ver, "1.5.27")
+                self.assertTrue(updated)
+                status = patcher.inspect_agy_patch(dest_agy)
+                self.assertEqual(status["state"], "patched")
+                self.assertEqual(status["arch"], "x64")
+                self.assertEqual(status["offset"], 0x1000 + 32 + 9)
+
+                # Idempotent when already at 1.5.27 and patched
+                ver2, updated2 = fetcher.upgrade_agy_in_place(dest_agy, opener=opener)
+                self.assertEqual(ver2, "1.5.27")
+                self.assertFalse(updated2)
+
 
 if __name__ == "__main__":
     unittest.main()

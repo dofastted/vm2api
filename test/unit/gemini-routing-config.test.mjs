@@ -1695,3 +1695,29 @@ test('gemini_slot_prefs preserves Rust-owned transport_mode across unrelated Nod
   assert.equal(store['gem-transport-bad']?.transport_mode, undefined)
   assert.equal(store['gem-transport-bad']?.weight, 15)
 })
+
+test('gemini routing-config validates, merges, and normalizes default_google_search', () => {
+  assert.equal(DEFAULT_GEMINI_ROUTING.default_google_search, true)
+  assert.equal(normalizeGeminiRouting({}).default_google_search, true)
+  assert.equal(normalizeGeminiRouting({ default_google_search: false }).default_google_search, false)
+  assert.equal(normalizeGeminiRouting({ default_google_search: true }).default_google_search, true)
+  assert.equal(normalizeGeminiRouting({ default_google_search: 'no' }).default_google_search, true)
+
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { default_google_search: true } }))
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { default_google_search: false } }))
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { default_google_search: 'false' } }), {
+    code: 'invalid_gemini_routing',
+  })
+
+  const disabled = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { default_google_search: false })
+  assert.equal(disabled.default_google_search, false)
+  assert.equal(disabled.official_passthrough, true)
+
+  // Unrelated patch must preserve explicit default_google_search=false
+  const afterPoolPatch = mergeGeminiRouting(disabled, { pool: { strategy: 'fill' } })
+  assert.equal(afterPoolPatch.default_google_search, false)
+  assert.equal(afterPoolPatch.pool.strategy, 'fill')
+
+  const reEnabled = mergeGeminiRouting(afterPoolPatch, { default_google_search: true })
+  assert.equal(reEnabled.default_google_search, true)
+})

@@ -525,7 +525,7 @@ export function multiplierBadgeClass(multiplier: number): string {
 const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
 const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
 const GEMINI_TIER_SUFFIX_RE =
-  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+  /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$/i
 
 function normalizeGeminiTierToken(raw: string): string | null {
   const s = raw
@@ -540,7 +540,13 @@ function normalizeGeminiTierToken(raw: string): string | null {
   if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive')
     return 'medium'
   if (s === 'high') return 'high'
-  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max')
+  if (
+    s === 'xhigh' ||
+    s === 'extra_high' ||
+    s === 'extra-high' ||
+    s === 'max' ||
+    s === 'ultra'
+  )
     return 'xhigh'
   if (/^\d+$/.test(s)) {
     const n = Number(s)
@@ -662,6 +668,8 @@ const THINKING_EFFORT_BADGE_STYLES: Record<string, string> = {
   xhigh:
     'border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300',
   max: 'border-red-300 bg-red-100 text-red-800 dark:border-red-700 dark:bg-red-950/40 dark:text-red-200',
+  ultra:
+    'border-purple-300 bg-purple-100 text-purple-800 dark:border-purple-700 dark:bg-purple-950/40 dark:text-purple-200',
 }
 
 const DEFAULT_EFFORT_STYLE =
@@ -672,6 +680,57 @@ export function thinkingEffortBadgeClass(effort: string): string {
     THINKING_EFFORT_BADGE_STYLES[effort.trim().toLowerCase()] ??
     DEFAULT_EFFORT_STYLE
   )
+}
+
+export type ThinkingEffortDisplayInfo = {
+  /** 客户端传入（或默认补齐）的思考强度。 */
+  requested: string
+  /** 实际发往槽位/上游的思考强度；未映射或未知时等于 requested。 */
+  actual: string
+  /** 展示文本：一致时为单值（如 xhigh），映射/夹紧时为「传入/实际」（如 ultra/xhigh）。 */
+  label: string
+  /** 徽标着色使用的强度等级（以实际生效强度为准）。 */
+  badgeEffort: string
+  /** 是否发生了传入强度与实际强度的映射/夹紧。 */
+  isMapped: boolean
+}
+
+function cleanEffortToken(raw: string | null | undefined): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+}
+
+/**
+ * 解析日志中的「传入强度 / 实际强度」展示语义：
+ * 1. 优先使用后端记录的 `actualReasoningEffort`；
+ * 2. 历史行缺该字段且未显式关闭思考（`none`）时，若 `actualResponseModel` 带显式
+ *    Gemini 档位后缀（如 `gemini-4-hydrogen-xhigh`、`gemini-4-carbon-high`），回退提取；
+ * 3. 二者不同时展示 `requested/actual`（如 `ultra/xhigh`、`ultra/high`），并按实际强度着色。
+ */
+export function resolveThinkingEffortDisplay(row: {
+  reasoningEffort: string | null | undefined
+  actualReasoningEffort?: string | null | undefined
+  actualResponseModel?: string | null | undefined
+}): ThinkingEffortDisplayInfo | null {
+  let requested = cleanEffortToken(row.reasoningEffort)
+  const explicitActual = cleanEffortToken(row.actualReasoningEffort)
+  if (!requested && !explicitActual) return null
+
+  let actual = explicitActual
+  if (!actual && requested && requested !== 'none' && row.actualResponseModel) {
+    const parsed = parseGeminiModelForAudit(row.actualResponseModel)
+    if (parsed?.effort) actual = parsed.effort
+  }
+  if (!actual) actual = requested
+  if (!requested) requested = actual
+
+  const isMapped = requested !== actual
+  return {
+    requested,
+    actual,
+    label: isMapped ? `${requested}/${actual}` : actual,
+    badgeEffort: actual,
+    isMapped,
+  }
 }
 
 // ---------- 供应商链 ----------

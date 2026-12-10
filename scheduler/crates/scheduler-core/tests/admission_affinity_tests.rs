@@ -50,6 +50,7 @@ fn member_cfg(key: &str, nt: NodeType, id: &str, order: i32) -> PoolMemberConfig
         member_role: MemberRole::Active,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: order,
     }
 }
@@ -5986,4 +5987,194 @@ async fn idle_first_exemption_learns_machine_id_when_a_known_session_is_seen_aga
         .unwrap();
     assert_eq!(s5_other_machine.selected_node.node_key, "claude_vm:vm2");
     release_ok(&eng, &s5_other_machine.lease_id);
+}
+
+#[tokio::test]
+async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
+    use scheduler_core::admission::{
+        classify_anthropic_model_tier, model_matches_allowlist, model_matches_pool_allowlist,
+    };
+
+    let golden = include_str!("../../../../test/fixtures/pool-model-allowlist-golden.json");
+    let extract_str = |segment: &str, key: &str| -> Option<String> {
+        let needle = format!("\"{key}\": \"");
+        let start = segment.find(&needle)? + needle.len();
+        let rest = &segment[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+
+    let mut tier_checked = 0usize;
+    let mut match_checked = 0usize;
+    for line in golden.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"tier\":") {
+            let model = extract_str(trimmed, "model").unwrap();
+            let expected = if trimmed.contains("\"tier\": \"new\"") {
+                Some("new")
+            } else if trimmed.contains("\"tier\": \"legacy\"") {
+                Some("legacy")
+            } else {
+                None
+            };
+            assert_eq!(
+                classify_anthropic_model_tier(&model),
+                expected,
+                "golden tier mismatch for {model}"
+            );
+            tier_checked += 1;
+        } else if trimmed.contains("\"allowlist\":") && trimmed.contains("\"allowed\":") {
+            let a_start = trimmed.find('[').unwrap() + 1;
+            let a_end = trimmed.find(']').unwrap();
+            let allowlist: Vec<CompactString> = trimmed[a_start..a_end]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"'))
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+                .collect();
+            let model = extract_str(trimmed, "model").unwrap();
+            let allowed = trimmed.contains("\"allowed\": true");
+            assert_eq!(
+                model_matches_pool_allowlist(&allowlist, &model),
+                allowed,
+                "golden match mismatch for allowlist={allowlist:?} model={model}"
+            );
+            match_checked += 1;
+        }
+    }
+    assert!(tier_checked >= 25 && match_checked >= 30);
+
+    // Anti-prefix regression on node model_allowlist
+    assert!(model_matches_allowlist(
+        &[CompactString::const_new("claude-sonnet-5")],
+        "claude-sonnet-5"
+    ));
+    assert!(!model_matches_allowlist(
+        &[CompactString::const_new("claude-sonnet-5")],
+        "claude-sonnet-5-5"
+    ));
+    assert!(!model_matches_allowlist(
+        &[CompactString::const_new("claude-fable-5")],
+        "claude-fable-5-2"
+    ));
+    assert!(model_matches_allowlist(
+        &[CompactString::const_new("claude-opus-5-5")],
+        "claude-opus-5.5"
+    ));
+
+    // End-to-end admission + static pin enforcement for pool.allowed_models
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool_legacy_zero"),
+                slug: CompactString::const_new("legacy-zero"),
+                name: CompactString::const_new("Legacy Zero"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: SystemPromptMode::ZeroInject,
+                allowed_models: vec![CompactString::const_new("@anthropic:legacy")],
+                members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg(
+                "claude_vm:vm1",
+                NodeType::ClaudeVm,
+                "vm1",
+                Provider::Anthropic,
+                8,
+                8,
+                8,
+            )],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // Legacy model succeeds
+    let ok_lease = eng
+        .acquire(base_req(
+            "req_leg_ok",
+            "pool_legacy_zero",
+            "claude-haiku-4-5-20251001",
+            ModelFamily::Claude,
+            "s_leg",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_lease.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &ok_lease.lease_id);
+
+    // New >=5-5 model denied
+    let denied = eng
+        .acquire(base_req(
+            "req_new_denied",
+            "pool_legacy_zero",
+            "claude-opus-5-5",
+            ModelFamily::Claude,
+            "s_new",
+            None,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(denied.code(), ErrorCode::PoolExhausted);
+
+    // Static handoff filter (`request_matches_static_node`) must also enforce pool.allowed_models
+    let static_member = member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0);
+    let static_node = node_cfg(
+        "claude_vm:vm1",
+        NodeType::ClaudeVm,
+        "vm1",
+        Provider::Anthropic,
+        8,
+        8,
+        8,
+    );
+    let static_pool = PoolConfig {
+        id: PoolId::from("pool_legacy_zero"),
+        slug: CompactString::const_new("legacy-zero"),
+        name: CompactString::const_new("Legacy Zero"),
+        provider_scope: ProviderScope::Anthropic,
+        system_prompt_mode: SystemPromptMode::ZeroInject,
+        allowed_models: vec![CompactString::const_new("@anthropic:legacy")],
+        members: vec![static_member.clone()],
+        ..Default::default()
+    };
+    let req_ok_static = base_req(
+        "req_static_ok",
+        "pool_legacy_zero",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "s_stat_ok",
+        None,
+    );
+    assert!(scheduler_core::admission::request_matches_static_node(
+        &static_pool,
+        &static_member,
+        &static_node,
+        &req_ok_static,
+    ));
+    let req_denied_static = base_req(
+        "req_static_denied",
+        "pool_legacy_zero",
+        "claude-sonnet-5-5",
+        ModelFamily::Claude,
+        "s_stat_no",
+        None,
+    );
+    assert!(!scheduler_core::admission::request_matches_static_node(
+        &static_pool,
+        &static_member,
+        &static_node,
+        &req_denied_static,
+    ));
 }

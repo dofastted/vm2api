@@ -18,10 +18,10 @@ use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
     BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, DailySessionCreationDto, DrainResponse,
-    IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig,
-    NodePenaltyDto, NodeType, PoolConfig, PoolId, PoolMemberConfig, PoolRole, Provider,
-    ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
-    StickyScopeKind, SystemPromptMode, WeightTierMode,
+    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
+    NodeCapacityConfig, NodePenaltyDto, NodeType, PoolConfig, PoolId, PoolMemberConfig, PoolRole,
+    PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto,
+    StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -924,7 +924,8 @@ impl SchedulerPersistenceStore {
                         session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                         session_overflow_policy, system_prompt_mode, system_prompt_preset,
                         system_prompt_text, client_system_policy, jev_profile,
-                        required_runtime_capabilities_json
+                        required_runtime_capabilities_json, allowed_models_json,
+                        prompt_mask_mode
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC",
                 &[],
@@ -942,7 +943,8 @@ impl SchedulerPersistenceStore {
                             session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                             session_overflow_policy, system_prompt_mode, system_prompt_preset,
                             system_prompt_text, client_system_policy, jev_profile,
-                            '[]'::text AS required_runtime_capabilities_json
+                            required_runtime_capabilities_json, allowed_models_json,
+                            'inherit'::text AS prompt_mask_mode
                      FROM scheduler_pools
                      ORDER BY sort_order ASC, id ASC",
                     &[],
@@ -951,6 +953,50 @@ impl SchedulerPersistenceStore {
             {
                 Ok(rows) => rows,
                 Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
+                Err(e2) if is_pg_undefined_column(&e2) => match client
+                    .query(
+                        "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                                pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                                intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                                queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                                session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                                session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                                system_prompt_text, client_system_policy, jev_profile,
+                                required_runtime_capabilities_json,
+                                '[]'::text AS allowed_models_json,
+                                'inherit'::text AS prompt_mask_mode
+                         FROM scheduler_pools
+                         ORDER BY sort_order ASC, id ASC",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e3) if is_pg_missing_table(&e3) => return Ok(None),
+                    Err(e3) if is_pg_undefined_column(&e3) => match client
+                        .query(
+                            "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                                    pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                                    intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                                    queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                                    session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                                    session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                                    system_prompt_text, client_system_policy, jev_profile,
+                                    '[]'::text AS required_runtime_capabilities_json,
+                                    '[]'::text AS allowed_models_json,
+                                    'inherit'::text AS prompt_mask_mode
+                             FROM scheduler_pools
+                             ORDER BY sort_order ASC, id ASC",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(e4) if is_pg_missing_table(&e4) => return Ok(None),
+                        Err(e4) => return Err(StoreError::Database(pg_err_msg(&e4))),
+                    },
+                    Err(e3) => return Err(StoreError::Database(pg_err_msg(&e3))),
+                },
                 Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
             },
             Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
@@ -959,7 +1005,8 @@ impl SchedulerPersistenceStore {
         let member_rows = match client
             .query(
                 "SELECT pool_id, node_type, node_id, enabled, member_role,
-                        weight_tier_override, sub_weight_override, member_order
+                        weight_tier_override, sub_weight_override, member_order,
+                        prompt_mask_override
                  FROM scheduler_pool_members
                  ORDER BY pool_id ASC, member_order ASC, node_type ASC, node_id ASC",
                 &[],
@@ -968,6 +1015,21 @@ impl SchedulerPersistenceStore {
         {
             Ok(rows) => rows,
             Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) if is_pg_undefined_column(&e) => match client
+                .query(
+                    "SELECT pool_id, node_type, node_id, enabled, member_role,
+                            weight_tier_override, sub_weight_override, member_order,
+                            NULL::text AS prompt_mask_override
+                     FROM scheduler_pool_members
+                     ORDER BY pool_id ASC, member_order ASC, node_type ASC, node_id ASC",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e2) if is_pg_missing_table(&e2) => Vec::new(),
+                Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+            },
             Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
         };
 
@@ -1017,6 +1079,9 @@ impl SchedulerPersistenceStore {
                 .flatten()
                 .map(|v| v.clamp(1, 1000) as u32);
             let member_order = r.try_get::<_, i32>(7).unwrap_or(0);
+            let prompt_mask_override = parse_prompt_mask_override(
+                r.try_get::<_, Option<String>>(8).ok().flatten().as_deref(),
+            );
             let node_key = CompactString::from(format!("{}:{}", nt.as_str(), node_id));
             members_by_pool
                 .entry(pool_id)
@@ -1029,6 +1094,7 @@ impl SchedulerPersistenceStore {
                     member_role,
                     weight_tier_override,
                     sub_weight_override,
+                    prompt_mask_override,
                     member_order,
                 });
         }
@@ -1105,6 +1171,7 @@ impl SchedulerPersistenceStore {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: idx as i32,
             };
             match node_type {
@@ -1171,6 +1238,7 @@ impl SchedulerPersistenceStore {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: idx as i32,
             });
         }
@@ -1225,6 +1293,9 @@ impl SchedulerPersistenceStore {
             let raw_client_policy: String = r.get(25);
             let raw_jev: String = r.get(26);
             let raw_caps: String = r.try_get(27).unwrap_or_else(|_| "[]".to_string());
+            let raw_allowed_models: String = r.try_get(28).unwrap_or_else(|_| "[]".to_string());
+            let raw_prompt_mask_mode: String =
+                r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = if main_pool == Some(MainPoolKind::Anthropic)
@@ -1282,6 +1353,11 @@ impl SchedulerPersistenceStore {
                 client_system_policy: parse_client_system_policy(&raw_client_policy),
                 jev_profile: parse_jev_profile(&raw_jev),
                 required_runtime_capabilities: parse_json_string_list(&raw_caps),
+                allowed_models: parse_json_string_list(&raw_allowed_models)
+                    .into_iter()
+                    .map(CompactString::from)
+                    .collect(),
+                prompt_mask_mode: parse_prompt_mask_mode(&raw_prompt_mask_mode),
                 members,
             });
         }
@@ -1380,9 +1456,12 @@ impl SchedulerPersistenceStore {
             }
         }
 
+        let routing_snap = fleet.routing();
+        let global_prompt_policy = resolve_global_prompt_policy_from_routing(&routing_snap.raw);
+
         Ok(Some(ConfigSnapshot {
             config_version: 0,
-            global_prompt_policy: Default::default(),
+            global_prompt_policy,
             trusted_downgrade_pool_ids,
             pools,
             nodes,
@@ -1481,11 +1560,92 @@ fn parse_system_prompt_mode(raw: &str, scope: ProviderScope) -> SystemPromptMode
     }
 }
 
+/// Mirror `resolveGlobalPromptPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
+/// PG18 snapshot hydration preserves `/system` global prompt settings (`persona_preset` >
+/// `persona_inject` > `crag_persona_preset`) instead of falling back to `Default::default()`.
+pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromptPolicy {
+    let compat = routing.get("compatibility");
+    let read_str = |key: &str| {
+        compat
+            .and_then(|c| c.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let map_token = |raw: &str| -> GlobalPromptPolicy {
+        match raw {
+            "none" | "off" | "passthrough" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Passthrough,
+                preset: CompactString::const_new(""),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "zero" | "zero_inject" => GlobalPromptPolicy {
+                mode: SystemPromptMode::ZeroInject,
+                preset: CompactString::const_new("zero"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "custom" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Custom,
+                preset: CompactString::const_new("custom"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "official" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Official,
+                preset: CompactString::const_new("official"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            _ => GlobalPromptPolicy {
+                mode: SystemPromptMode::Official,
+                preset: CompactString::const_new("official_full"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+        }
+    };
+    if let Some(raw) = read_str("persona_preset") {
+        return map_token(&raw);
+    }
+    if let Some(raw) = read_str("persona_inject") {
+        return map_token(&raw);
+    }
+    if let Some(raw) = read_str("crag_persona_preset") {
+        return map_token(&raw);
+    }
+    GlobalPromptPolicy {
+        mode: SystemPromptMode::Official,
+        preset: CompactString::const_new("official_full"),
+        text: String::new(),
+        client_system_policy: ClientSystemPolicy::PrependPool,
+    }
+}
+
 fn parse_client_system_policy(raw: &str) -> ClientSystemPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
         "append_pool" => ClientSystemPolicy::AppendPool,
         "replace_client" => ClientSystemPolicy::ReplaceClient,
         _ => ClientSystemPolicy::PrependPool,
+    }
+}
+
+fn parse_prompt_mask_mode(raw: &str) -> PromptMaskMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => PromptMaskMode::On,
+        "off" => PromptMaskMode::Off,
+        _ => PromptMaskMode::Inherit,
+    }
+}
+
+fn parse_prompt_mask_override(raw: Option<&str>) -> Option<PromptMaskMode> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(PromptMaskMode::On),
+        "off" => Some(PromptMaskMode::Off),
+        "inherit" => Some(PromptMaskMode::Inherit),
+        _ => None,
     }
 }
 

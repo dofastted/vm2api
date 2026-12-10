@@ -355,7 +355,7 @@ test('PG mode removeVmFromDb cancels pending upsert and chains DELETE behind in-
       if (/INSERT INTO vms\b/i.test(text)) {
         // A8: dead token columns must never be written in PG UNNEST
         assert.equal(/access_token|refresh_token|session_key/i.test(text), false, 'dead token cols omitted from PG SQL')
-        assert.equal(params.length, 21, 'PG UNNEST upsert must carry 21 live columns')
+        assert.equal(params.length, 22, 'PG UNNEST upsert must carry 22 live columns')
         if (holdNextUpsert) {
           holdNextUpsert = false
           await new Promise((resolve) => {

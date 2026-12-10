@@ -808,16 +808,37 @@ export function parseSlotPersonaPresetPatch(value) {
   return { ok: false, error: 'persona_preset must be official, official_full, zero, official_303, or empty' }
 }
 
+export const SLOT_PROMPT_MASK_OVERRIDES = Object.freeze(['on', 'off'])
+
+export function normalizeSlotPromptMaskOverride(value) {
+  if (value == null) return null
+  const raw = String(value).trim().toLowerCase()
+  if (raw === 'on' || raw === 'off') return raw
+  return null
+}
+
+export function parseSlotPromptMaskOverridePatch(value) {
+  if (value == null) return { ok: true, value: '' }
+  const raw = String(value).trim().toLowerCase()
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
+    return { ok: true, value: '' }
+  }
+  if (raw === 'on' || raw === 'off') return { ok: true, value: raw }
+  return { ok: false, error: 'prompt_mask_override must be on, off, inherit, or empty' }
+}
+
 export function parseSlotEnginePolicyPatch(body = {}) {
   const hasEngine = Object.prototype.hasOwnProperty.call(body, 'inference_engine')
   const hasPersona = Object.prototype.hasOwnProperty.call(body, 'persona_preset')
   const hasDataplane = Object.prototype.hasOwnProperty.call(body, 'dataplane')
   const hasCragVersion = Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version')
   const hasShmProfile = Object.prototype.hasOwnProperty.call(body, 'shm_profile')
-  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion && !hasShmProfile) {
+  const hasPromptMaskOverride = Object.prototype.hasOwnProperty.call(body, 'prompt_mask_override')
+  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion && !hasShmProfile && !hasPromptMaskOverride) {
     return {
       ok: false,
-      error: 'inference_engine, persona_preset, dataplane, crag_kernel_version or shm_profile required',
+      error:
+        'inference_engine, persona_preset, dataplane, crag_kernel_version, shm_profile or prompt_mask_override required',
     }
   }
   const patch = {}
@@ -845,6 +866,11 @@ export function parseSlotEnginePolicyPatch(body = {}) {
     const parsed = parseCragShmProfilePatch(body.shm_profile)
     if (!parsed.ok) return parsed
     patch.shm_profile = parsed.value
+  }
+  if (hasPromptMaskOverride) {
+    const parsed = parseSlotPromptMaskOverridePatch(body.prompt_mask_override)
+    if (!parsed.ok) return parsed
+    patch.prompt_mask_override = parsed.value
   }
   return { ok: true, patch }
 }

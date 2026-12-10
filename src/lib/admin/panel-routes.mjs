@@ -120,7 +120,7 @@ import {
   getCodexKernelMode,
   getSharedCodexKernelInfo,
   removeSharedCodexAccount,
-  sharedCodexKernelPaths,
+  resolveSharedCodexKernelTarget,
   stopCodexKernel,
   upsertSharedCodexAccount,
 } from '../transport/codex-kernel-supervisor.mjs'
@@ -530,6 +530,16 @@ import {
 } from '../db/repos/statistics-repo.mjs'
 
 const MISSING_TENANT_SENTINEL = '__missing_tenant_id__'
+
+function invalidateApiKeyPoolCache(apiKeyStore, rec) {
+  if (!rec) return
+  apiKeyStore?._keySnapshots?.delete?.(rec.id)
+  if (rec.key_hash) apiKeyStore?._invalidateHash?.(rec.key_hash, 'pool_binding_updated')
+  notifyDbTablesMutated(['api_keys', 'api_key_pool_bindings', 'scheduler_pools'], { skipDashboard: true })
+  const cache = getCacheRuntime()
+  cache?.entity?.invalidatePoolAccess?.(rec.id)?.catch?.(() => {})
+  cache?.dashboard?.invalidateNamespaces?.(['panel', 'filter-options'])?.catch?.(() => {})
+}
 
 function tenantOwnerIdOrSentinel(req) {
   const uid = String(req.panelUserId || '').trim()
@@ -1854,19 +1864,12 @@ export function createPanelHandler(ctx) {
       return { rust: missing }
     }
     if (isCodexVm(vm)) {
-      const mode = (ctx.codexKernelOps?.getCodexKernelMode || getCodexKernelMode)()
-      const sharedInfo = (ctx.codexKernelOps?.getSharedCodexKernelInfo || getSharedCodexKernelInfo)({
+      const { mode, sharedInfo, target } = resolveSharedCodexKernelTarget({
         projectRoot: cfg.paths.project,
+        getMode: ctx.codexKernelOps?.getCodexKernelMode,
+        getInfo: ctx.codexKernelOps?.getSharedCodexKernelInfo,
       })
-      const sharedPaths = sharedCodexKernelPaths({ projectRoot: cfg.paths.project })
-      const sharedSocket =
-        sharedInfo?.socketPath || (fs.existsSync(sharedPaths.socketPath) ? sharedPaths.socketPath : null)
-      if (mode === 'shared' && sharedSocket) {
-        const target = {
-          mode: 'shared',
-          socketPath: sharedSocket,
-          tokenPath: sharedInfo?.tokenPath || sharedPaths.tokenPath,
-        }
+      if (mode === 'shared' && target) {
         const [health, accountHealth] = await Promise.all([
           (ctx.codexKernelOps?.healthCodexKernel || healthCodexKernel)(target, { timeoutMs: 600 }).catch(() => null),
           (ctx.codexKernelOps?.getSharedCodexAccountHealth || getSharedCodexAccountHealth)(target, id, {
@@ -1920,6 +1923,10 @@ export function createPanelHandler(ctx) {
     if (Object.prototype.hasOwnProperty.call(patch, 'persona_preset')) {
       if (patch.persona_preset) desired.persona_preset = patch.persona_preset
       else delete desired.persona_preset
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'prompt_mask_override')) {
+      if (patch.prompt_mask_override) desired.prompt_mask_override = patch.prompt_mask_override
+      else delete desired.prompt_mask_override
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'dataplane')) {
       if (patch.dataplane) desired.dataplane = patch.dataplane
@@ -3714,13 +3721,19 @@ export function createPanelHandler(ctx) {
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
-          const scope = normalizeKeyScope(scopeInput, { isApi })
+          const hasPoolBinding = Boolean(
+            poolBinding &&
+              (poolBinding.pool_binding_mode === 'strict_pool' ||
+                poolBinding.default_pool_id ||
+                poolBinding.allowed_pool_ids.length > 0),
+          )
+          const scope = normalizeKeyScope(scopeInput, { isApi, hasPoolBinding })
           const pools = vmPoolsFor(apiKeyStore.db)
           const validEndpointId = validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)
           if (!isApi) {
             if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
               await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
-            } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
+            } else if (!scope.vm_pool_id && !hasPoolBinding) {
               assertVmScope(keyScopeVms(req), scope)
             }
           }
@@ -3786,6 +3799,7 @@ export function createPanelHandler(ctx) {
             group_type: scope.group_type,
             allowed_vms: scope.allowed_vms,
             vm_pool_id: scope.vm_pool_id,
+            has_pool_binding: hasPoolBinding,
             allowed_models: body?.allowed_models,
             max_concurrency: body?.max_concurrency ?? defaultConc,
             default_concurrency: defaultConc,
@@ -3818,6 +3832,7 @@ export function createPanelHandler(ctx) {
             })
             apiKeyStore.reload()
           }
+          invalidateApiKeyPoolCache(apiKeyStore, rec)
           const latestRec =
             (typeof apiKeyStore.getByIdAsync === 'function'
               ? await apiKeyStore.getByIdAsync(rec.id)
@@ -3924,7 +3939,19 @@ export function createPanelHandler(ctx) {
           } else if (ident.role === 'admin' && Object.prototype.hasOwnProperty.call(body || {}, 'vm_pool_id')) {
             scopeInput.vm_pool_id = body.vm_pool_id
           }
-          const scope = normalizeKeyScope(scopeInput, { partial: true, current: currentRec, isApi })
+          const effectiveHasPoolBinding = poolBinding
+            ? Boolean(
+                poolBinding.pool_binding_mode === 'strict_pool' ||
+                  poolBinding.default_pool_id ||
+                  poolBinding.allowed_pool_ids.length > 0,
+              )
+            : Boolean(currentRec?.default_pool_id || currentRec?.pool_binding_mode === 'strict_pool')
+          const scope = normalizeKeyScope(scopeInput, {
+            partial: true,
+            current: currentRec,
+            isApi,
+            hasPoolBinding: effectiveHasPoolBinding,
+          })
           if (scope) {
             if (ident.role !== 'admin' && currentRec?.vm_pool_id) {
               scope.vm_pool_id = currentRec.vm_pool_id
@@ -3933,13 +3960,14 @@ export function createPanelHandler(ctx) {
             if (!isApi) {
               if (scope.vm_pool_id && !schedPoolsRepo.get(scope.vm_pool_id)) {
                 await assertVmPoolExistsAsync(pools, scope.vm_pool_id)
-              } else if (!scope.vm_pool_id && !poolBinding?.default_pool_id) {
+              } else if (!scope.vm_pool_id && !effectiveHasPoolBinding) {
                 assertVmScope(keyScopeVms(req), scope)
               }
             }
             input.group_type = scope.group_type
             input.allowed_vms = scope.allowed_vms
             input.vm_pool_id = scope.vm_pool_id
+            input.has_pool_binding = effectiveHasPoolBinding
           }
           if (tierCfg) {
             input.permission_tier = tierCfg.permission_tier
@@ -4021,6 +4049,7 @@ export function createPanelHandler(ctx) {
               apiKeyStore.reload()
             }
           }
+          invalidateApiKeyPoolCache(apiKeyStore, rec)
           const latestRec =
             (typeof apiKeyStore.getByIdAsync === 'function'
               ? await apiKeyStore.getByIdAsync(rec.id)
@@ -6450,7 +6479,8 @@ export function createPanelHandler(ctx) {
             (Object.prototype.hasOwnProperty.call(body, 'inference_engine') ||
               Object.prototype.hasOwnProperty.call(body, 'persona_preset') ||
               Object.prototype.hasOwnProperty.call(body, 'dataplane') ||
-              Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version'))
+              Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version') ||
+              Object.prototype.hasOwnProperty.call(body, 'prompt_mask_override'))
           const afoCfg = afoBackendModeStore.getConfig()
           const afoPatch = validateAfoVmPatchFields({
             body,
@@ -6493,7 +6523,7 @@ export function createPanelHandler(ctx) {
               ok: false,
               error: {
                 message:
-                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
+                  'max_concurrency, max_rpm, max_sessions, session_slots, quota_override, allowed_models, auth_scheme, inference_engine, persona_preset, prompt_mask_override, dataplane, crag_kernel_version, schedule_level, active_hours, timezone, weight, name, subscription_expires_at, machine.memory or timezone_follow_proxy required',
               },
             })
           }
@@ -6743,6 +6773,9 @@ export function createPanelHandler(ctx) {
                   message: slotPolicyResult.error || 'inference engine switch failed',
                 },
               })
+            }
+            if (Object.prototype.hasOwnProperty.call(parsed.patch, 'prompt_mask_override')) {
+              notifySchedulerConfigChanged('vm_prompt_mask_override')
             }
           }
           if (parsedScheduleLevel) {

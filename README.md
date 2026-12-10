@@ -76,7 +76,7 @@
 对照 **1.5.006**（`VERSION` 当前版本）。下列为 v1.5 基线已上线、调用方或管理员能直接感知的能力与组件摘要；完整逐版条目见 [CHANGELOG.md](CHANGELOG.md)，操作说明见 [入门文档](https://vm2api.fkcodex.com/zh/)。下文升级概述不能替代逐版说明，**具体以各版本 CHANGELOG 的升级注意为准**。
 
 - **v1.5 二进制与数据面基线**：`deploy/payload.json` 默认钉选 CRAG `5.0.0`（`payload-2026.12.01-crag-5.0.0`，密钥零轮换）、Codex `kin-codex-kernel` `0.4.10`（`payload-2026.11.29-codex-kernel-0.4.10`）及 `crag-debian13` `1.1.0`。Rust `scheduler/`（`kin-scheduler` 主调度，及实验性演进中的 `kin-gateway`）为核心主线；Go `worker/`（`kin-worker` OAuth Chrome TLS、`kin-egress` 透明出口、`kin-slot-gate` 集群直连门禁）为**长期保留的基础设施**（并非误合入代码）；Go `kin-api-kernel` 与默认关闭的 `kin-redact` 为过渡期自编辅助；早期实验 `protofront/`（`kin-proto-front`）与 `cc-node`、`kin-kernel-crag` 均已移除/退役。Node 侧旧调度残余、协议转换/整流链、旧风控前置及控制面本地缓存业务代码已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**，详见 [技术路线](docs/技术路线.md#5-和实现目录的对应)。
-- **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + Antigravity CLI `1.5.20`，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
+- **Gemini 宿主机与多协议网关**：Linux amd64 使用本地签名载荷启用 Gemini 宿主候选（CRAGGemini 常驻进程池 + Antigravity CLI `1.5.20` / `1.5.27` 双 Profile 滚动兼容，通过 `--gemini-payload-source DIR` 提供载荷），支持 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/{generations,edits}` 与专用 Gemini 密钥、CRAGGemini 宿主兑换及维护面板，见 [Gemini 宿主机候选](docs/gemini-host.md)。
 - **PostgreSQL + Redis 多级缓存**：支持 `deploy/install-pg.sh` 一键安装或从存量 SQLite 无缝迁移至 PostgreSQL 18 + Redis 8 L2 缓存，见 [PostgreSQL 迁移指南](docs/POSTGRES_MIGRATION.md)。
 - **内容脱敏（可选）**：设置 →「脱敏」页（`/console/#/settings/redaction`）可配置凭据、个人信息与自定义规则；默认关闭。启用需本机 `bin/kin-redact`，helper 未就绪时不能保存为开启，请求也不会回落明文。
 - **API 直连**：在 `#/api` 为渠道「获取模型」，已保存且未改配置的渠道会立即写入模型列表，新建或修改的渠道需点「保存」。生成密钥时选择「API 直连」和具体渠道；此密钥的 `/v1/models` 和推理都只用所选渠道，不经 OAuth / Codex 槽位。已有未绑定密钥沿用原协议范围，可编辑后绑定。Anthropic 端点可单独开关「风控前置审查」。
@@ -247,9 +247,9 @@ vm2api 内置全栈自适应网关，原生支持以下所有主流生态：
 | `/v1/chat/completions` | OpenAI Chat API | NextChat、Open WebUI、Lobechat、LangChain、AutoGPT |
 | `/v1/responses` | OpenAI Responses API | 新一代结构化智能体与高级编码工具生态 |
 | `/v1/models` | 标准模型列表 API | 订阅密钥按 `group_type` 过滤（`openai` / `anthropic` / `all`）；`api` 类密钥按所配端点协议列出上游模型 |
-| `/v1/images/*` | OpenAI Images API | GPT Image 系列；亦可通过 Chat / Responses 图像桥接调用 |
+| `/v1/images/*` | OpenAI Images API | GPT Image 与 Gemini/Imagen 图像系列（`gemini-3.1-flash-image` 等）；亦可通过 Chat / Responses / Gemini `responseModalities: ["IMAGE"]` 调用 |
 
-Gemini 宿主机模式通过 `--gemini-payload-source DIR` 使用本地签名载荷启用（Linux amd64，载荷不再公开分发），支持 CRAGGemini 常驻进程池与 Antigravity CLI `1.5.20` 隔离终端，并通过 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 与专用 Gemini 密钥提供多协议推理调度及宿主订阅兑换。见 [Gemini 宿主机候选](docs/gemini-host.md) 与 [Gemini 维护](docs/gemini-maintenance.md)。
+Gemini 宿主机模式通过 `--gemini-payload-source DIR` 使用本地签名载荷启用（Linux amd64，载荷不再公开分发），支持 CRAGGemini 常驻进程池与 Antigravity CLI `1.5.20` / `1.5.27` 双 Profile 隔离终端，并通过 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta`、`/v1/images/*` 与专用 Gemini 密钥提供多协议推理调度及宿主订阅兑换。见 [Gemini 宿主机候选](docs/gemini-host.md) 与 [Gemini 维护](docs/gemini-maintenance.md)。
 
 ---
 
@@ -296,7 +296,7 @@ Traditional methods of converting AI subscriptions into API endpoints via simple
 Current v1.5 baseline (`VERSION=1.5.006`; see [CHANGELOG.md](CHANGELOG.md) for full release-by-release entries). The summary below does not replace per-release instructions—**follow each release’s upgrade section in the CHANGELOG**:
 
 - **v1.5 binary & payload baseline**: `deploy/payload.json` pins CRAG `5.0.0` (`payload-2026.12.01-crag-5.0.0`, zero key rotation), Codex `kin-codex-kernel` `0.4.10` (`payload-2026.11.29-codex-kernel-0.4.10`), and `crag-debian13` `1.1.0`. Rust `scheduler/` (`kin-scheduler`, plus experimental `kin-gateway`) is the active core; Go `worker/` (`kin-worker` OAuth Chrome TLS, `kin-egress`, `kin-slot-gate`) is **long-term retained infrastructure** (not mismerged code); Go `kin-api-kernel` and default-off `kin-redact` are transitional helpers; legacy `protofront/` (`kin-proto-front`), `cc-node`, and `kin-kernel-crag` have been removed/retired. Legacy Node scheduling remnants, protocol conversion/rectification, old pre-dispatch risk, and local cache business code are slated for full removal after **`1.5.15` (`v1.5.150` series)**—see [技术路线](docs/技术路线.md#5-和实现目录的对应).
-- **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + Antigravity CLI `1.5.20`; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
+- **Gemini host & multi-protocol ingress**: Enabled on Linux amd64 with a local signed payload supplied via `--gemini-payload-source DIR` (CRAGGemini worker pool + Antigravity CLI `1.5.20` / `1.5.27` dual-profile support; payloads are no longer publicly distributed), supporting `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1beta`, `/v1/images/{generations,edits}`, dedicated Gemini keys, host subscription redemption, and maintenance panel—see [docs/gemini-host.md](docs/gemini-host.md).
 - **PostgreSQL + Redis multi-tier cache**: One-line install or seamless SQLite migration to PostgreSQL 18 + optional Redis 8 L2 cache via `deploy/install-pg.sh`—see [docs/POSTGRES_MIGRATION.md](docs/POSTGRES_MIGRATION.md).
 - **Redaction (optional)**: Settings → Redaction (`/console/#/settings/redaction`). Off by default; requires local `bin/kin-redact`—no plaintext fallback when the helper is missing.
 - **Direct API**: Panel API config at `#/api`; `api` keys route to upstream by endpoint protocol, not OAuth/Codex slots. Anthropic endpoints can enable pre-hop risk review separately.

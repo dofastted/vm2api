@@ -103,8 +103,8 @@ export const LOGS_COLUMN_SPECS: Record<LogsColumnId, LogsColumnSpec> = {
   reasoningEffort: {
     id: 'reasoningEffort',
     label: '思考强度',
-    minWidth: 64,
-    defaultWidth: 80,
+    minWidth: 84,
+    defaultWidth: 100,
     maxWidth: 220,
     defaultFlex: 0.6,
   },

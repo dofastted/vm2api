@@ -666,7 +666,7 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
     false,
     'dead token columns must not be written by PG UNNEST',
   )
-  assert.equal(upsertCall.params.length, 21)
+  assert.equal(upsertCall.params.length, 22)
   const storedJson = JSON.parse(upsertCall.params[15][0])
   assert.equal(storedJson.claude.access_token, undefined, 'vm_json must strip credential secrets')
   assert.equal(storedJson.claude.has_access, true)

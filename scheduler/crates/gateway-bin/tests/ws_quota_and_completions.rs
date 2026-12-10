@@ -406,6 +406,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,
@@ -670,6 +671,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()

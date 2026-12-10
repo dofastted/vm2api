@@ -2212,6 +2212,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 scheduler_proto::PoolMemberConfig {
@@ -2222,6 +2223,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
             ],

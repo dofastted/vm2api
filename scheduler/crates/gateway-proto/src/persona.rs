@@ -920,6 +920,61 @@ pub fn mask_persona_response_text(text: &str, cfg: &PersonaResponseMaskConfig) -
     (masked, changed)
 }
 
+/// Mask gateway-injected prompt fragments in a buffered Anthropic `/v1/messages` JSON body.
+pub fn mask_persona_response_message_in_place(
+    body: &mut Value,
+    cfg: &PersonaResponseMaskConfig,
+) -> bool {
+    let Some(content) = body.get_mut("content") else {
+        return false;
+    };
+    let mut changed = false;
+    match content {
+        Value::String(s) => {
+            let (masked, did_change) = mask_persona_response_text(s, cfg);
+            if did_change {
+                *s = masked;
+                changed = true;
+            }
+        }
+        Value::Array(blocks) => {
+            for block in blocks {
+                let Some(obj) = block.as_object_mut() else {
+                    continue;
+                };
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(s) = obj.get("text").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            let (masked, did_change) = mask_persona_response_text(&s, cfg);
+                            if did_change {
+                                obj.insert("text".to_owned(), Value::String(masked));
+                                changed = true;
+                            }
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(s) = obj
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            let (masked, did_change) = mask_persona_response_text(&s, cfg);
+                            if did_change {
+                                obj.insert("thinking".to_owned(), Value::String(masked));
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -25,11 +25,13 @@ import {
 } from '@/components/ui/select'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
+  PoolModelsBadge,
   PromptModeBadge,
   ProviderScopeBadge,
 } from '@/features/pools/pool-badges'
 import {
   isPromptLockedProvider,
+  poolModelsSummaryLabel,
   PROVIDER_SCOPE_LABELS,
   SYSTEM_PROMPT_MODE_LABELS,
 } from '@/features/pools/pool-rules'
@@ -70,7 +72,10 @@ function poolOptionMeta(pool: SchedulerPool): string {
     ? '透传'
     : SYSTEM_PROMPT_MODE_LABELS[pool.system_prompt_mode] ||
       pool.system_prompt_mode
-  return `${provider} · ${prompt}${pool.enabled ? '' : ' · 已停用'}`
+  const models = poolModelsSummaryLabel(pool.allowed_models, { compact: true })
+  const modelPart =
+    pool.allowed_models && pool.allowed_models.length > 0 ? ` · ${models}` : ''
+  return `${provider} · ${prompt}${modelPart}${pool.enabled ? '' : ' · 已停用'}`
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -121,6 +126,8 @@ export function KeyLimitsDialog({
   vmsReady = false,
   vmsError = false,
   pools,
+  poolsLoading = false,
+  poolsError = false,
   channels,
   channelsLoading,
   channelsError,
@@ -137,6 +144,8 @@ export function KeyLimitsDialog({
   vmsReady?: boolean
   vmsError?: boolean
   pools?: SchedulerPool[]
+  poolsLoading?: boolean
+  poolsError?: boolean
   channels?: ApiEndpoint[]
   channelsLoading?: boolean
   channelsError?: boolean
@@ -381,16 +390,40 @@ export function KeyLimitsDialog({
                 <Field label='默认分组池（default_pool_id）'>
                   <Select
                     value={draft.default_pool_id || '__none__'}
+                    disabled={poolsLoading && (pools || []).length === 0}
                     onValueChange={(id) => {
                       const nextId = id === '__none__' ? '' : id
+                      if (!nextId) {
+                        setDraft((d) => ({
+                          ...d,
+                          pool_binding_mode: 'legacy_scope',
+                          default_pool_id: '',
+                          vm_pool_id: '',
+                          allowed_pool_ids: [],
+                        }))
+                        return
+                      }
                       setDraft((d) => {
-                        const allowed = new Set(d.allowed_pool_ids || [])
-                        if (nextId) allowed.add(nextId)
+                        const prevAllowed = d.allowed_pool_ids || []
+                        const prevDefault = d.default_pool_id || ''
+                        const onlyPrevDefault =
+                          prevAllowed.length === 0 ||
+                          (prevAllowed.length === 1 &&
+                            prevDefault &&
+                            prevAllowed[0] === prevDefault)
+                        const nextAllowed = onlyPrevDefault
+                          ? [nextId]
+                          : prevAllowed.includes(nextId)
+                            ? prevAllowed
+                            : [nextId, ...prevAllowed]
                         return {
                           ...d,
+                          pool_binding_mode: 'strict_pool',
+                          group_type: 'all',
+                          allowed_vms: [],
                           default_pool_id: nextId,
                           vm_pool_id: nextId,
-                          allowed_pool_ids: [...allowed],
+                          allowed_pool_ids: nextAllowed,
                         }
                       })
                     }}
@@ -412,7 +445,15 @@ export function KeyLimitsDialog({
 
               <div className='space-y-1.5'>
                 <Label>允许访问的分组池（allowed_pool_ids）</Label>
-                {(pools || []).length === 0 ? (
+                {poolsLoading && (pools || []).length === 0 ? (
+                  <p className='text-xs text-muted-foreground'>
+                    加载分组池列表中…
+                  </p>
+                ) : poolsError && (pools || []).length === 0 ? (
+                  <p role='alert' className='text-xs text-destructive'>
+                    分组池列表加载失败，请刷新或关闭重开后再试。
+                  </p>
+                ) : (pools || []).length === 0 ? (
                   <p className='text-xs text-muted-foreground'>
                     暂无分组池，请先在「分组池」页面创建。
                   </p>
@@ -439,12 +480,29 @@ export function KeyLimitsDialog({
                                 if (on) current.add(pool.id)
                                 else current.delete(pool.id)
                                 const nextAllowed = [...current]
+                                if (nextAllowed.length === 0) {
+                                  return {
+                                    ...d,
+                                    pool_binding_mode: 'legacy_scope',
+                                    default_pool_id: '',
+                                    vm_pool_id: '',
+                                    allowed_pool_ids: [],
+                                  }
+                                }
                                 const nextDefault =
                                   !on && d.default_pool_id === pool.id
-                                    ? nextAllowed[0] || ''
-                                    : d.default_pool_id || (on ? pool.id : '')
+                                    ? nextAllowed[0]
+                                    : d.default_pool_id ||
+                                      (on ? pool.id : nextAllowed[0])
                                 return {
                                   ...d,
+                                  ...(on
+                                    ? {
+                                        pool_binding_mode: 'strict_pool',
+                                        group_type: 'all',
+                                        allowed_vms: [],
+                                      }
+                                    : {}),
                                   default_pool_id: nextDefault,
                                   vm_pool_id: nextDefault,
                                   allowed_pool_ids: nextAllowed,
@@ -461,6 +519,11 @@ export function KeyLimitsDialog({
                             providerScope={pool.provider_scope}
                             mode={pool.system_prompt_mode}
                             compact
+                            className='px-1.5 py-0 text-[10px]'
+                          />
+                          <PoolModelsBadge
+                            allowedModels={pool.allowed_models}
+                            hideWhenAll
                             className='px-1.5 py-0 text-[10px]'
                           />
                           {isDef ? (

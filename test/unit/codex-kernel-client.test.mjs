@@ -921,6 +921,11 @@ test('importCodexAccountCredential normalizes expires_at (ISO / s / ms / invalid
   const socketPath = path.join(sockDir, 'shared.sock')
   const seen = []
   const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url?.endsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, credential_generation: seen.length }))
+      return
+    }
     let raw = ''
     req.on('data', (c) => {
       raw += c
@@ -1034,4 +1039,162 @@ test('upsertSharedCodexAccount after writeCodexKernelConfig picks up proxy rebin
   assert.equal(updated.envGeneration, 2)
   assert.equal(updated.accountEnv.proxy_url, 'socks5h://127.0.0.1:56660')
   assert.equal(updated.accountEnv.device_id, id2)
+})
+
+test('importCodexAccountCredential reads current credential_generation when omitted, retries bounded on concurrent conflict, and preserves explicit CAS', async (t) => {
+  if (process.platform === 'win32') return t.skip('Unix domain sockets test runs on Linux/WSL')
+  const { importCodexAccountCredential } = await import('../../src/lib/transport/codex-kernel-client.mjs')
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-imp-cas-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+
+  let generation = 0
+  let healthCalls = 0
+  let putCalls = 0
+  let bumpAfterNextHealth = 0
+  let forceHealthResponse = null
+  const seenExpected = []
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/internal/v1/accounts/acc-cas/health') {
+      healthCalls += 1
+      if (forceHealthResponse) {
+        res.writeHead(forceHealthResponse.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(forceHealthResponse.body))
+        return
+      }
+      const reported = generation
+      if (bumpAfterNextHealth > 0) {
+        bumpAfterNextHealth -= 1
+        generation += 1
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, ref: 'acc-cas', credential_generation: reported }))
+      return
+    }
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      putCalls += 1
+      const payload = JSON.parse(raw)
+      seenExpected.push(payload.expected_credential_generation)
+      if (payload.expected_credential_generation !== generation) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: { code: 'generation_conflict', message: 'generation conflict' } }))
+        return
+      }
+      generation += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, ref: 'acc-cas', credential_generation: generation }))
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(async () => {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(sockDir, { recursive: true, force: true })
+  })
+
+  const target = { mode: 'shared', socketPath, token: 'tok-cas' }
+  const basePayload = {
+    env_generation: 1,
+    credential: { access_token: 'at-1', refresh_token: 'rt-1' },
+  }
+
+  // 1. First import (gen 0 -> 1) and second re-OAuth import (gen 1 -> 2)
+  const first = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(first.ok, true)
+  assert.equal(first.credential_generation, 1)
+
+  const second = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(second.ok, true)
+  assert.equal(second.credential_generation, 2)
+  assert.deepEqual(seenExpected, [0, 1])
+
+  // 2. Concurrent refresh bumps generation once between GET /health and PUT -> retries and succeeds (gen 2 -> 3 -> 4)
+  bumpAfterNextHealth = 1
+  const concurrent = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(concurrent.ok, true)
+  assert.equal(concurrent.credential_generation, 4)
+  assert.deepEqual(seenExpected.slice(-2), [2, 3])
+
+  // 3. Bounded retry stops after 3 attempts on continuous generation_conflict
+  bumpAfterNextHealth = 5
+  const exhausted = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(exhausted.ok, false)
+  assert.equal(exhausted.status, 409)
+  assert.equal(exhausted.code, 'generation_conflict')
+  assert.equal(seenExpected.slice(-3).length, 3)
+
+  // 4. Explicit expected_credential_generation skips health preflight and does not retry on 409
+  const healthBeforeExplicit = healthCalls
+  const putBeforeExplicit = putCalls
+  const explicitConflict = await importCodexAccountCredential(target, 'acc-cas', {
+    ...basePayload,
+    expected_credential_generation: 0,
+  })
+  assert.equal(explicitConflict.ok, false)
+  assert.equal(explicitConflict.status, 409)
+  assert.equal(explicitConflict.code, 'generation_conflict')
+  assert.equal(healthCalls, healthBeforeExplicit)
+  assert.equal(putCalls, putBeforeExplicit + 1)
+
+  // 5. Invalid explicit expected_credential_generation fails fast with 400
+  const invalidExplicit = await importCodexAccountCredential(target, 'acc-cas', {
+    ...basePayload,
+    expected_credential_generation: -1,
+  })
+  assert.equal(invalidExplicit.ok, false)
+  assert.equal(invalidExplicit.status, 400)
+  assert.equal(invalidExplicit.code, 'invalid_request')
+
+  // 6. Health failure or missing credential_generation never silently falls back to 0
+  const putBeforeHealthFail = putCalls
+  forceHealthResponse = { status: 503, body: { error: { code: 'kernel_busy', message: 'busy' } } }
+  const healthErr = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(healthErr.ok, false)
+  assert.equal(healthErr.status, 503)
+  assert.equal(healthErr.code, 'kernel_busy')
+  assert.equal(putCalls, putBeforeHealthFail)
+
+  forceHealthResponse = { status: 200, body: { ok: true, ref: 'acc-cas' } }
+  const missingGen = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(missingGen.ok, false)
+  assert.equal(missingGen.status, 502)
+  assert.equal(missingGen.code, 'invalid_health_response')
+  assert.equal(putCalls, putBeforeHealthFail)
+  forceHealthResponse = null
+
+  // 6c. The kernel's health body carries its own `ok` flag, spread over the transport result: it is false for
+  // an account with no credential file yet (`credential_generation: null`, compared as generation 0) and for one
+  // that needs re-auth. Neither may stop the import: those are the accounts that get a credential imported.
+  const putsBeforeNoCredential = putCalls
+  generation = 0
+  forceHealthResponse = {
+    status: 200,
+    body: { ok: false, ref: 'acc-cas', credential: 'missing', credential_generation: null },
+  }
+  const noCredential = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(noCredential.ok, true)
+  assert.equal(putCalls, putsBeforeNoCredential + 1)
+  assert.equal(seenExpected.at(-1), 0)
+  generation = 3
+  forceHealthResponse = {
+    status: 200,
+    body: { ok: false, ref: 'acc-cas', credential: 'reauth_required', credential_generation: 3 },
+  }
+  const needsReauth = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(needsReauth.ok, true)
+  assert.equal(seenExpected.at(-1), 3)
+  assert.equal(needsReauth.credential_generation, 4)
+  forceHealthResponse = null
+
+  // 7. Pre-aborted signal returns immediately without hitting the socket
+  const ac = new AbortController()
+  ac.abort()
+  const healthBeforeAbort = healthCalls
+  const aborted = await importCodexAccountCredential(target, 'acc-cas', basePayload, { signal: ac.signal })
+  assert.equal(aborted.ok, false)
+  assert.equal(healthCalls, healthBeforeAbort)
 })
