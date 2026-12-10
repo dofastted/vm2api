@@ -133,7 +133,11 @@ TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
 TOKEN_NAME = "antigravity-oauth-token"
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
-CLI_SETTINGS = {"toolPermission": "strict", "useG1Credits": False}
+CLI_SETTINGS = {
+    "toolPermission": "strict",
+    "useG1Credits": False,
+    "verbosity": "high",
+}
 NATIVE_CLI_SETTINGS = {
     "allowNonWorkspaceAccess": True,
     "useG1Credits": False,

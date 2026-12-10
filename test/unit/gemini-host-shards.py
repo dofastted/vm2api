@@ -71,6 +71,8 @@ assert pol["shm_request_mb"] == 8
 assert pol["shm_response_mb"] == 32
 
 # IMG-6: sharded daemon work_dir (/accounts/<env_id>/work/.craggemini-media) is allowlisted alongside /work.
+assert impl.CLI_SETTINGS["verbosity"] == "high", "CLI_SETTINGS must default verbosity to high"
+assert impl.NATIVE_CLI_SETTINGS["verbosity"] == "high", "NATIVE_CLI_SETTINGS must default verbosity to high"
 allow_rules = set(impl.NATIVE_CLI_SETTINGS["permissions"]["allow"])
 for expected_rule in (
     "read_file(/work/.craggemini-media)",
