@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.156 — 2026-12-10 · 请求日志与面板同时显示“请求强度”和“实际发出强度”（#3829，接管 #2997）、`/diagnose` 不再把共享模式的 Codex 槽误报为 `codex_kernel_down`（#3858，接管 #3856，Fixes #3850）
+
+本版是两个只影响观测的低风险合并：一个改日志字段与面板列，一个改诊断输出。
+
+- **请求日志与面板同时显示“请求强度”和“实际发出强度”**（#3829，接管 tianbocheng 的 #2997；作者提交保留为祖先；我加了三个提交：编译修复、测试断言、迁移改号）：
+  - 新增迁移 `033_usage_logs_actual_reasoning_effort.sql`：`usage_logs.actual_reasoning_effort`，可空、无默认值的加列，历史行为 `NULL`。Claude / Codex / openai_api / Gemini 路径除原来的 `reasoning_effort` 外再记录别名映射与模型钳制之后真正发出的强度（如请求 `ultra`、实际 `xhigh`），面板日志表与详情页同时显示两者。出站请求与 dev 逐字节一致（上一轮我用同一探针对 4 个 Claude 模型 × `high` / `ultra` 核对过），转换与模型策略文件不在改动里。
+  - **行为变化（日志语义）**：Rust 网关写入 `usage_logs.reasoning_effort` 的取值改为“请求强度”（来自入站请求），实际强度写入新列；此前 Rust 侧的 `reasoning_effort` 取自出站结果，所以升级后同一批请求在日志里的 `reasoning_effort` 可能与升级前不同。
+  - **我发现并修的三处**：(1) #3824 在 #2997 之后新增的 `TargetChannel::GoogleAiPlan` 分支仍构造被改名的旧字段，git 无冲突但 `cargo check` 报 `E0560`，作者头上的 `rust` 检查是在 #3824 之前的 dev 上跑的看不到，一行修复；(2) `live-log-cache` 近期列表白名单里的 `actual_reasoning_effort` 去掉后既有测试仍全绿，补两条断言；(3) #3857（v2.0.154）占用了迁移 `031` / `032`，本 PR 原来的 `031_*` 与之同号，改名为 `033_*`（迁移运行器按文件名记账，不会报错，但违反一号一文件）。
+- **`/diagnose` 对共享模式 Codex 槽的诊断**（#3858，接管 dofastted 的 #3856，Fixes #3850；作者提交保留为祖先，我只多一个提交）：
+  - 改前：共享模式（Codex ABI 2）下 `/diagnose` 去探 `vms/<id>/run/codex-kernel.sock`（不存在），并因共享守护进程“已跟踪”而跳过 `codex_kernel_idle`，于是误报 `codex_kernel_down`。
+  - 改后：新增 `resolveSharedCodexKernelTarget()` 作为共享内核目标的唯一来源（`panelKernelHealth()` 复用），`/diagnose` 改探共享守护进程与该账号的 health；404 区分“已跟踪”和“空闲未注册”；`last_error` 只对内部调用方可见并脱敏。
+  - **我改的**：作者把 `credential !== 'ok'` 当账号异常，但 `kin-codex-kernel` 的 `account_health` 对 `credential: "refreshing"` 仍返回 `ok: true`、`state: "ready"`（只有 `reauth_required` / `missing` / 代理不通 / 出口断开才算 failing），所以正在刷新令牌的账号会被报成 `codex_kernel_down`；`refreshing` 现在不算异常。行为变化只在 `/diagnose` 输出，`codex_kernel_down` 不触发自动恢复动作。
+- **测试**：#3829 的作者用例与我的两条断言都在既有测试文件里；#3858 的新增断言并入既有 `slot-recovery.test.mjs` 的 #3850 用例，不新增文件。
+- **验证**（各自的合并树，含 #3857 的 `dev` 上）：#3829——`npm run test:ci` 302/302，102 个关联文件逐个对照基线，95 个完全相同、7 个是作者新增 / 修复的测试文件；`gateway-upstream` 186、`gateway-store` 41 的库测试，PG 集成 22/22，`pg-integration` 对真实 PG 跑全部迁移；Node 日志路径 20 处手破作者用例拦下 12，我的断言补了 `live-log-cache` 白名单，仍有 4 项存活未补（见 PR 验收评论）。#3858——`test:ci` 298/298，72 个文件对照基线，70 个完全相同；手破 12 处，作者的用例只拦下 6，补反例后 12/12。
+  - **没有验证**：真实请求经网关后面板日志的两个强度列；Google AI plan 上游没有发过请求，该分支写出的 `actual_reasoning_effort`（取自 `thinking_level`）没有测试检查；真实共享 Codex 内核上的 `/diagnose`；Node 22 容器复跑；web 本地 `typecheck` / `build`（作者头上的 `web` 检查绿）。
+
 ## 2.0.155 — 2026-12-10 · 官方 Claude Code 在会话开头先后执行两种本地斜杠命令后不再 `403 fp3_mismatch`（#3849，接管 #3830，Fixes #3764）
 
 - **官方 CC 身份校验：开头连续本地命令段里“带 caveat 的完整命令记录”也算 fp3 候选**（#3849，接管 dofastted 的 #3830；作者提交保留为祖先；我只补夹具，生产代码是作者原样，JS 与 Rust 对称）：
