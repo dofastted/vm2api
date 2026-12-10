@@ -1197,6 +1197,65 @@ stop_control_plane docker ""
         self.assertEqual(self.git("rev-parse", "HEAD"), previous)
         self.assertEqual(version.read_text(), "saved deployment version")
 
+    def test_checkout_refuses_to_restore_metadata_over_local_edit(self):
+        # VERSION is identical in both commits, so git itself would never touch it; only the explicit
+        # check keeps the later restore of VERSION.bak from silently replacing the operator's edit.
+        self.git("init", "-q")
+        version = self.root / "VERSION"
+        routing = self.root / "routing.json"
+        version.write_text("same")
+        routing.write_text("original")
+        self.git("add", "VERSION", "routing.json")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        routing.write_text("current")
+        self.git("commit", "-qam", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "VERSION.bak").write_text("saved deployment version")
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        version.write_text("operator edit")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(version.read_text(), "operator edit")
+
+    def test_checkout_refuses_to_change_postgres_environment_file(self):
+        self.git("init", "-q")
+        env_pg = self.root / ".env.postgres"
+        env_pg.write_text("PG_PASSWORD=old\n")
+        self.git("add", ".env.postgres")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        env_pg.write_text("PG_PASSWORD=current\n")
+        self.git("commit", "-qam", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(env_pg.read_text(), "PG_PASSWORD=current\n")
+
+    def test_checkout_never_overwrites_an_ignored_operator_file(self):
+        self.git("init", "-q")
+        (self.root / ".gitignore").write_text("operator.conf\n")
+        local = self.root / "operator.conf"
+        local.write_text("tracked in the old commit")
+        self.git("add", ".gitignore")
+        self.git("add", "-f", "operator.conf")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        self.git("rm", "--cached", "-q", "operator.conf")
+        self.git("commit", "-qm", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        local.write_text("ignored operator edit")
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(local.read_text(), "ignored operator edit")
+        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+
     def test_checkout_refuses_untracked_file_collision(self):
         self.git("init", "-q")
         config = self.root / "routing.json"
