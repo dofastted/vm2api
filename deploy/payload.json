@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.10-worker-cc337",
-  "crag_release": "payload-2026.12.10-crag-6.0.14",
+  "crag_release": "payload-2026.12.10-crag-6.0.15",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.14-crag-v2",
+      "asset": "crag-v2-amd64-v6.0.15-crag-v2",
       "size": 840144,
-      "sha256": "ac09ec120e70e8320978c133643a4798be0b36f8043622ef84899e8e55d0c3d7"
+      "sha256": "d94c9fc37b34683b797cfa95d1b5654973445bd5abc32e86d901d8b9f2c5e11c"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.14-crag-v2.payload.enc",
-      "size": 9632740,
-      "sha256": "0f16e585a41fecebc7f0e1302feba2375866dc89b256a8ef65d66c5f2e5706e1"
+      "asset": "crag-v2-amd64-v6.0.15-crag-v2.payload.enc",
+      "size": 9632852,
+      "sha256": "80c51c6280b8d0df59b9a2a37c7acb6ff97c7e1fde4047dd2efb7bb14644192e"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.14-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.15-manifest.json",
       "size": 3242,
-      "sha256": "0719c41d8e6f93efba6c3b8c2fba3199b3090bb21c3955efbe94957e7886cc9b"
+      "sha256": "af6b2551bd55a93ac58d0f19bf6cdde1f27c6bc21825ffdcbf8a5e55b88102b2"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204052799,
-      "sha256": "edc56fa6e9f3aabfb5dfac6794ba7ba104deadf9c0e905cf2722ae3ff82f32e0"
+      "size": 204052409,
+      "sha256": "cb84cb6a4f67058f6d97704dec8e2084f636107121b19f4c72bd84ba97280f42"
     }
   ]
 }
