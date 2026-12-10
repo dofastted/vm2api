@@ -186,6 +186,7 @@ import {
   createSchedulerPoolsHandler,
   enrichApiKeyViewsWithPools,
   syncVmPoolToSchedulerPool,
+  syncVmPoolToSchedulerPoolPgTx,
 } from './scheduler-pools-routes.mjs'
 import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from './api-endpoints.mjs'
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
@@ -3485,14 +3486,18 @@ export function createPanelHandler(ctx) {
         return json(res, 200, panel.ok({ username: target.username, reset }))
       }
       if (req.method === 'GET' && p === '/api/panel/vm-pools') {
-        return json(res, 200, panel.ok({ pools: await vmPoolsFor(apiKeyStore.db).listAsync() }))
+        const poolRepoOpts = apiKeyStore?._pgPool ? { pgPool: apiKeyStore._pgPool } : undefined
+        return json(res, 200, panel.ok({ pools: await vmPoolsFor(apiKeyStore.db, poolRepoOpts).listAsync() }))
       }
       if (req.method === 'POST' && p === '/api/panel/vm-pools') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = await createVmPoolAsync(vmPoolsFor(apiKeyStore.db), body || {}, allVms)
-          syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
+          const poolRepoOpts = apiKeyStore?._pgPool ? { pgPool: apiKeyStore._pgPool } : undefined
+          const pool = await createVmPoolAsync(vmPoolsFor(apiKeyStore.db, poolRepoOpts), body || {}, allVms, {
+            afterTx: (client, created) => syncVmPoolToSchedulerPoolPgTx(client, 'upsert', created, allVms),
+            syncAfterTx: (created) => syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', created, allVms),
+          })
           notifySchedulerConfigChanged('panel_vm_pool_create')
           return json(res, 201, panel.ok({ pool }))
         } catch (e) {
@@ -3507,9 +3512,12 @@ export function createPanelHandler(ctx) {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
         try {
           const allVms = listVms(cfg.paths.project)
-          const pool = await updateVmPoolAsync(vmPoolsFor(apiKeyStore.db), id, body || {}, allVms)
+          const poolRepoOpts = apiKeyStore?._pgPool ? { pgPool: apiKeyStore._pgPool } : undefined
+          const pool = await updateVmPoolAsync(vmPoolsFor(apiKeyStore.db, poolRepoOpts), id, body || {}, allVms, {
+            afterTx: (client, updated) => syncVmPoolToSchedulerPoolPgTx(client, 'upsert', updated, allVms),
+            syncAfterTx: (updated) => syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', updated, allVms),
+          })
           if (!pool) return json(res, 404, { ok: false, error: { message: '账号池不存在', code: 'vm_pool_not_found' } })
-          syncVmPoolToSchedulerPool(apiKeyStore.db, 'upsert', pool, allVms)
           notifySchedulerConfigChanged('panel_vm_pool_update')
           return json(res, 200, panel.ok({ pool }))
         } catch (e) {
@@ -3521,20 +3529,30 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/vm-pools\/[^/]+$/.test(p)) {
         const id = decodeURIComponent(p.split('/').pop())
-        const result = await deleteVmPoolAsync(vmPoolsFor(apiKeyStore.db), id)
-        if (!result.ok) {
-          return json(res, vmPoolHttpStatus(result.error), {
+        try {
+          const poolRepoOpts = apiKeyStore?._pgPool ? { pgPool: apiKeyStore._pgPool } : undefined
+          const result = await deleteVmPoolAsync(vmPoolsFor(apiKeyStore.db, poolRepoOpts), id, {
+            afterTx: (client) => syncVmPoolToSchedulerPoolPgTx(client, 'delete', { id }),
+            syncAfterTx: () => syncVmPoolToSchedulerPool(apiKeyStore.db, 'delete', { id }),
+          })
+          if (!result.ok) {
+            return json(res, vmPoolHttpStatus(result.error), {
+              ok: false,
+              error: {
+                message: result.error === 'vm_pool_in_use' ? '仍有密钥绑定该账号池' : '账号池不存在',
+                code: result.error,
+                keys: result.keys,
+              },
+            })
+          }
+          notifySchedulerConfigChanged('panel_vm_pool_delete')
+          return json(res, 200, { ok: true, deleted: id })
+        } catch (e) {
+          return json(res, vmPoolHttpStatus(e.code), {
             ok: false,
-            error: {
-              message: result.error === 'vm_pool_in_use' ? '仍有密钥绑定该账号池' : '账号池不存在',
-              code: result.error,
-              keys: result.keys,
-            },
+            error: { message: String(e.message || e), code: e.code || 'delete_failed' },
           })
         }
-        syncVmPoolToSchedulerPool(apiKeyStore.db, 'delete', { id })
-        notifySchedulerConfigChanged('panel_vm_pool_delete')
-        return json(res, 200, { ok: true, deleted: id })
       }
       if (req.method === 'GET' && p === '/api/panel/api-keys') {
         const ident = panelIdentity(req)
