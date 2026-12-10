@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.157 — 2026-12-10 · Anthropic 自定义工具 1:1 扁平直传（移除 `mcp__ext__` 桥接）并钉选 CRAG `6.0.16` 消除 0 工具内置注入（#3870）
+
+- **Rust `kin-gateway` 工具名 1:1 扁平直传（#3870）**：
+  - `scheduler/crates/gateway-proto/src/body_prep.rs` 移除历史 PTY 时代的 `mcp__ext__*` 改名桥接，以 `sanitize_flat_anthropic_tool_name` 替代：合法 3 段 `mcp__<srv>__<tool>` 与合法非 `mcp__` 扁平工具名（`^[A-Za-z0-9_-]{1,64}$`，含自定义工具及与 CC 内置重名的小写/大写工具）直接 1:1 原样透传；非法字符、超 64 字节或畸形 2 段 `mcp__*`（折叠为 `mcp_*`）仍经净化并由 `id_map` 去重还原。
+  - `scheduler/crates/gateway-platform/src/cc_native.rs` 在对象形态 `input_schema` 缺少 `"type"` 时自动补齐 `"type": "object"`，确保 OpenAI / 自定义扁平工具符合 Anthropic schema 契约。
+- **钉选 CRAG `6.0.16-native-v4`（`payload-2026.12.10-crag-6.0.16`，零密钥轮换，#3870）**：
+  - `deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 更新推荐版本为 `payload-2026.12.10-crag-6.0.16`（关联内核 PR `dofastted/crag#87`）：默认 `native_tools_mode: "caller"` 下，当调用方声明 0 工具（省略 `tools`、`tools: []` 或 `tool_choice: "none"`）时出站直接发送 `"tools": []`，不再注入 14 个未声明的 Claude Code 内置工具；仅在显式 `preserve_native` / `merge_native` / `native` 模式下保留内置工具回退。
+- **验证**：
+  - 本地与 CI：`cargo +1.86.0 fmt --check` / `clippy --workspace --all-targets -- -D warnings` / `test --workspace --locked`、`npm run test:ci`（13/13，含 PG18 + Redis 8 + `kin-scheduler`）、`payload` 与 `kernel-catalog` 单测（55/55）、`deploy/payload.json` 11/11 CRAG 资产与 GitHub Release `payload-2026.12.10-crag-6.0.16` 一致性校验全过。
+  - 端到端与实网：`cli-replay -strict-v6 -strict-v337 -strict-anthropic` + `kin-gateway` + `CRAG 6.0.16-native-v4` + `claude 2.1.337` 100/100 通过（0 违规）；`ph24` `vm-32` 单槽金丝雀实测 7/7 真实 Anthropic OAuth 链路全 HTTP `200`（0 协议错误）。
+
 ## 2.0.156 — 2026-12-10 · 请求日志与面板同时显示“请求强度”和“实际发出强度”（#3829，接管 #2997）、`/diagnose` 不再把共享模式的 Codex 槽误报为 `codex_kernel_down`（#3858，接管 #3856，Fixes #3850）
 
 本版是两个只影响观测的低风险合并：一个改日志字段与面板列，一个改诊断输出。

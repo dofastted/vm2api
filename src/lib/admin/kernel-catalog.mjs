@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.10-crag-6.0.16',
+    label:
+      '6.0.16（推荐）默认 caller 模式下 0 工具轮次出站 tools: []（不再注入 14 个未声明 CC 内置工具），配合直传扁平工具契约消除 0 工具越界调用，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+    size: 204051410,
+    manifestSha256: '25d51a10ce2a397a5290354aca9d5f97c044ebe8399c9e29848c875076ca518e',
+    sha256: '72abf9c95523623d740db3b91bd8973a3375cc1d6906d1ea8d472e0ec5dc190f',
+  },
+  {
     tag: 'payload-2026.12.10-crag-6.0.15',
     label:
-      '6.0.15（推荐）隔离调用方工具契约（有自定义工具时不再强拼未声明 CC 内置工具，根治 rawName="Bash" 契约越界），含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+      '6.0.15 隔离调用方工具契约（有自定义工具时不再强拼未声明 CC 内置工具，根治 rawName="Bash" 契约越界），含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
     size: 204052409,
     manifestSha256: 'af6b2551bd55a93ac58d0f19bf6cdde1f27c6bc21825ffdcbf8a5e55b88102b2',
     sha256: 'cb84cb6a4f67058f6d97704dec8e2084f636107121b19f4c72bd84ba97280f42',

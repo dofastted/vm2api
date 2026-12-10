@@ -386,19 +386,14 @@ fn body_prep_transforms_tools_eager_streaming_cache_breakpoints_and_thinking() {
     assert!(out.get("thread").is_none());
     assert!(out.get("diagnostics").is_none());
 
-    // Tool names rewritten to 3-segment mcp__ext__* with reverse map, eager_input_streaming respected.
-    assert_eq!(out["tools"][0]["name"], "mcp__ext__my_custom_tool");
+    // Valid tool names pass through flat 1:1 (no mcp__ext__ prefix); eager_input_streaming respected.
+    assert_eq!(out["tools"][0]["name"], "my_custom_tool");
     assert_eq!(out["tools"][0]["eager_input_streaming"], true);
-    assert_eq!(out["tools"][1]["name"], "mcp__ext__opt_out_tool");
+    assert_eq!(out["tools"][1]["name"], "opt_out_tool");
     assert_eq!(out["tools"][1]["eager_input_streaming"], false);
     assert!(out["tools"][2].get("eager_input_streaming").is_none());
-    assert_eq!(out["tool_choice"]["name"], "mcp__ext__my_custom_tool");
-    assert_eq!(
-        prep.tool_name_reverse
-            .get("mcp__ext__my_custom_tool")
-            .map(String::as_str),
-        Some("my_custom_tool")
-    );
+    assert_eq!(out["tool_choice"]["name"], "my_custom_tool");
+    assert!(prep.tool_name_reverse.is_empty());
 
     // Foreign thinking block dropped; own kept; open loop not hit because user turn followed.
     assert_eq!(prep.thinking_filtered.dropped, 1);
@@ -827,7 +822,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     let wire_id = map_tool_use_id_for_account(seed, orig_id);
 
     let mut tool_name_restore = BTreeMap::new();
-    tool_name_restore.insert("mcp__ext__custom_fn".to_owned(), "custom_fn".to_owned());
+    tool_name_restore.insert("custom_fn".to_owned(), "custom.fn".to_owned());
 
     let mask_cfg = PersonaResponseMaskConfig::build(
         &["SECRET_INJECTED_BLOCK_XYZ".to_owned()],
@@ -862,7 +857,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi SECRET_INJECTED_\"}}}}\n\n",
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"BLOCK_XYZ ok\"}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
-            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__ext__custom_fn\",\"input\":{{}}}}}}\n\n",
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"custom_fn\",\"input\":{{}}}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
             "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
         ),
@@ -885,7 +880,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     assert!(out.contains("Hi "));
     assert!(out.contains("ok"));
     // Tool name & Feistel tool ID both restored!
-    assert!(out.contains("\"name\":\"custom_fn\""));
+    assert!(out.contains("\"name\":\"custom.fn\""));
     assert!(out.contains(&format!("\"id\":\"{orig_id}\"")));
 }
 
@@ -1805,7 +1800,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
                         "content": {
                             "type": "tool_search_tool_search_result",
                             "tool_references": [
-                                {"type": "tool_reference", "tool_name": "beta_search"}
+                                {"type": "tool_reference", "tool_name": "beta.search"}
                             ]
                         }
                     }
@@ -1817,31 +1812,28 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][0]["content"][0]["tool_references"][0]["tool_name"],
-        "mcp__ext__alpha_lookup"
+        "alpha_lookup"
     );
     assert_eq!(
         body["messages"][0]["content"][1]["content"]["tool_references"][0]["tool_name"],
-        "mcp__ext__beta_search"
+        "beta_search_2"
     );
+    assert!(!reverse.contains_key("alpha_lookup"));
     assert_eq!(
-        reverse.get("mcp__ext__alpha_lookup").map(String::as_str),
-        Some("alpha_lookup")
-    );
-    assert_eq!(
-        reverse.get("mcp__ext__beta_search").map(String::as_str),
-        Some("beta_search")
+        reverse.get("beta_search_2").map(String::as_str),
+        Some("beta.search")
     );
 
-    // SSE restore must restore BOTH top-level and nested `content.tool_references`.
+    // SSE restore passes flat alpha_lookup through and restores sanitized+deduped beta.search.
     let mut sse_top = json!({
         "type": "content_block_start",
         "index": 0,
         "content_block": {
             "type": "tool_search_tool_result",
-            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__alpha_lookup"}]
+            "tool_references": [{"type": "tool_reference", "tool_name": "alpha_lookup"}]
         }
     });
-    assert!(restore_tool_names_in_event(&mut sse_top, &reverse));
+    assert!(!restore_tool_names_in_event(&mut sse_top, &reverse));
     assert_eq!(
         sse_top["content_block"]["tool_references"][0]["tool_name"],
         "alpha_lookup"
@@ -1854,14 +1846,14 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
             "type": "tool_search_tool_result",
             "content": {
                 "type": "tool_search_tool_search_result",
-                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__beta_search"}]
+                "tool_references": [{"type": "tool_reference", "tool_name": "beta_search_2"}]
             }
         }
     });
     assert!(restore_tool_names_in_event(&mut sse_nested, &reverse));
     assert_eq!(
         sse_nested["content_block"]["content"]["tool_references"][0]["tool_name"],
-        "beta_search"
+        "beta.search"
     );
 }
 
@@ -2154,28 +2146,27 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
         )
         .unwrap();
         let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
-        assert_eq!(out["tools"][0]["name"], "mcp__ext__FutureCcTool_2027");
-        assert_eq!(
-            prep.tool_name_reverse
-                .get("mcp__ext__FutureCcTool_2027")
-                .map(String::as_str),
-            Some("FutureCcTool_2027")
-        );
+        assert_eq!(out["tools"][0]["name"], "FutureCcTool_2027");
+        assert!(prep.tool_name_reverse.is_empty());
         assert_eq!(out["tools"][0]["input_schema"], custom_schema);
     }
 
-    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption
-    //    and non-official custom tools ALWAYS serialize as valid 3-segment `mcp__ext__<sanitized_name>`.
+    // 3. Valid custom tools pass flat 1:1; invalid/overlong/malformed-2-segment names serialize
+    //    via `sanitize_flat_anthropic_tool_name` (never prepending `mcp__ext__`).
     let spec = ClaudeCodeSpec::embedded();
     assert!(!is_valid_anthropic_tool_name("bad tool!"));
     assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
     assert_eq!(
+        wire_tool_name_with_spec("FutureCcTool_2027", false, false, true, None, false, &spec),
+        "FutureCcTool_2027"
+    );
+    assert_eq!(
         wire_tool_name_with_spec("bad tool!", true, true, true, None, false, &spec),
-        "mcp__ext__bad_tool_"
+        "bad_tool_"
     );
     assert_eq!(
         wire_tool_name_with_spec("bash", true, false, true, None, false, &spec),
-        "mcp__ext__bash"
+        "bash"
     );
     assert_eq!(
         wire_tool_name_with_spec(
@@ -2187,11 +2178,25 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
             false,
             &spec
         ),
-        "mcp__ext__alterdo_media_video"
+        "alterdo_media_video"
     );
     assert_eq!(
         wire_tool_name_with_spec("mcp__git__status", false, false, true, None, false, &spec),
         "mcp__git__status"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("mcp__foo", false, false, true, None, false, &spec),
+        "mcp_foo"
+    );
+    assert_eq!(sanitize_flat_anthropic_tool_name("搜索"), "__");
+    assert_eq!(sanitize_flat_anthropic_tool_name(""), "tool");
+    assert_eq!(
+        sanitize_flat_anthropic_tool_name(&"x".repeat(70)),
+        "x".repeat(64)
+    );
+    assert_eq!(
+        sanitize_flat_anthropic_tool_name(&format!("mcp__{}", "y".repeat(70))),
+        format!("mcp_{}", "y".repeat(59))
     );
     assert!(crate::spec::FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&"x-claude-code-upload-ahead"));
 }
@@ -2219,7 +2224,7 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
                     },
                     {
                         "type": "tool_addition",
-                        "tool": {"type": "tool_reference", "name": "extra_ref_tool"}
+                        "tool": {"type": "tool_reference", "name": "extra.ref.tool"}
                     },
                     {
                         "type": "tool_removal",
@@ -2243,30 +2248,24 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][1]["content"][0]["tool"]["definition"]["name"],
-        "mcp__ext__inline_lookup"
+        "inline_lookup"
     );
     assert_eq!(
         body["messages"][1]["content"][1]["tool"]["name"],
-        "mcp__ext__extra_ref_tool"
+        "extra_ref_tool"
     );
     assert_eq!(
         body["messages"][1]["content"][2]["tool"]["name"],
-        "mcp__ext__inline_lookup"
+        "inline_lookup"
     );
     // Provider server tool `advisor` inside `tool_removal` must NOT be rewritten.
     assert_eq!(body["messages"][1]["content"][3]["tool"]["name"], "advisor");
-    assert_eq!(body["tool_choice"]["name"], "mcp__ext__inline_lookup");
+    assert_eq!(body["tool_choice"]["name"], "inline_lookup");
+    assert_eq!(body["messages"][2]["content"][0]["name"], "inline_lookup");
+    assert!(!reverse.contains_key("inline_lookup"));
     assert_eq!(
-        body["messages"][2]["content"][0]["name"],
-        "mcp__ext__inline_lookup"
-    );
-    assert_eq!(
-        reverse.get("mcp__ext__inline_lookup").map(String::as_str),
-        Some("inline_lookup")
-    );
-    assert_eq!(
-        reverse.get("mcp__ext__extra_ref_tool").map(String::as_str),
-        Some("extra_ref_tool")
+        reverse.get("extra_ref_tool").map(String::as_str),
+        Some("extra.ref.tool")
     );
 
     // Non-streaming 2xx JSON response & inline tool_addition/tool_removal block restoration.
@@ -2275,17 +2274,17 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         "type": "message",
         "role": "assistant",
         "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": "mcp__ext__inline_lookup", "input": {}},
+            {"type": "tool_use", "id": "toolu_1", "name": "inline_lookup", "input": {}},
             {
                 "type": "tool_addition",
                 "tool": {
                     "type": "tool_definition",
-                    "definition": {"name": "mcp__ext__inline_lookup", "input_schema": {"type": "object"}}
+                    "definition": {"name": "inline_lookup", "input_schema": {"type": "object"}}
                 }
             },
             {
                 "type": "tool_removal",
-                "tool": {"type": "tool_reference", "name": "mcp__ext__extra_ref_tool"}
+                "tool": {"type": "tool_reference", "name": "extra_ref_tool"}
             }
         ]
     });
@@ -2295,7 +2294,7 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         resp["content"][1]["tool"]["definition"]["name"],
         "inline_lookup"
     );
-    assert_eq!(resp["content"][2]["tool"]["name"], "extra_ref_tool");
+    assert_eq!(resp["content"][2]["tool"]["name"], "extra.ref.tool");
 }
 
 #[test]
