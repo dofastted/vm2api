@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const execFileAsync = promisify(execFile)
 
 test('installation payload verifies and stages without cc-node', (t) => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))
@@ -156,4 +159,155 @@ test('macOS host preparation binds the platform UUID and does not overwrite it o
   assert.equal(run(original).status, 0)
   assert.equal(run('87654321-90AB-CDEF-1234-567890ABCDEF').status, 1)
   assert.equal(fs.readFileSync(file, 'utf8'), '1234567890abcdef1234567890abcdef\n')
+})
+
+test('install.sh syncs crag-debian13 OS assets on amd64 via running container or host node and skips when current (#2784)', async (t) => {
+  const installer = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+  assert.match(installer, /update_default_crag\(\)[\s\S]*?sync_crag_debian13_os/)
+
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'install-crag-os-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const bin = path.join(dest, 'fake-bin')
+  fs.mkdirSync(path.join(dest, 'deploy'), { recursive: true })
+  fs.mkdirSync(path.join(dest, 'scripts'), { recursive: true })
+  fs.mkdirSync(bin, { recursive: true })
+  fs.copyFileSync(path.join(root, 'scripts/fetch-payload.mjs'), path.join(dest, 'scripts/fetch-payload.mjs'))
+
+  const assetPayloads = {
+    'kin-kvm-debian-13.erofs': Buffer.from('erofs-v1-fixture'),
+    vmlinuz: Buffer.from('vmlinuz-v1-fixture'),
+    'initrd.img': Buffer.from('initrd-v1-fixture'),
+    'vmlinuz-custom': Buffer.from('vmlinuz-custom-v1-fixture'),
+    'initrd.img-custom': Buffer.from('initrd-custom-v1-fixture'),
+  }
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex')
+  const writeManifest = (tag) => {
+    const doc = {
+      repo: 'dofastted/vm2api',
+      release: 'payload-core',
+      crag_debian13_release: {
+        tag,
+        dest_dir: 'share/os/crag-debian13',
+        assets: {
+          'kin-kvm-debian-13.erofs': {
+            size: assetPayloads['kin-kvm-debian-13.erofs'].length,
+            sha256: sha(assetPayloads['kin-kvm-debian-13.erofs']),
+          },
+          vmlinuz: { size: assetPayloads.vmlinuz.length, sha256: sha(assetPayloads.vmlinuz) },
+          'initrd.img': { size: assetPayloads['initrd.img'].length, sha256: sha(assetPayloads['initrd.img']) },
+        },
+        custom_kernel: {
+          tag,
+          assets: {
+            'vmlinuz-custom': {
+              size: assetPayloads['vmlinuz-custom'].length,
+              sha256: sha(assetPayloads['vmlinuz-custom']),
+            },
+            'initrd.img-custom': {
+              size: assetPayloads['initrd.img-custom'].length,
+              sha256: sha(assetPayloads['initrd.img-custom']),
+            },
+          },
+        },
+      },
+      files: [],
+    }
+    fs.writeFileSync(path.join(dest, 'deploy/payload.json'), `${JSON.stringify(doc, null, 2)}\n`)
+  }
+  writeManifest('os-v1')
+
+  let httpHits = 0
+  const server = http.createServer((req, res) => {
+    httpHits += 1
+    const name = path.posix.basename(req.url || '')
+    if (!Object.hasOwn(assetPayloads, name)) {
+      res.writeHead(404).end('not found')
+      return
+    }
+    res.writeHead(200).end(assetPayloads[name])
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+  // Shim id, uname, and docker (simulating running control-plane container mapped to `dest`).
+  fs.writeFileSync(path.join(bin, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o755 })
+  fs.writeFileSync(
+    path.join(bin, 'uname'),
+    '#!/bin/sh\nif [ "${1:-}" = "-m" ]; then echo "${TEST_UNAME_M:-x86_64}"; else echo Linux; fi\n',
+    { mode: 0o755 },
+  )
+  fs.writeFileSync(
+    path.join(bin, 'docker'),
+    [
+      '#!/usr/bin/env node',
+      'const { spawnSync } = require("node:child_process")',
+      'const fs = require("node:fs")',
+      'const args = process.argv.slice(2)',
+      'if (args[0] === "inspect") {',
+      '  console.log(process.env.TEST_CONTAINER_RUNNING === "1" ? "true" : "false")',
+      '  process.exit(0)',
+      '}',
+      'if (args[0] === "exec") {',
+      '  let i = 1',
+      '  const extraEnv = {}',
+      '  while (args[i] === "-e") {',
+      '    const kv = String(args[i + 1] || "")',
+      '    const eq = kv.indexOf("=")',
+      '    if (eq > 0) extraEnv[kv.slice(0, eq)] = kv.slice(eq + 1)',
+      '    i += 2',
+      '  }',
+      '  const cmd = args.slice(i + 1).map((a) => String(a).replaceAll("/opt/vm2api", process.env.TEST_HOST_DEST))',
+      '  if (cmd[0] === "test" && cmd[1] === "-f") process.exit(fs.existsSync(cmd[2]) ? 0 : 1)',
+      '  if (cmd[0] === "node") {',
+      '    const r = spawnSync(process.execPath, cmd.slice(1), { env: { ...process.env, ...extraEnv }, stdio: "inherit" })',
+      '    process.exit(r.status ?? 1)',
+      '  }',
+      '}',
+      'process.exit(1)',
+    ].join('\n') + '\n',
+    { mode: 0o755 },
+  )
+
+  const runSync = async (extraEnv = {}) => {
+    const res = await execFileAsync('bash', [path.join(root, 'deploy/install.sh'), 'crag-os-sync', '--dir', dest], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${path.dirname(process.execPath)}:${process.env.PATH}`,
+        TEST_HOST_DEST: dest,
+        TEST_CONTAINER_RUNNING: '1',
+        TEST_UNAME_M: 'x86_64',
+        VM2API_PAYLOAD_BASE_URL: baseUrl,
+        ...extraEnv,
+      },
+    })
+    return { status: 0, ...res }
+  }
+
+  // 1. Fresh install / missing share/os/crag-debian13 -> downloads and verifies all 5 OS + custom-kernel files.
+  const first = await runSync()
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(httpHits, 5)
+  for (const [name, expected] of Object.entries(assetPayloads)) {
+    assert.deepEqual(fs.readFileSync(path.join(dest, 'share/os/crag-debian13', name)), expected)
+  }
+
+  // 2. Second run with unchanged manifest hits --check fast path (0 HTTP downloads).
+  const second = await runSync()
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(httpHits, 5)
+
+  // 3. Upgrade changes pinned vmlinuz + host fallback when container is stopped -> re-fetches changed file only.
+  assetPayloads.vmlinuz = Buffer.from('vmlinuz-v2-upgraded-fixture')
+  writeManifest('os-v2')
+  const upgraded = await runSync({ TEST_CONTAINER_RUNNING: '0' })
+  assert.equal(upgraded.status, 0, upgraded.stderr)
+  assert.equal(httpHits, 6)
+  assert.deepEqual(fs.readFileSync(path.join(dest, 'share/os/crag-debian13/vmlinuz')), assetPayloads.vmlinuz)
+
+  // 4. arm64 host skips cleanly without HTTP downloads.
+  const arm64 = await runSync({ TEST_UNAME_M: 'aarch64' })
+  assert.equal(arm64.status, 0, arm64.stderr)
+  assert.equal(httpHits, 6)
 })

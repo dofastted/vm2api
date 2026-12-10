@@ -14,6 +14,7 @@
  */
 import crypto from 'node:crypto'
 import { getDb, withTransaction } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
   description: '',
@@ -36,6 +37,7 @@ export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
   session_ttl_seconds: 86400,
   session_busy_wait_ms: 0,
   session_overflow_policy: 'spill_immediately',
+  unbound_idle_first_window_seconds: null,
   system_prompt_mode: 'inherit_global',
   system_prompt_preset: 'official_full',
   system_prompt_text: '',
@@ -107,6 +109,12 @@ function encodeJsonStringArray(values, jsonFallback) {
   return '[]'
 }
 
+function normalizeNullableIdleFirstWindow(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.trunc(n) : null
+}
+
 function rowToMember(row) {
   if (!row) return null
   return {
@@ -150,6 +158,8 @@ function rowToPool(row, members = []) {
     session_ttl_seconds: Number(row.session_ttl_seconds),
     session_busy_wait_ms: Number(row.session_busy_wait_ms),
     session_overflow_policy: row.session_overflow_policy,
+    unbound_idle_first_window_seconds:
+      row.unbound_idle_first_window_seconds == null ? null : Number(row.unbound_idle_first_window_seconds),
     system_prompt_mode: row.system_prompt_mode,
     system_prompt_preset: row.system_prompt_preset,
     system_prompt_text: row.system_prompt_text ?? '',
@@ -206,6 +216,39 @@ function rowToPenalty(row) {
   }
 }
 
+function rowToBoundKeySummary(row) {
+  if (!row) return null
+  return {
+    api_key_id: row.api_key_id,
+    pool_id: row.pool_id,
+    name: row.name ?? null,
+    key_prefix: row.key_prefix ?? null,
+    status: row.status ?? 'active',
+    is_default: Boolean(Number(row.is_default)),
+    pool_binding_mode: row.pool_binding_mode === 'strict_pool' ? 'strict_pool' : 'legacy_scope',
+    max_concurrency: Number(row.max_concurrency) || 0,
+    rpm: Number(row.rpm) || 0,
+    requests: Number(row.requests) || 0,
+  }
+}
+
+const BOUND_KEY_SUMMARY_SELECT = `
+  SELECT
+    b.api_key_id,
+    b.pool_id,
+    b.is_default,
+    b.created_at,
+    k.name,
+    k.key_prefix,
+    k.status,
+    k.pool_binding_mode,
+    k.max_concurrency,
+    k.rpm,
+    k.requests
+  FROM api_key_pool_bindings b
+  INNER JOIN api_keys k ON k.id = b.api_key_id
+`
+
 function mapConstraint(error, { op = '' } = {}) {
   const message = String(error?.message || error)
   const code = String(error?.code || error?.pgCode || '')
@@ -226,26 +269,24 @@ function mapConstraint(error, { op = '' } = {}) {
   return error
 }
 
-export class SchedulerPoolsRepo {
-  constructor(db = getDb()) {
-    this.db = db
-    this._listPools = db.prepare('SELECT * FROM scheduler_pools ORDER BY sort_order, created_at, id')
-    this._getPool = db.prepare('SELECT * FROM scheduler_pools WHERE id = ?')
-    this._getPoolBySlug = db.prepare('SELECT * FROM scheduler_pools WHERE LOWER(slug) = LOWER(?)')
-    this._insertPool = db.prepare(`
+const LAZY_SYNC_STATEMENTS = Object.freeze({
+  _listPools: 'SELECT * FROM scheduler_pools ORDER BY sort_order, created_at, id',
+  _getPool: 'SELECT * FROM scheduler_pools WHERE id = ?',
+  _getPoolBySlug: 'SELECT * FROM scheduler_pools WHERE LOWER(slug) = LOWER(?)',
+  _insertPool: `
       INSERT INTO scheduler_pools (
         id, slug, name, description, enabled, exclusive_members, provider_scope,
         plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
         intra_tier_strategy, session_queue_max, session_queue_timeout_ms, queue_wait_ms,
         queue_max, machine_sticky_enabled, machine_ttl_seconds, session_sticky_enabled,
-        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy,
+        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy, unbound_idle_first_window_seconds,
         system_prompt_mode, system_prompt_preset, system_prompt_text, client_system_policy,
         jev_profile, required_runtime_capabilities_json, config_version, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
-    `)
-    this._updatePool = db.prepare(`
+    `,
+  _updatePool: `
       UPDATE scheduler_pools SET
         slug = ?,
         name = ?,
@@ -269,6 +310,7 @@ export class SchedulerPoolsRepo {
         session_ttl_seconds = ?,
         session_busy_wait_ms = ?,
         session_overflow_policy = ?,
+        unbound_idle_first_window_seconds = ?,
         system_prompt_mode = ?,
         system_prompt_preset = ?,
         system_prompt_text = ?,
@@ -278,114 +320,65 @@ export class SchedulerPoolsRepo {
         config_version = config_version + 1,
         updated_at = ?
       WHERE id = ?
-    `)
-    this._touchPool = db.prepare(
-      'UPDATE scheduler_pools SET config_version = config_version + 1, updated_at = ? WHERE id = ?',
-    )
-    this._deletePool = db.prepare('DELETE FROM scheduler_pools WHERE id = ?')
-
-    this._membersByPool = db.prepare(
-      'SELECT * FROM scheduler_pool_members WHERE pool_id = ? ORDER BY member_order, node_type, node_id',
-    )
-    this._allMembers = db.prepare(
-      'SELECT * FROM scheduler_pool_members ORDER BY pool_id, member_order, node_type, node_id',
-    )
-    this._clearMembers = db.prepare('DELETE FROM scheduler_pool_members WHERE pool_id = ?')
-    this._insertMember = db.prepare(`
+    `,
+  _touchPool: 'UPDATE scheduler_pools SET config_version = config_version + 1, updated_at = ? WHERE id = ?',
+  _deletePool: 'DELETE FROM scheduler_pools WHERE id = ?',
+  _membersByPool: 'SELECT * FROM scheduler_pool_members WHERE pool_id = ? ORDER BY member_order, node_type, node_id',
+  _allMembers: 'SELECT * FROM scheduler_pool_members ORDER BY pool_id, member_order, node_type, node_id',
+  _clearMembers: 'DELETE FROM scheduler_pool_members WHERE pool_id = ?',
+  _insertMember: `
       INSERT INTO scheduler_pool_members (
         pool_id, node_type, node_id, enabled, member_role,
         weight_tier_override, sub_weight_override, member_order, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    this._deleteNodeMembers = db.prepare('DELETE FROM scheduler_pool_members WHERE node_type = ? AND node_id = ?')
-
-    this._bindingsByPool = db.prepare(
-      'SELECT * FROM api_key_pool_bindings WHERE pool_id = ? ORDER BY is_default DESC, api_key_id',
-    )
-    this._bindingsByKey = db.prepare(
-      'SELECT * FROM api_key_pool_bindings WHERE api_key_id = ? ORDER BY is_default DESC, pool_id',
-    )
-    this._allBindings = db.prepare('SELECT * FROM api_key_pool_bindings ORDER BY api_key_id, is_default DESC, pool_id')
-    this._boundKeySummariesByPool = db.prepare(`
-      SELECT
-        b.api_key_id,
-        b.pool_id,
-        b.is_default,
-        b.created_at,
-        k.name,
-        k.key_prefix,
-        k.status,
-        k.pool_binding_mode,
-        k.max_concurrency,
-        k.rpm,
-        k.requests
-      FROM api_key_pool_bindings b
-      INNER JOIN api_keys k ON k.id = b.api_key_id
+    `,
+  _deleteNodeMembers: 'DELETE FROM scheduler_pool_members WHERE node_type = ? AND node_id = ?',
+  _bindingsByPool: 'SELECT * FROM api_key_pool_bindings WHERE pool_id = ? ORDER BY is_default DESC, api_key_id',
+  _bindingsByKey: 'SELECT * FROM api_key_pool_bindings WHERE api_key_id = ? ORDER BY is_default DESC, pool_id',
+  _allBindings: 'SELECT * FROM api_key_pool_bindings ORDER BY api_key_id, is_default DESC, pool_id',
+  _boundKeySummariesByPool: `${BOUND_KEY_SUMMARY_SELECT}
       WHERE b.pool_id = ? AND k.deleted_at IS NULL
       ORDER BY b.is_default DESC, k.created_at, b.api_key_id
-    `)
-    this._allBoundKeySummaries = db.prepare(`
-      SELECT
-        b.api_key_id,
-        b.pool_id,
-        b.is_default,
-        b.created_at,
-        k.name,
-        k.key_prefix,
-        k.status,
-        k.pool_binding_mode,
-        k.max_concurrency,
-        k.rpm,
-        k.requests
-      FROM api_key_pool_bindings b
-      INNER JOIN api_keys k ON k.id = b.api_key_id
+    `,
+  _allBoundKeySummaries: `${BOUND_KEY_SUMMARY_SELECT}
       WHERE k.deleted_at IS NULL
       ORDER BY b.pool_id, b.is_default DESC, k.created_at, b.api_key_id
-    `)
-    this._countKeysByPool = db.prepare('SELECT COUNT(*) AS n FROM api_key_pool_bindings WHERE pool_id = ?')
-    this._countNonDeletedKeysByPool = db.prepare(`
+    `,
+  _countKeysByPool: 'SELECT COUNT(*) AS n FROM api_key_pool_bindings WHERE pool_id = ?',
+  _countNonDeletedKeysByPool: `
       SELECT COUNT(*) AS n
       FROM api_key_pool_bindings b
       INNER JOIN api_keys k ON k.id = b.api_key_id
       WHERE b.pool_id = ? AND k.deleted_at IS NULL
-    `)
-    this._countActiveKeysByPool = db.prepare(`
+    `,
+  _countActiveKeysByPool: `
       SELECT COUNT(*) AS n
       FROM api_key_pool_bindings b
       INNER JOIN api_keys k ON k.id = b.api_key_id
       WHERE b.pool_id = ? AND k.deleted_at IS NULL AND k.status = 'active'
-    `)
-    this._clearKeyBindings = db.prepare('DELETE FROM api_key_pool_bindings WHERE api_key_id = ?')
-    this._clearBindingsForPool = db.prepare('DELETE FROM api_key_pool_bindings WHERE pool_id = ?')
-    this._insertKeyBinding = db.prepare(`
+    `,
+  _clearKeyBindings: 'DELETE FROM api_key_pool_bindings WHERE api_key_id = ?',
+  _clearBindingsForPool: 'DELETE FROM api_key_pool_bindings WHERE pool_id = ?',
+  _insertKeyBinding: `
       INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at)
       VALUES (?, ?, ?, ?)
-    `)
-    this._insertKeyBindingIgnore = db.prepare(`
+    `,
+  _insertKeyBindingIgnore: `
       INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at)
       VALUES (?, ?, ?, ?)
       ON CONFLICT (api_key_id, pool_id) DO NOTHING
-    `)
-    this._promoteBindingDefault = db.prepare(
-      'UPDATE api_key_pool_bindings SET is_default = 1 WHERE api_key_id = ? AND pool_id = ?',
-    )
-    this._clearFallbackRef = db.prepare('UPDATE scheduler_pools SET fallback_pool_id = NULL WHERE fallback_pool_id = ?')
-    this._clearStickyForPool = db.prepare('DELETE FROM scheduler_sticky_bindings WHERE pool_id = ?')
-    this._resetMachineStickyPool = db.prepare(
-      "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = ?",
-    )
-    this._resetMachineStickyPoolNode = db.prepare(
-      "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = ? AND node_type = ? AND node_id = ?",
-    )
-    this._updateKeyDefaultPool = db.prepare('UPDATE api_keys SET default_pool_id = ? WHERE id = ?')
-    this._updateKeyDefaultAndVmPool = db.prepare(
-      "UPDATE api_keys SET default_pool_id = ?, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE ? END WHERE id = ?",
-    )
-    this._updateKeyDefaultAndMode = db.prepare(
-      'UPDATE api_keys SET default_pool_id = ?, pool_binding_mode = ? WHERE id = ?',
-    )
-
-    this._upsertSticky = db.prepare(`
+    `,
+  _promoteBindingDefault: 'UPDATE api_key_pool_bindings SET is_default = 1 WHERE api_key_id = ? AND pool_id = ?',
+  _clearFallbackRef: 'UPDATE scheduler_pools SET fallback_pool_id = NULL WHERE fallback_pool_id = ?',
+  _clearStickyForPool: 'DELETE FROM scheduler_sticky_bindings WHERE pool_id = ?',
+  _resetMachineStickyPool: "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = ?",
+  _resetMachineStickyPoolNode:
+    "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = 'machine' AND pool_id = ? AND node_type = ? AND node_id = ?",
+  _updateKeyDefaultPool: 'UPDATE api_keys SET default_pool_id = ? WHERE id = ?',
+  _updateKeyDefaultAndVmPool:
+    "UPDATE api_keys SET default_pool_id = ?, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE ? END WHERE id = ?",
+  _updateKeyDefaultAndMode: 'UPDATE api_keys SET default_pool_id = ?, pool_binding_mode = ? WHERE id = ?',
+  _upsertSticky: `
       INSERT INTO scheduler_sticky_bindings (
         scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
         stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
@@ -400,16 +393,13 @@ export class SchedulerPoolsRepo {
         expires_at_ms = excluded.expires_at_ms,
         hits = excluded.hits,
         generation = excluded.generation
-    `)
-    this._listLiveSticky = db.prepare(
-      'SELECT * FROM scheduler_sticky_bindings WHERE expires_at_ms > ? ORDER BY scope_kind, pool_id, model_family, identity_id',
-    )
-    this._deleteSticky = db.prepare(
-      'DELETE FROM scheduler_sticky_bindings WHERE scope_kind = ? AND pool_id = ? AND model_family = ? AND identity_id = ?',
-    )
-    this._purgeSticky = db.prepare('DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= ?')
-
-    this._upsertPenalty = db.prepare(`
+    `,
+  _listLiveSticky:
+    'SELECT * FROM scheduler_sticky_bindings WHERE expires_at_ms > ? ORDER BY scope_kind, pool_id, model_family, identity_id',
+  _deleteSticky:
+    'DELETE FROM scheduler_sticky_bindings WHERE scope_kind = ? AND pool_id = ? AND model_family = ? AND identity_id = ?',
+  _purgeSticky: 'DELETE FROM scheduler_sticky_bindings WHERE expires_at_ms <= ?',
+  _upsertPenalty: `
       INSERT INTO scheduler_node_penalties (
         node_type, node_id, model_scope, reason, cooldown_until_ms, ladder_step, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -418,14 +408,32 @@ export class SchedulerPoolsRepo {
         cooldown_until_ms = excluded.cooldown_until_ms,
         ladder_step = excluded.ladder_step,
         updated_at = excluded.updated_at
-    `)
-    this._listActivePenalties = db.prepare(
-      'SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > ? ORDER BY node_type, node_id, model_scope',
-    )
-    this._deletePenalty = db.prepare(
-      'DELETE FROM scheduler_node_penalties WHERE node_type = ? AND node_id = ? AND model_scope = ?',
-    )
-    this._purgePenalties = db.prepare('DELETE FROM scheduler_node_penalties WHERE cooldown_until_ms <= ?')
+    `,
+  _listActivePenalties:
+    'SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > ? ORDER BY node_type, node_id, model_scope',
+  _deletePenalty: 'DELETE FROM scheduler_node_penalties WHERE node_type = ? AND node_id = ? AND model_scope = ?',
+  _purgePenalties: 'DELETE FROM scheduler_node_penalties WHERE cooldown_until_ms <= ?',
+})
+
+export class SchedulerPoolsRepo {
+  constructor(db = getDb(), { pgPool = null } = {}) {
+    this.db = db
+    this._pgPool = pgPool
+    this._stmts = new Map()
+  }
+
+  // Lazy so async PG18 GET routes execute 0 `db.prepare()` calls on instantiation.
+  _stmt(name, sql) {
+    let stmt = this._stmts.get(name)
+    if (!stmt) {
+      stmt = this.db.prepare(sql)
+      this._stmts.set(name, stmt)
+    }
+    return stmt
+  }
+
+  _resolvePgPool() {
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   list() {
@@ -488,6 +496,7 @@ export class SchedulerPoolsRepo {
         Number(input.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds),
         Number(input.session_busy_wait_ms ?? SCHEDULER_POOL_DEFAULTS.session_busy_wait_ms),
         input.session_overflow_policy ?? SCHEDULER_POOL_DEFAULTS.session_overflow_policy,
+        normalizeNullableIdleFirstWindow(input.unbound_idle_first_window_seconds),
         systemPromptMode,
         input.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset,
         input.system_prompt_text ?? SCHEDULER_POOL_DEFAULTS.system_prompt_text,
@@ -552,6 +561,9 @@ export class SchedulerPoolsRepo {
         patch.session_ttl_seconds !== undefined ? Number(patch.session_ttl_seconds) : existing.session_ttl_seconds,
         patch.session_busy_wait_ms !== undefined ? Number(patch.session_busy_wait_ms) : existing.session_busy_wait_ms,
         patch.session_overflow_policy ?? existing.session_overflow_policy,
+        patch.unbound_idle_first_window_seconds !== undefined
+          ? normalizeNullableIdleFirstWindow(patch.unbound_idle_first_window_seconds)
+          : existing.unbound_idle_first_window_seconds,
         systemPromptMode,
         patch.system_prompt_preset ?? existing.system_prompt_preset,
         patch.system_prompt_text !== undefined ? String(patch.system_prompt_text) : existing.system_prompt_text,
@@ -625,33 +637,11 @@ export class SchedulerPoolsRepo {
   }
 
   listBoundKeySummariesByPool(poolId) {
-    return this._boundKeySummariesByPool.all(poolId).map((row) => ({
-      api_key_id: row.api_key_id,
-      pool_id: row.pool_id,
-      name: row.name ?? null,
-      key_prefix: row.key_prefix ?? null,
-      status: row.status ?? 'active',
-      is_default: Boolean(Number(row.is_default)),
-      pool_binding_mode: row.pool_binding_mode === 'strict_pool' ? 'strict_pool' : 'legacy_scope',
-      max_concurrency: Number(row.max_concurrency) || 0,
-      rpm: Number(row.rpm) || 0,
-      requests: Number(row.requests) || 0,
-    }))
+    return this._boundKeySummariesByPool.all(poolId).map(rowToBoundKeySummary)
   }
 
   listAllBoundKeySummaries() {
-    return this._allBoundKeySummaries.all().map((row) => ({
-      api_key_id: row.api_key_id,
-      pool_id: row.pool_id,
-      name: row.name ?? null,
-      key_prefix: row.key_prefix ?? null,
-      status: row.status ?? 'active',
-      is_default: Boolean(Number(row.is_default)),
-      pool_binding_mode: row.pool_binding_mode === 'strict_pool' ? 'strict_pool' : 'legacy_scope',
-      max_concurrency: Number(row.max_concurrency) || 0,
-      rpm: Number(row.rpm) || 0,
-      requests: Number(row.requests) || 0,
-    }))
+    return this._allBoundKeySummaries.all().map(rowToBoundKeySummary)
   }
 
   countKeys(poolId) {
@@ -907,6 +897,75 @@ export class SchedulerPoolsRepo {
     const info = this._purgePenalties.run(Number(nowMs))
     return Number(info.changes) || 0
   }
+
+  async listAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.list()
+    return listSchedulerPoolsPgAsync(pgPool)
+  }
+
+  async getAsync(id) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.get(id)
+    const [poolRes, membersRes] = await Promise.all([
+      pgPool.query('SELECT * FROM scheduler_pools WHERE id = $1', [id]),
+      pgPool.query(
+        'SELECT * FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id',
+        [id],
+      ),
+    ])
+    const row = poolRes?.rows?.[0]
+    if (!row) return null
+    return rowToPool(row, (membersRes?.rows || []).map(rowToMember).filter(Boolean))
+  }
+
+  async listMembersAsync(poolId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listMembers(poolId)
+    const res = await pgPool.query(
+      'SELECT * FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id',
+      [poolId],
+    )
+    return (res?.rows || []).map(rowToMember).filter(Boolean)
+  }
+
+  async listBoundKeySummariesByPoolAsync(poolId) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listBoundKeySummariesByPool(poolId)
+    const res = await pgPool.query(
+      `${BOUND_KEY_SUMMARY_SELECT}
+       WHERE b.pool_id = $1 AND k.deleted_at IS NULL
+       ORDER BY b.is_default DESC, k.created_at, b.api_key_id`,
+      [poolId],
+    )
+    return (res?.rows || []).map(rowToBoundKeySummary).filter(Boolean)
+  }
+
+  async listAllBoundKeySummariesAsync() {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listAllBoundKeySummaries()
+    const res = await pgPool.query(
+      `${BOUND_KEY_SUMMARY_SELECT}
+       WHERE k.deleted_at IS NULL
+       ORDER BY b.pool_id, b.is_default DESC, k.created_at, b.api_key_id`,
+    )
+    return (res?.rows || []).map(rowToBoundKeySummary).filter(Boolean)
+  }
+
+  async listActiveNodePenaltiesAsync(nowMs = Date.now()) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.listActiveNodePenalties(nowMs)
+    return listActiveNodePenaltiesPgAsync(pgPool, nowMs)
+  }
+}
+
+for (const [name, sql] of Object.entries(LAZY_SYNC_STATEMENTS)) {
+  Object.defineProperty(SchedulerPoolsRepo.prototype, name, {
+    configurable: true,
+    get() {
+      return this._stmt(name, sql)
+    },
+  })
 }
 
 /**
@@ -916,7 +975,7 @@ export async function listSchedulerPoolsPgAsync(pgPool) {
   if (!pgPool || typeof pgPool.query !== 'function') return []
   const [poolsRes, membersRes] = await Promise.all([
     pgPool.query('SELECT * FROM scheduler_pools ORDER BY sort_order, created_at, id'),
-    pgPool.query('SELECT * FROM scheduler_pool_members ORDER BY member_order, node_type, node_id'),
+    pgPool.query('SELECT * FROM scheduler_pool_members ORDER BY pool_id, member_order, node_type, node_id'),
   ])
   const membersByPool = new Map()
   for (const row of membersRes?.rows || []) {
@@ -946,7 +1005,10 @@ export async function listLiveStickyBindingsPgAsync(pgPool, nowMs = Date.now()) 
  */
 export async function listActiveNodePenaltiesPgAsync(pgPool, nowMs = Date.now()) {
   if (!pgPool || typeof pgPool.query !== 'function') return []
-  const res = await pgPool.query('SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > $1', [Number(nowMs)])
+  const res = await pgPool.query(
+    'SELECT * FROM scheduler_node_penalties WHERE cooldown_until_ms > $1 ORDER BY node_type, node_id, model_scope',
+    [Number(nowMs)],
+  )
   return (res?.rows || []).map(rowToPenalty).filter(Boolean)
 }
 

@@ -2655,7 +2655,10 @@ export function extractPromptSpecInjectedBlocks({
       envLines.push(buildOfficial303Environment(identity || {}, { model: model || outbound?.model }))
     }
     const envText = envLines.join('\n')
-    if (envText) uncachedBlocks.push(envText)
+    if (envText) {
+      if (promptSpec.sections?.behavior_guidance) cachedBlocks.push(envText)
+      else uncachedBlocks.push(envText)
+    }
   }
 
   const standing = agentStandingVar(settings.switches, preset).trim()

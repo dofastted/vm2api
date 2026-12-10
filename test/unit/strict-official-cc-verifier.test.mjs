@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { sealClaudeCodeCch } from '../../src/lib/identity/cch.mjs'
 import {
   CLAUDE_CODE_SECURITY_MONITOR_MARKERS,
@@ -804,6 +808,22 @@ test('zero-width Unicode cloaking does not evade clone detection', () => {
   )
   assert.equal(detectCloneHarness({}, { system: '你是 Keli Agent，智能助手。' }), 'keli_agent')
   assert.equal(detectCloneHarness({}, { system: '你是 Toonflow 视频助手。' }), 'toonflow')
+  assert.equal(
+    detectCloneHarness({}, { system: 'You are Code\u200BBuddy Code.\n\n# Doing tasks\n# Tone and style' }),
+    'codebuddy',
+  )
+  assert.equal(detectCloneHarness({}, { system: '你是 WorkBuddy 编程助手。' }), 'codebuddy')
+  assert.equal(
+    detectCloneHarness({}, { system: '<codebuddy_background_info>\nmodel=eval\n</codebuddy_background_info>' }),
+    'codebuddy',
+  )
+  assert.equal(
+    detectCloneHarness({}, { system: 'Docs: /opt/wb/node_modules/@tencent-ai/codebuddy-code/dist/' }),
+    'codebuddy',
+  )
+  assert.equal(detectCloneHarness({}, { system: 'https://cnb.cool/codebuddy/codebuddy-code/-/issues' }), 'codebuddy')
+  assert.equal(detectCloneHarness({ 'user-agent': 'codebuddy-code/1.2.3' }, {}), 'codebuddy')
+  assert.equal(detectCloneHarness({}, { system: 'Compare CodeBuddy with Claude Code.' }), null)
   assert.equal(detectCloneHarness({}, { tools: [{ name: '__pi_deferred_placeholder__' }] }), 'pi')
 })
 
@@ -1460,4 +1480,145 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(spoofedRes.official, false)
   assert.equal(spoofedRes.tier, 'spoofed_cc')
   assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
+})
+
+test('Desktop Chat & Cowork local-agent accepts official-only non-core toolsets while keeping spoofer boundaries (#3054)', () => {
+  for (const name of ['ArtifactCheck', 'ArtifactComments', 'ArtifactData']) {
+    assert.equal(OFFICIAL_CLAUDE_CODE_TOOL_NAMES.has(name), true, name)
+    assert.equal(isOfficialClaudeToolName(name, { name }), true, name)
+  }
+  assert.equal(isOfficialClaudeToolName('mcp__OpenClaw__exec', { name: 'mcp__OpenClaw__exec' }), false)
+  assert.equal(detectCloneHarness({}, { tools: [{ name: 'mcp__OpenClaw__exec' }] }), 'openclaw')
+
+  const userText = 'Explain this system diagram and draft a summary artifact.'
+  const desktopChatTools = [
+    { name: 'Agent', input_schema: { type: 'object' } },
+    { name: 'Artifact', input_schema: { type: 'object' } },
+    { name: 'ArtifactCheck', input_schema: { type: 'object' } },
+    { name: 'ArtifactComments', input_schema: { type: 'object' } },
+    { name: 'ArtifactData', input_schema: { type: 'object' } },
+    { name: 'AskUserQuestion', input_schema: { type: 'object' } },
+    { name: 'DeferredToolPlaceholder', input_schema: { type: 'object' } },
+    { name: 'TodoWrite', input_schema: { type: 'object' } },
+    { name: 'ToolSearch', input_schema: { type: 'object' } },
+    { name: 'WebFetch', input_schema: { type: 'object' } },
+    { name: 'WebSearch', input_schema: { type: 'object' } },
+    { name: 'mcp__cowork__list_files', input_schema: { type: 'object' } },
+  ]
+  assert.equal(hasStandardOfficialCoreTools(desktopChatTools), false)
+
+  const directHeaders = makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.335 (external, local-agent, agent-sdk/0.3.335)',
+    'x-stainless-os': 'Windows',
+    'anthropic-client-platform': 'desktop_app',
+    'anthropic-client-version': '1.2.3',
+  })
+  const directBody = {
+    model: 'claude-opus-5-5',
+    max_tokens: 32000,
+    stream: true,
+    system: [
+      { type: 'text', text: billingLine('2.1.335', userText, 'local-agent') },
+      { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      {
+        type: 'text',
+        text: '<application_details>\nClaude is powering Cowork mode on desktop.\n</application_details>',
+      },
+    ],
+    tools: desktopChatTools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+  }
+
+  const directVerdict = verifyOfficialClaudeCode(directHeaders, directBody)
+  assert.equal(directVerdict.official, true, JSON.stringify(directVerdict))
+  assert.equal(directVerdict.tier, 'official_direct')
+  assert.equal(
+    isClaudeCodeFamilyRequest(directHeaders, directBody, { routing: { compatibility: { claude_code_only: true } } }),
+    true,
+  )
+  assert.equal(
+    isClaudeCodeFamilyRequest(
+      directHeaders,
+      { ...directBody, tools: [] },
+      { routing: { compatibility: { claude_code_only: true } } },
+    ),
+    false,
+  )
+  assert.equal(
+    isClaudeCodeFamilyRequest(
+      makeDirectHeaders({ 'user-agent': 'claude-cli/2.1.335 (external, cli)' }),
+      {
+        ...directBody,
+        system: [
+          { type: 'text', text: billingLine('2.1.335', userText, 'cli') },
+          { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        ],
+      },
+      { routing: { compatibility: { claude_code_only: true } } },
+    ),
+    false,
+  )
+
+  // Proxied Tier 3a Cowork local-agent without Bash/Read/Edit also passes when verified
+  const proxiedHeaders = {
+    'user-agent': 'Go-http-client/2.0',
+    'anthropic-version': '2023-06-01',
+    'anthropic-beta': 'claude-code-20250219',
+  }
+  const proxiedVerdict = verifyOfficialClaudeCode(proxiedHeaders, directBody, { detectProxiedOfficialCc: true })
+  assert.equal(proxiedVerdict.official, true, JSON.stringify(proxiedVerdict))
+  assert.equal(proxiedVerdict.tier, 'official_proxied')
+
+  // Spoofer / non-official tool mixed into Desktop local-agent tools MUST fail closed with missing_standard_tools
+  const pollutedDirect = verifyOfficialClaudeCode(directHeaders, {
+    ...directBody,
+    tools: [...desktopChatTools, { name: 'read_file', input_schema: { type: 'object' } }],
+  })
+  assert.equal(pollutedDirect.official, false)
+  assert.equal(pollutedDirect.tier, 'spoofed_cc')
+  assert.ok(pollutedDirect.failReasons.includes('missing_standard_tools'))
+
+  const pollutedProxied = verifyOfficialClaudeCode(
+    proxiedHeaders,
+    {
+      ...directBody,
+      tools: [...desktopChatTools, { name: 'bash_exec', input_schema: { type: 'object' } }],
+    },
+    { detectProxiedOfficialCc: true },
+  )
+  assert.equal(pollutedProxied.official, false)
+  assert.equal(pollutedProxied.tier, 'third_party')
+  assert.ok(pollutedProxied.failReasons.includes('missing_standard_tools'))
+})
+
+const specPathRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+
+test('official Claude Code tool names follow KIN_CLAUDE_CODE_SPEC_PATH, like the rest of the protocol layer', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cc-spec-path-'))
+  try {
+    const spec = JSON.parse(readFileSync(path.join(specPathRoot, 'src/config/claude-code-spec.json'), 'utf8'))
+    spec.tools = {
+      ...(spec.tools || {}),
+      official_builtin_names: [...(spec.tools?.official_builtin_names || []), 'ZzSpecPathProbe'],
+    }
+    const specPath = path.join(dir, 'claude-code-spec.json')
+    writeFileSync(specPath, JSON.stringify(spec))
+    const probe = [
+      "const v = await import('./src/lib/identity/official-cc-verifier.mjs')",
+      "const s = await import('./src/lib/protocol/claude-code-spec.mjs')",
+      "console.log(JSON.stringify({ verifier: v.OFFICIAL_CLAUDE_CODE_TOOL_NAMES.has('ZzSpecPathProbe'), spec: s.CLAUDE_CODE_SPEC_PATH }))",
+    ].join('\n')
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+      cwd: specPathRoot,
+      env: { ...process.env, KIN_CLAUDE_CODE_SPEC_PATH: specPath },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0, r.stderr)
+    const out = JSON.parse(r.stdout.trim().split('\n').pop())
+    assert.equal(out.spec, specPath)
+    assert.equal(out.verifier, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

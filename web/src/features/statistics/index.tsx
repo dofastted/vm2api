@@ -12,7 +12,7 @@ import { LeaderboardCard } from './leaderboard-card'
 import { LeaderboardSection } from './leaderboard-section'
 import { LiveSessionsPanel } from './live-sessions-panel'
 import { BentoMetricCard } from './metric-card'
-import { usageOverviewQueryOptions } from './queries'
+import { LEADERBOARD_DEFAULT_LIMIT, usageOverviewQueryOptions } from './queries'
 import { StatisticsChartCard } from './statistics-chart-card'
 import { browserTimeZone, percentChange } from './stats-format'
 import { TenantUsage } from './tenant-usage'
@@ -52,6 +52,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
   const dimensions = isUser ? USER_DIMENSIONS : ADMIN_DIMENSIONS
   const cards = isUser ? USER_CARDS : ADMIN_CARDS
   const boardScopes = cards.map((card) => card.scope)
+  const sectionLimit = isUser ? 100 : LEADERBOARD_DEFAULT_LIMIT
   const [boardScope, setBoardScope] = useState<LeaderboardScope>(boardScopes[0])
   const boardRef = useRef<HTMLDivElement>(null)
   const overviewQuery = useQuery(usageOverviewQueryOptions(tz))
@@ -135,6 +136,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
             title={card.title}
             scope={card.scope}
             tz={tz}
+            queryLimit={index === 0 ? sectionLimit : undefined}
             accentColor={CARD_ACCENTS[index]}
             onViewAll={() => openBoard(card.scope)}
           />
@@ -149,7 +151,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           scope={boardScope}
           onScopeChange={setBoardScope}
           scopeLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
-          entryLimit={isUser ? 100 : undefined}
+          entryLimit={sectionLimit}
         />
       </div>
     </div>

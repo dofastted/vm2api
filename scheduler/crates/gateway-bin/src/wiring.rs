@@ -11,7 +11,7 @@ use gateway_risk::{
     LocalCragLicenseVerifier, PreDispatchGate, RemoteHttpJevClassifier, UnifiedPreDispatchGate,
 };
 use gateway_store::{
-    DbBackend, FleetSnapshotStore, GatewayStore, SchedulerPersistenceStore,
+    DbBackend, FleetSnapshotStore, GatewayCache, GatewayStore, SchedulerPersistenceStore,
     SidebandObservabilitySink, StoreError, spawn_pg_notify_listener,
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
@@ -41,13 +41,19 @@ pub struct GatewayStatsResponse {
     pub active_session_gates: usize,
     pub dirty_deltas: usize,
     pub uptime_ms: u64,
+    pub control_plane_bootstrapped: bool,
     pub db_driver: DbBackend,
     pub pg_pool_size: usize,
     pub pg_pool_available: usize,
     pub redis_configured: bool,
     pub redis_connected: bool,
     pub redis_circuit_open: bool,
+    pub redis_state_configured: bool,
+    pub redis_state_connected: bool,
+    pub redis_state_circuit_open: bool,
+    pub redis_state_separate: bool,
     pub l2_errors: u64,
+    pub state_l2_errors: u64,
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
@@ -92,13 +98,19 @@ impl GatewayStatsCollector {
             active_session_gates: sched.active_session_gates,
             dirty_deltas: sched.dirty_deltas,
             uptime_ms: sched.uptime_ms,
+            control_plane_bootstrapped: self.engine.is_control_plane_bootstrapped(),
             db_driver: store_stats.db_driver,
             pg_pool_size: store_stats.pg_pool_size,
             pg_pool_available: store_stats.pg_pool_available,
             redis_configured: store_stats.redis_configured,
             redis_connected: store_stats.redis_connected,
             redis_circuit_open: store_stats.redis_circuit_open,
+            redis_state_configured: store_stats.redis_state_configured,
+            redis_state_connected: store_stats.redis_state_connected,
+            redis_state_circuit_open: store_stats.redis_state_circuit_open,
+            redis_state_separate: store_stats.redis_state_separate,
             l2_errors: store_stats.l2_errors,
+            state_l2_errors: store_stats.state_l2_errors,
             log_queue_depth: store_stats.log_queue_depth,
             log_inflight: store_stats.log_inflight,
             billing_pending: store_stats.billing_pending,
@@ -212,9 +224,25 @@ impl SpecReloadCoordinator {
     }
 
     /// Reload `SpecRegistry` fail-closed across the 3 tiers and push `POST /internal/v1/spec/reload`
-    /// to every active CRAG slot over its UDS socket.
+    /// to every active CRAG slot over its UDS socket. Verifies each slot's returned `ok`,
+    /// `spec_revision`, and `protocol_spec_sha256` against the gateway's active spec, and never
+    /// reports `ok: true, reloaded: true` when an explicit override fails or any slot reload fails.
     pub async fn reload_and_fanout(&self, override_path: Option<&Path>) -> SpecReloadApiResponse {
         let outcome = self.registry.reload_with_override_path(override_path);
+        if outcome.explicit_override_failed {
+            return SpecReloadApiResponse {
+                ok: false,
+                reloaded: false,
+                claude_version: outcome.claude_version,
+                spec_revision: outcome.spec_revision,
+                spec_sha256: outcome.spec_sha256,
+                source_tier: outcome.source_tier,
+                effective_path: outcome.effective_path.map(|p| p.display().to_string()),
+                fallback_warnings: outcome.fallback_warnings,
+                crag_slots: CragSlotReloadSummary::default(),
+            };
+        }
+
         if self.sync_global_registry {
             global_spec_registry().store_loaded((*self.registry.current()).clone());
         }
@@ -234,8 +262,40 @@ impl SpecReloadCoordinator {
                     .reload_spec_for_vm(&vm, outcome.effective_path.as_deref())
                     .await
                 {
-                    Ok(_) => {
-                        crag_slots.reloaded += 1;
+                    Ok(slot_resp) => {
+                        let rev_mismatch = !outcome.spec_revision.trim().is_empty()
+                            && slot_resp.spec_revision.trim() != outcome.spec_revision.trim();
+                        let hash_mismatch = !outcome.spec_sha256.trim().is_empty()
+                            && !slot_resp
+                                .protocol_spec_sha256
+                                .trim()
+                                .eq_ignore_ascii_case(outcome.spec_sha256.trim());
+                        if !slot_resp.ok || rev_mismatch || hash_mismatch {
+                            let reason = if !slot_resp.ok {
+                                "slot returned ok=false".to_owned()
+                            } else if hash_mismatch {
+                                format!(
+                                    "slot spec sha256 mismatch: expected {}, got {}",
+                                    outcome.spec_sha256, slot_resp.protocol_spec_sha256
+                                )
+                            } else {
+                                format!(
+                                    "slot spec revision mismatch: expected {}, got {}",
+                                    outcome.spec_revision, slot_resp.spec_revision
+                                )
+                            };
+                            warn!(
+                                vm_id = %vm.vm_id,
+                                error = %reason,
+                                "crag slot spec reload verification failed during gateway fanout"
+                            );
+                            crag_slots.failed.push(CragSlotReloadFailure {
+                                vm_id: vm.vm_id.to_string(),
+                                error: reason,
+                            });
+                        } else {
+                            crag_slots.reloaded += 1;
+                        }
                     }
                     Err(err) => {
                         warn!(
@@ -252,9 +312,10 @@ impl SpecReloadCoordinator {
             }
         }
 
+        let all_slots_ok = crag_slots.failed.is_empty();
         SpecReloadApiResponse {
-            ok: true,
-            reloaded: true,
+            ok: all_slots_ok,
+            reloaded: all_slots_ok,
             claude_version: outcome.claude_version,
             spec_revision: outcome.spec_revision,
             spec_sha256: outcome.spec_sha256,
@@ -296,6 +357,7 @@ fn watched_spec_paths(project_root: &Path) -> Vec<PathBuf> {
     }
     paths.push(project_root.join(OVERRIDE_SPEC_REL_PATH));
     paths.push(project_root.join(CLOUD_SPEC_REL_PATH));
+    paths.push(project_root.join(gateway_proto::LEGACY_CLOUD_SPEC_REL_PATH));
     paths
 }
 
@@ -410,9 +472,10 @@ pub async fn refresh_price_catalog_from_db(
     store: &SchedulerPersistenceStore,
     catalog: &PriceCatalog,
 ) -> bool {
+    let seq = catalog.begin_refresh();
     match store.load_price_settings().await {
         Ok((overrides, models_dev)) => {
-            catalog.update_from_settings_json(overrides.as_ref(), models_dev.as_ref());
+            catalog.commit_settings_json(seq, overrides.as_ref(), models_dev.as_ref());
             true
         }
         Err(e) => {
@@ -464,7 +527,7 @@ pub async fn refresh_cluster_direct_links_from_db(
 /// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
 /// quota/busy/auth_dead telemetry is never clobbered.
 ///
-/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.health().bootstrapped`),
+/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.is_control_plane_bootstrapped()`),
 /// hosted Node's `SchedulerRuntime` (`claudeNodeGate`, `proxyBlockedReason`, `account-quota.json`)
 /// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
 /// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
@@ -478,7 +541,7 @@ pub fn sync_runtime_vm_telemetry(
     if vms.is_empty() {
         return 0;
     }
-    let bootstrapped = engine.health().bootstrapped;
+    let bootstrapped = engine.is_control_plane_bootstrapped();
     let updates: Vec<NodeTelemetryUpdate> = vms
         .into_iter()
         .filter_map(|vm| {
@@ -533,6 +596,33 @@ pub fn sync_runtime_vm_telemetry(
         .updated
 }
 
+/// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
+/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] before hosted Node pushes
+/// `/internal/v1/bootstrap`. Returns `false` immediately once `is_control_plane_bootstrapped()`.
+pub async fn refresh_topology_from_db(
+    store: &SchedulerPersistenceStore,
+    fleet: &dyn FleetSnapshotStore,
+    engine: &SchedulerEngine,
+) -> bool {
+    if engine.is_control_plane_bootstrapped() {
+        return false;
+    }
+    match store.load_topology_snapshot(fleet).await {
+        Ok(Some(snapshot)) => {
+            let applied = engine.hydrate_topology_from_db(snapshot);
+            if applied {
+                debug!("hydrated scheduler topology snapshot directly from PG18");
+            }
+            applied
+        }
+        Ok(None) => false,
+        Err(e) => {
+            debug!(error = %e, "refresh_topology_from_db failed");
+            false
+        }
+    }
+}
+
 fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| {
         p.starts_with("settings")
@@ -541,6 +631,13 @@ fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
             || p.starts_with("entity:cluster_node_direct_links")
             || p.starts_with("scheduler_pools")
             || p.starts_with("entity:scheduler_pools")
+            || p.starts_with("sched:")
+            || p.starts_with("entity:api_endpoints")
+            || p.starts_with("api_endpoints")
+            || p.starts_with("entity:proxies")
+            || p.starts_with("proxies")
+            || p.starts_with("entity:accounts")
+            || p.starts_with("entity:vms")
             || p.contains("price")
             || p.contains("direct_link")
     })
@@ -575,9 +672,12 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 1.4 sticky/penalties/telemetry).
+        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 2D PG18 topology, 1.4 sticky/penalties/telemetry).
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
+        let _ =
+            refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
+                .await;
         {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -598,6 +698,12 @@ impl WiredGatewayRuntime {
                 .load_reset_watermarks(now_ms)
                 .await
                 .unwrap_or_default();
+            let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
+            let daily_creations = store
+                .scheduler_store
+                .load_daily_session_creations(daily_since_ms)
+                .await
+                .unwrap_or_default();
             if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
                 let (s_cnt, p_cnt) =
                     engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -606,6 +712,13 @@ impl WiredGatewayRuntime {
                     penalties_loaded = p_cnt,
                     watermarks_loaded = watermarks.len(),
                     "hydrated scheduler persisted state from DB at startup"
+                );
+            }
+            if !daily_creations.is_empty() {
+                let d_cnt = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
+                info!(
+                    daily_creations_loaded = d_cnt,
+                    "hydrated daily session ledger from DB at startup"
                 );
             }
         }
@@ -627,8 +740,11 @@ impl WiredGatewayRuntime {
             )
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let api_direct_client =
-            Arc::new(ApiDirectClient::default().with_spec_registry(Arc::clone(&spec_registry)));
+        let api_direct_client = Arc::new(
+            ApiDirectClient::default()
+                .with_spec_registry(Arc::clone(&spec_registry))
+                .with_runtime_view(Arc::clone(&store.runtime_view)),
+        );
         let codex_client = Arc::new(
             CodexUdsClient::new(
                 cfg.project_root.clone(),
@@ -718,6 +834,7 @@ impl WiredGatewayRuntime {
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut ticks: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -729,12 +846,21 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
+                            ticks = ticks.wrapping_add(1);
                             if eng.health().role != Role::Standby {
                                 let _ = drain_and_persist_scheduler_state(
                                     &eng,
                                     Some(sched_store.as_ref()),
                                     "bg_flusher",
                                 ).await;
+                                if ticks % 3600 == 0 {
+                                    let cutoff = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0)
+                                        .saturating_sub(7 * 24 * 3_600 * 1_000);
+                                    let _ = sched_store.prune_daily_session_creations(cutoff).await;
+                                }
                             }
                         }
                     }
@@ -762,7 +888,10 @@ impl WiredGatewayRuntime {
             let eng = Arc::clone(&engine);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Duration::from_secs(5),
+                );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
@@ -777,6 +906,9 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            if !eng.is_control_plane_bootstrapped() {
+                                let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
+                            }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }
                         _ = ticker.tick() => {
@@ -785,6 +917,9 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            if !eng.is_control_plane_bootstrapped() {
+                                let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
+                            }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }
                     }
@@ -812,7 +947,21 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
-                            let _ = obs.flush().await;
+                            match futures_util::FutureExt::catch_unwind(
+                                std::panic::AssertUnwindSafe(obs.flush()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    warn!(error = %err, "observability_flusher flush failed");
+                                }
+                                Err(_) => {
+                                    tracing::error!(
+                                        "observability_flusher caught panic during flush; continuing"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -822,19 +971,35 @@ impl WiredGatewayRuntime {
         }
 
         // 2. PG18 `LISTEN vm2api_cache_invalidate` dedicated auto-reconnecting listener.
+        //    When Redis Pub/Sub is configured, supervise it on-demand so healthy deployments
+        //    do not hold an idle PG connection (set `VM2API_PG_NOTIFY_ALWAYS=1` to force always-on).
         if cfg.db_driver == DbBackend::Postgres {
             if let Some(ref db_url) = cfg.database_url {
-                let pg_listener = spawn_pg_notify_listener(
-                    db_url.clone(),
-                    Arc::clone(&store.cache),
-                    shutdown_tx.subscribe(),
-                );
+                let redis_configured = cfg.redis_url.is_some();
+                let always_on = pg_notify_always_enabled();
+                let pg_listener =
+                    if should_run_pg_notify_listener(redis_configured, true, always_on) {
+                        spawn_pg_notify_listener(
+                            db_url.clone(),
+                            Arc::clone(&store.cache),
+                            shutdown_tx.subscribe(),
+                        )
+                    } else {
+                        debug!(
+                            "Redis Pub/Sub configured; supervising pg_notify_listener on-demand"
+                        );
+                        spawn_on_demand_pg_notify_listener(
+                            db_url.clone(),
+                            Arc::clone(&store.cache),
+                            shutdown_tx.subscribe(),
+                        )
+                    };
                 bg_tasks.push(("pg_notify_listener", pg_listener));
                 task_names.push("pg_notify_listener");
             }
         }
 
-        // 3. Redis 8 Pub/Sub invalidation subscriber + circuit-breaker reconnect supervisor.
+        // 3. Redis 8 Pub/Sub invalidation subscriber (cache Redis) + dual-slot reconnect supervisor.
         if let Some(ref redis_url) = cfg.redis_url {
             let redis_sub = spawn_redis_invalidation_subscriber(
                 redis_url.clone(),
@@ -843,7 +1008,8 @@ impl WiredGatewayRuntime {
             );
             bg_tasks.push(("redis_invalidation_subscriber", redis_sub));
             task_names.push("redis_invalidation_subscriber");
-
+        }
+        if store.cache.is_redis_configured() || store.cache.is_state_redis_configured() {
             let redis_sup =
                 spawn_redis_reconnect_supervisor(Arc::clone(&store.cache), shutdown_tx.subscribe());
             bg_tasks.push(("redis_reconnect_supervisor", redis_sup));
@@ -917,6 +1083,568 @@ impl WiredGatewayRuntime {
                 Err(_) => {
                     warn!(task = name, "background task timed out on stop; aborting");
                     handle.abort();
+                }
+            }
+        }
+    }
+}
+
+const PG_NOTIFY_ALWAYS_ENV: &str = "VM2API_PG_NOTIFY_ALWAYS";
+const PG_NOTIFY_SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PG_NOTIFY_REDIS_RECOVERY_TICKS: u8 = 2;
+const PG_NOTIFY_CHILD_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn parse_env_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn pg_notify_always_enabled() -> bool {
+    std::env::var(PG_NOTIFY_ALWAYS_ENV)
+        .ok()
+        .is_some_and(|v| parse_env_bool(&v))
+}
+
+fn should_run_pg_notify_listener(redis_configured: bool, has_redis: bool, always_on: bool) -> bool {
+    always_on || !redis_configured || !has_redis
+}
+
+async fn stop_child_pg_notify_listener(
+    child_tx: watch::Sender<bool>,
+    mut handle: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+) {
+    let _ = child_tx.send(true);
+    if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+        warn!("on-demand pg_notify_listener exceeded stop timeout; aborting");
+        handle.abort();
+    }
+}
+
+async fn run_on_demand_pg_notify_supervisor<H, S, F>(
+    poll_interval: Duration,
+    recovery_ticks: u8,
+    stop_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    has_redis: H,
+    mut spawn_child: S,
+    mut on_fallback_activated: F,
+) where
+    H: Fn() -> bool,
+    S: FnMut(watch::Receiver<bool>) -> tokio::task::JoinHandle<()>,
+    F: FnMut(),
+{
+    let required_recovery = recovery_ticks.max(1);
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // consume immediate first tick so initial check runs once at t=0
+
+    let mut active_child: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
+    let mut healthy_streak: u8 = 0;
+    let mut ever_saw_redis_healthy = false;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let want_listener = should_run_pg_notify_listener(true, has_redis(), false);
+        if want_listener {
+            healthy_streak = 0;
+            if active_child
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.is_finished())
+            {
+                let _ = active_child.take();
+            }
+            if active_child.is_none() {
+                let (child_tx, child_rx) = watch::channel(false);
+                info!("starting on-demand pg_notify_listener while Redis is unavailable");
+                let handle = spawn_child(child_rx);
+                active_child = Some((child_tx, handle));
+                if ever_saw_redis_healthy {
+                    on_fallback_activated();
+                }
+            }
+        } else {
+            ever_saw_redis_healthy = true;
+            healthy_streak = healthy_streak.saturating_add(1);
+            if healthy_streak >= required_recovery {
+                if let Some((child_tx, handle)) = active_child.take() {
+                    info!("stopping on-demand pg_notify_listener after Redis recovered");
+                    stop_child_pg_notify_listener(child_tx, handle, stop_timeout).await;
+                }
+            }
+        }
+
+        tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {}
+        }
+    }
+
+    if let Some((child_tx, handle)) = active_child.take() {
+        stop_child_pg_notify_listener(child_tx, handle, stop_timeout).await;
+    }
+}
+
+fn spawn_on_demand_pg_notify_listener(
+    db_url: String,
+    cache: Arc<GatewayCache>,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let health_cache = Arc::clone(&cache);
+        let spawn_cache = Arc::clone(&cache);
+        let invalidate_cache = Arc::clone(&cache);
+        run_on_demand_pg_notify_supervisor(
+            PG_NOTIFY_SUPERVISOR_POLL_INTERVAL,
+            PG_NOTIFY_REDIS_RECOVERY_TICKS,
+            PG_NOTIFY_CHILD_STOP_TIMEOUT,
+            shutdown,
+            move || health_cache.has_redis(),
+            move |child_rx| {
+                spawn_pg_notify_listener(db_url.clone(), Arc::clone(&spawn_cache), child_rx)
+            },
+            move || {
+                invalidate_cache.invalidate_all_after_reconnect("pg_notify_fallback_activated");
+            },
+        )
+        .await;
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    async fn wait_for_count(counter: &AtomicUsize, target: usize, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while counter.load(Ordering::SeqCst) != target {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for counter {} -> {}",
+                counter.load(Ordering::SeqCst),
+                target
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn pg_notify_policy_and_env_bool() {
+        assert!(should_run_pg_notify_listener(false, false, false));
+        assert!(should_run_pg_notify_listener(false, true, false));
+        assert!(!should_run_pg_notify_listener(true, true, false));
+        assert!(should_run_pg_notify_listener(true, false, false));
+        assert!(should_run_pg_notify_listener(true, true, true));
+
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_env_bool(truthy), "expected truthy for {truthy:?}");
+        }
+        for falsy in ["", "0", "false", "no", "off", "2"] {
+            assert!(!parse_env_bool(falsy), "expected falsy for {falsy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn on_demand_pg_notify_stays_idle_when_redis_healthy_and_falls_back_on_outage() {
+        let redis_ok = Arc::new(AtomicBool::new(true));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let r_flag = Arc::clone(&redis_ok);
+        let sp = Arc::clone(&spawns);
+        let ac = Arc::clone(&active);
+        let st = Arc::clone(&stops);
+        let inv = Arc::clone(&invalidations);
+
+        let sup = tokio::spawn(run_on_demand_pg_notify_supervisor(
+            Duration::from_millis(15),
+            2,
+            Duration::from_millis(200),
+            shutdown_rx,
+            move || r_flag.load(Ordering::SeqCst),
+            move |mut child_rx| {
+                sp.fetch_add(1, Ordering::SeqCst);
+                ac.fetch_add(1, Ordering::SeqCst);
+                let ac_done = Arc::clone(&ac);
+                let st_done = Arc::clone(&st);
+                tokio::spawn(async move {
+                    while !*child_rx.borrow() {
+                        if child_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    ac_done.fetch_sub(1, Ordering::SeqCst);
+                    st_done.fetch_add(1, Ordering::SeqCst);
+                })
+            },
+            move || {
+                inv.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        // Healthy Redis: zero idle PG listener connections spawned.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // Redis outage / circuit open: activates fallback listener & flushes L1 once.
+        redis_ok.store(false, Ordering::SeqCst);
+        wait_for_count(&spawns, 1, Duration::from_secs(1)).await;
+        wait_for_count(&active, 1, Duration::from_secs(1)).await;
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // Redis recovers for 2 consecutive ticks: tears down child listener cleanly.
+        redis_ok.store(true, Ordering::SeqCst);
+        wait_for_count(&stops, 1, Duration::from_secs(1)).await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // Second outage + outer shutdown tears down running child cleanly.
+        redis_ok.store(false, Ordering::SeqCst);
+        wait_for_count(&spawns, 2, Duration::from_secs(1)).await;
+        wait_for_count(&invalidations, 2, Duration::from_secs(1)).await;
+        let _ = shutdown_tx.send(true);
+        sup.await.expect("supervisor task should exit cleanly");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(stops.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn on_demand_pg_notify_starts_immediately_when_redis_unavailable_at_boot() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let sp = Arc::clone(&spawns);
+        let ac = Arc::clone(&active);
+        let inv = Arc::clone(&invalidations);
+
+        let sup = tokio::spawn(run_on_demand_pg_notify_supervisor(
+            Duration::from_millis(200),
+            2,
+            Duration::from_millis(200),
+            shutdown_rx,
+            || false,
+            move |mut child_rx| {
+                sp.fetch_add(1, Ordering::SeqCst);
+                ac.fetch_add(1, Ordering::SeqCst);
+                let ac_done = Arc::clone(&ac);
+                tokio::spawn(async move {
+                    while !*child_rx.borrow() {
+                        if child_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    ac_done.fetch_sub(1, Ordering::SeqCst);
+                })
+            },
+            move || {
+                inv.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        wait_for_count(&spawns, 1, Duration::from_millis(150)).await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        let _ = shutdown_tx.send(true);
+        sup.await.expect("supervisor task should exit cleanly");
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    struct StubFleet {
+        vms: Vec<Arc<gateway_store::VmRuntimeRecord>>,
+        endpoints: Vec<Arc<gateway_store::ApiEndpointRecord>>,
+    }
+
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot::default())
+        }
+
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+        }
+
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            self.endpoints.iter().find(|e| e.id.as_str() == id).cloned()
+        }
+
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            self.endpoints.clone()
+        }
+
+        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::Config("unused in stub".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn db_topology_hydration_wires_telemetry_acquire_stats_and_control_plane_takeover() {
+        use compact_str::CompactString;
+        use gateway_store::{StoreDatabase, build_pg_pool};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+            MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodeType,
+            PoolConfig, PoolId, PoolMemberConfig, Provider, ProviderScope, ReleaseOutcome,
+            ReleaseRequest, SystemPromptMode, WeightTierMode,
+        };
+
+        assert!(should_wake_metadata_sync(&["sched:rev".to_string()]));
+        assert!(should_wake_metadata_sync(&[
+            "entity:api_endpoints:ep1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(
+            &["entity:proxies:p1".to_string()]
+        ));
+        assert!(should_wake_metadata_sync(&[
+            "entity:accounts:a1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(&["entity:vms:vm1".to_string()]));
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let vm_node_key = NodeKey::from("claude_vm:vm-wire-1");
+        let fleet = StubFleet {
+            vms: vec![Arc::new(gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-wire-1"),
+                node_key: vm_node_key.clone(),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("crag"),
+                proxy_ready: true,
+                schedulable: true,
+                plan_tier: Some(CompactString::const_new("max")),
+                ..Default::default()
+            })],
+            endpoints: Vec::new(),
+        };
+
+        let mut pg_schema_cleanup: Option<(String, String)> = None;
+        let sched_store = if let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
+            .ok()
+            .or_else(|| std::env::var("TEST_PG_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let schema = format!(
+                "t_wire_topo_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let admin = build_pg_pool(&base_pg, 2).expect("admin pg pool");
+            let c = admin.get().await.expect("connect admin pg");
+            c.batch_execute(&format!(
+                "CREATE SCHEMA \"{schema}\";
+                 SET search_path TO \"{schema}\";
+                 CREATE TABLE scheduler_pools (
+                   id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1, exclusive_members INTEGER NOT NULL DEFAULT 0,
+                   provider_scope TEXT NOT NULL DEFAULT 'mixed', plan_tags_json TEXT NOT NULL DEFAULT '[]',
+                   pool_role TEXT NOT NULL DEFAULT 'standard', sort_order INTEGER NOT NULL DEFAULT 0,
+                   fallback_pool_id TEXT, allow_cross_prompt_fallback INTEGER NOT NULL DEFAULT 0,
+                   intra_tier_strategy TEXT NOT NULL DEFAULT 'balanced',
+                   session_queue_max INTEGER NOT NULL DEFAULT 16, session_queue_timeout_ms INTEGER NOT NULL DEFAULT 60000,
+                   queue_wait_ms INTEGER NOT NULL DEFAULT 15000, queue_max INTEGER NOT NULL DEFAULT 50,
+                   machine_sticky_enabled INTEGER NOT NULL DEFAULT 1, machine_ttl_seconds INTEGER NOT NULL DEFAULT 604800,
+                   session_sticky_enabled INTEGER NOT NULL DEFAULT 1, session_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+                   session_busy_wait_ms INTEGER NOT NULL DEFAULT 0, session_overflow_policy TEXT NOT NULL DEFAULT 'spill_immediately',
+                   system_prompt_mode TEXT NOT NULL DEFAULT 'inherit_global', system_prompt_preset TEXT NOT NULL DEFAULT 'official_full',
+                   system_prompt_text TEXT NOT NULL DEFAULT '', client_system_policy TEXT NOT NULL DEFAULT 'prepend_pool',
+                   jev_profile TEXT NOT NULL DEFAULT 'inherit_global', required_runtime_capabilities_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE scheduler_pool_members (
+                   pool_id TEXT NOT NULL, node_type TEXT NOT NULL, node_id TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1, member_role TEXT NOT NULL DEFAULT 'active',
+                   weight_tier_override INTEGER, sub_weight_override INTEGER, member_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE proxies (id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, status TEXT, deleted_at TEXT);
+                 INSERT INTO scheduler_pools (id, slug, name, provider_scope, system_prompt_mode)
+                 VALUES ('pool_pg_direct', 'pool-pg-direct', 'PG Direct Pool', 'anthropic', 'inherit_global');
+                 INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, enabled, member_role, member_order)
+                 VALUES ('pool_pg_direct', 'claude_vm', 'vm-wire-1', 1, 'active', 0);"
+            ))
+            .await
+            .expect("seed wiring topology schema");
+            drop(c);
+            drop(admin);
+            let sep = if base_pg.contains('?') { '&' } else { '?' };
+            let url = format!("{base_pg}{sep}options=-csearch_path%3D{schema}");
+            pg_schema_cleanup = Some((base_pg, schema));
+            let pool = build_pg_pool(&url, 2).expect("isolated pg pool");
+            SchedulerPersistenceStore::new(StoreDatabase::Postgres(pool))
+        } else {
+            let dead_pool = build_pg_pool(
+                "postgresql://vm2api:pw@127.0.0.1:1/vm2api?sslmode=disable",
+                2,
+            )
+            .expect("lazy dead pool");
+            SchedulerPersistenceStore::new(StoreDatabase::Postgres(dead_pool))
+        };
+
+        let hydrated_from_db = refresh_topology_from_db(&sched_store, &fleet, &engine).await;
+        if pg_schema_cleanup.is_some() {
+            assert!(hydrated_from_db, "live PG topology must hydrate directly");
+        } else {
+            assert!(!hydrated_from_db);
+            assert!(engine.hydrate_topology_from_db(ConfigSnapshot {
+                config_version: 0,
+                pools: vec![PoolConfig {
+                    id: PoolId::from("pool_pg_direct"),
+                    slug: CompactString::const_new("pool-pg-direct"),
+                    name: CompactString::const_new("PG Direct Pool"),
+                    provider_scope: ProviderScope::Anthropic,
+                    main_pool: Some(MainPoolKind::Anthropic),
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    members: vec![PoolMemberConfig {
+                        node_key: vm_node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-wire-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 0,
+                    }],
+                    ..Default::default()
+                }],
+                nodes: vec![BackendNodeConfig {
+                    node_key: vm_node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-wire-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: Some(CompactString::const_new("max")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: Vec::new(),
+                    capacity: NodeCapacityConfig::default(),
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: Vec::new(),
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                ..Default::default()
+            }));
+        }
+
+        // sync_runtime_vm_telemetry sees is_control_plane_bootstrapped() == false and marks VM schedulable!
+        assert!(!engine.is_control_plane_bootstrapped());
+        assert_eq!(sync_runtime_vm_telemetry(&fleet, &engine), 1);
+
+        let stats_before = GatewayStatsCollector {
+            engine: Arc::clone(&engine),
+            handover: Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            store: None,
+            dataplane_mode: DataplaneMode::All,
+            worker_threads: 1,
+            background_tasks: Arc::new(Vec::new()),
+        };
+        assert!(!stats_before.snapshot().control_plane_bootstrapped);
+
+        let acq = engine
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-wire-1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep"),
+                min_config_version: 0,
+                origin_pool_id: PoolId::from("pool_pg_direct"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("ak_test"),
+                    allowed_pool_ids: vec![PoolId::from("pool_pg_direct")],
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess-w1"),
+                legacy_session_id: None,
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: Vec::new(),
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: Vec::new(),
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: Vec::new(),
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .expect("acquire must succeed after DB hydration + telemetry sync");
+        assert_eq!(acq.selected_node.node_key, vm_node_key);
+        let _ = engine.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+
+        // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-node"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot::default(),
+            ..Default::default()
+        });
+        assert!(engine.is_control_plane_bootstrapped());
+        assert!(stats_before.snapshot().control_plane_bootstrapped);
+        assert!(
+            !refresh_topology_from_db(&sched_store, &fleet, &engine).await,
+            "refresh_topology_from_db must no-op after control-plane bootstrap"
+        );
+
+        drop(sched_store);
+        if let Some((base_pg, schema)) = pg_schema_cleanup {
+            if let Ok(admin) = build_pg_pool(&base_pg, 2) {
+                if let Ok(c) = admin.get().await {
+                    let _ = c
+                        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                        .await;
                 }
             }
         }

@@ -192,10 +192,13 @@ export async function listSlotIdentitiesByIdsPgAsync(pgPool, ids = []) {
     `SELECT ${SELECT_COLS} FROM slot_identities WHERE slot_id = ANY($1::text[]) OR raw_id = ANY($1::text[]) ORDER BY active DESC, updated_at DESC`,
     [cleaned],
   )
-  for (const row of res?.rows || []) {
-    const decoded = decodeSlotIdentityRow(row)
-    if (!decoded) continue
+  const decodedRows = (res?.rows || []).map(decodeSlotIdentityRow).filter(Boolean)
+  // Exact `slot_id` matches take precedence over `raw_id` fallback matches
+  // (mirrors `resolveSlotIdentity`: `getBySlotId(key) || getByRawId(key)`).
+  for (const decoded of decodedRows) {
     if (!map.has(decoded.slot_id)) map.set(decoded.slot_id, decoded)
+  }
+  for (const decoded of decodedRows) {
     if (!map.has(decoded.raw_id)) map.set(decoded.raw_id, decoded)
   }
   return map

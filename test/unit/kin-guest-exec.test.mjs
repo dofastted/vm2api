@@ -83,12 +83,15 @@ test('interactive foreground ssh is not wrapped in timeout', () => {
   fs.rmSync(h.root, { recursive: true, force: true })
 })
 
-test('non-interactive foreground uses the caller deadline and keeps the SSH connect timeout', () => {
+test('non-interactive foreground uses the caller deadline and keeps SSH connect timeout and keepalives', () => {
   const h = prepareHarness({ timeoutExit: 124 })
   const ran = runHarness(h, ['-u', '1000:1000', '--', '/bin/true'])
   assert.equal(ran.status, 0, ran.stderr)
   assert.equal(fs.existsSync(h.timeoutLog), false)
-  assert.match(fs.readFileSync(h.sshLog, 'utf8'), /-o ConnectTimeout=3/)
+  const log = fs.readFileSync(h.sshLog, 'utf8')
+  assert.match(log, /-o ConnectTimeout=8/)
+  assert.match(log, /-o ServerAliveInterval=15/)
+  assert.match(log, /-o ServerAliveCountMax=6/)
   fs.rmSync(h.root, { recursive: true, force: true })
 })
 

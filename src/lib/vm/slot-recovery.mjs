@@ -8,6 +8,7 @@
  * Container restarts stay owned by the kernel watchdog's bounded budget: an
  * operator power cycle holds the watchdog off the VM and then resets its budget.
  */
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { readComputerProfile } from '../identity/unified-identity.mjs'
@@ -25,11 +26,13 @@ import { codexKernelTracked } from '../transport/codex-kernel-supervisor.mjs'
 import {
   egressListening,
   ensureProxyEgress,
+  reloadSharedEgress,
   hasBoundExit,
   inspectEgressProcessAsync,
   isLocalEgressProxy,
   localEgressStatus,
 } from './egress.mjs'
+import { isSharedModeVm, sharedEgressId } from './shared-egress.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
 import { vmOwnerId } from '../admin/resource-owner.mjs'
 import { AfoBackendModeStore } from '../afo/backend-mode.mjs'
@@ -732,6 +735,7 @@ export async function reviveDownSlots({
     if (vm?.status !== 'running') continue
     if (usesHostCodexRuntime(vm)) continue
     if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
+    if (watchdog?.isHeld?.(vm.id)) continue
     const nodeId = vmNodeId(vm)
     if (nodeId && !linkReady(nodeId)) continue
     let state
@@ -742,7 +746,8 @@ export async function reviveDownSlots({
       continue
     }
     if (state.running) continue
-    await watchdog?.hold?.(vm.id)
+    const holdOwner = `slot-revive:${randomUUID()}`
+    await watchdog?.hold?.(vm.id, holdOwner)
     try {
       const result = await powerOn(vm.id)
       revived.push({ id: vm.id, ok: !!result?.ok, code: result?.code || null })
@@ -750,7 +755,7 @@ export async function reviveDownSlots({
         logger.warn(`[slot-revive] ${vm.id} container was ${state.exists ? state.status : 'missing'}; booted`)
       else logger.warn(`[slot-revive] ${vm.id} boot failed: ${result?.code || ''} ${result?.error || ''}`)
     } finally {
-      watchdog?.release?.(vm.id)
+      watchdog?.release?.(vm.id, holdOwner)
     }
   }
   return revived
@@ -778,6 +783,8 @@ export function createSlotBridgeHealer({
       return result.ok || result.pending
     })
   const startEgress = ops.ensureProxyEgress || ((proxy) => ensureProxyEgress(projectRoot, proxy))
+  const startSharedEgress =
+    ops.reloadSharedEgress || ops.ensureSharedEgress || (() => reloadSharedEgress(projectRoot, { nodeId: '' }))
   const getCluster = ops.cluster || cluster
   const lastAttempt = new Map()
   const due = (key) => {
@@ -806,8 +813,20 @@ export function createSlotBridgeHealer({
         continue
       }
       // Watchdog targets are panel summaries; kin-egress needs the record's credentialed proxy.
-      const proxy = (ops.getVm || getVm)(projectRoot, vm.id)?.proxy
+      const rec = (ops.getVm || getVm)(projectRoot, vm.id)
+      const proxy = rec?.proxy
       if (isCodexVm(vm) || !hasBoundExit(proxy) || isLocalEgressProxy(proxy) || proxyBlockedReason(proxy)) continue
+      if (isSharedModeVm(rec || vm)) {
+        const sharedId = sharedEgressId('')
+        if (seenProxies.has(sharedId)) continue
+        seenProxies.add(sharedId)
+        if ((await egressAlive(sharedId)) || !due(`egress:${sharedId}`)) continue
+        const result = await startSharedEgress(rec || vm)
+        if (result?.skipped) logger.warn(`[bridge-heal] kin-egress ${sharedId} was down; no persisted routes to reload`)
+        else if (result?.ok) logger.warn(`[bridge-heal] kin-egress ${sharedId} was down; restarted`)
+        else logger.warn(`[bridge-heal] kin-egress ${sharedId} restart failed: ${result?.error || 'unknown'}`)
+        continue
+      }
       if (seenProxies.has(proxy.id)) continue
       seenProxies.add(proxy.id)
       if ((await egressAlive(proxy.id)) || !due(`egress:${proxy.id}`)) continue

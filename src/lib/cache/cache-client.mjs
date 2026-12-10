@@ -290,10 +290,12 @@ export function createSnapshotCache({ maxEntries = 512, defaultTtlMs = 30_000 } 
 }
 
 export class MultiTierCacheClient {
-  constructor({ redisConfig = null, cacheConfig = null } = {}) {
+  constructor({ redisConfig = null, cacheConfig = null, enablePubSub = true, lockClient = null } = {}) {
     this.instanceId = crypto.randomBytes(6).toString('hex')
     this.cacheConfig = cacheConfig || resolveCacheConfig()
     this.redisConfig = redisConfig !== undefined ? redisConfig : resolveRedisConfig()
+    this._enablePubSub = enablePubSub !== false
+    this._lockClient = lockClient && lockClient !== this ? lockClient : null
     this.l1 = new BoundedLruCache(this.cacheConfig.l1MaxItems)
     this.inflight = new Map() // key -> { promise, invalidated }
     this.swrRefreshing = new Map() // key -> { promise, invalidated }
@@ -392,6 +394,11 @@ export class MultiTierCacheClient {
     return !!(this.redis && this.redisReady && !this._isCircuitOpen())
   }
 
+  /** Whether the target Redis backing distributed locks (`_lockClient` in dual-Redis mode) is ready. */
+  get hasLockRedis() {
+    return this._lockClient ? Boolean(this._lockClient.hasRedis) : this.hasRedis
+  }
+
   isRedisReady() {
     return this.hasRedis
   }
@@ -402,6 +409,10 @@ export class MultiTierCacheClient {
 
   redisKey(key) {
     return this._redisKey(key)
+  }
+
+  setLockClient(client) {
+    this._lockClient = client && client !== this ? client : null
   }
 
   onInvalidate(fn) {
@@ -415,10 +426,10 @@ export class MultiTierCacheClient {
 
     if (this.redisConfig) {
       await this._connectRedis()
-      if (!this.hasRedis && this.pgPool && !this.pgNotifyClient) {
+      if (this._enablePubSub && !this.hasRedis && this.pgPool && !this.pgNotifyClient) {
         await this._connectPgNotify()
       }
-    } else if (this.pgPool && !this.pgNotifyClient) {
+    } else if (this._enablePubSub && this.pgPool && !this.pgNotifyClient) {
       await this._connectPgNotify()
     }
   }
@@ -512,7 +523,7 @@ export class MultiTierCacheClient {
       client = this._createRedisClient(opts)
 
       const onRedisRecovered = () => {
-        if (this.redisReady && this.redisSubReady && this._redisHadDisconnect) {
+        if (this.redisReady && (!this._enablePubSub || this.redisSubReady) && this._redisHadDisconnect) {
           this._redisHadDisconnect = false
           this._cbHadDisconnect = false
           this._invalidateAllLocalAfterReconnect('redis_reconnect')
@@ -562,51 +573,53 @@ export class MultiTierCacheClient {
       this.redisReady = true
       this._resetEpochSyncTimestamps()
 
-      // Dedicated Pub/Sub subscriber for cross-instance invalidation
-      sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
-      sub.on('ready', () => {
+      if (this._enablePubSub) {
+        // Dedicated Pub/Sub subscriber for cross-instance invalidation
+        sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
+        sub.on('ready', () => {
+          this.redisSubReady = true
+          this._resetEpochSyncTimestamps()
+          onRedisRecovered()
+        })
+        sub.on('close', () => {
+          if (this.redisSub === sub) {
+            this.redisSubReady = false
+            this._redisHadDisconnect = true
+          }
+        })
+        sub.on('end', () => {
+          if (this.redisSub === sub) {
+            this.redisSubReady = false
+            this._redisHadDisconnect = true
+          }
+        })
+        sub.on('error', () => {
+          if (this.redisSub === sub) {
+            this.redisSubReady = false
+            this._redisHadDisconnect = true
+          }
+        })
+        sub.on('message', (_channel, raw) => {
+          this._handleRemoteInvalidation(raw)
+        })
+        this.redisSub = sub
+        await sub.connect()
+        await sub.subscribe(`${this.prefix}invalidation`)
+        if (this._closed) {
+          try {
+            sub.disconnect()
+          } catch {}
+          try {
+            client.disconnect()
+          } catch {}
+          if (this.redisSub === sub) this.redisSub = null
+          if (this.redis === client) this.redis = null
+          this.redisReady = false
+          this.redisSubReady = false
+          return
+        }
         this.redisSubReady = true
-        this._resetEpochSyncTimestamps()
-        onRedisRecovered()
-      })
-      sub.on('close', () => {
-        if (this.redisSub === sub) {
-          this.redisSubReady = false
-          this._redisHadDisconnect = true
-        }
-      })
-      sub.on('end', () => {
-        if (this.redisSub === sub) {
-          this.redisSubReady = false
-          this._redisHadDisconnect = true
-        }
-      })
-      sub.on('error', () => {
-        if (this.redisSub === sub) {
-          this.redisSubReady = false
-          this._redisHadDisconnect = true
-        }
-      })
-      sub.on('message', (_channel, raw) => {
-        this._handleRemoteInvalidation(raw)
-      })
-      this.redisSub = sub
-      await sub.connect()
-      await sub.subscribe(`${this.prefix}invalidation`)
-      if (this._closed) {
-        try {
-          sub.disconnect()
-        } catch {}
-        try {
-          client.disconnect()
-        } catch {}
-        if (this.redisSub === sub) this.redisSub = null
-        if (this.redis === client) this.redis = null
-        this.redisReady = false
-        this.redisSubReady = false
-        return
       }
-      this.redisSubReady = true
       this._redisReconnectAttempt = 0
       if (this.pgNotifyClient || this._pgNotifyReconnectTimer) {
         void this._disconnectPgNotify()
@@ -1179,23 +1192,42 @@ export class MultiTierCacheClient {
   }
 
   /** Delete keys and/or prefixes locally + in Redis (via O(1) namespace epoch) + broadcast cross-instance invalidation. */
-  async invalidate({ keys = [], prefixes = [], broadcast = true } = {}) {
+  async invalidate({ keys = [], prefixes = [], extraPrefixes = null, broadcast = true } = {}) {
     const cleanKeys = keys.filter(Boolean).map(String)
     const cleanPrefixes = prefixes.filter(Boolean).map(String)
+    const cleanExtraPrefixes = Array.isArray(extraPrefixes) ? extraPrefixes.filter(Boolean).map(String) : []
     for (const k of cleanKeys) this.l1.delete(k)
     for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
     this._markInflightInvalidated(cleanKeys, cleanPrefixes)
     this.invalidations += 1
 
+    const keyEpochPrefixes =
+      cleanExtraPrefixes.length || cleanPrefixes.length ? [...new Set([...cleanExtraPrefixes, ...cleanPrefixes])] : null
+    let preBumpRedisKeys = null
+    if (this.hasRedis && cleanKeys.length && cleanPrefixes.length) {
+      try {
+        preBumpRedisKeys = new Set()
+        for (const k of cleanKeys) {
+          preBumpRedisKeys.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+          preBumpRedisKeys.add(await this.resolveRedisKey(k))
+        }
+      } catch {
+        preBumpRedisKeys = null
+      }
+    }
+
     const bumpedEpochs = cleanPrefixes.length ? await this._bumpPrefixEpochs(cleanPrefixes) : {}
 
     if (this.hasRedis && cleanKeys.length) {
       try {
-        const redisKeysToDel = new Set()
+        const redisKeysToDel = preBumpRedisKeys || new Set()
         for (const k of cleanKeys) {
           redisKeysToDel.add(this._redisKey(k))
-          const versioned = await this.resolveRedisKey(k)
-          redisKeysToDel.add(versioned)
+          redisKeysToDel.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+          if (keyEpochPrefixes) {
+            // Also delete the default auto-prefix versioned key when writer omitted extraPrefixes.
+            redisKeysToDel.add(await this.resolveRedisKey(k))
+          }
         }
         await this.redis.del(...redisKeysToDel)
         this._recordRedisSuccess()
@@ -1217,7 +1249,7 @@ export class MultiTierCacheClient {
       } catch {}
     }
 
-    if (broadcast && (cleanKeys.length || cleanPrefixes.length)) {
+    if (broadcast && this._enablePubSub && (cleanKeys.length || cleanPrefixes.length)) {
       const msg = JSON.stringify(event)
       if (this.hasRedis) {
         try {
@@ -1408,10 +1440,13 @@ export class MultiTierCacheClient {
    *
    * @returns {Promise<{ acquired: boolean, token: string | null, key: string, backend: 'redis'|'local'|'failopen' }>}
    */
-  async acquireDistributedLock(
-    name,
-    { ttlMs = 30_000, waitMs = 0, retryDelayMs = 50, keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {},
-  ) {
+  async acquireDistributedLock(name, opts = {}) {
+    const lockTarget = opts?.stateClient || this._lockClient
+    if (lockTarget && lockTarget !== this) {
+      const { stateClient: _ignored, ...rest } = opts || {}
+      return lockTarget.acquireDistributedLock(name, rest)
+    }
+    const { ttlMs = 30_000, waitMs = 0, retryDelayMs = 50, keyPrefix = DISTRIBUTED_LOCK_PREFIX } = opts || {}
     const cleanName = String(name || '').trim()
     if (!cleanName) return { acquired: false, token: null, key: '', backend: 'local' }
     const fullKey = `${keyPrefix}${cleanName}`
@@ -1456,7 +1491,13 @@ export class MultiTierCacheClient {
   }
 
   /** Release a distributed lock only if still owned by `token` (atomic Lua check). */
-  async releaseDistributedLock(name, tokenOrLock, { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {}) {
+  async releaseDistributedLock(name, tokenOrLock, opts = {}) {
+    const lockTarget = opts?.stateClient || this._lockClient
+    if (lockTarget && lockTarget !== this) {
+      const { stateClient: _ignored, ...rest } = opts || {}
+      return lockTarget.releaseDistributedLock(name, tokenOrLock, rest)
+    }
+    const { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = opts || {}
     const cleanName = String(name || '').trim()
     const token = typeof tokenOrLock === 'string' ? tokenOrLock : tokenOrLock?.token
     const fullKey =
@@ -1479,7 +1520,13 @@ export class MultiTierCacheClient {
   }
 
   /** Renew TTL of a distributed lock only if still owned by `token` (atomic Lua check). */
-  async renewDistributedLock(name, tokenOrLock, ttlMs = 30_000, { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = {}) {
+  async renewDistributedLock(name, tokenOrLock, ttlMs = 30_000, opts = {}) {
+    const lockTarget = opts?.stateClient || this._lockClient
+    if (lockTarget && lockTarget !== this) {
+      const { stateClient: _ignored, ...rest } = opts || {}
+      return lockTarget.renewDistributedLock(name, tokenOrLock, ttlMs, rest)
+    }
+    const { keyPrefix = DISTRIBUTED_LOCK_PREFIX } = opts || {}
     const cleanName = String(name || '').trim()
     const token = typeof tokenOrLock === 'string' ? tokenOrLock : tokenOrLock?.token
     const fullKey =

@@ -33,294 +33,407 @@ impl Drop for TempDir {
     }
 }
 
-async fn init_test_sqlite_schema(sqlite: &Arc<SqliteStore>) {
-    sqlite
-        .write(|conn| {
-            conn.execute_batch(
-                r#"
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version TEXT PRIMARY KEY,
-                    name TEXT,
-                    checksum TEXT,
-                    applied_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL,
-                    updated_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS users (
-                    id TEXT PRIMARY KEY,
-                    email TEXT NOT NULL,
-                    username TEXT NOT NULL,
-                    password_hash TEXT NOT NULL DEFAULT '',
-                    role TEXT NOT NULL DEFAULT 'user',
-                    status TEXT NOT NULL DEFAULT 'active',
-                    deleted_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS groups (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    rate_multiplier REAL NOT NULL DEFAULT 1.0,
-                    deleted_at TEXT
-                );
-                INSERT OR IGNORE INTO groups (id, name, rate_multiplier) VALUES (1, 'coding', 1.0);
-                CREATE TABLE IF NOT EXISTS api_keys (
-                    id TEXT PRIMARY KEY,
-                    name TEXT,
-                    key TEXT UNIQUE NOT NULL,
-                    status TEXT DEFAULT 'active',
-                    max_concurrency INTEGER DEFAULT 2,
-                    quota_requests INTEGER DEFAULT 0,
-                    quota_requests_used INTEGER DEFAULT 0,
-                    rpm INTEGER DEFAULT 0,
-                    expires_at TEXT,
-                    created_at TEXT,
-                    updated_at TEXT,
-                    last_used_at TEXT,
-                    requests INTEGER DEFAULT 0,
-                    tokens_in INTEGER DEFAULT 0,
-                    tokens_out INTEGER DEFAULT 0,
-                    key_hash TEXT,
-                    cache_read_tokens INTEGER DEFAULT 0,
-                    cache_creation_tokens INTEGER DEFAULT 0,
-                    category TEXT NOT NULL DEFAULT 'oauth',
-                    user_id TEXT,
-                    group_id INTEGER DEFAULT 1,
-                    quota REAL NOT NULL DEFAULT 0,
-                    quota_used REAL NOT NULL DEFAULT 0,
-                    rate_limit_5h REAL NOT NULL DEFAULT 0,
-                    rate_limit_1d REAL NOT NULL DEFAULT 0,
-                    rate_limit_7d REAL NOT NULL DEFAULT 0,
-                    usage_5h REAL NOT NULL DEFAULT 0,
-                    usage_1d REAL NOT NULL DEFAULT 0,
-                    usage_7d REAL NOT NULL DEFAULT 0,
-                    window_5h_start TEXT,
-                    window_1d_start TEXT,
-                    window_7d_start TEXT,
-                    deleted_at TEXT,
-                    group_type TEXT NOT NULL DEFAULT 'all',
-                    allowed_vms TEXT NOT NULL DEFAULT '[]',
-                    vm_pool_id TEXT,
-                    allowed_models TEXT NOT NULL DEFAULT '[]'
-                );
-                CREATE TABLE IF NOT EXISTS api_key_pool_bindings (
-                    api_key_id TEXT NOT NULL,
-                    pool_id TEXT NOT NULL,
-                    is_default INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY (api_key_id, pool_id)
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoints (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL DEFAULT '',
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    base_url TEXT NOT NULL,
-                    headers_json TEXT,
-                    priority INTEGER NOT NULL DEFAULT 0,
-                    protocol TEXT NOT NULL DEFAULT 'anthropic',
-                    body_policy TEXT NOT NULL DEFAULT 'caller',
-                    created_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoint_keys (
-                    id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    api_key TEXT NOT NULL,
-                    proxy_url TEXT,
-                    disabled INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS api_endpoint_models (
-                    id TEXT PRIMARY KEY,
-                    endpoint_id TEXT NOT NULL,
-                    sort INTEGER NOT NULL DEFAULT 0,
-                    upstream_name TEXT NOT NULL,
-                    alias TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS usage_logs (
-                    id TEXT PRIMARY KEY,
-                    request_id TEXT UNIQUE,
-                    created_at TEXT NOT NULL,
-                    log_mode TEXT,
-                    method TEXT,
-                    path TEXT,
-                    protocol TEXT,
-                    model TEXT,
-                    stream INTEGER,
-                    status INTEGER,
-                    duration_ms INTEGER,
-                    api_key_kind TEXT,
-                    api_key_id TEXT,
-                    vm_id TEXT,
-                    account_id TEXT,
-                    workspace TEXT,
-                    input_tokens INTEGER,
-                    output_tokens INTEGER,
-                    error_code TEXT,
-                    error_message TEXT,
-                    user_agent TEXT,
-                    ip_address TEXT,
-                    api_key_presented TEXT,
-                    has_tools INTEGER,
-                    via TEXT,
-                    cache_read_tokens INTEGER,
-                    cache_creation_tokens INTEGER,
-                    cache_creation_5m_tokens INTEGER,
-                    cache_creation_1h_tokens INTEGER,
-                    requested_model TEXT,
-                    upstream_model TEXT,
-                    model_mismatch INTEGER,
-                    first_token_ms INTEGER,
-                    first_byte_ms INTEGER,
-                    generation_ms INTEGER,
-                    stop_reason TEXT,
-                    attempt_count INTEGER,
-                    final_state TEXT,
-                    final_account_id TEXT,
-                    usage_account_id TEXT,
-                    input_cost REAL,
-                    output_cost REAL,
-                    cache_read_cost REAL,
-                    cache_creation_cost REAL,
-                    web_search_requests INTEGER,
-                    web_search_cost REAL,
-                    total_cost REAL,
-                    pricing_model TEXT,
-                    price_source TEXT,
-                    price_version TEXT,
-                    user_id TEXT,
-                    group_id INTEGER,
-                    actual_cost REAL,
-                    rate_multiplier REAL,
-                    service_tier TEXT,
-                    upstream_service_tier TEXT,
-                    speed TEXT,
-                    long_context INTEGER,
-                    session_id TEXT,
-                    outbound_session_id TEXT,
-                    scheduler_session_id TEXT,
-                    reasoning_effort TEXT,
-                    inbound_device_id TEXT,
-                    upstream_status INTEGER,
-                    upstream_400_message TEXT,
-                    intercept TEXT,
-                    jev_state TEXT,
-                    vm_owner_user_id TEXT,
-                    image_model TEXT,
-                    image_usage TEXT,
-                    image_input_tokens INTEGER,
-                    image_output_tokens INTEGER,
-                    image_cost REAL,
-                    advisor_usage TEXT,
-                    advisor_cost REAL,
-                    upstream_type TEXT,
-                    error_details TEXT
-                );
-                CREATE TABLE IF NOT EXISTS request_attempts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    request_id TEXT NOT NULL,
-                    attempt_no INTEGER NOT NULL,
-                    vm_id TEXT,
-                    account_id TEXT,
-                    model TEXT,
-                    selection_reason TEXT,
-                    selection_notes_json TEXT,
-                    started_at TEXT NOT NULL,
-                    completed_at TEXT,
-                    upstream_status INTEGER,
-                    error_scope TEXT,
-                    action TEXT,
-                    cooldown_until INTEGER,
-                    downstream_committed INTEGER NOT NULL DEFAULT 0,
-                    terminal_state TEXT,
-                    usage_json TEXT,
-                    wait_ms INTEGER,
-                    ttft_ms INTEGER,
-                    latency_ms INTEGER,
-                    queue_wait_ms INTEGER,
-                    scheduling_ms INTEGER,
-                    error_code TEXT,
-                    upstream_type TEXT,
-                    error_details_json TEXT,
-                    hop_request_id TEXT,
-                    provider_run_id TEXT,
-                    provider_turn_id TEXT,
-                    provider_attempt_id INTEGER,
-                    provider_request_id TEXT,
-                    UNIQUE(request_id, attempt_no)
-                );
-                CREATE TABLE IF NOT EXISTS request_log_debug (
-                    request_id TEXT PRIMARY KEY,
-                    ts TEXT NOT NULL,
-                    record_json TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS refusal_guards (
-                    fingerprint TEXT PRIMARY KEY,
-                    model TEXT NOT NULL DEFAULT '',
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    error_message TEXT,
-                    preview TEXT,
-                    expires_at TEXT,
-                    signature TEXT
-                );
-                CREATE TABLE IF NOT EXISTS refusal_device_blocks (
-                    device_id TEXT PRIMARY KEY,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    fingerprint TEXT,
-                    reason TEXT,
-                    subject_kind TEXT NOT NULL DEFAULT 'device',
-                    identity_value TEXT,
-                    session_id TEXT,
-                    violations INTEGER NOT NULL DEFAULT 1,
-                    expires_at TEXT
-                );
-                CREATE TABLE IF NOT EXISTS risk_device_aliases (
-                    alias_key TEXT PRIMARY KEY,
-                    device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS refusal_session_blocks (
-                    session_id TEXT PRIMARY KEY,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0,
-                    source_request_id TEXT,
-                    account_id TEXT,
-                    model TEXT,
-                    preview TEXT,
-                    reason TEXT
-                );
-                "#,
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+fn test_env_url(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn test_pg_url() -> Option<String> {
+    test_env_url(&["TEST_PG_URL", "VM2API_TEST_PG_URL"])
+}
+
+fn test_redis_url() -> Option<String> {
+    test_env_url(&["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"])
+}
+
+fn test_redis_state_url() -> Option<String> {
+    test_env_url(&["TEST_REDIS_STATE_URL", "VM2API_TEST_REDIS_STATE_URL"])
+}
+
+struct TestPg {
+    base_url: String,
+    schema: String,
+    url: String,
+    pool: PgPool,
+}
+
+impl TestPg {
+    async fn open(tag: &str) -> Option<Self> {
+        let base_url = test_pg_url()?;
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let clean: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(14)
+            .collect();
+        let schema = format!(
+            "st_{clean}_{}_{}_{n}",
+            std::process::id(),
+            nanos % 1_000_000
+        );
+        let admin = build_pg_pool(&base_url, 2).expect("build admin pg pool");
+        let client = admin.get().await.expect("connect admin pg");
+        client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create isolated schema");
+        drop(client);
+        admin.close();
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let pool = build_pg_pool(&url, 8).expect("build test pg pool");
+        let pg = Self {
+            base_url,
+            schema,
+            url,
+            pool,
+        };
+        init_test_pg_schema(&pg.pool).await;
+        Some(pg)
+    }
+
+    fn db(&self) -> StoreDatabase {
+        StoreDatabase::Postgres(self.pool.clone())
+    }
+
+    async fn cleanup(self) {
+        self.pool.close();
+        if let Ok(admin) = build_pg_pool(&self.base_url, 2) {
+            if let Ok(client) = admin.get().await {
+                let _ = client
+                    .batch_execute(&format!(
+                        "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                        self.schema
+                    ))
+                    .await;
+            }
+            admin.close();
+        }
+    }
+}
+
+async fn init_test_pg_schema(pool: &PgPool) {
+    let client = pool.get().await.expect("get pg client for schema init");
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                name TEXT,
+                checksum TEXT,
+                applied_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'user',
+                status TEXT NOT NULL DEFAULT 'active',
+                concurrency INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS groups (
+                id BIGINT PRIMARY KEY,
+                name TEXT NOT NULL,
+                rate_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                deleted_at TEXT
+            );
+            INSERT INTO groups (id, name, rate_multiplier) VALUES (1, 'coding', 1.0)
+            ON CONFLICT (id) DO NOTHING;
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                key TEXT UNIQUE NOT NULL,
+                status TEXT DEFAULT 'active',
+                max_concurrency INTEGER DEFAULT 2,
+                quota_requests BIGINT DEFAULT 0,
+                quota_requests_used BIGINT DEFAULT 0,
+                rpm INTEGER DEFAULT 0,
+                expires_at TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                last_used_at TEXT,
+                requests BIGINT DEFAULT 0,
+                tokens_in BIGINT DEFAULT 0,
+                tokens_out BIGINT DEFAULT 0,
+                key_hash TEXT,
+                cache_read_tokens BIGINT DEFAULT 0,
+                cache_creation_tokens BIGINT DEFAULT 0,
+                category TEXT NOT NULL DEFAULT 'oauth',
+                user_id TEXT,
+                group_id BIGINT DEFAULT 1,
+                quota DOUBLE PRECISION NOT NULL DEFAULT 0,
+                quota_used DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_5h DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_1d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                rate_limit_7d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_5h DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_1d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                usage_7d DOUBLE PRECISION NOT NULL DEFAULT 0,
+                window_5h_start TEXT,
+                window_1d_start TEXT,
+                window_7d_start TEXT,
+                deleted_at TEXT,
+                group_type TEXT NOT NULL DEFAULT 'all',
+                allowed_vms TEXT NOT NULL DEFAULT '[]',
+                vm_pool_id TEXT,
+                allowed_models TEXT NOT NULL DEFAULT '[]',
+                owner_id TEXT,
+                permission_tier TEXT NOT NULL DEFAULT 'platform',
+                default_pool_id TEXT,
+                pool_binding_mode TEXT NOT NULL DEFAULT 'legacy_scope',
+                allowed_endpoints TEXT NOT NULL DEFAULT '[]',
+                allowed_gemini_envs TEXT NOT NULL DEFAULT '[]',
+                api_endpoint_id TEXT,
+                key_prefix TEXT,
+                key_suffix TEXT
+            );
+            CREATE TABLE IF NOT EXISTS api_key_pool_bindings (
+                api_key_id TEXT NOT NULL,
+                pool_id TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (api_key_id, pool_id)
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_pools (
+                id TEXT PRIMARY KEY,
+                jev_profile TEXT NOT NULL DEFAULT 'inherit_global'
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoints (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                prefix TEXT,
+                base_url TEXT NOT NULL,
+                headers_json TEXT,
+                disable_cooling INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 0,
+                protocol TEXT NOT NULL DEFAULT 'anthropic',
+                body_policy TEXT NOT NULL DEFAULT 'caller',
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoint_keys (
+                id TEXT PRIMARY KEY,
+                endpoint_id TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                proxy_url TEXT,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS vm_daily_session_creations (
+                platform TEXT NOT NULL,
+                account_key TEXT NOT NULL,
+                day_key TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                vm_id TEXT NOT NULL,
+                created_at BIGINT NOT NULL,
+                PRIMARY KEY (platform, account_key, day_key, session_id)
+            );
+            CREATE TABLE IF NOT EXISTS api_endpoint_models (
+                id TEXT PRIMARY KEY,
+                endpoint_id TEXT NOT NULL,
+                sort INTEGER NOT NULL DEFAULT 0,
+                upstream_name TEXT NOT NULL,
+                alias TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS usage_logs (
+                id TEXT PRIMARY KEY,
+                request_id TEXT UNIQUE,
+                created_at TEXT NOT NULL,
+                log_mode TEXT,
+                method TEXT,
+                path TEXT,
+                protocol TEXT,
+                model TEXT,
+                stream INTEGER,
+                status INTEGER,
+                duration_ms BIGINT,
+                api_key_kind TEXT,
+                api_key_id TEXT,
+                vm_id TEXT,
+                account_id TEXT,
+                workspace TEXT,
+                input_tokens BIGINT,
+                output_tokens BIGINT,
+                error_code TEXT,
+                error_message TEXT,
+                user_agent TEXT,
+                ip_address TEXT,
+                api_key_presented TEXT,
+                has_tools INTEGER,
+                via TEXT,
+                cache_read_tokens BIGINT,
+                cache_creation_tokens BIGINT,
+                cache_creation_5m_tokens BIGINT,
+                cache_creation_1h_tokens BIGINT,
+                requested_model TEXT,
+                upstream_model TEXT,
+                model_mismatch INTEGER,
+                first_token_ms BIGINT,
+                first_byte_ms BIGINT,
+                generation_ms BIGINT,
+                stop_reason TEXT,
+                attempt_count INTEGER,
+                final_state TEXT,
+                final_account_id TEXT,
+                usage_account_id TEXT,
+                input_cost DOUBLE PRECISION,
+                output_cost DOUBLE PRECISION,
+                cache_read_cost DOUBLE PRECISION,
+                cache_creation_cost DOUBLE PRECISION,
+                web_search_requests INTEGER,
+                web_search_cost DOUBLE PRECISION,
+                total_cost DOUBLE PRECISION,
+                pricing_model TEXT,
+                price_source TEXT,
+                price_version TEXT,
+                user_id TEXT,
+                group_id BIGINT,
+                actual_cost DOUBLE PRECISION,
+                rate_multiplier DOUBLE PRECISION,
+                service_tier TEXT,
+                upstream_service_tier TEXT,
+                speed TEXT,
+                long_context INTEGER,
+                session_id TEXT,
+                outbound_session_id TEXT,
+                scheduler_session_id TEXT,
+                reasoning_effort TEXT,
+                inbound_device_id TEXT,
+                upstream_status INTEGER,
+                upstream_400_message TEXT,
+                intercept TEXT,
+                jev_state TEXT,
+                vm_owner_user_id TEXT,
+                image_model TEXT,
+                image_usage TEXT,
+                image_input_tokens BIGINT,
+                image_output_tokens BIGINT,
+                image_cost DOUBLE PRECISION,
+                advisor_usage TEXT,
+                advisor_cost DOUBLE PRECISION,
+                upstream_type TEXT,
+                error_details TEXT
+            );
+            CREATE TABLE IF NOT EXISTS request_attempts (
+                id BIGSERIAL PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                attempt_no INTEGER NOT NULL,
+                vm_id TEXT,
+                account_id TEXT,
+                model TEXT,
+                selection_reason TEXT,
+                selection_notes_json TEXT,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                upstream_status INTEGER,
+                error_scope TEXT,
+                action TEXT,
+                cooldown_until BIGINT,
+                downstream_committed INTEGER NOT NULL DEFAULT 0,
+                terminal_state TEXT,
+                usage_json TEXT,
+                wait_ms BIGINT,
+                ttft_ms BIGINT,
+                latency_ms BIGINT,
+                queue_wait_ms BIGINT,
+                scheduling_ms BIGINT,
+                error_code TEXT,
+                upstream_type TEXT,
+                error_details_json TEXT,
+                hop_request_id TEXT,
+                provider_run_id TEXT,
+                provider_turn_id TEXT,
+                provider_attempt_id BIGINT,
+                provider_request_id TEXT,
+                UNIQUE(request_id, attempt_no)
+            );
+            CREATE TABLE IF NOT EXISTS request_log_debug (
+                request_id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS refusal_guards (
+                fingerprint TEXT PRIMARY KEY,
+                model TEXT NOT NULL DEFAULT '',
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                error_message TEXT,
+                preview TEXT,
+                expires_at TEXT,
+                signature TEXT
+            );
+            CREATE TABLE IF NOT EXISTS refusal_device_blocks (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                fingerprint TEXT,
+                reason TEXT,
+                subject_kind TEXT NOT NULL DEFAULT 'device',
+                identity_value TEXT,
+                session_id TEXT,
+                violations INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS risk_device_aliases (
+                alias_key TEXT PRIMARY KEY,
+                device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS refusal_session_blocks (
+                session_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                source_request_id TEXT,
+                account_id TEXT,
+                model TEXT,
+                preview TEXT,
+                reason TEXT
+            );
+            "#,
+        )
         .await
-        .expect("init sqlite schema");
+        .expect("init pg schema");
 }
 
 #[tokio::test]
-async fn sqlite_wal_concurrent_writes_and_reads_have_zero_busy_errors() {
-    let dir = TempDir::new("wal-conc");
-    let db_path = dir.path.join("kin.db");
-    let sqlite = SqliteStore::open(&db_path).expect("open sqlite");
-    init_test_sqlite_schema(&sqlite).await;
+async fn pg_pool_concurrent_writes_and_reads_have_zero_errors() {
+    let Some(pg) = TestPg::open("pgconc").await else {
+        return;
+    };
 
     let sink = GatewayLogSink::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        pg.db(),
         LogSinkConfig {
             batch_size: 32,
             max_pending: 5_000,
             flush_interval: Duration::from_millis(20),
-            ..LogSinkConfig::for_sqlite()
+            ..LogSinkConfig::default()
         },
     );
 
-    // Spawn 16 concurrent writers + 4 concurrent readers hammering WAL simultaneously.
+    // Spawn 16 concurrent writers + 4 concurrent readers hammering PG18 simultaneously.
     let mut handles = Vec::new();
     for worker in 0..16usize {
         let s = Arc::clone(&sink);
@@ -365,17 +478,17 @@ async fn sqlite_wal_concurrent_writes_and_reads_have_zero_busy_errors() {
     }
 
     for _ in 0..4usize {
-        let db = Arc::clone(&sqlite);
+        let pool = pg.pool.clone();
         handles.push(tokio::spawn(async move {
             for _ in 0..20 {
-                let count: i64 = db
-                    .read(|conn| {
-                        conn.query_row("SELECT COUNT(*) FROM usage_logs", [], |r| r.get(0))
-                            .map_err(|e| StoreError::Database(e.to_string()))
-                    })
+                let client = pool.get().await.expect("concurrent PG pool get");
+                let count: i64 = client
+                    .query_one("SELECT COUNT(*) FROM usage_logs", &[])
                     .await
-                    .expect("concurrent WAL read must never hit SQLITE_BUSY");
+                    .expect("concurrent PG read")
+                    .get(0);
                 assert!(count >= 0);
+                drop(client);
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         }));
@@ -386,44 +499,47 @@ async fn sqlite_wal_concurrent_writes_and_reads_have_zero_busy_errors() {
     }
 
     let drain = sink
-        .drain(Duration::from_secs(5))
+        .drain(Duration::from_secs(10))
         .await
         .expect("drain succeeded");
     assert!(!drain.timed_out);
     assert_eq!(drain.errors, 0);
 
-    let (usage_count, attempt_count, debug_count, regressed_attempts): (i64, i64, i64, i64) =
-        sqlite
-            .read(|conn| {
-                let u: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM usage_logs", [], |r| r.get(0))
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                let a: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM request_attempts", [], |r| r.get(0))
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                let d: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM request_log_debug", [], |r| r.get(0))
-                        .map_err(|e| StoreError::Database(e.to_string()))?;
-                let reg: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM request_attempts WHERE downstream_committed <> 1 OR terminal_state <> 'completed'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok((u, a, d, reg))
-            })
-            .await
-            .expect("verify counts");
+    let client = pg.pool.get().await.unwrap();
+    let usage_count: i64 = client
+        .query_one("SELECT COUNT(*) FROM usage_logs", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let attempt_count: i64 = client
+        .query_one("SELECT COUNT(*) FROM request_attempts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let debug_count: i64 = client
+        .query_one("SELECT COUNT(*) FROM request_log_debug", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let regressed_attempts: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM request_attempts WHERE downstream_committed <> 1 OR terminal_state <> 'completed'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    drop(client);
 
     assert_eq!(usage_count, 400);
     assert_eq!(attempt_count, 400);
     assert_eq!(debug_count, 400);
     assert_eq!(regressed_attempts, 0);
+    pg.cleanup().await;
 }
 
 #[tokio::test]
-async fn sqlite_lf_sha256_schema_migrations_verification() {
+async fn pg_lf_sha256_schema_migrations_verification() {
     let dir = TempDir::new("migrations");
     let mig_dir = dir.path.join("migrations");
     fs::create_dir_all(&mig_dir).unwrap();
@@ -441,30 +557,21 @@ async fn sqlite_lf_sha256_schema_migrations_verification() {
     let crlf_sum = sha256_hex(sql_crlf.as_bytes());
     assert_ne!(lf_sum, crlf_sum);
 
-    let sqlite = SqliteStore::open(dir.path.join("mig.db")).unwrap();
-    init_test_sqlite_schema(&sqlite).await;
+    let Some(pg) = TestPg::open("mig").await else {
+        return;
+    };
 
+    let client = pg.pool.get().await.unwrap();
     // Store Windows CRLF checksum for 001; verifier must accept it and normalize to LF-canonical.
-    sqlite
-        .write({
-            let crlf_sum = crlf_sum.clone();
-            move |conn| {
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ('001', '001_init.sql', ?1, '2026-01-01T00:00:00Z')",
-                    rusqlite::params![crlf_sum],
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(())
-            }
-        })
+    client
+        .execute(
+            "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES ('001', '001_init.sql', $1, '2026-01-01T00:00:00Z')",
+            &[&crlf_sum],
+        )
         .await
         .unwrap();
 
-    let report = sqlite
-        .write({
-            let mig_dir = mig_dir.clone();
-            move |conn| verify_sqlite_schema_migrations(conn, &mig_dir, true)
-        })
+    let report = verify_pg_schema_migrations(&client, &mig_dir, true)
         .await
         .expect("CRLF variant should verify and normalize");
     assert_eq!(report.verified, 1);
@@ -472,17 +579,14 @@ async fn sqlite_lf_sha256_schema_migrations_verification() {
     assert_eq!(report.pending_files, vec!["002_extra.sql"]);
 
     // Verify stored checksum is now canonical LF SHA-256.
-    let stored: String = sqlite
-        .read(|conn| {
-            conn.query_row(
-                "SELECT checksum FROM schema_migrations WHERE version = '001'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+    let stored: String = client
+        .query_one(
+            "SELECT checksum FROM schema_migrations WHERE version = '001'",
+            &[],
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .get(0);
     assert_eq!(stored, lf_sum);
 
     // Tampered migration must fail verification.
@@ -491,14 +595,12 @@ async fn sqlite_lf_sha256_schema_migrations_verification() {
         "CREATE TABLE tampered (x INT);\n",
     )
     .unwrap();
-    let err = sqlite
-        .write({
-            let mig_dir = mig_dir.clone();
-            move |conn| verify_sqlite_schema_migrations(conn, &mig_dir, false)
-        })
+    let err = verify_pg_schema_migrations(&client, &mig_dir, false)
         .await
         .expect_err("tampered migration must fail");
     assert!(err.to_string().contains("checksum mismatch"));
+    drop(client);
+    pg.cleanup().await;
 }
 
 #[test]
@@ -543,48 +645,57 @@ fn l1_cache_prefix_invalidation_works_without_redis() {
 
 #[tokio::test]
 async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() {
-    let dir = TempDir::new("auth-quota");
-    let sqlite = SqliteStore::open(dir.path.join("auth.db")).unwrap();
-    init_test_sqlite_schema(&sqlite).await;
+    let Some(pg) = TestPg::open("authquota").await else {
+        return;
+    };
 
     let secret = "test-hmac-secret";
     let raw_key = "sk-vm-0123456789abcdef0123456789abcdef";
     let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
 
-    sqlite
-        .write({
-            let key_hash = key_hash.clone();
-            move |conn| {
-                conn.execute(
-                    "INSERT INTO users (id, email, username, role, status) VALUES ('u1', 'u1@test', 'u1', 'user', 'active')",
-                    [],
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                conn.execute(
-                    "INSERT INTO groups (id, name, rate_multiplier) VALUES (2, 'vip', 1.5)",
-                    [],
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                conn.execute(
-                    "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, user_id, group_id, quota, quota_used, rate_limit_5h, allowed_vms, allowed_models)
-                     VALUES ('key_1', 'test', 'hmac:' || ?1, ?1, 'active', 2, 'u1', 2, 10.0, 0.0, 5.0, '[\"vm-a\"]', '[\"claude-sonnet-4-6\"]')",
-                    rusqlite::params![key_hash],
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                conn.execute(
-                    "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('key_1', 'pool_1', 1)",
-                    [],
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(())
-            }
-        })
-        .await
-        .unwrap();
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO users (id, email, username, role, status) VALUES ('u1', 'u1@test', 'u1', 'user', 'active')",
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO groups (id, name, rate_multiplier) VALUES (2, 'vip', 1.5)",
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, user_id, group_id, quota, quota_used, rate_limit_5h, allowed_vms, allowed_models)
+                 VALUES ('key_1', 'test', 'hmac:' || $1, $1, 'active', 2, 'u1', 2, 10.0, 0.0, 5.0, '[\"vm-a\"]', '[\"claude-sonnet-4-6\"]')",
+                &[&key_hash],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO scheduler_pools (id, jev_profile) VALUES ('pool_1', 'bypass_trusted')",
+                &[],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default) VALUES ('key_1', 'pool_1', 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
 
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        pg.db(),
         Arc::clone(&cache),
         AuthStoreConfig {
             hash_secret: Some(secret.to_string()),
@@ -604,6 +715,21 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     assert_eq!(rec.allowed_pool_ids.len(), 1);
     assert_eq!(rec.allowed_pool_ids[0].as_str(), "pool_1");
     assert_eq!(rec.allowed_vms[0].as_str(), "vm-a");
+    assert_eq!(
+        rec.tier_policy
+            .as_ref()
+            .and_then(|tp| tp.get("jev_profile"))
+            .and_then(|v| v.as_str()),
+        Some("bypass_trusted")
+    );
+    assert_eq!(
+        rec.tier_policy
+            .as_ref()
+            .and_then(|tp| tp.get("pool_jev_profiles"))
+            .and_then(|m| m.get("pool_1"))
+            .and_then(|v| v.as_str()),
+        Some("bypass_trusted")
+    );
     assert!(
         cache
             .get_l1_raw(&format!("apikey:auth:{key_hash}"))
@@ -673,17 +799,17 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
     assert_eq!(auth.pending_local_dirty_count(), 0);
 
     // DB immediately holds the combined $5.50 (2.0 + 3.5) spend without waiting for timer!
-    let (db_quota_used, db_usage_5h, db_status): (f64, f64, String) = sqlite
-        .read(|conn| {
-            conn.query_row(
+    let (db_quota_used, db_usage_5h, db_status): (f64, f64, String) = {
+        let client = pg.pool.get().await.unwrap();
+        let r = client
+            .query_one(
                 "SELECT quota_used, usage_5h, status FROM api_keys WHERE id = 'key_1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                &[],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+        (r.get(0), r.get(1), r.get(2))
+    };
     assert!((db_quota_used - 5.5).abs() < 1e-6);
     assert!((db_usage_5h - 5.5).abs() < 1e-6);
     assert_eq!(db_status, "active");
@@ -712,6 +838,137 @@ async fn api_key_auth_quota_cap_hit_flushes_immediately_and_invalidates_cache() 
         check_api_key_quota(&final_rec, 1_700_000_180_000),
         QuotaCheckVerdict::UsdQuotaExhausted { .. }
     ));
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
+    let Some(pg) = TestPg::open("authreq").await else {
+        return;
+    };
+
+    let secret = "test-hmac-secret-expiry-req";
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let auth = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            hash_secret: Some(secret.to_string()),
+            write_behind_enabled: true,
+            ..Default::default()
+        },
+    );
+
+    let exp_raw = "kin-test-expired-key-123456";
+    let exp_hash = auth.hash_api_key(exp_raw);
+    let req_raw = "kin-test-request-quota-key-123456";
+    let req_hash = auth.hash_api_key(req_raw);
+
+    {
+        let client = pg.pool.get().await.unwrap();
+        let exp_k = format!("hmac:{exp_hash}");
+        client
+            .execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, expires_at, quota_requests, quota_requests_used)
+                 VALUES ('key_exp', 'exp-key', $1, $2, 'active', '2023-11-14T22:13:20.000Z', 0, 0)",
+                &[&exp_k, &exp_hash],
+            )
+            .await
+            .unwrap();
+        let req_k = format!("hmac:{req_hash}");
+        client
+            .execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, quota_requests, quota_requests_used, quota)
+                 VALUES ('key_req', 'req-key', $1, $2, 'active', 2, 0, 0.0)",
+                &[&req_k, &req_hash],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2023-11-14T22:13:20.000Z == 1_700_000_000_000 ms
+    let before_exp_ms = 1_699_999_999_999u64;
+    let at_exp_ms = 1_700_000_000_000u64;
+
+    // 1. Key is allowed 1ms before `expires_at` and rejected at/after `expires_at`.
+    let exp_rec = auth.authenticate_api_key(exp_raw).await.unwrap().unwrap();
+    assert_eq!(
+        check_api_key_quota(&exp_rec, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+    assert_eq!(
+        check_api_key_quota(&exp_rec, at_exp_ms),
+        QuotaCheckVerdict::Expired {
+            expires_at: "2023-11-14T22:13:20.000Z".to_string()
+        }
+    );
+
+    // 2. Request-count quota (`quota_requests = 2`) with $0 USD quota:
+    //    Request 1 stays in write-behind overlay and immediately increments `quota_requests_used` to 1.
+    let req_rec0 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(
+        check_api_key_quota(&req_rec0, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+
+    auth.record_billing_delta(BillingDelta {
+        api_key_id: CompactString::const_new("key_req"),
+        requests: 1,
+        cost_usd: 0.0,
+        now_ms: before_exp_ms,
+        force_sync_flush: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth.pending_local_dirty_count(), 1);
+
+    let req_rec1 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(extract_request_quota(&req_rec1), (2, 1));
+    assert_eq!(
+        check_api_key_quota(&req_rec1, before_exp_ms),
+        QuotaCheckVerdict::Allowed
+    );
+
+    // 3. Request 2 hits `quota_requests == 2`: MUST synchronously flush combined count to DB,
+    //    invalidate L1 cache, and reject subsequent `check_api_key_quota` calls immediately.
+    auth.record_billing_delta(BillingDelta {
+        api_key_id: CompactString::const_new("key_req"),
+        requests: 1,
+        cost_usd: 0.0,
+        now_ms: before_exp_ms + 500,
+        force_sync_flush: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth.pending_local_dirty_count(), 0);
+    assert!(
+        cache
+            .get_l1_raw(&format!("apikey:auth:{}", auth.hash_api_key(req_raw)))
+            .is_none()
+    );
+
+    let db_req_used: i64 = {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .query_one(
+                "SELECT quota_requests_used FROM api_keys WHERE id = 'key_req'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(db_req_used, 2);
+
+    let req_rec2 = auth.authenticate_api_key(req_raw).await.unwrap().unwrap();
+    assert_eq!(extract_request_quota(&req_rec2), (2, 2));
+    assert_eq!(
+        check_api_key_quota(&req_rec2, before_exp_ms + 1_000),
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit: 2, used: 2 }
+    );
+    pg.cleanup().await;
 }
 
 #[tokio::test]
@@ -742,29 +999,23 @@ async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     assert_eq!(ordered, vec!["key_a", "key_m", "key_z"]);
 
     // 2. Verify write-behind batch flush persists multiple keys and re-adds on failure.
-    let dir = TempDir::new("billing-batch");
-    let sqlite = SqliteStore::open(dir.path.join("bill.db")).unwrap();
-    init_test_sqlite_schema(&sqlite).await;
-    sqlite
-        .write(|conn| {
-            conn.execute(
-                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('key_b', 'b', 'k_b', 'hb', 'active')",
-                [],
+    let Some(pg) = TestPg::open("billbatch").await else {
+        return;
+    };
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('key_b', 'b', 'k_b', 'hb', 'active');
+                 INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('key_a', 'a', 'k_a', 'ha', 'active');",
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('key_a', 'a', 'k_a', 'ha', 'active')",
-                [],
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+    }
 
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let auth = GatewayAuthStore::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        pg.db(),
         cache,
         AuthStoreConfig {
             write_behind_enabled: true,
@@ -808,34 +1059,35 @@ async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     })
     .await
     .unwrap();
-    sqlite
-        .write(|conn| {
-            conn.execute("DROP TABLE api_keys", [])
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    {
+        let client = pg.pool.get().await.unwrap();
+        client.batch_execute("DROP TABLE api_keys").await.unwrap();
+    }
 
     assert!(auth.flush_pending_billing(200).await.is_err());
     // Delta was reclaimed back into local dirty queue so zero billing data was lost.
     assert_eq!(auth.pending_local_dirty_count(), 1);
+    pg.cleanup().await;
 }
 
 #[tokio::test]
 async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8() {
-    let dir = TempDir::new("log-backpressure");
-    let sqlite = SqliteStore::open(dir.path.join("logs.db")).unwrap();
-    init_test_sqlite_schema(&sqlite).await;
+    let pg = TestPg::open("logbp").await;
+    let db = match pg.as_ref() {
+        Some(p) => p.db(),
+        None => StoreDatabase::Postgres(
+            build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2).unwrap(),
+        ),
+    };
 
     // Disable background worker so we can deterministically fill queue to max_pending=4.
     let sink = GatewayLogSink::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        db,
         LogSinkConfig {
             batch_size: 16,
             max_pending: 4,
             auto_spawn_worker: false,
-            ..LogSinkConfig::for_sqlite()
+            ..LogSinkConfig::default()
         },
     );
 
@@ -878,8 +1130,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     assert_eq!(st.dropped_debug, 3);
     assert_eq!(st.dropped_usage, 0);
 
-    // Verify 512 KiB UTF-8 truncation produces strictly valid JSON <= MAX_DEBUG_RECORD_BYTES.
-    let huge = "你好世界".repeat(200_000); // > 2MB UTF-8
+    // Verify 4 MiB UTF-8 truncation produces strictly valid JSON <= MAX_DEBUG_RECORD_BYTES.
+    let huge = "你好世界".repeat(400_000); // > 4.8 MB UTF-8
     let truncated = truncate_debug_record_json(&huge, MAX_DEBUG_RECORD_BYTES);
     assert!(truncated.len() <= MAX_DEBUG_RECORD_BYTES);
     let parsed: serde_json::Value =
@@ -899,11 +1151,14 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
-    // Verify drain flushes all 4 preserved usage rows cleanly.
-    let drain = sink.drain(Duration::from_secs(5)).await.unwrap();
-    assert!(!drain.timed_out);
-    assert_eq!(drain.usage_flushed, 4);
-    assert_eq!(drain.debug_flushed, 0);
+    // Verify drain flushes all 4 preserved usage rows cleanly when live PG18 is configured.
+    if let Some(pg) = pg {
+        let drain = sink.drain(Duration::from_secs(5)).await.unwrap();
+        assert!(!drain.timed_out);
+        assert_eq!(drain.usage_flushed, 4);
+        assert_eq!(drain.debug_flushed, 0);
+        pg.cleanup().await;
+    }
 }
 
 #[tokio::test]
@@ -1003,40 +1258,26 @@ async fn runtime_view_file_cache_live_updates_on_write_with_zero_per_request_rea
 
 #[tokio::test]
 async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
-    let dir = TempDir::new("risk-store");
-    let sqlite = SqliteStore::open(dir.path.join("risk.db")).unwrap();
-    init_test_sqlite_schema(&sqlite).await;
+    let Some(pg) = TestPg::open("risk").await else {
+        return;
+    };
 
-    sqlite
-        .write(|conn| {
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('refusal_guard_enabled', 'true')",
-                [],
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO settings (key, value) VALUES ('refusal_guard_enabled', 'true');
+                 INSERT INTO settings (key, value) VALUES ('distill_rules', '[{\"id\":\"r1\"}]');
+                 INSERT INTO settings (key, value) VALUES ('jev_intercept', '{\"enabled\":true}');
+                 INSERT INTO refusal_guards (fingerprint, model, first_seen_at, last_seen_at) VALUES ('fp-abc', 'claude-sonnet-4-6', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('distill_rules', '[{\"id\":\"r1\"}]')",
-                [],
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('jev_intercept', '{\"enabled\":true}')",
-                [],
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO refusal_guards (fingerprint, model, first_seen_at, last_seen_at) VALUES ('fp-abc', 'claude-sonnet-4-6', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+    }
 
     let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
     let risk = RiskSnapshotStore::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        pg.db(),
         Arc::clone(&cache),
         RiskStoreConfig {
             refresh_interval: Duration::from_secs(60),
@@ -1118,6 +1359,8 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         .expect("ban reloaded from DB");
     assert_eq!(found.expires_at_ms, None);
     assert_eq!(found.scope.as_str(), "device");
+    risk.close();
+    pg.cleanup().await;
 }
 
 #[test]
@@ -1173,8 +1416,8 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         Some("rediss://:s3cr%40t@redis.internal:6380/2")
     );
 
-    // Pool max clamping (default 32, min 4, max 200).
-    assert_eq!(resolve_pg_pool_max_from_lookup(make_lookup(&[])), 32);
+    // Pool max clamping (default 24, min 4, max 200).
+    assert_eq!(resolve_pg_pool_max_from_lookup(make_lookup(&[])), 24);
     assert_eq!(
         resolve_pg_pool_max_from_lookup(make_lookup(&[("VM2API_PG_POOL_MAX", "2")])),
         4
@@ -1188,21 +1431,209 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         64
     );
 
-    // Driver auto-detection.
+    // Dedicated state Redis URL resolution (REDIS_STATE_URL / VM2API_REDIS_STATE_URL + disabled flags + external REDIS_URL fallback guard).
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("VM2API_REDIS_DISABLED", "1"),
+            ("REDIS_STATE_URL", "redis://127.0.0.1:6380/0"),
+        ]))
+        .is_none()
+    );
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("VM2API_REDIS_STATE_DISABLED", "1"),
+            ("REDIS_STATE_URL", "redis://127.0.0.1:6380/0"),
+        ]))
+        .is_none()
+    );
+    assert!(resolve_redis_state_url_from_lookup(make_lookup(&[])).is_none());
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@redis.example.com:6379/0"),
+            ("REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+        ]))
+        .is_none(),
+        "Compose loopback REDIS_STATE_HOST fallback must yield to external REDIS_URL"
+    );
     assert_eq!(
-        resolve_db_driver_from_lookup(make_lookup(&[]), Some("postgresql://localhost/vm2api")),
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@127.0.0.1:6379/0"),
+            ("REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+            ("REDIS_STATE_PASSWORD", "p@ss"),
+        ]))
+        .as_deref(),
+        Some("redis://:p%40ss@127.0.0.1:6380/0")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@redis.example.com:6379/0"),
+            ("VM2API_REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+        ]))
+        .as_deref(),
+        Some("redis://127.0.0.1:6380/0")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[(
+            "REDIS_STATE_URL",
+            "redis://127.0.0.1:6380/0"
+        ),]))
+        .as_deref(),
+        Some("redis://127.0.0.1:6380/0")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("VM2API_REDIS_STATE_URL", "redis://state.internal:6381/1"),
+            ("REDIS_STATE_URL", "redis://127.0.0.1:6380/0"),
+        ]))
+        .as_deref(),
+        Some("redis://state.internal:6381/1")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_STATE_HOST", "state.internal"),
+            ("REDIS_STATE_PORT", "6380"),
+            ("REDIS_STATE_PASSWORD", "p@ss"),
+            ("REDIS_STATE_DB", "1"),
+            ("REDIS_STATE_ENABLE_TLS", "true"),
+        ]))
+        .as_deref(),
+        Some("rediss://:p%40ss@state.internal:6380/1")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_STATE_HOST", "state.internal"),
+            ("REDIS_ENABLE_TLS", "true"),
+        ]))
+        .as_deref(),
+        Some("redis://state.internal:6379/0")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_STATE_HOST", "state.internal"),
+            ("VM2API_REDIS_STATE_ENABLE_TLS", "true"),
+            ("REDIS_STATE_ENABLE_TLS", "false"),
+        ]))
+        .as_deref(),
+        Some("rediss://state.internal:6379/0")
+    );
+    // `REDIS_STATE_PASSWORD` (e.g. inherited from `${REDIS_PASSWORD}` in docker-compose) or
+    // port/db/tls fields alone must NEVER trigger dual-Redis when URL & HOST are unset/empty.
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[(
+            "REDIS_STATE_PASSWORD",
+            "shared-secret"
+        ),]))
+        .is_none()
+    );
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("VM2API_REDIS_STATE_URL", ""),
+            ("REDIS_STATE_URL", "   "),
+            ("VM2API_REDIS_STATE_HOST", ""),
+            ("REDIS_STATE_HOST", "  "),
+            ("REDIS_STATE_PORT", "6380"),
+            ("REDIS_STATE_PASSWORD", "shared-secret"),
+            ("REDIS_STATE_DB", "1"),
+            ("REDIS_STATE_ENABLE_TLS", "true"),
+        ]))
+        .is_none()
+    );
+
+    // Panel session store mode (`VM2API_SESSION_STORE=file|redis`, default `redis`).
+    assert_eq!(
+        resolve_panel_session_store_mode_from_lookup(make_lookup(&[])),
+        PanelSessionStoreMode::Redis
+    );
+    assert_eq!(
+        resolve_panel_session_store_mode_from_lookup(make_lookup(&[(
+            "VM2API_SESSION_STORE",
+            "redis"
+        )])),
+        PanelSessionStoreMode::Redis
+    );
+    assert_eq!(
+        resolve_panel_session_store_mode_from_lookup(make_lookup(&[(
+            "VM2API_SESSION_STORE",
+            "unknown"
+        )])),
+        PanelSessionStoreMode::Redis
+    );
+    assert_eq!(
+        resolve_panel_session_store_mode_from_lookup(make_lookup(&[(
+            "VM2API_SESSION_STORE",
+            " FILE "
+        )])),
+        PanelSessionStoreMode::File
+    );
+
+    // Configured env-admin metadata (`getPanelAdmin` parity without retaining password).
+    assert_eq!(
+        resolve_panel_admin_from_lookup(make_lookup(&[])),
+        PanelAdminConfig {
+            username: "admin".to_string(),
+            password_configured: false,
+        }
+    );
+    assert_eq!(
+        resolve_panel_admin_from_lookup(make_lookup(&[
+            ("KIN_ADMIN_USER", "legacy_adm"),
+            ("KIN_ADMIN_PASSWORD", "secret"),
+        ])),
+        PanelAdminConfig {
+            username: "legacy_adm".to_string(),
+            password_configured: true,
+        }
+    );
+    assert_eq!(
+        resolve_panel_admin_from_lookup(make_lookup(&[
+            ("VM2API_ADMIN_USER", "primary_adm"),
+            ("KIN_ADMIN_USER", "legacy_adm"),
+            ("VM2API_ADMIN_PASSWORD", ""),
+        ])),
+        PanelAdminConfig {
+            username: "primary_adm".to_string(),
+            password_configured: false,
+        }
+    );
+
+    // Driver resolution: PostgreSQL 18 is the sole default backend; sqlite fails closed clearly.
+    assert_eq!(
+        resolve_db_driver_from_lookup(make_lookup(&[])).unwrap(),
         DbBackend::Postgres
     );
     assert_eq!(
-        resolve_db_driver_from_lookup(make_lookup(&[]), None),
-        DbBackend::Sqlite
+        resolve_db_driver_from_lookup(make_lookup(&[("VM2API_DB_DRIVER", "postgres")])).unwrap(),
+        DbBackend::Postgres
     );
     assert_eq!(
-        resolve_db_driver_from_lookup(
-            make_lookup(&[("VM2API_DB_DRIVER", "sqlite")]),
-            Some("postgresql://localhost/vm2api")
-        ),
-        DbBackend::Sqlite
+        resolve_db_driver_from_lookup(make_lookup(&[("DB_DRIVER", "pg")])).unwrap(),
+        DbBackend::Postgres
+    );
+    let sqlite_err =
+        resolve_db_driver_from_lookup(make_lookup(&[("VM2API_DB_DRIVER", "sqlite")])).unwrap_err();
+    assert!(
+        sqlite_err.to_string().contains("v2.0.0") && sqlite_err.to_string().contains("SQLite"),
+        "expected explicit SQLite removal error mentioning v2.0.0, got: {sqlite_err}"
+    );
+    let sqlite3_err =
+        resolve_db_driver_from_lookup(make_lookup(&[("DB_DRIVER", "sqlite3")])).unwrap_err();
+    assert!(sqlite3_err.to_string().contains("v2.0.0"));
+    assert!(
+        resolve_db_driver_from_lookup(make_lookup(&[("VM2API_DB_DRIVER", "mysql")])).is_err(),
+        "unsupported driver must fail closed"
+    );
+    assert_eq!(DbBackend::default(), DbBackend::Postgres);
+    assert_eq!(StoreConfig::default().db_driver, DbBackend::Postgres);
+    assert!(
+        serde_json::from_str::<DbBackend>("\"sqlite\"").is_err(),
+        "serde must reject removed sqlite backend variant"
+    );
+    assert!(
+        StoreDatabase::open(&StoreConfig::default()).is_err(),
+        "StoreDatabase::open without database_url must fail with explicit config error"
     );
 }
 
@@ -1226,27 +1657,25 @@ fn pg_pool_options_configure_timeouts_keepalive_and_app_name() {
 
 #[tokio::test]
 async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
+    let Some(pg) = TestPg::open("hardening").await else {
+        return;
+    };
     let tmp = TempDir::new("hardening-unit");
-    let db_path = tmp.path.join("kin.db");
-    let sqlite = SqliteStore::open(&db_path).expect("open sqlite");
-    init_test_sqlite_schema(&sqlite).await;
 
     let raw_key = "sk-ant-hardening-test-key";
     let secret = "test-hardening-secret";
     let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
-    let kh_insert = key_hash.clone();
-    sqlite
-        .write(move |conn| {
-            conn.execute(
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
                 "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, quota, quota_used)
-                 VALUES ('k_hard', 'hard', 'sk-masked', ?1, 'active', 2, 100.0, 0.0)",
-                rusqlite::params![kh_insert],
+                 VALUES ('k_hard', 'hard', 'sk-masked', $1, 'active', 2, 100.0, 0.0)",
+                &[&key_hash],
             )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
+    }
 
     // Point to an unreachable Redis port so connect fails and leaves Redis configured + disconnected.
     let cache = Arc::new(
@@ -1269,7 +1698,7 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(cache.redis_connection().is_none());
 
     let auth = GatewayAuthStore::new(
-        StoreDatabase::Sqlite(Arc::clone(&sqlite)),
+        pg.db(),
         Arc::clone(&cache),
         AuthStoreConfig {
             hash_secret: Some(secret.to_string()),
@@ -1332,7 +1761,9 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     let store = GatewayStore::open(&StoreConfig {
         project_root: tmp.path.clone(),
         data_dir: tmp.path.clone(),
-        db_driver: DbBackend::Sqlite,
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        pg_pool_max: 4,
         routing_file: tmp.path.join("routing.json"),
         ..StoreConfig::default()
     })
@@ -1350,26 +1781,28 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
         },
     );
     let stats = store.health_stats();
-    assert_eq!(stats.db_driver, DbBackend::Sqlite);
+    assert_eq!(stats.db_driver, DbBackend::Postgres);
     assert_eq!(stats.log_inflight, 1);
     assert!(!stats.redis_configured);
+    assert!(!stats.redis_state_configured);
+    assert!(!stats.redis_state_separate);
     store.logs.clear_inflight("req-live-1");
     assert_eq!(store.health_stats().log_inflight, 0);
     let drain = store.logs.drain(Duration::from_secs(3)).await.unwrap();
     assert!(!drain.timed_out);
     store.close_background_watchers();
+    drop(store);
+    pg.cleanup().await;
 }
 
 /// Optional live PG18 + Redis 8 end-to-end hardening test.
 /// Activated when both `TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
 #[tokio::test]
 async fn live_pg18_and_redis8_hardening_integration() {
-    let (Ok(pg_url), Ok(redis_url)) = (
-        std::env::var("TEST_PG_URL"),
-        std::env::var("TEST_REDIS_URL"),
-    ) else {
+    let (Some(pg_url), Some(redis_url)) = (test_pg_url(), test_redis_url()) else {
         return;
     };
+    let live_pg = TestPg::open("livehard").await.unwrap();
 
     let prefix = format!("vm2api_it_{}:", std::process::id());
     let cache = Arc::new(
@@ -1516,8 +1949,8 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     assert!(
-        (1..=600).contains(&sess_ttl),
-        "live:sess:conc:* TTL must be bounded to 600s, got {sess_ttl}"
+        (1..=3_600).contains(&sess_ttl),
+        "live:sess:conc:* TTL must be bounded to 3600s (LIVE_SESS_CONC_TTL_SEC), got {sess_ttl}"
     );
 
     // Repeated phase update for the same request_id must NOT double-INCR session concurrency.
@@ -1573,11 +2006,8 @@ async fn live_pg18_and_redis8_hardening_integration() {
     );
 
     // 3b. `live:recent` + `live:recent:req:*` bridge (normal order + same-batch RecentOnly coalescing).
-    let live_tmp = TempDir::new("live-recent-redis");
-    let live_sqlite = SqliteStore::open(live_tmp.path.join("live.db")).unwrap();
-    init_test_sqlite_schema(&live_sqlite).await;
     let recent_sink = GatewayLogSink::new_with_cache(
-        StoreDatabase::Sqlite(Arc::clone(&live_sqlite)),
+        live_pg.db(),
         Some(Arc::clone(&cache)),
         LogSinkConfig {
             auto_spawn_worker: false,
@@ -1905,17 +2335,16 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .unwrap();
     assert_eq!(bal_final_exists, 0);
     recent_sink.drain(Duration::from_secs(3)).await.unwrap();
-    let err_db_count: i64 = live_sqlite
-        .read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM usage_logs WHERE request_id = 'req-recent-err'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))
-        })
+    let err_db_count: i64 = {
+        let c = live_pg.pool.get().await.unwrap();
+        c.query_one(
+            "SELECT COUNT(*) FROM usage_logs WHERE request_id = 'req-recent-err'",
+            &[],
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .get(0)
+    };
     assert_eq!(
         err_db_count, 0,
         "record_live_recent must bridge Redis without inserting into usage_logs"
@@ -1935,17 +2364,15 @@ async fn live_pg18_and_redis8_hardening_integration() {
     let _permit2 = auth.acquire_concurrency("k_noscript", 1).await.unwrap();
 
     // 5. `billing:keyusage:*` must strip legacy 86400s TTL via PERSIST (TTL == -1 under volatile-lru).
-    live_sqlite
-        .write(|conn| {
-            conn.execute(
-                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('k_persist', 'p', 'kp', 'hp', 'active')",
-                [],
-            )
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-            Ok(())
-        })
+    {
+        let c = live_pg.pool.get().await.unwrap();
+        c.execute(
+            "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES ('k_persist', 'p', 'kp', 'hp', 'active')",
+            &[],
+        )
         .await
         .unwrap();
+    }
     let delta_key = cache.redis_key("billing:keyusage:delta:k_persist");
     let dirty_key = cache.redis_key("billing:keyusage:dirty");
     let _: i64 = redis::cmd("HSET")
@@ -1974,7 +2401,7 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     let persist_auth = GatewayAuthStore::new(
-        StoreDatabase::Sqlite(Arc::clone(&live_sqlite)),
+        live_pg.db(),
         Arc::clone(&cache),
         AuthStoreConfig {
             write_behind_enabled: true,
@@ -2017,4 +2444,1547 @@ async fn live_pg18_and_redis8_hardening_integration() {
     let _ = tokio::time::timeout(Duration::from_secs(2), pg_listener).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), redis_sub).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), supervisor).await;
+    live_pg.cleanup().await;
+}
+
+/// Live dual-Redis isolation (`REDIS_STATE_URL` vs `REDIS_URL`) + single-Redis fallback parity test.
+/// Activated when `TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
+#[tokio::test]
+async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
+    let (Some(pg), Some(cache_url), Some(state_url)) = (
+        TestPg::open("dualredis").await,
+        test_redis_url(),
+        test_redis_state_url(),
+    ) else {
+        return;
+    };
+
+    let secret = "dual-redis-hmac-secret";
+    let raw_key = "sk-vm-dual-redis-key-001";
+    let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, quota, quota_used)
+                 VALUES ('k_dual', 'dual', 'sk-dual-redacted', $1, 'active', 2, 100.0, 0.0)",
+                &[&key_hash],
+            )
+            .await
+            .unwrap();
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    // Part A: Single-Redis fallback parity when `redis_state_url` is unset, empty, or identical.
+    for (label, state_opt) in [
+        ("unset", None),
+        ("empty", Some("  ".to_string())),
+        ("same", Some(cache_url.clone())),
+    ] {
+        let fb_prefix = format!("vm2api_fb_{label}_{}:", std::process::id());
+        let fb_cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: fb_prefix,
+                redis_url: Some(cache_url.clone()),
+                redis_state_url: state_opt,
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        assert!(
+            !fb_cache.has_separate_state_redis(),
+            "mode={label} must reuse primary cache Redis with zero extra connections"
+        );
+        assert!(fb_cache.has_redis());
+        assert!(fb_cache.has_state_redis());
+
+        let fb_auth = GatewayAuthStore::new(
+            pg.db(),
+            Arc::clone(&fb_cache),
+            AuthStoreConfig {
+                hash_secret: Some(secret.to_string()),
+                write_behind_enabled: true,
+                ..Default::default()
+            },
+        );
+        let permit = fb_auth.acquire_concurrency("k_dual", 2).await.unwrap();
+        let mut c = fb_cache.redis_connection().unwrap();
+        let slot_on_primary: i64 = redis::cmd("EXISTS")
+            .arg(fb_cache.redis_key("conc:slot:key:k_dual"))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(
+            slot_on_primary, 1,
+            "mode={label}: conc:slot:* must land on primary Redis"
+        );
+        drop(permit);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Part B: Dual-Redis isolation with distinct `redis-cache` and `redis-state`.
+    let prefix = format!("vm2api_dual_{}_{}:", std::process::id(), now_ms % 100_000);
+    let tmp = TempDir::new("dual-redis-store");
+    let store = GatewayStore::open(&StoreConfig {
+        project_root: tmp.path.clone(),
+        data_dir: tmp.path.clone(),
+        db_driver: DbBackend::Postgres,
+        database_url: Some(pg.url.clone()),
+        redis_url: Some(cache_url.clone()),
+        redis_state_url: Some(state_url.clone()),
+        redis_key_prefix: prefix.clone(),
+        pg_pool_max: 4,
+        routing_file: tmp.path.join("routing.json"),
+        ..StoreConfig::default()
+    })
+    .await
+    .unwrap();
+    let hs = store.health_stats();
+    assert!(hs.redis_configured && hs.redis_connected);
+    assert!(hs.redis_state_configured && hs.redis_state_connected && hs.redis_state_separate);
+
+    let cache = Arc::clone(&store.cache);
+    let mut cache_conn = cache.redis_connection().unwrap();
+    let mut state_conn = cache.state_redis_connection().unwrap();
+
+    // Helper: check key existence in `(cache_exists, state_exists)`.
+    async fn exists_pair(
+        cc: &mut redis::aio::ConnectionManager,
+        sc: &mut redis::aio::ConnectionManager,
+        key: &str,
+    ) -> (i64, i64) {
+        let in_cache: i64 = redis::cmd("EXISTS").arg(key).query_async(cc).await.unwrap();
+        let in_state: i64 = redis::cmd("EXISTS").arg(key).query_async(sc).await.unwrap();
+        (in_cache, in_state)
+    }
+
+    let auth = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            hash_secret: Some(secret.to_string()),
+            write_behind_enabled: true,
+            ..Default::default()
+        },
+    );
+
+    // 1. `epoch:*` and `apikey:auth:*` -> ONLY `redis-cache`.
+    cache
+        .invalidate_prefixes_async(&["apikey:".to_string()], Some("dual_test"))
+        .await;
+    let epoch_key = cache.epoch_redis_key("apikey:");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &epoch_key).await,
+        (1, 0),
+        "epoch:* must live strictly in redis-cache"
+    );
+
+    let rec = auth
+        .authenticate_api_key(raw_key)
+        .await
+        .unwrap()
+        .expect("authenticate k_dual");
+    assert_eq!(rec.id.as_str(), "k_dual");
+    let auth_rkey = cache
+        .resolve_redis_key(
+            &format!("apikey:auth:{key_hash}"),
+            &["apikey:", "apikey:auth:"],
+        )
+        .await;
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &auth_rkey).await,
+        (1, 0),
+        "apikey:auth:* must live strictly in redis-cache"
+    );
+
+    // 2. `billing:keyusage:*` (`dirty`, `delta:*`) -> ONLY `redis-state` (TTL == -1).
+    auth.record_billing_delta(BillingDelta {
+        api_key_id: CompactString::const_new("k_dual"),
+        requests: 3,
+        tokens_in: 300,
+        tokens_out: 120,
+        cost_usd: 0.75,
+        now_ms,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let dirty_key = cache.redis_key("billing:keyusage:dirty");
+    let delta_key = cache.redis_key("billing:keyusage:delta:k_dual");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &dirty_key).await,
+        (0, 1),
+        "billing:keyusage:dirty must live strictly in redis-state"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &delta_key).await,
+        (0, 1),
+        "billing:keyusage:delta:* must live strictly in redis-state"
+    );
+    let state_delta_ttl: i64 = redis::cmd("TTL")
+        .arg(&delta_key)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        state_delta_ttl, -1,
+        "billing delta on redis-state must stay PERSISTed"
+    );
+
+    // Reclaim/flush round-trip reads from `redis-state` and persists to PG18.
+    let rep = auth.flush_pending_billing(50).await.unwrap();
+    assert_eq!(rep.flushed, 1);
+    assert_eq!(rep.failed, 0);
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &delta_key).await,
+        (0, 0)
+    );
+    let flushed_cost: f64 = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT quota_used FROM api_keys WHERE id = 'k_dual'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!((flushed_cost - 0.75).abs() < 1e-6);
+
+    // 3. `conc:slot:*` and `conc:active:scopes` -> ONLY `redis-state`.
+    let permit = auth.acquire_concurrency("k_dual", 2).await.unwrap();
+    let slot_key = cache.redis_key("conc:slot:key:k_dual");
+    let active_scopes_key = cache.redis_key("conc:active:scopes");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &slot_key).await,
+        (0, 1),
+        "conc:slot:* must live strictly in redis-state"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &active_scopes_key).await,
+        (0, 1),
+        "conc:active:scopes must live strictly in redis-state"
+    );
+    drop(permit);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &slot_key).await,
+        (0, 0),
+        "conc:slot:* must be released from redis-state on drop"
+    );
+
+    // 4. `live:inflight` / `live:req:*` / `live:recent` / `live:recent:req:*` -> ONLY `redis-cache`;
+    //    `live:sess:conc:*` -> ONLY `redis-state`.
+    let sink = GatewayLogSink::new_with_cache(
+        pg.db(),
+        Some(Arc::clone(&cache)),
+        LogSinkConfig {
+            auto_spawn_worker: false,
+            ..LogSinkConfig::default()
+        },
+    );
+    sink.mark_inflight(
+        "req-dual-live-1",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-dual-live-1"),
+            protocol: CompactString::const_new("anthropic"),
+            model: CompactString::const_new("claude-sonnet-4-6"),
+            session_id: Some(CompactString::const_new("sess-dual-1")),
+            started_at_ms: now_ms,
+            phase: CompactString::const_new("streaming"),
+            ..Default::default()
+        },
+    );
+    sink.flush_live_inflight().await;
+
+    let inflight_key = cache.redis_key("live:inflight");
+    let live_req_key = cache.redis_key("live:req:req-dual-live-1");
+    let sess_conc_key = cache.redis_key("live:sess:conc:sess-dual-1");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &inflight_key).await,
+        (1, 0),
+        "live:inflight must live strictly in redis-cache"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &live_req_key).await,
+        (1, 0),
+        "live:req:* must live strictly in redis-cache"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &sess_conc_key).await,
+        (0, 1),
+        "live:sess:conc:* must live strictly in redis-state"
+    );
+    let sess_val: i64 = redis::cmd("GET")
+        .arg(&sess_conc_key)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    assert_eq!(sess_val, 1);
+
+    // Complete request -> removes inflight from cache, writes live:recent ONLY to cache,
+    // decrements/deletes live:sess:conc:* ONLY from state.
+    sink.enqueue_usage(UsageLogRow {
+        id: "req-dual-live-1".to_string(),
+        request_id: "req-dual-live-1".to_string(),
+        created_at: now_iso,
+        model: Some("claude-sonnet-4-6".to_string()),
+        status: Some(200),
+        session_id: Some("sess-dual-1".to_string()),
+        ..Default::default()
+    });
+    sink.clear_inflight("req-dual-live-1");
+    sink.flush_live_inflight().await;
+
+    let recent_key = cache.redis_key("live:recent");
+    let recent_req_key = cache.redis_key("live:recent:req:req-dual-live-1");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &live_req_key).await,
+        (0, 0)
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &sess_conc_key).await,
+        (0, 0),
+        "live:sess:conc:* must be deleted from redis-state after clear_inflight"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &recent_key).await,
+        (1, 0),
+        "live:recent must live strictly in redis-cache"
+    );
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &recent_req_key).await,
+        (1, 0),
+        "live:recent:req:* must live strictly in redis-cache"
+    );
+
+    // 5. Partial outage isolation: open `state` circuit while `cache` stays healthy ->
+    //    `live:inflight` finishes on cache immediately, and `live:sess:conc:*` drains on state recovery!
+    sink.mark_inflight(
+        "req-dual-partial-1",
+        &InflightMeta {
+            request_id: CompactString::const_new("req-dual-partial-1"),
+            session_id: Some(CompactString::const_new("sess-dual-partial")),
+            started_at_ms: now_ms,
+            ..Default::default()
+        },
+    );
+    sink.flush_live_inflight().await;
+    let partial_sess_key = cache.redis_key("live:sess:conc:sess-dual-partial");
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &partial_sess_key).await,
+        (0, 1)
+    );
+    // Trip only state circuit breaker (default threshold = 3).
+    for _ in 0..3 {
+        cache.record_state_l2_error();
+    }
+    assert!(cache.is_state_redis_circuit_open());
+    assert!(!cache.is_redis_circuit_open());
+    sink.clear_inflight("req-dual-partial-1");
+    sink.flush_live_inflight().await;
+    assert_eq!(
+        exists_pair(
+            &mut cache_conn,
+            &mut state_conn,
+            &cache.redis_key("live:req:req-dual-partial-1")
+        )
+        .await,
+        (0, 0),
+        "cache Redis must stay operational while state circuit is open"
+    );
+    // Recover state circuit -> next flush cleans up the deferred session counter!
+    cache.record_state_l2_success();
+    sink.flush_live_inflight().await;
+    assert_eq!(
+        exists_pair(&mut cache_conn, &mut state_conn, &partial_sess_key).await,
+        (0, 0),
+        "recovered state Redis must drain deferred live:sess:conc:* decrement"
+    );
+
+    // 6. Pub/Sub `invalidation` runs on `redis-cache` (NOT `redis-state`).
+    let (sub_tx, sub_rx) = tokio::sync::watch::channel(false);
+    let sub_handle =
+        spawn_redis_invalidation_subscriber(cache_url.clone(), Arc::clone(&cache), sub_rx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cache.set_l1_raw(
+        "apikey:auth:pubsub_dual",
+        "{\"v\":1}".to_string(),
+        Duration::from_secs(60),
+    );
+    let pub_msg = serde_json::json!({
+        "origin": "node-dual-peer",
+        "prefixes": ["apikey:"],
+        "keys": ["apikey:auth:pubsub_dual"],
+    })
+    .to_string();
+    // Publishing to `redis-state` must NOT trigger cache subscriber.
+    let _: i64 = redis::cmd("PUBLISH")
+        .arg(cache.invalidation_channel())
+        .arg(&pub_msg)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        cache.get_l1_raw("apikey:auth:pubsub_dual").is_some(),
+        "invalidation published to redis-state must not affect redis-cache subscriber"
+    );
+    // Publishing to `redis-cache` MUST clear L1.
+    let _: i64 = redis::cmd("PUBLISH")
+        .arg(cache.invalidation_channel())
+        .arg(&pub_msg)
+        .query_async(&mut cache_conn)
+        .await
+        .unwrap();
+    let mut cleared = false;
+    for _ in 0..40 {
+        if cache.get_l1_raw("apikey:auth:pubsub_dual").is_none() {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cleared,
+        "invalidation published to redis-cache must clear L1"
+    );
+
+    let _ = sub_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), sub_handle).await;
+    sink.drain(Duration::from_secs(3)).await.unwrap();
+    store.logs.drain(Duration::from_secs(3)).await.unwrap();
+    store.close_background_watchers();
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn live_panel_session_dual_redis_pg_fallback_and_f01_fail_closed_integration() {
+    let (Some(pg), Some(cache_url), Some(state_url)) = (
+        TestPg::open("panel_sess").await,
+        test_redis_url(),
+        test_redis_state_url(),
+    ) else {
+        return;
+    };
+
+    let tmp = TempDir::new("panel-sess");
+    let sessions_file = tmp.path.join("panel-sessions.json");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let exp_future = now_ms + 3_600_000;
+    let prefix = format!("vm2api_ps_{}_{}:", std::process::id(), now_ms % 100_000);
+
+    // Seed active DB users (initially omit `panel_sessions` table to verify 42P01 rolling tolerance).
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO users (id, email, username, role, status) VALUES
+                    ('u_adm', 'adm@test', 'alice', 'admin', 'active'),
+                    ('u_sup', 'sup@test', 'stella', 'super', 'active'),
+                    ('u_usr', 'usr@test', 'bob', 'user', 'active'),
+                    ('u_dis', 'dis@test', 'disabled_user', 'user', 'disabled'),
+                    ('u_del', 'del@test', 'deleted_user', 'user', 'active'),
+                    ('u_rec', 'rec@test', 'recreated_user', 'user', 'active');
+                 UPDATE users SET deleted_at = '2026-01-01T00:00:00Z' WHERE id = 'u_del';",
+            )
+            .await
+            .unwrap();
+    }
+
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: prefix.clone(),
+            redis_url: Some(cache_url.clone()),
+            redis_state_url: Some(state_url.clone()),
+            circuit_failure_threshold: 1,
+            circuit_cooldowns_ms: vec![30_000],
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    assert!(cache.has_separate_state_redis());
+    let mut cache_conn = cache.raw_redis_connection().expect("cache conn");
+    let mut state_conn = cache.raw_state_redis_connection().expect("state conn");
+
+    let env_admin = PanelAdminConfig {
+        username: "env_admin".to_string(),
+        password_configured: true,
+    };
+    let auth_redis = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            master_api_key: Some(String::new()),
+            panel_sessions_file: Some(sessions_file.clone()),
+            panel_session_store_mode: Some(PanelSessionStoreMode::Redis),
+            panel_admin: Some(env_admin.clone()),
+            ..AuthStoreConfig::default()
+        },
+    );
+    let auth_file = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            master_api_key: Some(String::new()),
+            panel_sessions_file: Some(sessions_file.clone()),
+            panel_session_store_mode: Some(PanelSessionStoreMode::File),
+            panel_admin: Some(env_admin),
+            ..AuthStoreConfig::default()
+        },
+    );
+
+    let tok_redis_admin = "kin-panel-redis-alice-001";
+    let tok_redis_user = "kin-panel-redis-bob-002";
+    let tok_cache_only = "kin-panel-cache-poison-003";
+    let tok_pg_only = "kin-panel-pg-stella-004";
+    let tok_pg_expired = "kin-panel-pg-expired-005";
+    let tok_legacy_hash = "kin-panel-legacy-hash-006";
+    let tok_legacy_plain = "kin-panel-legacy-plain-007";
+    let tok_deleted = "kin-panel-deleted-008";
+    let tok_disabled = "kin-panel-disabled-009";
+    let tok_recreated_uid = "kin-panel-recreated-uid-010";
+    let tok_recreated_buyer = "kin-panel-recreated-buyer-011";
+    let tok_env_ok = "kin-panel-env-admin-ok-012";
+    let tok_env_bound = "kin-panel-env-admin-bound-013";
+
+    let mut state_keys_to_clean = Vec::new();
+    let mut cache_keys_to_clean = Vec::new();
+    let state_sess_key =
+        |tok: &str| format!("{prefix}session:panel:{}", sha256_hex(tok.as_bytes()));
+
+    // 1. Legacy dual-read works even before migration 028 (`panel_sessions` missing -> 42P01).
+    fs::write(
+        &sessions_file,
+        serde_json::to_string(&serde_json::json!({
+            sha256_hex(tok_legacy_hash.as_bytes()): { "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future },
+            tok_legacy_plain: { "user": "bob", "role": "user", "user_id": "u_usr", "exp": exp_future },
+            sha256_hex(tok_pg_expired.as_bytes()): { "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let leg_adm = auth_redis
+        .authenticate_api_key(tok_legacy_hash)
+        .await
+        .unwrap()
+        .expect("hashed legacy panel token must authenticate across 42P01");
+    assert_eq!(leg_adm.id.as_str(), "__panel:alice__");
+    assert_eq!(leg_adm.role.as_str(), "master");
+    let leg_usr = auth_redis
+        .authenticate_api_key(tok_legacy_plain)
+        .await
+        .unwrap()
+        .expect("plaintext legacy kin-panel-* key must authenticate");
+    assert_eq!(leg_usr.id.as_str(), "__panel:bob__");
+    assert_eq!(leg_usr.role.as_str(), "panel_user");
+
+    // Apply migration 028 DDL (`panel_sessions`).
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS panel_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    user_id TEXT,
+                    buyer_json TEXT,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );",
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2. `redis` mode reads strictly from `redis-state` (Node `security.mjs` JSON format).
+    let k_adm = state_sess_key(tok_redis_admin);
+    let k_usr = state_sess_key(tok_redis_user);
+    let k_poison = state_sess_key(tok_cache_only);
+    state_keys_to_clean.push(k_adm.clone());
+    state_keys_to_clean.push(k_usr.clone());
+    cache_keys_to_clean.push(k_poison.clone());
+    let _: () = redis::cmd("SET")
+        .arg(&k_adm)
+        .arg(serde_json::json!({ "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future }).to_string())
+        .arg("PX")
+        .arg(600_000)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(&k_usr)
+        .arg(serde_json::json!({ "user": "Bob", "role": "user", "user_id": "u_usr", "exp": exp_future }).to_string())
+        .arg("PX")
+        .arg(600_000)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    // Plant a token ONLY in `redis-cache` -> MUST NOT authenticate in dual-Redis mode!
+    let _: () = redis::cmd("SET")
+        .arg(&k_poison)
+        .arg(serde_json::json!({ "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future }).to_string())
+        .arg("PX")
+        .arg(600_000)
+        .query_async(&mut cache_conn)
+        .await
+        .unwrap();
+
+    let r_adm = auth_redis
+        .authenticate_api_key(tok_redis_admin)
+        .await
+        .unwrap()
+        .expect("redis-state admin session must authenticate");
+    assert_eq!(r_adm.role.as_str(), "master");
+    assert_eq!(r_adm.id.as_str(), "__panel:alice__");
+    // Case-insensitive username lookup (`Bob` -> `bob` in `users`).
+    let r_usr = auth_redis
+        .authenticate_api_key(tok_redis_user)
+        .await
+        .unwrap()
+        .expect("case-insensitive username match must authenticate");
+    assert_eq!(r_usr.role.as_str(), "panel_user");
+    assert!(
+        auth_redis
+            .authenticate_api_key(tok_cache_only)
+            .await
+            .unwrap()
+            .is_none(),
+        "token stored only in redis-cache must be rejected when redis-state is separate"
+    );
+
+    // 3. `VM2API_SESSION_STORE=file` rollback ignores `redis-state` and PG `panel_sessions`.
+    assert!(
+        auth_file
+            .authenticate_api_key(tok_redis_admin)
+            .await
+            .unwrap()
+            .is_none(),
+        "file rollback mode must ignore redis-state sessions"
+    );
+    assert!(
+        auth_file
+            .authenticate_api_key(tok_legacy_hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "file rollback mode must authenticate legacy file session"
+    );
+
+    // 4. Instant revocation on `DEL` (no stale L1 session cache).
+    let _: i64 = redis::cmd("DEL")
+        .arg(&k_adm)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    assert!(
+        auth_redis
+            .authenticate_api_key(tok_redis_admin)
+            .await
+            .unwrap()
+            .is_none(),
+        "revoked redis-state session must be rejected immediately"
+    );
+
+    // 5. Redis-state circuit-open / down -> PG `panel_sessions` durable fallback (plus expired guard).
+    {
+        let client = pg.pool.get().await.unwrap();
+        let h_pg = sha256_hex(tok_pg_only.as_bytes());
+        let h_exp = sha256_hex(tok_pg_expired.as_bytes());
+        client
+            .execute(
+                "INSERT INTO panel_sessions (token_hash, username, role, user_id, buyer_json, expires_at)
+                 VALUES ($1, 'stella', 'super', 'u_sup', NULL, NOW() + interval '1 hour')",
+                &[&h_pg],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO panel_sessions (token_hash, username, role, user_id, buyer_json, expires_at)
+                 VALUES ($1, 'alice', 'admin', 'u_adm', NULL, NOW() - interval '1 minute')",
+                &[&h_exp],
+            )
+            .await
+            .unwrap();
+    }
+    cache.record_state_l2_error();
+    assert!(cache.is_state_redis_circuit_open());
+    let pg_rec = auth_redis
+        .authenticate_api_key(tok_pg_only)
+        .await
+        .unwrap()
+        .expect("PG panel_sessions fallback must authenticate while redis-state circuit is open");
+    assert_eq!(pg_rec.id.as_str(), "__panel:stella__");
+    assert_eq!(pg_rec.role.as_str(), "master");
+    // Even while `redis-state` is open, `file` mode must ignore PG `panel_sessions`.
+    assert!(
+        auth_file
+            .authenticate_api_key(tok_pg_only)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Expired PG row must be rejected immediately without resurrecting from legacy file!
+    assert!(
+        auth_redis
+            .authenticate_api_key(tok_pg_expired)
+            .await
+            .unwrap()
+            .is_none(),
+        "expired PG panel_sessions row must not fall through to legacy panel-sessions.json"
+    );
+    cache.record_state_l2_success();
+
+    // 6. Legacy file revocation (atomic rewrite removing hash) takes effect immediately.
+    fs::write(&sessions_file, "{}").unwrap();
+    assert!(
+        auth_redis
+            .authenticate_api_key(tok_legacy_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "removed legacy file entry must not resurrect from cached snapshot"
+    );
+
+    // 7. F01 fail-closed checks: deleted user, disabled user, recreated user (`user_id` & `buyer.id`),
+    //    role demotion (`admin` -> `user`), live env-admin allowed vs bound env-admin rejected,
+    //    and disabled DB user shadowing env-admin rejected.
+    let f01_entries = [
+        (
+            tok_deleted,
+            serde_json::json!({ "user": "deleted_user", "role": "user", "user_id": "u_del", "exp": exp_future }),
+        ),
+        (
+            tok_disabled,
+            serde_json::json!({ "user": "disabled_user", "role": "user", "user_id": "u_dis", "exp": exp_future }),
+        ),
+        (
+            tok_recreated_uid,
+            serde_json::json!({ "user": "recreated_user", "role": "user", "user_id": "u_rec_old", "exp": exp_future }),
+        ),
+        (
+            tok_recreated_buyer,
+            serde_json::json!({ "user": "recreated_user", "role": "user", "buyer": { "id": "u_rec_old" }, "exp": exp_future }),
+        ),
+        (
+            tok_env_ok,
+            serde_json::json!({ "user": "env_admin", "role": "admin", "exp": exp_future }),
+        ),
+        (
+            tok_env_bound,
+            serde_json::json!({ "user": "env_admin", "role": "admin", "user_id": "u_deleted_adm", "exp": exp_future }),
+        ),
+    ];
+    for (tok, body) in &f01_entries {
+        let k = state_sess_key(tok);
+        state_keys_to_clean.push(k.clone());
+        let _: () = redis::cmd("SET")
+            .arg(&k)
+            .arg(body.to_string())
+            .arg("PX")
+            .arg(600_000)
+            .query_async(&mut state_conn)
+            .await
+            .unwrap();
+    }
+    for tok in [
+        tok_deleted,
+        tok_disabled,
+        tok_recreated_uid,
+        tok_recreated_buyer,
+        tok_env_bound,
+    ] {
+        assert!(
+            auth_redis
+                .authenticate_api_key(tok)
+                .await
+                .unwrap()
+                .is_none(),
+            "F01 must reject token {tok} fail-closed"
+        );
+    }
+    let env_ok = auth_redis
+        .authenticate_api_key(tok_env_ok)
+        .await
+        .unwrap()
+        .expect("live configured env-admin session without bound id must authenticate");
+    assert_eq!(env_ok.role.as_str(), "master");
+
+    // Disabled DB row with same username as env-admin must shadow and reject env-admin fallback.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO users (id, email, username, role, status) VALUES ('u_env_dis', 'env@test', 'env_admin', 'admin', 'disabled')",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        auth_redis
+            .authenticate_api_key(tok_env_ok)
+            .await
+            .unwrap()
+            .is_none(),
+        "disabled DB user must block env-admin fallback"
+    );
+
+    // Authoritative DB role demotion (`alice`: `admin` -> `user`) takes effect immediately.
+    let _: () = redis::cmd("SET")
+        .arg(&k_adm)
+        .arg(serde_json::json!({ "user": "alice", "role": "admin", "user_id": "u_adm", "exp": exp_future }).to_string())
+        .arg("PX")
+        .arg(600_000)
+        .query_async(&mut state_conn)
+        .await
+        .unwrap();
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute("UPDATE users SET role = 'user' WHERE id = 'u_adm'", &[])
+            .await
+            .unwrap();
+    }
+    let demoted_rec = auth_redis
+        .authenticate_api_key(tok_redis_admin)
+        .await
+        .unwrap()
+        .expect("active demoted user must still authenticate with lowered role");
+    assert_eq!(demoted_rec.role.as_str(), "panel_user");
+
+    // Clean Redis test keys + isolated PG schema.
+    if !state_keys_to_clean.is_empty() {
+        let _: i64 = redis::cmd("DEL")
+            .arg(&state_keys_to_clean)
+            .query_async(&mut state_conn)
+            .await
+            .unwrap();
+    }
+    if !cache_keys_to_clean.is_empty() {
+        let _: i64 = redis::cmd("DEL")
+            .arg(&cache_keys_to_clean)
+            .query_async(&mut cache_conn)
+            .await
+            .unwrap();
+    }
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
+    let Some(pg) = TestPg::open("ep_subkey").await else {
+        return;
+    };
+    let dir = TempDir::new("ep-multi-subkey");
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            INSERT INTO api_endpoints (id, name, disabled, base_url, headers_json, priority, protocol, body_policy, prefix, disable_cooling)
+            VALUES ('ep1', 'Multi Key EP', 0, 'https://api.example.com', '{"x-custom":"1"}', 10, 'anthropic', 'caller', 'p1', 0);
+
+            INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, disabled, cooldown_until, created_at)
+            VALUES
+                ('k_disabled', 'ep1', 'sk-disabled', NULL, 1, NULL, '2026-12-01T00:00:00Z'),
+                ('k_cooled', 'ep1', 'sk-first-cooled', 'http://127.0.0.1:8081', 0, '2099-01-01T00:00:00Z', '2026-12-02T00:00:00Z'),
+                ('k_ready', 'ep1', 'sk-second-ready', 'http://127.0.0.1:8082', 0, NULL, '2026-12-03T00:00:00Z');
+
+            INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias)
+            VALUES
+                ('m1', 'ep1', 1, 'claude-sonnet-4-6-primary', 'claude-sonnet-4-6'),
+                ('m2', 'ep1', 2, 'claude-sonnet-4-6-backup', 'claude-sonnet-4-6');
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        None,
+    )
+    .unwrap();
+
+    let count = view.refresh_api_endpoints_from_db().await.unwrap();
+    assert_eq!(count, 1);
+
+    let ep = view.get_api_endpoint("ep1").expect("ep1 loaded");
+    assert_eq!(ep.prefix.as_deref(), Some("p1"));
+    assert!(!ep.disable_cooling);
+    assert_eq!(
+        ep.api_key_entries.len(),
+        2,
+        "must load ALL enabled sub-keys without single-key truncation"
+    );
+    assert_eq!(ep.api_key_entries[0].id.as_str(), "k_cooled");
+    assert!(ep.api_key_entries[0].cooldown_until_ms.is_some());
+    assert_eq!(ep.api_key_entries[1].id.as_str(), "k_ready");
+    assert_eq!(ep.api_key_entries[1].cooldown_until_ms, None);
+    // Legacy single-key fallback skips cooled key k_cooled and picks ready k_ready.
+    assert_eq!(ep.api_key, "sk-second-ready");
+    assert_eq!(ep.proxy_url.as_deref(), Some("http://127.0.0.1:8082"));
+    // model_aliases keeps all upstream targets in sort order while model_map keeps first compat entry.
+    assert_eq!(
+        ep.model_aliases.get("claude-sonnet-4-6"),
+        Some(&vec![
+            "claude-sonnet-4-6-primary".to_owned(),
+            "claude-sonnet-4-6-backup".to_owned()
+        ])
+    );
+    assert_eq!(
+        ep.model_map.get("claude-sonnet-4-6").map(String::as_str),
+        Some("claude-sonnet-4-6-primary")
+    );
+
+    // Persisting cooldown on k_ready updates both DB and in-memory RuntimeViewStore immediately.
+    let future_ms = 4_102_444_800_000u64; // 2100-01-01T00:00:00Z
+    assert!(
+        view.set_api_endpoint_key_cooldown("k_ready", Some(future_ms))
+            .await
+            .unwrap()
+    );
+    let ep_after = view.get_api_endpoint("ep1").unwrap();
+    assert_eq!(
+        ep_after.api_key_entries[1].cooldown_until_ms,
+        Some(future_ms)
+    );
+    let db_cd: Option<String> = client
+        .query_one(
+            "SELECT cooldown_until FROM api_endpoint_keys WHERE id = 'k_ready'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(db_cd.is_some(), "cooldown_until must be persisted to DB");
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn vm_runtime_model_denials_states_and_gemini_env_fields() {
+    let dir = TempDir::new("vm-denials-gemini");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{
+            "id": "vm-claude",
+            "status": "active",
+            "schedulable": true,
+            "allowed_models": ["claude-sonnet-4-6"],
+            "claude": { "account_uuid": "acc-c1", "account_tier": "max" }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        vms_dir.join("gem-1.json"),
+        r#"{
+            "id": "gem-1",
+            "node_type": "gemini_env",
+            "platform": "gemini",
+            "status": "active",
+            "schedulable": true,
+            "quota_group": "gemini-argon-wtu",
+            "model_group": "gemini-2.5-pro",
+            "bypass_model_group_quota": true,
+            "gemini": { "account_id": "gem-acc-1" }
+        }"#,
+    )
+    .unwrap();
+
+    let offline_view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let envs = offline_view.list_gemini_envs();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(envs[0].node_key.as_str(), "gemini_env:gem-1");
+    assert_eq!(envs[0].quota_group.as_deref(), Some("gemini-argon-wtu"));
+    assert_eq!(envs[0].model_group.as_deref(), Some("gemini-2.5-pro"));
+    assert!(envs[0].bypass_model_group_quota);
+
+    let Some(pg) = TestPg::open("vm_denials").await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable, extra)
+            VALUES (
+                'acc-c1',
+                'vm-claude',
+                'claude',
+                'active',
+                1,
+                '{"unified":{"model_denied_until":{"claude-opus-4-6":4102444800000,"claude-haiku-4-5":1000}}}'
+            );
+            INSERT INTO account_runtime (account_id, vm_id, model_states_json)
+            VALUES (
+                'acc-c1',
+                'vm-claude',
+                '{"claude-sonnet-4-6":{"status":"cooling","cooldown_until":4102444800000,"reason":"model_429"}}'
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        None,
+    )
+    .unwrap();
+
+    let overlaid = view.refresh_vm_runtime_states_from_db().await.unwrap();
+    assert_eq!(overlaid, 1);
+
+    let vm = view.get_vm("vm-claude").expect("vm-claude present");
+    assert_eq!(
+        vm.model_denied_until.get("claude-opus-4-6").copied(),
+        Some(4_102_444_800_000)
+    );
+    let sonnet_state = vm.model_states.get("claude-sonnet-4-6").unwrap();
+    assert_eq!(sonnet_state.status.as_str(), "cooling");
+    assert_eq!(sonnet_state.cooldown_until_ms, Some(4_102_444_800_000));
+    assert_eq!(sonnet_state.reason.as_deref(), Some("model_429"));
+    assert!(vm.is_model_denied_or_cooling("claude-opus-4-6", 2_000));
+    assert!(vm.is_model_denied_or_cooling("claude-sonnet-4-6", 2_000));
+    assert!(!vm.is_model_denied_or_cooling("claude-haiku-4-5", 2_000));
+    assert_eq!(
+        vm.allowed_models,
+        vec![CompactString::const_new("claude-sonnet-4-6")]
+    );
+
+    // Disk file refresh preserves DB overlay.
+    fs::write(
+        vms_dir.join("vm-claude.json"),
+        r#"{"id":"vm-claude","status":"active","schedulable":true,"claude":{"account_uuid":"acc-c1"}}"#,
+    )
+    .unwrap();
+    view.refresh_files_now();
+    let vm_reloaded = view.get_vm("vm-claude").unwrap();
+    assert_eq!(
+        vm_reloaded
+            .model_denied_until
+            .get("claude-opus-4-6")
+            .copied(),
+        Some(4_102_444_800_000)
+    );
+    assert!(vm_reloaded.model_states.contains_key("claude-sonnet-4-6"));
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn daily_session_creations_persist_drain_load_and_prune() {
+    let Some(pg) = TestPg::open("daily_sess").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let row_old = scheduler_proto::DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-01"),
+        session_id: CompactString::const_new("sess-old"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 1_000,
+    };
+    let row_recent = scheduler_proto::DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-08"),
+        session_id: CompactString::const_new("sess-recent"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 50_000,
+    };
+
+    // Duplicate PK in same DrainResponse must dedup cleanly and persist idempotently.
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        daily_session_creations: vec![row_old.clone(), row_recent.clone(), row_recent.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 3);
+
+    let all = store.load_daily_session_creations(0).await.unwrap();
+    assert_eq!(all, vec![row_old, row_recent.clone()]);
+
+    let filtered = store.load_daily_session_creations(10_000).await.unwrap();
+    assert_eq!(filtered, vec![row_recent.clone()]);
+
+    let pruned = store.prune_daily_session_creations(10_000).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        store.load_daily_session_creations(0).await.unwrap(),
+        vec![row_recent]
+    );
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
+    let (Some(pg), Some(redis_url)) = (TestPg::open("f05ack").await, test_redis_url()) else {
+        return;
+    };
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES
+                 ('k_f05_rust', 'f05', 'kf05', 'hf05', 'active'),
+                 ('k_f05_race', 'f05r', 'kf05r', 'hf05r', 'active'),
+                 ('k_f05_dbfail', 'f05f', 'kf05f', 'hf05f', 'active');",
+            )
+            .await
+            .unwrap();
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let prefix = format!("vm2api_f05_{}_{}:", std::process::id(), now_ms % 100_000);
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: prefix,
+            redis_url: Some(redis_url.clone()),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    assert!(cache.has_state_redis());
+    let mut rconn = cache.state_redis_connection().unwrap();
+
+    let auth_a = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            write_behind_enabled: true,
+            inflight_lease_ms: 250,
+            ..Default::default()
+        },
+    );
+    let auth_b = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            write_behind_enabled: true,
+            inflight_lease_ms: 5_000,
+            ..Default::default()
+        },
+    );
+
+    // 1. Worker A claims delta WITHOUT ACKing -> inflight persists with TTL == -1 until PG commit or lease expiry.
+    auth_a
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_rust"),
+            requests: 2,
+            tokens_in: 400,
+            cost_usd: 1.75,
+            now_ms,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let claim_a = auth_a.claim_dirty_billing_entries(50).await;
+    assert_eq!(claim_a.entries.len(), 1);
+    assert_eq!(claim_a.redis_claims.len(), 1);
+    let inflight_key = cache.redis_key("billing:keyusage:inflight:k_f05_rust");
+    let inflight_ttl: i64 = redis::cmd("TTL")
+        .arg(&inflight_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        inflight_ttl, -1,
+        "claimed inflight hash must stay persisted with TTL=-1 before PG commit"
+    );
+
+    // Active lease prevents duplicate claim by peer worker B.
+    let early_b = auth_b.claim_dirty_billing_entries(50).await;
+    assert!(early_b.entries.is_empty());
+
+    // Simulate worker A crash: wait past 250ms lease -> worker B reclaims and commits to PG18 cleanly.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let flush_b = auth_b.flush_pending_billing(50).await.unwrap();
+    assert_eq!(flush_b.flushed, 1);
+    assert!(flush_b.reclaimed >= 1);
+    let row = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT requests::bigint, tokens_in::bigint, quota_used::double precision FROM api_keys WHERE id = 'k_f05_rust'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, i64>(1), 400);
+    assert!((row.get::<_, f64>(2) - 1.75).abs() < 1e-6);
+
+    // 2. Stale lease_gen ACK/reclaim from slow worker A must NOT touch worker B's active lease.
+    auth_a
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_race"),
+            requests: 1,
+            cost_usd: 0.5,
+            now_ms: now_ms + 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let old_claim = auth_a.claim_dirty_billing_entries(50).await;
+    assert_eq!(old_claim.redis_claims.len(), 1);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let new_claim = auth_b.claim_dirty_billing_entries(50).await;
+    assert_eq!(new_claim.redis_claims.len(), 1);
+    assert_ne!(old_claim.redis_claims[0].1, new_claim.redis_claims[0].1);
+
+    assert_eq!(
+        auth_a
+            .ack_claimed_billing_entries(&old_claim.redis_claims)
+            .await,
+        0,
+        "stale lease_gen ACK must return 0 without deleting newer worker's inflight"
+    );
+    assert_eq!(
+        auth_a
+            .reclaim_claimed_billing_entries(&old_claim.redis_claims)
+            .await,
+        0,
+        "stale lease_gen reclaim must return 0 without rolling back newer worker's inflight"
+    );
+    let race_inflight = cache.redis_key("billing:keyusage:inflight:k_f05_race");
+    let cur_gen: Option<String> = redis::cmd("HGET")
+        .arg(&race_inflight)
+        .arg("_lease_gen")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        cur_gen.as_deref(),
+        Some(new_claim.redis_claims[0].1.as_str())
+    );
+    assert_eq!(
+        auth_b
+            .ack_claimed_billing_entries(&new_claim.redis_claims)
+            .await,
+        1
+    );
+
+    // 3. PG failure reclaims claimed Redis delta back into Redis delta + dirty without local double-count.
+    auth_b
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_dbfail"),
+            requests: 3,
+            cost_usd: 2.25,
+            now_ms: now_ms + 2_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let client = pg.pool.get().await.unwrap();
+        client.batch_execute("DROP TABLE api_keys").await.unwrap();
+    }
+    assert!(auth_b.flush_pending_billing(50).await.is_err());
+    let delta_fail = cache.redis_key("billing:keyusage:delta:k_f05_dbfail");
+    let exists_delta: i64 = redis::cmd("EXISTS")
+        .arg(&delta_fail)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        exists_delta, 1,
+        "PG failure must reclaim Redis delta back to delta hash"
+    );
+    assert_eq!(
+        auth_b.pending_local_dirty_count(),
+        0,
+        "Redis-backed reclaim must NOT duplicate into local_dirty_queue"
+    );
+    // Clean up test key in shared Redis
+    let pop_clean = auth_b.claim_dirty_billing_entries(50).await;
+    let _ = auth_b
+        .ack_claimed_billing_entries(&pop_clean.redis_claims)
+        .await;
+
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual_pools() {
+    use scheduler_proto::{MainPoolKind, NodeType, Provider, ProviderScope};
+    use std::collections::BTreeMap;
+
+    let Some(pg) = TestPg::open("topo_db").await else {
+        return;
+    };
+
+    struct TestFleet {
+        vms: Vec<Arc<VmRuntimeRecord>>,
+        endpoints: Vec<Arc<ApiEndpointRecord>>,
+    }
+
+    impl FleetSnapshotStore for TestFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.endpoints.iter().find(|e| e.id.as_str() == id).cloned()
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            self.endpoints.clone()
+        }
+        fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::Config("unused".to_string()))
+        }
+    }
+
+    let fleet = TestFleet {
+        vms: vec![Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-topo-1"),
+            node_key: CompactString::const_new("claude_vm:vm-topo-1"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("crag"),
+            proxy_id: Some(CompactString::const_new("proxy-1")),
+            proxy_ready: true,
+            schedulable: true,
+            plan_tier: Some(CompactString::const_new("max")),
+            allowed_models: vec![CompactString::const_new("claude-opus-4-6")],
+            ..Default::default()
+        })],
+        endpoints: vec![Arc::new(ApiEndpointRecord {
+            id: CompactString::const_new("ep-topo-1"),
+            node_key: CompactString::const_new("api_endpoint:ep-topo-1"),
+            protocol: CompactString::const_new("anthropic"),
+            enabled: true,
+            model_map: BTreeMap::from([(
+                "claude-sonnet-4-6".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            )]),
+            ..Default::default()
+        })],
+    };
+
+    let store = SchedulerPersistenceStore::new(pg.db());
+    // 1. Missing scheduler_pools table (42P01) gracefully returns Ok(None).
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute("DROP TABLE IF EXISTS scheduler_pools CASCADE;")
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .load_topology_snapshot(&fleet)
+            .await
+            .expect("missing table must return Ok(None)")
+            .is_none()
+    );
+
+    // 2. Seed PG18 scheduler_pools, scheduler_pool_members, and proxies -> full snapshot hydrated.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE TABLE scheduler_pools (
+                   id TEXT PRIMARY KEY,
+                   slug TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1,
+                   exclusive_members INTEGER NOT NULL DEFAULT 0,
+                   provider_scope TEXT NOT NULL DEFAULT 'mixed',
+                   plan_tags_json TEXT NOT NULL DEFAULT '[]',
+                   pool_role TEXT NOT NULL DEFAULT 'standard',
+                   sort_order INTEGER NOT NULL DEFAULT 0,
+                   fallback_pool_id TEXT,
+                   allow_cross_prompt_fallback INTEGER NOT NULL DEFAULT 0,
+                   intra_tier_strategy TEXT NOT NULL DEFAULT 'balanced',
+                   session_queue_max INTEGER NOT NULL DEFAULT 16,
+                   session_queue_timeout_ms INTEGER NOT NULL DEFAULT 60000,
+                   queue_wait_ms INTEGER NOT NULL DEFAULT 15000,
+                   queue_max INTEGER NOT NULL DEFAULT 50,
+                   machine_sticky_enabled INTEGER NOT NULL DEFAULT 1,
+                   machine_ttl_seconds INTEGER NOT NULL DEFAULT 604800,
+                   session_sticky_enabled INTEGER NOT NULL DEFAULT 1,
+                   session_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+                   session_busy_wait_ms INTEGER NOT NULL DEFAULT 0,
+                   session_overflow_policy TEXT NOT NULL DEFAULT 'spill_immediately',
+                   system_prompt_mode TEXT NOT NULL DEFAULT 'inherit_global',
+                   system_prompt_preset TEXT NOT NULL DEFAULT 'official_full',
+                   system_prompt_text TEXT NOT NULL DEFAULT '',
+                   client_system_policy TEXT NOT NULL DEFAULT 'prepend_pool',
+                   jev_profile TEXT NOT NULL DEFAULT 'inherit_global',
+                   required_runtime_capabilities_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE scheduler_pool_members (
+                   pool_id TEXT NOT NULL,
+                   node_type TEXT NOT NULL,
+                   node_id TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1,
+                   member_role TEXT NOT NULL DEFAULT 'active',
+                   weight_tier_override INTEGER,
+                   sub_weight_override INTEGER,
+                   member_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE proxies (
+                   id TEXT PRIMARY KEY,
+                   enabled INTEGER DEFAULT 1,
+                   status TEXT,
+                   deleted_at TEXT
+                 );
+                 INSERT INTO proxies (id, enabled, status) VALUES ('proxy-1', 1, 'healthy');
+                 INSERT INTO scheduler_pools (
+                   id, slug, name, provider_scope, pool_role, sort_order, required_runtime_capabilities_json
+                 ) VALUES (
+                   'pool_pg_custom', 'pg-custom', 'PG Custom Pool', 'anthropic', 'primary', 1, '[\"os_kvm_native_smbios\"]'
+                 ), (
+                   'pool_pg_downgrade', 'pg-dg', 'PG Downgrade Pool', 'mixed', 'downgrade', 2, '[]'
+                 );
+                 INSERT INTO scheduler_pool_members (
+                   pool_id, node_type, node_id, enabled, member_role, member_order
+                 ) VALUES
+                   ('pool_pg_custom', 'claude_vm', 'vm-topo-1', 1, 'active', 0),
+                   ('pool_pg_custom', 'api_endpoint', 'ep-topo-1', 1, 'standby', 1);",
+            )
+            .await
+            .unwrap();
+    }
+
+    let snap = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology")
+        .expect("populated topology snapshot");
+    assert_eq!(snap.config_version, 0);
+    assert_eq!(
+        snap.trusted_downgrade_pool_ids,
+        vec![CompactString::const_new("pool_pg_downgrade")]
+    );
+    assert_eq!(snap.nodes.len(), 2);
+    let vm_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:vm-topo-1")
+        .expect("vm node");
+    assert_eq!(vm_node.node_type, NodeType::ClaudeVm);
+    assert_eq!(vm_node.provider, Provider::Anthropic);
+    assert_eq!(vm_node.plan_tier.as_deref(), Some("max"));
+    assert_eq!(
+        vm_node.model_allowlist,
+        vec![CompactString::const_new("claude-opus-4-6")]
+    );
+    let ep_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "api_endpoint:ep-topo-1")
+        .expect("endpoint node");
+    assert_eq!(ep_node.node_type, NodeType::ApiEndpoint);
+    assert_eq!(ep_node.provider, Provider::Anthropic);
+    assert_eq!(
+        ep_node.supported_models,
+        vec![CompactString::const_new("claude-sonnet-4-6")]
+    );
+
+    let custom_pool = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .expect("custom DB pool");
+    assert_eq!(custom_pool.provider_scope, ProviderScope::Anthropic);
+    assert_eq!(custom_pool.main_pool, Some(MainPoolKind::Anthropic));
+    assert_eq!(
+        custom_pool.required_runtime_capabilities,
+        vec!["os_kvm_native_smbios".to_string()]
+    );
+    assert_eq!(custom_pool.members.len(), 2);
+
+    for vid in [
+        "__virtual_claude__",
+        "__virtual_codex__",
+        "__virtual_gemini__",
+        "__virtual_api__",
+        "__virtual_all__",
+    ] {
+        assert!(
+            snap.pools.iter().any(|p| p.id.as_str() == vid),
+            "expected synthesized virtual pool {vid}"
+        );
+    }
+
+    let v_claude = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_claude__")
+        .unwrap();
+    assert_eq!(v_claude.members.len(), 1);
+    let v_all = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_all__")
+        .unwrap();
+    assert_eq!(v_all.members.len(), 2);
+
+    drop(store);
+    pg.cleanup().await;
 }

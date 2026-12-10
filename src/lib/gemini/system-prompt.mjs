@@ -19,11 +19,13 @@
 import {
   applyCragGeminiInboundSystemPolicy,
   CRAGGEMINI_INBOUND_SYSTEM_MODES,
+  CRAGGEMINI_SYSTEM_PLACEMENTS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES,
   isAgyCliRequest,
   normalizeCragGeminiInboundSystemMode,
+  normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptRules,
   validateCragGeminiInboundSystemConfig,
 } from './inbound-system-policy.mjs'
@@ -42,12 +44,14 @@ export {
   applyCragGeminiInboundSystemPolicy,
   CRAGGEMINI_INBOUND_SYSTEM_MODES,
   CRAGGEMINI_PROMPT_NORMALIZATION_MODES,
+  CRAGGEMINI_SYSTEM_PLACEMENTS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS,
   CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES,
   isAgyCliRequest,
   normalizeCragGeminiInboundSystemMode,
   normalizeCragGeminiPersonaPreset,
+  normalizeCragGeminiSystemPlacement,
   normalizeCragGeminiSystemPromptRules,
   normalizePromptNormalizationMode,
   validateCragGeminiInboundSystemConfig,
@@ -59,6 +63,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
   const rawGlobal = typeof compat.craggemini_system_prompt === 'string' ? compat.craggemini_system_prompt.trim() : ''
   const normalization = normalizePromptNormalizationMode(compat.craggemini_prompt_normalization)
   const inboundSystemMode = normalizeCragGeminiInboundSystemMode(compat.craggemini_inbound_system_mode)
+  const systemPlacement = normalizeCragGeminiSystemPlacement(compat.craggemini_system_placement)
   const systemPromptRules = normalizeCragGeminiSystemPromptRules(compat.craggemini_system_prompt_rules)
   const wafSanitizer = normalizeGeminiWafSanitizerConfig(routing?.gemini?.waf_sanitizer)
   return {
@@ -66,6 +71,7 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
     inboundSystemMode,
+    systemPlacement,
     systemPromptRules,
     wafSanitizer,
   }

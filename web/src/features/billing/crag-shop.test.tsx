@@ -878,6 +878,10 @@ describe('CRAG buyer presentation and activation wire', () => {
 
   it.each([
     ['crag_subscription_invalid_request', '请输入有效的订阅使用券'],
+    [
+      'crag_subscription_origin_denied',
+      '当前页面来源校验未通过，请刷新面板或检查反向代理 Host 头配置后重试。',
+    ],
     ['redeem_unavailable', '此码不可用于本机订阅或已失效'],
     ['host_redeem_conflict', '此码与当前宿主机或订阅不匹配'],
     [
@@ -1139,9 +1143,11 @@ describe('CRAG buyer presentation and activation wire', () => {
     state.values[12] = '付款反馈'
     state.values[13] = '订单错误'
     const html = render()
+    const redeem = html.indexOf('aria-label="兑换订阅使用券"')
     const plans = html.indexOf('<section aria-label="订阅套餐"')
     const orders = html.indexOf('<section aria-label="历史订单"')
-    expect(plans).toBeGreaterThan(0)
+    expect(redeem).toBeGreaterThan(0)
+    expect(plans).toBeGreaterThan(redeem)
     expect(orders).toBeGreaterThan(plans)
     expect(html.indexOf('付款反馈')).toBeLessThan(plans)
     expect(html.indexOf('订单错误')).toBeLessThan(plans)
@@ -1857,7 +1863,7 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       expect(geminiHtml).toContain('CRAGGemini 订阅')
       expect(geminiHtml).toContain('本机 CRAGGemini 订阅')
       expect(geminiHtml).toContain('按订单号取回订阅')
-      expect(geminiHtml).toContain('CRAGGemini 宿主机身份与云端历史订单')
+      expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
       expect(geminiHtml).not.toContain('免登录购买到本机')
       expect(state.queries[0]?.enabled).toBe(false)
 

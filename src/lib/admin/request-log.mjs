@@ -22,6 +22,7 @@ import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.m
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
 import { enqueueWrite, writeBehindArmed } from '../db/write-behind.mjs'
+import { readDashboardRollupStateAsync } from '../db/pg/dashboard-aggregator.mjs'
 import { getPgLogWriter, runRetentionCleanupAsync } from '../db/pg/pg-log-writer.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { UsageLogsRepo } from '../db/repos/usage-logs-repo.mjs'
@@ -66,6 +67,8 @@ const SQLITE_TOTAL_ROWS_CACHE_TTL_MS = 5_000
 const INFLIGHT_COUNT_CACHE_TTL_MS = 2_000
 const TOTALS_SWR_FRESH_TTL_MS = 15_000
 const TOTALS_SWR_HARD_TTL_MS = 60_000
+const ROLLUP_HOUR_MS = 3_600_000
+const ROLLUP_DAY_MS = 86_400_000
 const WINDOW_STATS_SWR_FRESH_TTL_MS = 5_000
 const WINDOW_STATS_SWR_HARD_TTL_MS = 15_000
 const WINDOW_STATS_BUCKET_MS = 10_000
@@ -404,12 +407,12 @@ const PRICED_COLUMN_KEYS = [
 
 /** Image generation usage on this row; an Images endpoint row (`openai.images`) bills it alone. */
 function imageForLog(extra) {
-  const only = extra.protocol === 'openai.images'
+  const only = extra.protocol === 'openai.images' && (Boolean(extra.image_usage) || extra.via !== 'gemini-images')
   if (!extra.image_usage && !only) return null
   return { usage: extra.image_usage || null, model: extra.image_model || null, only }
 }
 
-function costColumnsForLog(usage, model, extra = {}) {
+export function costColumnsForLog(usage, model, extra = {}) {
   if (extra.pricing_model != null) {
     const out = {}
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
@@ -1668,16 +1671,138 @@ export class RequestLogStore {
     return this.repo.totals()
   }
 
+  _buildTotalsRollupQuery(state) {
+    if (!state?.ready || !Number.isFinite(state.sealedHourMs) || !Number.isFinite(state.sealedDayMs)) return null
+    const { sealedHourMs, sealedDayMs, prunedThroughMs } = state
+    const unprunedHourMs = prunedThroughMs != null ? Math.ceil(prunedThroughMs / ROLLUP_HOUR_MS) * ROLLUP_HOUR_MS : null
+    if (unprunedHourMs != null && unprunedHourMs >= sealedHourMs) return null
+
+    const params = []
+    const addParam = (val) => {
+      params.push(val)
+      return `$${params.length}`
+    }
+    const rollupSelect = (table, whereSql) => `
+      SELECT COALESCE(SUM(total_requests), 0)::bigint AS requests,
+             COALESCE(SUM(error_requests), 0)::bigint AS errors,
+             COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+             COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+             COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+             COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+             (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(cache_read_tokens), 0) + COALESCE(SUM(cache_creation_tokens), 0))::bigint AS prompt_tokens,
+             COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
+             COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
+             COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
+             COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
+             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+      FROM ${table}
+      WHERE ${whereSql}`
+    const rawSelect = (whereSql) => `
+      SELECT COUNT(*)::bigint AS requests,
+             COALESCE(SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
+             COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+             COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+             COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+             COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+             COALESCE(SUM(${PG_PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
+             COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
+             COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
+             COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
+             COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
+             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+      FROM usage_logs
+      WHERE ${whereSql}`
+
+    const sealedHourIso = new Date(sealedHourMs).toISOString()
+    const sealedDayIso = new Date(sealedDayMs).toISOString()
+    const sealedDayDate = sealedDayIso.slice(0, 10)
+    const branches = []
+
+    if (unprunedHourMs == null) {
+      branches.push(rollupSelect('usage_dashboard_daily', `bucket_date < ${addParam(sealedDayDate)}::date`))
+      if (sealedHourMs > sealedDayMs) {
+        branches.push(
+          rollupSelect(
+            'usage_dashboard_hourly',
+            `bucket_start >= ${addParam(sealedDayIso)}::timestamptz AND bucket_start < ${addParam(sealedHourIso)}::timestamptz`,
+          ),
+        )
+      }
+      branches.push(rawSelect(`created_at >= ${addParam(sealedHourIso)}`))
+    } else {
+      const unprunedHourIso = new Date(unprunedHourMs).toISOString()
+      const unprunedDayMs = Math.ceil(unprunedHourMs / ROLLUP_DAY_MS) * ROLLUP_DAY_MS
+      branches.push(rawSelect(`created_at < ${addParam(unprunedHourIso)}`))
+      if (unprunedDayMs < sealedDayMs) {
+        const unprunedDayIso = new Date(unprunedDayMs).toISOString()
+        const unprunedDayDate = unprunedDayIso.slice(0, 10)
+        if (unprunedHourMs < unprunedDayMs) {
+          branches.push(
+            rollupSelect(
+              'usage_dashboard_hourly',
+              `bucket_start >= ${addParam(unprunedHourIso)}::timestamptz AND bucket_start < ${addParam(unprunedDayIso)}::timestamptz`,
+            ),
+          )
+        }
+        branches.push(
+          rollupSelect(
+            'usage_dashboard_daily',
+            `bucket_date >= ${addParam(unprunedDayDate)}::date AND bucket_date < ${addParam(sealedDayDate)}::date`,
+          ),
+        )
+        if (sealedDayMs < sealedHourMs) {
+          branches.push(
+            rollupSelect(
+              'usage_dashboard_hourly',
+              `bucket_start >= ${addParam(sealedDayIso)}::timestamptz AND bucket_start < ${addParam(sealedHourIso)}::timestamptz`,
+            ),
+          )
+        }
+      } else {
+        branches.push(
+          rollupSelect(
+            'usage_dashboard_hourly',
+            `bucket_start >= ${addParam(unprunedHourIso)}::timestamptz AND bucket_start < ${addParam(sealedHourIso)}::timestamptz`,
+          ),
+        )
+      }
+      branches.push(rawSelect(`created_at >= ${addParam(sealedHourIso)}`))
+    }
+
+    const sql = `
+      SELECT COALESCE(SUM(requests), 0)::bigint AS requests,
+             COALESCE(SUM(errors), 0)::bigint AS errors,
+             COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+             COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+             COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+             COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+             COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
+             COALESCE(SUM(input_cost), 0)::double precision AS input_cost,
+             COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
+             COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
+             COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
+             COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+      FROM (${branches.join('\n      UNION ALL\n')}
+      ) AS parts
+    `
+    return { sql, params }
+  }
+
   /**
    * Async grand totals with short SWR cache (15s fresh / 60s hard TTL).
    * Runs directly on native async `pgPool` in PostgreSQL mode (0 `Atomics.wait`),
-   * or off-main-thread `usageRead` when read pool is active.
+   * reading `usage_dashboard_daily` (+ sealed UTC hours + raw tail after watermark)
+   * once v2 rollup backfill completes, falling back to raw `usage_logs` beforehand.
    */
   async totalsAsync({ bypass = false, useCache = true } = {}) {
     const load = async () => {
       const pool = this._resolvePgPool()
       if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-        const res = await pool.query(`
+        const rollupState = await readDashboardRollupStateAsync(pool)
+        const rollupQuery = this._buildTotalsRollupQuery(rollupState)
+        const res = rollupQuery
+          ? await pool.query(rollupQuery.sql, rollupQuery.params)
+          : await pool.query(`
           SELECT COUNT(*)::bigint AS requests,
                  COALESCE(SUM(CASE WHEN ${ERROR_PRED} THEN 1 ELSE 0 END), 0)::bigint AS errors,
                  COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,

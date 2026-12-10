@@ -1,5 +1,6 @@
 //! Pool + model_family isolated L1 session stickiness and L2 machine stickiness.
 
+use crate::node_state::NodeRuntimeState;
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -8,6 +9,7 @@ use scheduler_proto::{
     StickyBindingDto, StickyScopeKind,
 };
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct SessionStick {
@@ -122,6 +124,27 @@ pub fn get_live_session_stick(
     None
 }
 
+/// Primary v2 session stick lookup with optional read-only fallback to `legacy_session_id` (v1).
+/// Returns `(stick, hit_legacy)` so rolling upgrades preserve warm account pins without dual-writing.
+pub fn get_live_session_stick_with_legacy(
+    sticks: &DashMap<ScopedSessionKey, SessionStick>,
+    pool_id: &PoolId,
+    model_family: scheduler_proto::ModelFamily,
+    session_id: &CompactString,
+    legacy_session_id: Option<&CompactString>,
+    now_ms: u64,
+) -> Option<(SessionStick, bool)> {
+    let primary_key = ScopedSessionKey::new(pool_id, model_family, session_id);
+    if let Some(stick) = get_live_session_stick(sticks, &primary_key, now_ms) {
+        return Some((stick, false));
+    }
+    let legacy = legacy_session_id
+        .map(|s| s.as_str().trim())
+        .filter(|s| !s.is_empty() && *s != session_id.as_str())?;
+    let legacy_key = ScopedSessionKey::new(pool_id, model_family, legacy);
+    get_live_session_stick(sticks, &legacy_key, now_ms).map(|stick| (stick, true))
+}
+
 pub fn get_live_machine_stick(
     sticks: &DashMap<ScopedMachineKey, MachineStick>,
     key: &ScopedMachineKey,
@@ -135,19 +158,73 @@ pub fn get_live_machine_stick(
     None
 }
 
+/// Returns `true` when `node_key` cannot serve traffic in `pool` due to hard
+/// unavailability (missing/disabled member or node, `schedulable=false`, `proxy_ready=false`,
+/// `crag_license_ok=false`, `permanent_unschedulable`, `auth_error` cooldown, hard non-quota
+/// temp park, or missing required runtime capabilities).
+pub(crate) fn is_pool_node_hard_unavailable(
+    snap: &IndexedSnapshot,
+    pool: &PoolConfig,
+    node_key: &NodeKey,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    now_ms: u64,
+) -> bool {
+    let Some(member) = pool.members.iter().find(|m| m.node_key == *node_key) else {
+        return true;
+    };
+    if !member.enabled {
+        return true;
+    }
+    let Some(node) = snap.get_node(node_key) else {
+        return true;
+    };
+    if !node.enabled {
+        return true;
+    }
+    if let Some(rt) = nodes.get(node_key) {
+        let st = rt.inner.lock();
+        if crate::admission::is_node_state_hard_unavailable(&st, Some(node), now_ms) {
+            return true;
+        }
+        if !pool.required_runtime_capabilities.is_empty()
+            && pool.required_runtime_capabilities.iter().any(|cap| {
+                !st.runtime_capabilities
+                    .get(cap.as_str())
+                    .copied()
+                    .unwrap_or(false)
+            })
+        {
+            return true;
+        }
+    } else if !pool.required_runtime_capabilities.is_empty() {
+        return true;
+    }
+    false
+}
+
 /// If a session previously landed on an authorized fallback pool (depth <= 3), locate that
-/// fallback pool so follow-up turns preserve conversation continuity.
+/// fallback pool so follow-up turns preserve conversation continuity — unless the pinned node
+/// in that pool has become hard-unavailable/unschedulable.
 pub fn locate_existing_session_pool<'a>(
     snap: &'a IndexedSnapshot,
     start_pool: &'a PoolConfig,
     req: &AcquireRequest,
     session_sticks: &DashMap<ScopedSessionKey, SessionStick>,
+    nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     now_ms: u64,
 ) -> &'a PoolConfig {
     if start_pool.session_sticky_enabled {
-        let start_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
-        if get_live_session_stick(session_sticks, &start_key, now_ms).is_some() {
-            return start_pool;
+        if let Some((stick, _)) = get_live_session_stick_with_legacy(
+            session_sticks,
+            &start_pool.id,
+            req.model_family,
+            &req.session_id,
+            req.legacy_session_id.as_ref(),
+            now_ms,
+        ) {
+            if !is_pool_node_hard_unavailable(snap, start_pool, &stick.pinned_node, nodes, now_ms) {
+                return start_pool;
+            }
         }
     }
 
@@ -170,9 +247,23 @@ pub fn locate_existing_session_pool<'a>(
         }
         visited.push(next_pool.id.clone());
         if next_pool.session_sticky_enabled {
-            let key = ScopedSessionKey::new(&next_pool.id, req.model_family, &req.session_id);
-            if get_live_session_stick(session_sticks, &key, now_ms).is_some() {
-                return next_pool;
+            if let Some((stick, _)) = get_live_session_stick_with_legacy(
+                session_sticks,
+                &next_pool.id,
+                req.model_family,
+                &req.session_id,
+                req.legacy_session_id.as_ref(),
+                now_ms,
+            ) {
+                if !is_pool_node_hard_unavailable(
+                    snap,
+                    next_pool,
+                    &stick.pinned_node,
+                    nodes,
+                    now_ms,
+                ) {
+                    return next_pool;
+                }
             }
         }
         cur = next_pool;

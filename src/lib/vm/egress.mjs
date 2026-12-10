@@ -37,19 +37,171 @@ import {
   unroutedMembers,
 } from './shared-egress.mjs'
 
-export const EGRESS_BIN = resolvePackagedBin('kin-egress', {
-  envVars: ['KIN_EGRESS_BIN'],
-  includeRepoRoot: false,
-})
+const CLUSTER_AMD64_BIN_DIR = '/opt/vm2api/cluster-bin-amd64'
+const warnedRustFallback = new Set()
+const warnedUnknownEngine = new Set()
+
+/**
+ * Normalize `KIN_EGRESS_ENGINE` (`rust` | `go`). Defaults to `rust` (`bin/kin-proxy`).
+ * Set `KIN_EGRESS_ENGINE=go` for one-line instant rollback to Go `bin/kin-egress`.
+ * Emits a one-shot warning for unknown non-empty values so typos (e.g. `golang`)
+ * are not mistaken for an active rollback.
+ */
+export function resolveEgressEngine(env = process.env, { warn = (msg) => console.warn(msg) } = {}) {
+  const raw = String(env?.KIN_EGRESS_ENGINE || '')
+    .trim()
+    .toLowerCase()
+  if (raw === 'go') return { engine: 'go', explicit: true }
+  if (raw === 'rust') return { engine: 'rust', explicit: true }
+  if (raw && !warnedUnknownEngine.has(raw)) {
+    warnedUnknownEngine.add(raw)
+    warn(`[egress] unknown KIN_EGRESS_ENGINE=${JSON.stringify(raw)}; expected "rust" or "go", defaulting to "rust".`)
+  }
+  return { engine: 'rust', explicit: false }
+}
+
+/** Infer engine from an explicit binary path basename, falling back to `KIN_EGRESS_ENGINE`. */
+export function isRustEgressBin(binPath, env = process.env) {
+  const base = path.basename(String(binPath || '').trim()).toLowerCase()
+  if (base.startsWith('kin-proxy')) return true
+  if (base.startsWith('kin-egress')) return false
+  return resolveEgressEngine(env).engine === 'rust'
+}
+
+/** Reset deduplicated fallback warning state (for deterministic unit tests). */
+export function resetEgressEngineFallbackWarnings() {
+  warnedRustFallback.clear()
+  warnedUnknownEngine.clear()
+}
+
+/**
+ * SSOT egress helper binary selector shared by local control plane, remote node
+ * uploaders (`remote-slot-files.mjs`), and slot image builders (`slot-image.mjs`).
+ *
+ * Precedence:
+ *   1. Explicit `KIN_CLUSTER_EGRESS_BIN` (when `cluster: true`) or `KIN_EGRESS_BIN` always wins.
+ *   2. `KIN_EGRESS_ENGINE=go` -> forces Go `bin/kin-egress` (one-line rollback).
+ *   3. Explicit `KIN_EGRESS_ENGINE=rust` -> forces Rust `bin/kin-proxy` (fail-closed if missing).
+ *   4. Default (`rust`, unset) -> prefers `bin/kin-proxy`; if missing and `bin/kin-egress` exists,
+ *      warns once and smoothly falls back to `bin/kin-egress` for unbuilt dev trees / rolling upgrades.
+ *
+ * When `cluster: true` on an ARM64 control plane where `cluster-bin-amd64` exists, search is
+ * confined to amd64 cluster bins so an aarch64 binary is never pushed to an amd64 remote node.
+ */
+export function resolveEgressBin({
+  projectRoot = '',
+  env = process.env,
+  cluster = false,
+  includeRepoRoot = false,
+  includeSystemBins = true,
+  arch = process.arch,
+  exists = fs.existsSync,
+  warn = (msg) => console.warn(msg),
+} = {}) {
+  if (cluster) {
+    const clusterOverride = String(env?.KIN_CLUSTER_EGRESS_BIN || '').trim()
+    if (clusterOverride) {
+      return {
+        ok: true,
+        bin: clusterOverride,
+        engine: isRustEgressBin(clusterOverride, env) ? 'rust' : 'go',
+        source: 'env:KIN_CLUSTER_EGRESS_BIN',
+        fallback: false,
+      }
+    }
+  }
+  const explicitBin = String(env?.KIN_EGRESS_BIN || '').trim()
+  if (explicitBin) {
+    return {
+      ok: true,
+      bin: explicitBin,
+      engine: isRustEgressBin(explicitBin, env) ? 'rust' : 'go',
+      source: 'env:KIN_EGRESS_BIN',
+      fallback: false,
+    }
+  }
+
+  const projectClusterDir = projectRoot ? path.join(projectRoot, 'cluster-bin-amd64') : ''
+  const useClusterAmd64Only =
+    cluster &&
+    ((projectClusterDir && exists(projectClusterDir)) ||
+      (includeSystemBins && arch === 'arm64' && exists(CLUSTER_AMD64_BIN_DIR)))
+
+  const candidatesFor = (binName) => {
+    const out = []
+    if (cluster) {
+      if (projectClusterDir && exists(projectClusterDir)) out.push(path.join(projectClusterDir, binName))
+      if (includeSystemBins && exists(CLUSTER_AMD64_BIN_DIR)) out.push(path.join(CLUSTER_AMD64_BIN_DIR, binName))
+      if (useClusterAmd64Only) return out
+    }
+    if (projectRoot) out.push(path.join(projectRoot, 'bin', binName))
+    if (includeRepoRoot) {
+      const repoBin = resolvePackagedBin(binName, {
+        projectRoot: '',
+        includeRepoRoot: true,
+        includeSystemBins: false,
+        fallback: '',
+      })
+      if (repoBin) out.push(repoBin)
+    }
+    if (includeSystemBins) {
+      out.push(`/opt/vm2api/bin/${binName}`, `/opt/kin-gateway/bin/${binName}`)
+    }
+    return out
+  }
+
+  const defaultPathFor = (binName) => candidatesFor(binName)[0] || `/opt/vm2api/bin/${binName}`
+  const findExisting = (binName) => candidatesFor(binName).find((p) => exists(p)) || ''
+  const { engine, explicit } = resolveEgressEngine(env, { warn })
+
+  if (engine === 'go') {
+    const goBin = findExisting('kin-egress') || defaultPathFor('kin-egress')
+    return { ok: true, bin: goBin, engine: 'go', source: 'engine:go', fallback: false }
+  }
+
+  const rustBin = findExisting('kin-proxy')
+  if (rustBin) {
+    return {
+      ok: true,
+      bin: rustBin,
+      engine: 'rust',
+      source: explicit ? 'engine:rust' : 'default:rust',
+      fallback: false,
+    }
+  }
+
+  const expectedRust = defaultPathFor('kin-proxy')
+  if (explicit) {
+    return {
+      ok: false,
+      bin: expectedRust,
+      engine: 'rust',
+      source: 'engine:rust',
+      fallback: false,
+      code: 'egress_rust_binary_missing',
+      error: `KIN_EGRESS_ENGINE=rust requested but kin-proxy binary not found: ${expectedRust}`,
+    }
+  }
+
+  const fallbackGo = findExisting('kin-egress')
+  if (fallbackGo) {
+    const warnKey = `${cluster ? 'cluster' : 'local'}:${projectRoot || 'default'}`
+    if (!warnedRustFallback.has(warnKey)) {
+      warnedRustFallback.add(warnKey)
+      warn(
+        `[egress] kin-proxy binary not found (${expectedRust}); falling back to Go ${fallbackGo}. Build bin/kin-proxy or set KIN_EGRESS_ENGINE=go to silence.`,
+      )
+    }
+    return { ok: true, bin: fallbackGo, engine: 'go', source: 'fallback:go', fallback: true }
+  }
+
+  return { ok: true, bin: expectedRust, engine: 'rust', source: 'default:rust', fallback: false }
+}
+
+export const EGRESS_BIN = resolveEgressBin({ warn: () => {} }).bin
 
 function egressBinFor(projectRoot) {
-  return projectRoot
-    ? resolvePackagedBin('kin-egress', {
-        envVars: ['KIN_EGRESS_BIN'],
-        projectRoot,
-        includeRepoRoot: false,
-      })
-    : EGRESS_BIN
+  return resolveEgressBin({ projectRoot, warn: () => {} }).bin
 }
 export const LOCAL_EGRESS_ID = 'px-local'
 
@@ -164,8 +316,8 @@ export function chainName(proxyId) {
   return (`KEG${hex}` || 'KEG').slice(0, 28)
 }
 
-/** 8000 slots, two ports each, starting at 20000. */
-const PORT_SLOTS = 8000
+/** 6000 slots, two ports each, 20000..31999 (below Linux default ephemeral range 32768..60999). */
+const PORT_SLOTS = 6000
 const PORT_BASE = 20000
 
 function portPairAt(slot) {
@@ -438,15 +590,14 @@ function listenerPid(port) {
   return match ? Number(match[1]) : 0
 }
 
-function processExeDeleted(pid) {
+function processExePath(pid) {
   const probe = pidNamespaceCommand(['sh', '-c', `readlink /proc/${Number(pid)}/exe 2>/dev/null`])
   const result = sh(probe)
-  return (
-    result.ok &&
-    String(result.stdout || '')
-      .trim()
-      .endsWith(' (deleted)')
-  )
+  return result.ok ? String(result.stdout || '').trim() : ''
+}
+
+function processExeDeleted(pid) {
+  return processExePath(pid).endsWith(' (deleted)')
 }
 
 function ownsEgressProcess(pid, configPath, { allowDeleted = false } = {}) {
@@ -457,14 +608,17 @@ function ownsEgressProcess(pid, configPath, { allowDeleted = false } = {}) {
   return egressCmdlineMatches(processText(pid, 'cmdline'), configPath)
 }
 
-/** Is this NUL-separated cmdline a kin-egress started with this run dir's config? */
+/** Is this NUL-separated cmdline a kin-proxy or kin-egress started with this run dir's config? */
 function egressCmdlineMatches(cmdline, configPath) {
   const args = String(cmdline || '')
     .split('\0')
     .filter(Boolean)
   const configIndex = args.indexOf('-config')
   if (configIndex < 0 || !args[configIndex + 1]) return false
-  const command = args.find((arg) => path.basename(String(arg || '')).startsWith('kin-egress'))
+  const command = args.find((arg) => {
+    const base = path.basename(String(arg || ''))
+    return base.startsWith('kin-egress') || base.startsWith('kin-proxy')
+  })
   if (!command) return false
   const argument = args[configIndex + 1]
   return (
@@ -480,7 +634,7 @@ function egressProcessPids() {
     // thousand processes took seconds per scan, blocking the event loop. Relative paths
     // keep the argument list short. -s skips processes that exit mid-scan; grep then
     // exits 2, so end with true.
-    'cd /proc && grep -ls kin-egress [1-9]*/cmdline; true',
+    'cd /proc && grep -Els "kin-egress|kin-proxy" [1-9]*/cmdline; true',
   ])
   const result = sh(probe)
   if (!result.ok) return []
@@ -767,12 +921,14 @@ function removeIptables(plan, runIptables = iptables) {
   return { ok: true }
 }
 
-// Must mirror DefaultDNSUpstreams in worker/internal/egress/server.go.
+// Must mirror DefaultDNSUpstreams in worker/internal/egress/server.go and DEFAULT_DNS_UPSTREAMS in proxy-core.
 export const DNS_UPSTREAMS = Object.freeze([
   'https://1.1.1.1/dns-query',
   'https://8.8.8.8/dns-query',
   '8.8.8.8:53',
   '1.1.1.1:53',
+  'https://cloudflare-dns.com/dns-query',
+  'https://dns.google/dns-query',
 ])
 export const DNS_PRIMARY_AUTO = 'auto'
 
@@ -897,6 +1053,321 @@ export function configuredSharedDnsEmptyTypes(members = []) {
   } catch {
     return []
   }
+}
+
+/** Read stored `proxy_pool_config` from SQLite/PG settings without duplicating default numbers. */
+export function configuredProxyPoolConfig() {
+  if (!isDbOpen()) return null
+  try {
+    const cfg = new SettingsRepo(getDb()).get('proxy_pool_config')
+    return cfg && typeof cfg === 'object' ? cfg : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Matches loopback / RFC1918 / link-local forwarders (e.g. `127.0.0.1 -> sing-box`)
+ * where an L4 SOCKS handshake alone does not prove upstream liveness (`tls_probe_required`).
+ * Kept local to avoid a circular import with `proxy-pool.mjs`.
+ */
+function isLocalForwarderProxy(proxy) {
+  let rawHost = proxy?.host
+  const rawUrl = proxy?.url || proxy?.proxy_url
+  if (!rawHost && rawUrl) {
+    try {
+      rawHost = new URL(String(rawUrl)).hostname
+    } catch {
+      return false
+    }
+  }
+  const host = String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  if (!host) return false
+  if (host === 'localhost' || host === '::1' || host === '::' || host === '0.0.0.0') return true
+  const v4 = host.startsWith('::ffff:') ? host.slice(7) : host
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4)
+  if (m) {
+    const a = Number(m[1])
+    const b = Number(m[2])
+    if (a === 0 || a === 127 || a === 10) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 169 && b === 254) return true
+    return false
+  }
+  return /^f[cd][0-9a-f]{0,2}:/.test(host) || /^fe[89ab][0-9a-f]?:/.test(host)
+}
+
+/**
+ * SSOT translator from normalized panel `proxy_pool_config` (13 keys) to `kin-proxy` JSON fields.
+ *
+ * Intentionally omits unset numeric keys instead of duplicating `DEFAULT_CONFIG`: Rust's
+ * `ProbeConfig::default()` (`interval_ms=600_000`, `timeout_ms=8_000`, `enabled=false`) and
+ * `FsmConfig::default()` (`cooldown_threshold=2`, `boot_grace_ms=600_000`) match `DEFAULT_CONFIG`.
+ *
+ * Double-probe storm guard: `probe.enabled` is always emitted as `false` unless both
+ * `KIN_PROXY_INTERNAL_PROBE=1` and `poolConfig.enabled !== false`.
+ *
+ * Scheduling/geo-only panel keys (`disconnect_on_error`, `geo_timeout_ms`,
+ * `follow_proxy_timezone`, `bind_limit`, `bind_limit_gemini`) stay in the Node control plane.
+ */
+export function translatePanelPoolConfig(poolConfig, { env = process.env } = {}) {
+  if (!poolConfig || typeof poolConfig !== 'object') return null
+  const internalProbe = String(env?.KIN_PROXY_INTERNAL_PROBE || '').trim() === '1'
+  const probe = { enabled: internalProbe && poolConfig.enabled !== false }
+  if (poolConfig.probe_interval_min != null) {
+    const n = Number(poolConfig.probe_interval_min)
+    if (Number.isFinite(n) && n > 0) probe.interval_ms = Math.round(n * 60_000)
+  }
+  if (poolConfig.probe_timeout_ms != null) {
+    const n = Number(poolConfig.probe_timeout_ms)
+    if (Number.isFinite(n) && n > 0) probe.timeout_ms = Math.round(n)
+  }
+  const fsm = {}
+  if (poolConfig.max_failures != null) {
+    const n = Number(poolConfig.max_failures)
+    if (Number.isFinite(n) && n >= 1) fsm.cooldown_threshold = Math.round(n)
+  }
+  if (poolConfig.boot_grace_min != null) {
+    const n = Number(poolConfig.boot_grace_min)
+    if (Number.isFinite(n) && n >= 0) fsm.boot_grace_ms = Math.round(n * 60_000)
+  }
+  const dnsUpstream = poolConfig.dns_primary != null ? dnsUpstreamChain(poolConfig.dns_primary) : ''
+  const defaultDnsEmptyTypes = poolConfig.dns_disable_svcb_https === true ? [64, 65] : []
+  const ipv6Enabled = Object.hasOwn(poolConfig, 'ipv6_enabled') ? poolConfig.ipv6_enabled === true : undefined
+  return {
+    probe,
+    ...(Object.keys(fsm).length ? { fsm } : {}),
+    dnsUpstream,
+    defaultDnsEmptyTypes,
+    ipv6Enabled,
+  }
+}
+
+/**
+ * SSOT translator for single-proxy row metadata into `kin-proxy` top-level or per-route fields.
+ * Strict manual-disable rule: only `enabled === false && last_error === null` marks
+ * `manually_disabled: true` (error-disabled rows remain recoverable by health checks).
+ */
+export function translateProxyRowMetadata(proxy, { ipv6Enabled = undefined, entityId = '', entityKind = '' } = {}) {
+  const out = {}
+  if (!proxy || typeof proxy !== 'object') {
+    const eid = String(entityId || '').trim()
+    const ekind = String(entityKind || '').trim()
+    if (eid) out.entity_id = eid
+    if (ekind) out.entity_kind = ekind
+    return out
+  }
+  const proxyId = String(proxy.id || proxy.proxy_id || '').trim()
+  if (proxyId) out.proxy_id = proxyId
+  if (proxy.domain_forward === true) out.domain_forward = true
+  if (proxy.dns_disable_svcb_https === true) out.dns_empty_types = [64, 65]
+  if (proxy.enabled === false && proxy.last_error === null) out.manually_disabled = true
+  const policyBlocked =
+    proxy.policy_blocked === true || (ipv6Enabled !== undefined && proxyBlockedReason(proxy, ipv6Enabled) !== null)
+  if (policyBlocked) out.policy_blocked = true
+  if (proxy.tls_probe_required === true || isLocalForwarderProxy(proxy)) out.tls_probe_required = true
+  const tenantId = String(proxy.owner_user_id ?? proxy.tenant_id ?? '').trim()
+  if (tenantId) out.tenant_id = tenantId
+  const eid = String(entityId || proxy.entity_id || '').trim()
+  if (eid) out.entity_id = eid
+  const ekind = String(entityKind || proxy.entity_kind || '').trim()
+  if (ekind) out.entity_kind = ekind
+  return out
+}
+
+const AMBIGUOUS_PROXY_MATCH = Symbol('ambiguous_proxy_match')
+
+/**
+ * Normalize a proxy URL or pool row into a full credentialed identity key
+ * (`scheme://user:pass@host:port`). When `collapseSocksScheme` is true (default),
+ * `socks5:` and `socks5h:` normalize together so DB `socks5` rows match serialized
+ * `socks5h://` route URLs; pass `false` for exact conflict checks against Rust `kin-proxy`.
+ */
+function canonicalProxyUrlKey(value, { collapseSocksScheme = true } = {}) {
+  let raw = ''
+  if (typeof value === 'string') {
+    raw = value.trim()
+  } else if (value && typeof value === 'object') {
+    try {
+      raw = value.url || value.proxy_url ? String(value.url || value.proxy_url).trim() : socksProxyUrl(value, 'socks5h')
+    } catch {
+      return ''
+    }
+  }
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    const proto = u.protocol.toLowerCase()
+    const scheme =
+      proto === 'http:'
+        ? 'http'
+        : proto === 'socks5:'
+          ? collapseSocksScheme
+            ? 'socks5h'
+            : 'socks5'
+          : proto === 'socks5h:'
+            ? 'socks5h'
+            : ''
+    if (!scheme) return ''
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    const ep = socksEndpoint(host, u.port || (scheme === 'http' ? 80 : 1080))
+    if (!ep) return ''
+    const decode = (s) => {
+      try {
+        return decodeURIComponent(s)
+      } catch {
+        return s
+      }
+    }
+    const user = decode(u.username || '')
+    const pass = decode(u.password || '')
+    const auth = user || pass ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : ''
+    return `${scheme}://${auth}${ep}`
+  } catch {
+    return ''
+  }
+}
+
+function indexUniqueProxy(map, key, row) {
+  if (!key) return
+  if (!map.has(key)) map.set(key, row)
+  else if (map.get(key) !== row) map.set(key, AMBIGUOUS_PROXY_MATCH)
+}
+
+function uniqueProxyHit(map, key) {
+  if (!key) return null
+  const hit = map.get(key)
+  return hit && hit !== AMBIGUOUS_PROXY_MATCH ? hit : null
+}
+
+function proxyRowMatchesUrlKey(row, targetUrlKey) {
+  if (!row || !targetUrlKey) return false
+  const rowKey = canonicalProxyUrlKey(row)
+  return Boolean(rowKey && rowKey === targetUrlKey)
+}
+
+/**
+ * Enrich or strip shared-mode `routes` according to the active engine:
+ * - `go`: strictly emits bare `{ vm_ip, proxy_url }` (Go `kin-egress` has no per-route
+ *   `domain_forward` or `dns_empty_types` and requires top-level intersection).
+ * - `rust`: attaches independent per-route `proxy_id`, `domain_forward`, `dns_empty_types`,
+ *   `manually_disabled`, `policy_blocked`, `tls_probe_required`, `tenant_id`, `entity_id`,
+ *   `entity_kind` so outlets sharing a bridge (or even sharing one `exit_id`) stay isolated.
+ *
+ * Matching order strictly prevents shared `host:port` sticky-session residential proxies
+ * (same gateway host:port, distinct `username:password`) from collapsing onto one `proxy_id`
+ * and triggering `conflicting proxy_url for duplicate proxy_id` in `kin-proxy`:
+ *   1. Explicit `member.proxy` (when its URL matches `r.proxy_url` or carries no URL).
+ *   2. `member.proxyId` / `r.proxy_id` looked up in `byId` (only when full URL matches).
+ *   3. Unique full credentialed URL match (`scheme://user:pass@host:port`).
+ *   4. Unique `host:port` fallback (strictly skipped when >1 proxy row shares that endpoint).
+ *   5. Final guard: strips any `proxy_id` mapped to >1 distinct `proxy_url` across `routes`.
+ */
+export function enrichSharedRoutesForEngine(
+  routes = [],
+  { engine = 'rust', proxies = null, poolConfig = null, members = [], topDnsEmptyTypes = [] } = {},
+) {
+  if (engine === 'go') {
+    return routes.map((r) => ({ vm_ip: String(r.vm_ip), proxy_url: String(r.proxy_url) }))
+  }
+  let proxyRows = Array.isArray(proxies) ? proxies : null
+  if (!proxyRows && isDbOpen()) {
+    try {
+      proxyRows = new ProxiesRepo(getDb()).loadAll()
+    } catch {
+      proxyRows = []
+    }
+  }
+  const byFullUrl = new Map()
+  const byEndpoint = new Map()
+  const byId = new Map()
+  for (const p of proxyRows || []) {
+    if (!p || typeof p !== 'object') continue
+    if (p.id) byId.set(String(p.id), p)
+    indexUniqueProxy(byFullUrl, canonicalProxyUrlKey(p), p)
+    const ep = p.host && p.port ? socksEndpoint(p.host, p.port) : memberEndpoint(p.url || p.proxy_url)
+    indexUniqueProxy(byEndpoint, ep, p)
+  }
+  const memberByIp = new Map()
+  for (const m of members || []) {
+    const ip = String(m?.ip || m?.vm_ip || '').trim()
+    if (ip) memberByIp.set(ip, m)
+  }
+  const ipv6Enabled =
+    poolConfig && typeof poolConfig === 'object' && Object.hasOwn(poolConfig, 'ipv6_enabled')
+      ? poolConfig.ipv6_enabled === true
+      : undefined
+  const hasTopEmpty = Array.isArray(topDnsEmptyTypes) && topDnsEmptyTypes.length > 0
+
+  const matchById = (id, urlKey) => {
+    if (!id) return null
+    const candidate = byId.get(String(id))
+    return proxyRowMatchesUrlKey(candidate, urlKey) ? candidate : null
+  }
+
+  const enriched = routes.map((r) => {
+    const vmIp = String(r.vm_ip)
+    const proxyUrl = String(r.proxy_url)
+    const member = memberByIp.get(vmIp)
+    const urlKey = canonicalProxyUrlKey(proxyUrl)
+    const ep = memberEndpoint(proxyUrl)
+    const inlineProxy =
+      member?.proxy &&
+      typeof member.proxy === 'object' &&
+      (!canonicalProxyUrlKey(member.proxy) || proxyRowMatchesUrlKey(member.proxy, urlKey))
+        ? member.proxy
+        : null
+    const row =
+      inlineProxy ||
+      matchById(member?.proxyId, urlKey) ||
+      matchById(r.proxy_id, urlKey) ||
+      uniqueProxyHit(byFullUrl, urlKey) ||
+      uniqueProxyHit(byEndpoint, ep) ||
+      null
+    const meta = translateProxyRowMetadata(row || { url: proxyUrl }, {
+      ipv6Enabled,
+      entityId: member?.entityId || member?.vmId || r.entity_id || '',
+      entityKind: member?.entityKind || r.entity_kind || (member?.vmId ? 'vm' : ''),
+    })
+    const out = { vm_ip: vmIp, proxy_url: proxyUrl }
+    if (meta.proxy_id) out.proxy_id = meta.proxy_id
+    if (r.domain_forward !== undefined) out.domain_forward = r.domain_forward === true
+    else if (meta.domain_forward === true) out.domain_forward = true
+    if (Array.isArray(r.dns_empty_types)) out.dns_empty_types = r.dns_empty_types
+    else if (meta.dns_empty_types) out.dns_empty_types = meta.dns_empty_types
+    else if (row && hasTopEmpty) out.dns_empty_types = []
+    if (meta.manually_disabled === true || r.manually_disabled === true) out.manually_disabled = true
+    if (meta.policy_blocked === true || r.policy_blocked === true) out.policy_blocked = true
+    if (meta.tls_probe_required === true || r.tls_probe_required === true) out.tls_probe_required = true
+    if (meta.tenant_id) out.tenant_id = meta.tenant_id
+    if (meta.entity_id) out.entity_id = meta.entity_id
+    if (meta.entity_kind) out.entity_kind = meta.entity_kind
+    return out
+  })
+
+  // Defense-in-depth: never emit two distinct `proxy_url`s under the same `proxy_id`
+  // (Rust `kin-proxy` rejects the whole route table fail-closed on conflicting proxy_id).
+  const urlsByProxyId = new Map()
+  for (const item of enriched) {
+    if (!item.proxy_id) continue
+    const exactKey = canonicalProxyUrlKey(item.proxy_url, { collapseSocksScheme: false }) || item.proxy_url.trim()
+    let set = urlsByProxyId.get(item.proxy_id)
+    if (!set) {
+      set = new Set()
+      urlsByProxyId.set(item.proxy_id, set)
+    }
+    set.add(exactKey)
+  }
+  for (const item of enriched) {
+    if (item.proxy_id && (urlsByProxyId.get(item.proxy_id)?.size || 0) > 1) {
+      delete item.proxy_id
+    }
+  }
+  return enriched
 }
 
 const EGRESS_POLL_MS = 50
@@ -1154,7 +1625,7 @@ async function startEgressContainer({
   const dir = egressRunDir(projectRoot, proxyId)
   const cfgPath = path.join(dir, 'egress.json')
   const binFingerprint = egressBinFingerprint(bin)
-  if (!binFingerprint) return { ok: false, error: `kin-egress binary not found: ${bin}` }
+  if (!binFingerprint) return { ok: false, error: `${path.basename(bin) || 'kin-proxy'} binary not found: ${bin}` }
   const imageRef = image || selfImage(runDocker)
   if (!imageRef) return { ok: false, error: 'egress_image_unknown' }
   const body = `${JSON.stringify(cfg, null, 2)}\n`
@@ -1236,18 +1707,39 @@ export function egressConfigFor({
   proxyUrl = '',
   listenTcp,
   listenDns,
-  dnsUpstream = '',
+  dnsUpstream = undefined,
   dnsEmptyTypes = [],
   domainForward = false,
   routes = [],
+  poolConfig = null,
+  proxy = null,
+  engine = 'rust',
+  env = process.env,
 }) {
+  const isGo = engine === 'go'
+  const translated = !isGo ? translatePanelPoolConfig(poolConfig, { env }) : null
+  const effDnsUpstream = dnsUpstream !== undefined ? dnsUpstream : translated?.dnsUpstream || ''
   const cfg = { proxy_id: proxyId, proxy_url: proxyUrl, listen_tcp: listenTcp, listen_dns: listenDns }
-  if (dnsUpstream) cfg.dns_upstream = dnsUpstream
+  if (effDnsUpstream) cfg.dns_upstream = effDnsUpstream
   if (dnsEmptyTypes.length) cfg.dns_empty_types = dnsEmptyTypes
-  if (domainForward) cfg.domain_forward = true
+  // Go `kin-egress` strictly forbids combining shared `routes` with `domain_forward`.
+  if (domainForward && !(isGo && routes.length)) cfg.domain_forward = true
+  if (!isGo && proxy && typeof proxy === 'object' && !routes.length) {
+    const meta = translateProxyRowMetadata(proxy, { ipv6Enabled: translated?.ipv6Enabled })
+    if (meta.tls_probe_required) cfg.tls_probe_required = true
+    if (meta.manually_disabled) cfg.manually_disabled = true
+    if (meta.policy_blocked) cfg.policy_blocked = true
+    if (meta.tenant_id) cfg.tenant_id = meta.tenant_id
+  }
+  if (translated) {
+    if (translated.fsm) cfg.fsm = translated.fsm
+    if (translated.probe) cfg.probe = translated.probe
+  }
   // Omitted when empty, so a per-VM helper's config is byte-identical to what
   // an older control plane wrote and does not look like a change to reload.
-  if (routes.length) cfg.routes = routes
+  if (routes.length) {
+    cfg.routes = isGo ? routes.map((r) => ({ vm_ip: String(r.vm_ip), proxy_url: String(r.proxy_url) })) : routes
+  }
   return cfg
 }
 
@@ -1262,16 +1754,26 @@ export async function startEgressProcess({
   tcpPort,
   dnsPort,
   listenHost,
-  bin = egressBinFor(projectRoot),
+  bin,
+  engine,
   dnsUpstream = '',
   dnsEmptyTypes = [],
   domainForward = false,
   routes = [],
+  poolConfig = null,
+  proxy = null,
   runtime = egressRuntime(),
   runDocker = docker,
   hostPath = (p) => toHostPath(p, { projectRoot }),
   image = '',
 }) {
+  const resolvedBin =
+    bin !== undefined
+      ? { ok: true, bin, engine: engine || (isRustEgressBin(bin) ? 'rust' : 'go') }
+      : resolveEgressBin({ projectRoot })
+  if (!resolvedBin.ok) return { ok: false, error: resolvedBin.error, code: resolvedBin.code }
+  const effectiveBin = resolvedBin.bin
+  const effectiveEngine = engine || resolvedBin.engine
   const blocked = proxyBlockedReason({ url: proxyUrl })
   if (blocked) return { ok: false, error: blocked }
   if (!listenHost) return { ok: false, error: 'egress listen host required' }
@@ -1294,6 +1796,9 @@ export async function startEgressProcess({
       dnsEmptyTypes,
       domainForward,
       routes,
+      poolConfig,
+      proxy,
+      engine: effectiveEngine,
     })
     return startEgressContainer({
       projectRoot,
@@ -1302,7 +1807,7 @@ export async function startEgressProcess({
       tcpPort,
       dnsPort,
       listenHost,
-      bin,
+      bin: effectiveBin,
       runDocker,
       hostPath,
       image,
@@ -1317,6 +1822,9 @@ export async function startEgressProcess({
     dnsEmptyTypes,
     domainForward,
     routes,
+    poolConfig,
+    proxy,
+    engine: effectiveEngine,
   })
   const wantedBody = egressConfigBody(wanted)
   const existing = readPid(pidFile)
@@ -1324,22 +1832,28 @@ export async function startEgressProcess({
   if (configMatches) {
     try {
       const old = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
-      if (egressConfigBody(old) === wantedBody && staleEgressPids(cfgPath, existing).length === 0) {
-        return { ok: true, pid: existing, reused: true, configPath: cfgPath }
-      }
-      // Same listeners and a reload-capable binary: swap proxy/DNS/policy by SIGHUP.
-      const binFp = egressBinFingerprint(bin)
+      // Compare binary fingerprint BEFORE reusing: switching engines (`kin-proxy` <-> `kin-egress`)
+      // or upgrading the binary with byte-identical `egress.json` must restart onto the target binary.
+      const binFp = egressBinFingerprint(effectiveBin)
       let runningFp = ''
       try {
         runningFp = fs.readFileSync(binFpFile, 'utf8').trim()
       } catch {}
-      if (
-        old.listen_tcp === listenTcp &&
-        old.listen_dns === listenDns &&
-        binFp &&
-        runningFp === binFp &&
-        staleEgressPids(cfgPath, existing).length === 0
-      ) {
+      const fpMatches = Boolean(binFp && runningFp === binFp)
+      // Legacy pre-binfp helpers (no `egress.binfp` on disk) may be reused when config is
+      // unchanged ONLY if `/proc/<pid>/exe` resolves to the exact same binary bytes; never
+      // SIGHUP them because an un-fingerprinted binary may predate SIGHUP support.
+      const runningExe = !runningFp && binFp ? processExePath(existing) : ''
+      const legacyExeMatches = Boolean(
+        runningExe && !runningExe.endsWith(' (deleted)') && egressBinFingerprint(runningExe) === binFp,
+      )
+      const sameBinary = fpMatches || legacyExeMatches
+      const noStale = staleEgressPids(cfgPath, existing).length === 0
+      if (sameBinary && egressConfigBody(old) === wantedBody && noStale) {
+        return { ok: true, pid: existing, reused: true, configPath: cfgPath }
+      }
+      // Same listeners and a reload-capable binary: swap proxy/DNS/policy by SIGHUP.
+      if (fpMatches && old.listen_tcp === listenTcp && old.listen_dns === listenDns && noStale) {
         writeConfigAtomic(cfgPath, wantedBody)
         process.kill(existing, 'SIGHUP')
         return { ok: true, pid: existing, reused: true, reloaded: true, configPath: cfgPath }
@@ -1367,18 +1881,18 @@ export async function startEgressProcess({
     const dnsFree = await waitPortReleased(listenHost, dnsPort)
     if (!dnsFree.ok) return { ok: false, error: dnsFree.error, pid: superseded[0] || existing }
   }
-  if (!fs.existsSync(bin)) {
-    return { ok: false, error: `kin-egress binary not found: ${bin}` }
+  if (!fs.existsSync(effectiveBin)) {
+    return { ok: false, error: `${path.basename(effectiveBin) || 'kin-proxy'} binary not found: ${effectiveBin}` }
   }
   fs.writeFileSync(cfgPath, wantedBody, { mode: 0o600 })
-  const spawned = await spawnDetachedEgress(bin, cfgPath)
+  const spawned = await spawnDetachedEgress(effectiveBin, cfgPath)
   if (!spawned.ok) return spawned
   // Port 0 is ephemeral: no fixed port to resolve a listener from, so the spawned helper is the owner.
   const realPid = tcpPort > 0 ? await waitForListenerPid(listenHost, tcpPort) : spawned.pid
-  if (!realPid) return { ok: false, error: `kin-egress ${listenTcp} did not listen` }
+  if (!realPid) return { ok: false, error: `${path.basename(effectiveBin) || 'kin-proxy'} ${listenTcp} did not listen` }
   fs.writeFileSync(pidFile, String(realPid) + '\n', { mode: 0o600 })
-  fs.writeFileSync(binFpFile, egressBinFingerprint(bin) + '\n', { mode: 0o600 })
-  return { ok: true, pid: realPid, reused: false, configPath: cfgPath, listen_tcp: listenTcp }
+  fs.writeFileSync(binFpFile, egressBinFingerprint(effectiveBin) + '\n', { mode: 0o600 })
+  return { ok: true, pid: realPid, reused: false, configPath: cfgPath, listen_tcp: listenTcp, engine: effectiveEngine }
 }
 
 export function stopEgressProcess(projectRoot, proxyId, { runtime = egressRuntime(), runDocker = docker } = {}) {
@@ -1682,9 +2196,65 @@ async function waitForListenerPid(host, port, timeoutMs = 8000) {
   return 0
 }
 
+const EGRESS_LOG_MAX_BYTES = 10 * 1024 * 1024
+const EGRESS_LOG_MAX_BACKUPS = 2
+
+export function rotateEgressLogIfOversized(
+  logPath,
+  { maxBytes = EGRESS_LOG_MAX_BYTES, maxBackups = EGRESS_LOG_MAX_BACKUPS } = {},
+) {
+  try {
+    const st = fs.lstatSync(logPath)
+    if (st.isSymbolicLink() || st.size < maxBytes) return false
+  } catch {
+    return false
+  }
+  try {
+    fs.rmSync(`${logPath}.${maxBackups}`, { force: true })
+  } catch {}
+  for (let i = maxBackups - 1; i >= 1; i--) {
+    const src = `${logPath}.${i}`
+    const dst = `${logPath}.${i + 1}`
+    try {
+      if (fs.existsSync(src) && !fs.lstatSync(src).isSymbolicLink()) fs.renameSync(src, dst)
+    } catch {}
+  }
+  try {
+    fs.renameSync(logPath, `${logPath}.1`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function openEgressLogFd(logPath) {
+  rotateEgressLogIfOversized(logPath)
+  try {
+    if (fs.lstatSync(logPath).isSymbolicLink()) return null
+  } catch {}
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0)
+  return fs.openSync(logPath, flags, 0o600)
+}
+
 function spawnDetachedEgress(bin, cfgPath) {
   return new Promise((resolve) => {
-    const child = spawn(bin, ['-config', cfgPath], { detached: true, stdio: 'ignore' })
+    const logPath = path.join(path.dirname(cfgPath), 'egress.log')
+    let logFd = null
+    try {
+      logFd = openEgressLogFd(logPath)
+    } catch {}
+    const stdio = logFd != null ? ['ignore', logFd, logFd] : 'ignore'
+    const env = { ...process.env, KIN_EGRESS_LOG_FILE: logPath }
+    let child
+    try {
+      child = spawn(bin, ['-config', cfgPath], { detached: true, stdio, env })
+    } finally {
+      if (logFd != null) {
+        try {
+          fs.closeSync(logFd)
+        } catch {}
+      }
+    }
     let settled = false
     const finish = (result) => {
       if (settled) return
@@ -1823,7 +2393,9 @@ export async function startProxyEgress(
     // Per outlet, off this proxy's own row. An explicit value still wins so
     // callers that already resolved it (bulk apply, tests) do not re-read.
     dnsEmptyTypes = proxyDnsEmptyTypes(proxy),
+    poolConfig = configuredProxyPoolConfig(),
     bin,
+    engine,
     ports,
     listenHost: listenHostOverride,
   } = {},
@@ -1858,8 +2430,11 @@ export async function startProxyEgress(
     dnsUpstream,
     dnsEmptyTypes,
     domainForward: proxy?.domain_forward === true,
+    poolConfig,
+    proxy,
     runDocker,
     ...(bin ? { bin } : {}),
+    ...(engine ? { engine } : {}),
   })
   if (!started.ok) return started
   const listening = await waitForEgressListen(listenHost, selectedPorts.tcp, selectedPorts.tcp > 0 ? started.pid : 0)
@@ -1924,9 +2499,13 @@ export async function startSharedEgress(
     runIptables = iptables,
     runIp = ipRoute,
     dnsUpstream = configuredDnsUpstream(),
-    // Intersection over this node's membership — see sharedDnsEmptyTypes().
-    dnsEmptyTypes = configuredSharedDnsEmptyTypes(members),
+    // Go engine falls back to intersection (`configuredSharedDnsEmptyTypes`);
+    // Rust engine emits independent per-route `dns_empty_types` and `domain_forward`.
+    dnsEmptyTypes,
+    poolConfig = configuredProxyPoolConfig(),
+    proxies,
     bin,
+    engine,
     ports,
     listenHost: listenHostOverride,
     startProcess = startEgressProcess,
@@ -1936,9 +2515,9 @@ export async function startSharedEgress(
   } = {},
 ) {
   const proxyId = sharedEgressId(nodeId)
-  const routes = sharedRoutes(members)
+  const baseRoutes = sharedRoutes(members)
   const unrouted = unroutedMembers(members)
-  if (!routes.length) {
+  if (!baseRoutes.length) {
     const stopped = stopProcess(projectRoot, proxyId, { runDocker })
     return {
       ok: true,
@@ -1959,6 +2538,24 @@ export async function startSharedEgress(
       hint: 'load br_netfilter and set net.bridge.bridge-nf-call-iptables=1; without it VMs on the shared bridge are not isolated from each other',
     }
   }
+  const resolvedBin =
+    bin !== undefined
+      ? { ok: true, bin, engine: engine || (isRustEgressBin(bin) ? 'rust' : 'go') }
+      : resolveEgressBin({ projectRoot, warn: () => {} })
+  if (!resolvedBin.ok) return { ok: false, error: resolvedBin.error, code: resolvedBin.code }
+  const effEngine = engine || resolvedBin.engine
+  const effDnsEmptyTypes = Array.isArray(dnsEmptyTypes)
+    ? dnsEmptyTypes
+    : effEngine === 'go'
+      ? configuredSharedDnsEmptyTypes(members)
+      : []
+  const routes = enrichSharedRoutesForEngine(baseRoutes, {
+    engine: effEngine,
+    proxies,
+    poolConfig,
+    members,
+    topDnsEmptyTypes: effDnsEmptyTypes,
+  })
   const net = ensureSharedEgressNetwork(nodeId, runDocker, { runIp })
   if (!net.ok) return net
   const listenHost = listenHostOverride || net.gateway || gatewayFromSubnet(net.subnet)
@@ -1984,7 +2581,9 @@ export async function startSharedEgress(
     dnsPort: selectedPorts.dns,
     listenHost,
     dnsUpstream,
-    dnsEmptyTypes,
+    dnsEmptyTypes: effDnsEmptyTypes,
+    poolConfig,
+    engine: effEngine,
     runDocker,
     ...(bin ? { bin } : {}),
   })
@@ -2016,6 +2615,43 @@ export async function startSharedEgress(
  */
 export async function ensureSharedEgress(projectRoot, opts = {}) {
   return runExclusiveProxyEgress(projectRoot, sharedEgressId(opts?.nodeId), () => startSharedEgress(projectRoot, opts))
+}
+
+/**
+ * Reload or restart a node's shared helper from its on-disk `egress.json` route
+ * table inside a single acquisition of `runExclusiveProxyEgress`.
+ *
+ * Reading `persistedEgressRoutes` under the lock ensures a concurrent slot boot
+ * cannot have its newly merged route overwritten by a stale snapshot, and avoids
+ * claiming/leaking `shared-claims.json` entries when healing a stopped helper.
+ */
+export async function reloadSharedEgress(
+  projectRoot,
+  {
+    nodeId = '',
+    dnsUpstream,
+    dnsEmptyTypes,
+    resolveDnsEmptyTypes = null,
+    readRoutes = persistedEgressRoutes,
+    start = startSharedEgress,
+    ...opts
+  } = {},
+) {
+  const sharedId = sharedEgressId(nodeId)
+  return runExclusiveProxyEgress(projectRoot, sharedId, async () => {
+    const routes = readRoutes(projectRoot, sharedId)
+    if (!routes.length) return { ok: true, proxy_id: sharedId, skipped: true, routes: 0 }
+    const members = routesAsMembers(routes)
+    const emptyTypes =
+      typeof resolveDnsEmptyTypes === 'function' ? resolveDnsEmptyTypes(members, routes) : dnsEmptyTypes
+    return start(projectRoot, {
+      ...opts,
+      nodeId,
+      members,
+      ...(dnsUpstream !== undefined ? { dnsUpstream } : {}),
+      ...(emptyTypes !== undefined ? { dnsEmptyTypes: emptyTypes } : {}),
+    })
+  })
 }
 
 /** The route table the helper is currently configured with, as written on disk. */
@@ -2158,10 +2794,26 @@ export async function ensureSharedEgressForVm(
     claimSharedIp(projectRoot, nodeId, vmId, ip, at)
     const existing = readRoutes(projectRoot, sharedEgressId(nodeId))
     const pruned = pruneSharedRoutes(existing, live.items, { keep: [ip, ...others] })
+    const prevEntityByIp = new Map(
+      pruned.filter((r) => r?.entity_id).map((r) => [String(r.vm_ip || '').trim(), String(r.entity_id).trim()]),
+    )
+    const prevProxyIdByIp = new Map(
+      pruned.filter((r) => r?.proxy_id).map((r) => [String(r.vm_ip || '').trim(), String(r.proxy_id).trim()]),
+    )
     const routes = mergeSharedRoute(pruned, { vmId, ip, proxyUrl })
+    const members = routesAsMembers(routes).map((m) => {
+      if (m.ip === ip) return { ...m, vmId, entityKind: 'vm', proxy: vm?.proxy }
+      const prevId = prevEntityByIp.get(m.ip) || ''
+      const prevProxyId = prevProxyIdByIp.get(m.ip) || ''
+      return {
+        ...m,
+        ...(prevId ? { vmId: prevId, entityKind: 'vm' } : {}),
+        ...(prevProxyId ? { proxyId: prevProxyId } : {}),
+      }
+    })
     const started = await startSharedEgress(projectRoot, {
       nodeId,
-      members: routesAsMembers(routes),
+      members,
       runDocker,
       runIp,
       ...opts,

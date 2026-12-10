@@ -26,10 +26,55 @@ import { detectInboundPlatform } from '../protocol/platform-detect.mjs'
 import { indexAccountModelCatalog, parseAntigravityModelSpec, resolveUpstreamModel } from '../gemini/model-catalog.mjs'
 import { evaluateGeminiQuota } from '../gemini/quota-admission.mjs'
 
+const BASE62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+
+function synthProbeMessageId() {
+  const bytes = crypto.randomBytes(22)
+  let suffix = ''
+  for (let i = 0; i < 22; i++) {
+    suffix += BASE62_ALPHABET[bytes[i] % BASE62_ALPHABET.length]
+  }
+  return `msg_01${suffix}`
+}
+
 export const HEALTH_REAL_HEADER = 'x-kin-health-real'
 export const HEALTH_VIA_CACHE = 'health-cache'
 export const HEALTH_VIA_UNAVAILABLE = 'health_unavailable'
 const HEALTH_PLATFORMS = Object.freeze(['anthropic', 'openai', 'google'])
+
+const DEFAULT_PROBE_PROMPTS = Object.freeze([
+  'hi',
+  'hello',
+  'ping',
+  'pong',
+  'test',
+  'ok',
+  'check',
+  'alive',
+  'ready',
+  'status',
+  'health',
+  '健康',
+  '你好',
+  '测试',
+  '在吗',
+])
+
+const DEFAULT_CACHE_DEFAULT = Object.freeze({
+  enabled: false,
+  text: 'ok',
+  pong_text: 'pong',
+  prefer_live_snapshot: true,
+  usage: Object.freeze({
+    input_tokens: 8,
+    output_tokens: 2,
+  }),
+  model_fallback: Object.freeze({
+    anthropic: 'claude-haiku-4-5-20251001',
+    openai: 'gpt-5.4',
+    google: 'gemini-2.5-flash',
+  }),
+})
 
 const DEFAULT_ANTHROPIC = Object.freeze({
   enabled: false,
@@ -69,8 +114,10 @@ const DEFAULT_GOOGLE = Object.freeze({
 })
 
 export const DEFAULT_HEALTH_PROBE = Object.freeze({
-  // Derived compatibility flag: true when any platform is enabled.
+  // Derived compatibility flag: true when any platform or global cache_default is enabled.
   enabled: false,
+  // Controls scheduled / on-start upstream active probing; set false to pause background probes without disabling cache interception.
+  realtime_probe: true,
   interval_sec: 600,
   cache_ttl_sec: 900,
   max_stale_sec: 900,
@@ -84,6 +131,7 @@ export const DEFAULT_HEALTH_PROBE = Object.freeze({
   // Mirror of anthropic.probe_all_slots for legacy callers.
   probe_all_slots: false,
   concurrency: 1,
+  cache_default: DEFAULT_CACHE_DEFAULT,
   anthropic: DEFAULT_ANTHROPIC,
   openai: DEFAULT_OPENAI,
   google: DEFAULT_GOOGLE,
@@ -108,15 +156,16 @@ export const DEFAULT_HEALTH_PROBE = Object.freeze({
     timeout_ms: 60_000,
   }),
   match: Object.freeze({
-    max_tokens: 32,
-    max_prompt_chars: 16,
-    prompts: Object.freeze(['hi', 'hello', 'ping', 'test', '健康']),
+    max_tokens: 1024,
+    max_prompt_chars: 80,
+    prompts: DEFAULT_PROBE_PROMPTS,
+    instructional_probes: true,
     require_no_system: true,
     require_no_tools: true,
     require_single_user: true,
     skip_official: true,
     ua_regex: '',
-    // OpenAI Chat and Responses probes can omit the token limit.
+    // All protocols can omit the token limit when allow_missing_max_tokens is true.
     allow_missing_max_tokens: true,
     // Match the account-test shape: CC system banner, "hi", 1024 tokens, temperature 1.
     sub2api_account_test: true,
@@ -288,10 +337,12 @@ export function inboundMatchesCacheModels(body = {}, cfg = DEFAULT_HEALTH_PROBE)
 }
 
 function resolveCacheResponseModel(inbound = {}, snapshot = {}, cfg = DEFAULT_HEALTH_PROBE) {
+  const inboundModel = String(inbound?.model || '').trim()
+  if (cfg?.cache_default?.enabled === true && inboundModel) return inboundModel
   const pinned = String(cfg?.cache_model || '').trim()
   if (pinned && (healthPlatformOf(inbound) !== 'google' || isGeminiSeriesId(pinned))) return pinned
   return String(
-    inbound?.model || snapshot?.model || cfg?.anthropic?.models?.[0] || cfg?.real?.model || 'claude-haiku-4-5',
+    inboundModel || snapshot?.model || cfg?.anthropic?.models?.[0] || cfg?.real?.model || 'claude-haiku-4-5',
   ).trim()
 }
 
@@ -299,8 +350,46 @@ function hasExplicitPlatformBlocks(src) {
   return (
     (src.anthropic != null && typeof src.anthropic === 'object') ||
     (src.openai != null && typeof src.openai === 'object') ||
-    (src.google != null && typeof src.google === 'object')
+    (src.google != null && typeof src.google === 'object') ||
+    (src.cache_default != null && typeof src.cache_default === 'object') ||
+    Object.prototype.hasOwnProperty.call(src, 'realtime_probe')
   )
+}
+
+function normalizeCacheDefaultConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const usageSrc = src.usage && typeof src.usage === 'object' ? src.usage : {}
+  const modelFallbackSrc = src.model_fallback && typeof src.model_fallback === 'object' ? src.model_fallback : {}
+  return {
+    enabled: asBool(src.enabled, DEFAULT_CACHE_DEFAULT.enabled),
+    text:
+      String(src.text ?? DEFAULT_CACHE_DEFAULT.text)
+        .trim()
+        .slice(0, 200) || DEFAULT_CACHE_DEFAULT.text,
+    pong_text:
+      String(src.pong_text ?? DEFAULT_CACHE_DEFAULT.pong_text)
+        .trim()
+        .slice(0, 200) || DEFAULT_CACHE_DEFAULT.pong_text,
+    prefer_live_snapshot: asBool(src.prefer_live_snapshot, DEFAULT_CACHE_DEFAULT.prefer_live_snapshot),
+    usage: {
+      input_tokens: clampInt(usageSrc.input_tokens, 0, 100_000, DEFAULT_CACHE_DEFAULT.usage.input_tokens),
+      output_tokens: clampInt(usageSrc.output_tokens, 0, 100_000, DEFAULT_CACHE_DEFAULT.usage.output_tokens),
+    },
+    model_fallback: {
+      anthropic:
+        String(modelFallbackSrc.anthropic ?? DEFAULT_CACHE_DEFAULT.model_fallback.anthropic)
+          .trim()
+          .slice(0, 120) || DEFAULT_CACHE_DEFAULT.model_fallback.anthropic,
+      openai:
+        String(modelFallbackSrc.openai ?? DEFAULT_CACHE_DEFAULT.model_fallback.openai)
+          .trim()
+          .slice(0, 120) || DEFAULT_CACHE_DEFAULT.model_fallback.openai,
+      google:
+        String(modelFallbackSrc.google ?? DEFAULT_CACHE_DEFAULT.model_fallback.google)
+          .trim()
+          .slice(0, 120) || DEFAULT_CACHE_DEFAULT.model_fallback.google,
+    },
+  }
 }
 
 function resolvePlatformModelsInput(pSrc, fallbackList, platform) {
@@ -455,11 +544,14 @@ export function normalizeHealthProbeConfig(raw = {}) {
     timeout_ms: clampInt(gSrc?.timeout_ms ?? geminiSrc.timeout_ms, 10_000, 180_000, DEFAULT_GOOGLE.timeout_ms),
   }
 
+  const cacheDefault = normalizeCacheDefaultConfig(src.cache_default)
+  const realtimeProbe = asBool(src.realtime_probe, DEFAULT_HEALTH_PROBE.realtime_probe)
   const anyEnabled = anthropic.enabled || openai.enabled || google.enabled
   const topTtl = anthropic.cache_ttl_sec
 
   return {
-    enabled: anyEnabled,
+    enabled: anyEnabled || cacheDefault.enabled,
+    realtime_probe: realtimeProbe,
     interval_sec: anthropic.interval_sec,
     cache_ttl_sec: topTtl,
     max_stale_sec: topTtl,
@@ -474,6 +566,7 @@ export function normalizeHealthProbeConfig(raw = {}) {
     probe_all_slots: anthropic.probe_all_slots,
     // Health probes are strictly serial (one completes before the next starts).
     concurrency: 1,
+    cache_default: cacheDefault,
     anthropic,
     openai,
     google,
@@ -499,8 +592,9 @@ export function normalizeHealthProbeConfig(raw = {}) {
     },
     match: {
       max_tokens: clampInt(matchSrc.max_tokens, 1, 4096, DEFAULT_HEALTH_PROBE.match.max_tokens),
-      max_prompt_chars: clampInt(matchSrc.max_prompt_chars, 1, 256, DEFAULT_HEALTH_PROBE.match.max_prompt_chars),
+      max_prompt_chars: clampInt(matchSrc.max_prompt_chars, 1, 512, DEFAULT_HEALTH_PROBE.match.max_prompt_chars),
       prompts: normalizePromptList(matchSrc.prompts, DEFAULT_HEALTH_PROBE.match.prompts),
+      instructional_probes: asBool(matchSrc.instructional_probes, DEFAULT_HEALTH_PROBE.match.instructional_probes),
       require_no_system: asBool(matchSrc.require_no_system, true),
       require_no_tools: asBool(matchSrc.require_no_tools, true),
       require_single_user: asBool(matchSrc.require_single_user, true),
@@ -566,6 +660,44 @@ function messageText(msg) {
   return blockText(msg).trim()
 }
 
+const NON_TEXT_MESSAGE_PART_TYPES = new Set([
+  'image',
+  'image_url',
+  'input_image',
+  'input_audio',
+  'audio',
+  'video',
+  'file',
+  'input_file',
+  'document',
+  'tool_use',
+  'tool_result',
+  'server_tool_use',
+  'web_search_tool_result',
+  'function_call',
+  'function_call_output',
+])
+
+function hasNonTextMessagePart(content) {
+  if (!Array.isArray(content)) return false
+  return content.some((part) => {
+    if (!part || typeof part !== 'object') return false
+    const t = String(part.type || '')
+      .trim()
+      .toLowerCase()
+    if (t && NON_TEXT_MESSAGE_PART_TYPES.has(t)) return true
+    if (
+      part.image_url != null ||
+      part.input_image != null ||
+      part.file != null ||
+      (part.source != null && t !== 'text')
+    ) {
+      return t !== 'text' && t !== 'input_text'
+    }
+    return false
+  })
+}
+
 function extractProbeUserText(body = {}) {
   if (!body || typeof body !== 'object') return { text: '', messages: 0, users: 0 }
   if (
@@ -590,6 +722,14 @@ function extractProbeUserText(body = {}) {
   if (body.input != null && !Array.isArray(body.messages)) {
     if (typeof body.input === 'string') return { text: body.input.trim(), messages: 1, users: 1 }
     if (Array.isArray(body.input)) {
+      if (
+        body.input.some(
+          (m) =>
+            hasNonTextMessagePart(m?.content) || NON_TEXT_MESSAGE_PART_TYPES.has(String(m?.type || '').toLowerCase()),
+        )
+      ) {
+        return { text: '', messages: body.input.length, users: 0 }
+      }
       const users = body.input.filter((m) => !m?.role || m.role === 'user' || m.role === 'input')
       return {
         text: users.map(blockText).join('').trim(),
@@ -599,6 +739,9 @@ function extractProbeUserText(body = {}) {
     }
   }
   const messages = Array.isArray(body.messages) ? body.messages : []
+  if (messages.some((m) => hasNonTextMessagePart(m?.content))) {
+    return { text: '', messages: messages.length, users: 0 }
+  }
   const users = messages.filter((m) => String(m?.role || '').toLowerCase() === 'user')
   return {
     text: users.map(messageText).join('').trim(),
@@ -621,16 +764,70 @@ function normalizeProbeText(text) {
   return String(text || '')
     .trim()
     .toLowerCase()
+    .replace(/\s+/g, ' ')
     .replace(/[.!?。！？]+$/g, '')
     .trim()
 }
 
 const CC_BANNER = "You are Claude Code, Anthropic's official CLI for Claude."
 
+const INSTRUCTIONAL_EN_RE =
+  /^(?:please\s+)?(?:just\s+|only\s+)?(?:reply|respond|answer|say|output|return|echo)(?:\s+with)?(?:\s+(?:just|only|exactly))?(?:\s+(?:one\s+word|a\s+single\s+word|the\s+(?:single\s+)?word))?\s*[:,]?\s*["'“”‘’`[(]?(pong|ping|ok|okay|hi|hello|yes|alive|ready|1)["'“”‘’\])]*$/
+const INSTRUCTIONAL_ZH_RE =
+  /^(?:请)?(?:仅|只)?(?:回复|回答|输出|返回)\s*[:,：]?\s*["'“”‘’`「『【]?(pong|ping|ok|okay|hi|hello|正常|收到|在|是|1)["'“”‘’」』】]*$/
+const HEALTH_PHRASE_RE =
+  /^(?:health\s*check|connectivity\s*(?:check|test)|connection\s*test|ping\s*test|健康检查|连通性(?:检测|测试)|探活(?:检测|测试))$/
+
+export function analyzeProbePrompt(text, match = DEFAULT_HEALTH_PROBE.match) {
+  const maxChars = Number(match?.max_prompt_chars) || DEFAULT_HEALTH_PROBE.match.max_prompt_chars
+  const rawTrimmed = String(text || '').trim()
+  if (!rawTrimmed || rawTrimmed.length > maxChars) {
+    return { matched: false, kind: null, wantPong: false, explicitPongInstruction: false }
+  }
+  const needle = normalizeProbeText(rawTrimmed)
+  if (!needle) return { matched: false, kind: null, wantPong: false, explicitPongInstruction: false }
+
+  const prompts = Array.isArray(match?.prompts) ? match.prompts : DEFAULT_HEALTH_PROBE.match.prompts
+  if (prompts.some((p) => normalizeProbeText(p) === needle)) {
+    return {
+      matched: true,
+      kind: 'short',
+      wantPong: needle === 'ping',
+      explicitPongInstruction: false,
+    }
+  }
+
+  if (match?.instructional_probes !== false) {
+    const enMatch = INSTRUCTIONAL_EN_RE.exec(needle)
+    if (enMatch) {
+      const ack = enMatch[1]
+      return {
+        matched: true,
+        kind: ack === 'pong' ? 'pong_instruction' : 'instruction',
+        wantPong: ack === 'pong' || ack === 'ping',
+        explicitPongInstruction: ack === 'pong',
+      }
+    }
+    const zhMatch = INSTRUCTIONAL_ZH_RE.exec(needle)
+    if (zhMatch) {
+      const ack = zhMatch[1]
+      return {
+        matched: true,
+        kind: ack === 'pong' ? 'pong_instruction' : 'instruction',
+        wantPong: ack === 'pong' || ack === 'ping',
+        explicitPongInstruction: ack === 'pong',
+      }
+    }
+    if (HEALTH_PHRASE_RE.test(needle)) {
+      return { matched: true, kind: 'phrase', wantPong: false, explicitPongInstruction: false }
+    }
+  }
+
+  return { matched: false, kind: null, wantPong: false, explicitPongInstruction: false }
+}
+
 function matchesProbePrompt(text, match) {
-  if (!text || text.length > match.max_prompt_chars) return false
-  const needle = normalizeProbeText(text)
-  return (match.prompts || []).map((p) => normalizeProbeText(p)).includes(needle)
+  return analyzeProbePrompt(text, match).matched
 }
 
 /**
@@ -678,11 +875,8 @@ export function isHealthShape(headers = {}, body = {}, cfg = DEFAULT_HEALTH_PROB
     }
   }
   const maxTokens = inboundMaxTokens(body)
-  const geminiSide = protocol === 'google.gemini' || protocol === 'gemini'
-  const openaiSide = protocol === 'openai.chat' || protocol === 'openai.responses'
   const missingOk =
     match.allow_missing_max_tokens !== false &&
-    (openaiSide || geminiSide) &&
     body?.max_tokens == null &&
     body?.max_completion_tokens == null &&
     body?.max_output_tokens == null &&
@@ -835,6 +1029,53 @@ function findModelSnapshot(platform, byModel, requestedModel, cfg = DEFAULT_HEAL
   return null
 }
 
+export function buildDefaultHealthSnapshot({
+  platform = 'anthropic',
+  inbound = {},
+  cfg = DEFAULT_HEALTH_PROBE,
+  now = Date.now(),
+  wantPong = false,
+  baseSnapshot = null,
+} = {}) {
+  const p = normalizeHealthPlatform(platform || healthPlatformOf(inbound))
+  const def = normalizeCacheDefaultConfig(cfg?.cache_default)
+  const replyText = wantPong ? def.pong_text : def.text
+  const fallbackModel = def.model_fallback[p] || DEFAULT_CACHE_DEFAULT.model_fallback[p]
+  const model = resolveCacheResponseModel(inbound, baseSnapshot || { model: fallbackModel }, cfg) || fallbackModel
+  const inputTokens =
+    Number(baseSnapshot?.body?.usage?.input_tokens) > 0
+      ? Number(baseSnapshot.body.usage.input_tokens)
+      : def.usage.input_tokens
+  const outputTokens =
+    Number(baseSnapshot?.body?.usage?.output_tokens) > 0
+      ? Number(baseSnapshot.body.usage.output_tokens)
+      : def.usage.output_tokens
+  const id = String(baseSnapshot?.body?.id || '').trim() || synthProbeMessageId()
+  return {
+    ok: true,
+    at: baseSnapshot?.at || new Date(now).toISOString(),
+    vm_id: baseSnapshot?.vm_id || null,
+    model,
+    canonical_model: canonicalHealthModelKey(p, model) || model,
+    status: 200,
+    text: replyText,
+    default_cached: true,
+    body: {
+      id,
+      type: 'message',
+      role: 'assistant',
+      model,
+      content: [{ type: 'text', text: replyText }],
+      stop_reason: 'end_turn',
+      stop_sequence: null,
+      usage: {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+      },
+    },
+  }
+}
+
 export function decideHealthIntercept({
   headers = {},
   body = {},
@@ -849,9 +1090,17 @@ export function decideHealthIntercept({
   const resolvedPlatform = normalizeHealthPlatform(platform || healthPlatformOf(body))
   const pCfg = platformConfigOf(cfg, resolvedPlatform)
   const platformEnabled = pCfg?.enabled === true
-  if (!platformEnabled || !cfg?.intercept_unofficial) return { action: 'pass' }
+  const globalDefaultEnabled = cfg?.cache_default?.enabled === true
+  if ((!platformEnabled && !globalDefaultEnabled) || !cfg?.intercept_unofficial) return { action: 'pass' }
   if (!isHealthShape(headers, body, cfg, protocol, { officialTraffic })) return { action: 'pass' }
-  if (!inboundMatchesCacheModels(body, cfg)) return { action: 'pass' }
+  if (!globalDefaultEnabled && !inboundMatchesCacheModels(body, cfg)) return { action: 'pass' }
+
+  const match = cfg?.match || DEFAULT_HEALTH_PROBE.match
+  const extracted = extractProbeUserText(body)
+  const probeMatch =
+    match.sub2api_account_test !== false && protocol !== 'openai.responses' && isSub2apiAccountTest(body)
+      ? { matched: true, kind: 'sub2api_account_test', wantPong: false, explicitPongInstruction: false }
+      : analyzeProbePrompt(extracted.text, match)
 
   const requestedModel = String(body?.model || '').trim()
   let targetSnap = null
@@ -861,9 +1110,59 @@ export function decideHealthIntercept({
     targetSnap = modelMatchesSnapshot(resolvedPlatform, requestedModel, snapshot) ? snapshot : null
   }
 
-  if (targetSnap && isSnapshotValid(targetSnap, cfg, now, resolvedPlatform) && hasCachedMessage(targetSnap)) {
-    return { action: 'cache', snapshot: targetSnap, via: HEALTH_VIA_CACHE, platform: resolvedPlatform }
+  const hasLiveSnap = Boolean(
+    targetSnap && isSnapshotValid(targetSnap, cfg, now, resolvedPlatform) && hasCachedMessage(targetSnap),
+  )
+  const preferLive = cfg?.cache_default?.prefer_live_snapshot !== false
+
+  if (hasLiveSnap && preferLive) {
+    if (probeMatch.explicitPongInstruction) {
+      const liveText = String(targetSnap.text || '')
+        .trim()
+        .toLowerCase()
+      const def = normalizeCacheDefaultConfig(cfg?.cache_default)
+      if (liveText !== def.pong_text.toLowerCase()) {
+        return {
+          action: 'cache',
+          snapshot: buildDefaultHealthSnapshot({
+            platform: resolvedPlatform,
+            inbound: body,
+            cfg,
+            now,
+            wantPong: true,
+            baseSnapshot: targetSnap,
+          }),
+          via: HEALTH_VIA_CACHE,
+          source: 'default',
+          platform: resolvedPlatform,
+        }
+      }
+    }
+    return {
+      action: 'cache',
+      snapshot: targetSnap,
+      via: HEALTH_VIA_CACHE,
+      source: 'snapshot',
+      platform: resolvedPlatform,
+    }
   }
+
+  if (globalDefaultEnabled) {
+    return {
+      action: 'cache',
+      snapshot: buildDefaultHealthSnapshot({
+        platform: resolvedPlatform,
+        inbound: body,
+        cfg,
+        now,
+        wantPong: probeMatch.wantPong,
+      }),
+      via: HEALTH_VIA_CACHE,
+      source: 'default',
+      platform: resolvedPlatform,
+    }
+  }
+
   if (!cfg.fail_closed) return { action: 'pass' }
   // Only 503 when the fleet has no hop target for this model. A 401/timeout on one slot
   // or an uncached model must not fail-closed while accounts are live.
@@ -1399,6 +1698,8 @@ function summarizePlatformView(platform, state, cfg, now, nextAt) {
     ...baseView,
     platform: p,
     enabled: pCfg?.enabled === true,
+    realtime_probe: cfg?.realtime_probe !== false,
+    cache_default_enabled: cfg?.cache_default?.enabled === true,
     all_models: pCfg?.all_models === true,
     probing: state.probing === true,
     cache_ttl_sec: ttlSec,
@@ -1442,7 +1743,7 @@ export function createHealthProbeMonitor(opts = {}) {
     const p = normalizeHealthPlatform(platform)
     const pCfg = platformConfigOf(config, p)
     const st = states[p]
-    if (!pCfg?.enabled || !st.lastRunAt) return null
+    if (config.realtime_probe === false || !pCfg?.enabled || !st.lastRunAt) return null
     return new Date(st.lastRunAt + pCfg.interval_sec * 1000).toISOString()
   }
 
@@ -1870,6 +2171,9 @@ export function createHealthProbeMonitor(opts = {}) {
 
   const start = ({ immediate = false, immediatePlatforms = null } = {}) => {
     stop()
+    if (config.realtime_probe === false) {
+      return { started: false, reason: 'realtime_probe_disabled' }
+    }
     let startedAny = false
     for (const p of HEALTH_PLATFORMS) {
       const pCfg = platformConfigOf(config, p)

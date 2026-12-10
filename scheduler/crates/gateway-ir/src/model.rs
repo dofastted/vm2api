@@ -15,13 +15,13 @@ use thiserror::Error;
 pub const CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE: &str = "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.";
 
 static ID_SYSTEM_REMINDER_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)^<system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
 
 static ID_SYSTEM_REMINDER_CLOSE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^</system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)^</system-reminder\s+id="([0-9a-f]{16,32})">"#).unwrap());
 
 static PASTED_CONTENT_PAIR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)<pasted_content\s+id="([0-9a-f]{4,32})">.*?</pasted_content(?:\s+id="[0-9a-f]{4,32}")?>"#)
+    Regex::new(r#"(?is)<pasted_content\s+id="([0-9a-f]{4,32})">.*?</pasted_content(?:\s+id="[0-9a-f]{4,32}")?>"#)
         .unwrap()
 });
 
@@ -39,7 +39,7 @@ pub enum IrError {
     },
 }
 
-/// Prompt cache TTL (`5m` or `1h`).
+/// Prompt cache TTL (`5m`, `1h`, or `Omitted` for bare `{"type":"ephemeral"}`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]
@@ -47,13 +47,35 @@ pub enum CacheTtl {
     #[default]
     #[serde(rename = "1h")]
     OneHour,
+    /// Bare `{"type":"ephemeral"}` without an explicit `ttl` field: inherits slot/route default TTL.
+    #[serde(rename = "ephemeral")]
+    Omitted,
 }
 
 impl CacheTtl {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::FiveMin => "5m",
+            Self::FiveMin | Self::Omitted => "5m",
             Self::OneHour => "1h",
+        }
+    }
+
+    /// Resolves this breakpoint TTL against the effective route/slot default TTL:
+    /// explicit `5m` stays `5m`; `default_ttl == FiveMin` caps all breakpoints to `5m`;
+    /// omitted TTL (`CacheTtl::Omitted`) inherits `default_ttl` (`1h` when allowed).
+    pub fn resolve_with_default(self, default_ttl: Self) -> Self {
+        let fallback = match default_ttl {
+            Self::FiveMin => Self::FiveMin,
+            Self::OneHour | Self::Omitted => Self::OneHour,
+        };
+        if fallback == Self::FiveMin {
+            Self::FiveMin
+        } else {
+            match self {
+                Self::FiveMin => Self::FiveMin,
+                Self::OneHour => Self::OneHour,
+                Self::Omitted => fallback,
+            }
         }
     }
 }
@@ -390,12 +412,15 @@ impl SystemDirective {
     }
 
     pub fn cache_ttl(&self) -> Option<CacheTtl> {
-        self.cache_control.as_ref().and_then(|c| c.ttl).or_else(|| {
-            self.turn_controls
-                .as_ref()
-                .and_then(|t| t.cache_control.as_ref())
-                .and_then(|c| c.ttl)
-        })
+        self.cache_control
+            .as_ref()
+            .map(|c| c.ttl.unwrap_or(CacheTtl::Omitted))
+            .or_else(|| {
+                self.turn_controls
+                    .as_ref()
+                    .and_then(|t| t.cache_control.as_ref())
+                    .map(|c| c.ttl.unwrap_or(CacheTtl::Omitted))
+            })
     }
 }
 
@@ -496,17 +521,25 @@ pub enum MediaKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediaSource {
     Base64 { data: String },
+    Text { data: String },
     Url { url: String },
     FileId { file_id: String },
 }
 
+#[inline]
+pub fn is_remote_http_url_str(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
 impl MediaSource {
     pub fn is_remote_http_url(&self) -> bool {
-        matches!(
-            self,
-            Self::Url { url }
-                if url.starts_with("http://") || url.starts_with("https://")
-        )
+        matches!(self, Self::Url { url } if is_remote_http_url_str(url))
     }
 }
 
@@ -519,6 +552,10 @@ pub struct FlatMedia {
     pub source: MediaSource,
     pub detail: Option<CompactString>,
     pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Value>,
 }
 
 /// Non-text inline tool protocol operations (CC `2.1.337` `tool_addition` / `tool_removal` / `tool_reference`).

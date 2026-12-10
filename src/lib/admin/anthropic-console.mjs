@@ -20,7 +20,7 @@ import {
   trimBaseUrl,
   upstreamAuthHeaders,
 } from '../pool/api-presets.mjs'
-import { forwardApi, readApiJson } from '../transport/api-kernel-client.mjs'
+import { forwardPanelApi, readApiJson } from '../transport/api-kernel-client.mjs'
 
 export const ANTHROPIC_CONSOLE_URL = 'https://api.anthropic.com'
 export const ANTHROPIC_CONSOLE_TIMEOUT_MS = 60_000
@@ -323,7 +323,7 @@ export async function runAnthropicConsole({
   proxyPool = null,
   store = null,
   input,
-  forward = forwardApi,
+  forward = forwardPanelApi,
 }) {
   const scheduled = input?.mode === 'scheduled'
   if (scheduled) {

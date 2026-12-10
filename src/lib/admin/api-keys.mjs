@@ -1565,13 +1565,31 @@ export class ApiKeyStore {
     }
   }
 
-  _applyDeltaSyncImmediate(id, delta, { forceExhausted = false } = {}) {
+  _isQuotaOrWindowCapReached(rec) {
+    if (!rec) return false
+    if (rec.status === 'quota_exhausted') return true
+    if ((rec.quota ?? 0) > 0 && (rec.quota_used ?? 0) >= rec.quota) return true
+    if ((rec.quota_requests ?? 0) > 0 && (rec.quota_requests_used ?? 0) >= rec.quota_requests) return true
+    return RATE_WINDOWS.some(
+      (win) => (Number(rec[win.limit]) || 0) > 0 && (Number(rec[win.usage]) || 0) >= Number(rec[win.limit]),
+    )
+  }
+
+  _applyDeltaSyncImmediate(id, delta, { forceExhausted = false, nowMs = Date.now() } = {}) {
+    const effectiveNowMs = Number.isFinite(Number(nowMs))
+      ? Number(nowMs)
+      : delta?.last_used_at && Number.isFinite(Date.parse(delta.last_used_at))
+        ? Date.parse(delta.last_used_at)
+        : Date.now()
     const rec = this.repo.recordUsage(id, {
+      requests: delta.requests ?? 1,
+      quota_requests_used: delta.quota_requests_used ?? 1,
       tokens_in: delta.tokens_in,
       tokens_out: delta.tokens_out,
       cache_read_tokens: delta.cache_read_tokens,
       cache_creation_tokens: delta.cache_creation_tokens,
       cost: delta.cost,
+      nowMs: effectiveNowMs,
     })
     let finalRec = rec
     if (
@@ -1579,7 +1597,11 @@ export class ApiKeyStore {
       rec.status === 'active' &&
       (forceExhausted || ((rec.quota ?? 0) > 0 && (rec.quota_used ?? 0) >= rec.quota))
     ) {
-      finalRec = this.repo.update({ ...rec, status: 'quota_exhausted', updated_at: nowIso() })
+      finalRec = this.repo.markQuotaExhausted(id, { nowMs: effectiveNowMs }) || {
+        ...rec,
+        status: 'quota_exhausted',
+        updated_at: new Date(effectiveNowMs).toISOString(),
+      }
     }
     return finalRec
   }
@@ -1613,18 +1635,29 @@ export class ApiKeyStore {
     // Direct write-through mode (standalone SQLite without flusher/Redis)
     if (!this._isWriteBehindUsageEnabled()) {
       if (!this.repo.getById(id)) return null
-      const finalRec = this._applyDeltaSyncImmediate(id, {
-        tokens_in,
-        tokens_out,
-        cache_read_tokens,
-        cache_creation_tokens,
-        cost,
-      })
+      const finalRec = this._applyDeltaSyncImmediate(
+        id,
+        {
+          requests: 1,
+          quota_requests_used: 1,
+          tokens_in,
+          tokens_out,
+          cache_read_tokens,
+          cache_creation_tokens,
+          cost,
+        },
+        { nowMs },
+      )
       if (finalRec) {
         this._setKeySnapshot(id, finalRec)
         if (finalRec.key_hash) {
           const ck = this._cacheKey(finalRec.key_hash)
-          if (cache.apiKeys.getSync(ck).hit) {
+          if (this._isQuotaOrWindowCapReached(finalRec)) {
+            this._invalidateHash(
+              finalRec.key_hash,
+              finalRec.status === 'quota_exhausted' ? 'quota_exhausted' : 'quota_cap_hit',
+            )
+          } else if (cache.apiKeys.getSync(ck).hit) {
             cache.apiKeys.putSync(ck, finalRec)
           }
         }
@@ -1687,18 +1720,15 @@ export class ApiKeyStore {
     // so concurrent requests and sibling instances cannot overdraw.
     if (usdHit || reqHit || winHit) {
       const hadPending = this._pendingUsage.has(id)
-      const persisted = this._applyDeltaSyncImmediate(id, delta, { forceExhausted: usdHit })
+      const persisted = this._applyDeltaSyncImmediate(id, delta, { forceExhausted: usdHit, nowMs })
       const authoritative = hadPending ? nextRec : persisted || nextRec
       this._setKeySnapshot(id, authoritative)
       if (authoritative?.key_hash) {
-        const ck = this._cacheKey(authoritative.key_hash)
-        const wasCached = cache.apiKeys.getSync(ck).hit
-        if (statusFlipped) {
-          this._invalidateHash(authoritative.key_hash, 'quota_exhausted')
-        }
-        if (wasCached) {
-          cache.apiKeys.putSync(ck, authoritative)
-        }
+        // Evict L1 + L2 and broadcast cross-instance invalidation on every cap hit
+        // (`usdHit`, `reqHit`, `winHit`) without racing a synchronous `putSync` against
+        // async `invalidateHash`. Local auth reloads via `_overlayDbRecord` on next read.
+        const reason = statusFlipped ? 'quota_exhausted' : reqHit ? 'requests_quota_hit' : 'rate_window_hit'
+        this._invalidateHash(authoritative.key_hash, reason)
       }
       if (hadPending) {
         this.flushPendingUsage().catch(() => {})
@@ -1896,12 +1926,24 @@ export class ApiKeyStore {
 
   /**
    * Drain up to `batchSize` dirty API key usage deltas and persist in a single batch.
-   * Re-adds entries back to the dirty set on failure so zero usage is lost.
+   * Holds Redis inflight leases until PG/SQLite persistence commits (`claimDirtyKeyUsage` ->
+   * DB write -> `ackDirtyKeyUsage`), and reclaims/re-adds on failure so zero usage is lost.
    */
   flushPendingUsage(batchSize = DEFAULT_USAGE_FLUSH_BATCH_SIZE) {
     const run = async () => {
       const cache = getCacheRuntime()
-      const entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      const useTwoPhase = typeof cache.billing.claimDirtyKeyUsage === 'function'
+      let entries
+      let redisClaims = []
+      let localEntries = []
+      if (useTwoPhase) {
+        const claimed = await cache.billing.claimDirtyKeyUsage(batchSize)
+        entries = claimed.entries
+        redisClaims = claimed.redisClaims
+        localEntries = claimed.localEntries
+      } else {
+        entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      }
       if (!entries.length) return { flushed: 0, failed: 0 }
 
       const nowMs = Date.now()
@@ -1913,6 +1955,10 @@ export class ApiKeyStore {
             ? await this._applyUsageBatchToPg(pgPool, entries, nowIsoStr)
             : this._applyUsageBatchToSqlite(entries, nowMs, nowIsoStr)
 
+        if (useTwoPhase && redisClaims.length > 0) {
+          await cache.billing.ackDirtyKeyUsage(redisClaims).catch(() => {})
+        }
+
         for (const entry of entries) {
           this._subtractLocalPendingUsage(entry)
         }
@@ -1921,10 +1967,18 @@ export class ApiKeyStore {
           const merged = this._overlayDbRecord(row)
           this._setKeySnapshot(row.id, merged)
           if (merged?.key_hash) {
-            if (prevSnap?.status === 'active' && merged.status === 'quota_exhausted') {
-              this._invalidateHash(merged.key_hash, 'quota_exhausted')
+            const ck = this._cacheKey(merged.key_hash)
+            if (
+              (prevSnap?.status === 'active' && merged.status === 'quota_exhausted') ||
+              this._isQuotaOrWindowCapReached(merged)
+            ) {
+              await cache.apiKeys.invalidateHash(
+                ck,
+                merged.status === 'quota_exhausted' ? 'quota_exhausted' : 'quota_cap_flushed',
+              )
+            } else {
+              cache.apiKeys.putSync(ck, merged)
             }
-            cache.apiKeys.putSync(this._cacheKey(merged.key_hash), merged)
           }
         }
         if (this._isPrimaryDb()) {
@@ -1944,7 +1998,16 @@ export class ApiKeyStore {
             errMsg,
           )
         }
-        await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        if (useTwoPhase) {
+          if (redisClaims.length > 0) {
+            await cache.billing.reclaimDirtyKeyUsage(redisClaims).catch(() => {})
+          }
+          if (localEntries.length > 0) {
+            await cache.billing.readdDirtyKeyUsage(localEntries).catch(() => {})
+          }
+        } else {
+          await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        }
         return { flushed: 0, failed: entries.length, error: errMsg }
       }
     }

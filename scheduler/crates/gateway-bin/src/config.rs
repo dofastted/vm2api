@@ -1,10 +1,11 @@
 use gateway_store::{
     DEFAULT_PG_CONNECT_TIMEOUT_MS, DEFAULT_PG_POOL_MAX, DEFAULT_REDIS_COMMAND_TIMEOUT_MS,
-    DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX, DbBackend, StoreConfig,
+    DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX, DbBackend, StoreConfig, StoreError,
     resolve_db_driver_from_env, resolve_pg_connect_timeout_ms_from_env,
     resolve_pg_database_url_from_env, resolve_pg_pool_max_from_env,
     resolve_redis_command_timeout_ms_from_env, resolve_redis_connect_timeout_ms_from_env,
-    resolve_redis_key_prefix_from_env, resolve_redis_url_from_env,
+    resolve_redis_key_prefix_from_env, resolve_redis_state_url_from_env,
+    resolve_redis_url_from_env,
 };
 use scheduler_proto::NodeType;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,10 @@ use std::path::PathBuf;
 
 pub const MIN_WORKER_THREADS: usize = 1;
 pub const MAX_WORKER_THREADS: usize = 256;
+pub const DEFAULT_MAX_BODY_CEILING_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_REQUEST_MIB_MIN: u64 = 8;
+pub const MAX_REQUEST_MIB_MAX: u64 = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +191,7 @@ pub struct GatewayConfig {
     pub db_driver: DbBackend,
     pub database_url: Option<String>,
     pub redis_url: Option<String>,
+    pub redis_state_url: Option<String>,
     pub pg_pool_max: usize,
     pub pg_connect_timeout_ms: u64,
     pub redis_key_prefix: String,
@@ -201,6 +207,7 @@ pub struct GatewayConfig {
     pub rate_capacity: f64,
     pub rate_refill_per_sec: f64,
     pub rate_capacity_explicit: bool,
+    pub max_body_bytes: usize,
 }
 
 impl Default for GatewayConfig {
@@ -225,9 +232,10 @@ impl Default for GatewayConfig {
             internal_token: generate_ephemeral_token(),
             dataplane_mode: DataplaneMode::Off,
             dataplane_platforms: DataplanePlatforms::off(),
-            db_driver: DbBackend::Sqlite,
+            db_driver: DbBackend::Postgres,
             database_url: None,
             redis_url: None,
+            redis_state_url: None,
             pg_pool_max: DEFAULT_PG_POOL_MAX,
             pg_connect_timeout_ms: DEFAULT_PG_CONNECT_TIMEOUT_MS,
             redis_key_prefix: DEFAULT_REDIS_KEY_PREFIX.to_owned(),
@@ -242,12 +250,13 @@ impl Default for GatewayConfig {
             rate_capacity: 60.0,
             rate_refill_per_sec: 1.0,
             rate_capacity_explicit: false,
+            max_body_bytes: DEFAULT_MAX_BODY_CEILING_BYTES,
         }
     }
 }
 
 impl GatewayConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, StoreError> {
         let project_root = std::env::var("KIN_PROJECT_ROOT")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -325,7 +334,8 @@ impl GatewayConfig {
         }
         let database_url = resolve_pg_database_url_from_env();
         let redis_url = resolve_redis_url_from_env();
-        let db_driver = resolve_db_driver_from_env(database_url.as_deref());
+        let redis_state_url = resolve_redis_state_url_from_env();
+        let db_driver = resolve_db_driver_from_env()?;
         let pg_pool_max = resolve_pg_pool_max_from_env();
         let pg_connect_timeout_ms = resolve_pg_connect_timeout_ms_from_env();
         let redis_key_prefix = resolve_redis_key_prefix_from_env();
@@ -365,8 +375,9 @@ impl GatewayConfig {
             std::env::var("KIN_RATE_CAP").ok().as_deref(),
             std::env::var("KIN_RATE_REFILL").ok().as_deref(),
         );
+        let max_body_bytes = parse_max_body_env(std::env::var("KIN_MAX_BODY").ok().as_deref());
 
-        Self {
+        Ok(Self {
             project_root,
             data_dir,
             listen_host,
@@ -385,6 +396,7 @@ impl GatewayConfig {
             db_driver,
             database_url,
             redis_url,
+            redis_state_url,
             pg_pool_max,
             pg_connect_timeout_ms,
             redis_key_prefix,
@@ -400,7 +412,8 @@ impl GatewayConfig {
             rate_capacity,
             rate_refill_per_sec,
             rate_capacity_explicit,
-        }
+            max_body_bytes,
+        })
     }
 
     pub fn to_store_config(&self) -> StoreConfig {
@@ -410,6 +423,7 @@ impl GatewayConfig {
             db_driver: self.db_driver,
             database_url: self.database_url.clone(),
             redis_url: self.redis_url.clone(),
+            redis_state_url: self.redis_state_url.clone(),
             routing_file: self.routing_file.clone(),
             pg_pool_max: self.pg_pool_max,
             pg_connect_timeout_ms: self.pg_connect_timeout_ms,
@@ -435,6 +449,40 @@ pub fn parse_rate_limit_env(cap_raw: Option<&str>, refill_raw: Option<&str>) -> 
         .filter(|v| v.is_finite())
         .unwrap_or(1.0);
     (rate_capacity, rate_refill_per_sec, rate_capacity_explicit)
+}
+
+/// Parse `KIN_MAX_BODY` ceiling matching `src/lib/core/config.mjs:248`.
+pub fn parse_max_body_env(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_BODY_CEILING_BYTES)
+}
+
+/// Resolve inbound request body limit from `routing.failover.max_request_mib` (`8..=128` MiB,
+/// default `32` MiB), capped by the process ceiling (`KIN_MAX_BODY`, default `128` MiB),
+/// matching `src/lib/core/config.mjs:69-91` (`maxRequestBytes` / `inboundBodyLimit`).
+pub fn resolve_inbound_body_limit_bytes(
+    routing: &serde_json::Value,
+    ceiling_bytes: usize,
+) -> usize {
+    let cap = if ceiling_bytes > 0 {
+        ceiling_bytes
+    } else {
+        DEFAULT_MAX_REQUEST_BYTES
+    };
+    let panel_bytes = routing
+        .get("failover")
+        .and_then(|f| f.get("max_request_mib"))
+        .and_then(|v| v.as_f64())
+        .filter(|&mib| mib.is_finite() && mib > 0.0)
+        .map(|mib| {
+            let clamped = (mib.round() as u64).clamp(MAX_REQUEST_MIB_MIN, MAX_REQUEST_MIB_MAX);
+            (clamped as usize).saturating_mul(1024 * 1024)
+        })
+        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
+    cap.min(panel_bytes)
 }
 
 fn generate_ephemeral_token() -> String {

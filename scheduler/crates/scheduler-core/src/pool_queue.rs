@@ -40,6 +40,7 @@ pub struct ReservedSlot {
     pub effective_weight_tier: u16,
     pub sub_weight: u32,
     pub member_role: MemberRole,
+    pub is_ephemeral_probe: bool,
     pub is_probe_one: bool,
     pub stood_in: bool,
     pub preserve_machine_home: bool,

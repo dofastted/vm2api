@@ -1,18 +1,57 @@
-import test from 'node:test'
+import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { MessageChannel } from 'node:worker_threads'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openDatabase } from '../../src/lib/db/database.mjs'
+import { readAll, startPgReadPool, stopSqlitePool, usagePoolEnabled } from '../../src/lib/db/sqlite-pool.mjs'
+import {
+  DashboardCache,
+  EntityCache,
+  LiveLogCache,
+  MultiTierCacheClient,
+  getCacheRuntime,
+} from '../../src/lib/cache/index.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
 let seq = 0
+let sharedTestDb = null
+
+before(async () => {
+  if (getTestPgUrl()) {
+    sharedTestDb = await openTestDatabase({ prefix: 'ulview' })
+  }
+})
+
+after(async () => {
+  await sharedTestDb?.close()
+  sharedTestDb = null
+})
 
 function freshDb() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ulview-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'logs.db') })
+  if (!sharedTestDb) {
+    throw new Error('VM2API_TEST_PG_URL is required (SQLite runtime was removed in v2.0.0)')
+  }
+  const { db } = sharedTestDb
   db.exec(`
+    TRUNCATE TABLE
+      usage_logs,
+      request_attempts,
+      request_log_debug,
+      refusal_evidence_logs,
+      slot_identities,
+      gemini_environment_owners,
+      accounts,
+      vms,
+      api_keys,
+      users
+    RESTART IDENTITY CASCADE;
     INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
     INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
     INSERT INTO vms (id, name, vm_json) VALUES ('vm-a', 'Slot A', '{}'), ('vm-b', 'Slot B', '{}');
@@ -952,7 +991,10 @@ test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) acr
 
 test('toolContinuations hydration queries only craggemini rows with tool_continuations in SQL', async (t) => {
   const db = freshDb()
-  t.after(() => db.close())
+  const savedPrepare = db.prepare
+  t.after(() => {
+    db.prepare = savedPrepare
+  })
 
   const [claudeToolRow, gemPlainRow, gemFoldedRow] = seed(db, [
     {
@@ -1103,4 +1145,1040 @@ test('an active session that changed accounts drills down to all of its requests
     [rows[1].id, rows[0].id],
   )
   assert.equal(sessions.find((s) => s.clientSessionId)?.filterId, 'caller-1')
+})
+
+test('async helpers fall back to sync without pgPool and overview preserves Asia/Kolkata (+05:30) midnight boundaries', async () => {
+  const db = freshDb()
+  // 2026-03-10T18:32:00.000Z === 2026-03-11 00:02:00 IST (+05:30).
+  // Kolkata local midnight is 18:30:00Z; the 5-minute active window starts at 18:27:00Z (crosses midnight!).
+  const now = Date.parse('2026-03-10T18:32:00.000Z')
+  seed(db, [
+    // Yesterday same-time in IST: 2026-03-10 00:01 IST (2026-03-09T18:31Z) -> counts in yesterday
+    { created_at: '2026-03-09T18:31:00.000Z', total_cost: 3, duration_ms: 100, user_id: 'u1', api_key_id: 'k1' },
+    // Yesterday after same-time in IST: 2026-03-10 00:05 IST (2026-03-09T18:35Z) -> excluded from yesterday
+    { created_at: '2026-03-09T18:35:00.000Z', total_cost: 9, duration_ms: 900, user_id: 'u1', api_key_id: 'k1' },
+    // 2 minutes before IST midnight (23:58 IST): counts in 5m activeSessions, NOT in todayRequests
+    {
+      created_at: '2026-03-10T18:28:00.000Z',
+      total_cost: 5,
+      outbound_session_id: 'ist-pre-midnight',
+      user_id: 'u1',
+      api_key_id: 'k1',
+    },
+    // 1 minute after IST midnight (00:01:30 IST): counts in today, 5m active, and 1m rpm
+    {
+      created_at: '2026-03-10T18:31:30.000Z',
+      total_cost: 7,
+      duration_ms: 200,
+      outbound_session_id: 'ist-after-midnight',
+      user_id: 'u1',
+      api_key_id: 'k1',
+    },
+  ])
+
+  const view = new UsageLogsView(db)
+  const syncOv = view.overview({ tz: 'Asia/Kolkata', now, owner_user_id: 'u1' })
+  const asyncOv = await view.overviewAsync({ tz: 'Asia/Kolkata', now, owner_user_id: 'u1' })
+  assert.equal(syncOv.todayRequests, 1)
+  assert.equal(syncOv.todayCost, 7)
+  assert.equal(syncOv.yesterdayRequests, 1)
+  assert.equal(syncOv.yesterdayCost, 3)
+  assert.equal(syncOv.activeSessions, 2)
+  assert.equal(syncOv.rpm, 1)
+  assert.deepEqual(asyncOv, { ...syncOv, inflightCount: 0, inflight_count: 0 })
+
+  const sum = await view.summaryAsync({ owner_user_id: 'u1' })
+  assert.equal(sum.totalRequests, 4)
+  assert.equal(sum.totalCost, 24)
+  const sugg = await view.sessionSuggestionsAsync({ q: 'ist-', owner_user_id: 'u1' })
+  assert.deepEqual(sugg, ['ist-after-midnight', 'ist-pre-midnight'])
+})
+
+test('UsageLogsView native async pgPool path executes 0 sync db.prepare calls, omits COALESCE(api_key_id) and IFNULL, and writes back on bypass', async () => {
+  const poisonDb = {
+    engine: 'postgres',
+    prepare(sql) {
+      throw new Error(`sync db.prepare must not be called when pgPool is present: ${sql}`)
+    },
+  }
+  const client = new MultiTierCacheClient({ redisConfig: null, cacheConfig: { enabled: true } })
+  const cache = {
+    client,
+    dashboard: new DashboardCache(client),
+    entity: new EntityCache(client),
+    liveLogs: new LiveLogCache(client),
+  }
+
+  let dynamicModels = ['claude-sonnet-4']
+  let dynamicTodayReqs = 1
+  let throwDebugAndKeys = false
+  const executed = []
+  const liveNow = Date.now()
+  const istNow = Date.parse('2026-03-10T18:32:00.000Z') // 00:02 IST (+05:30)
+
+  const spyPool = {
+    async query(sql, params = []) {
+      const text = String(sql)
+      executed.push({ sql: text, params })
+      if (text.includes('FROM refusal_evidence_logs')) {
+        if (params[0] === 'req-archived') {
+          return {
+            rows: [
+              {
+                request_id: 'req-archived',
+                summary_json: JSON.stringify({
+                  id: 'log_arch_1',
+                  request_id: 'req-archived',
+                  created_at: '2026-03-10T18:00:00.000Z',
+                  status: 403,
+                  error_code: 'refusal_guard',
+                  final_state: 'refusal_guard',
+                  api_key_id: 'k1',
+                  model: 'claude-sonnet-4',
+                }),
+                attempts_json: JSON.stringify([
+                  {
+                    request_id: 'req-archived',
+                    attempt_no: 1,
+                    vm_id: 'vm-a',
+                    account_id: 'acc-a',
+                    started_at: '2026-03-10T17:59:59.500Z',
+                    downstream_committed: 0,
+                  },
+                ]),
+              },
+            ],
+          }
+        }
+        return { rows: [] }
+      }
+      if (text.includes('SELECT 1 AS ok FROM api_keys')) {
+        return { rows: params[0] === 'k1' && params[1] === 'u1' ? [{ ok: 1 }] : [] }
+      }
+      const trimmed = text.trim()
+      if (trimmed.startsWith('SELECT id FROM api_keys WHERE user_id = $1')) {
+        if (throwDebugAndKeys) throw new Error('transient api_keys error')
+        return { rows: [{ id: 'k1' }] }
+      }
+      if (text.includes('FROM request_log_debug')) {
+        if (throwDebugAndKeys) throw new Error('transient debug error')
+        return {
+          rows: [
+            {
+              request_id: 'req-gem-1',
+              record_json: JSON.stringify({
+                hop_meta: {
+                  tool_continuations: [
+                    { request_id: 'req-drain', ts: '2026-03-10T18:31:00.000Z', duration_ms: 12, tools: ['Read'] },
+                  ],
+                },
+              }),
+            },
+          ],
+        }
+      }
+      if (text.includes('FROM request_attempts')) {
+        if (!Array.isArray(params[0]) || !params[0].includes('req-gem-1')) return { rows: [] }
+        return {
+          rows: [
+            {
+              request_id: 'req-gem-1',
+              attempt_no: 1,
+              vm_id: 'gemini:g1',
+              account_id: 'g1',
+              started_at: '2026-03-10T18:30:59.500Z',
+              selection_reason: 'sticky',
+              downstream_committed: 1,
+            },
+          ],
+        }
+      }
+      if (text.includes('FROM users WHERE id = ANY')) return { rows: [{ id: 'u1', username: 'alice', email: 'a@x' }] }
+      if (text.includes('FROM api_keys WHERE id = ANY')) return { rows: [{ id: 'k1', name: 'alice-key' }] }
+      if (text.includes('FROM vms WHERE id = ANY')) return { rows: [{ id: 'vm-a', name: 'Slot A' }] }
+      if (text.includes('FROM accounts WHERE id = ANY')) {
+        return { rows: [{ id: 'acc-a', email: 'a@pool', name: 'A' }] }
+      }
+      if (text.includes('FROM slot_identities WHERE slot_id = ANY')) {
+        return {
+          rows: [
+            {
+              slot_id: 'gemini:g1',
+              raw_id: 'g1',
+              provider: 'gemini',
+              slot_seq: 1,
+              slot_code: 'g-01',
+              email: 'gem@example.test',
+              display_name: 'Gem 1',
+              active: 1,
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }
+      }
+      if (text.includes('WITH recent AS MATERIALIZED')) {
+        return {
+          rows: [
+            ...dynamicModels.map((m) => ({ kind: 'model', v: m })),
+            { kind: 'protocol', v: 'anthropic.messages' },
+            { kind: 'path', v: '/v1/messages' },
+            { kind: 'status', v: '200' },
+            { kind: 'vm_id', v: 'gemini:g1' },
+            ...(params.length ? [{ kind: 'final_account_id', v: 'acc-a' }] : []),
+          ],
+        }
+      }
+      if (text.includes('FROM users')) return { rows: [{ id: 'u1', username: 'alice', email: 'a@x' }] }
+      if (trimmed.startsWith('SELECT id, name, user_id FROM api_keys')) {
+        return { rows: [{ id: 'k1', name: 'alice-key', user_id: 'u1' }] }
+      }
+      if (text.includes('FROM gemini_environment_owners')) return { rows: [{ env_id: 'g1' }] }
+      if (text.includes('FROM slot_identities')) return { rows: [{ slot_id: 'gemini:g1', active: 1 }] }
+      if (text.includes('FROM vms')) return { rows: [{ id: 'vm-a' }] }
+      if (text.includes('FROM accounts')) return { rows: [{ id: 'acc-a' }] }
+      if (text.includes('FILTER (WHERE created_at >= $3)')) {
+        return {
+          rows: [
+            {
+              requests: dynamicTodayReqs,
+              errors: 0,
+              cost: dynamicTodayReqs * 2,
+              actual_cost: dynamicTodayReqs * 2,
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_read_tokens: 40,
+              cache_creation_tokens: 10,
+              cache_creation_5m_tokens: 10,
+              cache_creation_1h_tokens: 0,
+              prompt_tokens: 60,
+              avg_duration_ms: 120.4,
+              avg_ttft_ms: 25.6,
+              active_sessions: 2,
+              rpm: 1,
+            },
+          ],
+        }
+      }
+      if (text.includes('AVG(duration_ms) AS avg_duration_ms') && !text.includes('avg_ttft_ms')) {
+        return { rows: [{ requests: 3, cost: 6, avg_duration_ms: 99.6 }] }
+      }
+      if (text.includes('AS avg_ttft_ms')) {
+        return {
+          rows: [
+            {
+              requests: 2,
+              success: 2,
+              errors: 0,
+              cost: 4,
+              actual_cost: 4,
+              input_tokens: 10,
+              output_tokens: 20,
+              cache_creation_tokens: 5,
+              cache_read_tokens: 15,
+              cache_creation_5m_tokens: 5,
+              cache_creation_1h_tokens: 0,
+              prompt_tokens: 30,
+              avg_duration_ms: 80,
+              avg_ttft_ms: 15,
+            },
+          ],
+        }
+      }
+      if (text.includes('AS prompt_tokens FROM usage_logs')) {
+        return {
+          rows: [
+            {
+              id: 'log_1',
+              status: 200,
+              total_cost: 1.5,
+              actual_cost: 1.5,
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_read_tokens: 20,
+              cache_creation_tokens: 0,
+              cache_creation_5m_tokens: 0,
+              cache_creation_1h_tokens: 0,
+              prompt_tokens: 30,
+              duration_ms: 50,
+              first_token_ms: 10,
+            },
+            {
+              id: 'log_2',
+              status: 429,
+              error_code: 'quota_5h_safety',
+              total_cost: 0,
+              prompt_tokens: 0,
+            },
+          ],
+        }
+      }
+      if (text.includes('SELECT outbound_session_id AS sid') || text.includes('SELECT sid FROM')) {
+        return { rows: [{ sid: 'out-2' }, { sid: 'out-1' }] }
+      }
+      if (text.includes('ROW_NUMBER() OVER')) {
+        return {
+          rows: [
+            {
+              sid: 'sess-1',
+              last_at: '2026-03-10T18:31:00.000Z',
+              first_at: '2026-03-10T18:30:00.000Z',
+              requests: 1,
+              tokens: 50,
+              cost: 1,
+              one_off: 1,
+              client_session_id: 'sess-1',
+              outbound_ids: 'out-1',
+              user_id: 'u1',
+              api_key_id: 'k1',
+              vm_id: 'gemini:g1',
+              model: 'gemini-2.5-pro',
+              status: 200,
+              duration_ms: 80,
+              account: 'g1',
+              _total: 1,
+              _one_off_total: 1,
+            },
+          ],
+        }
+      }
+      if (text.includes('FROM usage_logs')) {
+        if (params.includes('req-archived')) return { rows: [] }
+        return {
+          rows: [
+            {
+              id: 'log_gem_1',
+              request_id: 'req-gem-1',
+              created_at: '2026-03-10T18:31:00.000Z',
+              user_id: 'u1',
+              api_key_id: 'k1',
+              vm_id: 'gemini:g1',
+              account_id: 'g1',
+              final_account_id: 'g1',
+              via: 'craggemini',
+              model: 'gemini-2.5-pro',
+              status: 200,
+              duration_ms: 1000,
+              input_tokens: 100,
+              output_tokens: 50,
+              cache_read_tokens: 250_000,
+              cache_creation_tokens: 1000,
+              cache_creation_5m_tokens: 600,
+              cache_creation_1h_tokens: 400,
+              stream: 1,
+              has_tools: 1,
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected SQL: ${text}`)
+    },
+  }
+
+  await cache.liveLogs.startRequest('req-live-1', {
+    started_at: liveNow - 500,
+    created_at: new Date(liveNow - 500).toISOString(),
+    user_id: 'u1',
+    api_key_id: 'k1',
+    vm_id: 'gemini:g1',
+    account_id: 'g1',
+    model: 'gemini-2.5-pro',
+    path: '/v1/messages',
+  })
+  // Duplicate of persisted PG row must be shadowed by PG (dedup)
+  await cache.liveLogs.startRequest('req-gem-1', {
+    started_at: liveNow - 1000,
+    created_at: new Date(liveNow - 1000).toISOString(),
+    user_id: 'u1',
+    api_key_id: 'k1',
+    vm_id: 'gemini:g1',
+    account_id: 'g1',
+    model: 'gemini-2.5-pro',
+    path: '/v1/messages',
+  })
+
+  const view = new UsageLogsView(poisonDb, { cache, pgPool: spyPool })
+
+  // 1. listBatchAsync: UNION ALL splitOr + multi-id session ANY + cursor + live merge + toolContinuations
+  const page1 = await view.listBatchAsync(
+    {
+      owner_user_id: 'u1',
+      account_id: 'g1',
+      model: 'gemini-2.5-pro',
+      q: 'messages',
+      limit: 10,
+    },
+    { now: liveNow },
+  )
+  assert.equal(page1.logs.length, 2)
+  assert.equal(page1.logs[0].requestId, 'req-live-1')
+  assert.equal(page1.logs[0].inFlight, true)
+  const gemRow = page1.logs[1]
+  assert.equal(gemRow.requestId, 'req-gem-1')
+  assert.equal(gemRow.inFlight, false)
+  assert.equal(gemRow.cacheReadInputTokens, 250_000)
+  assert.equal(gemRow.cacheCreation5mInputTokens, 600)
+  assert.equal(gemRow.cacheCreation1hInputTokens, 400)
+  assert.equal(gemRow.cacheTtlApplied, 'mixed')
+  assert.equal(gemRow.vmCode, 'g-01')
+  assert.equal(gemRow.vmEmail, 'gem@example.test')
+  assert.equal(gemRow.providerChain.length, 1)
+  assert.equal(gemRow.toolContinuations?.length, 1)
+
+  await view.listBatchAsync({
+    owner_user_id: 'u1',
+    session_id: 's1, s2',
+    cursor_created_at: '2026-03-10T18:31:00.000Z',
+    cursor_id: 'log_gem_1',
+    limit: 5,
+  })
+  assert.ok(
+    executed.some(
+      (q) =>
+        q.sql.includes('(created_at, id) < (') &&
+        q.sql.includes('outbound_session_id = ANY(') &&
+        q.sql.includes('COALESCE(error_code'),
+    ),
+  )
+
+  // Archived refusal_evidence_logs fallback stays 100% async on pgPool
+  const archived = await view.listBatchAsync({ owner_user_id: 'u1', request_id: 'req-archived' })
+  assert.equal(archived.logs.length, 1)
+  assert.equal(archived.logs[0].requestId, 'req-archived')
+  assert.equal(archived.logs[0].providerChain.length, 1)
+
+  // 2. summaryAsync (SQL-only and JS-scanned)
+  const sqlSum = await view.summaryAsync({ owner_user_id: 'u1' })
+  assert.equal(sqlSum.totalRequests, 2)
+  assert.equal(sqlSum.cacheHitRate, 0.5)
+  const scanView = new UsageLogsView(poisonDb, { mutedErrorClasses: ['auth', 'quota'], cache, pgPool: spyPool })
+  const scanSum = await scanView.summaryAsync({ owner_user_id: 'u1' })
+  assert.equal(scanSum.totalRequests, 1)
+  assert.equal(scanSum.totalCost, 1.5)
+
+  // 3. filterOptionsAsync: single narrow CTE + bypass:true SWR writeback (admin + tenant)
+  const fo1 = await view.filterOptionsAsync({ owner_user_id: 'u1' })
+  assert.deepEqual(fo1.models, ['claude-sonnet-4'])
+  dynamicModels = ['claude-haiku-4', 'claude-sonnet-4']
+  const foCached = await view.filterOptionsAsync({ owner_user_id: 'u1' })
+  assert.deepEqual(foCached.models, ['claude-sonnet-4'])
+  const foBypass = await view.filterOptionsAsync({ owner_user_id: 'u1', bypass: true })
+  assert.deepEqual(foBypass.models, ['claude-haiku-4', 'claude-sonnet-4'])
+  const foAfter = await view.filterOptionsAsync({ owner_user_id: 'u1' })
+  assert.deepEqual(foAfter.models, ['claude-haiku-4', 'claude-sonnet-4'], 'bypass:true must write back to SWR')
+  const foAdmin = await view.filterOptionsAsync({ bypass: true })
+  assert.ok(foAdmin.vms.some((v) => v.id === 'gemini:g1' && v.code === 'g-01'))
+  const cteQueries = executed.filter((q) => q.sql.includes('WITH recent AS MATERIALIZED'))
+  assert.ok(cteQueries.length >= 3)
+  for (const q of cteQueries) {
+    assert.equal(/SELECT\s+\*\s+FROM\s+usage_logs/i.test(q.sql), false, 'filterOptions CTE must select narrow columns')
+  }
+
+  // 4. sessionSuggestionsAsync (prefix & empty)
+  assert.deepEqual(await view.sessionSuggestionsAsync({ q: 'out-', owner_user_id: 'u1' }), ['out-2', 'out-1'])
+  assert.deepEqual(await view.sessionSuggestionsAsync({ owner_user_id: 'u1' }), ['out-2', 'out-1'])
+
+  // 5. activeSessionsAsync (uses pgPool including loadOwnerKeyIdsAsync)
+  const active = await view.activeSessionsAsync({ owner_user_id: 'u1', now: istNow, bypass: true })
+  assert.equal(active.total, 1)
+  assert.equal(active.sessions[0].vmCode, 'g-01')
+
+  // 6. overviewAsync: FILTER (WHERE ...), +05:30 crossing midnight, bypass:true writeback, exact midnight skips yesterday
+  const ov1 = await view.overviewAsync({ tz: 'Asia/Kolkata', owner_user_id: 'u1', now: istNow })
+  assert.equal(ov1.todayRequests, 1)
+  assert.equal(ov1.yesterdayRequests, 3)
+  assert.equal(ov1.inflightCount, 2)
+  const ovRecentQ = executed.find((q) => q.sql.includes('FILTER (WHERE created_at >= $3)'))
+  assert.equal(ovRecentQ.params[0], '2026-03-10T18:27:00.000Z') // recentStart = activeStart < todayStart
+  assert.equal(ovRecentQ.params[2], '2026-03-10T18:30:00.000Z') // Kolkata midnight (+05:30)
+  assert.equal(ovRecentQ.params[3], '2026-03-10T18:27:00.000Z')
+  assert.equal(ovRecentQ.params[4], '2026-03-10T18:31:00.000Z')
+
+  dynamicTodayReqs = 9
+  assert.equal((await view.overviewAsync({ tz: 'Asia/Kolkata', owner_user_id: 'u1', now: istNow })).todayRequests, 1)
+  assert.equal(
+    (await view.overviewAsync({ tz: 'Asia/Kolkata', owner_user_id: 'u1', now: istNow, bypass: true })).todayRequests,
+    9,
+  )
+  assert.equal((await view.overviewAsync({ tz: 'Asia/Kolkata', owner_user_id: 'u1', now: istNow })).todayRequests, 9)
+
+  const beforeMidnightCount = executed.length
+  const exactIstMidnight = Date.parse('2026-03-10T18:30:00.000Z')
+  const ovMid = await view.overviewAsync({ tz: 'Asia/Kolkata', now: exactIstMidnight, bypass: true })
+  assert.equal(ovMid.yesterdayRequests, 0)
+  assert.equal(executed.length - beforeMidnightCount, 1, 'exact local midnight must skip empty yesterday query')
+
+  // 7. Error paths on debug/api_keys queries stay fail-open without falling back to sync db.prepare
+  throwDebugAndKeys = true
+  await cache.entity.invalidateNames('api_keys')
+  const errPage = await view.listBatchAsync({ owner_user_id: 'u1', limit: 5 }, { now: liveNow })
+  assert.equal(
+    errPage.logs.some((r) => r.requestId === 'req-gem-1'),
+    true,
+  )
+
+  // Global SQL invariants across every native PG query issued
+  for (const q of executed) {
+    assert.doesNotMatch(q.sql, /COALESCE\s*\(\s*api_key_id/i, `COALESCE(api_key_id) breaks idx_reqlog_key: ${q.sql}`)
+    assert.doesNotMatch(q.sql, /\bIFNULL\s*\(/i, `SQLite IFNULL is invalid in PG18: ${q.sql}`)
+  }
+})
+
+test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /api/panel/usage-logs* performs 0 sync/worker hops', {
+  skip: !getTestPgUrl(),
+}, async (t) => {
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ulview-pg-'))
+  const testDb = await openTestDatabase({ prefix: 'ulview_p5_global', global: true })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(tmpProj, { recursive: true, force: true })
+  })
+
+  // Start pg-read-worker pool explicitly so we prove all 6 /api/panel/usage-logs* GET routes bypass it.
+  openDatabase({ pooled: true })
+  assert.equal(usagePoolEnabled(), true)
+
+  const { db, pgPool: pool } = testDb
+  assert.ok(pool)
+
+  const now = Date.parse('2026-03-10T18:32:00.000Z') // 00:02 IST (+05:30)
+  await pool.query(`
+      INSERT INTO users (id, email, username, password_hash) VALUES
+        ('u1', 'a@x', 'alice', 'x'),
+        ('u2', 'b@x', 'bob', 'x');
+      INSERT INTO api_keys (id, name, key, user_id, deleted_at) VALUES
+        ('k1', 'alice-key', 'sk-p5-1', 'u1', NULL),
+        ('k1-del', 'alice-old', 'sk-p5-old', 'u1', '2026-01-02T00:00:00.000Z'),
+        ('k2', 'bob-key', 'sk-p5-2', 'u2', NULL);
+      INSERT INTO vms (id, name, vm_json, owner_user_id) VALUES
+        ('vm-a', 'Slot A', '{}', 'u1'),
+        ('vm-b', 'Slot B', '{}', 'u2');
+      INSERT INTO accounts (id, vm_id, email, name) VALUES
+        ('acc-a', 'vm-a', 'a@pool', 'A'),
+        ('acc-b', 'vm-b', NULL, 'Bee');
+      INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES
+        ('vm-a', 'vm-a', 'anthropic', 1, 'vm-a-01', 'a@pool', 'Prod A', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+        ('gemini:gem-1', 'gem-1', 'gemini', 1, 'g-01', 'gem@x', 'Gem 1', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ('gem-1', 'u1', '2026-01-01T00:00:00Z');
+    `)
+
+  const seedRows = [
+    [
+      'l1',
+      'r1',
+      '2026-03-09T18:31:00.000Z',
+      'u1',
+      'k1',
+      'vm-a',
+      'acc-a',
+      'acc-a',
+      'claude-sonnet-4',
+      'claude-sonnet-4',
+      200,
+      120,
+      20,
+      10,
+      5,
+      40,
+      10,
+      10,
+      0,
+      2.5,
+      'out-yest',
+      'cs-yest',
+      'crag',
+      null,
+      1,
+    ],
+    [
+      'l2',
+      'r2',
+      '2026-03-09T18:40:00.000Z',
+      'u1',
+      'k1',
+      'vm-a',
+      'acc-a',
+      'acc-a',
+      'claude-sonnet-4',
+      'claude-sonnet-4',
+      200,
+      200,
+      30,
+      10,
+      5,
+      0,
+      0,
+      0,
+      0,
+      9.0,
+      'out-yest2',
+      'cs-yest2',
+      'crag',
+      null,
+      0,
+    ],
+    [
+      'l3',
+      'r3',
+      '2026-03-10T18:28:00.000Z',
+      null,
+      'k1',
+      'gemini:gem-1',
+      'gem-1',
+      'gem-1',
+      'gemini-2.5-pro',
+      'gemini-2.5-pro',
+      200,
+      500,
+      50,
+      20,
+      10,
+      100,
+      0,
+      0,
+      0,
+      3.0,
+      'out-pre',
+      'cs-pre',
+      'craggemini',
+      null,
+      1,
+    ],
+    [
+      'l4',
+      'r4',
+      '2026-03-10T18:31:30.000Z',
+      'u1',
+      'k1',
+      'vm-a',
+      'acc-b',
+      'acc-a',
+      'claude-opus-4',
+      'opus-alias',
+      504,
+      800,
+      null,
+      5,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1.25,
+      'out-live-1',
+      'cs-live',
+      'crag',
+      'upstream_timeout',
+      0,
+    ],
+    [
+      'l5',
+      'r5',
+      '2026-03-10T18:31:40.000Z',
+      null,
+      null,
+      null,
+      null,
+      null,
+      'claude-sonnet-4',
+      'claude-sonnet-4',
+      401,
+      5,
+      null,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      null,
+      'crag',
+      'invalid_api_key',
+      0,
+    ],
+    [
+      'l6',
+      'r6',
+      '2026-03-10T18:31:50.000Z',
+      'u2',
+      'k2',
+      'vm-b',
+      'acc-b',
+      'acc-b',
+      'claude-haiku-4',
+      'claude-haiku-4',
+      200,
+      60,
+      10,
+      8,
+      4,
+      0,
+      0,
+      0,
+      0,
+      4.0,
+      'out-bob',
+      'cs-bob',
+      'crag',
+      null,
+      0,
+    ],
+  ]
+  for (const r of seedRows) {
+    await pool.query(
+      `INSERT INTO usage_logs (
+          id, request_id, created_at, user_id, api_key_id, vm_id, account_id, final_account_id,
+          model, requested_model, status, duration_ms, first_token_ms, input_tokens, output_tokens,
+          cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
+          total_cost, actual_cost, outbound_session_id, session_id, via, error_code, has_tools,
+          method, path, protocol, log_mode
+        ) VALUES (
+          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20,$21,$22,$23,$24,$25,
+          'POST','/v1/messages','anthropic.messages','normal'
+        )`,
+      r,
+    )
+  }
+  await pool.query(
+    `INSERT INTO request_attempts (request_id, attempt_no, vm_id, account_id, started_at, selection_reason, downstream_committed)
+       VALUES ('r3', 1, 'gemini:gem-1', 'gem-1', '2026-03-10T18:27:59.700Z', 'sticky', 1)`,
+  )
+  await pool.query(
+    `INSERT INTO request_log_debug (request_id, ts, record_json)
+       VALUES ('r3', '2026-03-10T18:28:00.000Z', $1)`,
+    [
+      JSON.stringify({
+        hop_meta: {
+          tool_continuations: [
+            { request_id: 'r3-sub', ts: '2026-03-10T18:28:00.000Z', duration_ms: 9, tools: ['Grep'] },
+          ],
+        },
+      }),
+    ],
+  )
+  await pool.query(
+    `INSERT INTO refusal_evidence_logs (request_id, summary_json, attempts_json, created_at, updated_at)
+       VALUES ('r-arch', $1, $2, '2026-03-10T18:00:00.000Z', '2026-03-10T18:00:00.000Z')`,
+    [
+      JSON.stringify({
+        id: 'l_arch',
+        request_id: 'r-arch',
+        created_at: '2026-03-10T18:00:00.000Z',
+        api_key_id: 'k1',
+        status: 403,
+        error_code: 'refusal_guard',
+        final_state: 'refusal_guard',
+        model: 'claude-sonnet-4',
+      }),
+      JSON.stringify([
+        {
+          request_id: 'r-arch',
+          attempt_no: 1,
+          vm_id: 'vm-a',
+          account_id: 'acc-a',
+          started_at: '2026-03-10T17:59:59.500Z',
+          downstream_committed: 0,
+        },
+      ]),
+    ],
+  )
+
+  const cacheRt = getCacheRuntime()
+  await cacheRt.dashboard.invalidateAll()
+  const view = new UsageLogsView(db)
+  const stripLiveFlags = (res) => ({
+    ...res,
+    logs: res.logs.map(({ in_flight: _a, inFlight: _b, ...rest }) => rest),
+  })
+
+  // Sync vs async parity across all filter dimensions
+  for (const filters of [
+    { limit: 10 },
+    { owner_user_id: 'u1', limit: 2 },
+    { account_id: 'acc-a', limit: 10 },
+    { model: 'opus-alias', limit: 10 },
+    { session_id: 'out-pre, out-live-1', owner_user_id: 'u1', limit: 10 },
+    { error_class: 'timeout', owner_user_id: 'u1', limit: 10 },
+    { q: 'upstream_timeout', limit: 10 },
+    { request_id: 'r-arch', owner_user_id: 'u1' },
+    { request_id: 'r-arch', owner_user_id: 'u2' },
+  ]) {
+    const syncRes = view.listBatch(filters)
+    const asyncRes = await view.listBatchAsync(filters, { now })
+    assert.deepEqual(stripLiveFlags(asyncRes), syncRes, `listBatch parity mismatch for ${JSON.stringify(filters)}`)
+  }
+  // Keyset page 2 parity
+  const p1 = await view.listBatchAsync({ owner_user_id: 'u1', limit: 2 }, { now })
+  assert.equal(p1.hasMore, true)
+  const p2Sync = view.listBatch({
+    owner_user_id: 'u1',
+    limit: 2,
+    cursor_created_at: p1.nextCursor.createdAt,
+    cursor_id: p1.nextCursor.id,
+  })
+  const p2Async = await view.listBatchAsync(
+    {
+      owner_user_id: 'u1',
+      limit: 2,
+      cursor_created_at: p1.nextCursor.createdAt,
+      cursor_id: p1.nextCursor.id,
+    },
+    { now },
+  )
+  assert.deepEqual(stripLiveFlags(p2Async), p2Sync)
+
+  // Summary parity (SQL-only + JS-scanned)
+  assert.deepEqual(await view.summaryAsync({}), view.summary({}))
+  assert.deepEqual(await view.summaryAsync({ owner_user_id: 'u1' }), view.summary({ owner_user_id: 'u1' }))
+  const jsView = new UsageLogsView(db, { mutedErrorClasses: ['auth', 'timeout'] })
+  assert.deepEqual(await jsView.summaryAsync({ owner_user_id: 'u1' }), jsView.summary({ owner_user_id: 'u1' }))
+
+  // filterOptions parity (admin + tenant)
+  assert.deepEqual(await view.filterOptionsAsync({ bypass: true }), view.filterOptions({}))
+  assert.deepEqual(
+    await view.filterOptionsAsync({ owner_user_id: 'u1', bypass: true }),
+    view.filterOptions({ owner_user_id: 'u1' }),
+  )
+
+  // sessionSuggestions parity (prefix + empty, admin + tenant)
+  assert.deepEqual(await view.sessionSuggestionsAsync({ q: 'out-' }), view.sessionSuggestions({ q: 'out-' }))
+  assert.deepEqual(
+    await view.sessionSuggestionsAsync({ q: 'out-', owner_user_id: 'u1' }),
+    view.sessionSuggestions({ q: 'out-', owner_user_id: 'u1' }),
+  )
+  assert.deepEqual(
+    await view.sessionSuggestionsAsync({ owner_user_id: 'u1' }),
+    view.sessionSuggestions({ owner_user_id: 'u1' }),
+  )
+
+  // overview parity (UTC + Asia/Kolkata +05:30 crossing midnight + exact midnight)
+  for (const [tz, ts, owner] of [
+    ['UTC', now, null],
+    ['Asia/Kolkata', now, 'u1'],
+    ['Asia/Kolkata', Date.parse('2026-03-10T18:30:00.000Z'), null],
+  ]) {
+    const syncOv = view.overview({ tz, now: ts, owner_user_id: owner })
+    const asyncOv = await view.overviewAsync({ tz, now: ts, owner_user_id: owner, bypass: true })
+    assert.deepEqual(asyncOv, { ...syncOv, inflightCount: 0, inflight_count: 0 })
+  }
+
+  // activeSessions parity
+  const syncAct = view.activeSessions({ minutes: 5, limit: 50, owner_user_id: 'u1', now })
+  const asyncAct = await view.activeSessionsAsync({ minutes: 5, limit: 50, owner_user_id: 'u1', now, bypass: true })
+  assert.equal(asyncAct.total, syncAct.total)
+  assert.equal(asyncAct.oneOffTotal, syncAct.oneOffTotal)
+  assert.deepEqual(
+    asyncAct.sessions.map((s) => [s.sessionId, s.oneOff, s.vmCode]),
+    syncAct.sessions.map((s) => [s.sessionId, s.oneOff, s.vmCode]),
+  )
+
+  // End-to-end panel-routes /api/panel/usage-logs* GET handlers: 0 sync db.prepare calls, native pgPool active
+  const reqLog = new RequestLogStore({ dataDir: tmpProj, db, mode: 'normal', cache: cacheRt })
+  const keyStore = new ApiKeyStore({ db, dataDir: tmpProj })
+  const panelHandler = createPanelHandler({
+    cfg: { paths: { project: tmpProj }, limits: { max_body_bytes: 65536 }, api_key: 'master' },
+    routingConfig: {},
+    json(res, status, payload) {
+      res.status = status
+      res.body = payload
+      return true
+    },
+    readBody: async (r) => r._body || {},
+    requireAuth: () => {
+      throw new Error('sync requireAuth forbidden')
+    },
+    requireAuthAsync: async (req) => {
+      req.panelUser = 'alice'
+      req.panelRole = 'user'
+      req.panelUserId = 'u1'
+      return true
+    },
+    requestLog: reqLog,
+    apiKeyStore: keyStore,
+    panelUsers: { getByUsername: () => ({ id: 'u1', username: 'alice', role: 'user' }) },
+  })
+
+  await cacheRt.dashboard.invalidateAll()
+  const origPrepare = db.prepare.bind(db)
+  let syncPrepareCalls = 0
+  db.prepare = (sql) => {
+    syncPrepareCalls += 1
+    throw new Error(`Unexpected sync db.prepare during PG GET route: ${sql}`)
+  }
+  const origQuery = pool.query.bind(pool)
+  const queriedSqls = []
+  pool.query = (...args) => {
+    queriedSqls.push(String(args[0] || ''))
+    return origQuery(...args)
+  }
+  const makeRes = () => ({
+    status: null,
+    body: null,
+    headers: {},
+    setHeader(k, v) {
+      this.headers[k.toLowerCase()] = v
+    },
+    getHeader(k) {
+      return this.headers[k.toLowerCase()]
+    },
+    writeHead(code, hdrs = {}) {
+      this.status = code
+      for (const [k, v] of Object.entries(hdrs)) this.headers[k.toLowerCase()] = v
+    },
+    end() {},
+  })
+  const get = async (url, headers = {}) => {
+    const res = makeRes()
+    await panelHandler({ method: 'GET', url, headers }, res, new URL(`http://x${url}`))
+    return res
+  }
+  try {
+    const rList = await get('/api/panel/usage-logs?limit=10')
+    assert.equal(rList.status, 200)
+    assert.equal(rList.body.data.logs.length, 4)
+    assert.equal(
+      queriedSqls.some((s) => s.includes('SELECT * FROM usage_logs')),
+      true,
+      '/usage-logs must query usage_logs on native pgPool, not pg-read-worker',
+    )
+
+    queriedSqls.length = 0
+    const rSum = await get('/api/panel/usage-logs/summary')
+    assert.equal(rSum.status, 200)
+    assert.equal(rSum.body.data.totalRequests, 4)
+    assert.equal(
+      queriedSqls.some((s) => s.includes('AS avg_ttft_ms') && s.includes('FROM usage_logs')),
+      true,
+      '/usage-logs/summary must query usage_logs on native pgPool, not pg-read-worker',
+    )
+    const rSum304 = await get('/api/panel/usage-logs/summary', { 'if-none-match': rSum.headers.etag })
+    assert.equal(rSum304.status, 304)
+
+    queriedSqls.length = 0
+    const rFo = await get('/api/panel/usage-logs/filter-options')
+    assert.equal(rFo.status, 200)
+    assert.ok(rFo.body.data.models.includes('claude-opus-4'))
+    assert.equal(
+      queriedSqls.some((s) => s.includes('WITH recent AS MATERIALIZED')),
+      true,
+      '/usage-logs/filter-options must run narrow CTE on native pgPool, not pg-read-worker',
+    )
+    const rFo304 = await get('/api/panel/usage-logs/filter-options', { 'if-none-match': rFo.headers.etag })
+    assert.equal(rFo304.status, 304)
+
+    queriedSqls.length = 0
+    const rSugg = await get('/api/panel/usage-logs/session-suggestions?q=out-')
+    assert.equal(rSugg.status, 200)
+    assert.equal(rSugg.body.data.includes('out-bob'), false)
+    assert.equal(
+      queriedSqls.some((s) => s.includes('SELECT outbound_session_id AS sid')),
+      true,
+      '/usage-logs/session-suggestions must query native pgPool, not pg-read-worker',
+    )
+
+    queriedSqls.length = 0
+    const rAct = await get('/api/panel/usage-logs/active-sessions?minutes=5&limit=50')
+    assert.equal(rAct.status, 200)
+    assert.equal(
+      queriedSqls.some((s) => s.includes('ROW_NUMBER() OVER')),
+      true,
+      '/usage-logs/active-sessions must query native pgPool, not pg-read-worker',
+    )
+    const rAct304 = await get('/api/panel/usage-logs/active-sessions?minutes=5&limit=50', {
+      'if-none-match': rAct.headers.etag,
+    })
+    assert.equal(rAct304.status, 304)
+
+    queriedSqls.length = 0
+    const rOv = await get('/api/panel/usage-logs/overview?tz=Asia/Kolkata')
+    assert.equal(rOv.status, 200)
+    assert.equal(
+      queriedSqls.some((s) => s.includes('FILTER (WHERE created_at >= $3)')),
+      true,
+      '/usage-logs/overview must query native pgPool with FILTER, not pg-read-worker',
+    )
+    const rOv304 = await get('/api/panel/usage-logs/overview?tz=Asia/Kolkata', { 'if-none-match': rOv.headers.etag })
+    assert.equal(rOv304.status, 304)
+
+    // ?refresh=1 bypass reloads fresh DB row AND writes it back to SWR cache
+    await origQuery(
+      `INSERT INTO usage_logs (
+        id, request_id, created_at, user_id, api_key_id, model, status, method, path, protocol, log_mode
+      ) VALUES ('l7', 'r7', '2026-03-10T18:31:55.000Z', 'u1', 'k1', 'claude-fresh-model', 200, 'POST', '/v1/messages', 'anthropic.messages', 'normal')`,
+    )
+    const rFoStale = await get('/api/panel/usage-logs/filter-options')
+    assert.equal(rFoStale.body.data.models.includes('claude-fresh-model'), false)
+    const rFoRef = await get('/api/panel/usage-logs/filter-options?refresh=1')
+    assert.equal(rFoRef.status, 200)
+    assert.equal(rFoRef.body.data.models.includes('claude-fresh-model'), true)
+    const rFoAfterRef = await get('/api/panel/usage-logs/filter-options')
+    assert.equal(
+      rFoAfterRef.body.data.models.includes('claude-fresh-model'),
+      true,
+      '?refresh=1 must write refreshed value back into SWR cache',
+    )
+
+    assert.equal(syncPrepareCalls, 0)
+  } finally {
+    db.prepare = origPrepare
+    pool.query = origQuery
+  }
+})
+
+test('sqlite-pool evicts failed reader workers, respawns live replacements, and restarts when pgSyncDb changes', async () => {
+  const prevWorkers = process.env.VM2API_PG_READ_WORKERS
+  process.env.VM2API_PG_READ_WORKERS = '1'
+  const ports = []
+  function makeMockPgSyncDb(tag, { failFirstChannel = false } = {}) {
+    let calls = 0
+    return {
+      get channelCount() {
+        return calls
+      },
+      createChannel() {
+        calls += 1
+        if (failFirstChannel && calls === 1) {
+          return null
+        }
+        const { port1, port2 } = new MessageChannel()
+        ports.push(port1)
+        port1.on('message', (req) => {
+          if (req?.sab && typeof req.id === 'number') {
+            port1.postMessage({ id: req.id, ok: true, result: [{ tag }] })
+            const i32 = new Int32Array(req.sab)
+            Atomics.add(i32, 0, 1)
+            Atomics.notify(i32, 0)
+          }
+        })
+        port1.unref()
+        return port2
+      },
+    }
+  }
+
+  try {
+    const flakyDb = makeMockPgSyncDb('recovered-db', { failFirstChannel: true })
+    await assert.rejects(() => startPgReadPool(flakyDb, null), /requires an attached MessagePort/)
+    assert.equal(usagePoolEnabled(), true, 'usagePoolEnabled must stay true so next read triggers respawn')
+    const recoveredRows = await readAll('SELECT 1')
+    assert.deepEqual(recoveredRows, [{ tag: 'recovered-db' }])
+    assert.equal(flakyDb.channelCount, 2)
+
+    const db2 = makeMockPgSyncDb('db2')
+    await startPgReadPool(db2, null)
+    assert.equal(db2.channelCount, 1, 'startPgReadPool must restart readers when pgSyncDb instance changes')
+    const rows2 = await readAll('SELECT 1')
+    assert.deepEqual(rows2, [{ tag: 'db2' }])
+  } finally {
+    stopSqlitePool()
+    for (const p of ports) {
+      try {
+        p.close()
+      } catch {}
+    }
+    if (prevWorkers === undefined) delete process.env.VM2API_PG_READ_WORKERS
+    else process.env.VM2API_PG_READ_WORKERS = prevWorkers
+  }
 })

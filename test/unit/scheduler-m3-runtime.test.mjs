@@ -28,6 +28,7 @@ import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { createDailySessionGate } from '../../src/lib/pool/daily-session-gate.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { DEFAULT_TIMEOUTS } from '../../src/lib/transport/scheduler-client.mjs'
 import {
   PLATFORM_OWNER_SENTINEL,
   SchedulerApiError,
@@ -2769,7 +2770,9 @@ test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors rout
       pool: { strategy: 'balanced', unbound_idle_first_window_seconds: 0 },
       gemini: {
         pool: { strategy: 'balanced', queue_timeout_ms: 25_000, max_queue: 32 },
-        sticky: { enabled: true, ttl_seconds: 1800 },
+        // Since #3729 the virtual Gemini pool follows the global sticky settings unless routing.gemini.sticky
+        // sets a field, so machine stickiness is switched off explicitly here (it used to be hard-coded off).
+        sticky: { enabled: true, ttl_seconds: 1800, machine_enabled: false },
       },
     }),
     apiKeyStore: makeApiKeyStore(fx.db),
@@ -3001,4 +3004,213 @@ test('M3 runtime: sticky_reset_watermarks survive cold restart bootstrap and tel
   assert.equal(rollbackRes.updated, 1, 'rollback to pre-commit daily_sessions_used=0 must push instead of skipping')
 
   await diffRt.shutdown({ drain: false, stopProcess: false })
+})
+
+test('M3 runtime: unavailable Google credentials never get scheduled and sticky session disconnects when Gemini node turns unschedulable', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-gem-unavail-sticky-')
+  const fx = await makeFixtureState(tmp)
+  const geminiEnvs = [
+    {
+      id: 'gem-live-a',
+      name: 'gem-live-a',
+      auth_state: 'authorized',
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 9,
+      weight: 10,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-live-b',
+      name: 'gem-live-b',
+      auth_state: 'authorized',
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 8,
+      weight: 10,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-dead-disabled',
+      name: 'gem-dead-disabled',
+      auth_state: 'disabled',
+      disabled: true,
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 10,
+      weight: 100,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
+      id: 'gem-dead-reauth',
+      name: 'gem-dead-reauth',
+      auth_state: 'authorized',
+      account: { state: 'reauth_required' },
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 10,
+      weight: 100,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+  ]
+
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => ({}),
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-sticky.sock'),
+      tokenPath: path.join(tmp, 'gem-sticky.token'),
+      capFile: path.join(tmp, 'gem-sticky.cap.json'),
+      autoRestart: false,
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 1. Higher-tier disabled & reauth_required Google credentials MUST NOT be scheduled; picks tier-9 gem-live-a.
+  const sessionId = '550e8400-e29b-41d4-a716-446655440777'
+  const acq1 = await runtime.acquireNode({
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    protocol: 'google',
+    sessionId,
+    sessionAffinityFirst: false,
+  })
+  assert.equal(acq1.selected_node.node_key, 'gemini_env:gem-live-a')
+  await runtime.commitLease(acq1.lease_id)
+  await runtime.releaseLease(acq1.lease_id, 'ok')
+
+  // 2. gem-live-a transitions to reauth_required -> telemetry pushes schedulable=false -> sticky disconnects immediately.
+  geminiEnvs[0].account = { state: 'reauth_required' }
+  runtime.invalidateGeminiEnvsCache()
+  await runtime.pushTelemetryNow()
+
+  const sticksAfterOff = await runtime.client.querySticky({ node_key: 'gemini_env:gem-live-a' })
+  assert.equal(sticksAfterOff.total, 0, 'sticky session must disconnect once gem-live-a turns unschedulable')
+
+  // 3. Next turn with sessionAffinityFirst=false rebinds cleanly to gem-live-b.
+  const acq2 = await runtime.acquireNode({
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    protocol: 'google',
+    sessionId,
+    sessionAffinityFirst: false,
+  })
+  assert.equal(acq2.selected_node.node_key, 'gemini_env:gem-live-b')
+  await runtime.commitLease(acq2.lease_id)
+  await runtime.releaseLease(acq2.lease_id, 'ok')
+
+  const sticksOnB = await runtime.client.querySticky({ session_id: sessionId })
+  assert.equal(sticksOnB.total, 1)
+  assert.equal(sticksOnB.bindings[0].node_key, 'gemini_env:gem-live-b')
+})
+
+test('M3 runtime: empty __virtual_gemini__ returns retryable 503 and auto-reconciles when gemini envs recover', async (t) => {
+  assert.ok(DEFAULT_TIMEOUTS.bootstrap >= 10_000, 'standby/cold bootstrap timeout must tolerate PG + snapshot load')
+  assert.ok(DEFAULT_TIMEOUTS.syncConfig >= 3_000, 'syncConfig timeout must tolerate burst config pushes')
+
+  const tmp = makeTempDir('vm2api-m3-gem-empty-recover-')
+  const fx = await openTestDatabase({ prefix: 'm3_gem_empty_recover' })
+  const geminiEnvs = []
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    getVms: () => [],
+    getRoutingConfig: () => ({ gemini: { pool: { strategy: 'balanced', queue_wait_ms: 250 } } }),
+    geminiScheduler: { listEnvironments: () => geminiEnvs },
+    telemetryIntervalMs: 0,
+    auxCacheTtlMs: 30_000,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'gem-empty-recover.sock'),
+      tokenPath: path.join(tmp, 'gem-empty-recover.token'),
+      capFile: path.join(tmp, 'gem-empty-recover.cap.json'),
+      autoRestart: false,
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+
+  // 1. Before vm2api-gemini finishes booting, __virtual_gemini__ has 0 members -> retryable 503 (NOT 403).
+  await assert.rejects(
+    () =>
+      runtime.acquireNode({
+        requestId: 'gem-empty-1',
+        originPoolId: VIRTUAL_POOL_IDS.gemini,
+        apiKeyKind: 'master',
+        model: 'gemini-2.5-pro',
+        modelFamily: 'gemini',
+        protocol: 'google',
+        sessionId: 'sess-gem-empty-1',
+      }),
+    (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
+  )
+
+  // 2. Gemini envs appear without manual cache invalidation or manual syncConfigNow:
+  //    #loadGeminiEnvs must not pin empty [] and pushTelemetryNow must detect membership drift and sync.
+  geminiEnvs.push({
+    id: 'gem-recovered',
+    enabled: true,
+    healthy: true,
+    schedulable: true,
+    proxy_ready: true,
+    license_ok: true,
+    schedule_level: 5,
+    max_concurrency: 2,
+    models: ['gemini-2.5-pro'],
+  })
+  await runtime.pushTelemetryNow()
+
+  const lease = await runtime.acquireNode({
+    requestId: 'gem-recovered-1',
+    originPoolId: VIRTUAL_POOL_IDS.gemini,
+    apiKeyKind: 'master',
+    model: 'gemini-2.5-pro',
+    modelFamily: 'gemini',
+    protocol: 'google',
+    sessionId: 'sess-gem-recovered-1',
+  })
+  assert.equal(lease.selected_node.node_key, 'gemini_env:gem-recovered')
+  await runtime.releaseLease(lease.lease_id, 'ok')
 })

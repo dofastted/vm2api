@@ -7,9 +7,21 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    AnthropicQuotaPolicy, BackendNodeConfig, LeaseId, NodeQuotaOverride, NodeType,
+    AnthropicQuotaPolicy, BackendNodeConfig, DailySessionCreationDto, LeaseId, NodeQuotaOverride,
+    NodeType,
 };
 use std::collections::{HashMap, HashSet};
+
+/// Cross-day retention window for committed session continuations (7 days, matching Node SSOT).
+pub const DAILY_HISTORY_RETENTION_MS: u64 = 7 * 86_400_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionContinuationEntry {
+    platform: CompactString,
+    account_key: CompactString,
+    vm_id: CompactString,
+    created_at_ms: u64,
+}
 
 #[derive(Debug, Default)]
 struct AccountDailyState {
@@ -17,14 +29,19 @@ struct AccountDailyState {
     telemetry_baseline: u32,
     committed_sessions: HashSet<CompactString>,
     pending_leases: HashMap<LeaseId, CompactString>,
+    /// Multi-day committed session history (`session_id -> latest created_at_ms`), pruned to 7 days.
+    committed_history: HashMap<CompactString, u64>,
 }
 
 impl AccountDailyState {
-    fn ensure_day(&mut self, bucket: u64) {
+    fn ensure_day(&mut self, bucket: u64, now_ms: u64) {
         if self.day_bucket != bucket {
             self.day_bucket = bucket;
             self.telemetry_baseline = 0;
             self.committed_sessions.clear();
+            let cutoff = now_ms.saturating_sub(DAILY_HISTORY_RETENTION_MS);
+            self.committed_history
+                .retain(|_, &mut created_at| created_at >= cutoff);
             // Keep live in-flight pending leases across midnight rollover.
         }
     }
@@ -49,12 +66,24 @@ impl AccountDailyState {
                 .values()
                 .any(|sid| sid.as_str() == session_id)
     }
+
+    fn is_session_continuing(&self, session_id: &str, now_ms: u64) -> bool {
+        if self.committed_sessions.contains(session_id) {
+            return true;
+        }
+        let cutoff = now_ms.saturating_sub(DAILY_HISTORY_RETENTION_MS);
+        self.committed_history
+            .get(session_id)
+            .is_some_and(|&ts| ts >= cutoff)
+    }
 }
 
 /// Thread-safe per-account atomic daily session ledger.
 #[derive(Debug, Default)]
 pub struct DailySessionLedger {
     accounts: DashMap<CompactString, Mutex<AccountDailyState>>,
+    /// Reverse index (`session_id -> Vec<SessionContinuationEntry>`) for O(1) `continuing_node_keys` lookup.
+    session_index: DashMap<CompactString, Vec<SessionContinuationEntry>>,
 }
 
 impl DailySessionLedger {
@@ -109,7 +138,7 @@ impl DailySessionLedger {
             .entry(account_key.clone())
             .or_insert_with(|| Mutex::new(AccountDailyState::default()));
         let mut st = entry.lock();
-        st.ensure_day(bucket);
+        st.ensure_day(bucket, now_ms);
         st.telemetry_baseline = used;
     }
 
@@ -125,7 +154,7 @@ impl DailySessionLedger {
             return node_telemetry_used;
         };
         let mut st = entry.lock();
-        st.ensure_day(bucket);
+        st.ensure_day(bucket, now_ms);
         st.effective_used().max(node_telemetry_used)
     }
 
@@ -146,9 +175,9 @@ impl DailySessionLedger {
         let bucket = day_bucket_id(now_ms, reset_tz);
         if let Some(entry) = self.accounts.get(account_key) {
             let mut st = entry.lock();
-            st.ensure_day(bucket);
+            st.ensure_day(bucket, now_ms);
             if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-                if st.is_session_known(sid) {
+                if st.is_session_known(sid) || st.is_session_continuing(sid, now_ms) {
                     return true;
                 }
             }
@@ -178,8 +207,8 @@ impl DailySessionLedger {
             .entry(account_key.clone())
             .or_insert_with(|| Mutex::new(AccountDailyState::default()));
         let mut st = entry.lock();
-        st.ensure_day(bucket);
-        if st.is_session_known(session_id) {
+        st.ensure_day(bucket, now_ms);
+        if st.is_session_known(session_id) || st.is_session_continuing(session_id, now_ms) {
             return true;
         }
         if st.effective_used().max(node_telemetry_used) >= limit {
@@ -198,18 +227,190 @@ impl DailySessionLedger {
         reset_tz: &str,
         now_ms: u64,
     ) {
+        let _ = self.commit_with_record(
+            "anthropic",
+            account_key,
+            "",
+            lease_id,
+            session_id,
+            reset_tz,
+            now_ms,
+        );
+    }
+
+    /// Commit a daily session lease and return a `DailySessionCreationDto` when this
+    /// `(account_key, day_key, session_id)` was newly committed so callers can persist it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_record(
+        &self,
+        platform: &str,
+        account_key: &CompactString,
+        vm_id: &str,
+        lease_id: &LeaseId,
+        session_id: &CompactString,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> Option<DailySessionCreationDto> {
         if session_id.is_empty() {
-            return;
+            return None;
         }
         let bucket = day_bucket_id(now_ms, reset_tz);
-        let entry = self
-            .accounts
-            .entry(account_key.clone())
-            .or_insert_with(|| Mutex::new(AccountDailyState::default()));
-        let mut st = entry.lock();
-        st.ensure_day(bucket);
-        st.pending_leases.remove(lease_id);
-        st.committed_sessions.insert(session_id.clone());
+        let is_new_today = {
+            let entry = self
+                .accounts
+                .entry(account_key.clone())
+                .or_insert_with(|| Mutex::new(AccountDailyState::default()));
+            let mut st = entry.lock();
+            st.ensure_day(bucket, now_ms);
+            st.pending_leases.remove(lease_id);
+            let inserted = st.committed_sessions.insert(session_id.clone());
+            st.committed_history
+                .entry(session_id.clone())
+                .and_modify(|ts| *ts = (*ts).max(now_ms))
+                .or_insert(now_ms);
+            inserted
+        };
+        self.record_session_index_entry(
+            session_id,
+            SessionContinuationEntry {
+                platform: CompactString::from(platform),
+                account_key: account_key.clone(),
+                vm_id: CompactString::from(vm_id),
+                created_at_ms: now_ms,
+            },
+        );
+        if !is_new_today {
+            return None;
+        }
+        Some(DailySessionCreationDto {
+            platform: CompactString::from(platform),
+            account_key: account_key.clone(),
+            day_key: CompactString::from(day_key_for_ms(now_ms, reset_tz)),
+            session_id: session_id.clone(),
+            vm_id: CompactString::from(vm_id),
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Hydrate persisted `vm_daily_session_creations` rows (last 7 days) without marking dirty.
+    pub fn hydrate_creations(
+        &self,
+        creations: &[DailySessionCreationDto],
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> usize {
+        let cutoff = now_ms.saturating_sub(DAILY_HISTORY_RETENTION_MS);
+        let today_bucket = day_bucket_id(now_ms, reset_tz);
+        let today_key = day_key_for_ms(now_ms, reset_tz);
+        let mut loaded = 0usize;
+
+        for dto in creations {
+            let acc_key = dto.account_key.as_str().trim();
+            let sid = dto.session_id.as_str().trim();
+            if acc_key.is_empty() || sid.is_empty() || dto.created_at_ms < cutoff {
+                continue;
+            }
+            let acc_cs = CompactString::from(acc_key);
+            let sid_cs = CompactString::from(sid);
+            {
+                let entry = self
+                    .accounts
+                    .entry(acc_cs.clone())
+                    .or_insert_with(|| Mutex::new(AccountDailyState::default()));
+                let mut st = entry.lock();
+                st.ensure_day(today_bucket, now_ms);
+                if dto.day_key.as_str() == today_key {
+                    st.committed_sessions.insert(sid_cs.clone());
+                }
+                st.committed_history
+                    .entry(sid_cs.clone())
+                    .and_modify(|ts| *ts = (*ts).max(dto.created_at_ms))
+                    .or_insert(dto.created_at_ms);
+            }
+            self.record_session_index_entry(
+                &sid_cs,
+                SessionContinuationEntry {
+                    platform: if dto.platform.is_empty() {
+                        CompactString::const_new("anthropic")
+                    } else {
+                        dto.platform.clone()
+                    },
+                    account_key: acc_cs,
+                    vm_id: dto.vm_id.clone(),
+                    created_at_ms: dto.created_at_ms,
+                },
+            );
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Returns true if `session_id` was committed on `account_key` within the 7-day retention window.
+    pub fn is_session_continuing_for_account(
+        &self,
+        account_key: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        if account_key.is_empty() || session_id.is_empty() {
+            return false;
+        }
+        if let Some(entry) = self.accounts.get(account_key) {
+            let st = entry.lock();
+            return st.is_session_continuing(session_id, now_ms);
+        }
+        false
+    }
+
+    /// Return `(platform, account_key, vm_id)` entries for `session_id` within the 7-day window.
+    pub fn committed_entries_for_session(
+        &self,
+        session_id: &str,
+        platform_filter: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<(CompactString, CompactString, CompactString)> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let cutoff = now_ms.saturating_sub(DAILY_HISTORY_RETENTION_MS);
+        let Some(entry) = self.session_index.get(trimmed) else {
+            return Vec::new();
+        };
+        entry
+            .value()
+            .iter()
+            .filter(|rec| {
+                rec.created_at_ms >= cutoff
+                    && platform_filter.is_none_or(|p| rec.platform.eq_ignore_ascii_case(p))
+            })
+            .map(|rec| {
+                (
+                    rec.platform.clone(),
+                    rec.account_key.clone(),
+                    rec.vm_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn record_session_index_entry(
+        &self,
+        session_id: &CompactString,
+        entry_val: SessionContinuationEntry,
+    ) {
+        let mut bucket = self.session_index.entry(session_id.clone()).or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|e| e.platform == entry_val.platform && e.account_key == entry_val.account_key)
+        {
+            existing.created_at_ms = existing.created_at_ms.max(entry_val.created_at_ms);
+            if existing.vm_id.is_empty() && !entry_val.vm_id.is_empty() {
+                existing.vm_id = entry_val.vm_id;
+            }
+        } else {
+            bucket.push(entry_val);
+        }
     }
 
     pub fn rollback(&self, account_key: &str, lease_id: &LeaseId) {
@@ -218,6 +419,21 @@ impl DailySessionLedger {
             st.pending_leases.remove(lease_id);
         }
     }
+}
+
+/// Civil date string (`YYYY-MM-DD`) in `reset_tz` using Howard Hinnant's civil-from-days algorithm.
+pub fn day_key_for_ms(now_ms: u64, reset_tz: &str) -> String {
+    let z = day_bucket_id(now_ms, reset_tz) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// Resolve fixed UTC offset in minutes for common IANA/UTC timezone strings.

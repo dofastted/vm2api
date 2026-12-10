@@ -1,4 +1,7 @@
-use crate::api_direct::{ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode};
+use crate::api_direct::{
+    ApiDirectBodyStream, ApiDirectClient, ApiDirectRequest, UpstreamTlsMode,
+    is_api_content_policy_error_text,
+};
 use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::{
     CragBodyStream, CragCallerSystemPolicy, CragCallerSystemSpec, CragDispatchRequest,
@@ -6,8 +9,17 @@ use crate::crag_uds::{
     CragPromptSpecMode, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::craggemini_client::CragGeminiClient;
+use crate::debug_log::{
+    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
+    build_request_debug_row, resolve_request_log,
+};
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
 use crate::lease_guard::LeaseGuard;
+use crate::log_fields::{
+    api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
+    extract_session_id_from_anthropic_body, extract_upstream_error_type, group_id_for_log,
+    resolve_anthropic_logged_reasoning_effort, session_id_for_log,
+};
 use crate::pricing::{
     ImageUsageInput, PriceCatalog, PricingChannelContext, UnifiedCostBreakdown,
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush,
@@ -23,10 +35,10 @@ use gateway_proto::{
     ClaudeCodeSpec, FORBIDDEN_INBOUND_FORWARD_HEADERS, OfficialCcDetailedVerdict, OfficialCcTier,
     PreparedAnthropicBody, ProtoError, RawSseGateInput, SpecRegistry, SseMode, SseProcessorConfig,
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, TokenUsage,
-    evaluate_raw_sse_fast_path_parity, format_spec_stripped_header, global_spec_registry,
-    is_allowed_inbound_forward_header, is_tool_use_block_type, prepare_anthropic_body,
-    restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place, seed_to_key,
-    unmap_tool_use_id_from_account,
+    eager_tool_streaming_enabled, evaluate_raw_sse_fast_path_parity, format_spec_stripped_header,
+    global_spec_registry, is_allowed_inbound_forward_header, is_tool_use_block_type,
+    prepare_anthropic_body, restore_tool_names_in_response, rewrite_safeguard_tool_ids_in_place,
+    seed_to_key, unmap_tool_use_id_from_account,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
@@ -35,12 +47,13 @@ use gateway_store::{
     FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, SidebandObservabilitySink,
     UsageLogRow, is_account_auth_event_evidence, is_upstream_refusal_evidence,
 };
-use http::header::{HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey,
-    NodeType, PoolBindingMode, PoolId, QuotaHeaders, ReleaseOutcome, ScheduleError,
+    AcquireRequest, AcquireResponse, AffinityWhy, ApiKeyScope, ErrorClass, FailureReport,
+    HeartbeatRequest, ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, QuotaHeaders,
+    ReleaseOutcome, ScheduleError,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -49,8 +62,20 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 3;
+pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
+pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A 429 whose only rejected window is Fable's `7d_oi` (`classify_upstream_http_response` reason
+/// `fable_rate_limited`) must cool just the Fable family, never the whole node (#3626).
+fn is_fable_rate_limited(reason: &str) -> bool {
+    reason == "fable_rate_limited"
+}
+
+fn fable_cooldown_scope(reason: &str) -> Option<CompactString> {
+    is_fable_rate_limited(reason).then(|| CompactString::const_new("group:fable"))
+}
 const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TAIL_TEXT_BYTES: usize = 8 * 1024;
 const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
@@ -175,6 +200,9 @@ pub struct FailoverConfig {
     pub native_handoff_v1: bool,
     pub provider_result_v2: bool,
     pub tls_mode: UpstreamTlsMode,
+    pub keep_session_home: bool,
+    pub home_slot_busy_retry_ms: u64,
+    pub home_slot_busy_max_wait_ms: u64,
 }
 
 impl Default for FailoverConfig {
@@ -196,8 +224,27 @@ impl Default for FailoverConfig {
             native_handoff_v1: false,
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
+            keep_session_home: false,
+            home_slot_busy_retry_ms: 2_000,
+            home_slot_busy_max_wait_ms: 0,
         }
     }
+}
+
+fn json_nonneg_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+        Some(f.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
+    json_nonneg_u64(v).filter(|&n| n > 0)
 }
 
 impl FailoverConfig {
@@ -205,6 +252,110 @@ impl FailoverConfig {
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
             .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP)
+    }
+
+    /// Overlay live `routing.json` `failover.*` panel settings onto `self`, keeping
+    /// `self.<field>` when omitted or invalid (matches `src/lib/core/config.mjs` and
+    /// `src/lib/pool/failover-runner.mjs`).
+    pub fn resolve_with_routing(&self, routing: &serde_json::Value) -> Self {
+        let mut out = self.clone();
+        let Some(fo) = routing.get("failover").and_then(|v| v.as_object()) else {
+            return out;
+        };
+        if let Some(n) = fo
+            .get("max_accounts_per_request")
+            .and_then(json_positive_u64)
+        {
+            out.max_accounts_per_request = (n as usize).clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
+        }
+        if let Some(n) = fo.get("max_account_switches").and_then(json_nonneg_u64) {
+            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo.get("max_total_attempts").and_then(json_positive_u64) {
+            out.max_total_attempts = usize::try_from(n).unwrap_or(usize::MAX).max(1);
+        }
+        if let Some(n) = fo.get("max_same_account_retries").and_then(json_nonneg_u64) {
+            out.max_same_account_retries = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_delay_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.same_account_retry_delay_ms = n;
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_max_hop_ms")
+            .and_then(json_positive_u64)
+        {
+            out.same_account_retry_max_hop_ms = n;
+        }
+        if let Some(n) = fo
+            .get("total_retry_deadline_ms")
+            .and_then(json_positive_u64)
+        {
+            out.total_retry_deadline_ms = n;
+        }
+        if let Some(n) = fo.get("first_byte_timeout_ms").and_then(json_positive_u64) {
+            out.first_byte_timeout_ms = n.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
+        if let Some(n) = fo.get("stream_idle_timeout_ms").and_then(json_positive_u64) {
+            out.stream_idle_timeout_ms =
+                n.clamp(STREAM_IDLE_TIMEOUT_MIN_MS, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
+        if let Some(mode) = fo.get("delivery_mode").and_then(|v| v.as_str()) {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "realtime" => out.delivery_mode = SseMode::Realtime,
+                "verified" => out.delivery_mode = SseMode::Verified,
+                _ => {}
+            }
+        }
+        if let Some(b) = fo.get("keep_session_home").and_then(|v| v.as_bool()) {
+            out.keep_session_home = b;
+        }
+        if let Some(n) = fo.get("home_slot_busy_retry_ms").and_then(json_nonneg_u64) {
+            out.home_slot_busy_retry_ms = n;
+        }
+        if let Some(n) = fo
+            .get("home_slot_busy_max_wait_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.home_slot_busy_max_wait_ms = n;
+        }
+        out
+    }
+
+    /// Resolve `(first_byte_timeout_ms, stream_idle_timeout_ms)` for `GeminiCrag`,
+    /// preferring `routing.gemini.pool.{first_byte_timeout_ms, idle_timeout_ms}`
+    /// (`100..=3_600_000`, matching `src/lib/gemini/routing-config.mjs`).
+    pub fn resolve_gemini_timeouts_ms(&self, routing: &serde_json::Value) -> (u64, u64) {
+        let pool = routing
+            .get("gemini")
+            .and_then(|g| g.get("pool"))
+            .and_then(|p| p.as_object());
+        let fb = pool
+            .and_then(|p| p.get("first_byte_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
+            .unwrap_or(self.first_byte_timeout_ms);
+        let idle = pool
+            .and_then(|p| p.get("idle_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
+            .unwrap_or(self.stream_idle_timeout_ms);
+        (fb, idle)
+    }
+
+    /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
+    /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
+    pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
+        routing
+            .get("gemini")
+            .and_then(|g| g.get("failover"))
+            .and_then(|f| f.get("max_account_switches"))
+            .filter(|v| !v.is_null())
+            .and_then(json_nonneg_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(self.max_account_switches)
     }
 }
 
@@ -252,11 +403,14 @@ struct InflightGuard {
 
 impl InflightGuard {
     fn new(log_sink: Arc<dyn LogSink>, request_id: CompactString, meta: &InflightMeta) -> Self {
-        log_sink.mark_inflight(request_id.as_str(), meta);
+        let skipped = meta.log_mode.as_deref() == Some("off");
+        if !skipped {
+            log_sink.mark_inflight(request_id.as_str(), meta);
+        }
         Self {
             log_sink,
             request_id,
-            cleared: false,
+            cleared: skipped,
         }
     }
 
@@ -284,6 +438,7 @@ struct LastErrorResponse {
     via: &'static str,
     error_code: Option<String>,
     error_message: Option<String>,
+    upstream_type: Option<String>,
 }
 
 struct PumpMetadata {
@@ -294,6 +449,8 @@ struct PumpMetadata {
     stream: bool,
     has_tools: bool,
     session_id: Option<String>,
+    outbound_session_id: Option<String>,
+    reasoning_effort: Option<String>,
     device_id: Option<String>,
     client_ip: Option<String>,
     user_agent: Option<String>,
@@ -313,6 +470,10 @@ struct PumpMetadata {
     resolved_cache_ttl: CacheTtl,
     fast_mode: bool,
     inbound_body_json: Option<serde_json::Value>,
+    log_cfg: ResolvedRequestLog,
+    inbound_headers: HeaderMap,
+    response_headers: HeaderMap,
+    outbound_capture: Option<DebugOutboundCapture>,
 }
 
 pub struct FailoverRunner {
@@ -331,7 +492,9 @@ pub struct FailoverRunner {
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
+    conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     config: FailoverConfig,
 }
 
@@ -402,7 +565,11 @@ impl FailoverRunner {
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
+            conversation_cache_ttl_pin: Arc::new(std::sync::Mutex::new(
+                gateway_proto::ConversationCacheTtlPin::default(),
+            )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             config,
         }
     }
@@ -433,6 +600,41 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
         &self.sanitizer_prefix_cache
+    }
+
+    pub fn conversation_cache_ttl_pin(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
+        &self.conversation_cache_ttl_pin
+    }
+
+    pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
+        &self.gemini_tool_continuations
+    }
+
+    /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
+    /// `x-kin-cache-ttl` header -> first explicit `5m`/`1h` in inbound body
+    /// (`tools -> system -> messages -> root`) -> `routing.compatibility.cache_ttl` -> `1h`,
+    /// then pins per-conversation via [`gateway_proto::ConversationCacheTtlPin`].
+    pub fn resolve_and_pin_cache_ttl(
+        &self,
+        headers: &HeaderMap,
+        body: Option<&serde_json::Value>,
+        routing_raw: &serde_json::Value,
+        conversation_key: &str,
+    ) -> CacheTtl {
+        let header_override = headers.get("x-kin-cache-ttl").and_then(|v| v.to_str().ok());
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        let wanted = gateway_proto::resolve_cache_ttl(
+            header_override,
+            body.unwrap_or(&empty),
+            Some(routing_raw),
+        );
+        let now_ms = self.engine.now_ms();
+        self.conversation_cache_ttl_pin
+            .lock()
+            .unwrap()
+            .pin(conversation_key, wanted, now_ms)
     }
 
     pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
@@ -552,6 +754,7 @@ impl FailoverRunner {
     ) -> Result<GatewayStreamResponse, GatewayError> {
         let request_started_at = Instant::now();
         let request_started_ms = self.engine.now_ms();
+        let log_cfg = resolve_request_log(&self.fleet_store.routing(), &ctx.headers);
         let flat_headers = flatten_headers(&ctx.headers);
         let user_agent = ctx
             .headers
@@ -566,11 +769,28 @@ impl FailoverRunner {
             .is_some_and(|s| s.eq_ignore_ascii_case("fast"));
 
         // 1. PreDispatchGate strictly BEFORE acquiring any scheduler lease.
+        let requested_pool_hdr = ctx
+            .headers
+            .get("x-vm2api-pool")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pre_pool_id = ctx
+            .api_key
+            .resolve_requested_pool_id(requested_pool_hdr)
+            .unwrap_or_else(|| ctx.origin_pool_id.clone());
+        let pool_jev_profile = self
+            .engine
+            .config_snapshot()
+            .get_pool(pre_pool_id.as_str())
+            .map(|p| p.jev_profile);
         let pre_input = PreDispatchInput {
             request_id: ctx.request_id.clone(),
             protocol: CompactString::const_new("anthropic.messages"),
             model: req.model.clone(),
             api_key: &ctx.api_key,
+            resolved_pool_id: Some(pre_pool_id),
+            pool_jev_profile,
             session_id: if req.session_id.is_empty() {
                 None
             } else {
@@ -580,6 +800,10 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
+                &req.body_json,
+                ctx.official_verdict.as_ref().is_some_and(|v| v.official),
+            ),
         };
 
         let (jev_downgrade_pool_id, jev_state) =
@@ -601,6 +825,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: None,
+                        reasoning_effort: None,
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -611,6 +837,7 @@ impl FailoverRunner {
                         vm_id: None,
                         account_id: None,
                         via: "pre-dispatch",
+                        upstream_type: None,
                         attempt_count: 0,
                         final_state: "blocked",
                         stop_reason: None,
@@ -621,7 +848,11 @@ impl FailoverRunner {
                         usage: None,
                         cost: None,
                         advisor_usage_json: None,
-                        inbound_body_json: None,
+                        inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: None,
+                        response_capture: None,
                         now_ms: self.engine.now_ms(),
                     });
                     return Err(GatewayError::Blocked {
@@ -640,6 +871,7 @@ impl FailoverRunner {
                 request_id: ctx.request_id.clone(),
                 api_key_id: Some(ctx.api_key.id.clone()),
                 owner_id: ctx.api_key.owner_id.clone(),
+                group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::const_new("anthropic.messages"),
                 model: req.model.clone(),
                 session_id: if req.session_id.is_empty() {
@@ -650,16 +882,27 @@ impl FailoverRunner {
                 vm_id: None,
                 started_at_ms: request_started_ms,
                 phase: CompactString::const_new("acquiring"),
+                log_mode: Some(CompactString::const_new(log_cfg.as_str())),
+                ..InflightMeta::default()
             },
         );
 
+        let routing_at_start = self.fleet_store.routing();
+        let eff_cfg = self.config.resolve_with_routing(&routing_at_start.raw);
+        drop(routing_at_start);
         let deadline =
-            request_started_at + Duration::from_millis(self.config.total_retry_deadline_ms.max(1));
-        let account_cap = self.config.effective_account_cap();
-        let max_total_attempts = self.config.max_total_attempts.max(1);
+            request_started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
+        let account_cap = eff_cfg.effective_account_cap();
+        let max_total_attempts = eff_cfg.max_total_attempts.max(1);
 
         let base_acquire =
             self.build_acquire_request(&ctx, &req, jev_downgrade_pool_id.clone(), 1, vec![]);
+        let keep_home_eligible = eff_cfg.keep_session_home
+            && !base_acquire.is_admin_diagnostic
+            && !base_acquire.is_ephemeral_probe
+            && !base_acquire.session_id.is_empty()
+            && base_acquire.parent_session_id.is_none();
+        let allow_queue = !base_acquire.no_queue;
 
         // 3. Acquire initial lease in-process (zero IPC) and immediately wrap in RAII `LeaseGuard`.
         let mut acquired = match self.engine.acquire(base_acquire).await {
@@ -673,6 +916,8 @@ impl FailoverRunner {
                     stream: req.stream,
                     has_tools: req.tools_present,
                     session_id: non_empty(&req.session_id),
+                    outbound_session_id: None,
+                    reasoning_effort: None,
                     device_id: ctx.device_id.as_deref(),
                     client_ip: ctx.client_ip.as_deref(),
                     user_agent: user_agent.as_deref(),
@@ -683,6 +928,7 @@ impl FailoverRunner {
                     vm_id: None,
                     account_id: None,
                     via: "rust-scheduler",
+                    upstream_type: None,
                     attempt_count: 0,
                     final_state: "scheduler_rejected",
                     stop_reason: None,
@@ -693,12 +939,19 @@ impl FailoverRunner {
                     usage: None,
                     cost: None,
                     advisor_usage_json: None,
-                    inbound_body_json: None,
+                    inbound_body_json: Some(&req.body_json),
+                    inbound_headers: &ctx.headers,
+                    log_cfg,
+                    outbound_capture: None,
+                    response_capture: None,
                     now_ms: self.engine.now_ms(),
                 });
                 return Err(GatewayError::Schedule(err));
             }
         };
+
+        let home_node_key = (keep_home_eligible && acquired_with_session_pin(&acquired))
+            .then(|| acquired.selected_node.node_key.clone());
 
         let mut guard = LeaseGuard::with_node(
             Arc::clone(&self.engine),
@@ -709,6 +962,7 @@ impl FailoverRunner {
         let mut attempt_no: u32 = 1;
         let mut switches_used: usize = 0;
         let mut excluded_nodes: Vec<NodeKey> = Vec::new();
+        let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
         let mut attempted_accounts: HashSet<CompactString> = HashSet::new();
         let mut same_account_retries: HashMap<CompactString, usize> = HashMap::new();
         let mut last_error_response: Option<LastErrorResponse> = None;
@@ -717,6 +971,8 @@ impl FailoverRunner {
             let selected = &acquired.selected_node;
             let node_key = selected.node_key.clone();
             let account_key = self.resolve_account_key(selected);
+            let exit_id = self.resolve_exit_id(selected);
+            guard.set_exit_id(exit_id.clone());
             attempted_accounts.insert(account_key.clone());
 
             let attempt_started_at = Instant::now();
@@ -735,6 +991,7 @@ impl FailoverRunner {
                     retry_after_sec: Some(1),
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
                 return self.finish_with_last_or_error(
@@ -756,6 +1013,7 @@ impl FailoverRunner {
                     &ctx,
                     &req,
                     &flat_headers,
+                    &eff_cfg,
                     attempt_no,
                     remaining_ms,
                 )
@@ -782,7 +1040,7 @@ impl FailoverRunner {
                         terminal_state: Some("blocked".to_owned()),
                         latency_ms: Some(attempt_started_at.elapsed().as_millis() as i64),
                         error_code: Some("crag_license_denied".to_owned()),
-                        upstream_type: Some("crag-uds".to_owned()),
+                        upstream_type: None,
                         ..Default::default()
                     });
                     let fail = FailureReport {
@@ -793,6 +1051,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     self.emit_usage_log(UsageLogParams {
@@ -803,6 +1062,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: None,
+                        reasoning_effort: None,
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -813,6 +1074,7 @@ impl FailoverRunner {
                         vm_id: Some(selected.node_id.as_str()),
                         account_id: Some(account_key.as_str()),
                         via: "crag-uds",
+                        upstream_type: None,
                         attempt_count: attempt_no as i32,
                         final_state: "blocked",
                         stop_reason: None,
@@ -823,7 +1085,11 @@ impl FailoverRunner {
                         usage: None,
                         cost: None,
                         advisor_usage_json: None,
-                        inbound_body_json: None,
+                        inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: None,
+                        response_capture: None,
                         now_ms,
                     });
                     return Err(err);
@@ -837,6 +1103,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     return Err(GatewayError::Proto(err));
@@ -852,6 +1119,7 @@ impl FailoverRunner {
                         retry_after_sec: None,
                         quota_headers: None,
                         cooldown_scope: None,
+                        exit_id: exit_id.clone(),
                     };
                     self.emit_attempt_log(RequestAttemptRow {
                         request_id: ctx.request_id.to_string(),
@@ -885,7 +1153,12 @@ impl FailoverRunner {
                             switches_used,
                             account_cap,
                             max_total_attempts,
+                            &eff_cfg,
+                            home_node_key.as_ref(),
+                            allow_queue,
+                            request_started_at,
                             &mut excluded_nodes,
+                            &mut attempt_model_gated_nodes,
                             &attempted_accounts,
                             &mut same_account_retries,
                             &ctx,
@@ -913,6 +1186,19 @@ impl FailoverRunner {
                             return self.finish_with_last_or_error(
                                 last_error_response,
                                 final_err,
+                                &ctx,
+                                &req,
+                                user_agent.as_deref(),
+                                jev_state.as_deref(),
+                                request_started_at,
+                                attempt_no,
+                            );
+                        }
+                        AdvanceDecision::StopWithResponse(err_resp) => {
+                            inflight_guard.clear_now();
+                            return self.finish_with_last_or_error(
+                                Some(err_resp),
+                                GatewayError::Upstream("session_home_slot_busy".to_owned()),
                                 &ctx,
                                 &req,
                                 user_agent.as_deref(),
@@ -973,6 +1259,7 @@ impl FailoverRunner {
                     Some(body_text.as_ref()),
                     now_ms,
                 );
+                let is_fable_scoped = is_fable_rate_limited(class.reason.as_str());
                 let failure = FailureReport {
                     http_status: upstream.status.as_u16(),
                     error_class: class.error_class,
@@ -980,9 +1267,11 @@ impl FailoverRunner {
                     error_message: Some(error_message_truncated.clone()),
                     retry_after_sec: class.retry_after_sec,
                     quota_headers,
-                    cooldown_scope: None,
+                    cooldown_scope: fable_cooldown_scope(class.reason.as_str()),
+                    exit_id: exit_id.clone(),
                 };
 
+                let upstream_err_type = extract_upstream_error_type(body_text.as_ref());
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
                     attempt_no: attempt_no as i32,
@@ -994,7 +1283,9 @@ impl FailoverRunner {
                     completed_at: Some(format_utc_rfc3339_ms(now_ms)),
                     upstream_status: Some(upstream.status.as_u16() as i32),
                     error_scope: Some(
-                        if class.retryable {
+                        if is_fable_scoped {
+                            "model"
+                        } else if class.retryable {
                             "account"
                         } else {
                             "request"
@@ -1006,7 +1297,7 @@ impl FailoverRunner {
                     terminal_state: Some("rejected".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some(class.reason.to_string()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: upstream_err_type.clone(),
                     ..Default::default()
                 });
 
@@ -1021,11 +1312,21 @@ impl FailoverRunner {
                     via: upstream.via,
                     error_code: Some(class.reason.to_string()),
                     error_message: Some(error_message_truncated),
+                    upstream_type: upstream_err_type,
                 };
 
                 // Non-retryable (e.g. upstream 400 or refusal intercept): stop immediately!
                 if !class.retryable {
                     let _ = guard.release_failure(ReleaseOutcome::Error, failure, None);
+                    let routing_snap = self.fleet_store.routing();
+                    let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                        &upstream.prepared.body_bytes,
+                        &req.body_json,
+                        &upstream.upstream_model,
+                        non_empty(&req.session_id),
+                        Some(&routing_snap.raw),
+                    );
+                    drop(routing_snap);
                     self.emit_usage_log(UsageLogParams {
                         request_id: &ctx.request_id,
                         api_key: &ctx.api_key,
@@ -1034,6 +1335,8 @@ impl FailoverRunner {
                         stream: req.stream,
                         has_tools: req.tools_present,
                         session_id: non_empty(&req.session_id),
+                        outbound_session_id: outbound_sid.as_deref(),
+                        reasoning_effort: logged_effort.as_deref(),
                         device_id: ctx.device_id.as_deref(),
                         client_ip: ctx.client_ip.as_deref(),
                         user_agent: user_agent.as_deref(),
@@ -1044,6 +1347,7 @@ impl FailoverRunner {
                         vm_id: err_resp.vm_id.as_deref(),
                         account_id: err_resp.account_id.as_deref(),
                         via: err_resp.via,
+                        upstream_type: err_resp.upstream_type.as_deref(),
                         attempt_count: attempt_no as i32,
                         final_state: if class.refusal { "refusal" } else { "rejected" },
                         stop_reason: if class.refusal { Some("refusal") } else { None },
@@ -1059,6 +1363,22 @@ impl FailoverRunner {
                         cost: None,
                         advisor_usage_json: None,
                         inbound_body_json: Some(&req.body_json),
+                        inbound_headers: &ctx.headers,
+                        log_cfg,
+                        outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: None,
+                            cli_final_headers: None,
+                        }),
+                        response_capture: log_cfg.is_debug().then(|| {
+                            DebugResponseCapture::from_bytes(
+                                err_resp.status.as_u16(),
+                                &err_resp.headers,
+                                &err_resp.body,
+                                log_cfg.max_debug_body_chars,
+                            )
+                        }),
                         now_ms,
                     });
                     inflight_guard.clear_now();
@@ -1085,7 +1405,12 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1115,6 +1440,19 @@ impl FailoverRunner {
                         return self.finish_with_last_or_error(
                             last_error_response,
                             fallback_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
                             &ctx,
                             &req,
                             user_agent.as_deref(),
@@ -1194,6 +1532,15 @@ impl FailoverRunner {
                             quota_headers,
                         );
 
+                        let routing_snap = self.fleet_store.routing();
+                        let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                            &upstream.prepared.body_bytes,
+                            &req.body_json,
+                            billing_model,
+                            non_empty(&req.session_id),
+                            Some(&routing_snap.raw),
+                        );
+                        drop(routing_snap);
                         self.emit_attempt_log(RequestAttemptRow {
                             request_id: ctx.request_id.to_string(),
                             attempt_no: attempt_no as i32,
@@ -1209,7 +1556,7 @@ impl FailoverRunner {
                             terminal_state: Some("verified".to_owned()),
                             ttft_ms: Some(ttft_ms as i64),
                             latency_ms: Some(ttft_ms as i64),
-                            upstream_type: Some(upstream.via.to_owned()),
+                            upstream_type: None,
                             ..Default::default()
                         });
                         self.emit_usage_log(UsageLogParams {
@@ -1220,6 +1567,8 @@ impl FailoverRunner {
                             stream: false,
                             has_tools: req.tools_present,
                             session_id: non_empty(&req.session_id),
+                            outbound_session_id: outbound_sid.as_deref(),
+                            reasoning_effort: logged_effort.as_deref(),
                             device_id: ctx.device_id.as_deref(),
                             client_ip: ctx.client_ip.as_deref(),
                             user_agent: user_agent.as_deref(),
@@ -1230,8 +1579,9 @@ impl FailoverRunner {
                             vm_id: upstream.vm_id.as_deref(),
                             account_id: upstream.account_id.as_deref(),
                             via: upstream.via,
+                            upstream_type: None,
                             attempt_count: attempt_no as i32,
-                            final_state: "completed",
+                            final_state: "verified",
                             stop_reason: meta.stop_reason.as_deref(),
                             error_code: None,
                             error_message: None,
@@ -1241,6 +1591,25 @@ impl FailoverRunner {
                             cost: Some(&cost),
                             advisor_usage_json: meta.advisor_usage_json.as_deref(),
                             inbound_body_json: Some(&req.body_json),
+                            inbound_headers: &ctx.headers,
+                            log_cfg,
+                            outbound_capture: log_cfg.capture_outbound.then(|| {
+                                DebugOutboundCapture {
+                                    body: serde_json::from_slice(&upstream.prepared.body_bytes)
+                                        .ok(),
+                                    body_source: Some("gateway"),
+                                    headers: None,
+                                    cli_final_headers: None,
+                                }
+                            }),
+                            response_capture: log_cfg.is_debug().then(|| {
+                                DebugResponseCapture::from_bytes(
+                                    upstream.status.as_u16(),
+                                    &upstream.headers,
+                                    &full_body,
+                                    log_cfg.max_debug_body_chars,
+                                )
+                            }),
                             now_ms,
                         });
                         let _ = self
@@ -1275,6 +1644,7 @@ impl FailoverRunner {
                             retry_after_sec: None,
                             quota_headers,
                             cooldown_scope: None,
+                            exit_id: exit_id.clone(),
                         };
                         match self
                             .advance_pre_commit_failure(
@@ -1289,7 +1659,12 @@ impl FailoverRunner {
                                 switches_used,
                                 account_cap,
                                 max_total_attempts,
+                                &eff_cfg,
+                                home_node_key.as_ref(),
+                                allow_queue,
+                                request_started_at,
                                 &mut excluded_nodes,
+                                &mut attempt_model_gated_nodes,
                                 &attempted_accounts,
                                 &mut same_account_retries,
                                 &ctx,
@@ -1326,6 +1701,19 @@ impl FailoverRunner {
                                     attempt_no,
                                 );
                             }
+                            AdvanceDecision::StopWithResponse(err_resp) => {
+                                inflight_guard.clear_now();
+                                return self.finish_with_last_or_error(
+                                    Some(err_resp),
+                                    GatewayError::Upstream("session_home_slot_busy".to_owned()),
+                                    &ctx,
+                                    &req,
+                                    user_agent.as_deref(),
+                                    jev_state.as_deref(),
+                                    request_started_at,
+                                    attempt_no,
+                                );
+                            }
                         }
                     }
                 }
@@ -1335,10 +1723,13 @@ impl FailoverRunner {
             let channel_cap = self.config.stream_channel_capacity.max(8);
             let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
             let tx_watch = body_tx.clone();
-            let (transform_plan, sse_config) =
+            let (transform_plan, mut sse_config) =
                 self.build_sse_pipeline_config(&ctx, &req, &upstream);
+            if log_cfg.is_debug() {
+                sse_config.max_response_capture_bytes = log_cfg.max_debug_body_chars;
+            }
             let mut processor = SseStreamProcessor::with_config(
-                self.config.delivery_mode,
+                eff_cfg.delivery_mode,
                 transform_plan,
                 sse_config,
                 body_tx,
@@ -1354,7 +1745,7 @@ impl FailoverRunner {
                             let _ = guard.release_aborted(Some(proto_err.to_string()));
                             return Err(GatewayError::Proto(proto_err));
                         }
-                        if self.config.delivery_mode == SseMode::Realtime
+                        if eff_cfg.delivery_mode == SseMode::Realtime
                             && tx_watch.capacity() < channel_cap
                         {
                             // First downstream byte emitted -> COMMIT immediately (stops any switch!).
@@ -1381,6 +1772,7 @@ impl FailoverRunner {
                     retry_after_sec: None,
                     quota_headers,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1398,7 +1790,7 @@ impl FailoverRunner {
                     terminal_state: Some("incomplete".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some(stream_err.kind.code().to_owned()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: None,
                     ..Default::default()
                 });
 
@@ -1415,7 +1807,12 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1452,6 +1849,19 @@ impl FailoverRunner {
                             attempt_no,
                         );
                     }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
                 }
             }
 
@@ -1460,6 +1870,15 @@ impl FailoverRunner {
                 let ttft_ms = attempt_started_at.elapsed().as_millis() as u64;
                 let _ = guard.commit();
 
+                let routing_snap = self.fleet_store.routing();
+                let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                    &upstream.prepared.body_bytes,
+                    &req.body_json,
+                    &upstream.upstream_model,
+                    non_empty(&req.session_id),
+                    Some(&routing_snap.raw),
+                );
+                drop(routing_snap);
                 let pump_meta = PumpMetadata {
                     request_id: ctx.request_id.clone(),
                     api_key: ctx.api_key.clone(),
@@ -1468,7 +1887,13 @@ impl FailoverRunner {
                     stream: true,
                     has_tools: req.tools_present,
                     session_id: non_empty(&req.session_id).map(str::to_owned),
-                    device_id: ctx.device_id.as_deref().map(str::to_owned),
+                    outbound_session_id: outbound_sid,
+                    reasoning_effort: logged_effort,
+                    device_id: ctx
+                        .device_id
+                        .as_deref()
+                        .map(str::to_owned)
+                        .or_else(|| extract_device_id_from_body(Some(&req.body_json))),
                     client_ip: ctx.client_ip.as_deref().map(str::to_owned),
                     user_agent,
                     node_key: node_key.clone(),
@@ -1486,7 +1911,17 @@ impl FailoverRunner {
                     selection_reason,
                     resolved_cache_ttl: upstream.prepared.resolved_cache_ttl,
                     fast_mode: request_fast_mode,
-                    inbound_body_json: self.observability.as_ref().map(|_| req.body_json.clone()),
+                    inbound_body_json: (log_cfg.is_debug() || self.observability.is_some())
+                        .then(|| req.body_json.clone()),
+                    log_cfg,
+                    inbound_headers: ctx.headers.clone(),
+                    response_headers: upstream.headers.clone(),
+                    outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: None,
+                        cli_final_headers: None,
+                    }),
                 };
 
                 let engine = Arc::clone(&self.engine);
@@ -1538,6 +1973,7 @@ impl FailoverRunner {
                     retry_after_sec: None,
                     quota_headers,
                     cooldown_scope: None,
+                    exit_id: exit_id.clone(),
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1555,7 +1991,7 @@ impl FailoverRunner {
                     terminal_state: Some("incomplete".to_owned()),
                     latency_ms: Some(hop_ms as i64),
                     error_code: Some("empty_response".to_owned()),
-                    upstream_type: Some(upstream.via.to_owned()),
+                    upstream_type: None,
                     ..Default::default()
                 });
                 match self
@@ -1571,7 +2007,12 @@ impl FailoverRunner {
                         switches_used,
                         account_cap,
                         max_total_attempts,
+                        &eff_cfg,
+                        home_node_key.as_ref(),
+                        allow_queue,
+                        request_started_at,
                         &mut excluded_nodes,
+                        &mut attempt_model_gated_nodes,
                         &attempted_accounts,
                         &mut same_account_retries,
                         &ctx,
@@ -1603,6 +2044,19 @@ impl FailoverRunner {
                         return self.finish_with_last_or_error(
                             last_error_response,
                             final_err,
+                            &ctx,
+                            &req,
+                            user_agent.as_deref(),
+                            jev_state.as_deref(),
+                            request_started_at,
+                            attempt_no,
+                        );
+                    }
+                    AdvanceDecision::StopWithResponse(err_resp) => {
+                        inflight_guard.clear_now();
+                        return self.finish_with_last_or_error(
+                            Some(err_resp),
+                            GatewayError::Upstream("session_home_slot_busy".to_owned()),
                             &ctx,
                             &req,
                             user_agent.as_deref(),
@@ -1649,6 +2103,15 @@ impl FailoverRunner {
                 },
                 quota_headers,
             );
+            let routing_snap = self.fleet_store.routing();
+            let (outbound_sid, logged_effort) = extract_anthropic_prepared_log_meta(
+                &upstream.prepared.body_bytes,
+                &req.body_json,
+                &upstream.upstream_model,
+                non_empty(&req.session_id),
+                Some(&routing_snap.raw),
+            );
+            drop(routing_snap);
             self.emit_attempt_log(RequestAttemptRow {
                 request_id: ctx.request_id.to_string(),
                 attempt_no: attempt_no as i32,
@@ -1671,7 +2134,7 @@ impl FailoverRunner {
                 ),
                 ttft_ms: Some(ttft_ms as i64),
                 latency_ms: Some(ttft_ms as i64),
-                upstream_type: Some(upstream.via.to_owned()),
+                upstream_type: None,
                 ..Default::default()
             });
             self.emit_usage_log(UsageLogParams {
@@ -1682,6 +2145,8 @@ impl FailoverRunner {
                 stream: true,
                 has_tools: req.tools_present,
                 session_id: non_empty(&req.session_id),
+                outbound_session_id: outbound_sid.as_deref(),
+                reasoning_effort: logged_effort.as_deref(),
                 device_id: ctx.device_id.as_deref(),
                 client_ip: ctx.client_ip.as_deref(),
                 user_agent: user_agent.as_deref(),
@@ -1692,8 +2157,9 @@ impl FailoverRunner {
                 vm_id: upstream.vm_id.as_deref(),
                 account_id: upstream.account_id.as_deref(),
                 via: upstream.via,
+                upstream_type: None,
                 attempt_count: attempt_no as i32,
-                final_state: "completed",
+                final_state: "verified",
                 stop_reason: outcome.stop_reason.as_deref(),
                 error_code: None,
                 error_message: None,
@@ -1703,6 +2169,21 @@ impl FailoverRunner {
                 cost: Some(&cost),
                 advisor_usage_json: None,
                 inbound_body_json: Some(&req.body_json),
+                inbound_headers: &ctx.headers,
+                log_cfg,
+                outbound_capture: log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::from_slice(&upstream.prepared.body_bytes).ok(),
+                    body_source: Some("gateway"),
+                    headers: None,
+                    cli_final_headers: outcome.outbound_headers.clone(),
+                }),
+                response_capture: outcome.captured_response.map(|cap| {
+                    DebugResponseCapture::from_captured_sse(
+                        upstream.status.as_u16(),
+                        &upstream.headers,
+                        cap,
+                    )
+                }),
                 now_ms,
             });
             let _ = self
@@ -1739,6 +2220,29 @@ impl FailoverRunner {
         attempt_no: u32,
         exclude_nodes: Vec<NodeKey>,
     ) -> AcquireRequest {
+        let routing_snap = self.fleet_store.routing();
+        self.build_acquire_request_with_context(
+            ctx,
+            req,
+            jev_downgrade_pool_id,
+            attempt_no,
+            exclude_nodes,
+            &[],
+            &routing_snap.raw,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_acquire_request_with_context(
+        &self,
+        ctx: &AnthropicRequestContext,
+        req: &AnthropicInboundRequest,
+        jev_downgrade_pool_id: Option<PoolId>,
+        attempt_no: u32,
+        mut exclude_nodes: Vec<NodeKey>,
+        attempt_model_gated: &[NodeKey],
+        routing_raw: &serde_json::Value,
+    ) -> AcquireRequest {
         let (pool_binding_mode, default_pool_id, allowed_pool_ids) = ctx
             .api_key
             .resolve_scheduler_pool_scope(&ctx.origin_pool_id);
@@ -1746,17 +2250,11 @@ impl FailoverRunner {
             if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty() {
                 Vec::new()
             } else {
-                ctx.api_key
-                    .allowed_vms
-                    .iter()
-                    .map(|vm| {
-                        if vm.contains(':') {
-                            vm.clone()
-                        } else {
-                            CompactString::from(format!("claude_vm:{vm}"))
-                        }
-                    })
-                    .collect()
+                crate::unified::resolve_legacy_allowed_node_keys(
+                    &ctx.api_key,
+                    ModelFamily::Claude,
+                    self.fleet_store.as_ref(),
+                )
             };
         let (sched_owner_id, strict_tenant_only) = ctx.api_key.resolve_scheduler_owner_scope(false);
         let allowed_models = ctx
@@ -1764,7 +2262,7 @@ impl FailoverRunner {
             .effective_scheduler_allowed_models(req.model.as_str());
         let lower_model = req.model.to_ascii_lowercase();
 
-        let resolved_session = gateway_proto::resolve_scheduler_session_identity(
+        let resolved_session = gateway_proto::resolve_scheduler_session_identity_with_model(
             &gateway_proto::SessionIdentityInput {
                 request_id: ctx.request_id.as_str(),
                 pool_id: ctx.origin_pool_id.as_str(),
@@ -1775,11 +2273,49 @@ impl FailoverRunner {
                 headers: &ctx.headers,
                 body_json: &req.body_json,
             },
+            Some(req.model.as_str()),
         );
         let parent_session_id = resolved_session
             .parent_session_id
             .or_else(|| req.parent_session_id.clone());
-        let skip_session_gate = resolved_session.session_id_source.is_none();
+        let is_auxiliary_or_side_call = ctx.is_official_auxiliary()
+            || resolved_session.session_id_source.as_deref() == Some("summary_fork")
+            || gateway_proto::is_official_auxiliary_request(
+                &req.body_json,
+                ctx.official_verdict.as_ref(),
+            )
+            || gateway_proto::is_session_side_call(&req.body_json);
+        let is_ephemeral_probe = resolved_session.is_ephemeral_probe || is_auxiliary_or_side_call;
+        let skip_session_gate = resolved_session.session_id_source.is_none() || is_ephemeral_probe;
+        let now_ms = self.engine.now_ms();
+        let keep_pin_on_model_gate = crate::unified::keep_pin_on_model_gate_enabled(routing_raw);
+        let mut model_gated_node_keys = crate::unified::collect_model_gated_nodes_for_request(
+            self.fleet_store.as_ref(),
+            req.model.as_str(),
+            None,
+            ModelFamily::Claude,
+            now_ms,
+        );
+        for nk in attempt_model_gated {
+            if !model_gated_node_keys.contains(nk) {
+                model_gated_node_keys.push(nk.clone());
+            }
+        }
+        for nk in &model_gated_node_keys {
+            if !exclude_nodes.contains(nk) {
+                exclude_nodes.push(nk.clone());
+            }
+        }
+        let continuing_node_keys = if resolved_session.session_id_source.is_some()
+            && !resolved_session.session_id.is_empty()
+        {
+            self.engine.continuing_node_keys_for_session(
+                resolved_session.session_id.as_str(),
+                Some("anthropic"),
+            )
+        } else {
+            vec![]
+        };
 
         AcquireRequest {
             request_id: ctx.request_id.clone(),
@@ -1803,18 +2339,19 @@ impl FailoverRunner {
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: ctx.device_id.clone(),
             session_id: resolved_session.session_id,
+            legacy_session_id: resolved_session.legacy_session_id,
             session_id_source: resolved_session.session_id_source,
             parent_session_id,
-            is_ephemeral_probe: resolved_session.is_ephemeral_probe,
+            is_ephemeral_probe,
             no_queue: false,
             is_admin_diagnostic: false,
             pin_node_key: None,
             exclude_nodes,
-            keep_pin_on_model_gate: false,
-            model_gated_node_keys: vec![],
+            keep_pin_on_model_gate,
+            model_gated_node_keys,
             skip_session_gate,
             session_affinity_first: true,
-            continuing_node_keys: vec![],
+            continuing_node_keys,
             quota_group: None,
             is_large_cold: req.is_large_cold,
             estimated_uncached_tokens: req.estimated_uncached_tokens,
@@ -1883,18 +2420,20 @@ impl FailoverRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_selected(
         &self,
         acquired: &AcquireResponse,
         ctx: &AnthropicRequestContext,
         req: &AnthropicInboundRequest,
         flat_headers: &BTreeMap<String, String>,
+        eff_cfg: &FailoverConfig,
         attempt_no: u32,
         remaining_ms: u64,
     ) -> Result<DispatchedUpstream, DispatchError> {
         let selected = &acquired.selected_node;
-        let first_byte_ms = self.config.first_byte_timeout_ms.min(remaining_ms).max(1);
-        let idle_ms = self.config.stream_idle_timeout_ms;
+        let first_byte_ms = eff_cfg.first_byte_timeout_ms.min(remaining_ms).max(1);
+        let idle_ms = eff_cfg.stream_idle_timeout_ms;
         let routing = self.fleet_store.routing();
         let active_spec = self.spec_registry.spec();
         let is_official = ctx.is_official_traffic();
@@ -1924,6 +2463,17 @@ impl FailoverRunner {
                 out
             };
 
+        let pinned_cache_ttl = if ctx.body_prep_options.is_none() {
+            Some(self.resolve_and_pin_cache_ttl(
+                &ctx.headers,
+                Some(&req.body_json),
+                &routing.raw,
+                req.session_id.as_str(),
+            ))
+        } else {
+            None
+        };
+
         let build_prep_opts = |target_account_id: String,
                                sticky_betas: Vec<String>,
                                fixed_official_dedup: bool,
@@ -1935,6 +2485,8 @@ impl FailoverRunner {
                     .unwrap_or_else(|| AnthropicBodyPrepOptions {
                         strict_passthrough: effective_strict_passthrough,
                         official: is_official,
+                        eager_tool_streaming: eager_tool_streaming_enabled(Some(&routing.raw)),
+                        cache_ttl: pinned_cache_ttl.unwrap_or(CacheTtl::OneHour),
                         cache_breakpoints: Some(CacheBreakpointConfig::from_routing(&routing.raw)),
                         ..Default::default()
                     });
@@ -2037,7 +2589,7 @@ impl FailoverRunner {
                     tenant_id: ctx.api_key.owner_id.clone(),
                     request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
                     stream: req.stream,
-                    delivery_mode: self.config.delivery_mode,
+                    delivery_mode: eff_cfg.delivery_mode,
                     headers: crag_headers,
                     raw_body_bytes: prepared.body_bytes.clone(),
                     fallback_body_json: if prepared.mutated {
@@ -2050,6 +2602,12 @@ impl FailoverRunner {
                     stream_idle_timeout_ms: idle_ms,
                     native_handoff_v1: effective_native_handoff,
                     provider_result_v2: self.config.provider_result_v2,
+                    cache_ttl: None,
+                    preserve_cache_breakpoints: None,
+                    virtual_cwd: vm.virtual_cwd.clone(),
+                    first_user_prefix: None,
+                    slot_switched: Some(sticky_switched),
+                    is_tool_continuation: None,
                     now_sec: Some((self.engine.now_ms() / 1000) as i64),
                 };
 
@@ -2127,11 +2685,108 @@ impl FailoverRunner {
                     stream_idle_timeout: Duration::from_millis(idle_ms),
                 };
 
-                let mut resp = self
-                    .api_direct_client
-                    .dispatch_anthropic_with_rejected_betas(&endpoint, &api_req, &sticky_betas)
-                    .await
-                    .map_err(DispatchError::Transport)?;
+                let mut excluded_sub_keys: HashSet<String> = HashSet::new();
+                let max_sub_key_retries = endpoint.api_key_entries.len().min(8);
+                let mut sub_key_retries = 0usize;
+                let mut resp = loop {
+                    let now_ms = self.engine.now_ms();
+                    let Some(chosen_key) = self.api_direct_client.select_sub_key(
+                        &endpoint,
+                        &excluded_sub_keys,
+                        now_ms,
+                    ) else {
+                        return Err(DispatchError::Transport(UpstreamStreamError::new(
+                            crate::error::UpstreamTransportKind::Protocol,
+                            format!("api endpoint '{}' has no ready sub-keys", endpoint.id),
+                        )));
+                    };
+                    match self
+                        .api_direct_client
+                        .dispatch_anthropic_with_selected_key(
+                            &endpoint,
+                            &api_req,
+                            &sticky_betas,
+                            &chosen_key,
+                        )
+                        .await
+                    {
+                        Ok(mut r) => {
+                            if !r.status.is_success()
+                                && (!endpoint.api_key_entries.is_empty()
+                                    || matches!(
+                                        r.status,
+                                        StatusCode::UNAUTHORIZED
+                                            | StatusCode::FORBIDDEN
+                                            | StatusCode::TOO_MANY_REQUESTS
+                                    ))
+                            {
+                                let err_bytes = r
+                                    .body
+                                    .collect_bounded(MAX_ERROR_BODY_BYTES)
+                                    .await
+                                    .unwrap_or_default();
+                                let body_text = String::from_utf8_lossy(&err_bytes);
+                                let retry_sec = classify_upstream_http_response(
+                                    r.status,
+                                    &r.headers,
+                                    Some(body_text.as_ref()),
+                                    now_ms,
+                                )
+                                .retry_after_sec;
+                                let _cooled = self
+                                    .api_direct_client
+                                    .mark_sub_key_cooldown_and_sync(
+                                        &self.engine,
+                                        &endpoint,
+                                        chosen_key.key_id.as_deref(),
+                                        r.status,
+                                        retry_sec,
+                                        Some(body_text.as_ref()),
+                                        now_ms,
+                                    )
+                                    .await;
+                                let can_retry_sub_key = r.status == StatusCode::UNAUTHORIZED
+                                    || r.status == StatusCode::TOO_MANY_REQUESTS
+                                    || r.status.is_server_error()
+                                    || (r.status == StatusCode::FORBIDDEN
+                                        && !is_api_content_policy_error_text(body_text.as_ref()));
+                                if can_retry_sub_key {
+                                    if let Some(kid) = chosen_key.key_id.as_ref() {
+                                        excluded_sub_keys.insert(kid.clone());
+                                        if sub_key_retries < max_sub_key_retries
+                                            && self.api_direct_client.has_ready_sub_key(
+                                                &endpoint,
+                                                &excluded_sub_keys,
+                                                now_ms,
+                                            )
+                                        {
+                                            sub_key_retries += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                r.body = ApiDirectBodyStream::from_bytes(err_bytes);
+                            }
+                            break r;
+                        }
+                        Err(err) => {
+                            if let Some(kid) = chosen_key.key_id.as_ref() {
+                                excluded_sub_keys.insert(kid.clone());
+                                if sub_key_retries < max_sub_key_retries
+                                    && self.api_direct_client.has_ready_sub_key(
+                                        &endpoint,
+                                        &excluded_sub_keys,
+                                        now_ms,
+                                    )
+                                {
+                                    sub_key_retries += 1;
+                                    continue;
+                                }
+                            }
+                            return Err(DispatchError::Transport(err));
+                        }
+                    }
+                };
                 attach_spec_stripped_header(&mut resp.headers, &prepared.stripped_top_level_fields);
 
                 Ok(DispatchedUpstream {
@@ -2169,7 +2824,12 @@ impl FailoverRunner {
         switches_used: usize,
         account_cap: usize,
         max_total_attempts: usize,
+        eff_cfg: &FailoverConfig,
+        home_node_key: Option<&NodeKey>,
+        allow_queue: bool,
+        request_started_at: Instant,
         excluded_nodes: &mut Vec<NodeKey>,
+        attempt_model_gated: &mut Vec<NodeKey>,
         attempted_accounts: &HashSet<CompactString>,
         same_account_retries: &mut HashMap<CompactString, usize>,
         ctx: &AnthropicRequestContext,
@@ -2179,12 +2839,76 @@ impl FailoverRunner {
         let now = Instant::now();
         let retries_used = same_account_retries.get(account_key).copied().unwrap_or(0);
         let can_same_account = allow_same_account
-            && retries_used < self.config.max_same_account_retries
-            && hop_ms <= self.config.same_account_retry_max_hop_ms
+            && retries_used < eff_cfg.max_same_account_retries
+            && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
             && (attempt_no as usize) < max_total_attempts
             && now < deadline;
 
-        let can_switch = switches_used < self.config.max_account_switches
+        // `keep_session_home`: a request with an existing session pin retries its home node
+        // (waiting on zero-execution slot-busy or stopping 529 `session_home_slot_busy`),
+        // and never switches cross-account.
+        if home_node_key.is_some_and(|hk| hk == node_key) {
+            if is_zero_execution_slot_busy(failure.error_class, failure.error_signature.as_deref())
+            {
+                let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
+                let waited_out =
+                    max_wait > 0 && request_started_at.elapsed().as_millis() as u64 >= max_wait;
+                if !allow_queue || waited_out || now >= deadline {
+                    let outcome = if failure.error_class == ErrorClass::Timeout {
+                        ReleaseOutcome::Timeout
+                    } else {
+                        ReleaseOutcome::Error
+                    };
+                    let _ = guard.release_failure(outcome, failure, None);
+                    let (status, headers, body) = build_session_home_slot_busy_payload(attempt_no);
+                    return AdvanceDecision::StopWithResponse(LastErrorResponse {
+                        status,
+                        headers,
+                        body,
+                        selected_node: Some(node_key.clone()),
+                        vm_id: None,
+                        account_id: Some(account_key.to_string()),
+                        via: "pool-failover",
+                        error_code: Some("pool_overloaded".to_owned()),
+                        error_message: Some("session_home_slot_busy".to_owned()),
+                        upstream_type: Some("overloaded_error".to_owned()),
+                    });
+                }
+                let mut sleep_ms = eff_cfg
+                    .home_slot_busy_retry_ms
+                    .min(deadline.saturating_duration_since(now).as_millis() as u64);
+                if max_wait > 0 {
+                    let left_wait =
+                        max_wait.saturating_sub(request_started_at.elapsed().as_millis() as u64);
+                    sleep_ms = sleep_ms.min(left_wait);
+                }
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+                return AdvanceDecision::RetrySame(guard);
+            }
+            if can_same_account {
+                *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
+                let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64,
+                );
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+                return AdvanceDecision::RetrySame(guard);
+            }
+            let outcome = if failure.error_class == ErrorClass::Timeout {
+                ReleaseOutcome::Timeout
+            } else {
+                ReleaseOutcome::Error
+            };
+            let _ = guard.release_failure(outcome, failure, None);
+            return AdvanceDecision::Stop(None);
+        }
+
+        let can_switch = switches_used < eff_cfg.max_account_switches
             && attempted_accounts.len() < account_cap
             && (attempt_no as usize) < max_total_attempts
             && now < deadline;
@@ -2192,7 +2916,7 @@ impl FailoverRunner {
         // If switching is exhausted (or account cap reached), fall back to bounded same-account retry.
         if !can_switch && can_same_account {
             *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
-            let sleep_ms = self.config.same_account_retry_delay_ms.min(
+            let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
                 deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64,
@@ -2217,12 +2941,23 @@ impl FailoverRunner {
         if !next_exclude.contains(node_key) {
             next_exclude.push(node_key.clone());
         }
-        let next_acquire = self.build_acquire_request(
+        if crate::unified::is_upstream_model_gate_error(
+            failure.http_status,
+            failure.error_signature.as_deref().unwrap_or(""),
+            failure.error_message.as_deref().unwrap_or(""),
+        ) && !attempt_model_gated.contains(node_key)
+        {
+            attempt_model_gated.push(node_key.clone());
+        }
+        let routing_raw = self.fleet_store.routing().raw.clone();
+        let next_acquire = self.build_acquire_request_with_context(
             ctx,
             req,
             jev_downgrade_pool_id.clone(),
             attempt_no + 1,
             next_exclude.clone(),
+            attempt_model_gated,
+            &routing_raw,
         );
 
         match guard.switch_to(failure, next_acquire).await {
@@ -2243,7 +2978,7 @@ impl FailoverRunner {
                 );
                 if !is_terminal && can_same_account {
                     *same_account_retries.entry(account_key.clone()).or_insert(0) += 1;
-                    let sleep_ms = self.config.same_account_retry_delay_ms.min(
+                    let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
                         deadline
                             .saturating_duration_since(Instant::now())
                             .as_millis() as u64,
@@ -2251,12 +2986,14 @@ impl FailoverRunner {
                     if sleep_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     }
-                    let reacquire_req = self.build_acquire_request(
+                    let reacquire_req = self.build_acquire_request_with_context(
                         ctx,
                         req,
                         jev_downgrade_pool_id,
                         attempt_no + 1,
                         excluded_nodes.clone(),
+                        attempt_model_gated,
+                        &routing_raw,
                     );
                     if let Ok(reacquired) = self.engine.acquire(reacquire_req).await {
                         let new_guard = LeaseGuard::with_node(
@@ -2269,6 +3006,21 @@ impl FailoverRunner {
                 }
                 AdvanceDecision::Stop(Some(switch_err))
             }
+        }
+    }
+
+    pub(crate) fn resolve_exit_id(
+        &self,
+        selected: &scheduler_proto::SelectedNodeInfo,
+    ) -> Option<String> {
+        if selected.node_type == NodeType::ApiEndpoint {
+            self.fleet_store
+                .get_api_endpoint(selected.node_id.as_str())
+                .and_then(|ep| ep.exit_id())
+        } else {
+            self.fleet_store
+                .get_vm(selected.node_id.as_str())
+                .and_then(|vm| vm.exit_id())
         }
     }
 
@@ -2285,6 +3037,7 @@ impl FailoverRunner {
         attempt_no: u32,
     ) -> Result<GatewayStreamResponse, GatewayError> {
         let now_ms = self.engine.now_ms();
+        let log_cfg = resolve_request_log(&self.fleet_store.routing(), &ctx.headers);
         if let Some(last) = last_error {
             self.emit_usage_log(UsageLogParams {
                 request_id: &ctx.request_id,
@@ -2294,6 +3047,8 @@ impl FailoverRunner {
                 stream: req.stream,
                 has_tools: req.tools_present,
                 session_id: non_empty(&req.session_id),
+                outbound_session_id: None,
+                reasoning_effort: None,
                 device_id: ctx.device_id.as_deref(),
                 client_ip: ctx.client_ip.as_deref(),
                 user_agent,
@@ -2304,6 +3059,7 @@ impl FailoverRunner {
                 vm_id: last.vm_id.as_deref(),
                 account_id: last.account_id.as_deref(),
                 via: last.via,
+                upstream_type: last.upstream_type.as_deref(),
                 attempt_count: attempt_no as i32,
                 final_state: "exhausted",
                 stop_reason: None,
@@ -2315,6 +3071,17 @@ impl FailoverRunner {
                 cost: None,
                 advisor_usage_json: None,
                 inbound_body_json: Some(&req.body_json),
+                inbound_headers: &ctx.headers,
+                log_cfg,
+                outbound_capture: None,
+                response_capture: log_cfg.is_debug().then(|| {
+                    DebugResponseCapture::from_bytes(
+                        last.status.as_u16(),
+                        &last.headers,
+                        &last.body,
+                        log_cfg.max_debug_body_chars,
+                    )
+                }),
                 now_ms,
             });
             return Ok(single_chunk_response(
@@ -2333,6 +3100,8 @@ impl FailoverRunner {
             stream: req.stream,
             has_tools: req.tools_present,
             session_id: non_empty(&req.session_id),
+            outbound_session_id: None,
+            reasoning_effort: None,
             device_id: ctx.device_id.as_deref(),
             client_ip: ctx.client_ip.as_deref(),
             user_agent,
@@ -2343,6 +3112,7 @@ impl FailoverRunner {
             vm_id: None,
             account_id: None,
             via: "rust-scheduler",
+            upstream_type: None,
             attempt_count: attempt_no as i32,
             final_state: "exhausted",
             stop_reason: None,
@@ -2353,7 +3123,11 @@ impl FailoverRunner {
             usage: None,
             cost: None,
             advisor_usage_json: None,
-            inbound_body_json: None,
+            inbound_body_json: Some(&req.body_json),
+            inbound_headers: &ctx.headers,
+            log_cfg,
+            outbound_capture: None,
+            response_capture: None,
             now_ms,
         });
         Err(fallback_err)
@@ -2381,6 +3155,9 @@ impl FailoverRunner {
     }
 
     fn emit_usage_log(&self, p: UsageLogParams<'_>) {
+        if p.log_cfg.is_off() {
+            return;
+        }
         let usage = p.usage.cloned().unwrap_or_default();
         let cost = p.cost;
         let effective_mult = cost
@@ -2396,6 +3173,7 @@ impl FailoverRunner {
             id: Uuid::new_v4().to_string(),
             request_id: p.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(p.now_ms),
+            log_mode: Some(p.log_cfg.as_str().to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/messages".to_owned()),
             protocol: Some("anthropic.messages".to_owned()),
@@ -2403,7 +3181,7 @@ impl FailoverRunner {
             stream: Some(i32::from(p.stream)),
             status: Some(p.status),
             duration_ms: Some(p.duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(p.api_key).to_owned()),
             api_key_id: Some(p.api_key.id.to_string()),
             vm_id: p.vm_id.map(str::to_owned),
             account_id: p.account_id.map(str::to_owned),
@@ -2421,8 +3199,12 @@ impl FailoverRunner {
             cache_creation_1h_tokens: cost.map(|c| c.cache_creation_1h_tokens as i64).unwrap_or(0),
             requested_model: Some(p.model.to_string()),
             upstream_model: p.upstream_model.map(str::to_owned),
+            model_mismatch: p
+                .upstream_model
+                .and_then(|up| compute_model_mismatch(p.model.as_str(), up)),
             first_token_ms: p.ttft_ms,
             first_byte_ms: p.ttft_ms,
+            generation_ms: p.ttft_ms.map(|ttft| p.duration_ms.saturating_sub(ttft)),
             stop_reason: p.stop_reason.map(str::to_owned),
             attempt_count: Some(p.attempt_count),
             final_state: Some(p.final_state.to_owned()),
@@ -2451,15 +3233,35 @@ impl FailoverRunner {
             service_tier: cost.and_then(|c| c.service_tier.clone()),
             speed: cost.map(|c| c.speed.clone()),
             long_context: cost.map(|c| i32::from(c.long_context)),
-            session_id: p.session_id.map(str::to_owned),
+            session_id: session_id_for_log(p.session_id),
+            outbound_session_id: p.outbound_session_id.map(str::to_owned),
             scheduler_session_id: p.session_id.map(str::to_owned),
-            inbound_device_id: p.device_id.map(str::to_owned),
+            reasoning_effort: p.reasoning_effort.map(str::to_owned),
+            inbound_device_id: p
+                .device_id
+                .map(str::to_owned)
+                .or_else(|| extract_device_id_from_body(p.inbound_body_json)),
+            vm_owner_user_id: self.engine.resolve_vm_owner_user_id(p.vm_id),
+            group_id: group_id_for_log(p.api_key),
             upstream_status: p.upstream_status,
             intercept: p.intercept.map(str::to_owned),
             jev_state: p.jev_state.map(str::to_owned),
-            upstream_type: Some(p.via.to_owned()),
+            upstream_type: p.upstream_type.map(str::to_owned),
             ..Default::default()
         };
+        if p.log_cfg.is_debug() {
+            self.log_sink.enqueue_debug(build_request_debug_row(
+                &row,
+                DebugRecordInput {
+                    log_cfg: p.log_cfg,
+                    inbound_headers: p.inbound_headers,
+                    inbound_body: p.inbound_body_json,
+                    outbound: p.outbound_capture,
+                    response: p.response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
         if let Some(ref obs) = self.observability {
             emit_sideband_observability(obs, &row, p.now_ms, p.inbound_body_json);
         }
@@ -2477,6 +3279,78 @@ enum AdvanceDecision {
     RetrySame(LeaseGuard),
     Switched(Box<AcquireResponse>, LeaseGuard),
     Stop(Option<ScheduleError>),
+    StopWithResponse(LastErrorResponse),
+}
+
+/// Returns `true` when `AcquireResponse` shows an existing live session pin
+/// (`explain.affinity.why` or `notes` matching `acquiredWithSessionPin` in `failover-runner.mjs`).
+pub(crate) fn acquired_with_session_pin(acq: &AcquireResponse) -> bool {
+    let aff = &acq.explain.affinity;
+    if matches!(
+        aff.why,
+        Some(
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    ) {
+        return true;
+    }
+    aff.notes.iter().any(|n| {
+        matches!(
+            n.why,
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    })
+}
+
+/// Returns `true` for zero-execution slot-busy kernel rejections (`isZeroExecutionSlotBusyReason`).
+pub(crate) fn is_zero_execution_slot_busy(
+    error_class: ErrorClass,
+    signature: Option<&str>,
+) -> bool {
+    error_class == ErrorClass::KernelBusy
+        || signature.is_some_and(|s| {
+            matches!(
+                s,
+                "slot_busy" | "runtime_queue_full" | "runtime_queue_timeout"
+            )
+        })
+}
+
+/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+pub(crate) fn build_session_home_slot_busy_payload(
+    attempt_count: u32,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    let body = Bytes::from(
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "code": "pool_overloaded",
+                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "details": {
+                    "reason": "session_home_slot_busy",
+                    "attempt_count": attempt_count,
+                }
+            }
+        })
+        .to_string(),
+    );
+    (status, headers, body)
 }
 
 struct UsageLogParams<'a> {
@@ -2487,6 +3361,8 @@ struct UsageLogParams<'a> {
     stream: bool,
     has_tools: bool,
     session_id: Option<&'a str>,
+    outbound_session_id: Option<&'a str>,
+    reasoning_effort: Option<&'a str>,
     device_id: Option<&'a str>,
     client_ip: Option<&'a str>,
     user_agent: Option<&'a str>,
@@ -2497,6 +3373,7 @@ struct UsageLogParams<'a> {
     vm_id: Option<&'a str>,
     account_id: Option<&'a str>,
     via: &'a str,
+    upstream_type: Option<&'a str>,
     attempt_count: i32,
     final_state: &'a str,
     stop_reason: Option<&'a str>,
@@ -2508,6 +3385,10 @@ struct UsageLogParams<'a> {
     cost: Option<&'a UnifiedCostBreakdown>,
     advisor_usage_json: Option<&'a str>,
     inbound_body_json: Option<&'a serde_json::Value>,
+    inbound_headers: &'a HeaderMap,
+    log_cfg: ResolvedRequestLog,
+    outbound_capture: Option<DebugOutboundCapture>,
+    response_capture: Option<DebugResponseCapture>,
     now_ms: u64,
 }
 
@@ -2611,6 +3492,11 @@ async fn run_committed_stream_pump(
 ) {
     let mut downstream_aborted = false;
     let mut stream_err: Option<UpstreamStreamError> = None;
+    let mut lease_heartbeat = tokio::time::interval(
+        crate::unified::stream_lease_heartbeat_interval(engine.lease_ttl_ms()),
+    );
+    lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = lease_heartbeat.tick().await;
 
     loop {
         tokio::select! {
@@ -2618,6 +3504,12 @@ async fn run_committed_stream_pump(
             _ = tx_watch.closed() => {
                 downstream_aborted = true;
                 break;
+            }
+            _ = lease_heartbeat.tick() => {
+                let _ = engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![guard.lease_id().clone()],
+                });
             }
             next = upstream_body.next_chunk() => {
                 match next {
@@ -2654,6 +3546,8 @@ async fn run_committed_stream_pump(
     let outcome: StreamOutcome = if downstream_aborted {
         StreamOutcome {
             committed: true,
+            outbound_headers: processor.outbound_headers().cloned(),
+            captured_response: processor.take_captured_response(),
             ..Default::default()
         }
     } else {
@@ -2705,6 +3599,7 @@ async fn run_committed_stream_pump(
             retry_after_sec: None,
             quota_headers: meta.quota_headers,
             cooldown_scope: None,
+            exit_id: guard.exit_id().map(str::to_owned),
         };
         let rel_outcome = if err.error_class() == ErrorClass::Timeout {
             ReleaseOutcome::Timeout
@@ -2734,7 +3629,7 @@ async fn run_committed_stream_pump(
             } else {
                 "completed"
             },
-            "completed",
+            "verified",
             None,
             None,
         )
@@ -2768,76 +3663,115 @@ async fn run_committed_stream_pump(
         ttft_ms: Some(meta.ttft_ms as i64),
         latency_ms: Some(latency_ms),
         error_code: err_code.clone(),
-        upstream_type: Some(meta.via.to_owned()),
+        upstream_type: None,
         ..Default::default()
     });
 
-    let usage_row = UsageLogRow {
-        id: Uuid::new_v4().to_string(),
-        request_id: meta.request_id.to_string(),
-        created_at: format_utc_rfc3339_ms(now_ms),
-        method: Some("POST".to_owned()),
-        path: Some("/v1/messages".to_owned()),
-        protocol: Some("anthropic.messages".to_owned()),
-        model: Some(meta.model.to_string()),
-        stream: Some(i32::from(meta.stream)),
-        status: Some(meta.status.as_u16() as i32),
-        duration_ms: Some(total_duration_ms),
-        api_key_kind: Some("managed".to_owned()),
-        api_key_id: Some(meta.api_key.id.to_string()),
-        vm_id: meta.vm_id.clone(),
-        account_id: meta.account_id.clone(),
-        input_tokens: outcome.usage.input_tokens as i64,
-        output_tokens: outcome.usage.output_tokens as i64,
-        error_code: err_code,
-        error_message: err_msg,
-        user_agent: meta.user_agent,
-        ip_address: meta.client_ip,
-        has_tools: Some(i32::from(meta.has_tools)),
-        via: Some(meta.via.to_owned()),
-        cache_read_tokens: outcome.usage.cache_read_input_tokens as i64,
-        cache_creation_tokens: Some(outcome.usage.cache_creation_input_tokens as i64),
-        cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
-        cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
-        requested_model: Some(meta.model.to_string()),
-        upstream_model: Some(meta.upstream_model),
-        first_token_ms: Some(meta.ttft_ms as i64),
-        first_byte_ms: Some(meta.ttft_ms as i64),
-        stop_reason: outcome.stop_reason.map(|s| s.to_string()),
-        attempt_count: Some(meta.attempt_no as i32),
-        final_state: Some(final_state.to_owned()),
-        final_account_id: meta.account_id.clone(),
-        usage_account_id: meta.account_id,
-        input_cost: cost.known.then_some(cost.input_cost),
-        output_cost: cost.known.then_some(cost.output_cost),
-        cache_read_cost: cost.known.then_some(cost.cache_read_cost),
-        cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
-        web_search_requests: cost.web_search_requests as i32,
-        web_search_cost: cost.known.then_some(cost.web_search_cost),
-        image_cost: cost.known.then_some(cost.image_cost).flatten(),
-        advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
-        total_cost: cost.known.then_some(cost.total_cost),
-        pricing_model: Some(cost.db_pricing_model().to_owned()),
-        price_source: cost.known.then_some(cost.price_source).flatten(),
-        price_version: cost.known.then_some(cost.price_version).flatten(),
-        user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
-        actual_cost: cost.known.then_some(cost.actual_cost),
-        rate_multiplier: Some(cost.effective_rate_multiplier),
-        service_tier: cost.service_tier.clone(),
-        speed: Some(cost.speed.clone()),
-        long_context: Some(i32::from(cost.long_context)),
-        session_id: meta.session_id.clone(),
-        scheduler_session_id: meta.session_id,
-        inbound_device_id: meta.device_id,
-        upstream_status: Some(meta.status.as_u16() as i32),
-        jev_state: meta.jev_state,
-        upstream_type: Some(meta.via.to_owned()),
-        ..Default::default()
-    };
-    if let Some(ref obs) = observability {
-        emit_sideband_observability(obs, &usage_row, now_ms, meta.inbound_body_json.as_ref());
+    if !meta.log_cfg.is_off() {
+        let model_mismatch =
+            compute_model_mismatch(meta.model.as_str(), meta.upstream_model.as_str());
+        let usage_row = UsageLogRow {
+            id: Uuid::new_v4().to_string(),
+            request_id: meta.request_id.to_string(),
+            created_at: format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(meta.log_cfg.as_str().to_owned()),
+            method: Some("POST".to_owned()),
+            path: Some("/v1/messages".to_owned()),
+            protocol: Some("anthropic.messages".to_owned()),
+            model: Some(meta.model.to_string()),
+            stream: Some(i32::from(meta.stream)),
+            status: Some(meta.status.as_u16() as i32),
+            duration_ms: Some(total_duration_ms),
+            api_key_kind: Some(api_key_kind_for_log(&meta.api_key).to_owned()),
+            api_key_id: Some(meta.api_key.id.to_string()),
+            vm_id: meta.vm_id.clone(),
+            account_id: meta.account_id.clone(),
+            input_tokens: outcome.usage.input_tokens as i64,
+            output_tokens: outcome.usage.output_tokens as i64,
+            error_code: err_code,
+            error_message: err_msg,
+            user_agent: meta.user_agent,
+            ip_address: meta.client_ip,
+            has_tools: Some(i32::from(meta.has_tools)),
+            via: Some(meta.via.to_owned()),
+            cache_read_tokens: outcome.usage.cache_read_input_tokens as i64,
+            cache_creation_tokens: Some(outcome.usage.cache_creation_input_tokens as i64),
+            cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
+            cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
+            requested_model: Some(meta.model.to_string()),
+            upstream_model: Some(meta.upstream_model),
+            model_mismatch,
+            first_token_ms: Some(meta.ttft_ms as i64),
+            first_byte_ms: Some(meta.ttft_ms as i64),
+            generation_ms: Some(latency_ms.saturating_sub(meta.ttft_ms as i64)),
+            stop_reason: outcome.stop_reason.map(|s| s.to_string()),
+            attempt_count: Some(meta.attempt_no as i32),
+            final_state: Some(final_state.to_owned()),
+            final_account_id: meta.account_id.clone(),
+            usage_account_id: meta.account_id,
+            input_cost: cost.known.then_some(cost.input_cost),
+            output_cost: cost.known.then_some(cost.output_cost),
+            cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+            cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+            web_search_requests: cost.web_search_requests as i32,
+            web_search_cost: cost.known.then_some(cost.web_search_cost),
+            image_cost: cost.known.then_some(cost.image_cost).flatten(),
+            advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
+            total_cost: cost.known.then_some(cost.total_cost),
+            pricing_model: Some(cost.db_pricing_model().to_owned()),
+            price_source: cost.known.then_some(cost.price_source).flatten(),
+            price_version: cost.known.then_some(cost.price_version).flatten(),
+            user_id: meta.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            actual_cost: cost.known.then_some(cost.actual_cost),
+            rate_multiplier: Some(cost.effective_rate_multiplier),
+            service_tier: cost.service_tier.clone(),
+            speed: Some(cost.speed.clone()),
+            long_context: Some(i32::from(cost.long_context)),
+            session_id: session_id_for_log(meta.session_id.as_deref()),
+            outbound_session_id: meta.outbound_session_id,
+            scheduler_session_id: meta.session_id,
+            reasoning_effort: meta.reasoning_effort,
+            inbound_device_id: meta.device_id,
+            vm_owner_user_id: engine.resolve_vm_owner_user_id(meta.vm_id.as_deref()),
+            group_id: group_id_for_log(&meta.api_key),
+            upstream_status: Some(meta.status.as_u16() as i32),
+            jev_state: meta.jev_state,
+            upstream_type: None,
+            ..Default::default()
+        };
+        if meta.log_cfg.is_debug() {
+            let mut outbound = meta.outbound_capture;
+            if meta.log_cfg.capture_outbound {
+                if let Some(cli_hdrs) = outcome.outbound_headers {
+                    outbound
+                        .get_or_insert_with(DebugOutboundCapture::default)
+                        .cli_final_headers = Some(cli_hdrs);
+                }
+            }
+            let response_capture = outcome.captured_response.map(|cap| {
+                DebugResponseCapture::from_captured_sse(
+                    meta.status.as_u16(),
+                    &meta.response_headers,
+                    cap,
+                )
+            });
+            log_sink.enqueue_debug(build_request_debug_row(
+                &usage_row,
+                DebugRecordInput {
+                    log_cfg: meta.log_cfg,
+                    inbound_headers: &meta.inbound_headers,
+                    inbound_body: meta.inbound_body_json.as_ref(),
+                    outbound,
+                    response: response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
+        if let Some(ref obs) = observability {
+            emit_sideband_observability(obs, &usage_row, now_ms, meta.inbound_body_json.as_ref());
+        }
+        log_sink.enqueue_usage(usage_row);
     }
-    log_sink.enqueue_usage(usage_row);
 
     if !downstream_aborted || total_tokens > 0 {
         let _ = auth_store
@@ -2889,6 +3823,33 @@ fn flatten_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
 
 fn non_empty(s: &CompactString) -> Option<&str> {
     if s.is_empty() { None } else { Some(s.as_str()) }
+}
+
+fn extract_anthropic_prepared_log_meta(
+    prepared_bytes: &[u8],
+    inbound: &serde_json::Value,
+    model: &str,
+    fallback_session: Option<&str>,
+    routing_raw: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    let prepared_val = serde_json::from_slice::<serde_json::Value>(prepared_bytes).ok();
+    let outbound_sid = extract_session_id_from_anthropic_body(prepared_val.as_ref())
+        .or_else(|| extract_session_id_from_anthropic_body(Some(inbound)))
+        .or_else(|| session_id_for_log(fallback_session));
+    let out_messages = prepared_val
+        .as_ref()
+        .and_then(|v| v.get("messages"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice);
+    let logged_effort = resolve_anthropic_logged_reasoning_effort(
+        prepared_val.as_ref().and_then(|v| v.get("output_config")),
+        out_messages,
+        prepared_val.as_ref().and_then(|v| v.get("thinking")),
+        Some(inbound),
+        model,
+        routing_raw,
+    );
+    (outbound_sid, logged_effort)
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> &str {
@@ -3166,22 +4127,21 @@ fn resolve_crag_prompt_sections(
     routing_raw: &serde_json::Value,
     mode: CragPromptSpecMode,
 ) -> CragPromptSectionsSpec {
-    let compat = routing_raw.get("compatibility");
-    let env_enabled = compat
-        .and_then(|c| c.get("persona_env_enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(mode == CragPromptSpecMode::OfficialFull);
+    let resolved = gateway_platform::cc_native::CcPromptSectionsConfig::from_routing_compat(
+        routing_raw,
+        mode.as_str(),
+    );
     CragPromptSectionsSpec {
-        core_prompt: true,
-        behavior_guidance: mode == CragPromptSpecMode::OfficialFull,
+        core_prompt: resolved.core_prompt,
+        behavior_guidance: resolved.behavior_guidance,
         environment: CragEnvironmentSectionSpec {
-            enabled: env_enabled,
-            instructions: env_enabled,
-            timezone: env_enabled,
-            locale: env_enabled,
-            model_extra: env_enabled,
-            timezone_value: None,
-            locale_value: None,
+            enabled: resolved.environment.enabled,
+            instructions: resolved.environment.instructions,
+            timezone: resolved.environment.timezone,
+            locale: resolved.environment.locale,
+            model_extra: resolved.environment.model_extra,
+            timezone_value: resolved.environment.timezone_value,
+            locale_value: resolved.environment.locale_value,
         },
     }
 }
@@ -3431,4 +4391,460 @@ pub(crate) fn extract_rejected_betas_from_error_body(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod keep_session_home_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use gateway_proto::parse_anthropic_inbound;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, RiskError};
+    use gateway_store::{
+        ApiEndpointRecord, BillingDelta, ConcurrencyPermit, DrainStats, FleetSnapshotStore,
+        InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError,
+        UsageLogRow, VmRuntimeRecord,
+    };
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        AffinityExplain, AffinityNote, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+        DecisionExplain, MemberRole, NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider,
+        ResolvedPromptPolicy, Role, SelectedNodeInfo, WeightTierMode,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct StubAuth;
+    #[async_trait]
+    impl AuthStore for StubAuth {
+        async fn authenticate_api_key(
+            &self,
+            _: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            k: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(k, "s1", None))
+        }
+        async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StubFleet(serde_json::Value);
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot {
+                raw: self.0.clone(),
+                ..RoutingSnapshot::default()
+            })
+        }
+        fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, p: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(p.display().to_string()))
+        }
+    }
+
+    #[derive(Default)]
+    struct StubLog;
+    #[async_trait]
+    impl LogSink for StubLog {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct AllowAll;
+    #[async_trait]
+    impl PreDispatchGate for AllowAll {
+        async fn evaluate(
+            &self,
+            _: &PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+    }
+
+    struct StubLicense;
+    impl CragLicenseVerifier for StubLicense {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    fn make_stub_acquire_response(
+        why: Option<AffinityWhy>,
+        notes: Vec<AffinityNote>,
+    ) -> AcquireResponse {
+        AcquireResponse {
+            lease_id: CompactString::const_new("lease-stub"),
+            lease_ttl_ms: 120_000,
+            selected_node: SelectedNodeInfo {
+                node_key: NodeKey::from("claude_vm:vm1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                provider: Provider::Anthropic,
+                effective_weight_tier: 1,
+                sub_weight: 10,
+            },
+            resolved_pool_id: PoolId::from("__virtual_claude__"),
+            prompt_policy: ResolvedPromptPolicy::default(),
+            stood_in: false,
+            preserve_machine_home: false,
+            session_gate_wait_ms: 0,
+            prior_node_key: None,
+            prior_generation: 0,
+            keep_session_pin: false,
+            parent_node_key: None,
+            reset_generation: 0,
+            sticky_generation: 0,
+            explain: DecisionExplain {
+                affinity: AffinityExplain {
+                    why,
+                    notes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn only_fable_rate_limited_reason_scopes_the_cooldown_to_group_fable() {
+        assert_eq!(
+            fable_cooldown_scope("fable_rate_limited").as_deref(),
+            Some("group:fable")
+        );
+        for other in [
+            "account_quota_exhausted",
+            "rate_limited_429",
+            "overloaded_529",
+            "fable_timeout",
+            "",
+        ] {
+            assert_eq!(fable_cooldown_scope(other), None, "{other}");
+            assert!(!is_fable_rate_limited(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
+        let base = FailoverConfig::default();
+        assert!(!base.keep_session_home);
+        assert_eq!(base.home_slot_busy_retry_ms, 2_000);
+        assert_eq!(base.home_slot_busy_max_wait_ms, 0);
+
+        let resolved = base.resolve_with_routing(&serde_json::json!({
+            "failover": {
+                "keep_session_home": true,
+                "home_slot_busy_retry_ms": 250,
+                "home_slot_busy_max_wait_ms": 4500
+            }
+        }));
+        assert!(resolved.keep_session_home);
+        assert_eq!(resolved.home_slot_busy_retry_ms, 250);
+        assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
+    }
+
+    #[test]
+    fn session_pin_and_slot_busy_predicates_match_node_contract() {
+        let acq_empty = make_stub_acquire_response(None, Vec::new());
+        assert!(!acquired_with_session_pin(&acq_empty));
+        let acq_ranked = make_stub_acquire_response(Some(AffinityWhy::TierRanked), Vec::new());
+        assert!(!acquired_with_session_pin(&acq_ranked));
+
+        for why in [
+            AffinityWhy::SessionHit,
+            AffinityWhy::SessionHitAfterWait,
+            AffinityWhy::SessionStandInHit,
+        ] {
+            let acq = make_stub_acquire_response(Some(why), Vec::new());
+            assert!(acquired_with_session_pin(&acq));
+        }
+        let acq_spill = make_stub_acquire_response(
+            Some(AffinityWhy::TierRanked),
+            vec![AffinityNote {
+                why: AffinityWhy::SessionSpillBusy,
+                node: NodeKey::from("claude_vm:vm1"),
+            }],
+        );
+        assert!(acquired_with_session_pin(&acq_spill));
+
+        assert!(is_zero_execution_slot_busy(ErrorClass::KernelBusy, None));
+        assert!(is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("runtime_queue_full")
+        ));
+        assert!(!is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("internal_error")
+        ));
+
+        let (status, headers, body) = build_session_home_slot_busy_payload(3);
+        assert_eq!(status.as_u16(), 529);
+        assert_eq!(
+            headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "pool_overloaded");
+        assert_eq!(
+            parsed["error"]["details"]["reason"],
+            "session_home_slot_busy"
+        );
+        assert_eq!(parsed["error"]["details"]["attempt_count"], 3);
+    }
+
+    #[tokio::test]
+    async fn advance_pre_commit_failure_enforces_keep_session_home_wait_and_no_switch() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
+        let nodes = ["vm-home", "vm-backup"]
+            .into_iter()
+            .map(|id| BackendNodeConfig {
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            })
+            .collect::<Vec<_>>();
+        let members = ["vm-home", "vm-backup"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| PoolMemberConfig {
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::from(id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: (i + 1) as i32,
+            })
+            .collect::<Vec<_>>();
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-home"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(StubFleet::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(StubAuth),
+            fleet.clone(),
+            Arc::new(StubLog),
+            Arc::new(AllowAll),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(ApiDirectClient::new(Duration::from_secs(5))),
+        );
+        let acq = engine
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-home-1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep-home"),
+                min_config_version: 1,
+                origin_pool_id: CompactString::const_new("__virtual_claude__"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("ak-home"),
+                    allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                    default_pool_id: Some(CompactString::const_new("__virtual_claude__")),
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess-home-1"),
+                legacy_session_id: None,
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: false,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: vec![],
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: vec![],
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: vec![],
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .unwrap();
+        let guard = LeaseGuard::with_node(
+            Arc::clone(&engine),
+            acq.lease_id.clone(),
+            acq.selected_node.node_key.clone(),
+        );
+        let home_nk = acq.selected_node.node_key.clone();
+        let eff_cfg = FailoverConfig {
+            keep_session_home: true,
+            home_slot_busy_retry_ms: 5,
+            home_slot_busy_max_wait_ms: 25,
+            ..Default::default()
+        };
+
+        let req = parse_anthropic_inbound(Bytes::from(
+            r#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+        let ctx = AnthropicRequestContext {
+            request_id: CompactString::const_new("req-home-1"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-home"),
+                status: CompactString::const_new("active"),
+                ..Default::default()
+            },
+            origin_pool_id: CompactString::const_new("__virtual_claude__"),
+            ..Default::default()
+        };
+
+        let mut excluded = Vec::new();
+        let mut gated = Vec::new();
+        let attempted = HashSet::from([home_nk.clone()]);
+        let mut same_retries = HashMap::new();
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(5);
+
+        // 1) Within `home_slot_busy_max_wait_ms`, `KernelBusy` retries SAME home guard (never switches).
+        let dec1 = runner
+            .advance_pre_commit_failure(
+                guard,
+                &home_nk,
+                &home_nk,
+                FailureReport {
+                    http_status: 503,
+                    error_class: ErrorClass::KernelBusy,
+                    error_signature: Some("runtime_queue_full".to_owned()),
+                    ..Default::default()
+                },
+                true,
+                2,
+                deadline,
+                1,
+                0,
+                3,
+                12,
+                &eff_cfg,
+                Some(&home_nk),
+                true,
+                started_at,
+                &mut excluded,
+                &mut gated,
+                &attempted,
+                &mut same_retries,
+                &ctx,
+                &req,
+                None,
+            )
+            .await;
+        let kept_guard = match dec1 {
+            AdvanceDecision::RetrySame(g) => g,
+            _ => panic!("expected RetrySame on home slot busy before max_wait"),
+        };
+
+        // 2) Once `home_slot_busy_max_wait_ms` elapses, emits 529 `session_home_slot_busy` and releases lease.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dec2 = runner
+            .advance_pre_commit_failure(
+                kept_guard,
+                &home_nk,
+                &home_nk,
+                FailureReport {
+                    http_status: 503,
+                    error_class: ErrorClass::KernelBusy,
+                    error_signature: Some("runtime_queue_full".to_owned()),
+                    ..Default::default()
+                },
+                true,
+                2,
+                deadline,
+                2,
+                0,
+                3,
+                12,
+                &eff_cfg,
+                Some(&home_nk),
+                true,
+                started_at,
+                &mut excluded,
+                &mut gated,
+                &attempted,
+                &mut same_retries,
+                &ctx,
+                &req,
+                None,
+            )
+            .await;
+        match dec2 {
+            AdvanceDecision::StopWithResponse(resp) => {
+                assert_eq!(resp.status.as_u16(), 529);
+                assert_eq!(resp.error_code.as_deref(), Some("pool_overloaded"));
+                assert_eq!(
+                    resp.error_message.as_deref(),
+                    Some("session_home_slot_busy")
+                );
+            }
+            _ => panic!("expected StopWithResponse(529) after home_slot_busy_max_wait_ms"),
+        }
+    }
 }

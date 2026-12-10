@@ -4,10 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -221,5 +227,122 @@ func TestNewValidatesConfig(t *testing.T) {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("New(%+v) accepted", cfg)
 		}
+	}
+}
+
+func TestServeListenerDrainsIdleAndHalfClosedStreamsOnCancel(t *testing.T) {
+	root := shortRoot(t)
+	dir := filepath.Join(root, "vms", "vm-stall", "run")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	udsLn, err := net.Listen("unix", filepath.Join(dir, "kernel.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseUDS := make(chan struct{})
+	t.Cleanup(func() {
+		close(releaseUDS)
+		_ = udsLn.Close()
+	})
+	go func() {
+		for {
+			c, acceptErr := udsLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				<-releaseUDS
+			}(c)
+		}
+	}()
+
+	srv, err := New(Config{Listen: "127.0.0.1:0", Root: root, Token: testToken, TLSDir: filepath.Join(root, "tls")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := tcpLn.Addr().String()
+	testRoot[addr] = root
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeListener(ctx, tls.NewListener(tcpLn, srv.TLSConfig()))
+	}()
+
+	// Connection 1: completely idle bidirectional stream.
+	_, _, reply1 := dialGate(t, addr, "KSG1 "+testToken+" vm-stall kernel\n")
+	if reply1 != "OK\n" {
+		t.Fatalf("reply1 = %q", reply1)
+	}
+	// Connection 2: client half-closed write side while slot socket remains silent.
+	c2, _, reply2 := dialGate(t, addr, "KSG1 "+testToken+" vm-stall kernel\n")
+	if reply2 != "OK\n" {
+		t.Fatalf("reply2 = %q", reply2)
+	}
+	_ = c2.(*tls.Conn).CloseWrite()
+
+	cancel()
+	select {
+	case serveErr := <-done:
+		if serveErr != nil {
+			t.Fatalf("ServeListener returned error on cancel: %v", serveErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeListener blocked waiting on active spliced streams after context cancel")
+	}
+}
+
+func TestExpiredCertificateIsRotatedOnRestart(t *testing.T) {
+	root := shortRoot(t)
+	tlsDir := filepath.Join(root, "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "kin-slot-gate"},
+		NotBefore:    now.Add(-2 * time.Hour),
+		NotAfter:     now.Add(-time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(tlsDir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(tlsDir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expiredFP := certFingerprint(t, root)
+
+	cfg := Config{Listen: "127.0.0.1:1", Root: root, Token: testToken, TLSDir: tlsDir}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if certFingerprint(t, root) == expiredFP {
+		t.Fatal("expired certificate was not rotated")
+	}
+	leaf, err := x509.ParseCertificate(srv.TLSConfig().Certificates[0].Certificate[0])
+	if err != nil || !now.Before(leaf.NotAfter) {
+		t.Fatalf("rotated leaf invalid: %v notAfter=%v", err, leaf.NotAfter)
 	}
 }

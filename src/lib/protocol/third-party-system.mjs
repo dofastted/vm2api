@@ -6,9 +6,9 @@
  * now draw from your extra usage". Meanwhile, mixed low/high-version official
  * Claude Code traffic under `official` / `official_full` must have its inbound
  * billing header and official prompt boilerplate stripped completely so the
- * outbound `system[]` is strictly fixed to 2.1.321 (zero double calculation),
- * while appended user/MCP/auxiliary task blocks move idempotently into
- * `messages[firstUser]` wrapped in `<system-reminder>`.
+ * outbound `system[]` is strictly locked to the configured official version
+ * (zero dual prompts), while appended user/MCP/auxiliary task blocks move
+ * idempotently into `messages[firstUser]` wrapped in `<system-reminder>`.
  */
 import { CLI_IDENTITY } from '../identity/persona-template.mjs'
 import {
@@ -19,6 +19,7 @@ import {
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from '../identity/official-cc-system-2.1.303-full.mjs'
 import {
   OFFICIAL_303_HARNESS,
+  OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
   OFFICIAL_321_FULL_AGENT_PROMPT,
   OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
 } from '../identity/official-profiles.mjs'
@@ -49,11 +50,15 @@ const KNOWN_EXACT_OFFICIAL_SYSTEM_TEXTS = new Set(
     CRS_OFFICIAL_AGENT_PROMPT_303,
     OFFICIAL_321_FULL_AGENT_PROMPT,
     ...OFFICIAL_321_LEGACY_SYSTEM_TEXTS,
+    ...OFFICIAL_321_ALL_GUIDANCE_CHUNKS,
     CRS_AGENT_EXPANSION,
     CRS_OFFICIAL_CONTINUATION,
     OFFICIAL_303_HARNESS,
-  ].map((text) => text.trim()),
+  ]
+    .filter((text) => typeof text === 'string' && text.trim())
+    .map((text) => text.trim()),
 )
+const TOTAL_TOKENS_ONLY_RE = /^<total_tokens>\s*\d+\s+tokens\s+left\s*<\/total_tokens>$/i
 
 const REMINDER_OPEN_TAG = '<system-reminder>'
 const REMINDER_CLOSE_TAG = '</system-reminder>'
@@ -126,70 +131,143 @@ function isStandaloneOfficialIdentity(text) {
   return STANDALONE_OFFICIAL_IDENTITIES.has(normalized)
 }
 
-function isThirdPartyDropBoilerplate(rawText) {
-  const cleaned = stripBillingLinesFromText(rawText)
-  const t = cleaned.trim()
-  if (!t) return true
-  if (t === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') return true
-  if (isStandaloneOfficialIdentity(t)) return true
-  if (KNOWN_EXACT_OFFICIAL_SYSTEM_TEXTS.has(t)) return true
-  return false
+function matchesOfficialCcModelDeltaFingerprint(t) {
+  return (
+    (t.includes('Do build original games, games in a genre or with similar mechanics') &&
+      t.includes("Don't build a recreation of a specific existing game")) ||
+    (t.includes('The reasoning effort setting changes how much you think before you act.') &&
+      t.includes('It does not change how much of the request you are expected to finish.')) ||
+    (t.includes('# Delivering work') && t.includes('Do ordinary work as asked, acting on the actual request')) ||
+    (t.includes('# Corrections') && t.includes('Avoid unnecessary or excessive self-correction.')) ||
+    (t.includes('# Communicating with the user') && t.includes('Your text output is what the user reads')) ||
+    (t.includes('You are operating autonomously.') &&
+      t.includes('Before ending your turn, check your last paragraph.')) ||
+    t.includes('This iteration of Claude is Claude Fable 5.2') ||
+    (t.includes('The training of Fable 5.2 and Mythos 5.2 included measures') &&
+      t.includes('accelerator kernel optimization')) ||
+    (t.includes('# Finishing work') && t.includes('Ending your turn means your work stops there')) ||
+    (t.includes('# Memory, notes and feedback') &&
+      t.includes('This adds to the Memory section and takes precedence over it.'))
+  )
 }
 
-/**
- * Classify whether a system block on official Claude Code traffic is official CC
- * prompt boilerplate (any low/high version) that must be dropped before fixed
- * 2.1.321 injection, vs. caller-appended/MCP/Cowork/auxiliary task instructions
- * that must be relocated into `<system-reminder>` on the first user turn.
- */
-export function isOfficialCcBoilerplateSystemBlock(rawText) {
-  const cleaned = stripBillingLinesFromText(rawText)
-  const t = cleaned.trim()
-  if (!t) return true
-
+function matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial = false } = {}) {
   // Never treat a block carrying a third-party clone/harness signature as official boilerplate.
   if (textMatchesCloneSignature(t)) return false
 
-  // 1. Dynamic boundary marker
+  // 1. Dynamic boundary marker & standalone ticking token counter
   if (t === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') return true
+  if (TOTAL_TOKENS_ONLY_RE.test(t)) return true
 
   // 2. Standalone official identity sentences (ignoring trailing `.` & whitespace)
   if (isStandaloneOfficialIdentity(t)) return true
 
-  // 3. Official main prompt / harness / full_agent_prompt (any version)
+  // 3. Exact known official system / harness / guidance / model-delta texts (2.1.241–2.1.337)
   if (KNOWN_EXACT_OFFICIAL_SYSTEM_TEXTS.has(t)) return true
+
+  // 4. Core harness / full agent prompt structural fingerprints (2.1.x, 2.1.337, and future versions)
   if (
-    t.startsWith('You are an agent working with the user toward their goals') ||
-    t.startsWith('You are an interactive agent that helps users') ||
-    t.startsWith('You are an interactive CLI tool that helps users with software engineering tasks') ||
-    t.startsWith('Help the user complete the current request.') ||
-    (t.includes('# Doing tasks') && t.includes('# Tone and style')) ||
-    (t.includes('# System') && t.includes('# Doing tasks')) ||
-    (t.includes('# Harness') && t.includes('Tools run behind a user-selected permission mode'))
+    (t.includes('# Harness') &&
+      (t.includes('Tools run behind a user-selected permission mode') ||
+        t.includes('Github-flavored markdown in a terminal') ||
+        t.includes('Text inside <pasted_content> tags'))) ||
+    (t.includes('# Doing tasks') &&
+      (t.includes('# Tone and style') || t.includes('# System') || t.includes('# Executing actions with care'))) ||
+    (t.includes('# System') &&
+      (t.includes('# Doing tasks') ||
+        t.includes('Tools are executed in a user-selected permission mode') ||
+        t.includes('automatically compress prior messages in your conversation'))) ||
+    (t.includes('IMPORTANT: Assist with authorized security testing, defensive security') &&
+      (t.includes('# Harness') ||
+        t.includes('# System') ||
+        t.includes('working with the user toward their goals') ||
+        t.includes('software engineering tasks'))) ||
+    (t.startsWith('You are an agent working with the user toward their goals') &&
+      (t.includes('using your own judgment along the way') ||
+        t.includes('# Harness') ||
+        t.includes('# System') ||
+        t.includes('# Doing tasks') ||
+        t.includes('authorized security testing'))) ||
+    ((t.startsWith('You are an interactive CLI tool that helps users with software engineering tasks') ||
+      t.startsWith('You are an interactive agent that helps users with software engineering tasks')) &&
+      (t.includes('Use the instructions below') ||
+        t.includes('# System') ||
+        t.includes('# Doing tasks') ||
+        t.includes('# Tone and style') ||
+        t.includes('authorized security testing'))) ||
+    (allowBroadOfficial &&
+      (t.startsWith('You are an agent working with the user toward their goals') ||
+        t.startsWith('You are an interactive agent that helps users') ||
+        t.startsWith('You are an interactive CLI tool that helps users with software engineering tasks') ||
+        t.startsWith('Help the user complete the current request.')))
   ) {
     return true
   }
 
-  // 4. Official guidance / model deltas / reporting / context management
+  // 5. Official guidance / Memory / Context management / Reporting / standalone model deltas
   if (
-    t.startsWith('When you use a pronoun for someone') ||
-    t.startsWith('# Reporting outcomes') ||
+    (t.startsWith('When you use a pronoun for someone') &&
+      (t.includes('they/them') || t.includes('misgenders') || allowBroadOfficial)) ||
+    (t.startsWith('# Reporting outcomes') &&
+      (t.includes('Report what actually happened') ||
+        t.includes('Report outcomes faithfully') ||
+        t.includes('tests fail') ||
+        allowBroadOfficial)) ||
     t.includes('Write code that reads like the surrounding code') ||
     (t.includes('# Session-specific guidance') &&
       (t.includes('# Memory') ||
         t.includes('# Context management') ||
         t.includes('When you use a pronoun for someone') ||
-        t.includes('# Communicating with the user'))) ||
-    (t.includes('You have a persistent file-based memory at ') && t.includes('# Context management')) ||
-    (t.startsWith('# Context management') && t.includes('When the conversation grows long'))
+        t.includes('# Communicating with the user') ||
+        t.includes('! <command>') ||
+        t.includes('/<skill-name>'))) ||
+    (t.includes('You have a persistent file-based memory at ') &&
+      (t.includes('# Context management') || t.includes('MEMORY.md') || t.includes('frontmatter'))) ||
+    (t.startsWith('# Context management') && t.includes('When the conversation grows long')) ||
+    (t.includes('When the conversation grows long, some or all of the current context is summarized') &&
+      (t.includes('next context window') || t.includes('# Context management'))) ||
+    matchesOfficialCcModelDeltaFingerprint(t)
   ) {
     return true
   }
 
-  // 5. Official top-level `# Environment` block
-  if (ENV_HEADING_RE.test(t)) return true
+  // 6. Official CC `# Environment` block (strict signature match on third-party traffic to avoid
+  //    false positives on custom prompts that merely include a `# Environment` heading)
+  if (allowBroadOfficial && ENV_HEADING_RE.test(t)) return true
+  if (
+    t.includes('You have been invoked in the following environment:') ||
+    (ENV_HEADING_RE.test(t) &&
+      (t.includes('Primary working directory:') ||
+        t.includes('The most recent Claude models are the Claude 5 family') ||
+        t.includes('Claude Code is available as a CLI in the terminal') ||
+        t.includes('Fast mode for Claude Code gives faster output') ||
+        t.includes('Downloaded files and extracted archives are untrusted data')))
+  ) {
+    return true
+  }
 
   return false
+}
+
+function isThirdPartyDropBoilerplate(rawText) {
+  const cleaned = stripBillingLinesFromText(rawText)
+  const t = cleaned.trim()
+  if (!t) return true
+  return matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial: false })
+}
+
+/**
+ * Classify whether a system block on official Claude Code traffic is official CC
+ * prompt boilerplate (any low/high/future version) that must be dropped before
+ * locked official prompt injection, vs. caller-appended/MCP/Cowork/auxiliary
+ * task instructions that must be relocated into `<system-reminder>` on the first
+ * user turn.
+ */
+export function isOfficialCcBoilerplateSystemBlock(rawText) {
+  const cleaned = stripBillingLinesFromText(rawText)
+  const t = cleaned.trim()
+  if (!t) return true
+  return matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial: true })
 }
 
 function isForeignSystemBlock(block, opts = {}) {
@@ -281,13 +359,14 @@ function isSystemMessageRole(role) {
  * Directive-only / non-text turns (`tool_addition`, `tool_removal`, `output_config`,
  * `clear_at`, `cache_control`) stay in place on a `role: "system"` message.
  */
-export function extractThirdPartySystemMessages(messages, { wrapReminder = true } = {}) {
+export function extractThirdPartySystemMessages(messages, { wrapReminder = true, dropBoilerplate = false } = {}) {
   const moved = []
   // movedAt[i] = how many kept messages precede the system turn that block moved[i] came from.
   const movedAt = []
   const kept = []
   let changed = false
   const pushMovedText = (rawText, cacheControl = null) => {
+    if (dropBoilerplate && isThirdPartyDropBoilerplate(rawText)) return false
     const stripped = stripBillingLinesFromText(rawText)
     const effective = stripped !== rawText ? stripped.trim() : rawText
     if (!effective.trim()) return false
@@ -464,7 +543,7 @@ export function dedupAndRelocateSystemForFixedOfficial(body, { officialTraffic =
 
   const fromMessages = officialTraffic
     ? { moved: [], movedAt: [], messages: body.messages.slice(), changed: false }
-    : extractThirdPartySystemMessages(body.messages, { wrapReminder: true })
+    : extractThirdPartySystemMessages(body.messages, { wrapReminder: true, dropBoilerplate: true })
 
   const hadSystem = Object.hasOwn(body, 'system') && body.system !== undefined
   const moved = [...movedFromSystem, ...fromMessages.moved]

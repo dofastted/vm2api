@@ -18,8 +18,36 @@ import vm from 'node:vm'
 import { assertSafeToolDescriptionRegex } from './tool-description-rules.mjs'
 
 export const CRAGGEMINI_INBOUND_SYSTEM_MODES = Object.freeze(['default', 'strict_pure', 'keyword_replace'])
+export const CRAGGEMINI_SYSTEM_PLACEMENTS = Object.freeze(['contents', 'system_prompt_append'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_MATCH_TYPES = Object.freeze(['literal', 'regex'])
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_ACTIONS = Object.freeze(['remove', 'replace'])
+
+export const TOP_LEVEL_SYSTEM_KEYS = Object.freeze([
+  'system',
+  'systemInstruction',
+  'system_instruction',
+  'instructions',
+])
+
+const PROTOCOL_OWNED_SYSTEM_KEYS = Object.freeze({
+  anthropic: new Set(['system']),
+  'openai-chat': new Set(),
+  'openai-responses': new Set(['instructions']),
+  gemini: new Set(['systemInstruction']),
+})
+
+export function stripForeignTopLevelSystemKeys(obj, protocol) {
+  if (!isPlainObj(obj) || !Object.hasOwn(PROTOCOL_OWNED_SYSTEM_KEYS, protocol)) return []
+  const owned = PROTOCOL_OWNED_SYSTEM_KEYS[protocol]
+  const removed = []
+  for (const key of TOP_LEVEL_SYSTEM_KEYS) {
+    if (!owned.has(key) && Object.hasOwn(obj, key)) {
+      delete obj[key]
+      removed.push(key)
+    }
+  }
+  return removed
+}
 
 export const CRAGGEMINI_SYSTEM_PROMPT_RULE_LIMITS = Object.freeze({
   maxRules: 64,
@@ -90,6 +118,23 @@ export function normalizeCragGeminiInboundSystemMode(value) {
   return 'default'
 }
 
+export function normalizeCragGeminiSystemPlacement(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (raw === 'system_prompt_append' || raw === 'system' || raw === 'append' || raw === 'system_instruction') {
+    return 'system_prompt_append'
+  }
+  if (
+    raw === 'contents' ||
+    raw === 'user_attachment' ||
+    raw === 'userattachment' ||
+    raw === 'attach' ||
+    raw === 'user_contents'
+  ) {
+    return 'contents'
+  }
+  return 'contents'
+}
+
 export function normalizeCragGeminiSystemPromptRules(raw) {
   if (!Array.isArray(raw)) return []
   const out = []
@@ -133,6 +178,20 @@ export function validateCragGeminiInboundSystemConfig(compat = {}) {
     const raw = String(compat.craggemini_inbound_system_mode).trim()
     if (!CRAGGEMINI_INBOUND_SYSTEM_MODES.includes(raw)) {
       problems.push(`craggemini_inbound_system_mode 必须是 ${CRAGGEMINI_INBOUND_SYSTEM_MODES.join(' / ')}，收到 ${raw}`)
+    }
+  }
+  if (compat.craggemini_system_placement != null) {
+    if (typeof compat.craggemini_system_placement !== 'string') {
+      problems.push(
+        `craggemini_system_placement 必须是 ${CRAGGEMINI_SYSTEM_PLACEMENTS.join(' / ')}，收到 ${String(compat.craggemini_system_placement)}`,
+      )
+    } else if (compat.craggemini_system_placement.trim() !== '') {
+      const rawPlacement = compat.craggemini_system_placement.trim()
+      if (!CRAGGEMINI_SYSTEM_PLACEMENTS.includes(rawPlacement)) {
+        problems.push(
+          `craggemini_system_placement 必须是 ${CRAGGEMINI_SYSTEM_PLACEMENTS.join(' / ')}，收到 ${rawPlacement}`,
+        )
+      }
     }
   }
   if (compat.craggemini_system_prompt_rules != null) {

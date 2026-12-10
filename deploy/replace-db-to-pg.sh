@@ -66,6 +66,7 @@ REDIS_DATA_DIR_ARG=""
 EXTERNAL_PG=0
 NO_REDIS=0
 AUTO_INSTALL_DEPS=1
+USE_PGDG_PG18="${VM2API_PGDG_PG18:-0}"
 AUTO_CATCHUP=1
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
@@ -108,6 +109,7 @@ usage() {
   --pg-data-dir PATH         指定本地 PG 数据目录（隐含 --local-data）
   --redis-data-dir PATH      指定本地 Redis 数据目录（隐含 --local-data）
   --no-redis                 不启用 Redis L2，仅启用 L1 + PG LISTEN/NOTIFY 缓存
+  --pgdg-pg18                原生 apt 模式添加 PGDG 官方源安装 postgresql-18（或设 VM2API_PGDG_PG18=1）
 
 依赖与迁移控制:
   --install-deps             自动安装缺失的宿主/PG/Node 依赖（默认开启）
@@ -144,6 +146,7 @@ while [ $# -gt 0 ]; do
     --pg-data-dir) PG_DATA_DIR_ARG="$2"; LOCAL_DATA=1; shift 2 ;;
     --redis-data-dir) REDIS_DATA_DIR_ARG="$2"; LOCAL_DATA=1; shift 2 ;;
     --no-redis) NO_REDIS=1; shift ;;
+    --pgdg-pg18) USE_PGDG_PG18=1; shift ;;
     --install-deps) AUTO_INSTALL_DEPS=1; shift ;;
     --no-install-deps) AUTO_INSTALL_DEPS=0; shift ;;
     --check-deps) CHECK_DEPS_ONLY=1; shift ;;
@@ -879,12 +882,390 @@ ensure_base_host_deps() {
   ok "宿主机基础与 PostgreSQL 客户端依赖（curl/openssl/python3/psql/pg_dump/pg_isready）已就绪"
 }
 
+# --- Native PG/Redis tuning helpers (begin) ---
+resolve_pgdg_apt_codename() {
+  local os_release="${1:-/etc/os-release}"
+  [ -r "$os_release" ] || return 1
+  local os_id="" codename="" line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ID=*|VERSION_CODENAME=*)
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        if [ "$key" = "ID" ]; then
+          os_id="$val"
+        else
+          codename="$val"
+        fi
+        ;;
+    esac
+  done < "$os_release"
+  case "$os_id" in
+    debian|ubuntu) ;;
+    *) return 1 ;;
+  esac
+  if [[ "$codename" =~ ^[a-z0-9-]+$ ]]; then
+    printf '%s\n' "$codename"
+    return 0
+  fi
+  return 1
+}
+
+setup_pgdg_pg18_apt_repo() {
+  local os_release="${1:-/etc/os-release}"
+  local codename
+  if ! codename="$(resolve_pgdg_apt_codename "$os_release")"; then
+    warn "当前系统非 Debian/Ubuntu 或缺少 VERSION_CODENAME，跳过 PGDG PG18 源配置，回退系统默认源"
+    return 1
+  fi
+  if grep -qs 'apt\.postgresql\.org/pub/repos/apt' /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources 2>/dev/null; then
+    info "检测到已配置 PGDG apt 源 (${codename}-pgdg)"
+    return 0
+  fi
+  install_os_pkgs ca-certificates curl || return 1
+  local key_dir="/usr/share/postgresql-common/pgdg"
+  local key_file="${key_dir}/apt.postgresql.org.asc"
+  local list_file="/etc/apt/sources.list.d/pgdg.list"
+  install -d -m 0755 "$key_dir"
+  info "配置 PGDG 官方源 (${codename}-pgdg) 以安装 postgresql-18..."
+  curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "${key_file}.tmp" || {
+    rm -f "${key_file}.tmp"
+    warn "下载 PGDG 公钥失败，回退系统默认源"
+    return 1
+  }
+  chmod 0644 "${key_file}.tmp"
+  mv -f "${key_file}.tmp" "$key_file"
+  printf 'deb [signed-by=%s] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
+    "$key_file" "$codename" > "${list_file}.tmp"
+  chmod 0644 "${list_file}.tmp"
+  mv -f "${list_file}.tmp" "$list_file"
+  APT_UPDATED=0
+  ok "PGDG apt 源已写入 ${list_file}"
+}
+
+detect_host_mem_gb() {
+  local meminfo="${1:-/proc/meminfo}"
+  if [[ "${VM2API_HOST_MEM_GB:-}" =~ ^[0-9]+$ ]] && [ "${VM2API_HOST_MEM_GB}" -gt 0 ]; then
+    printf '%s\n' "$VM2API_HOST_MEM_GB"
+    return 0
+  fi
+  local kb=""
+  if [ -r "$meminfo" ]; then
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo" 2>/dev/null || true)"
+  fi
+  if [[ "$kb" =~ ^[0-9]+$ ]] && [ "$kb" -gt 0 ]; then
+    local gb=$(( (kb + 524288) / 1048576 ))
+    [ "$gb" -lt 1 ] && gb=1
+    printf '%s\n' "$gb"
+    return 0
+  fi
+  printf '4\n'
+}
+
+resolve_native_memory_tier() {
+  local mem_gb="${1:-4}"
+  if ! [[ "$mem_gb" =~ ^[0-9]+$ ]] || [ "$mem_gb" -le 0 ]; then
+    mem_gb=4
+  fi
+  if [ "$mem_gb" -le 6 ]; then
+    TIER_PG_SHARED_BUFFERS="256MB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="768MB"
+    TIER_PG_WORK_MEM="8MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="128MB"
+    TIER_PG_MAX_WAL_SIZE="1GB"
+    TIER_PG_IO_WORKERS="2"
+    TIER_REDIS_MAXMEMORY="256mb"
+  elif [ "$mem_gb" -le 11 ]; then
+    TIER_PG_SHARED_BUFFERS="512MB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="2GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="256MB"
+    TIER_PG_MAX_WAL_SIZE="2GB"
+    TIER_PG_IO_WORKERS="4"
+    TIER_REDIS_MAXMEMORY="512mb"
+  elif [ "$mem_gb" -le 24 ]; then
+    TIER_PG_SHARED_BUFFERS="1GB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="4GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="256MB"
+    TIER_PG_MAX_WAL_SIZE="2GB"
+    TIER_PG_IO_WORKERS="4"
+    TIER_REDIS_MAXMEMORY="512mb"
+  else
+    TIER_PG_SHARED_BUFFERS="2GB"
+    TIER_PG_EFFECTIVE_CACHE_SIZE="8GB"
+    TIER_PG_WORK_MEM="16MB"
+    TIER_PG_MAINTENANCE_WORK_MEM="512MB"
+    TIER_PG_MAX_WAL_SIZE="4GB"
+    TIER_PG_IO_WORKERS="6"
+    TIER_REDIS_MAXMEMORY="1gb"
+  fi
+}
+
+detect_pg_wal_compression() {
+  local pg_major="${1:-}"
+  local pg_cfg_bin="${2:-}"
+  if [ -n "${PG_WAL_COMPRESSION:-}" ]; then
+    printf '%s\n' "$PG_WAL_COMPRESSION"
+    return 0
+  fi
+  if [ -z "$pg_cfg_bin" ]; then
+    if [ -n "$pg_major" ] && [ -x "/usr/lib/postgresql/${pg_major}/bin/pg_config" ]; then
+      pg_cfg_bin="/usr/lib/postgresql/${pg_major}/bin/pg_config"
+    else
+      pg_cfg_bin="$(command -v pg_config 2>/dev/null || true)"
+    fi
+  fi
+  if [ -n "$pg_cfg_bin" ] && [ -x "$pg_cfg_bin" ]; then
+    local cfg_flags=""
+    cfg_flags="$("$pg_cfg_bin" --configure 2>/dev/null || true)"
+    if printf '%s' "$cfg_flags" | grep -q -- '--with-lz4'; then
+      printf 'lz4\n'
+      return 0
+    fi
+  fi
+  printf 'pglz\n'
+}
+
+render_native_pg_conf() {
+  local pg_major="${1:-18}"
+  local pg_port="${2:-5432}"
+  local wal_comp="${3:-pglz}"
+  local mem_gb="${4:-$(detect_host_mem_gb)}"
+  local enable_pgss="${5:-1}"
+  resolve_native_memory_tier "$mem_gb"
+
+  local max_conn="${PG_MAX_CONNECTIONS:-200}"
+  local shared_buf="${PG_SHARED_BUFFERS:-$TIER_PG_SHARED_BUFFERS}"
+  local eff_cache="${PG_EFFECTIVE_CACHE_SIZE:-$TIER_PG_EFFECTIVE_CACHE_SIZE}"
+  local work_mem="${PG_WORK_MEM:-$TIER_PG_WORK_MEM}"
+  local maint_mem="${PG_MAINTENANCE_WORK_MEM:-$TIER_PG_MAINTENANCE_WORK_MEM}"
+  local wal_buf="${PG_WAL_BUFFERS:-16MB}"
+  local ckpt_target="${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}"
+  local max_wal="${PG_MAX_WAL_SIZE:-$TIER_PG_MAX_WAL_SIZE}"
+  local idle_tx_ms="${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}"
+  local rand_cost="${PG_RANDOM_PAGE_COST:-1.1}"
+  local slow_ms="${PG_LOG_MIN_DURATION_MS:-200}"
+  local av_insert="${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}"
+  local io_method="${PG_IO_METHOD:-worker}"
+  local io_workers="${PG_IO_WORKERS:-$TIER_PG_IO_WORKERS}"
+
+  cat <<EOF
+# Managed by vm2api deploy/replace-db-to-pg.sh (host_mem_gb=${mem_gb}, pg_major=${pg_major})
+listen_addresses = '127.0.0.1'
+port = ${pg_port}
+max_connections = ${max_conn}
+shared_buffers = '${shared_buf}'
+effective_cache_size = '${eff_cache}'
+work_mem = '${work_mem}'
+maintenance_work_mem = '${maint_mem}'
+wal_buffers = '${wal_buf}'
+wal_compression = '${wal_comp}'
+checkpoint_completion_target = ${ckpt_target}
+max_wal_size = '${max_wal}'
+idle_in_transaction_session_timeout = ${idle_tx_ms}
+random_page_cost = ${rand_cost}
+log_min_duration_statement = ${slow_ms}
+autovacuum_vacuum_insert_scale_factor = ${av_insert}
+EOF
+  if [ "$enable_pgss" = "1" ]; then
+    cat <<'EOF'
+shared_preload_libraries = 'pg_stat_statements'
+pg_stat_statements.max = 5000
+pg_stat_statements.track = 'top'
+EOF
+  fi
+  if [[ "$pg_major" =~ ^[0-9]+$ ]] && [ "$pg_major" -ge 18 ]; then
+    cat <<EOF
+# PostgreSQL 18 async I/O (default 'worker' for broad kernel/seccomp safety)
+io_method = '${io_method}'
+io_workers = ${io_workers}
+EOF
+  fi
+}
+
+render_native_redis_conf() {
+  local redis_port="${1:-6379}"
+  local redis_password="${2:-}"
+  local mem_gb="${3:-$(detect_host_mem_gb)}"
+  resolve_native_memory_tier "$mem_gb"
+
+  local redis_bind="${REDIS_BIND:-127.0.0.1 ::1}"
+  local redis_maxmem="${REDIS_MAXMEMORY:-$TIER_REDIS_MAXMEMORY}"
+  local redis_policy="${REDIS_MAXMEMORY_POLICY:-volatile-lru}"
+  local esc_pass="${redis_password//\\/\\\\}"
+  esc_pass="${esc_pass//\"/\\\"}"
+
+  cat <<EOF
+# Managed by vm2api deploy/replace-db-to-pg.sh (host_mem_gb=${mem_gb})
+# Compatible with Redis 7.0+ / Redis 8 / Valkey 8 classic command subset
+bind ${redis_bind}
+protected-mode yes
+port ${redis_port}
+requirepass "${esc_pass}"
+appendonly yes
+appendfsync everysec
+auto-aof-rewrite-percentage 100
+maxmemory ${redis_maxmem}
+maxmemory-policy ${redis_policy}
+EOF
+}
+# --- Native PG/Redis tuning helpers (end) ---
+
+apply_native_pg_conf() {
+  local pg_port="$1"
+  local pg_conf_dir="" pg_major=""
+
+  if [ -d /etc/postgresql ]; then
+    if [ "$USE_PGDG_PG18" = 1 ] && [ -f /etc/postgresql/18/main/postgresql.conf ]; then
+      pg_conf_dir="/etc/postgresql/18/main"
+      pg_major="18"
+    else
+      local ver_dir ver
+      while IFS= read -r ver; do
+        [ -n "$ver" ] || continue
+        if [ -f "/etc/postgresql/${ver}/main/postgresql.conf" ]; then
+          pg_conf_dir="/etc/postgresql/${ver}/main"
+          pg_major="$ver"
+          break
+        fi
+        for ver_dir in "/etc/postgresql/${ver}"/*; do
+          if [ -f "${ver_dir}/postgresql.conf" ]; then
+            pg_conf_dir="$ver_dir"
+            pg_major="$ver"
+            break 2
+          fi
+        done
+      done < <(find /etc/postgresql -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | grep -E '^[0-9]+$' | sort -rn)
+    fi
+  fi
+
+  if [ -z "$pg_conf_dir" ]; then
+    local candidate
+    for candidate in /var/lib/pgsql/data /var/lib/postgresql/data; do
+      if [ -f "${candidate}/postgresql.conf" ]; then
+        pg_conf_dir="$candidate"
+        if [ -r "${candidate}/PG_VERSION" ]; then
+          pg_major="$(tr -dc '0-9' < "${candidate}/PG_VERSION" | head -c 4)"
+        fi
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$pg_conf_dir" ]; then
+    warn "未找到原生 PostgreSQL postgresql.conf，跳过 99-vm2api.conf 调优 drop-in 下发"
+    return 1
+  fi
+  if [ -z "$pg_major" ] && command -v postgres >/dev/null 2>&1; then
+    pg_major="$(postgres -V 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)"
+  fi
+  pg_major="${pg_major:-16}"
+
+  local mem_gb wal_comp enable_pgss=1 pg_cfg_bin="" pkglibdir=""
+  mem_gb="$(detect_host_mem_gb)"
+  wal_comp="$(detect_pg_wal_compression "$pg_major")"
+  if [ -x "/usr/lib/postgresql/${pg_major}/bin/pg_config" ]; then
+    pg_cfg_bin="/usr/lib/postgresql/${pg_major}/bin/pg_config"
+  else
+    pg_cfg_bin="$(command -v pg_config 2>/dev/null || true)"
+  fi
+  if [ -n "$pg_cfg_bin" ] && [ -x "$pg_cfg_bin" ]; then
+    pkglibdir="$("$pg_cfg_bin" --pkglibdir 2>/dev/null || true)"
+    if [ -n "$pkglibdir" ] && [ ! -f "${pkglibdir}/pg_stat_statements.so" ]; then
+      enable_pgss=0
+      warn "未检测到 ${pkglibdir}/pg_stat_statements.so，跳过 shared_preload_libraries = 'pg_stat_statements'"
+    fi
+  elif [ -d "/usr/lib/postgresql/${pg_major}/lib" ] && [ ! -f "/usr/lib/postgresql/${pg_major}/lib/pg_stat_statements.so" ]; then
+    enable_pgss=0
+    warn "未检测到 /usr/lib/postgresql/${pg_major}/lib/pg_stat_statements.so，跳过 pg_stat_statements 预加载"
+  fi
+
+  local conf_d="${pg_conf_dir}/conf.d"
+  local dropin="${conf_d}/99-vm2api.conf"
+  local main_conf="${pg_conf_dir}/postgresql.conf"
+  mkdir -p "$conf_d"
+  render_native_pg_conf "$pg_major" "$pg_port" "$wal_comp" "$mem_gb" "$enable_pgss" > "${dropin}.tmp"
+  chmod 0644 "${dropin}.tmp"
+  if id postgres >/dev/null 2>&1; then
+    chown postgres:postgres "$conf_d" "${dropin}.tmp" 2>/dev/null || true
+  fi
+  mv -f "${dropin}.tmp" "$dropin"
+
+  if ! grep -Eq "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\\.d'" "$main_conf" 2>/dev/null; then
+    printf "\ninclude_dir = 'conf.d'\n" >> "$main_conf"
+  fi
+  info "已下发原生 PostgreSQL ${pg_major} 调优 drop-in: ${dropin} (mem=${mem_gb}GB, wal_compression=${wal_comp}, port=${pg_port})"
+  return 0
+}
+
+apply_native_redis_conf() {
+  local redis_port="$1"
+  local redis_password="$2"
+  local main_conf="" candidate
+  for candidate in /etc/redis/redis.conf /etc/redis.conf /etc/valkey/valkey.conf; do
+    if [ -f "$candidate" ]; then
+      main_conf="$candidate"
+      break
+    fi
+  done
+  if [ -z "$main_conf" ]; then
+    warn "未找到原生 Redis/Valkey 主配置文件，跳过 vm2api.conf drop-in 下发"
+    return 1
+  fi
+  local dropin_dir dropin mem_gb svc_group=""
+  dropin_dir="$(dirname "$main_conf")"
+  dropin="${dropin_dir}/vm2api.conf"
+  mem_gb="$(detect_host_mem_gb)"
+  (
+    umask 077
+    render_native_redis_conf "$redis_port" "$redis_password" "$mem_gb" > "${dropin}.tmp"
+  )
+  if getent group redis >/dev/null 2>&1; then
+    svc_group="redis"
+  elif getent group valkey >/dev/null 2>&1; then
+    svc_group="valkey"
+  fi
+  if [ -n "$svc_group" ]; then
+    chown "root:${svc_group}" "${dropin}.tmp" 2>/dev/null || true
+    chmod 0640 "${dropin}.tmp"
+  else
+    chmod 0600 "${dropin}.tmp"
+  fi
+  mv -f "${dropin}.tmp" "$dropin"
+
+  if ! grep -Eq "^[[:space:]]*include[[:space:]]+${dropin}[[:space:]]*$" "$main_conf" 2>/dev/null; then
+    printf '\ninclude %s\n' "$dropin" >> "$main_conf"
+  fi
+  info "已下发原生 Redis 调优 drop-in: ${dropin} (mem=${mem_gb}GB, port=${redis_port}, policy=${REDIS_MAXMEMORY_POLICY:-volatile-lru})"
+  return 0
+}
+
 ensure_native_pg_redis_deps() {
   local mgr
   mgr="$(detect_pkg_mgr)"
   local -a native_pkgs=()
 
-  if ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
+  if [ "$USE_PGDG_PG18" = 1 ] && [ "$mgr" = "apt" ] && [ ! -x /usr/lib/postgresql/18/bin/postgres ]; then
+    if [ "$AUTO_INSTALL_DEPS" != 1 ]; then
+      err "缺少 postgresql-18（已启用 --no-install-deps，请手动配置 PGDG 源安装 postgresql-18）"
+      return 1
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+      err "配置 PGDG PG18 源并安装 postgresql-18 需要 root 权限（请使用 sudo 运行）"
+      return 1
+    fi
+    if setup_pgdg_pg18_apt_repo; then
+      native_pkgs+=(postgresql-18 postgresql-client-18)
+    elif ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
+      native_pkgs+=(postgresql postgresql-client)
+    fi
+  elif ! command -v postgres >/dev/null 2>&1 && ! [ -d /etc/postgresql ] && ! command -v initdb >/dev/null 2>&1; then
     case "$mgr" in
       apt) native_pkgs+=(postgresql postgresql-client) ;;
       dnf|yum) native_pkgs+=(postgresql-server postgresql) ;;
@@ -893,7 +1274,7 @@ ensure_native_pg_redis_deps() {
     esac
   fi
 
-  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && ! command -v redis-server >/dev/null 2>&1; then
+  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && ! command -v redis-server >/dev/null 2>&1 && ! command -v valkey-server >/dev/null 2>&1; then
     case "$mgr" in
       apt) native_pkgs+=(redis-server) ;;
       dnf|yum|apk) native_pkgs+=(redis) ;;
@@ -916,10 +1297,23 @@ provision_native_pg_redis() {
   if command -v postgresql-setup >/dev/null 2>&1 && [ ! -f /var/lib/pgsql/data/PG_VERSION ]; then
     postgresql-setup --initdb || true
   fi
+  local pg_conf_applied=0
+  if apply_native_pg_conf "$PG_PORT"; then
+    pg_conf_applied=1
+  fi
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable --now postgresql >/dev/null 2>&1 || systemctl start postgresql
+    systemctl enable postgresql >/dev/null 2>&1 || true
+    if [ "$pg_conf_applied" = 1 ]; then
+      systemctl restart postgresql
+    else
+      systemctl start postgresql
+    fi
   elif command -v service >/dev/null 2>&1; then
-    service postgresql start
+    if [ "$pg_conf_applied" = 1 ]; then
+      service postgresql restart
+    else
+      service postgresql start
+    fi
   fi
 
   local pg_ready=0
@@ -962,17 +1356,64 @@ ALTER SCHEMA public OWNER TO "${PG_USER}";
 SQL
   ok "宿主机原生 PostgreSQL 角色与数据库已就绪"
 
-  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && command -v redis-server >/dev/null 2>&1; then
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl enable --now redis-server >/dev/null 2>&1 || systemctl enable --now redis >/dev/null 2>&1 || true
-    elif command -v service >/dev/null 2>&1; then
-      service redis-server start >/dev/null 2>&1 || true
+  if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ] && { command -v redis-server >/dev/null 2>&1 || command -v valkey-server >/dev/null 2>&1; }; then
+    if [ -z "$REDIS_PASSWORD" ]; then
+      REDIS_PASSWORD="$(gen_secret)"
+      env_set REDIS_PASSWORD "$REDIS_PASSWORD"
     fi
-    # Use passwordless local redis URL if system redis-server has no requirepass configured
-    if command -v redis-cli >/dev/null 2>&1 && redis-cli -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null | grep -qx PONG; then
-      REDIS_PASSWORD=""
-      TARGET_REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
-      ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪"
+    TARGET_REDIS_URL="redis://:$(url_encode "$REDIS_PASSWORD")@127.0.0.1:${REDIS_PORT}/0"
+    local redis_conf_applied=0
+    if apply_native_redis_conf "$REDIS_PORT" "$REDIS_PASSWORD"; then
+      redis_conf_applied=1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      local rsvc=""
+      for rsvc in redis-server redis valkey-server; do
+        if systemctl cat "${rsvc}.service" >/dev/null 2>&1; then
+          systemctl enable "$rsvc" >/dev/null 2>&1 || true
+          if [ "$redis_conf_applied" = 1 ]; then
+            systemctl restart "$rsvc" >/dev/null 2>&1 || true
+          else
+            systemctl start "$rsvc" >/dev/null 2>&1 || true
+          fi
+          break
+        fi
+      done
+    elif command -v service >/dev/null 2>&1; then
+      if [ "$redis_conf_applied" = 1 ]; then
+        service redis-server restart >/dev/null 2>&1 || service redis restart >/dev/null 2>&1 || true
+      else
+        service redis-server start >/dev/null 2>&1 || service redis start >/dev/null 2>&1 || true
+      fi
+    fi
+
+    local redis_cli_bin=""
+    if command -v redis-cli >/dev/null 2>&1; then
+      redis_cli_bin="redis-cli"
+    elif command -v valkey-cli >/dev/null 2>&1; then
+      redis_cli_bin="valkey-cli"
+    fi
+    local redis_ok=0
+    if [ -n "$redis_cli_bin" ]; then
+      if [ "$redis_conf_applied" = 1 ]; then
+        for _ in $(seq 1 10); do
+          if "$redis_cli_bin" -h 127.0.0.1 -p "$REDIS_PORT" -a "$REDIS_PASSWORD" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
+            redis_ok=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$redis_ok" = 1 ]; then
+          ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪（已启用 requirepass / AOF / ${REDIS_MAXMEMORY_POLICY:-volatile-lru}）"
+        else
+          warn "宿主机原生 Redis 认证探活未通过，请检查 redis 服务日志（vm2api 启动时将按需降级为 L1 + PG LISTEN/NOTIFY）"
+        fi
+      elif "$redis_cli_bin" -h 127.0.0.1 -p "$REDIS_PORT" ping 2>/dev/null | grep -qx PONG; then
+        warn "未写入 Redis drop-in，沿用宿主机现有无密码本地 Redis (127.0.0.1:${REDIS_PORT})"
+        REDIS_PASSWORD=""
+        TARGET_REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
+        ok "宿主机原生 Redis (127.0.0.1:${REDIS_PORT}) 已就绪"
+      fi
     fi
   fi
 }
@@ -1731,6 +2172,9 @@ PG_CONTAINER_NAME="$(env_get VM2API_PG_CONTAINER_NAME)"
 PG_CONTAINER_NAME="${PG_CONTAINER_NAME:-vm2api-postgres}"
 REDIS_CONTAINER_NAME="$(env_get VM2API_REDIS_CONTAINER_NAME)"
 REDIS_CONTAINER_NAME="${REDIS_CONTAINER_NAME:-vm2api-redis}"
+REDIS_STATE_CONTAINER_NAME="$(env_get VM2API_REDIS_STATE_CONTAINER_NAME)"
+REDIS_STATE_CONTAINER_NAME="${REDIS_STATE_CONTAINER_NAME:-vm2api-redis-state}"
+REDIS_STATE_DISABLED_FLAG="$(env_get VM2API_REDIS_STATE_DISABLED)"
 
 if [ "$EXTERNAL_PG" = 1 ]; then
   TARGET_DSN="$DATABASE_URL_ARG"
@@ -1770,7 +2214,18 @@ else
     REDIS_PASSWORD="$(gen_secret)"
   fi
   TARGET_REDIS_URL="redis://:$(url_encode "$REDIS_PASSWORD")@127.0.0.1:${REDIS_PORT}/0"
-  info "目标缓存: L1 + 本地(${RESOLVED_PG_RUNTIME}) Redis 127.0.0.1:${REDIS_PORT}"
+  REDIS_STATE_PORT=""
+  if [ "$RESOLVED_PG_RUNTIME" = "docker" ] && [ "$REDIS_STATE_DISABLED_FLAG" != "1" ] && [ "$REDIS_STATE_DISABLED_FLAG" != "true" ]; then
+    REDIS_STATE_PORT="$(env_get VM2API_REDIS_STATE_PORT)"
+    REDIS_STATE_PORT="${REDIS_STATE_PORT:-6380}"
+    if [ "$REDIS_STATE_PORT" = "$REDIS_PORT" ]; then
+      REDIS_STATE_PORT="6381"
+    fi
+    REDIS_STATE_PORT="$(resolve_safe_local_port "Redis-State" "$REDIS_STATE_PORT" 0 "$REDIS_STATE_CONTAINER_NAME" 6380 6409 "$RESOLVED_PG_RUNTIME")"
+    info "目标缓存: L1 + 本地(docker) 双 Redis（cache 127.0.0.1:${REDIS_PORT}, state 127.0.0.1:${REDIS_STATE_PORT}）"
+  else
+    info "目标缓存: L1 + 本地(${RESOLVED_PG_RUNTIME}) Redis 127.0.0.1:${REDIS_PORT}"
+  fi
 fi
 
 # External target pre-flight probe + zero-downtime SQLite schema/hazard preflight BEFORE stopping control plane
@@ -1836,6 +2291,9 @@ fi
 if [ "$NO_REDIS" = 0 ] && [ -z "$REDIS_URL_ARG" ]; then
   env_set REDIS_PASSWORD "$REDIS_PASSWORD"
   env_set VM2API_REDIS_PORT "$REDIS_PORT"
+  if [ -n "${REDIS_STATE_PORT:-}" ]; then
+    env_set VM2API_REDIS_STATE_PORT "$REDIS_STATE_PORT"
+  fi
 fi
 if [ "$LOCAL_DATA" = 1 ]; then
   if [ -n "$PG_DATA_DIR_ARG" ]; then
@@ -1845,8 +2303,14 @@ if [ "$LOCAL_DATA" = 1 ]; then
   fi
   if [ -n "$REDIS_DATA_DIR_ARG" ]; then
     env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
+    if [ -n "${REDIS_STATE_PORT:-}" ] && [ -z "$(env_get VM2API_REDIS_STATE_DATA_DIR)" ]; then
+      env_set VM2API_REDIS_STATE_DATA_DIR "${REDIS_DATA_DIR_ARG%/}-state"
+    fi
   elif [ "$HOST_DATA_DIR" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
     env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+    if [ -n "${REDIS_STATE_PORT:-}" ] && [ -z "$(env_get VM2API_REDIS_STATE_DATA_DIR)" ]; then
+      env_set VM2API_REDIS_STATE_DATA_DIR "./.local/arm64/data/redis-state"
+    fi
   fi
   if [ "$RESOLVED_PG_RUNTIME" = "docker" ]; then
     ensure_compose_file_includes "docker-compose.local.yml"
@@ -1884,6 +2348,7 @@ start_local_pg_redis() {
         local pg_host_dir="${PG_DATA_DIR_ARG:-${HOST_DATA_DIR}/postgres}"
         mkdir -p "$pg_host_dir"
         env -u DOCKER_DEFAULT_PLATFORM docker run -d --name "$PG_CONTAINER_NAME" --restart unless-stopped \
+          --shm-size "${PG_SHM_SIZE:-256mb}" \
           -e POSTGRES_USER="$PG_USER" \
           -e POSTGRES_PASSWORD="$PG_PASSWORD" \
           -e POSTGRES_DB="$PG_DB" \
@@ -1893,16 +2358,24 @@ start_local_pg_redis() {
           --health-cmd "pg_isready -U ${PG_USER} -d ${PG_DB}" \
           --health-interval 5s --health-timeout 5s --health-retries 12 \
           postgres:18-alpine \
-          -c max_connections=200 \
-          -c shared_buffers=256MB \
-          -c effective_cache_size=768MB \
-          -c work_mem=16MB \
-          -c maintenance_work_mem=128MB \
-          -c wal_buffers=16MB \
-          -c checkpoint_completion_target=0.9 \
-          -c max_wal_size=1GB \
-          -c idle_in_transaction_session_timeout=60000 \
-          -c random_page_cost=1.1
+          -c max_connections="${PG_MAX_CONNECTIONS:-200}" \
+          -c shared_buffers="${PG_SHARED_BUFFERS:-256MB}" \
+          -c effective_cache_size="${PG_EFFECTIVE_CACHE_SIZE:-768MB}" \
+          -c work_mem="${PG_WORK_MEM:-16MB}" \
+          -c maintenance_work_mem="${PG_MAINTENANCE_WORK_MEM:-128MB}" \
+          -c wal_buffers="${PG_WAL_BUFFERS:-16MB}" \
+          -c wal_compression="${PG_WAL_COMPRESSION:-lz4}" \
+          -c checkpoint_completion_target="${PG_CHECKPOINT_COMPLETION_TARGET:-0.9}" \
+          -c max_wal_size="${PG_MAX_WAL_SIZE:-1GB}" \
+          -c idle_in_transaction_session_timeout="${PG_IDLE_IN_TX_TIMEOUT_MS:-60000}" \
+          -c random_page_cost="${PG_RANDOM_PAGE_COST:-1.1}" \
+          -c io_method="${PG_IO_METHOD:-worker}" \
+          -c io_workers="${PG_IO_WORKERS:-4}" \
+          -c log_min_duration_statement="${PG_LOG_MIN_DURATION_MS:-200}" \
+          -c autovacuum_vacuum_insert_scale_factor="${PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0.05}" \
+          -c shared_preload_libraries=pg_stat_statements \
+          -c pg_stat_statements.max=5000 \
+          -c pg_stat_statements.track=top
       else
         docker start "$PG_CONTAINER_NAME" >/dev/null
       fi
@@ -1952,7 +2425,7 @@ start_local_pg_redis() {
           -v "${redis_host_dir}:/data" \
           --health-cmd "redis-cli -a \"${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG" \
           --health-interval 5s --health-timeout 5s --health-retries 10 \
-          redis:8-alpine redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$REDIS_PASSWORD"
+          redis:8-alpine redis-server --appendonly "${REDIS_CACHE_APPENDONLY:-no}" --maxmemory "${REDIS_MAXMEMORY:-256mb}" --maxmemory-policy "${REDIS_MAXMEMORY_POLICY:-volatile-lru}" --requirepass "$REDIS_PASSWORD"
       else
         docker start "$REDIS_CONTAINER_NAME" >/dev/null
       fi
@@ -1971,6 +2444,58 @@ start_local_pg_redis() {
     else
       warn "本地 Redis 容器探活超时（vm2api 启动时将自动降级为 L1 + PG LISTEN/NOTIFY）"
       [ -n "$redis_cid" ] && docker logs --tail 15 "$redis_cid" >&2 || true
+    fi
+
+    if [ -n "${REDIS_STATE_PORT:-}" ]; then
+      local redis_state_cid="" redis_state_ready=0
+      info "启动本地 Redis-State 容器 (${REDIS_STATE_CONTAINER_NAME} on 127.0.0.1:${REDIS_STATE_PORT})..."
+      if compose_has_service redis-state; then
+        compose_cmd pull redis-state >/dev/null 2>&1 || true
+        compose_cmd up -d redis-state
+      else
+        local need_create_redis_state=0
+        if ! docker ps -a --format '{{.Names}}' | grep -qx "$REDIS_STATE_CONTAINER_NAME"; then
+          need_create_redis_state=1
+        else
+          local rs_running rs_mapped_port
+          rs_running="$(docker inspect -f '{{.State.Running}}' "$REDIS_STATE_CONTAINER_NAME" 2>/dev/null || echo false)"
+          rs_mapped_port="$(docker inspect -f '{{(index (index .HostConfig.PortBindings "6379/tcp") 0).HostPort}}' "$REDIS_STATE_CONTAINER_NAME" 2>/dev/null || true)"
+          if [ "$rs_running" != "true" ] && [ -n "$rs_mapped_port" ] && [ "$rs_mapped_port" != "$REDIS_STATE_PORT" ]; then
+            warn "已停止的容器 ${REDIS_STATE_CONTAINER_NAME} 端口映射(${rs_mapped_port})与目标端口(${REDIS_STATE_PORT})不一致，重建容器（保留数据目录）..."
+            docker rm "$REDIS_STATE_CONTAINER_NAME" >/dev/null
+            need_create_redis_state=1
+          fi
+        fi
+        if [ "$need_create_redis_state" = 1 ]; then
+          local redis_state_host_dir
+          redis_state_host_dir="$(env_get VM2API_REDIS_STATE_DATA_DIR)"
+          redis_state_host_dir="${redis_state_host_dir:-${HOST_DATA_DIR}/redis-state}"
+          mkdir -p "$redis_state_host_dir"
+          env -u DOCKER_DEFAULT_PLATFORM docker run -d --name "$REDIS_STATE_CONTAINER_NAME" --restart unless-stopped \
+            -p "127.0.0.1:${REDIS_STATE_PORT}:6379" \
+            -v "${redis_state_host_dir}:/data" \
+            --health-cmd "redis-cli -a \"${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG" \
+            --health-interval 5s --health-timeout 5s --health-retries 10 \
+            redis:8-alpine redis-server --appendonly yes --maxmemory "${REDIS_STATE_MAXMEMORY:-256mb}" --maxmemory-policy "noeviction" --requirepass "$REDIS_PASSWORD"
+        else
+          docker start "$REDIS_STATE_CONTAINER_NAME" >/dev/null
+        fi
+      fi
+
+      for _ in $(seq 1 25); do
+        redis_state_cid="$(resolve_exact_container_id redis-state "$REDIS_STATE_CONTAINER_NAME")"
+        if [ -n "$redis_state_cid" ] && docker exec "$redis_state_cid" redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
+          redis_state_ready=1
+          break
+        fi
+        sleep 1
+      done
+      if [ "$redis_state_ready" = 1 ]; then
+        ok "本地 Redis-State 容器已就绪（PONG）"
+      else
+        warn "本地 Redis-State 容器探活超时（将自动回退复用主 Redis）"
+        [ -n "$redis_state_cid" ] && docker logs --tail 15 "$redis_state_cid" >&2 || true
+      fi
     fi
   fi
 }
@@ -2084,6 +2609,9 @@ if [ "$MODE" = "systemd" ]; then
     printf 'DATABASE_URL=%s\n' "$TARGET_DSN"
     if [ -n "$TARGET_REDIS_URL" ]; then
       printf 'REDIS_URL=%s\n' "$TARGET_REDIS_URL"
+      if [ -n "${REDIS_STATE_PORT:-}" ]; then
+        printf 'REDIS_STATE_URL=redis://:%s@127.0.0.1:%s/0\n' "$(url_encode "$REDIS_PASSWORD")" "$REDIS_STATE_PORT"
+      fi
       printf 'VM2API_REDIS_DISABLED=0\n'
     else
       printf 'VM2API_REDIS_DISABLED=1\n'

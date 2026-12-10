@@ -1,5 +1,9 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { getCacheRuntime } from '../cache/index.mjs'
 import { panelCookieSecure } from '../core/security.mjs'
+import { getDb as getGlobalDb, getPgPool as getGlobalPgPool, isDbOpen } from '../db/database.mjs'
+import { corsHeadersForRequest } from '../http/cors.mjs'
+import { PANEL_STATUS_SYM } from '../http/respond.mjs'
 import { isCragOrderVmId } from '../vm/crag-subscription.mjs'
 import { loadOrderReceiptKey, deriveOrderReceipt } from './crag-shop-receipt.mjs'
 import {
@@ -39,8 +43,45 @@ const PAYMENT_WINDOW = 30 * 60
 const CATALOG_CACHE_KEY = 'crag_shop_catalog_cache_v1'
 const CATALOG_FRESH_MS = 60_000
 const CATALOG_REVALIDATE_COOLDOWN_MS = 3_000
+const ACCESS_PASS_FRESH_MS = 30_000
+const SHOP_PLANS_CACHE_PREFIXES = ['dash:', 'dash:shop:']
+const SHOP_ACCESS_PASS_CACHE_PREFIXES = ['dash:', 'dash:shopap:']
 const nowSeconds = () => Math.floor(Date.now() / 1000)
 const isCatalogHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+
+function catalogCacheSlug(cacheKey) {
+  if (cacheKey === CATALOG_CACHE_KEY) return 'crag'
+  if (cacheKey === GEMINI_CATALOG_CACHE_KEY) return 'gemini'
+  return createHash('sha1')
+    .update(String(cacheKey || ''))
+    .digest('hex')
+    .slice(0, 12)
+}
+
+function normalizeSharedCatalogEntry(value) {
+  if (!object(value) || !isCachedCatalogPayload(value.catalog)) return null
+  const hash = isCatalogHash(value.hash) ? value.hash : catalogHash(value.catalog)
+  const etag = typeof value.etag === 'string' && value.etag ? value.etag : `"${hash}"`
+  return {
+    catalog: value.catalog,
+    hash,
+    etag,
+    fetchedAt: Number.isFinite(value.fetchedAt) ? value.fetchedAt : 0,
+    checkedAt: Number.isFinite(value.checkedAt) ? value.checkedAt : 0,
+  }
+}
+
+function isValidAccessPassCacheEntry(entry) {
+  return (
+    object(entry) &&
+    Number.isFinite(entry.fetchedAt) &&
+    object(entry.value) &&
+    typeof entry.value.required === 'boolean' &&
+    typeof entry.value.owned === 'boolean' &&
+    Number.isSafeInteger(entry.value.bonus_slots) &&
+    entry.value.bonus_slots >= 0
+  )
+}
 
 function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -452,6 +493,12 @@ function findOrder(db, owner, orderId) {
   return db.prepare('SELECT * FROM crag_shop_orders WHERE owner = ? AND order_id = ?').get(owner, orderId)
 }
 
+async function findOrderAsync(db, pgPool, owner, orderId) {
+  if (!pgPool) return findOrder(db, owner, orderId)
+  const res = await pgPool.query('SELECT * FROM crag_shop_orders WHERE owner = $1 AND order_id = $2', [owner, orderId])
+  return res?.rows?.[0]
+}
+
 // Re-bind a device order to the browser asking for it.
 //
 // A device order's owner is sha256(host_id:cookie_token), so losing the checkout cookie
@@ -502,16 +549,9 @@ function recoverDeviceOrder(db, orderId, hostId, owner) {
   return current
 }
 
-function durable(db, work) {
-  if (db?.engine === 'postgres') return work()
-  // The installation-wide default is WAL/NORMAL. Flush before external effects.
-  const { synchronous } = db.prepare('PRAGMA synchronous').get()
-  if (synchronous < 2) db.exec('PRAGMA synchronous = FULL')
-  try {
-    return work()
-  } finally {
-    if (synchronous < 2) db.exec(`PRAGMA synchronous = ${Number(synchronous)}`)
-  }
+// PostgreSQL 18 commits durably by default (synchronous_commit = on); SQLite runtime was removed in v2.0.0.
+function durable(_db, work) {
+  return work()
 }
 
 async function reserve(db, owner, input, pinTarget, deviceHost = null) {
@@ -618,8 +658,73 @@ function reflectOrder(db, owner, order) {
   return row
 }
 
+async function reflectOrderAsync(db, pgPool, owner, order) {
+  if (!pgPool) return reflectOrder(db, owner, order)
+  const { order_id, created_at, term, amount_minor, slot_limit, status } = order
+  const optional = ['months', 'subtotal_minor', 'discount_minor']
+  const previous = await findOrderAsync(db, pgPool, owner, order_id)
+  if (
+    !previous ||
+    (previous.expected_amount_minor != null && previous.expected_amount_minor !== amount_minor) ||
+    optional.some((key) => previous[key] != null && order[key] !== undefined && previous[key] !== order[key])
+  )
+    throw failure(502, 'shop_invalid_reply', 'Invalid response from CRAG shop')
+  const pgLimit = typeof slot_limit === 'number' ? String(slot_limit) : slot_limit
+  const updateRes = await pgPool.query(
+    `UPDATE crag_shop_orders SET
+       status = CASE WHEN CASE status WHEN 'pending' THEN 1 WHEN 'paid' THEN 2 WHEN 'fulfilled' THEN 3 ELSE 0 END < $1::integer
+         THEN $2::text ELSE status END,
+       created_at = $3::bigint,
+       term = $4::text,
+       amount_minor = $5::bigint,
+       slot_limit = $6::text,
+       months = COALESCE(months, $7::integer),
+       subtotal_minor = COALESCE(subtotal_minor, $8::bigint),
+       discount_minor = COALESCE(discount_minor, $9::bigint),
+       remaining = COALESCE(remaining, $10::bigint),
+       renewable = COALESCE(renewable, $11::integer)
+     WHERE owner = $12::text AND order_id = $13::text AND (
+       status = 'reserved' OR (
+         created_at = $3::bigint AND term = $4::text AND amount_minor = $5::bigint AND slot_limit = $6::text
+       )
+     ) AND (months IS NULL OR months = COALESCE($7::integer, months))
+       AND (subtotal_minor IS NULL OR subtotal_minor = COALESCE($8::bigint, subtotal_minor))
+       AND (discount_minor IS NULL OR discount_minor = COALESCE($9::bigint, discount_minor))
+     RETURNING *`,
+    [
+      ORDER_STATES.indexOf(status),
+      status,
+      created_at,
+      term,
+      amount_minor,
+      pgLimit,
+      order.months ?? null,
+      order.subtotal_minor ?? null,
+      order.discount_minor ?? null,
+      order.remaining ?? null,
+      order.renewable === undefined ? null : Number(order.renewable),
+      owner,
+      order_id,
+    ],
+  )
+  const row = updateRes?.rows?.[0] ?? (await findOrderAsync(db, pgPool, owner, order_id))
+  if (
+    !row ||
+    row.created_at !== created_at ||
+    row.term !== term ||
+    row.amount_minor !== amount_minor ||
+    normalizeSlotLimit(row.slot_limit) !== slot_limit ||
+    optional.some((key) => order[key] !== undefined && row[key] !== order[key])
+  ) {
+    throw failure(502, 'shop_invalid_reply', 'Invalid response from CRAG shop')
+  }
+  return row
+}
+
 export function createCragShopHandler({
   getDb,
+  getPgPool: getPgPoolOpt = null,
+  cacheClient: cacheClientOpt = undefined,
   dataDir,
   publicBaseUrl,
   json,
@@ -631,55 +736,181 @@ export function createCragShopHandler({
   activationEnabled = true,
   supplier = createShopSupplier(),
   catalogCacheTtlMs = CATALOG_FRESH_MS,
+  accessPassCacheTtlMs = ACCESS_PASS_FRESH_MS,
   nowMs = () => Date.now(),
   ownerPrefix = '',
   catalogCacheKey = CATALOG_CACHE_KEY,
   orderPathPattern = ORDER_PATH,
   deviceEnabled = true,
 }) {
+  const receiptDir = process.env.VM2API_CRAG_SHOP_RECEIPT_DIR || dataDir
   const project = (row) => view(row, activationEnabled)
+  const catalogSlug = catalogCacheSlug(catalogCacheKey)
+  const shopSlug = ownerPrefix
+    ? ownerPrefix === GEMINI_SHOP_OWNER_PREFIX
+      ? 'gemini'
+      : createHash('sha1').update(String(ownerPrefix)).digest('hex').slice(0, 12)
+    : 'crag'
+  const sharedCatalogHardTtlMs = Math.max((Number(catalogCacheTtlMs) || CATALOG_FRESH_MS) * 5, 60_000)
+  const accessPassFreshMs = Math.max(0, Number(accessPassCacheTtlMs) || 0)
+  const accessPassStaleMs = accessPassFreshMs > 0 ? Math.max(accessPassFreshMs * 3, 90_000) : 0
   const catalogCache = new Map()
   const inflightCatalog = new Map()
+  const accessPassCache = new Map()
+  const inflightAccessPass = new Map()
+  let accessPassGen = 0
   let hydratedDb = null
+  let hydratingDb = null
+  let hydratingPromise = null
 
-  function hydrateCatalogCache() {
-    let db
+  function tryGetDb() {
     try {
-      db = getDb?.()
+      return getDb?.() ?? null
     } catch {
-      return
-    }
-    if (!db || hydratedDb === db) return
-    hydratedDb = db
-    try {
-      const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(catalogCacheKey)
-      if (!row?.value) return
-      const parsed = JSON.parse(row.value)
-      if (!object(parsed)) return
-      for (const scope of ['public', 'pilot']) {
-        const saved = parsed[scope]
-        if (!object(saved) || !isCachedCatalogPayload(saved.catalog)) continue
-        const hash = catalogHash(saved.catalog)
-        catalogCache.set(scope, {
-          catalog: saved.catalog,
-          hash,
-          etag: typeof saved.etag === 'string' && saved.etag ? saved.etag : `"${hash}"`,
-          fetchedAt: Number.isFinite(saved.fetched_at) ? saved.fetched_at : 0,
-          checkedAt: 0,
-        })
-      }
-    } catch {
-      // Missing settings table or corrupt snapshot degrades cleanly to live fetch.
+      return null
     }
   }
 
-  function persistCatalogCache() {
-    let db
+  function resolvePgPool(db) {
+    if (typeof getPgPoolOpt === 'function') {
+      const explicit = getPgPoolOpt()
+      if (explicit && typeof explicit.query === 'function') return explicit
+    } else if (getPgPoolOpt && typeof getPgPoolOpt.query === 'function') {
+      return getPgPoolOpt
+    }
+    if (db?.pgPool && typeof db.pgPool.query === 'function') return db.pgPool
+    if (db?.engine === 'postgres' && isDbOpen() && db === getGlobalDb()) {
+      const pool = getGlobalPgPool()
+      if (pool && typeof pool.query === 'function') return pool
+    }
+    return null
+  }
+
+  function resolveSharedCacheClient(db) {
+    if (cacheClientOpt !== undefined) {
+      return cacheClientOpt && cacheClientOpt.enabled ? cacheClientOpt : null
+    }
+    const client = getCacheRuntime()?.client
+    if (!client?.enabled || !client.hasRedis) return null
+    if (db && db.engine === 'postgres' && isDbOpen() && db === getGlobalDb()) {
+      return client
+    }
+    return null
+  }
+
+  const plansCacheKey = (scope) => `dash:shop:plans-${catalogSlug}-${scope}`
+  const accessPassCacheKey = (hostId) => `dash:shopap:${shopSlug}-${hostId.slice(0, 32)}`
+
+  function invalidateAccessPassCache(hostId = null) {
+    accessPassGen += 1
+    if (hostId) {
+      accessPassCache.delete(hostId)
+      inflightAccessPass.delete(hostId)
+    } else {
+      accessPassCache.clear()
+      inflightAccessPass.clear()
+    }
+    const shared = resolveSharedCacheClient(tryGetDb())
+    if (shared && typeof shared.invalidate === 'function') {
+      void shared.invalidate({ prefixes: ['dash:shopap:'] }).catch(() => {})
+    }
+  }
+
+  async function readSharedCatalog(scope, db) {
+    const shared = resolveSharedCacheClient(db)
+    if (!shared || typeof shared.get !== 'function') return null
     try {
-      db = getDb?.()
+      const key = plansCacheKey(scope)
+      // `catalogCache` is already this handler's L1; when Redis L2 is active, bypass
+      // `shared.l1` so cross-instance refreshes in Redis are never masked by a stale local copy.
+      if (shared.hasRedis) shared.l1?.delete?.(key)
+      const res = await shared.get(key, {
+        useL2: true,
+        prefixes: SHOP_PLANS_CACHE_PREFIXES,
+        maxL1TtlMs: catalogCacheTtlMs,
+      })
+      if (!res?.hit) return null
+      return normalizeSharedCatalogEntry(res.value)
     } catch {
+      return null
+    }
+  }
+
+  async function writeSharedCatalog(scope, entry, db) {
+    const shared = resolveSharedCacheClient(db)
+    if (!shared || typeof shared.set !== 'function') return
+    try {
+      await shared.set(plansCacheKey(scope), entry, {
+        ttlMs: sharedCatalogHardTtlMs,
+        l1TtlMs: catalogCacheTtlMs,
+        prefixes: SHOP_PLANS_CACHE_PREFIXES,
+      })
+    } catch {
+      // Shared cache write is best-effort and must never fail plan delivery.
+    }
+  }
+
+  function applyHydratedCatalogSnapshot(rawValue) {
+    if (!rawValue) return
+    const parsed = JSON.parse(rawValue)
+    if (!object(parsed)) return
+    for (const scope of ['public', 'pilot']) {
+      const saved = parsed[scope]
+      if (!object(saved) || !isCachedCatalogPayload(saved.catalog)) continue
+      if (catalogCache.has(scope)) continue
+      const hash = catalogHash(saved.catalog)
+      catalogCache.set(scope, {
+        catalog: saved.catalog,
+        hash,
+        etag: typeof saved.etag === 'string' && saved.etag ? saved.etag : `"${hash}"`,
+        fetchedAt: Number.isFinite(saved.fetched_at) ? saved.fetched_at : 0,
+        checkedAt: 0,
+      })
+    }
+  }
+
+  async function hydrateCatalogCacheAsync() {
+    const db = tryGetDb()
+    if (!db || hydratedDb === db) return
+    if (hydratingPromise && hydratingDb === db) {
+      await hydratingPromise
       return
     }
+    const pgPool = resolvePgPool(db)
+    if (!pgPool) {
+      hydratedDb = db
+      try {
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(catalogCacheKey)
+        applyHydratedCatalogSnapshot(row?.value)
+      } catch {
+        // Missing settings table or corrupt snapshot degrades cleanly to live fetch.
+      }
+      return
+    }
+    hydratingDb = db
+    const task = (async () => {
+      try {
+        const res = await pgPool.query('SELECT value FROM settings WHERE key = $1', [catalogCacheKey])
+        applyHydratedCatalogSnapshot(res?.rows?.[0]?.value)
+      } catch {
+        // Missing settings table or corrupt snapshot degrades cleanly to live fetch.
+      } finally {
+        hydratedDb = db
+      }
+    })()
+    hydratingPromise = task
+    try {
+      await task
+    } finally {
+      if (hydratingPromise === task) {
+        hydratingPromise = null
+        hydratingDb = null
+      }
+    }
+  }
+
+  async function persistCatalogCacheAsync() {
+    const db = tryGetDb()
     if (!db) return
     const snapshot = {}
     for (const scope of ['public', 'pilot']) {
@@ -692,18 +923,29 @@ export function createCragShopHandler({
         fetched_at: entry.fetchedAt,
       }
     }
+    const serialized = JSON.stringify(snapshot)
+    const updatedAt = new Date(nowMs()).toISOString()
+    const pgPool = resolvePgPool(db)
     try {
+      if (pgPool) {
+        await pgPool.query(
+          `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+          [catalogCacheKey, serialized, updatedAt],
+        )
+        return
+      }
       db.prepare(`
         INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(catalogCacheKey, JSON.stringify(snapshot), new Date(nowMs()).toISOString())
+      `).run(catalogCacheKey, serialized, updatedAt)
     } catch {
       // Cache persistence is best-effort and must never fail plan delivery.
     }
   }
 
   async function revalidateCatalog(scope, { force = false } = {}) {
-    hydrateCatalogCache()
+    await hydrateCatalogCacheAsync()
     const existing = catalogCache.get(scope)
     if (inflightCatalog.has(scope)) return inflightCatalog.get(scope)
     if (!force && existing && existing.checkedAt > 0 && nowMs() - existing.checkedAt < CATALOG_REVALIDATE_COOLDOWN_MS) {
@@ -711,6 +953,7 @@ export function createCragShopHandler({
     }
     const allowPilot = scope === 'pilot'
     const ifNoneMatch = existing ? existing.etag || `"${existing.hash}"` : null
+    const db = tryGetDb()
     const task = (async () => {
       if (typeof supplier.fetchPlans === 'function') {
         const reply = await supplier.fetchPlans({ allowPilot, ifNoneMatch })
@@ -719,7 +962,8 @@ export function createCragShopHandler({
           const nextEtag = reply.etag || existing.etag
           const updated = { ...existing, etag: nextEtag, checkedAt: now }
           catalogCache.set(scope, updated)
-          if (nextEtag !== existing.etag) persistCatalogCache()
+          await writeSharedCatalog(scope, updated, db)
+          if (nextEtag !== existing.etag) await persistCatalogCacheAsync()
           return updated
         }
         const catalog = reply.catalog
@@ -728,12 +972,14 @@ export function createCragShopHandler({
         if (existing && existing.hash === nextHash) {
           const updated = { ...existing, etag: nextEtag, checkedAt: now }
           catalogCache.set(scope, updated)
-          if (nextEtag !== existing.etag) persistCatalogCache()
+          await writeSharedCatalog(scope, updated, db)
+          if (nextEtag !== existing.etag) await persistCatalogCacheAsync()
           return updated
         }
         const updated = { catalog, hash: nextHash, etag: nextEtag, fetchedAt: now, checkedAt: now }
         catalogCache.set(scope, updated)
-        persistCatalogCache()
+        await writeSharedCatalog(scope, updated, db)
+        await persistCatalogCacheAsync()
         return updated
       }
       const catalog = await supplier.plans({ allowPilot })
@@ -742,11 +988,13 @@ export function createCragShopHandler({
       if (existing && existing.hash === nextHash) {
         const updated = { ...existing, checkedAt: now }
         catalogCache.set(scope, updated)
+        await writeSharedCatalog(scope, updated, db)
         return updated
       }
       const updated = { catalog, hash: nextHash, etag: `"${nextHash}"`, fetchedAt: now, checkedAt: now }
       catalogCache.set(scope, updated)
-      persistCatalogCache()
+      await writeSharedCatalog(scope, updated, db)
+      await persistCatalogCacheAsync()
       return updated
     })()
     inflightCatalog.set(scope, task)
@@ -758,37 +1006,137 @@ export function createCragShopHandler({
   }
 
   async function resolveCatalog({ allowPilot, forceRefresh }) {
-    hydrateCatalogCache()
     const scope = allowPilot ? 'pilot' : 'public'
+    const now = nowMs()
+    const local = catalogCache.get(scope)
+    if (local && !forceRefresh && local.checkedAt > 0 && Math.max(0, now - local.checkedAt) < catalogCacheTtlMs) {
+      return { ...local, stale: false, cacheStatus: 'hit' }
+    }
+    if (!forceRefresh) {
+      const shared = await readSharedCatalog(scope, tryGetDb())
+      if (shared && (!local || shared.checkedAt > local.checkedAt)) {
+        catalogCache.set(scope, shared)
+        if (shared.checkedAt > 0 && Math.max(0, now - shared.checkedAt) < catalogCacheTtlMs) {
+          return { ...shared, stale: false, cacheStatus: 'hit' }
+        }
+      }
+    }
+    await hydrateCatalogCacheAsync()
     const cached = catalogCache.get(scope)
     if (cached && !forceRefresh) {
-      if (nowMs() - cached.checkedAt >= catalogCacheTtlMs) {
+      if (cached.checkedAt <= 0 || Math.max(0, nowMs() - cached.checkedAt) >= catalogCacheTtlMs) {
         void revalidateCatalog(scope).catch(() => {})
+        return { ...cached, stale: false, cacheStatus: 'stale' }
       }
-      return { ...cached, stale: false }
+      return { ...cached, stale: false, cacheStatus: 'hit' }
     }
     if (cached && forceRefresh) {
       try {
-        return { ...(await revalidateCatalog(scope, { force: true })), stale: false }
+        return { ...(await revalidateCatalog(scope, { force: true })), stale: false, cacheStatus: 'bypass' }
       } catch {
-        return { ...cached, stale: true }
+        return { ...cached, stale: true, cacheStatus: 'stale' }
       }
     }
-    return { ...(await revalidateCatalog(scope, { force: forceRefresh })), stale: false }
+    return {
+      ...(await revalidateCatalog(scope, { force: forceRefresh })),
+      stale: false,
+      cacheStatus: forceRefresh ? 'bypass' : 'miss',
+    }
+  }
+
+  async function fetchAndCacheAccessPass(hostId, { force = false } = {}) {
+    if (!force && inflightAccessPass.has(hostId)) {
+      return inflightAccessPass.get(hostId)
+    }
+    const startGen = accessPassGen
+    const db = tryGetDb()
+    const task = (async () => {
+      const value = await supplier.accessPassStatus(hostId)
+      if (startGen === accessPassGen && accessPassFreshMs > 0) {
+        const entry = { value, fetchedAt: nowMs() }
+        accessPassCache.set(hostId, entry)
+        const shared = resolveSharedCacheClient(db)
+        if (shared && typeof shared.set === 'function') {
+          await shared
+            .set(accessPassCacheKey(hostId), entry, {
+              ttlMs: accessPassStaleMs,
+              l1TtlMs: accessPassFreshMs,
+              prefixes: SHOP_ACCESS_PASS_CACHE_PREFIXES,
+            })
+            .catch(() => {})
+        }
+      }
+      return value
+    })()
+    inflightAccessPass.set(hostId, task)
+    try {
+      return await task
+    } finally {
+      if (inflightAccessPass.get(hostId) === task) inflightAccessPass.delete(hostId)
+    }
+  }
+
+  async function resolveAccessPassStatus(hostId, { forceRefresh = false } = {}) {
+    if (accessPassFreshMs <= 0) {
+      return await supplier.accessPassStatus(hostId)
+    }
+    const now = nowMs()
+    if (!forceRefresh) {
+      let local = accessPassCache.get(hostId)
+      if (local && Math.max(0, now - local.fetchedAt) < accessPassFreshMs) {
+        return local.value
+      }
+      const shared = resolveSharedCacheClient(tryGetDb())
+      if (shared && typeof shared.get === 'function') {
+        try {
+          const key = accessPassCacheKey(hostId)
+          if (shared.hasRedis) shared.l1?.delete?.(key)
+          const res = await shared.get(key, {
+            useL2: true,
+            prefixes: SHOP_ACCESS_PASS_CACHE_PREFIXES,
+            maxL1TtlMs: accessPassFreshMs,
+          })
+          if (res?.hit && isValidAccessPassCacheEntry(res.value) && (!local || res.value.fetchedAt > local.fetchedAt)) {
+            local = res.value
+            accessPassCache.set(hostId, local)
+            if (Math.max(0, now - local.fetchedAt) < accessPassFreshMs) {
+              return local.value
+            }
+          }
+        } catch {
+          // Degrade cleanly to local SWR or live supplier fetch.
+        }
+      }
+      if (local && Math.max(0, now - local.fetchedAt) < accessPassStaleMs) {
+        void fetchAndCacheAccessPass(hostId).catch(() => {})
+        return local.value
+      }
+    }
+    return await fetchAndCacheAccessPass(hostId, { force: forceRefresh })
   }
 
   async function servePlans(req, res, url, { allowPilot }) {
     const forceRefresh = url.searchParams.get('refresh') === '1'
     const entry = await resolveCatalog({ allowPilot, forceRefresh })
     const etag = `"${entry.hash}"`
+    const cacheControl = 'private, no-cache'
     res.setHeader?.('ETag', etag)
-    res.setHeader?.('Cache-Control', 'no-cache')
+    res.setHeader?.('Cache-Control', cacheControl)
+    if (entry.cacheStatus) res.setHeader?.('X-Snapshot-Cache', entry.cacheStatus)
     if (
       etagMatches(req.headers?.['if-none-match'], entry.hash) &&
       typeof res.writeHead === 'function' &&
       typeof res.end === 'function'
     ) {
-      res.writeHead(304)
+      if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = 304
+      res.writeHead(
+        304,
+        corsHeadersForRequest(req, {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          ...(entry.cacheStatus ? { 'X-Snapshot-Cache': entry.cacheStatus } : {}),
+        }),
+      )
       res.end()
       return true
     }
@@ -830,8 +1178,9 @@ export function createCragShopHandler({
     }
   }
 
-  async function syncDirectCredit(db, owner, row, order) {
+  async function syncDirectCredit(db, owner, row, order, pgPool = null) {
     if (order?.direct_credit !== true || order?.status !== 'fulfilled') return row
+    invalidateAccessPassCache(order.host_id || null)
     if (typeof subscription?.status === 'function') {
       try {
         await subscription.status({ sync: true })
@@ -840,6 +1189,15 @@ export function createCragShopHandler({
       }
     }
     if (!row.activation_vm_id && row.activation_phase !== 'active' && !isClosed(row)) {
+      if (pgPool) {
+        const res = await pgPool.query(
+          `UPDATE crag_shop_orders SET activation_phase = 'active'
+           WHERE owner = $1 AND order_id = $2 AND status = 'fulfilled' AND closed_at IS NULL
+           RETURNING *`,
+          [owner, row.order_id],
+        )
+        return res?.rows?.[0] ?? (await findOrderAsync(db, pgPool, owner, row.order_id)) ?? row
+      }
       durable(db, () =>
         db
           .prepare(`UPDATE crag_shop_orders SET activation_phase = 'active'
@@ -851,31 +1209,41 @@ export function createCragShopHandler({
     return row
   }
 
-  function receiptKey(db) {
+  function receiptKey(db, { knownHasOrders = false } = {}) {
     try {
-      return loadOrderReceiptKey(dataDir, () => !!db.prepare('SELECT 1 FROM crag_shop_orders LIMIT 1').get())
+      return loadOrderReceiptKey(receiptDir, () =>
+        knownHasOrders ? true : !!db.prepare('SELECT 1 FROM crag_shop_orders LIMIT 1').get(),
+      )
     } catch {
       throw unavailableStorage()
     }
   }
 
-  function reconcileDeviceOrder(db, row, hostId, { tolerant = false } = {}) {
-    if (
-      !row.owner.startsWith('device:') ||
-      row.status !== 'fulfilled' ||
-      row.activation_phase === 'active' ||
-      !row.redemption_sha256 ||
-      isClosed(row)
+  function needsDeviceReconcile(row) {
+    return Boolean(
+      row &&
+        row.owner.startsWith('device:') &&
+        row.status === 'fulfilled' &&
+        row.activation_phase !== 'active' &&
+        row.redemption_sha256 &&
+        !isClosed(row),
     )
-      return row
+  }
+
+  function checkDeviceRedemptionApplied(row, hostId, { tolerant = false } = {}) {
     try {
-      if (!subscription.isRedemptionApplied(hostId, row.redemption_sha256)) return row
+      return Boolean(subscription.isRedemptionApplied(hostId, row.redemption_sha256))
     } catch (error) {
       // One order's unverifiable receipt must not hide every other order. A listing
       // keeps the stored state; the order's own routes still report the exact reason.
-      if (tolerant) return row
+      if (tolerant) return false
       throw hostCheckoutError(error) ?? deviceApplyFailure(error) ?? error
     }
+  }
+
+  function reconcileDeviceOrder(db, row, hostId, { tolerant = false } = {}) {
+    if (!needsDeviceReconcile(row)) return row
+    if (!checkDeviceRedemptionApplied(row, hostId, { tolerant })) return row
     durable(db, () =>
       db
         .prepare(`UPDATE crag_shop_orders SET activation_phase = 'active'
@@ -884,6 +1252,57 @@ export function createCragShopHandler({
         .run(row.owner, row.order_id, row.redemption_sha256),
     )
     return findOrder(db, row.owner, row.order_id)
+  }
+
+  async function reconcileDeviceOrdersAsync(db, pgPool, rows, hostId, { tolerant = false } = {}) {
+    if (!Array.isArray(rows) || !rows.length) return []
+    if (!pgPool) {
+      return rows.map((row) => reconcileDeviceOrder(db, row, hostId, { tolerant }))
+    }
+    const applied = []
+    for (const row of rows) {
+      if (!needsDeviceReconcile(row)) continue
+      if (checkDeviceRedemptionApplied(row, hostId, { tolerant })) {
+        applied.push(row)
+      }
+    }
+    if (!applied.length) return rows
+    const owners = applied.map((r) => r.owner)
+    const orderIds = applied.map((r) => r.order_id)
+    const digests = applied.map((r) => r.redemption_sha256)
+    const updatedRes = await pgPool.query(
+      `UPDATE crag_shop_orders AS o
+       SET activation_phase = 'active'
+       FROM UNNEST($1::text[], $2::text[], $3::text[]) AS u(owner, order_id, redemption_sha256)
+       WHERE o.owner = u.owner
+         AND o.order_id = u.order_id
+         AND o.redemption_sha256 = u.redemption_sha256
+         AND o.status = 'fulfilled'
+         AND o.closed_at IS NULL
+       RETURNING o.*`,
+      [owners, orderIds, digests],
+    )
+    const byId = new Map()
+    for (const updated of updatedRes?.rows || []) {
+      byId.set(updated.order_id, updated)
+    }
+    if (byId.size < applied.length) {
+      const missingIds = applied.filter((r) => !byId.has(r.order_id)).map((r) => r.order_id)
+      const reread = await pgPool.query(
+        'SELECT * FROM crag_shop_orders WHERE owner = $1 AND order_id = ANY($2::text[])',
+        [applied[0].owner, missingIds],
+      )
+      for (const current of reread?.rows || []) {
+        byId.set(current.order_id, current)
+      }
+    }
+    return rows.map((row) => (byId.has(row.order_id) ? byId.get(row.order_id) : row))
+  }
+
+  async function reconcileDeviceOrderAsync(db, pgPool, row, hostId, { tolerant = false } = {}) {
+    if (!pgPool) return reconcileDeviceOrder(db, row, hostId, { tolerant })
+    const [reconciled] = await reconcileDeviceOrdersAsync(db, pgPool, [row], hostId, { tolerant })
+    return reconciled
   }
 
   function requireAdmin(req) {
@@ -964,7 +1383,7 @@ export function createCragShopHandler({
         // Derive the receipt outside the catch below: it reads local private storage,
         // and a failure there is not the supplier being unreachable. Letting it throw
         // surfaces the real fault in the poll log instead of looking like a deferral.
-        const receipt = deriveOrderReceipt(receiptKey(db), row.order_id)
+        const receipt = deriveOrderReceipt(receiptKey(db, { knownHasOrders: true }), row.order_id)
         let current = row
         try {
           current = reflectOrder(db, row.owner, await supplier.status(row, receipt))
@@ -1054,7 +1473,7 @@ export function createCragShopHandler({
       if (now >= row.activation_deadline) return finish(null)
       try {
         if (row.status !== 'fulfilled') {
-          const receipt = deriveOrderReceipt(receiptKey(db), row.order_id)
+          const receipt = deriveOrderReceipt(receiptKey(db, { knownHasOrders: true }), row.order_id)
           const order = await supplier.status(row, receipt)
           if (reflectOrder(dbForLease(), row.owner, order).status !== 'fulfilled') return reschedule()
         }
@@ -1099,6 +1518,7 @@ export function createCragShopHandler({
           WHERE order_id = ?`)
             .run(row.order_id),
         )
+        invalidateAccessPassCache()
       } catch (error) {
         if (getDb() !== db) return
         if (error?.code === 'shop_activation_superseded') {
@@ -1187,7 +1607,8 @@ export function createCragShopHandler({
         if (!directHostId) {
           return ok({ required: false, owned: false, bonus_slots: 0 })
         }
-        return ok(await supplier.accessPassStatus(directHostId))
+        const forceRefresh = url.searchParams.get('refresh') === '1'
+        return ok(await resolveAccessPassStatus(directHostId, { forceRefresh }))
       }
       if (route === 'quote') {
         const input = purchaseInput(await readInput(req, readRawBody, false))
@@ -1203,18 +1624,28 @@ export function createCragShopHandler({
         return ok(await supplier.quote(quoteInput, await renewalProof(req, input.sku), supplierOptions))
       }
       const db = getDb()
+      const pgPool = resolvePgPool(db)
       if (route === 'list') {
         const offset = url.searchParams.get('offset') ?? '0'
         if (!offset || offset.length > 9 || /\D/.test(offset)) throw badBody()
-        const rows = db
-          .prepare(`SELECT * FROM crag_shop_orders WHERE owner = ?
+        const numOffset = Number(offset)
+        const rows = pgPool
+          ? (
+              await pgPool.query(
+                `SELECT * FROM crag_shop_orders WHERE owner = $1
+                 ORDER BY reserved_at DESC, order_id DESC LIMIT $2 OFFSET $3`,
+                [owner, PAGE_SIZE + 1, numOffset],
+              )
+            ).rows
+          : db
+              .prepare(`SELECT * FROM crag_shop_orders WHERE owner = ?
                                  ORDER BY reserved_at DESC, order_id DESC LIMIT ? OFFSET ?`)
-          .all(owner, PAGE_SIZE + 1, Number(offset))
-        const next_offset = rows.length > PAGE_SIZE ? Number(offset) + PAGE_SIZE : null
+              .all(owner, PAGE_SIZE + 1, numOffset)
+        const next_offset = rows.length > PAGE_SIZE ? numOffset + PAGE_SIZE : null
+        const page = rows.slice(0, PAGE_SIZE)
+        const orders = device ? await reconcileDeviceOrdersAsync(db, pgPool, page, hostId, { tolerant: true }) : page
         return ok({
-          orders: rows
-            .slice(0, PAGE_SIZE)
-            .map((row) => project(device ? reconcileDeviceOrder(db, row, hostId, { tolerant: true }) : row)),
+          orders: orders.map(project),
           next_offset,
         })
       }
@@ -1299,9 +1730,9 @@ export function createCragShopHandler({
         })
         return ok(project(recovered))
       }
-      let row = findOrder(db, owner, orderId)
+      let row = await findOrderAsync(db, pgPool, owner, orderId)
       if (!row) throw missingOrder()
-      if (device) row = reconcileDeviceOrder(db, row, hostId)
+      if (device) row = await reconcileDeviceOrderAsync(db, pgPool, row, hostId)
       if (['claim', 'resume', 'cancel', 'apply', 'apply-renewal', 'retry-activation'].includes(route)) {
         const input = await readInput(req, readRawBody, true)
         if (Object.keys(input).length !== 0) throw badBody()
@@ -1322,7 +1753,7 @@ export function createCragShopHandler({
           if (row.status !== 'reserved') {
             let current = row
             try {
-              const receipt = deriveOrderReceipt(receiptKey(db), row.order_id)
+              const receipt = deriveOrderReceipt(receiptKey(db, { knownHasOrders: true }), row.order_id)
               current = reflectOrder(db, owner, await supplier.status(row, receipt))
             } catch (error) {
               if (!(error instanceof ShopError) || error.code !== 'shop_order_not_found') throw error
@@ -1349,7 +1780,7 @@ export function createCragShopHandler({
       if (row.dispatch_state === 'unsent' && route === 'status') return ok(project(row))
       if (route === 'apply') {
         if (row.activation_phase === 'active') return ok(project(row))
-        const receipt = deriveOrderReceipt(receiptKey(db), row.order_id)
+        const receipt = deriveOrderReceipt(receiptKey(db, { knownHasOrders: true }), row.order_id)
         // Always consult supplier status when no voucher digest is recorded yet so an already-
         // fulfilled direct-credit order syncs host rights instead of falling through to /claim.
         const remote = row.status === 'fulfilled' && row.redemption_sha256 ? null : await supplier.status(row, receipt)
@@ -1401,6 +1832,7 @@ export function createCragShopHandler({
             )
             .run(owner, row.order_id, digest),
         )
+        invalidateAccessPassCache(hostId)
         return ok(project(findOrder(db, owner, row.order_id)))
       }
       if (route === 'retry-activation') {
@@ -1439,7 +1871,7 @@ export function createCragShopHandler({
         ((activationEnabled && row.activation_next_at != null) || row.status === 'fulfilled')
       )
         return ok(project(row))
-      const receipt = deriveOrderReceipt(receiptKey(db), row.order_id)
+      const receipt = deriveOrderReceipt(receiptKey(db, { knownHasOrders: true }), row.order_id)
       if (route === 'resume') {
         const { order, form } = await supplier.resume(row, receipt, supplierOptions)
         const current = reflectOrder(db, owner, order)
@@ -1483,16 +1915,20 @@ export function createCragShopHandler({
           owner,
           row.order_id,
         )
+        invalidateAccessPassCache()
         return ok(route === 'apply-renewal' ? hostStatus : result)
       }
       try {
         const order = await supplier.status(row, receipt)
-        const reflected = reflectOrder(db, owner, order)
-        const synced = await syncDirectCredit(db, owner, reflected, order)
+        const reflected = await reflectOrderAsync(db, pgPool, owner, order)
+        if (reflected.status === 'fulfilled' && row.status !== 'fulfilled') {
+          invalidateAccessPassCache(order.host_id || null)
+        }
+        const synced = await syncDirectCredit(db, owner, reflected, order, pgPool)
         return ok(project(synced))
       } catch (err) {
         if (err instanceof ShopError && err.code === 'shop_order_not_found' && row.status === 'reserved') {
-          return ok(project(findOrder(db, owner, row.order_id) ?? row))
+          return ok(project((await findOrderAsync(db, pgPool, owner, row.order_id)) ?? row))
         }
         throw err
       }

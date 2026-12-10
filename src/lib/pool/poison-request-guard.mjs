@@ -131,7 +131,7 @@ export class PoisonRequestGuard {
     windowMs = 30 * 60_000,
     quarantineMs = 10 * 60_000,
     vmSessions = 2,
-    maxEntries = 256,
+    maxEntries = 8192,
     now = Date.now,
     logger = console,
   } = {}) {
@@ -139,7 +139,7 @@ export class PoisonRequestGuard {
     this.windowMs = Number(windowMs) || 0
     this.quarantineMs = Number(quarantineMs) || 0
     this.vmSessions = Math.max(1, Number(vmSessions) || 2)
-    this.maxEntries = Math.max(1, Number(maxEntries) || 256)
+    this.maxEntries = Math.max(1, Number(maxEntries) || 8192)
     this.now = now
     this.logger = logger
     this.entries = new Map()

@@ -89,6 +89,7 @@ fn standby_role_strictly_forbids_persistence_drain() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let err = eng
@@ -116,6 +117,7 @@ fn bootstrap_hydrates_live_sticky_without_dirtying_and_skips_expired() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     assert_eq!(resp.sticky_loaded, 1);
     assert_eq!(
@@ -144,6 +146,7 @@ fn delete_sticky_filters_accurately_and_emits_delete_deltas() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let del = eng.delete_sticky(&StickyQuery {
@@ -174,6 +177,7 @@ fn sync_config_is_monotonic_and_idempotent() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let stale = eng.sync_config(ConfigSyncRequest {
@@ -319,6 +323,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             reset_generation: 5,
             updated_at_ms: now,
         }],
+        daily_session_creations: vec![],
     });
     assert_eq!(eng.health().dirty_deltas, 0);
 
@@ -342,6 +347,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("s_hyd"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,
@@ -380,6 +386,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // Clear commit deltas before testing delete_sticky watermark drain/ACK roundtrip.

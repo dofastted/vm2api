@@ -1,7 +1,12 @@
 import crypto from 'node:crypto'
-import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import zlib from 'node:zlib'
+import { negotiateEncoding } from './respond.mjs'
+
+const gzipAsync = promisify(zlib.gzip)
+const brotliCompressAsync = promisify(zlib.brotliCompress)
 
 const MIME = {
   '.css': 'text/css; charset=utf-8',
@@ -18,12 +23,57 @@ const MIME = {
 }
 
 const COMPRESSIBLE_EXTS = new Set(['.css', '.html', '.js', '.json', '.map', '.svg', '.txt'])
-const MAX_CACHED_DIST_DIRS = 32
+const BROTLI_MIN_BYTES = 1024
+const BROTLI_QUALITY = 4
+const SIDECAR_MTIME_SLACK_MS = 1_000
+const DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_CACHE_ENTRIES = 512
+const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 16 * 1024 * 1024
+const DEFAULT_HASHED_REVALIDATE_MS = 60_000
 const SKIP_PREFIXES = ['/v1', '/v1beta', '/health', '/healthz', '/api', '/internal', '/admin']
-const distCache = new Map() // resolved distDir -> Map<relPosix, CacheEntry>
+
+/** Global bounded LRU file cache: `${distRoot}\0${relPosix}` -> CacheEntry */
+const fileCache = new Map()
+const inflightLoads = new Map()
+let totalCachedBytes = 0
+let clearGeneration = 0
 
 function distRoot(projectRoot) {
   return path.resolve(projectRoot, 'web', 'dist')
+}
+
+function cacheKeyOf(root, rel) {
+  return `${root}\0${rel}`
+}
+
+function deleteCacheKey(key) {
+  const existing = fileCache.get(key)
+  if (!existing) return
+  fileCache.delete(key)
+  totalCachedBytes = Math.max(0, totalCachedBytes - existing.bytes)
+}
+
+function touchCacheKey(key, entry) {
+  fileCache.delete(key)
+  fileCache.set(key, entry)
+}
+
+function setCacheEntry(key, entry, { maxCacheBytes, maxCacheEntries, maxSingleEntryBytes }) {
+  const byteCap = Math.max(0, Number(maxCacheBytes) || 0)
+  const entryCap = Math.max(0, Number(maxCacheEntries) || 0)
+  const singleCap = Math.min(byteCap, Math.max(0, Number(maxSingleEntryBytes) || 0))
+  deleteCacheKey(key)
+  if (entry.bytes <= 0 || byteCap <= 0 || entryCap <= 0 || entry.bytes > singleCap) {
+    return false
+  }
+  while (fileCache.size >= entryCap || totalCachedBytes + entry.bytes > byteCap) {
+    const oldestKey = fileCache.keys().next().value
+    if (oldestKey === undefined) break
+    deleteCacheKey(oldestKey)
+  }
+  fileCache.set(key, entry)
+  totalCachedBytes += entry.bytes
+  return true
 }
 
 export function shouldSkipWebDistPath(pathname) {
@@ -36,72 +86,193 @@ export function shouldSkipWebDistPath(pathname) {
 }
 
 export function clearWebDistCache(projectRoot) {
+  clearGeneration += 1
   if (projectRoot == null) {
-    distCache.clear()
+    fileCache.clear()
+    inflightLoads.clear()
+    totalCachedBytes = 0
     return
   }
-  distCache.delete(distRoot(projectRoot))
+  const prefix = `${distRoot(projectRoot)}\0`
+  for (const key of [...fileCache.keys()]) {
+    if (key.startsWith(prefix)) deleteCacheKey(key)
+  }
+  for (const key of [...inflightLoads.keys()]) {
+    if (key.startsWith(prefix)) inflightLoads.delete(key)
+  }
 }
 
-function buildEntry(fullPath, rel) {
-  const body = fs.readFileSync(fullPath)
+export function getWebDistCacheStats() {
+  return { entries: fileCache.size, bytes: totalCachedBytes }
+}
+
+function pathWithinDir(candidate, dir) {
+  const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep
+  return candidate.startsWith(prefix)
+}
+
+async function readSidecarIfFresh(sidecarPath, realRoot, sourceStat, rawLength) {
+  try {
+    const sStat = await fsp.stat(sidecarPath)
+    if (!sStat.isFile() || sStat.size <= 0 || sStat.size >= rawLength) return null
+    if (sStat.mtimeMs + SIDECAR_MTIME_SLACK_MS < sourceStat.mtimeMs) return null
+    const realSidecar = await fsp.realpath(sidecarPath)
+    if (!pathWithinDir(realSidecar, realRoot)) return null
+    const buf = await fsp.readFile(realSidecar)
+    if (buf.byteLength === 0 || buf.byteLength >= rawLength) return null
+    return buf
+  } catch {
+    return null
+  }
+}
+
+async function loadEntryFromDisk(root, fullPath, rel, knownStat = null) {
+  let realRoot
+  try {
+    realRoot = await fsp.realpath(root)
+  } catch {
+    return null
+  }
+  let stat = knownStat
+  if (!stat) {
+    try {
+      stat = await fsp.stat(fullPath)
+    } catch {
+      return null
+    }
+  }
+  if (!stat.isFile()) return null
+
+  let realFull
+  try {
+    realFull = await fsp.realpath(fullPath)
+  } catch {
+    return null
+  }
+  if (!pathWithinDir(realFull, realRoot)) return null
+
+  let body
+  try {
+    body = await fsp.readFile(realFull)
+  } catch {
+    return null
+  }
+
   const ext = path.extname(rel).toLowerCase()
   const hash = crypto.createHash('sha256').update(body).digest('hex').slice(0, 16)
-  const etag = `W/"${hash}-${body.length}"`
+  const etag = `W/"${hash}-${body.byteLength}"`
+  let br = null
   let gzip = null
-  if (COMPRESSIBLE_EXTS.has(ext) && body.length > 0) {
-    const compressed = zlib.gzipSync(body, { level: 6 })
-    if (compressed.length < body.length) gzip = compressed
+  let precompressedBr = false
+  let precompressedGz = false
+
+  if (COMPRESSIBLE_EXTS.has(ext) && body.byteLength > 0) {
+    const [sideBr, sideGz] = await Promise.all([
+      readSidecarIfFresh(`${fullPath}.br`, realRoot, stat, body.byteLength),
+      readSidecarIfFresh(`${fullPath}.gz`, realRoot, stat, body.byteLength),
+    ])
+    if (sideBr) {
+      br = sideBr
+      precompressedBr = true
+    } else if (body.byteLength > BROTLI_MIN_BYTES) {
+      try {
+        const compressed = await brotliCompressAsync(body, {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY,
+            [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+            [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.byteLength,
+          },
+        })
+        if (compressed.byteLength < body.byteLength) br = compressed
+      } catch {}
+    }
+
+    if (sideGz) {
+      gzip = sideGz
+      precompressedGz = true
+    } else {
+      try {
+        const compressed = await gzipAsync(body, { level: 6 })
+        if (compressed.byteLength < body.byteLength) gzip = compressed
+      } catch {}
+    }
   }
+
   return {
     body,
+    br,
     gzip,
+    precompressedBr,
+    precompressedGz,
+    bytes: body.byteLength + (br?.byteLength || 0) + (gzip?.byteLength || 0),
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    checkedAt: Date.now(),
     etag,
     contentType: MIME[ext] || 'application/octet-stream',
     cacheControl: cacheControl(rel, ext),
   }
 }
 
-function loadDistIndex(root) {
-  const cached = distCache.get(root)
-  if (cached) return cached
+async function resolveAssetEntry(root, rel, opts = {}) {
+  const fullPath = path.resolve(root, rel)
+  if (!pathWithinDir(fullPath, root)) return null
 
-  try {
-    if (!fs.statSync(root).isDirectory()) return null
-  } catch {
-    return null
+  const hashedRevalidateMs = opts.hashedRevalidateMs ?? DEFAULT_HASHED_REVALIDATE_MS
+  const cacheLimits = {
+    maxCacheBytes: opts.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES,
+    maxCacheEntries: opts.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES,
+    maxSingleEntryBytes: opts.maxSingleEntryBytes ?? DEFAULT_MAX_SINGLE_ENTRY_BYTES,
   }
+  const key = cacheKeyOf(root, rel)
+  const isHashed = rel.startsWith('assets/')
+  const now = Date.now()
+  const cached = fileCache.get(key)
 
-  const prefix = root.endsWith(path.sep) ? root : root + path.sep
-  const entries = new Map()
-  const walk = (dir, relBase) => {
-    let items
+  if (cached) {
+    if (isHashed && hashedRevalidateMs > 0 && now - cached.checkedAt < hashedRevalidateMs) {
+      touchCacheKey(key, cached)
+      return cached
+    }
+    let stat
     try {
-      items = fs.readdirSync(dir, { withFileTypes: true })
+      stat = await fsp.stat(fullPath)
     } catch {
-      return
+      deleteCacheKey(key)
+      return null
     }
-    for (const ent of items) {
-      const fullPath = path.resolve(dir, ent.name)
-      if (!fullPath.startsWith(prefix)) continue
-      const rel = relBase ? `${relBase}/${ent.name}` : ent.name
-      if (ent.isDirectory()) {
-        walk(fullPath, rel)
-      } else if (ent.isFile()) {
-        try {
-          entries.set(rel, buildEntry(fullPath, rel))
-        } catch {}
-      }
+    if (!stat.isFile()) {
+      deleteCacheKey(key)
+      return null
     }
+    if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
+      cached.checkedAt = now
+      touchCacheKey(key, cached)
+      return cached
+    }
+    return loadWithSingleflight(key, root, fullPath, rel, stat, cacheLimits)
   }
-  walk(root, '')
 
-  if (distCache.size >= MAX_CACHED_DIST_DIRS) {
-    const oldest = distCache.keys().next().value
-    if (oldest !== undefined) distCache.delete(oldest)
-  }
-  distCache.set(root, entries)
-  return entries
+  return loadWithSingleflight(key, root, fullPath, rel, null, cacheLimits)
+}
+
+function loadWithSingleflight(key, root, fullPath, rel, knownStat, cacheLimits) {
+  const existing = inflightLoads.get(key)
+  if (existing) return existing
+  const gen = clearGeneration
+  const promise = loadEntryFromDisk(root, fullPath, rel, knownStat)
+    .then((entry) => {
+      if (gen === clearGeneration) {
+        if (entry) setCacheEntry(key, entry, cacheLimits)
+        else deleteCacheKey(key)
+      }
+      return entry
+    })
+    .finally(() => {
+      if (inflightLoads.get(key) === promise) inflightLoads.delete(key)
+    })
+  inflightLoads.set(key, promise)
+  return promise
 }
 
 // 安装脚本和文档的入口是 /cc#/login（hash 路由，服务端只看到 /cc）。
@@ -157,36 +328,14 @@ function ifNoneMatchMatches(header, etag) {
   return false
 }
 
-function acceptsGzip(header) {
-  if (!header) return false
-  for (const part of String(header).split(',')) {
-    const [encRaw, ...params] = part.trim().toLowerCase().split(';')
-    const enc = encRaw.trim()
-    if (enc !== 'gzip' && enc !== '*') continue
-    let q = 1
-    for (const param of params) {
-      const [k, v] = param.trim().split('=')
-      if (k === 'q' && v !== undefined) {
-        const parsed = Number(v)
-        if (Number.isFinite(parsed)) q = parsed
-      }
-    }
-    if (q > 0) return true
-  }
-  return false
-}
-
-export function tryServeWebDist(res, projectRoot, pathname, req = res?.req) {
+export async function tryServeWebDist(res, projectRoot, pathname, req = res?.req, opts = undefined) {
   const raw = String(pathname || '')
   if (shouldSkipWebDistPath(raw)) return false
 
   const rel = relativePath(raw)
   if (!rel) return false
 
-  const index = loadDistIndex(distRoot(projectRoot))
-  if (!index) return false
-
-  const entry = index.get(rel)
+  const entry = await resolveAssetEntry(distRoot(projectRoot), rel, opts)
   if (!entry) return false
 
   const headers = {
@@ -194,7 +343,10 @@ export function tryServeWebDist(res, projectRoot, pathname, req = res?.req) {
     'cache-control': entry.cacheControl,
     etag: entry.etag,
   }
-  if (entry.gzip) headers.vary = 'Accept-Encoding'
+  const available = []
+  if (entry.br) available.push('br')
+  if (entry.gzip) available.push('gzip')
+  if (available.length > 0) headers.vary = 'Accept-Encoding'
 
   const reqHeaders = req?.headers || {}
   if (ifNoneMatchMatches(reqHeaders['if-none-match'], entry.etag)) {
@@ -203,16 +355,25 @@ export function tryServeWebDist(res, projectRoot, pathname, req = res?.req) {
     return true
   }
 
-  if (entry.gzip && acceptsGzip(reqHeaders['accept-encoding'])) {
-    headers['content-encoding'] = 'gzip'
-    headers['content-length'] = String(entry.gzip.length)
+  const isHead = String(req?.method || '').toUpperCase() === 'HEAD'
+  const chosen = available.length > 0 ? negotiateEncoding(reqHeaders['accept-encoding'], available) : null
+  if (chosen === 'br' && entry.br) {
+    headers['content-encoding'] = 'br'
+    headers['content-length'] = String(entry.br.byteLength)
     res.writeHead(200, headers)
-    res.end(entry.gzip)
+    res.end(isHead ? undefined : entry.br)
+    return true
+  }
+  if (chosen === 'gzip' && entry.gzip) {
+    headers['content-encoding'] = 'gzip'
+    headers['content-length'] = String(entry.gzip.byteLength)
+    res.writeHead(200, headers)
+    res.end(isHead ? undefined : entry.gzip)
     return true
   }
 
-  headers['content-length'] = String(entry.body.length)
+  headers['content-length'] = String(entry.body.byteLength)
   res.writeHead(200, headers)
-  res.end(entry.body)
+  res.end(isHead ? undefined : entry.body)
   return true
 }

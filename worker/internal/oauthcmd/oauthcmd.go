@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dofastted/kin-gateway/worker/internal/config"
 	"github.com/dofastted/kin-gateway/worker/internal/credential"
@@ -186,7 +187,11 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 }
 
 func parseArgs(args []string) (string, string, bool, bool) {
-	if len(args) == 0 {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "", "", false, false
+	}
+	op := strings.TrimSpace(args[0])
+	if op == "" {
 		return "", "", false, false
 	}
 	fs := flag.NewFlagSet("oauth", flag.ContinueOnError)
@@ -202,10 +207,11 @@ func parseArgs(args []string) (string, string, bool, bool) {
 	if err := fs.Parse(args[1:]); err != nil {
 		return "", "", false, false
 	}
-	if fs.NArg() != 0 || strings.TrimSpace(*configPath) == "" {
+	trimmedCfg := strings.TrimSpace(*configPath)
+	if fs.NArg() != 0 || (op != guardProbeOp && trimmedCfg == "") {
 		return "", "", false, false
 	}
-	return args[0], *configPath, *force, true
+	return op, trimmedCfg, *force, true
 }
 
 func validateOperation(op string) error {
@@ -218,10 +224,10 @@ func validateOperation(op string) error {
 }
 
 func oauthHTTPClient(cfg config.Config) (*http.Client, error) {
-	if cfg.EgressMode == "transparent" {
-		return upstream.NewTransparentOAuthHTTPClient(requestTimeout)
+	if strings.TrimSpace(cfg.EgressMode) == "transparent" {
+		return upstream.NewTransparentAnthropicOAuthHTTPClient(requestTimeout)
 	}
-	return upstream.NewOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
+	return upstream.NewAnthropicOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
 }
 
 func requestHeaders(cfg config.Config, op string) map[string]string {
@@ -240,13 +246,13 @@ func userAgent(cfg config.Config) string {
 	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
 		return "claude-cli/" + version + " (external, cli)"
 	}
-	return "claude-cli/2.1.293 (external, cli)"
+	return "claude-cli/2.1.337 (external, cli)"
 }
 
 func claudeResetUserAgent(cfg config.Config) string {
 	version := strings.TrimSpace(cfg.CLIVersion)
 	if version == "" {
-		version = "2.1.293"
+		version = "2.1.337"
 	}
 	return "claude-cli/" + version + " (external, cli)"
 }
@@ -314,12 +320,14 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		return writeAndReturn(stdout, errorEnvelope(0, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
+	if err != nil || len(raw) > maxBodyBytes {
 		return writeAndReturn(stdout, errorEnvelope(response.Status, "upstream_transport_error", errorMessage("upstream_transport_error")), 0)
 	}
 	var body any
+	isJSON := true
 	if err := json.Unmarshal(raw, &body); err != nil {
+		isJSON = false
 		body = map[string]any{
 			"error": map[string]string{
 				"code":    "non_json",
@@ -328,7 +336,7 @@ func writeUpstreamResponse(stdout io.Writer, response *upstream.Response) int {
 		}
 	}
 	return writeAndReturn(stdout, responseEnvelope{
-		OK:      response.Status >= 200 && response.Status < 300,
+		OK:      isJSON && response.Status >= 200 && response.Status < 300,
 		Status:  response.Status,
 		Body:    body,
 		Headers: safeHeaders(response.Header),
@@ -351,10 +359,41 @@ func safeHeaders(headers http.Header) map[string]string {
 }
 
 func firstBytes(raw []byte, limit int) string {
-	if len(raw) > limit {
-		raw = raw[:limit]
+	if limit <= 0 || len(raw) == 0 {
+		return ""
 	}
-	return string(raw)
+	if len(raw) > limit {
+		raw = trimIncompleteUTF8Tail(raw[:limit])
+	}
+	return strings.ToValidUTF8(string(raw), "\uFFFD")
+}
+
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	for back := 1; back < utf8.UTFMax && back <= len(b); back++ {
+		lead := b[len(b)-back]
+		if lead < utf8.RuneSelf {
+			return b
+		}
+		if (lead & 0xC0) == 0x80 {
+			continue
+		}
+		var need int
+		switch {
+		case lead >= 0xC2 && lead <= 0xDF:
+			need = 2
+		case lead >= 0xE0 && lead <= 0xEF:
+			need = 3
+		case lead >= 0xF0 && lead <= 0xF4:
+			need = 4
+		default:
+			return b
+		}
+		if back < need && !utf8.FullRune(b[len(b)-back:]) {
+			return b[:len(b)-back]
+		}
+		return b
+	}
+	return b
 }
 
 func errorEnvelope(status int, code, message string) responseEnvelope {

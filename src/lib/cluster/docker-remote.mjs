@@ -19,7 +19,7 @@ const MAX_RESPONSE_BYTES = 8 << 20
  * @returns {DockerConnector}
  */
 export function sshDocker(client, opts = {}) {
-  return () => connectUnixSocket(client, DOCKER_SOCKET_PATH, { ...opts, docker: true })
+  return (callOpts) => connectUnixSocket(client, DOCKER_SOCKET_PATH, { ...opts, ...callOpts, docker: true })
 }
 
 /** @returns {DockerConnector} */
@@ -283,7 +283,7 @@ export async function execCapture(connect, id, cmd, { user, timeoutMs = 10_000, 
         )
       }
       const output = captureDockerOutput(res.body, maxOutputBytes)
-      const inspected = await inspectExec(scopedConnect, created.Id)
+      const inspected = await inspectExec(scopedConnect, created.Id, { timeoutMs })
       if (inspected?.Running !== false || !Number.isInteger(inspected.ExitCode) || inspected.ExitCode < 0) {
         throw new ClusterError(502, 'docker_exec_unverified', '无法确认 Docker exec 已结束及退出码')
       }
@@ -591,7 +591,7 @@ function execPath(execId) {
 /** POST /exec/:id/start with an HTTP upgrade; resolves the raw hijacked stream. */
 async function hijackExecStart(connect, execId, startBody) {
   const start = `${execPath(execId)}/start`
-  const socket = await connect()
+  const socket = await connect({ long: true })
   const payload = Buffer.from(JSON.stringify(startBody))
   const agent = new http.Agent({ keepAlive: false })
   agent.createConnection = () => socket
@@ -743,8 +743,8 @@ export async function resizeExec(connect, execId, { cols, rows }) {
   await dockerJson(connect, { method: 'POST', path: `${execPath(execId)}/resize?h=${rows}&w=${cols}` }, [200, 201])
 }
 
-export async function inspectExec(connect, execId) {
-  return dockerJson(connect, { path: `${execPath(execId)}/json`, timeoutMs: 10_000 })
+export async function inspectExec(connect, execId, { timeoutMs = 10_000 } = {}) {
+  return dockerJson(connect, { path: `${execPath(execId)}/json`, timeoutMs })
 }
 
 export async function imagePresent(connect, ref) {

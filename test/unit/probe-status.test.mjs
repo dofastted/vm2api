@@ -1,17 +1,30 @@
-import test from 'node:test'
+import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   readWorkerCredentialFile,
   writeWorkerCredentialFile,
   ensureSlotSubscriptionType,
 } from '../../src/lib/oauth/oauth-credentials.mjs'
-const { buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
+const { buildProbeAll, buildProbeOne, buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
 const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
 const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
-const { createDatabase } = await import('../../src/lib/db/database.mjs')
+
+let sharedTestDb = null
+
+before(async () => {
+  if (getTestPgUrl()) {
+    sharedTestDb = await openTestDatabase({ prefix: 'probe' })
+  }
+})
+
+after(async () => {
+  await sharedTestDb?.close()
+  sharedTestDb = null
+})
 
 function usageCache(probe) {
   return {
@@ -168,6 +181,53 @@ test('panel serializes quota-only profile provenance ahead of stale VM usage and
   assert.equal(detail.vm.subscription_type, 'max', 'subscription metadata stays separate from scheduling inference')
 })
 
+test('probe-all and single probe both sync inherited concurrency and RPM once the tier is confirmed (#2801)', async (t) => {
+  const { getUsageCache } = await import('../../src/lib/oauth/usage-cache.mjs')
+  const confirmedMax = {
+    ok: true,
+    source: 'official-cc-usage',
+    usage_status: 200,
+    limits_present: true,
+    five_hour: { utilization: 0.1 },
+    seven_day: { utilization: 0.2 },
+    seven_day_oi: { utilization: 0.1 },
+    usage_has_fable: true,
+    account_tier: 'max',
+    account_tier_source: 'profile',
+  }
+  const routingConfig = {
+    tiers: { pro: { max_concurrency: 2, max_rpm: 12 }, max: { max_concurrency: 10, max_rpm: 60 } },
+  }
+  for (const mode of ['all', 'one']) {
+    const f = fixture(t, { mode: 'oauth' })
+    const vmFile = path.join(f.args.cfg.paths.project, 'vms/vm-02.json')
+    const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    vm.policy = { maxConcurrency: 2, concurrencyOverride: false, maxRpm: 12, rpmOverride: false }
+    fs.writeFileSync(vmFile, JSON.stringify(vm))
+    const conc = []
+    const rpm = []
+    const sync = {
+      routingConfig,
+      applyVmConcurrency: (id, v, o) => conc.push([id, v, o]),
+      applyVmRpm: (id, v, o) => rpm.push([id, v, o]),
+    }
+    const cache = getUsageCache()
+    const original = cache.load
+    cache.load = async () => confirmedMax
+    t.after(() => {
+      cache.load = original
+    })
+    if (mode === 'all') {
+      await buildProbeAll({ cfg: f.args.cfg, accountQuota: f.quota, hop: true, force: true, ...sync })
+    } else {
+      await buildProbeOne({ ...f.args, accountQuota: f.quota, ...sync })
+    }
+    cache.load = original
+    assert.deepEqual(conc, [['vm-02', 10, { override: false }]], `${mode}: concurrency synced`)
+    assert.deepEqual(rpm, [['vm-02', 60, { override: false }]], `${mode}: RPM synced`)
+  }
+})
+
 function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {}) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-card-'))
   fs.mkdirSync(path.join(project, 'vms'))
@@ -180,8 +240,11 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
       policy: { maxConcurrency: 20, sessionSlots: 20 },
     }),
   )
-  const dataDir = path.join(project, 'data')
-  let db = createDatabase({ dataDir })
+  if (!sharedTestDb) {
+    throw new Error('VM2API_TEST_PG_URL is required (SQLite runtime was removed in v2.0.0)')
+  }
+  const { db } = sharedTestDb
+  db.exec('TRUNCATE TABLE accounts, vms RESTART IDENTITY CASCADE')
   let quota = new AccountQuota({ db })
   const acc = quota.ensure({ account_id: 'account-test', vm_id: 'vm-02', max_concurrency: 20 })
   acc.unified.headers = headers
@@ -198,7 +261,6 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
   }
   quota.repo.save(acc)
   t.after(() => {
-    db.close()
     fs.rmSync(project, { recursive: true, force: true })
   })
   const args = { cfg: { paths: { project }, rewrite: {} }, id: 'vm-02', force: true, hop: true }
@@ -206,8 +268,6 @@ function fixture(t, { mode = 'setup-token', headers = true, failed = false } = {
     quota,
     args,
     reopen() {
-      db.close()
-      db = createDatabase({ dataDir })
       quota = new AccountQuota({ db })
       return quota
     },
@@ -544,7 +604,7 @@ test('buildProbeOne syncs non-overridden tier concurrency on Max upgrade and res
   assert.equal(vmPinnedAfter.policy.concurrencyOverride, true)
 })
 
-test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync non-overridden tier concurrency (#3067)', async (t) => {
+test('POST /api/panel/probe wires routingConfig, applyVmConcurrency and applyVmRpm to sync non-overridden tier limits (#3067, #2801)', async (t) => {
   const f = fixture(t, { mode: 'setup-token' })
   const root = f.args.cfg.paths.project
   const vmFile = path.join(root, 'vms/vm-02.json')
@@ -552,7 +612,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
 
   const vmInit = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
   vmInit.claude = { ...vmInit.claude, account_tier: 'max', account_tier_source: 'profile' }
-  vmInit.policy = { maxConcurrency: 5, concurrencyOverride: false }
+  vmInit.policy = { maxConcurrency: 5, concurrencyOverride: false, maxRpm: 0, rpmOverride: false }
   fs.writeFileSync(vmFile, JSON.stringify(vmInit))
 
   fs.writeFileSync(
@@ -567,7 +627,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
         account_tier: 'pro',
         account_tier_source: 'profile',
       },
-      policy: { maxConcurrency: 3, concurrencyOverride: true },
+      policy: { maxConcurrency: 3, concurrencyOverride: true, maxRpm: 7, rpmOverride: true },
     }),
   )
   f.quota.ensure({ account_id: 'account-pinned', vm_id: 'vm-03', max_concurrency: 3 })
@@ -575,8 +635,8 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   const routingConfig = {
     tiers: {
       default: { max_concurrency: 5 },
-      pro: { max_concurrency: 2 },
-      max: { max_concurrency: 10 },
+      pro: { max_concurrency: 2, max_rpm: 12 },
+      max: { max_concurrency: 10, max_rpm: 60 },
     },
   }
   const calls = []
@@ -590,12 +650,23 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
     return rec
   }
 
+  const rpmCalls = []
+  const applyVmRpm = (id, n, opts = {}) => {
+    rpmCalls.push([id, n, opts])
+    const file = path.join(root, 'vms', `${id}.json`)
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'))
+    rec.policy = { ...(rec.policy || {}), maxRpm: n, rpmOverride: opts.override }
+    fs.writeFileSync(file, JSON.stringify(rec))
+    return rec
+  }
+
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: f.args.cfg,
     routingConfig,
     accountQuota: f.quota,
     applyVmConcurrency,
+    applyVmRpm,
     requireAuth(req) {
       req.panelUser = 'boss'
       req.panelRole = 'admin'
@@ -615,6 +686,7 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   assert.equal(response.status, 200)
   assert.equal(response.body.ok, true)
   assert.deepEqual(calls, [['vm-02', 10, { override: false }]])
+  assert.deepEqual(rpmCalls, [['vm-02', 60, { override: false }]], 'the pinned slot keeps its own RPM')
   const vmAfter = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
   assert.equal(vmAfter.policy.maxConcurrency, 10)
   assert.equal(vmAfter.policy.concurrencyOverride, false)
@@ -623,5 +695,133 @@ test('POST /api/panel/probe wires routingConfig and applyVmConcurrency to sync n
   const vmPinnedAfter = JSON.parse(fs.readFileSync(vmPinnedFile, 'utf8'))
   assert.equal(vmPinnedAfter.policy.maxConcurrency, 3)
   assert.equal(vmPinnedAfter.policy.concurrencyOverride, true)
+  assert.equal(vmPinnedAfter.policy.maxRpm, 7)
+  assert.equal(vmPinnedAfter.policy.rpmOverride, true)
   assert.equal(f.quota.repo.get('account-pinned').max_concurrency, 3)
+})
+
+test('buildProbeOne skips oauth_revoked and re-probes once when access_token rotates mid-probe (#3460)', async (t) => {
+  const f = fixture(t, { mode: 'oauth' })
+  const root = f.args.cfg.paths.project
+  const home = path.join(root, 'vms/vm-02/cli-home')
+  writeWorkerCredentialFile(home, { access_token: 'at-old', refresh_token: 'rt-old' })
+
+  let loadCalls = 0
+  let clearCalls = 0
+  let endedCalls = 0
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: () => ({ last_refreshed_at: null }),
+    onCredentialEnded: () => {
+      endedCalls += 1
+    },
+  }
+  const cache = {
+    clear() {
+      clearCalls += 1
+    },
+    async load() {
+      loadCalls += 1
+      if (loadCalls === 1) {
+        writeWorkerCredentialFile(home, { access_token: 'at-new', refresh_token: 'rt-new' })
+        return {
+          ok: false,
+          source: 'official-cc-usage',
+          via: 'worker',
+          usage_status: 401,
+          usage_error: 'OAuth access token has been revoked.',
+          probed_at: '2026-12-08T09:21:54.100Z',
+        }
+      }
+      return {
+        ok: true,
+        source: 'official-cc-usage',
+        via: 'worker',
+        usage_status: 200,
+        limits_present: true,
+        five_hour: { utilization: 0.12 },
+        seven_day: { utilization: 0.34 },
+        probed_at: '2026-12-08T09:21:54.200Z',
+      }
+    },
+  }
+
+  const result = (
+    await buildProbeOne({
+      ...f.args,
+      accountQuota: f.quota,
+      usageCache: cache,
+      lifecycleTracker,
+    })
+  ).data
+
+  assert.equal(loadCalls, 2)
+  assert.equal(clearCalls, 2)
+  assert.equal(endedCalls, 0)
+  assert.equal(result.ok, true)
+  const vm = JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-02.json'), 'utf8'))
+  assert.notEqual(vm.schedulable, false)
+  assert.equal(vm.schedule_disabled_reason, undefined)
+  assert.equal(vm.claude?.refresh_error, undefined)
+})
+
+test('buildProbeOne skips oauth_revoked and re-probes once when last_refreshed_at rotates mid-probe (#3460)', async (t) => {
+  const f = fixture(t, { mode: 'oauth' })
+  const root = f.args.cfg.paths.project
+  const vmFile = path.join(root, 'vms/vm-02.json')
+  const vmInit = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  vmInit.claude.refreshed_at = '2026-12-08T09:16:53.000Z'
+  fs.writeFileSync(vmFile, JSON.stringify(vmInit))
+
+  let lastRefreshedAt = '2026-12-08T09:16:53.000Z'
+  let loadCalls = 0
+  let endedCalls = 0
+  const lifecycleTracker = {
+    getSlotLifecycleSummary: () => ({ last_refreshed_at: lastRefreshedAt }),
+    onCredentialEnded: () => {
+      endedCalls += 1
+    },
+  }
+  const cache = {
+    clear() {},
+    async load() {
+      loadCalls += 1
+      if (loadCalls === 1) {
+        lastRefreshedAt = '2026-12-08T09:21:53.244Z'
+        return {
+          ok: false,
+          source: 'official-cc-usage',
+          via: 'worker',
+          usage_status: 401,
+          usage_error: 'OAuth access token has been revoked.',
+          probed_at: '2026-12-08T09:21:54.100Z',
+        }
+      }
+      return {
+        ok: true,
+        source: 'official-cc-usage',
+        via: 'worker',
+        usage_status: 200,
+        limits_present: true,
+        five_hour: { utilization: 0.1 },
+        seven_day: { utilization: 0.2 },
+        probed_at: '2026-12-08T09:21:54.200Z',
+      }
+    },
+  }
+
+  const result = (
+    await buildProbeOne({
+      ...f.args,
+      accountQuota: f.quota,
+      usageCache: cache,
+      lifecycleTracker,
+    })
+  ).data
+
+  assert.equal(loadCalls, 2)
+  assert.equal(endedCalls, 0)
+  assert.equal(result.ok, true)
+  const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.notEqual(vm.schedulable, false)
+  assert.equal(vm.claude?.refresh_error, undefined)
 })

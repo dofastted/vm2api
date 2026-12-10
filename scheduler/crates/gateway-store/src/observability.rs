@@ -1,5 +1,5 @@
 //! Sideband observability store for Rust data-plane parity with Node:
-//! 1. `credential_lifecycles` additive request/attempt delta updates (SQLite & PG18 UNNEST).
+//! 1. `credential_lifecycles` additive request/attempt delta updates (PG18 UNNEST).
 //! 2. `evidence_files` full-body gzip capture (`<data_dir>/evidence/<YYYY-MM-DD>/ev_<uuid>.json.gz`)
 //!    + metadata persistence for upstream refusals, account auth events, and rolling session snapshots.
 //! 3. SSOT schema formatter & constants for Redis `live:recent` + `live:recent:req:{id}`
@@ -415,7 +415,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         let mut total_processed = 0usize;
         let mut first_err: Option<StoreError> = None;
 
-        // 1. Flush `credential_lifecycles` additive deltas (PG18 UNNEST / SQLite BEGIN IMMEDIATE).
+        // 1. Flush `credential_lifecycles` additive deltas (PG18 UNNEST).
         if !deltas.is_empty() {
             let delta_count = deltas.len();
             match flush_lifecycle_deltas(&self.db, deltas).await {
@@ -445,7 +445,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
 }
 
 // ============================================================================
-// 1. `credential_lifecycles` 25-column additive delta writer (SQLite & PG18 UNNEST)
+// 1. `credential_lifecycles` 25-column additive delta writer (PG18 UNNEST)
 // ============================================================================
 
 const PG_UNNEST_APPLY_DELTAS_SQL: &str = r#"
@@ -545,48 +545,6 @@ FROM UNNEST(
 WHERE t.lifecycle_id = d.lifecycle_id
 "#;
 
-const SQLITE_APPLY_DELTA_SQL: &str = r#"
-UPDATE credential_lifecycles SET
-  active_ms = active_ms + ?1,
-  refresh_count = refresh_count + ?2,
-  refresh_fail_count = refresh_fail_count + ?3,
-  last_refreshed_at = CASE
-    WHEN NULLIF(?4, '') IS NULL THEN last_refreshed_at
-    WHEN last_refreshed_at IS NULL OR ?4 > last_refreshed_at THEN ?4
-    ELSE last_refreshed_at
-  END,
-  first_used_at = CASE
-    WHEN NULLIF(?5, '') IS NULL THEN first_used_at
-    WHEN first_used_at IS NULL OR ?5 < first_used_at THEN ?5
-    ELSE first_used_at
-  END,
-  last_used_at = CASE
-    WHEN NULLIF(?6, '') IS NULL THEN last_used_at
-    WHEN last_used_at IS NULL OR ?6 > last_used_at THEN ?6
-    ELSE last_used_at
-  END,
-  requests = requests + ?7,
-  success_requests = success_requests + ?8,
-  error_requests = error_requests + ?9,
-  status_429_count = status_429_count + ?10,
-  status_401_count = status_401_count + ?11,
-  status_403_count = status_403_count + ?12,
-  status_5xx_count = status_5xx_count + ?13,
-  status_529_count = status_529_count + ?14,
-  attempt_errors = attempt_errors + ?15,
-  input_tokens = input_tokens + ?16,
-  output_tokens = output_tokens + ?17,
-  cache_read_tokens = cache_read_tokens + ?18,
-  cache_creation_tokens = cache_creation_tokens + ?19,
-  total_cost = total_cost + ?20,
-  actual_cost = actual_cost + ?21,
-  duration_ms_sum = duration_ms_sum + ?22,
-  ttft_ms_sum = ttft_ms_sum + ?23,
-  ttft_count = ttft_count + ?24,
-  updated_at = ?25
-WHERE lifecycle_id = ?26
-"#;
-
 #[derive(Clone, Debug)]
 struct CoalescedSlotDelta {
     slot_id: String,
@@ -635,6 +593,44 @@ pub fn normalize_lifecycle_provider(provider: &str, slot_id: &str) -> &'static s
     }
 }
 
+/// Canonicalize a Gemini slot/env ID to `gemini:<env_id>` (idempotent).
+pub fn canonical_gemini_vm_id(raw_slot_id: &str) -> String {
+    let trimmed = raw_slot_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("gemini:") {
+        let env_id = rest.trim();
+        return if env_id.is_empty() {
+            String::new()
+        } else {
+            format!("gemini:{env_id}")
+        };
+    }
+    format!("gemini:{trimmed}")
+}
+
+/// Canonicalize Gemini `usage_account_id` / fallback credential key to align with
+/// Node's `deriveCredentialKey` (`gemini:email:<lower>` / `gemini:sub:<id>` / `gemini:slot:<env_id>`).
+pub fn canonical_gemini_usage_account_id(raw_slot_id: &str, account_id: &str) -> String {
+    let raw_slot = raw_slot_id.trim();
+    let env_id = raw_slot.strip_prefix("gemini:").unwrap_or(raw_slot).trim();
+    let acct = account_id.trim();
+    if acct.starts_with("gemini:") {
+        return acct.to_owned();
+    }
+    if !acct.is_empty() && acct != env_id {
+        if acct.contains('@') {
+            return format!("gemini:email:{}", acct.to_ascii_lowercase());
+        }
+        return format!("gemini:sub:{acct}");
+    }
+    if !env_id.is_empty() {
+        return format!("gemini:slot:{env_id}");
+    }
+    acct.to_owned()
+}
+
 /// Canonicalize `slot_id`: Claude/Codex use raw `vm_id`, Gemini uses `gemini:<raw_id>`.
 pub fn canonical_lifecycle_slot_id(slot_id: &str, provider: &str) -> String {
     let trimmed = slot_id.trim();
@@ -643,10 +639,7 @@ pub fn canonical_lifecycle_slot_id(slot_id: &str, provider: &str) -> String {
     }
     let prov = normalize_lifecycle_provider(provider, trimmed);
     if prov == "gemini" {
-        if let Some(rest) = trimmed.strip_prefix("gemini:") {
-            return format!("gemini:{}", rest.trim());
-        }
-        return format!("gemini:{trimmed}");
+        return canonical_gemini_vm_id(trimmed);
     }
     trimmed.to_string()
 }
@@ -696,11 +689,13 @@ fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
         .slot_id
         .strip_prefix("gemini:")
         .unwrap_or(d.slot_id.as_str());
+    if d.provider == "gemini" {
+        return canonical_gemini_usage_account_id(raw_slot, d.account_id.as_deref().unwrap_or(""));
+    }
     if let Some(acct) = clean_opt_str(d.account_id.as_deref()).filter(|a| a != raw_slot) {
         return match d.provider.as_str() {
             "anthropic" if !acct.starts_with("claude:") => format!("claude:{acct}"),
             "openai" if !acct.starts_with("openai:") => format!("openai:{acct}"),
-            "gemini" if !acct.starts_with("gemini:") => format!("gemini:sub:{acct}"),
             _ => acct,
         };
     }
@@ -833,113 +828,8 @@ async fn flush_lifecycle_deltas(
         return Ok(());
     }
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .write(move |conn| apply_lifecycle_deltas_sqlite(conn, &coalesced))
-                .await
-        }
         StoreDatabase::Postgres(pool) => apply_lifecycle_deltas_pg(pool, &coalesced).await,
     }
-}
-
-fn apply_lifecycle_deltas_sqlite(
-    conn: &mut rusqlite::Connection,
-    coalesced: &[CoalescedSlotDelta],
-) -> Result<(), StoreError> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let mut find_stmt = match tx.prepare(
-        "SELECT lifecycle_id FROM credential_lifecycles
-         WHERE slot_id = ?1 AND status = 'active'
-         ORDER BY loaded_at DESC LIMIT 1",
-    ) {
-        Ok(s) => s,
-        Err(e) if is_missing_table_msg(&e.to_string()) => return Ok(()),
-        Err(e) => return Err(StoreError::Database(e.to_string())),
-    };
-
-    let mut insert_auto_stmt = tx
-        .prepare(
-            "INSERT INTO credential_lifecycles (
-                lifecycle_id, credential_key, provider, auth_method, slot_id,
-                external_account_id, status, loaded_at, active_since, last_state,
-                created_at, updated_at, owner_user_id, load_source
-             ) VALUES (?1, ?2, ?3, 'oauth', ?4, ?5, 'active', ?6, ?6, 'ok', ?6, ?6, ?7, 'traffic_auto_open')
-             ON CONFLICT(lifecycle_id) DO NOTHING",
-        )
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let mut apply_stmt = tx
-        .prepare(SQLITE_APPLY_DELTA_SQL)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    for d in coalesced {
-        let existing_id: Option<String> = find_stmt
-            .query_row(rusqlite::params![&d.slot_id], |r| r.get(0))
-            .ok();
-        let lifecycle_id = match existing_id {
-            Some(id) => id,
-            None => {
-                let new_id = Uuid::new_v4().to_string();
-                let cred_key = derive_fallback_credential_key(d);
-                let loaded_at = d.first_used_at.as_deref().unwrap_or(&d.updated_at);
-                insert_auto_stmt
-                    .execute(rusqlite::params![
-                        &new_id,
-                        &cred_key,
-                        &d.provider,
-                        &d.slot_id,
-                        &d.account_id,
-                        loaded_at,
-                        &d.owner_user_id,
-                    ])
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                new_id
-            }
-        };
-
-        let zero_i64 = 0i64;
-        let none_str: Option<&str> = None;
-        apply_stmt
-            .execute(rusqlite::params![
-                zero_i64,
-                zero_i64,
-                zero_i64,
-                none_str,
-                &d.first_used_at,
-                &d.last_used_at,
-                d.requests,
-                d.success_requests,
-                d.error_requests,
-                d.status_429_count,
-                d.status_401_count,
-                d.status_403_count,
-                d.status_5xx_count,
-                d.status_529_count,
-                d.attempt_errors,
-                d.input_tokens,
-                d.output_tokens,
-                d.cache_read_tokens,
-                d.cache_creation_tokens,
-                d.total_cost,
-                d.actual_cost,
-                d.duration_ms_sum,
-                d.ttft_ms_sum,
-                d.ttft_count,
-                &d.updated_at,
-                &lifecycle_id,
-            ])
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-    }
-
-    drop(apply_stmt);
-    drop(insert_auto_stmt);
-    drop(find_stmt);
-    tx.commit()
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    Ok(())
 }
 
 async fn apply_lifecycle_deltas_pg(
@@ -1354,11 +1244,7 @@ impl GatewayObservabilityStore {
         } else {
             input.created_at.trim().to_string()
         };
-        let day = if captured_at.len() >= 10 {
-            &captured_at[..10]
-        } else {
-            "1970-01-01"
-        };
+        let day = normalize_evidence_day(&captured_at);
         let evidence_id = format!("ev_{}", Uuid::new_v4());
         let rel_path = format!("{day}/{evidence_id}.json.gz");
         let abs_path = self
@@ -1367,8 +1253,38 @@ impl GatewayObservabilityStore {
             .join(format!("{evidence_id}.json.gz"));
 
         let (body_raw, trim_val) =
-            serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes);
-        let summary_redacted = redact_json_value(&input.summary_json, false);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes)
+            })) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tracing::error!(
+                        evidence_id = %evidence_id,
+                        kind = %input.kind,
+                        "evidence body redaction/serialization panicked; skipping item"
+                    );
+                    self.counters
+                        .evidence_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
+        let summary_redacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            redact_json_value(&input.summary_json, false)
+        })) {
+            Ok(val) => val,
+            Err(_) => {
+                tracing::error!(
+                    evidence_id = %evidence_id,
+                    kind = %input.kind,
+                    "evidence summary redaction panicked; skipping item"
+                );
+                self.counters
+                    .evidence_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
         let summary_raw =
             serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
 
@@ -1491,6 +1407,21 @@ fn resolve_evidence_abs_path(root: &Path, stored_rel: &str) -> PathBuf {
     out
 }
 
+fn normalize_evidence_day(captured_at: &str) -> &str {
+    let b = captured_at.as_bytes();
+    if b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        &captured_at[..10]
+    } else {
+        "1970-01-01"
+    }
+}
+
 fn redact_secret_tokens_in_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
@@ -1511,17 +1442,17 @@ fn redact_secret_tokens_in_str(s: &str) -> String {
             }
         }
         if rest.len() >= 15
-            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && rest.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ")
             && rest.as_bytes()[7..]
                 .iter()
                 .take(8)
                 .all(|b| !b.is_ascii_whitespace())
         {
-            let tok_len = rest[7..]
-                .bytes()
+            let tok_len = rest.as_bytes()[7..]
+                .iter()
                 .take_while(|b| {
                     b.is_ascii_alphanumeric()
-                        || matches!(*b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                        || matches!(**b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
                 })
                 .count();
             if tok_len >= 8 {
@@ -1681,49 +1612,6 @@ async fn insert_evidence_row_in_db(
 ) -> Result<(), StoreError> {
     let hold_int: i32 = i32::from(row.hold);
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            let r = row.clone();
-            sqlite
-                .write(move |conn| {
-                    conn.execute(
-                        "INSERT INTO evidence_files (
-                            evidence_id, kind, request_id, account_id, vm_id, session_key,
-                            status, error_code, error_class, path, sha256, bytes, raw_bytes,
-                            hold, created_at, pinned_until, pinned_at, pin_reason, unpinned_at, unpinned_by
-                         ) VALUES (
-                            ?1, ?2, ?3, ?4, ?5, ?6,
-                            ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                            ?14, ?15, ?16, ?17, ?18, ?19, ?20
-                         )
-                         ON CONFLICT(evidence_id) DO NOTHING",
-                        rusqlite::params![
-                            &r.evidence_id,
-                            &r.kind,
-                            &r.request_id,
-                            &r.account_id,
-                            &r.vm_id,
-                            &r.session_key,
-                            &r.status,
-                            &r.error_code,
-                            &r.error_class,
-                            &r.path,
-                            &r.sha256,
-                            r.bytes,
-                            r.raw_bytes,
-                            hold_int,
-                            &r.created_at,
-                            &r.pinned_until,
-                            &r.pinned_at,
-                            &r.pin_reason,
-                            &r.unpinned_at,
-                            &r.unpinned_by,
-                        ],
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))?;
-                    Ok(())
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -1783,27 +1671,6 @@ async fn get_evidence_row_in_db(
 ) -> Result<Option<EvidenceFileRow>, StoreError> {
     let eid = evidence_id.to_string();
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .read(move |conn| {
-                    let mut stmt = match conn.prepare(
-                        "SELECT evidence_id, kind, request_id, account_id, vm_id, session_key,
-                                status, error_code, error_class, path, sha256, bytes, raw_bytes,
-                                hold, created_at, pinned_until, pinned_at, pin_reason, unpinned_at, unpinned_by
-                         FROM evidence_files WHERE evidence_id = ?1",
-                    ) {
-                        Ok(s) => s,
-                        Err(e) if is_missing_table_msg(&e.to_string()) => return Ok(None),
-                        Err(e) => return Err(StoreError::Database(e.to_string())),
-                    };
-                    match stmt.query_row(rusqlite::params![&eid], decode_evidence_row_sqlite) {
-                        Ok(r) => Ok(Some(r)),
-                        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                        Err(e) => Err(StoreError::Database(e.to_string())),
-                    }
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -1831,32 +1698,6 @@ async fn get_evidence_row_in_db(
             }
         }
     }
-}
-
-fn decode_evidence_row_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceFileRow> {
-    let hold_raw: i64 = row.get(13)?;
-    Ok(EvidenceFileRow {
-        evidence_id: row.get(0)?,
-        kind: row.get(1)?,
-        request_id: row.get(2)?,
-        account_id: row.get(3)?,
-        vm_id: row.get(4)?,
-        session_key: row.get(5)?,
-        status: row.get(6)?,
-        error_code: row.get(7)?,
-        error_class: row.get(8)?,
-        path: row.get(9)?,
-        sha256: row.get(10)?,
-        bytes: row.get(11)?,
-        raw_bytes: row.get(12)?,
-        hold: hold_raw != 0,
-        created_at: row.get(14)?,
-        pinned_until: row.get(15)?,
-        pinned_at: row.get(16)?,
-        pin_reason: row.get(17)?,
-        unpinned_at: row.get(18)?,
-        unpinned_by: row.get(19)?,
-    })
 }
 
 fn decode_evidence_row_pg(row: &tokio_postgres::Row) -> EvidenceFileRow {
@@ -1893,33 +1734,6 @@ async fn find_replaceable_snapshot_in_db(
     let sess = session_key.to_string();
     let now_s = now_iso_str.to_string();
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .read(move |conn| {
-                    let mut stmt = match conn.prepare(
-                        "SELECT evidence_id, kind, request_id, account_id, vm_id, session_key,
-                                status, error_code, error_class, path, sha256, bytes, raw_bytes,
-                                hold, created_at, pinned_until, pinned_at, pin_reason, unpinned_at, unpinned_by
-                         FROM evidence_files
-                         WHERE session_key = ?1 AND kind = ?2 AND hold = 0
-                           AND (pinned_until IS NULL OR pinned_until <= ?3)
-                         ORDER BY created_at DESC LIMIT 1",
-                    ) {
-                        Ok(s) => s,
-                        Err(e) if is_missing_table_msg(&e.to_string()) => return Ok(None),
-                        Err(e) => return Err(StoreError::Database(e.to_string())),
-                    };
-                    match stmt.query_row(
-                        rusqlite::params![&sess, EVIDENCE_KIND_SESSION_SNAPSHOT, &now_s],
-                        decode_evidence_row_sqlite,
-                    ) {
-                        Ok(r) => Ok(Some(r)),
-                        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                        Err(e) => Err(StoreError::Database(e.to_string())),
-                    }
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -1960,19 +1774,6 @@ async fn delete_replaceable_snapshot_in_db(
     let eid = evidence_id.to_string();
     let now_s = now_iso_str.to_string();
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .write(move |conn| {
-                    conn.execute(
-                        "DELETE FROM evidence_files
-                         WHERE evidence_id = ?1 AND hold = 0
-                           AND (pinned_until IS NULL OR pinned_until <= ?2)",
-                        rusqlite::params![&eid, &now_s],
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -1998,21 +1799,6 @@ async fn hold_session_snapshots_in_db(
 ) -> Result<usize, StoreError> {
     let sess = session_key.to_string();
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .write(move |conn| {
-                    match conn.execute(
-                        "UPDATE evidence_files SET hold = 1
-                         WHERE session_key = ?1 AND kind = ?2 AND hold = 0",
-                        rusqlite::params![&sess, EVIDENCE_KIND_SESSION_SNAPSHOT],
-                    ) {
-                        Ok(n) => Ok(n),
-                        Err(e) if is_missing_table_msg(&e.to_string()) => Ok(0),
-                        Err(e) => Err(StoreError::Database(e.to_string())),
-                    }
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -2056,44 +1842,6 @@ async fn pin_evidence_in_db(
     let now_s = now_iso_str.to_string();
 
     match db {
-        StoreDatabase::Sqlite(sqlite) => {
-            sqlite
-                .write(move |conn| {
-                    let res = match (&acc, &vm) {
-                        (Some(a), Some(v)) => conn.execute(
-                            "UPDATE evidence_files
-                             SET pinned_until = ?1, pinned_at = ?2, pin_reason = ?3, unpinned_at = NULL, unpinned_by = NULL
-                             WHERE (account_id = ?4 OR vm_id = ?5)
-                               AND created_at >= ?6
-                               AND (pinned_until IS NULL OR pinned_until < ?1)",
-                            rusqlite::params![&until_s, &now_s, &reason_s, a, v, &since_s],
-                        ),
-                        (Some(a), None) => conn.execute(
-                            "UPDATE evidence_files
-                             SET pinned_until = ?1, pinned_at = ?2, pin_reason = ?3, unpinned_at = NULL, unpinned_by = NULL
-                             WHERE account_id = ?4
-                               AND created_at >= ?5
-                               AND (pinned_until IS NULL OR pinned_until < ?1)",
-                            rusqlite::params![&until_s, &now_s, &reason_s, a, &since_s],
-                        ),
-                        (None, Some(v)) => conn.execute(
-                            "UPDATE evidence_files
-                             SET pinned_until = ?1, pinned_at = ?2, pin_reason = ?3, unpinned_at = NULL, unpinned_by = NULL
-                             WHERE vm_id = ?4
-                               AND created_at >= ?5
-                               AND (pinned_until IS NULL OR pinned_until < ?1)",
-                            rusqlite::params![&until_s, &now_s, &reason_s, v, &since_s],
-                        ),
-                        (None, None) => return Ok(0),
-                    };
-                    match res {
-                        Ok(n) => Ok(n),
-                        Err(e) if is_missing_table_msg(&e.to_string()) => Ok(0),
-                        Err(e) => Err(StoreError::Database(e.to_string())),
-                    }
-                })
-                .await
-        }
         StoreDatabase::Postgres(pool) => {
             let client = pool
                 .get()
@@ -2346,7 +2094,7 @@ pub fn format_live_recent_from_usage_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DbBackend, StoreConfig};
+    use crate::db::test_pg::IsolatedPgSchema;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kin_obs_{tag}_{}", Uuid::new_v4()));
@@ -2354,115 +2102,109 @@ mod tests {
         dir
     }
 
-    async fn setup_sqlite_obs_store(tag: &str) -> (PathBuf, Arc<GatewayObservabilityStore>) {
+    async fn setup_pg_obs_store(
+        tag: &str,
+    ) -> Option<(PathBuf, IsolatedPgSchema, Arc<GatewayObservabilityStore>)> {
+        let pg = IsolatedPgSchema::open(tag, 4).await?;
         let dir = temp_test_dir(tag);
-        let cfg = StoreConfig {
-            data_dir: dir.clone(),
-            db_driver: DbBackend::Sqlite,
-            ..StoreConfig::default()
-        };
-        let db = StoreDatabase::open(&cfg).unwrap();
-        if let StoreDatabase::Sqlite(ref sq) = db {
-            sq.write(|conn| {
-                conn.execute_batch(
-                    "CREATE TABLE credential_lifecycles (
-                        lifecycle_id TEXT PRIMARY KEY,
-                        credential_key TEXT NOT NULL,
-                        provider TEXT NOT NULL,
-                        auth_method TEXT NOT NULL DEFAULT 'oauth',
-                        slot_id TEXT NOT NULL,
-                        slot_code TEXT,
-                        external_account_id TEXT,
-                        email TEXT,
-                        status TEXT NOT NULL DEFAULT 'active',
-                        loaded_at TEXT NOT NULL,
-                        first_used_at TEXT,
-                        last_used_at TEXT,
-                        ended_at TEXT,
-                        end_reason TEXT,
-                        active_since TEXT,
-                        active_ms INTEGER NOT NULL DEFAULT 0,
-                        last_state TEXT,
-                        refresh_count INTEGER NOT NULL DEFAULT 0,
-                        refresh_fail_count INTEGER NOT NULL DEFAULT 0,
-                        last_refreshed_at TEXT,
-                        requests INTEGER NOT NULL DEFAULT 0,
-                        success_requests INTEGER NOT NULL DEFAULT 0,
-                        error_requests INTEGER NOT NULL DEFAULT 0,
-                        status_429_count INTEGER NOT NULL DEFAULT 0,
-                        status_401_count INTEGER NOT NULL DEFAULT 0,
-                        status_403_count INTEGER NOT NULL DEFAULT 0,
-                        status_5xx_count INTEGER NOT NULL DEFAULT 0,
-                        status_529_count INTEGER NOT NULL DEFAULT 0,
-                        attempt_errors INTEGER NOT NULL DEFAULT 0,
-                        input_tokens INTEGER NOT NULL DEFAULT 0,
-                        output_tokens INTEGER NOT NULL DEFAULT 0,
-                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                        cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-                        total_cost REAL NOT NULL DEFAULT 0,
-                        actual_cost REAL NOT NULL DEFAULT 0,
-                        duration_ms_sum INTEGER NOT NULL DEFAULT 0,
-                        ttft_ms_sum INTEGER NOT NULL DEFAULT 0,
-                        ttft_count INTEGER NOT NULL DEFAULT 0,
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        owner_user_id TEXT,
-                        load_source TEXT,
-                        end_detail TEXT,
-                        actor TEXT
-                    );
-                    CREATE TABLE evidence_files (
-                        evidence_id TEXT PRIMARY KEY,
-                        kind TEXT NOT NULL,
-                        request_id TEXT NOT NULL,
-                        account_id TEXT,
-                        vm_id TEXT,
-                        session_key TEXT,
-                        status INTEGER,
-                        error_code TEXT,
-                        error_class TEXT,
-                        path TEXT NOT NULL,
-                        sha256 TEXT NOT NULL,
-                        bytes INTEGER NOT NULL DEFAULT 0,
-                        raw_bytes INTEGER NOT NULL DEFAULT 0,
-                        hold INTEGER NOT NULL DEFAULT 0,
-                        created_at TEXT NOT NULL,
-                        pinned_until TEXT,
-                        pinned_at TEXT,
-                        pin_reason TEXT,
-                        unpinned_at TEXT,
-                        unpinned_by TEXT
-                    );",
-                )
-                .map_err(|e| StoreError::Database(e.to_string()))
-            })
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE TABLE credential_lifecycles (
+                    lifecycle_id TEXT PRIMARY KEY,
+                    credential_key TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    auth_method TEXT NOT NULL DEFAULT 'oauth',
+                    slot_id TEXT NOT NULL,
+                    slot_code TEXT,
+                    external_account_id TEXT,
+                    email TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    loaded_at TEXT NOT NULL,
+                    first_used_at TEXT,
+                    last_used_at TEXT,
+                    ended_at TEXT,
+                    end_reason TEXT,
+                    active_since TEXT,
+                    active_ms BIGINT NOT NULL DEFAULT 0,
+                    last_state TEXT,
+                    refresh_count BIGINT NOT NULL DEFAULT 0,
+                    refresh_fail_count BIGINT NOT NULL DEFAULT 0,
+                    last_refreshed_at TEXT,
+                    requests BIGINT NOT NULL DEFAULT 0,
+                    success_requests BIGINT NOT NULL DEFAULT 0,
+                    error_requests BIGINT NOT NULL DEFAULT 0,
+                    status_429_count BIGINT NOT NULL DEFAULT 0,
+                    status_401_count BIGINT NOT NULL DEFAULT 0,
+                    status_403_count BIGINT NOT NULL DEFAULT 0,
+                    status_5xx_count BIGINT NOT NULL DEFAULT 0,
+                    status_529_count BIGINT NOT NULL DEFAULT 0,
+                    attempt_errors BIGINT NOT NULL DEFAULT 0,
+                    input_tokens BIGINT NOT NULL DEFAULT 0,
+                    output_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_creation_tokens BIGINT NOT NULL DEFAULT 0,
+                    total_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    actual_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    duration_ms_sum BIGINT NOT NULL DEFAULT 0,
+                    ttft_ms_sum BIGINT NOT NULL DEFAULT 0,
+                    ttft_count BIGINT NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    owner_user_id TEXT,
+                    load_source TEXT,
+                    end_detail TEXT,
+                    actor TEXT
+                );
+                CREATE TABLE evidence_files (
+                    evidence_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    account_id TEXT,
+                    vm_id TEXT,
+                    session_key TEXT,
+                    status INTEGER,
+                    error_code TEXT,
+                    error_class TEXT,
+                    path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    bytes BIGINT NOT NULL DEFAULT 0,
+                    raw_bytes BIGINT NOT NULL DEFAULT 0,
+                    hold INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    pinned_until TEXT,
+                    pinned_at TEXT,
+                    pin_reason TEXT,
+                    unpinned_at TEXT,
+                    unpinned_by TEXT
+                );",
+            )
             .await
             .unwrap();
-        }
-        let store = GatewayObservabilityStore::new(db, None, dir.clone());
-        (dir, store)
+        let store = GatewayObservabilityStore::new(pg.db(), None, dir.clone());
+        Some((dir, pg, store))
     }
 
     #[tokio::test]
     async fn credential_lifecycles_accumulates_25_columns_and_canonicalizes_gemini_slots() {
-        let (dir, store) = setup_sqlite_obs_store("lc").await;
+        let Some((dir, pg, store)) = setup_pg_obs_store("obs_lc").await else {
+            return;
+        };
 
         // Pre-seed an active Claude slot row + let Gemini slot auto-open on traffic!
-        if let StoreDatabase::Sqlite(ref sq) = *store.db() {
-            sq.write(|conn| {
-                conn.execute(
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .execute(
                     "INSERT INTO credential_lifecycles (
                         lifecycle_id, credential_key, provider, slot_id, status,
                         loaded_at, created_at, updated_at, requests
                      ) VALUES ('lc-vm-01', 'claude:acc-1', 'anthropic', 'vm-01', 'active',
                                '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z', '2026-12-07T00:00:00.000Z', 10)",
-                    [],
+                    &[],
                 )
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
+                .await
+                .unwrap();
         }
 
         // 1) Failed intermediate 529 attempt + successful final 200 request on `vm-01`
@@ -2511,87 +2253,58 @@ mod tests {
         let flushed = store.flush().await.unwrap();
         assert_eq!(flushed, 3);
 
-        if let StoreDatabase::Sqlite(ref sq) = *store.db() {
-            struct LcRow {
-                reqs: i64,
-                succ: i64,
-                errs: i64,
-                s5xx: i64,
-                s529: i64,
-                att_err: i64,
-                in_tok: i64,
-                ttft_sum: i64,
-                ttft_cnt: i64,
-                first_u: Option<String>,
-                last_u: Option<String>,
-            }
-            let lc = sq
-                .read(|conn| {
-                    conn.query_row(
-                        "SELECT requests, success_requests, error_requests, status_5xx_count, status_529_count,
-                                attempt_errors, input_tokens, ttft_ms_sum, ttft_count, first_used_at, last_used_at
-                         FROM credential_lifecycles WHERE lifecycle_id = 'lc-vm-01'",
-                        [],
-                        |r| {
-                            Ok(LcRow {
-                                reqs: r.get(0)?,
-                                succ: r.get(1)?,
-                                errs: r.get(2)?,
-                                s5xx: r.get(3)?,
-                                s529: r.get(4)?,
-                                att_err: r.get(5)?,
-                                in_tok: r.get(6)?,
-                                ttft_sum: r.get(7)?,
-                                ttft_cnt: r.get(8)?,
-                                first_u: r.get(9)?,
-                                last_u: r.get(10)?,
-                            })
-                        },
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))
-                })
+        {
+            let client = pg.pool.get().await.unwrap();
+            let r = client
+                .query_one(
+                    "SELECT requests, success_requests, error_requests, status_5xx_count, status_529_count,
+                            attempt_errors, input_tokens, ttft_ms_sum, ttft_count, first_used_at, last_used_at
+                     FROM credential_lifecycles WHERE lifecycle_id = 'lc-vm-01'",
+                    &[],
+                )
                 .await
                 .unwrap();
 
-            assert_eq!(lc.reqs, 11); // 10 baseline + 1 completed request (attempt_error does not bump `requests`)
-            assert_eq!(lc.succ, 1);
-            assert_eq!(lc.errs, 0);
-            assert_eq!(lc.s5xx, 1);
-            assert_eq!(lc.s529, 1);
-            assert_eq!(lc.att_err, 1);
-            assert_eq!(lc.in_tok, 1200);
-            assert_eq!(lc.ttft_sum, 210);
-            assert_eq!(lc.ttft_cnt, 1);
-            assert_eq!(lc.first_u.as_deref(), Some("2026-12-07T01:00:02.000Z"));
-            assert_eq!(lc.last_u.as_deref(), Some("2026-12-07T01:00:02.000Z"));
+            assert_eq!(r.get::<_, i64>(0), 11);
+            assert_eq!(r.get::<_, i64>(1), 1);
+            assert_eq!(r.get::<_, i64>(2), 0);
+            assert_eq!(r.get::<_, i64>(3), 1);
+            assert_eq!(r.get::<_, i64>(4), 1);
+            assert_eq!(r.get::<_, i64>(5), 1);
+            assert_eq!(r.get::<_, i64>(6), 1200);
+            assert_eq!(r.get::<_, i64>(7), 210);
+            assert_eq!(r.get::<_, i64>(8), 1);
+            assert_eq!(
+                r.get::<_, Option<String>>(9).as_deref(),
+                Some("2026-12-07T01:00:02.000Z")
+            );
+            assert_eq!(
+                r.get::<_, Option<String>>(10).as_deref(),
+                Some("2026-12-07T01:00:02.000Z")
+            );
 
-            let (gem_slot, gem_ckey, gem_429, gem_err): (String, String, i64, i64) = sq
-                .read(|conn| {
-                    conn.query_row(
-                        "SELECT slot_id, credential_key, status_429_count, error_requests
-                         FROM credential_lifecycles WHERE slot_id = 'gemini:g-raw-9'",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))
-                })
+            let g = client
+                .query_one(
+                    "SELECT slot_id, credential_key, status_429_count, error_requests
+                     FROM credential_lifecycles WHERE slot_id = 'gemini:g-raw-9'",
+                    &[],
+                )
                 .await
                 .unwrap();
-            assert_eq!(gem_slot, "gemini:g-raw-9");
-            assert_eq!(gem_ckey, "gemini:sub:sub-999");
-            assert_eq!(gem_429, 1);
-            assert_eq!(gem_err, 1);
+            assert_eq!(g.get::<_, String>(0), "gemini:g-raw-9");
+            assert_eq!(g.get::<_, String>(1), "gemini:sub:sub-999");
+            assert_eq!(g.get::<_, i64>(2), 1);
+            assert_eq!(g.get::<_, i64>(3), 1);
         }
 
+        pg.cleanup().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn evidence_files_writes_0600_gzip_holds_pre_refusal_snapshot_auto_pins_auth_event_and_cleans_orphan_on_db_error()
      {
-        let (dir, store) = setup_sqlite_obs_store("ev").await;
-
-        // Classifier parity checks (`isUpstreamRefusal` & `isAccountAuthEvent`)
+        // Classifier parity checks (`isUpstreamRefusal` & `isAccountAuthEvent`) always run.
         assert!(!is_upstream_refusal_evidence(
             Some(400),
             Some("policy_blocked"),
@@ -2617,6 +2330,10 @@ mod tests {
             None,
             Some("OAuth token has been revoked")
         ));
+
+        let Some((dir, pg, store)) = setup_pg_obs_store("obs_ev").await else {
+            return;
+        };
 
         // 1) Rolling `session_snapshot` #1 replaced by #2, then held (`hold = 1`) when `refusal` arrives,
         //    then pinned (`pinned_until` +60d) when `auth_event` arrives!
@@ -2685,30 +2402,23 @@ mod tests {
         });
         store.flush().await.unwrap();
 
-        let rows: Vec<EvidenceFileRow> = if let StoreDatabase::Sqlite(ref sq) = *store.db() {
-            sq.read(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT evidence_id, kind, request_id, account_id, vm_id, session_key,
-                                status, error_code, error_class, path, sha256, bytes, raw_bytes,
-                                hold, created_at, pinned_until, pinned_at, pin_reason, unpinned_at, unpinned_by
-                         FROM evidence_files ORDER BY created_at ASC",
-                    )
-                    .unwrap();
-                let list = stmt
-                    .query_map([], decode_evidence_row_sqlite)
-                    .unwrap()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap();
-                Ok(list)
-            })
-            .await
-            .unwrap()
-        } else {
-            unreachable!()
+        let rows: Vec<EvidenceFileRow> = {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .query(
+                    "SELECT evidence_id, kind, request_id, account_id, vm_id, session_key,
+                            status, error_code, error_class, path, sha256, bytes, raw_bytes,
+                            hold, created_at, pinned_until, pinned_at, pin_reason, unpinned_at, unpinned_by
+                     FROM evidence_files ORDER BY created_at ASC",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(decode_evidence_row_pg)
+                .collect()
         };
 
-        // Snapshot #1 was replaced by #2; #2 was held by refusal #3; all 3 rows were pinned by auth_event #4!
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].request_id, "req-snap-2");
         assert!(rows[0].hold, "pre-refusal snapshot must have hold=1");
@@ -2739,13 +2449,12 @@ mod tests {
         }
 
         // 2) Drop `evidence_files` table to force DB insert failure -> verify `.json.gz` is cleaned up!
-        if let StoreDatabase::Sqlite(ref sq) = *store.db() {
-            sq.write(|conn| {
-                conn.execute_batch("DROP TABLE evidence_files")
-                    .map_err(|e| StoreError::Database(e.to_string()))
-            })
-            .await
-            .unwrap();
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute("DROP TABLE evidence_files")
+                .await
+                .unwrap();
         }
         let day_dir = store.evidence_root().join("2026-12-08");
         store.record_evidence_capture(EvidenceCaptureInput {
@@ -2767,6 +2476,7 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(leftover, 0, "failed DB insert must remove orphan .json.gz");
 
+        pg.cleanup().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2811,6 +2521,79 @@ mod tests {
         assert_eq!(
             jev_out.chars().count(),
             MAX_RECENT_JEV_STATE_CHARS + "…[truncated]".chars().count()
+        );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_7_and_redacts_secrets() {
+        // Exact production panic repro: em-dash `—` spans bytes 6..9 inside `DE.md — 全局配置...`
+        let chinese_prompt =
+            "DE.md — 全局配置（公共层）\nBearer secret_token_12345678\nsk-ant-api03-abcdefghijkl";
+        let redacted = redact_secret_tokens_in_str(chinese_prompt);
+        assert!(redacted.starts_with("DE.md — 全局配置（公共层）\n"));
+        assert!(redacted.contains("Bearer [redacted]"));
+        assert!(redacted.contains("[redacted]"));
+        assert!(!redacted.contains("secret_token_12345678"));
+        assert!(!redacted.contains("sk-ant-api03-abcdefghijkl"));
+    }
+
+    #[test]
+    fn normalize_evidence_day_handles_multibyte_utf8_and_blocks_path_traversal() {
+        // `'中'` spans bytes 9..12, so raw `&captured_at[..10]` previously panicked.
+        assert_eq!(normalize_evidence_day("2026-12-0中文"), "1970-01-01");
+        // 10-byte traversal prefix `"../../tmp/"` previously escaped `evidence_root`.
+        assert_eq!(normalize_evidence_day("../../tmp/evil"), "1970-01-01");
+        assert_eq!(
+            normalize_evidence_day("2026-12-08T10:42:00.000Z"),
+            "2026-12-08"
+        );
+    }
+
+    #[test]
+    fn redact_secret_tokens_handles_multibyte_utf8_at_byte_boundaries() {
+        let cases = [
+            "DE.md — 全局配置（公共层）",
+            "中文测试🎉🚀—长字符串跨越字节偏移3和4和7以及15",
+            "a🎉b🚀c—d全局配置（公共层）sk-ant-abcdefgh12345678",
+            "Bearer 中文令牌不够长但是跨越边界12345678",
+        ];
+        for s in cases {
+            let redacted = redact_secret_tokens_in_str(s);
+            assert!(!redacted.is_empty());
+        }
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — 全局配置（公共层）"),
+            "DE.md — 全局配置（公共层）"
+        );
+        assert_eq!(
+            redact_secret_tokens_in_str("DE.md — Bearer abcd1234efgh 全局配置"),
+            "DE.md — Bearer [redacted] 全局配置"
+        );
+    }
+
+    #[test]
+    fn canonical_gemini_ids_normalize_custom_env_names_and_email_keys() {
+        assert_eq!(canonical_gemini_vm_id("celly131417"), "gemini:celly131417");
+        assert_eq!(
+            canonical_gemini_vm_id("gemini:celly131417"),
+            "gemini:celly131417"
+        );
+        assert_eq!(canonical_gemini_vm_id("  "), "");
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "celly131417"),
+            "gemini:slot:celly131417"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("gemini:celly131417", "Celly131417@Gmail.com"),
+            "gemini:email:celly131417@gmail.com"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "sub-999"),
+            "gemini:sub:sub-999"
+        );
+        assert_eq!(
+            canonical_gemini_usage_account_id("celly131417", "gemini:email:already@ok.test"),
+            "gemini:email:already@ok.test"
         );
     }
 }

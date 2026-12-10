@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { ProtocolPane } from './protocol-pane'
+import { outboundProfileQueryOptions } from './queries'
 
 const render = (compat: Record<string, unknown>) =>
   renderToStaticMarkup(
@@ -89,5 +90,43 @@ describe('tool call history settings section', () => {
     })
     expect(on).toContain('已开 · 128 MiB')
     expect(on).toContain('精确还原被客户端自动裁剪的旧工具结果原文')
+  })
+})
+
+describe('official_cc_passthrough locked version wording', () => {
+  it('never hardcodes stale 2.1.321 and reflects loaded outbound cli_version dynamically', () => {
+    const offFallback = render({ official_cc_passthrough: false })
+    expect(offFallback).not.toContain('2.1.321')
+    expect(offFallback).toContain('当前锁定版本官方提示词')
+
+    const onFallback = render({ official_cc_passthrough: true })
+    expect(onFallback).not.toContain('2.1.321')
+    expect(onFallback).toContain('固定替换为当前锁定版本官方提示词')
+
+    const seededClient = new QueryClient()
+    seededClient.setQueryData(outboundProfileQueryOptions().queryKey, {
+      profile: {
+        preset: 'official_full',
+        cli_version: '2.1.337',
+        user_agent: 'claude-cli/2.1.337 (external, cli)',
+        cc_entrypoint: 'cli',
+        anthropic_beta: 'claude-code-20250219',
+        beta_sample_model: 'claude-opus-5-5',
+      },
+    })
+    const dynamicHtml = renderToStaticMarkup(
+      <QueryClientProvider client={seededClient}>
+        <ProtocolPane
+          compat={{ official_cc_passthrough: true }}
+          inference={{}}
+          oauth={{}}
+          onCompatChange={() => {}}
+          onInferenceChange={() => {}}
+          onOauthChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(dynamicHtml).toContain('当前锁定版本（2.1.337）官方提示词')
+    expect(dynamicHtml).not.toContain('2.1.321')
   })
 })

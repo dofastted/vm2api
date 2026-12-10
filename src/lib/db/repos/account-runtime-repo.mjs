@@ -10,7 +10,8 @@
  * conversion happens here.
  */
 
-import { getDb, getPgPool } from '../database.mjs'
+import { getDb } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { maybeDecrypt } from '../secure.mjs'
 import { rowToAccount } from './accounts-repo.mjs'
 
@@ -124,7 +125,10 @@ function decodeSnapshotRow(row) {
           status: row.rt_status,
           updated_at: row.rt_updated_at,
         }
-  return { account: rowToAccount(account), state: mergeState(runtime, account) }
+  return {
+    account: rowToAccount(account),
+    state: mergeState(runtime, account),
+  }
 }
 
 function decodeVmRow(row) {
@@ -215,8 +219,9 @@ export async function listAllVmsAsync(pgPool) {
 }
 
 export class AccountRuntimeRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     // Index-friendly PK subqueries on both `accounts` and `account_runtime` (0 seq_scan in PG 18).
     this._snapshotOne = db.prepare(buildFilteredSnapshotSql('= ?'))
     this._allSnapshots = db.prepare(ALL_SNAPSHOTS_SQL)
@@ -302,7 +307,7 @@ export class AccountRuntimeRepo {
   async schedulingSnapshotAsync(accountIds, pgPool = null) {
     const unique = normalizeAccountIds(accountIds)
     if (!unique.length) return new Map()
-    const pool = pgPool || (this.db?.engine === 'postgres' ? getPgPool() : null)
+    const pool = resolveRepoPgPool(this.db, pgPool || this._pgPool)
     if (!pool || typeof pool.query !== 'function') {
       return this.schedulingSnapshot(unique)
     }
@@ -336,7 +341,7 @@ export class AccountRuntimeRepo {
    * (0 `Atomics.wait`), or falls back to SQLite `listAllSnapshots()`.
    */
   async listAllSnapshotsAsync(pgPool = null) {
-    const pool = pgPool || (this.db?.engine === 'postgres' ? getPgPool() : null)
+    const pool = resolveRepoPgPool(this.db, pgPool || this._pgPool)
     if (pool && typeof pool.query === 'function') {
       return listAllSnapshotsAsync(pool)
     }
@@ -348,7 +353,7 @@ export class AccountRuntimeRepo {
    * PostgreSQL mode (0 `Atomics.wait`), or decodes from SQLite `vms` table.
    */
   async listAllVmsAsync(pgPool = null) {
-    const pool = pgPool || (this.db?.engine === 'postgres' ? getPgPool() : null)
+    const pool = resolveRepoPgPool(this.db, pgPool || this._pgPool)
     if (pool && typeof pool.query === 'function') {
       return listAllVmsAsync(pool)
     }
@@ -393,7 +398,8 @@ export class AccountRuntimeRepo {
       const chunk = unique.slice(i, i + CHUNK)
       const placeholders = chunk.map(() => '?').join(', ')
       const rows = this.db
-        .prepare(`
+        .prepare(
+          `
           SELECT a.id, a.vm_id, a.priority, a.load_factor, a.last_used_at,
                  a.temp_unschedulable_until, a.temp_unschedulable_reason,
                  a.rate_limited_at, a.rate_limit_reset_at, a.overload_until,
@@ -416,7 +422,8 @@ export class AccountRuntimeRepo {
                    worker_status_json
             FROM account_runtime WHERE account_id IN (${placeholders})
           ) r ON r.account_id = a.id
-        `)
+        `,
+        )
         .all(...chunk, ...chunk)
       for (const row of rows) {
         const account = row.id == null ? null : row

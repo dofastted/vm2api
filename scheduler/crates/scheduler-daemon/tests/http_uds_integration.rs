@@ -96,6 +96,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: mid.map(CompactString::from),
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -267,6 +268,7 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let (st, br) = send_router(
         &app,
@@ -505,6 +507,7 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let body = serde_json::to_value(&boot).unwrap();
     let size = serde_json::to_vec(&body).unwrap().len();
@@ -542,6 +545,7 @@ async fn standby_drain_returns_http_403_standby_drain_forbidden() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     };
     let (st, _) = send_router(
         &app,
@@ -579,6 +583,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng.acquire(make_acquire("rs1", "ss1", None)).await.unwrap();
     eng.release(ReleaseRequest {
@@ -593,6 +598,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -681,6 +687,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -751,6 +758,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -770,6 +778,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -792,6 +801,7 @@ async fn background_reaper_task_reclaims_expired_lease_automatically() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -843,6 +853,7 @@ async fn unix_domain_socket_0600_keepalive_and_cleanup() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     let running = start_server(
@@ -939,6 +950,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
 
     // Run server and client on separate multi-thread runtimes (mirroring real sidecar isolation).
@@ -1000,6 +1012,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     tokens_used: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: None,
                 });
                 us
             }));
@@ -1160,6 +1173,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1176,6 +1190,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     };
 
@@ -1210,6 +1225,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         });
     });
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -1303,6 +1319,7 @@ async fn http_acquire_returns_403_on_unauthorized_pool_and_forbidden_pin() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1346,6 +1363,7 @@ async fn http_switch_returns_404_missing_lease_and_422_poison_abort() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1434,6 +1452,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng
         .acquire(make_acquire("r1", "s1", Some("m1")))
@@ -1454,6 +1473,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1491,6 +1511,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     // Emit >512 events via unrest calls
     for _ in 0..520 {
@@ -1527,6 +1548,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let r = eng
         .acquire(make_acquire("r-live", "sess-live", None))
@@ -1578,6 +1600,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 }
 
@@ -1593,6 +1616,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1625,6 +1649,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         tokens_used: None,
         quota_headers: None,
         cooldown_scope: None,
+        exit_id: None,
     });
 
     // Quiet delete via JSON body record_reset: false
@@ -1726,6 +1751,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
         active_penalties: vec![],
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
     });
     assert_eq!(boot.sticky_loaded, 12_000);
 
@@ -1788,6 +1814,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                     tokens_used: None,
                     quota_headers: None,
                     cooldown_scope: None,
+                    exit_id: None,
                 });
                 us
             }));
@@ -1966,6 +1993,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 tokens_used: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
+                                exit_id: None,
                             });
                         } else {
                             e.release(ReleaseRequest {
@@ -1980,6 +2008,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 tokens_used: None,
                                 quota_headers: None,
                                 cooldown_scope: None,
+                                exit_id: None,
                             });
                         }
                         ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2145,4 +2174,458 @@ async fn cache_invalidate_route_enforces_token_and_invokes_sink() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["invalidated"], 0);
+}
+
+#[tokio::test]
+async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm-cont"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm-cont"),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 4,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+    let mut quota = scheduler_proto::AnthropicQuotaPolicy::default();
+    quota.quota.daily_session_gate.enabled = true;
+    quota
+        .quota
+        .daily_session_gate
+        .tier_limits
+        .insert(CompactString::const_new("default"), 2);
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_cont"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_cont"),
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![node],
+            anthropic_quota: Some(quota),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![scheduler_proto::DailySessionCreationDto {
+            platform: CompactString::const_new("anthropic"),
+            account_key: CompactString::const_new("claude_vm:vm-cont"),
+            day_key: CompactString::const_new("2026-12-07"),
+            session_id: CompactString::const_new("sess-http-cont"),
+            vm_id: CompactString::const_new("vm-cont"),
+            created_at_ms: now.saturating_sub(3_600_000),
+        }],
+    });
+
+    let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
+    let (st, body) = send_router(
+        &app,
+        Method::GET,
+        "/internal/v1/daily-session/continuing?session_id=sess-http-cont&platform=anthropic",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["session_id"], "sess-http-cont");
+    assert_eq!(
+        body["continuing_node_keys"],
+        serde_json::json!(["claude_vm:vm-cont"])
+    );
+}
+
+#[tokio::test]
+async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_waiter() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mut snap = sample_snapshot(2, 4);
+    snap.pools[0].session_queue_timeout_ms = 500;
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_drop"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+
+    // 1. Direct post-finalize response drop on /schedule/acquire:
+    //    Handler completes finalize_reserved_slot and returns 200 Response, but caller drops
+    //    Response before reading body -> LeaseDeliveryStream::drop MUST release lease + SessionGate!
+    let sid_a = "550e8400-e29b-41d4-a716-446655440881";
+    let req_drop_acq = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(
+            serde_json::to_vec(&make_acquire("r_drop_acq_1", sid_a, None)).unwrap(),
+        ))
+        .unwrap();
+    let resp_unpolled = app.clone().oneshot(req_drop_acq).await.unwrap();
+    assert_eq!(resp_unpolled.status(), StatusCode::OK);
+    assert_eq!(eng.health().active_leases, 1);
+    assert_eq!(eng.health().active_session_gates, 1);
+
+    // Simulate HTTP transport dropping response before body delivery finishes.
+    drop(resp_unpolled);
+    assert_eq!(
+        eng.health().active_leases,
+        0,
+        "dropped /schedule/acquire response must immediately release orphaned lease"
+    );
+    assert_eq!(
+        eng.health().active_session_gates,
+        0,
+        "dropped /schedule/acquire response must immediately release SessionGate"
+    );
+
+    // Next waiter on same session_id MUST acquire immediately without timing out!
+    let r_next = tokio::time::timeout(
+        Duration::from_millis(300),
+        eng.acquire(make_acquire("r_drop_acq_2", sid_a, None)),
+    )
+    .await
+    .expect("next waiter must not time out after dropped acquire response")
+    .unwrap();
+
+    // 2. Direct post-finalize response drop on /schedule/switch:
+    //    Switch transfers SessionGate to new lease; dropping unpolled response must release both!
+    let mut next_attempt = make_acquire("r_drop_acq_2", sid_a, None);
+    next_attempt.attempt_no = 2;
+    let sw_req = SwitchRequest {
+        release_lease_id: r_next.lease_id.clone(),
+        failure: FailureReport {
+            http_status: 529,
+            error_class: ErrorClass::Overloaded529,
+            ..Default::default()
+        },
+        next_attempt,
+    };
+    let req_drop_sw = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/switch")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(serde_json::to_vec(&sw_req).unwrap()))
+        .unwrap();
+    let resp_sw_unpolled = app.clone().oneshot(req_drop_sw).await.unwrap();
+    assert_eq!(resp_sw_unpolled.status(), StatusCode::OK);
+    assert_eq!(eng.health().active_leases, 1);
+    assert_eq!(eng.health().active_session_gates, 1);
+    drop(resp_sw_unpolled);
+    assert_eq!(
+        eng.health().active_leases,
+        0,
+        "dropped /schedule/switch response must immediately release switched lease"
+    );
+    assert_eq!(
+        eng.health().active_session_gates,
+        0,
+        "dropped /schedule/switch response must immediately release inherited SessionGate"
+    );
+
+    // 3. Real TCP Hyper HTTP/1.1: verify healthy delivery keeps lease alive, AND simultaneous
+    //    handoff + socket abort never orphans a lease behind R3.
+    let running = start_server(
+        DaemonConfig {
+            socket_path: None,
+            listen_addr: Some("127.0.0.1:0".to_owned()),
+            token: TEST_TOKEN.to_owned(),
+            cap_file: None,
+            lease_ttl_ms: 120_000,
+            reap_interval_ms: 5_000,
+        },
+        Arc::clone(&eng),
+    )
+    .await
+    .unwrap();
+    let addr = match running.endpoint {
+        BoundEndpoint::Tcp(a) => a,
+        #[cfg(unix)]
+        _ => panic!("expected tcp"),
+    };
+
+    // 3a. Healthy HTTP/1.1 acquire keeps lease active after full body read.
+    let s_ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut tx_ok, conn_ok) = http1::handshake(TokioIo::new(s_ok)).await.unwrap();
+    let conn_ok_h = tokio::spawn(async move {
+        let _ = conn_ok.await;
+    });
+    let sid_ok = "550e8400-e29b-41d4-a716-446655440882";
+    let req_ok = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::to_vec(&make_acquire("r_tcp_ok", sid_ok, None)).unwrap(),
+        )))
+        .unwrap();
+    let resp_ok = tx_ok.send_request(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let ok_bytes = resp_ok.into_body().collect().await.unwrap().to_bytes();
+    let ok_acq: AcquireResponse = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(
+        eng.health().active_leases,
+        1,
+        "healthy HTTP/1.1 delivery must keep lease active"
+    );
+    assert_eq!(eng.health().active_session_gates, 1);
+    eng.release(ReleaseRequest {
+        lease_id: ok_acq.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
+    conn_ok_h.abort();
+    assert_eq!(eng.health().active_leases, 0);
+    assert_eq!(eng.health().active_session_gates, 0);
+
+    // 3b. Simultaneous handoff + hard TCP reset race stress: R1 releases right as R2's TCP
+    //     socket aborts (SO_LINGER=0 hard reset, zero sleep) -> R3 MUST NEVER hit SessionQueueTimeout!
+    let sid_race = "550e8400-e29b-41d4-a716-446655440883";
+    let gk_race = ScopedSessionKey::new("pool_main", ModelFamily::Claude, sid_race);
+    for iter in 0..10usize {
+        let r1 = eng
+            .acquire(make_acquire(&format!("r1_{iter}"), sid_race, None))
+            .await
+            .unwrap();
+
+        let s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = s2.set_zero_linger();
+        let (mut tx2, conn2) = http1::handshake(TokioIo::new(s2)).await.unwrap();
+        let conn2_h = tokio::spawn(async move {
+            let _ = conn2.await;
+        });
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/v1/schedule/acquire")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                serde_json::to_vec(&make_acquire(&format!("r2_{iter}"), sid_race, None)).unwrap(),
+            )))
+            .unwrap();
+        let h2 = tokio::spawn(async move { tx2.send_request(req2).await });
+
+        while eng.session_gates.peek(&gk_race).1 < 1 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let eng3 = Arc::clone(&eng);
+        let h3 = tokio::spawn(async move {
+            eng3.acquire(make_acquire(&format!("r3_{iter}"), sid_race, None))
+                .await
+        });
+        while eng.session_gates.peek(&gk_race).1 < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Hard-abort R2's TCP socket; allow a brief settle for loopback RST delivery before R1 releases.
+        h2.abort();
+        conn2_h.abort();
+        let _ = h2.await;
+        let _ = conn2_h.await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        eng.release(ReleaseRequest {
+            lease_id: r1.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+
+        let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
+            .await
+            .expect("R3 must wake promptly even under simultaneous handoff+abort race")
+            .unwrap()
+            .expect("R3 must not hit SessionQueueTimeout");
+        eng.release(ReleaseRequest {
+            lease_id: r3.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+        assert_eq!(eng.health().active_leases, 0);
+        assert_eq!(eng.health().active_session_gates, 0);
+    }
+
+    let _ = running.shutdown_tx.send(());
+    running.join_handle.await.unwrap().unwrap();
+
+    // 4. Real Unix Domain Socket (production transport): client closes UDS fd with ZERO sleep
+    //    right as R1 releases -> synchronous EPIPE on response flush drops LeaseDeliveryStream
+    //    and releases R2's lease immediately so R3 never hits SessionQueueTimeout!
+    #[cfg(unix)]
+    {
+        let sock_path =
+            std::env::temp_dir().join(format!("kin-sched-uds-drop-{}.sock", std::process::id()));
+        let running_uds = start_server(
+            DaemonConfig {
+                socket_path: Some(sock_path.clone()),
+                listen_addr: None,
+                token: TEST_TOKEN.to_owned(),
+                cap_file: None,
+                lease_ttl_ms: 120_000,
+                reap_interval_ms: 5_000,
+            },
+            Arc::clone(&eng),
+        )
+        .await
+        .unwrap();
+
+        let sid_uds = "550e8400-e29b-41d4-a716-446655440884";
+        let gk_uds = ScopedSessionKey::new("pool_main", ModelFamily::Claude, sid_uds);
+        for iter in 0..20usize {
+            let r1 = eng
+                .acquire(make_acquire(&format!("u1_{iter}"), sid_uds, None))
+                .await
+                .unwrap();
+
+            let s2 = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            let (mut tx2, conn2) = http1::handshake(TokioIo::new(s2)).await.unwrap();
+            let conn2_h = tokio::spawn(async move {
+                let _ = conn2.await;
+            });
+            let req2 = Request::builder()
+                .method(Method::POST)
+                .uri("/internal/v1/schedule/acquire")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                .body(http_body_util::Full::new(bytes::Bytes::from(
+                    serde_json::to_vec(&make_acquire(&format!("u2_{iter}"), sid_uds, None))
+                        .unwrap(),
+                )))
+                .unwrap();
+            let h2 = tokio::spawn(async move { tx2.send_request(req2).await });
+
+            while eng.session_gates.peek(&gk_uds).1 < 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            let eng3 = Arc::clone(&eng);
+            let h3 = tokio::spawn(async move {
+                eng3.acquire(make_acquire(&format!("u3_{iter}"), sid_uds, None))
+                    .await
+            });
+            while eng.session_gates.peek(&gk_uds).1 < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // Close client UDS fd and immediately release R1 with ZERO sleep!
+            h2.abort();
+            conn2_h.abort();
+            let _ = h2.await;
+            let _ = conn2_h.await;
+            eng.release(ReleaseRequest {
+                lease_id: r1.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+                cooldown_scope: None,
+                exit_id: None,
+            });
+
+            let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
+                .await
+                .expect("UDS R3 must wake promptly on handoff+disconnect race")
+                .unwrap()
+                .expect("UDS R3 must not hit SessionQueueTimeout");
+            eng.release(ReleaseRequest {
+                lease_id: r3.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                http_status: None,
+                error_class: None,
+                error_signature: None,
+                error_message: None,
+                retry_after_sec: None,
+                ttft_ms: None,
+                tokens_used: None,
+                quota_headers: None,
+                cooldown_scope: None,
+                exit_id: None,
+            });
+            assert_eq!(eng.health().active_leases, 0);
+            assert_eq!(eng.health().active_session_gates, 0);
+        }
+
+        let _ = running_uds.shutdown_tx.send(());
+        running_uds.join_handle.await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

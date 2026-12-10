@@ -73,7 +73,9 @@ export function SlotIdentity({
     ? 'gemini'
     : vm
       ? vmKindOf(vm)
-      : kindFromModel(model, protocol)
+      : String(vmId || '').startsWith('gemini:')
+        ? 'gemini'
+        : kindFromModel(model, protocol)
   const rawEmail = slotRawEmail(vm, email)
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm, email)

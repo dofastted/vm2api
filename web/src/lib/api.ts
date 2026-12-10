@@ -66,10 +66,45 @@ export function isApiError(error: unknown): error is ApiError {
 type Json =
   Record<string, unknown> | unknown[] | string | number | boolean | null
 
-function authHeaders(): HeadersInit {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+function normalizeHeaders(
+  input: HeadersInit | undefined
+): Record<string, string> {
+  if (!input) return {}
+  if (input instanceof Headers) {
+    const out: Record<string, string> = {}
+    input.forEach((value, key) => {
+      out[key] = value
+    })
+    return out
   }
+  if (Array.isArray(input)) {
+    const out: Record<string, string> = {}
+    for (const [key, value] of input) out[key] = value
+    return out
+  }
+  return { ...input }
+}
+
+function buildRequestHeaders(
+  base: Record<string, string>,
+  extra: HeadersInit | undefined,
+  body: BodyInit | null | undefined
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...base,
+    ...normalizeHeaders(extra),
+  }
+  const hasContentType = Object.keys(headers).some(
+    (key) => key.toLowerCase() === 'content-type'
+  )
+  if (!hasContentType && typeof body === 'string' && body.length > 0) {
+    headers['Content-Type'] = 'application/json'
+  }
+  return headers
+}
+
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {}
   const token = sessionToken()
   if (token) headers.Authorization = `Bearer ${token}`
   return headers
@@ -145,7 +180,7 @@ export async function panelFetch(
   const res = await fetch(url, {
     ...opts,
     credentials: 'include',
-    headers: { ...authHeaders(), ...(opts.headers || {}) },
+    headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
   })
   if (res.status === 401 && isPanelApiPath(path)) expirePanelSession()
   return res
@@ -176,7 +211,7 @@ export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {
     ...opts,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildRequestHeaders({}, opts.headers, opts.body),
   })
   const json: unknown = await res.json().catch(() => ({}))
   if (!res.ok)
@@ -285,7 +320,7 @@ export type CredentialLifecyclesQueryParams = {
   q?: string
   since?: string
   until?: string
-  time_field?: 'loaded_at' | 'ended_at'
+  time_field?: 'loaded_at' | 'ended_at' | 'active'
   sort?:
     'loaded_at_desc' | 'ended_at_desc' | 'total_cost_desc' | 'requests_desc'
   limit?: number

@@ -23,13 +23,22 @@ RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel .
   && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends musl-tools \
+  && rm -rf /var/lib/apt/lists/* \
+  && rustup target add --toolchain "${RUST_VERSION}" x86_64-unknown-linux-musl
 WORKDIR /src/scheduler
 COPY scheduler/ ./
 COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
+  && CC_x86_64_unknown_linux_musl=musl-gcc \
+     RUSTFLAGS="-C target-feature=+crt-static" \
+     RUSTUP_TOOLCHAIN="${RUST_VERSION}" \
+     cargo build --release --locked --target x86_64-unknown-linux-musl --bin kin-proxy \
   && mkdir -p /out \
   && cp target/release/kin-scheduler /out/kin-scheduler \
-  && cp target/release/kin-gateway /out/kin-gateway
+  && cp target/release/kin-gateway /out/kin-gateway \
+  && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
@@ -56,11 +65,13 @@ COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
+COPY --from=scheduler /out/kin-proxy /opt/vm2api/image-bin/kin-proxy
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
+  && /opt/vm2api/image-bin/kin-proxy --version \
   && rm -f /opt/vm2api/src/lib/oauth/auth.js \
   && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
@@ -70,7 +81,6 @@ ENV NODE_ENV=production \
     KIN_PROJECT_ROOT=/opt/vm2api \
     KIN_DATA_DIR=/opt/vm2api/data \
     KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
-    KIN_EGRESS_BIN=/opt/vm2api/bin/kin-egress \
     KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \

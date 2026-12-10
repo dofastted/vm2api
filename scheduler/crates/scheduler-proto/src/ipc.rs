@@ -242,7 +242,33 @@ pub struct CacheInvalidateResponse {
     pub invalidated: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Persistent daily session creation row mirroring `vm_daily_session_creations`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailySessionCreationDto {
+    pub platform: CompactString,
+    pub account_key: CompactString,
+    pub day_key: CompactString,
+    pub session_id: CompactString,
+    pub vm_id: CompactString,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContinuingNodesQuery {
+    pub session_id: CompactString,
+    #[serde(default)]
+    pub platform: Option<CompactString>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContinuingNodesResponse {
+    pub ok: bool,
+    pub session_id: CompactString,
+    #[serde(default)]
+    pub continuing_node_keys: Vec<NodeKey>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BootstrapRequest {
     pub controller_epoch: CompactString,
     #[serde(default)]
@@ -258,6 +284,8 @@ pub struct BootstrapRequest {
     pub initial_telemetry: Vec<NodeTelemetryUpdate>,
     #[serde(default)]
     pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
+    #[serde(default)]
+    pub daily_session_creations: Vec<DailySessionCreationDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -308,6 +336,10 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
+    /// Optional previous v1 derived session ID for read-only sticky lookup fallback
+    /// during rolling upgrades from v1 to v2 session derivation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_session_id: Option<CompactString>,
     #[serde(default)]
     pub session_id_source: Option<CompactString>,
     #[serde(default)]
@@ -427,6 +459,10 @@ pub struct FailureReport {
     /// `"group:gemini-argon-wtu"`, or a specific model name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
+    /// Optional egress exit identity (e.g. `proxy_id`) so `poison_tracker` does not
+    /// misclassify shared-IP edge errors across co-located slots as poison requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -489,6 +525,9 @@ pub struct ReleaseRequest {
     /// Optional target cooldown scope override for failure releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_scope: Option<CompactString>,
+    /// Optional egress exit identity (e.g. `proxy_id`) for failure releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -533,7 +572,7 @@ impl Default for DrainRequest {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DrainResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -548,6 +587,8 @@ pub struct DrainResponse {
     pub penalty_deletes: Vec<PenaltyDeleteKeyDto>,
     #[serde(default)]
     pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
+    #[serde(default)]
+    pub daily_session_creations: Vec<DailySessionCreationDto>,
     pub remaining: usize,
 }
 
@@ -647,6 +688,8 @@ pub struct LiveSessionEntry {
     pub session_id: CompactString,
     pub inflight: u32,
     pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

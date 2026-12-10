@@ -438,7 +438,9 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
       label: ledger[2].label,
       note: ledger[2].note,
       req:
-        vm.credential_lifecycle != null || vm.lifetime_usage?.requests != null
+        vm.credential_lifecycle != null ||
+        vm.lifetime_usage?.requests != null ||
+        vm.requests != null
           ? vmTotalRequests(vm, accounts)
           : null,
       tokens: ledger[2].tokens,

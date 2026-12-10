@@ -8,7 +8,8 @@ import {
   repairAnthropicRequest,
   shouldContinue,
 } from '../../src/lib/pool/upstream-error-policy.mjs'
-import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { normalizeCredentialRefreshConfig } from '../../src/lib/oauth/credential-refresh-monitor.mjs'
+import { classifyErrorClass, vmProxyReady } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 test('scheduler classifies only a full runtime queue as kernel_busy', () => {
   assert.equal(classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full' }), 'kernel_busy')
@@ -79,7 +80,17 @@ test('a locally rejected CRAG quota hop can move to another slot without cooling
     assert.equal(policy.cooldownUntil, null)
     assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
     assert.equal(classifyUpstreamResult({ ...rejected, upstreamExecutions: 1 }).action, 'stop')
+    // Rust gets the same verdict: no node cooldown, not an auth_dead slot.
+    assert.equal(
+      classifyErrorClass({ status: 403, errorCode: code, reason: policy.reason, upstreamType: 'permission_error' }),
+      'kernel_busy',
+    )
   }
+  // A real 403 from the provider is still a credential answer.
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
 })
 
 test('unified account 429 without reset header uses usage window then 30 minutes', () => {
@@ -1775,4 +1786,63 @@ test('classifyErrorClass maps 400 credential refresh failures to auth_error with
       `expected client4xx for errorCode=${errorCode} reason=${reason}`,
     )
   }
+})
+
+test('classifyErrorClass maps proxy-scoped and edge 403 failures to transport instead of auth_error', () => {
+  for (const input of [
+    { status: 403, reason: 'proxy_or_edge_forbidden', scope: 'proxy' },
+    { status: 403, reason: 'proxy_or_edge_forbidden' },
+    { status: 403, errorCode: 'proxy_edge_403' },
+    { status: 403, scope: 'proxy', errorCode: 'forbidden' },
+    { status: 502, reason: 'proxy_transport_failure' },
+  ]) {
+    assert.equal(classifyErrorClass(input), 'transport', JSON.stringify(input))
+  }
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
+  for (const snippet of [
+    'Please complete the captcha check',
+    'cf-turnstile verification required',
+    '/cdn-cgi/challenge-platform/h/b/orchestrate',
+  ]) {
+    const policy = classifyUpstreamResult(
+      { ok: false, status: 403, body: { error: { message: snippet } } },
+      { now: 1_000 },
+    )
+    assert.equal(policy.scope, 'proxy', snippet)
+    assert.equal(policy.reason, 'proxy_or_edge_forbidden', snippet)
+  }
+})
+
+test('vmProxyReady reflects pool dead/disabled/blocked state while preserving single-fail grace', () => {
+  const rows = new Map([
+    ['px-ok', { id: 'px-ok', scheme: 'socks5', enabled: true, status: 'ok', blocked_reason: null }],
+    ['px-fail', { id: 'px-fail', scheme: 'socks5', enabled: true, status: 'fail', blocked_reason: null }],
+    ['px-dead', { id: 'px-dead', scheme: 'socks5', enabled: true, status: 'dead', blocked_reason: null }],
+    ['px-off', { id: 'px-off', scheme: 'socks5', enabled: false, status: 'ok', blocked_reason: null }],
+    ['px-v6', { id: 'px-v6', scheme: 'socks5', enabled: true, status: 'ok', blocked_reason: 'ipv6_disabled' }],
+    ['px-local', { id: 'px-local', scheme: 'local', enabled: true, status: 'dead', blocked_reason: null }],
+    ['px-local-off', { id: 'px-local-off', scheme: 'local', enabled: false, status: 'ok', blocked_reason: null }],
+  ])
+  const pool = { getById: (id) => rows.get(id) || null, findByVmId: () => null }
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-ok' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-fail' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-dead' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-off' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-v6' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-local' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-local-off' } }, pool, null), false)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-unknown' } }, pool, null), true)
+  assert.equal(vmProxyReady({ id: 'v1', proxy: { id: 'px-ok' } }, pool, 'ipv6_disabled'), false)
+})
+
+test('normalizeCredentialRefreshConfig caps concurrency at 32 while keeping default 3', () => {
+  const n = normalizeCredentialRefreshConfig({ interval_sec: 3, concurrency: 99 })
+  assert.equal(n.enabled, true)
+  assert.equal(n.interval_sec, 60)
+  assert.equal(n.concurrency, 32)
+  assert.equal(n.run_on_start, true)
+  assert.equal(normalizeCredentialRefreshConfig().concurrency, 3)
 })

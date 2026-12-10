@@ -55,8 +55,15 @@ const ALLOWED_OAUTH_AUTH_METHODS = new Set([
 ])
 const WIF_PROVIDER_RE = /^[A-Za-z0-9._:/-]{1,512}$/
 const OAUTH_CLIENT_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/
+const OAUTH_CLIENT_ID_RE = /^[A-Za-z0-9._:/-]{1,256}$/
 const PROJECT_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
+const EMAIL_RE = /^[^\s\x00-\x1f\x7f@]{1,64}@[^\s\x00-\x1f\x7f@]{1,189}$/
+const FIREBASE_ID_TOKEN_RE = /^[A-Za-z0-9._~+/-]{16,8192}={0,2}$/
 const MAX_RECURSION_DEPTH = 16
+const VM_PACKAGE_TYPE = 'vm2api-vm-package'
+const VM_PACKAGE_TEXT_RE = /"type"\s*:\s*"vm2api-vm-package"/i
+const VM_PACKAGE_IMPORT_ERROR =
+  '检测到 vm2api-vm-package 完整环境包，请前往「导入 JSON 包」标签页导入，避免丢失环境指纹与代理配置。'
 
 export type GeminiImportFormat =
   'antigravity_rt' | 'antigravity_tools' | 'cpa' | 'sub2api'
@@ -76,7 +83,11 @@ export type GeminiOAuthImportPayload =
       auth_method?: string
       wif_provider?: string
       oauth_client_key?: string
+      oauth_client_id?: string
       is_gcp_tos?: boolean
+      tos_accepted?: boolean
+      principal_email?: string
+      firebase_id_token?: string
       project_id?: string
     }
   | {
@@ -85,7 +96,11 @@ export type GeminiOAuthImportPayload =
       auth_method?: string
       wif_provider?: string
       oauth_client_key?: string
+      oauth_client_id?: string
       is_gcp_tos?: boolean
+      tos_accepted?: boolean
+      principal_email?: string
+      firebase_id_token?: string
       project_id?: string
     }
 
@@ -133,6 +148,47 @@ function cleanText(value: unknown, maxLength = 254): string | undefined {
 
 function normalizedTag(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+function isVmPackageRecord(value: unknown): boolean {
+  if (!isRecord(value)) return false
+  if (normalizedTag(value.type) === VM_PACKAGE_TYPE) return true
+  return (
+    isRecord(value.package) &&
+    normalizedTag(value.package.type) === VM_PACKAGE_TYPE
+  )
+}
+
+function containsVmPackageNode(node: unknown, depth = 0): boolean {
+  if (depth > MAX_RECURSION_DEPTH || node == null || typeof node !== 'object') {
+    return false
+  }
+  if (Array.isArray(node)) {
+    return node.some((item) => containsVmPackageNode(item, depth + 1))
+  }
+  if (isVmPackageRecord(node)) return true
+  return Object.values(node).some((child) =>
+    containsVmPackageNode(child, depth + 1)
+  )
+}
+
+function assertNotVmPackageText(text: string): void {
+  if (VM_PACKAGE_TEXT_RE.test(text)) {
+    throw new Error(VM_PACKAGE_IMPORT_ERROR)
+  }
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const inner: unknown = JSON.parse(trimmed)
+      if (containsVmPackageNode(inner)) {
+        throw new Error(VM_PACKAGE_IMPORT_ERROR)
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === VM_PACKAGE_IMPORT_ERROR) {
+        throw err
+      }
+    }
+  }
 }
 
 function validExpirySeconds(seconds: number): number | null {
@@ -274,7 +330,11 @@ type OptionalAuthMeta = {
   auth_method?: string
   wif_provider?: string
   oauth_client_key?: string
+  oauth_client_id?: string
   is_gcp_tos?: boolean
+  tos_accepted?: boolean
+  principal_email?: string
+  firebase_id_token?: string
   project_id?: string
 }
 
@@ -303,7 +363,11 @@ function extractOptionalAuthMeta(
   let authMethod: string | undefined
   let wifProvider: string | undefined
   let oauthClientKey: string | undefined
+  let oauthClientId: string | undefined
   let isGcpTos: boolean | undefined
+  let tosAccepted: boolean | undefined
+  let principalEmail: string | undefined
+  let firebaseIdToken: string | undefined
   let projectId: string | undefined
   for (const src of sources) {
     if (!src) continue
@@ -331,10 +395,54 @@ function extractOptionalAuthMeta(
         }
       }
     }
+    if (!oauthClientId) {
+      const raw =
+        src.oauth_client_id ??
+        src.oauthClientId ??
+        src.client_id ??
+        src.clientId
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && OAUTH_CLIENT_ID_RE.test(trimmed)) {
+          oauthClientId = trimmed
+        }
+      }
+    }
     if (isGcpTos === undefined) {
       const raw = src.is_gcp_tos !== undefined ? src.is_gcp_tos : src.isGcpTos
       if (typeof raw === 'boolean') {
         isGcpTos = raw
+      }
+    }
+    if (tosAccepted === undefined) {
+      const raw =
+        src.tos_accepted !== undefined ? src.tos_accepted : src.tosAccepted
+      if (typeof raw === 'boolean') {
+        tosAccepted = raw
+      }
+    }
+    if (!principalEmail) {
+      const raw =
+        src.principal_email ??
+        src.principalEmail ??
+        src.id_token_email ??
+        src.email ??
+        src.account_email ??
+        src.email_address
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && trimmed.length <= 254 && EMAIL_RE.test(trimmed)) {
+          principalEmail = trimmed
+        }
+      }
+    }
+    if (!firebaseIdToken) {
+      const raw = src.firebase_id_token ?? src.firebaseIdToken
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        if (trimmed && FIREBASE_ID_TOKEN_RE.test(trimmed)) {
+          firebaseIdToken = trimmed
+        }
       }
     }
     if (!projectId) {
@@ -354,7 +462,11 @@ function extractOptionalAuthMeta(
     ...(authMethod ? { auth_method: authMethod } : {}),
     ...(wifProvider ? { wif_provider: wifProvider } : {}),
     ...(oauthClientKey ? { oauth_client_key: oauthClientKey } : {}),
+    ...(oauthClientId ? { oauth_client_id: oauthClientId } : {}),
     ...(typeof isGcpTos === 'boolean' ? { is_gcp_tos: isGcpTos } : {}),
+    ...(typeof tosAccepted === 'boolean' ? { tos_accepted: tosAccepted } : {}),
+    ...(principalEmail ? { principal_email: principalEmail } : {}),
+    ...(firebaseIdToken ? { firebase_id_token: firebaseIdToken } : {}),
     ...(projectId ? { project_id: projectId } : {}),
   }
 }
@@ -839,6 +951,9 @@ function collectFromNode(
   }
 
   if (!isRecord(node)) return
+  if (isVmPackageRecord(node)) {
+    throw new Error(VM_PACKAGE_IMPORT_ERROR)
+  }
 
   const platformTag = normalizedTag(node.platform)
   if (platformTag && !GEMINI_PLATFORMS.has(platformTag)) {
@@ -893,6 +1008,7 @@ export function parseGeminiAccountImportData(
   data: unknown
 ): ParsedGeminiImportResult {
   if (typeof data === 'string') {
+    assertNotVmPackageText(data)
     const tokens = extractBareRefreshTokens(data)
     if (!tokens.length) {
       throw new Error(
@@ -908,6 +1024,9 @@ export function parseGeminiAccountImportData(
   }
 
   if (isRecord(data)) {
+    if (isVmPackageRecord(data)) {
+      throw new Error(VM_PACKAGE_IMPORT_ERROR)
+    }
     // Explicit top-level single-account provider errors for clear user feedback
     const bundle =
       isRecord(data.data) &&
@@ -991,6 +1110,8 @@ export function parseGeminiAccountImportText(
   if (jsonValid) {
     return parseGeminiAccountImportData(parsed)
   }
+  // Reject vm2api-vm-package text (e.g. NDJSON or truncated JSON) before bare-token regex fallback
+  assertNotVmPackageText(trimmed)
   // Fallback aligned with Antigravity2API: extract bare `1//...` refresh tokens from plain text
   const tokens = extractBareRefreshTokens(trimmed)
   if (tokens.length > 0) {

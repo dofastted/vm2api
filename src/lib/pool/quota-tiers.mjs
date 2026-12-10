@@ -151,7 +151,7 @@ export function isNearLimit(acc, policy, { now = Date.now() } = {}) {
   return gateZone(utilRatio(u5), limit5, gate) !== GATE_OPEN || gateZone(utilRatio(u7), limit7, gate) !== GATE_OPEN
 }
 
-/** Sync non-overridden slot concurrency to the resolved tier default when it drifts. */
+/** Sync non-overridden slot concurrency and RPM to the resolved tier defaults when they drift. */
 export function syncTierConcurrencyIfInherited({
   vm,
   vmId,
@@ -159,16 +159,29 @@ export function syncTierConcurrencyIfInherited({
   routingConfig = {},
   accountQuota = null,
   applyVmConcurrency,
+  applyVmRpm,
 } = {}) {
-  if (typeof applyVmConcurrency !== 'function' || !vm || vm.policy?.concurrencyOverride) return false
+  if (!vm || (typeof applyVmConcurrency !== 'function' && typeof applyVmRpm !== 'function')) return false
   if (tier !== 'pro' && tier !== 'max' && tier !== 'default') return false
   const tiers = normalizeTiers(
     routingConfig?.tiers ?? accountQuota?.tiers,
     routingConfig?.quota ?? accountQuota?.config,
     routingConfig?.concurrency ?? accountQuota?.concurrency,
   )
-  const next = Number(tiers[tier]?.max_concurrency ?? 2)
-  if (Number(vm.policy?.maxConcurrency) === next) return false
-  applyVmConcurrency(vmId, next, { override: false })
-  return true
+  let changed = false
+  if (!vm.policy?.concurrencyOverride && typeof applyVmConcurrency === 'function') {
+    const next = Number(tiers[tier]?.max_concurrency ?? 2)
+    if (Number(vm.policy?.maxConcurrency) !== next) {
+      applyVmConcurrency(vmId, next, { override: false })
+      changed = true
+    }
+  }
+  if (!vm.policy?.rpmOverride && typeof applyVmRpm === 'function') {
+    const nextRpm = Number(tiers[tier]?.max_rpm ?? 0)
+    if (Number(vm.policy?.maxRpm ?? 0) !== nextRpm) {
+      applyVmRpm(vmId, nextRpm, { override: false })
+      changed = true
+    }
+  }
+  return changed
 }

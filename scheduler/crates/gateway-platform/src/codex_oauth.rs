@@ -526,7 +526,7 @@ pub fn resolve_codex_fast_alias(model: &str) -> (String, Option<String>) {
     let Some(&last) = segments.last() else {
         return (trimmed.to_owned(), None);
     };
-    if last.len() > 5 && last[last.len() - 5..].eq_ignore_ascii_case("-fast") {
+    if last.len() > 5 && last.as_bytes()[last.len() - 5..].eq_ignore_ascii_case(b"-fast") {
         let base = &last[..last.len() - 5];
         if !base.is_empty() {
             let owned_base = base.to_owned();
@@ -781,8 +781,8 @@ pub(crate) fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
     instructions_kept: bool,
 ) -> (Option<String>, Vec<Value>) {
-    let mut leading_sys: Vec<&str> = Vec::new();
-    let mut leading_dev: Vec<&str> = Vec::new();
+    let mut leading_sys: Vec<String> = Vec::new();
+    let mut leading_dev: Vec<String> = Vec::new();
     let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
 
     for dir in draft.directives() {
@@ -801,8 +801,8 @@ pub(crate) fn build_responses_instructions_and_input(
         }
         match dir.position {
             DirectivePos::Leading => match dir.role_hint {
-                DirectiveRole::Developer => leading_dev.push(dir.text.trim()),
-                DirectiveRole::System => leading_sys.push(dir.text.trim()),
+                DirectiveRole::Developer => leading_dev.push(trimmed.to_owned()),
+                DirectiveRole::System => leading_sys.push(trimmed.to_owned()),
             },
             DirectivePos::AfterItem(idx) => {
                 after_item_dirs.entry(idx).or_default().push(dir);
@@ -818,14 +818,14 @@ pub(crate) fn build_responses_instructions_and_input(
             }
             Some(leading_sys.join("\n\n"))
         } else {
-            let combined: Vec<&str> = leading_sys.into_iter().chain(leading_dev).collect();
+            let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
             if !combined.is_empty() {
                 input.push(developer_message_item(&combined.join("\n\n")));
             }
             None
         }
     } else {
-        let combined: Vec<&str> = leading_sys.into_iter().chain(leading_dev).collect();
+        let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
         (!combined.is_empty()).then(|| combined.join("\n\n"))
     };
 
@@ -1065,6 +1065,10 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                     }
                     Value::Object(obj)
                 }
+                MediaSource::Text { data } => json!({
+                    "type": "input_text",
+                    "text": data,
+                }),
                 MediaSource::FileId { file_id } => {
                     let mut obj = Map::new();
                     obj.insert("type".to_owned(), Value::String("input_image".to_owned()));
@@ -1103,6 +1107,12 @@ pub(crate) fn flat_media_to_responses_part(media: &FlatMedia) -> Value {
                         format!("data:{mime};base64,{data}")
                     };
                     obj.insert("file_data".to_owned(), Value::String(file_data));
+                }
+                MediaSource::Text { data } => {
+                    return json!({
+                        "type": "input_text",
+                        "text": data,
+                    });
                 }
                 MediaSource::Url { url } => {
                     obj.insert("file_url".to_owned(), Value::String(url.clone()));
@@ -1438,6 +1448,9 @@ impl ResponsesUpstreamEventDecoder {
 
     fn close_tool_slot(&mut self, slot_idx: usize, out: &mut Vec<FlatStreamEvent>) {
         if self.tool_slots[slot_idx].closed_on_stream {
+            if self.open_tool_slot == Some(slot_idx) {
+                self.open_tool_slot = None;
+            }
             return;
         }
         self.ensure_tool_started(slot_idx, out);
@@ -1475,14 +1488,39 @@ impl ResponsesUpstreamEventDecoder {
         close_slot: bool,
         out: &mut Vec<FlatStreamEvent>,
     ) -> bool {
-        let Some(full) = full_args else {
-            if close_slot && self.open_tool_slot == Some(slot_idx) {
-                self.close_tool_slot(slot_idx, out);
-                self.flush_waiting_tools(false, out);
-            } else if close_slot && self.open_tool_slot.is_none() {
-                self.close_tool_slot(slot_idx, out);
-            } else if close_slot {
+        if self.tool_slots[slot_idx].closed_on_stream {
+            if let Some(full) = full_args {
+                let streamed = &self.tool_slots[slot_idx].streamed_raw_args;
+                if !streamed.is_empty() && full != streamed {
+                    self.terminated = true;
+                    out.push(FlatStreamEvent::Error(CanonicalStreamError {
+                        code: CompactString::const_new("tool_arguments_mismatch"),
+                        message: "Upstream tool arguments disagree with the streamed prefix"
+                            .to_owned(),
+                        status: 502,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    }));
+                    return false;
+                }
+            }
+            if close_slot {
                 self.tool_slots[slot_idx].done_upstream = true;
+                if self.open_tool_slot == Some(slot_idx) {
+                    self.open_tool_slot = None;
+                }
+                self.flush_waiting_tools(false, out);
+            }
+            return true;
+        }
+
+        let Some(full) = full_args else {
+            if close_slot {
+                self.tool_slots[slot_idx].done_upstream = true;
+                if self.open_tool_slot == Some(slot_idx) || self.open_tool_slot.is_none() {
+                    self.close_tool_slot(slot_idx, out);
+                    self.flush_waiting_tools(false, out);
+                }
             }
             return true;
         };
@@ -1811,6 +1849,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                 {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
+                        self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
                     let t_idx = self.bind_text_slot(&[idx_key, id_key]);
@@ -1851,6 +1890,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                 {
                     if let Some(open_idx) = self.open_tool_slot {
                         self.close_tool_slot(open_idx, out);
+                        self.flush_waiting_tools(false, out);
                     }
                     self.ensure_message_started(out);
                     let r_idx = self.bind_reasoning_slot(&[idx_key, id_key], item_id);
@@ -2266,6 +2306,8 @@ mod tests {
                         },
                         detail: Some(CompactString::const_new("high")),
                         filename: None,
+                        context: None,
+                        citations: None,
                     }],
                     is_error: false,
                     loaded_tools: Vec::new(),
@@ -2585,5 +2627,186 @@ mod tests {
         assert_eq!(ts_input.len(), 3);
         assert_eq!(ts_input[1]["type"], "tool_search_call");
         assert_eq!(ts_input[2]["type"], "tool_search_output");
+    }
+
+    #[test]
+    fn responses_builder_strips_billing_header_lines_from_leading_directives() {
+        let make_draft = |with_dev: bool| {
+            let mut req = gateway_ir::NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+                gateway_ir::WireProtocol::OpenAiChat,
+                "gpt-5.4",
+                true,
+            ));
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::CustomSystem,
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: gateway_ir::ReminderWrapper::Plain,
+                text: "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli;\nFollow repository rules strictly.".to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            if with_dev {
+                req.directives.push(SystemDirective {
+                    origin: DirectiveOrigin::CustomSystem,
+                    role_hint: DirectiveRole::Developer,
+                    position: DirectivePos::Leading,
+                    wrapper: gateway_ir::ReminderWrapper::Plain,
+                    text: "x-anthropic-billing-header: cc_version=2.1.337.abc;\nPrefer minimal patches.".to_owned(),
+                    cache_control: None,
+                    turn_controls: None,
+                });
+            }
+            req.items.push(gateway_ir::FlatItem::user_text(0, "hi"));
+            req.after_parse();
+            AttemptDraft::from_shared(std::sync::Arc::new(req))
+        };
+
+        let draft_both = make_draft(true);
+        let (inst_default, input_default) =
+            build_responses_instructions_and_input(&draft_both, false);
+        let inst_text = inst_default.expect("combined leading instructions");
+        assert!(!inst_text.contains("x-anthropic-billing-header"));
+        assert_eq!(
+            inst_text,
+            "Follow repository rules strictly.\n\nPrefer minimal patches."
+        );
+        assert_eq!(input_default.len(), 1);
+
+        let (inst_kept, input_kept) = build_responses_instructions_and_input(&draft_both, true);
+        assert_eq!(
+            inst_kept.as_deref(),
+            Some("Follow repository rules strictly.")
+        );
+        assert_eq!(input_kept.len(), 2);
+        assert_eq!(input_kept[0]["role"], "developer");
+        assert_eq!(
+            input_kept[0]["content"][0]["text"],
+            "Prefer minimal patches."
+        );
+
+        let draft_sys_only = make_draft(false);
+        let (inst_sys_kept, input_sys_kept) =
+            build_responses_instructions_and_input(&draft_sys_only, true);
+        assert!(inst_sys_kept.is_none());
+        assert_eq!(
+            input_sys_kept[0]["content"][0]["text"],
+            "Follow repository rules strictly."
+        );
+    }
+
+    #[test]
+    fn responses_decoder_streams_sequential_multi_tool_calls_immediately_after_output_item_done() {
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut out = Vec::new();
+
+        for chunk in [
+            json!({
+                "type": "response.created",
+                "response": {"id": "resp_mt_1", "model": "gpt-5.4"}
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "fc_0", "type": "function_call", "call_id": "call_0", "name": "read_file"}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_0",
+                "delta": "{\"path\":\"a.rs\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "item_id": "fc_0",
+                "arguments": "{\"path\":\"a.rs\"}"
+            }),
+            // OpenAI emits `output_item.done` immediately after `function_call_arguments.done`;
+            // this must NOT re-pin `open_tool_slot` to the already-closed slot 0.
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_0",
+                    "type": "function_call",
+                    "call_id": "call_0",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"a.rs\"}"
+                }
+            }),
+        ] {
+            dec.decode_chunk(None, &chunk.to_string(), &mut out)
+                .unwrap();
+        }
+
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallEnd { call_id: Some(cid), .. } if cid == "call_0"
+            )),
+            "first tool call must close cleanly"
+        );
+
+        out.clear();
+        // Second tool call must stream immediately BEFORE `response.completed` arrives.
+        for chunk in [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {"id": "fc_1", "type": "function_call", "call_id": "call_1", "name": "read_file"}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 1,
+                "item_id": "fc_1",
+                "delta": "{\"path\":\"b.rs\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 1,
+                "item_id": "fc_1",
+                "arguments": "{\"path\":\"b.rs\"}"
+            }),
+        ] {
+            dec.decode_chunk(None, &chunk.to_string(), &mut out)
+                .unwrap();
+        }
+
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallStart { call_id, .. } if call_id == "call_1"
+            )),
+            "second tool call must start immediately without waiting for response.completed"
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallArgsDelta { call_id: Some(cid), partial_json, .. }
+                    if cid == "call_1" && partial_json == "{\"path\":\"b.rs\"}"
+            )),
+            "second tool call delta must stream live"
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                FlatStreamEvent::ToolCallEnd { call_id: Some(cid), .. } if cid == "call_1"
+            )),
+            "second tool call must close before response.completed"
+        );
+    }
+
+    #[test]
+    fn resolve_codex_fast_alias_handles_multibyte_utf8_without_panicking() {
+        // `'型'` spans bytes 7..10 in `"gpt-模型abc"` (len = 13 -> 13 - 5 = 8 mid-codepoint).
+        assert_eq!(
+            resolve_codex_fast_alias("openai/gpt-模型abc"),
+            ("openai/gpt-模型abc".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_codex_fast_alias("openai/gpt-模型-FAST"),
+            ("openai/gpt-模型".to_owned(), Some("priority".to_owned()))
+        );
     }
 }

@@ -61,6 +61,7 @@ import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-pan
 import { geminiSlot } from '@/features/vm/gemini-slot'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
+import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
@@ -164,6 +165,7 @@ export type GeminiEnvironmentUsage = {
   window_7d_success: number
   window_7d_errors: number
   window_7d_tokens: number
+  requests?: number
   total_cost: number
   total_tokens: number
   health_24h: Array<[number, number]> | null
@@ -1853,6 +1855,8 @@ export function GeminiEnvironments({
 }) {
   const isImport = !environmentId
   const client = useQueryClient()
+  const perms = useVmPerms()
+  const [exportPackId, setExportPackId] = useState<string | null>(null)
   const inventory = useQuery(geminiInventoryOptions())
   const proxies = useQuery({
     ...geminiProxyOptions,
@@ -2317,6 +2321,28 @@ export function GeminiEnvironments({
             <Download className='size-4' aria-hidden='true' />
             下载原始 JSON
           </Button>
+        ) : null}
+        {perms.admin ? (
+          <>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={busy}
+              title='导出包含环境指纹、代理与凭据的无状态 v2 完整包（OAuth / API Key 均支持）'
+              onClick={() => setExportPackId(environment.id)}
+            >
+              <Download className='size-4' aria-hidden='true' />
+              导出完整包
+            </Button>
+            <VmPackageDialog
+              kind='gemini'
+              vmId={environment.id}
+              open={exportPackId === environment.id}
+              onOpenChange={(open) => {
+                if (!open) setExportPackId(null)
+              }}
+            />
+          </>
         ) : null}
         {environment.auth_method === 'oauth' &&
         environment.auth_state === 'authorized' ? (

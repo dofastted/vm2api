@@ -78,11 +78,14 @@ fn make_input<'a>(api_key: &'a ApiKeyAuthRecord, model: &str, text: &str) -> Pre
         protocol: CompactString::const_new("anthropic.messages"),
         model: CompactString::new(model),
         api_key,
+        resolved_pool_id: None,
+        pool_jev_profile: None,
         session_id: Some(CompactString::const_new("sess-int-123456")),
         device_id: Some(CompactString::const_new("dev-int-123456")),
         client_ip: Some(CompactString::const_new("10.0.0.1")),
         headers: BTreeMap::new(),
         messages_tail_text: text.to_owned(),
+        is_auto_mode_classifier: false,
     }
 }
 

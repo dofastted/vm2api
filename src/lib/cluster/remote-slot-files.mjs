@@ -26,7 +26,7 @@ import {
   stripSlotCredentialEmailBytes,
   stripWorkerCredentialEmail,
 } from '../oauth/oauth-credentials.mjs'
-import { EGRESS_BIN } from '../vm/egress.mjs'
+import { resolveEgressBin } from '../vm/egress.mjs'
 import { readJsonCached } from '../vm/vm-file.mjs'
 import {
   openSftp,
@@ -161,15 +161,20 @@ export async function pushSlotFiles(vm, slotDir, sets = ['run', 'seed'], session
 export async function pushSharedEgressBinary(session, projectRoot) {
   const host = session.host
   const dir = `${host.root}/egress/slot-bin`
-  const local = clusterBin(
-    'KIN_CLUSTER_EGRESS_BIN',
-    clusterBin('KIN_EGRESS_BIN', fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : path.join(projectRoot, 'bin', 'kin-egress')),
-  )
+  const resolved = resolveEgressBin({ projectRoot, cluster: true })
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error, code: resolved.code }
+  }
+  const local = resolved.bin
   let data
   try {
     data = fs.readFileSync(local)
   } catch {
-    return { ok: false, error: `kin-egress binary not found: ${local}`, code: 'egress_binary_missing' }
+    return {
+      ok: false,
+      error: `${path.basename(local) || 'kin-proxy'} binary not found: ${local}`,
+      code: 'egress_binary_missing',
+    }
   }
   const owner = { uid: host.uid, gid: host.gid }
   const chown = host.uid === 0 ? '' : ` && chown ${owner.uid}:${owner.gid} ${shellQuote(dir)}`
@@ -200,13 +205,16 @@ export async function pushSlotBinaries(vm, projectRoot, session = null) {
   const digest = crypto.createHash('sha256')
   for (const name of SLOT_BINARIES) {
     const defaultBin = path.join(projectRoot, 'bin', name)
-    const local =
-      name === 'kin-worker'
-        ? clusterBin('KIN_CLUSTER_WORKER_BIN', clusterBin('KIN_WORKER_BIN', defaultBin))
-        : clusterBin(
-            'KIN_CLUSTER_EGRESS_BIN',
-            clusterBin('KIN_EGRESS_BIN', fs.existsSync(EGRESS_BIN) ? EGRESS_BIN : defaultBin),
-          )
+    let local
+    if (name === 'kin-worker') {
+      local = clusterBin('KIN_CLUSTER_WORKER_BIN', clusterBin('KIN_WORKER_BIN', defaultBin))
+    } else {
+      const resolved = resolveEgressBin({ projectRoot, cluster: true })
+      if (!resolved.ok) {
+        throw Object.assign(new Error(resolved.error), { code: resolved.code })
+      }
+      local = resolved.bin
+    }
     let data
     try {
       data = fs.readFileSync(local)
@@ -253,21 +261,85 @@ async function withSha256(file) {
   return { ...file, sha256: await hashStream(file.src) }
 }
 
-async function publishSlotBinFiles(sftp, client, remote, files, owner) {
+/** Node-wide content cache for slot-bin payloads, keyed by SHA-256. */
+export function slotBinCacheDir(host) {
+  return `${host.root}/store/slot-bin-cache`
+}
+
+// Below this size SFTP is cheap enough; caching only pays for the large kernels.
+const SLOT_BIN_CACHE_MIN_BYTES = 1024 * 1024
+
+/**
+ * Copies a verified cached blob into place. Exit 3 = no usable cache entry.
+ * A copy (not a link) so per-slot owners and modes stay independent.
+ */
+export function slotBinCacheCopyScript(cache, sha256, target, mode = 0o755, owner = null) {
+  const blob = shellQuote(`${cache}/${sha256}`)
+  const dir = shellQuote(target.slice(0, target.lastIndexOf('/')))
+  const chown = owner ? ` && chown ${owner.uid}:${owner.gid} "$t"` : ''
+  return [
+    `t=${dir}/.kin-cache-$$.tmp`,
+    `[ -f ${blob} ] && [ "$(sha256sum < ${blob} | cut -c1-64)" = ${shellQuote(sha256)} ] || exit 3`,
+    `if cp ${blob} "$t" && chmod ${(mode & 0o7777).toString(8)} "$t"${chown} && mv -f "$t" ${shellQuote(target)}; then exit 0; fi`,
+    'rm -f "$t"; exit 4',
+  ].join('\n')
+}
+
+/** Saves a freshly written slot-bin file into the node cache (best effort). */
+export function slotBinCacheStoreScript(cache, sha256, source) {
+  const dir = shellQuote(cache)
+  const blob = shellQuote(`${cache}/${sha256}`)
+  return [
+    `umask 022 && mkdir -p ${dir} && chmod 755 ${dir} || exit 1`,
+    `[ -f ${blob} ] && exit 0`,
+    `t=${dir}/.kin-$$.tmp`,
+    `if cp ${shellQuote(source)} "$t" && [ "$(sha256sum < "$t" | cut -c1-64)" = ${shellQuote(sha256)} ] && chmod 644 "$t" && mv -f "$t" ${blob}; then exit 0; fi`,
+    'rm -f "$t"; exit 1',
+  ].join('\n')
+}
+
+async function fromSlotBinCache(client, cache, file, target, owner) {
+  if (!cache || !file.sha256 || !file.src) return false
+  try {
+    await runRemote(client, slotBinCacheCopyScript(cache, file.sha256, target, file.mode ?? 0o755, owner), {
+      timeoutMs: 120_000,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function publishSlotBinFiles(sftp, client, remote, files, owner, { cache = null } = {}) {
   const hashed = []
   for (const file of files) hashed.push(await withSha256(file))
   const remoteSha = new Map()
   for (const file of hashed) remoteSha.set(file.rel, await remoteFileSha256(client, `${remote}/${file.rel}`))
   const changed = selectChangedPayloadFiles(hashed, remoteSha)
+  let cached = 0
   for (const file of changed) {
+    const target = `${remote}/${file.rel}`
+    const size = file.body ? file.body.length : fs.statSync(file.src).size
+    const cacheable = cache && size >= SLOT_BIN_CACHE_MIN_BYTES
+    // A distant node takes minutes per slot for ~0.5 GB of kernels over SFTP,
+    // long enough for callers to time out and retry into a half-built slot.
+    if (cacheable && (await fromSlotBinCache(client, cache, file, target, owner))) {
+      cached++
+      continue
+    }
     const data = file.body || fs.readFileSync(file.src)
-    await writeRemoteFile(sftp, `${remote}/${file.rel}`, data, {
+    await writeRemoteFile(sftp, target, data, {
       mode: file.mode,
       owner,
       timeoutMs: writeTimeoutMs(data.length),
     })
+    if (cacheable) {
+      await runRemote(client, slotBinCacheStoreScript(cache, file.sha256, target), { timeoutMs: 120_000 }).catch(
+        () => {},
+      )
+    }
   }
-  return { written: changed.map((file) => file.rel), skipped: hashed.length - changed.length }
+  return { written: changed.map((file) => file.rel), skipped: hashed.length - changed.length, cached }
 }
 
 export function kvmKernelSelector(kernel) {
@@ -323,7 +395,9 @@ async function pushLiveWrap(vm, projectRoot, session, { required }) {
     })
   }
   const sftp = await openSftp(session.client)
-  const published = await publishSlotBinFiles(sftp, session.client, remote, files, owner)
+  const published = await publishSlotBinFiles(sftp, session.client, remote, files, owner, {
+    cache: slotBinCacheDir(session.host),
+  })
   return { ok: true, pushed: published.written.length > 0, ...published }
 }
 
@@ -363,7 +437,7 @@ export async function pushCragSlot(vm, projectRoot, session = null, { required =
     mode: file.mode,
     sha256: file.sha256,
   }))
-  const published = await publishSlotBinFiles(sftp, s.client, remote, files, owner)
+  const published = await publishSlotBinFiles(sftp, s.client, remote, files, owner, { cache: slotBinCacheDir(s.host) })
   await writeRemoteFile(sftp, marker, `${payload.digest}\n`, { mode: 0o644, owner, timeoutMs: 60_000 })
   return { ok: true, pushed: published.written.length > 0, digest: payload.digest, ...published }
 }

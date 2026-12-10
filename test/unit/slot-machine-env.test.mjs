@@ -1395,43 +1395,44 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('M5: auto-generated pepper persists across DB reopen, differs across fresh installs, and env overrides', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { closeDatabaseAsync, openDatabaseAsync } = await import('../../src/lib/db/database.mjs')
+    const { withPgTestSchema } = await import('../lib/pg-test-db.mjs')
     const { resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } = await import(
       '../../src/lib/identity/slot-machine-profile.mjs'
     )
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-a-'))
-    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-b-'))
     try {
-      const dbA1 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
-      const pA1 = resolveMachineProfilePepper({ db: dbA1 })
-      assert.match(pA1, /^[0-9a-f]{64}$/)
-      closeDatabase()
+      await withPgTestSchema(async (schemaUrlA) => {
+        const dbA1 = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlA })
+        const pA1 = resolveMachineProfilePepper({ db: dbA1 })
+        assert.match(pA1, /^[0-9a-f]{64}$/)
+        await closeDatabaseAsync()
 
-      // Reopen same DB -> identical persisted pepper
-      const dbA2 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
-      const pA2 = resolveMachineProfilePepper({ db: dbA2 })
-      assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
-      closeDatabase()
+        // Reopen same DB -> identical persisted pepper
+        const dbA2 = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlA })
+        const pA2 = resolveMachineProfilePepper({ db: dbA2 })
+        assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
+        await closeDatabaseAsync()
 
-      // Fresh install DB -> distinct pepper
-      const dbB = openDatabase({ dbPath: path.join(dirB, 'b.sqlite') })
-      const pB = resolveMachineProfilePepper({ db: dbB })
-      assert.match(pB, /^[0-9a-f]{64}$/)
-      assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
-      closeDatabase()
+        // Fresh install DB -> distinct pepper
+        await withPgTestSchema(async (schemaUrlB) => {
+          const dbB = await openDatabaseAsync({ driver: 'postgres', connectionString: schemaUrlB })
+          const pB = resolveMachineProfilePepper({ db: dbB })
+          assert.match(pB, /^[0-9a-f]{64}$/)
+          assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
+          await closeDatabaseAsync()
+        })
 
-      // Env var wins over DB
-      process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
-      assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
-      resetCachedMachineProfilePepperForTest()
+        // Env var wins over DB
+        process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
+        assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
+        resetCachedMachineProfilePepperForTest()
+      })
     } finally {
-      closeDatabase()
+      await closeDatabaseAsync().catch(() => {})
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dirA, { recursive: true, force: true })
-      fs.rmSync(dirB, { recursive: true, force: true })
     }
   })
 
@@ -1537,15 +1538,15 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('P2-1: SettingsRepo.setIfAbsent is first-writer-wins and resolveMachineProfilePepper caches per DB handle', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
     const { SettingsRepo } = await import('../../src/lib/db/repos/settings-repo.mjs')
     const { MACHINE_PROFILE_PEPPER_SETTINGS_KEY, resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } =
       await import('../../src/lib/identity/slot-machine-profile.mjs')
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-race-'))
+    const handle = await openTestDatabase({ prefix: 'pepper_race' })
     try {
-      const db = openDatabase({ dbPath: path.join(dir, 'race.sqlite') })
+      const db = handle.db
       const repo1 = new SettingsRepo(db)
       const repo2 = new SettingsRepo(db)
       const firstVal = '11'.repeat(32)
@@ -1573,11 +1574,10 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       assert.equal(resolveMachineProfilePepper({ db }), firstVal)
       assert.equal(prepareCalls, callsAfterFirst, 'cached DB pepper must not re-prepare SettingsRepo statements')
     } finally {
-      closeDatabase()
+      await handle.close()
       resetCachedMachineProfilePepperForTest()
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 
@@ -1632,5 +1632,175 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       .join('')
     assert.equal(beforeText, 'held-cwd-tail')
     assert.equal(payloads.slice(errIdx + 1).filter((p) => p.type === 'content_block_delta').length, 0)
+  })
+
+  it('createOutboundSlotSseRewriter and applySlotForwardPipeline preserve srvtoolu_*/mcptoolu_* pairing across advisor, server tool results, and nested blocks', async () => {
+    const { applySlotForwardPipeline, createOutboundSlotSseRewriter, rewriteOutboundSlotMessage } = await import(
+      '../../src/lib/protocol/slot-boundary.mjs'
+    )
+    const profileA = deriveSlotMachineProfile({
+      accountUuid: 'srvtoolu-pair-acct-a',
+      email: 'pair-a@example.com',
+      osFamily: 'linux',
+      pepper: 'test-pepper-srvtoolu',
+    })
+    const profileB = deriveSlotMachineProfile({
+      accountUuid: 'srvtoolu-pair-acct-b',
+      email: 'pair-b@example.com',
+      osFamily: 'linux',
+      pepper: 'test-pepper-srvtoolu',
+    })
+
+    const searchId = 'srvtoolu_01Dfshax5GV2Ng4xTasbQtWn'
+    const fetchId = 'srvtoolu_01CuDQJ4xAoMohnoqp3v5sp7'
+    const toolSearchId = 'srvtoolu_01M2GGgRfJ8uWJb5Q9kNnjdc'
+    const advisorId = 'srvtoolu_01AdvisorPair7x9KpLmNqRs'
+    const futureId = 'srvtoolu_01AbCdEfGhIjKlMnOpQrStUv'
+    const mcpId = 'mcptoolu_01XBPoBaQ41jJfipVBMFEt62'
+    const parentId = 'toolu_01XBPoBaQ41jJfipVBMFEt62'
+    const encryptedBlob = `enc:${searchId}:opaque`
+
+    const rewriter = createOutboundSlotSseRewriter({
+      profile: profileA,
+      cwdMapper: null,
+      gitRewriter: null,
+    })
+    const upstreamBlocks = [
+      { type: 'thinking', thinking: searchId, signature: 'sig_keep' },
+      { type: 'text', id: parentId, text: 'hello' },
+      { type: 'server_tool_use', id: searchId, name: 'web_search', input: {} },
+      {
+        type: 'web_search_tool_result',
+        tool_use_id: searchId,
+        content: [
+          {
+            type: 'web_search_result',
+            title: 'Example',
+            url: 'https://example.com',
+            encrypted_content: encryptedBlob,
+          },
+        ],
+      },
+      { type: 'server_tool_use', id: fetchId, name: 'web_fetch', input: {} },
+      {
+        type: 'web_fetch_tool_result',
+        tool_use_id: fetchId,
+        content: { type: 'web_fetch_result', url: 'https://example.com', content: { type: 'document' } },
+      },
+      { type: 'server_tool_use', id: toolSearchId, name: 'tool_search_tool_regex', input: {} },
+      {
+        type: 'tool_search_tool_result',
+        tool_use_id: toolSearchId,
+        content: { type: 'tool_search_tool_search_result', tool_references: [] },
+      },
+      { type: 'server_tool_use', id: advisorId, name: 'advisor', input: {} },
+      {
+        type: 'advisor_tool_result',
+        tool_use_id: advisorId,
+        content: { type: 'advisor_redacted_result', encrypted_content: `enc:${advisorId}:advice` },
+      },
+      { type: 'server_tool_use', id: futureId, name: 'future_server_tool', input: {} },
+      {
+        type: 'future_server_tool_result',
+        tool_use_id: futureId,
+        parent_tool_use_id: parentId,
+        content: [{ type: 'nested_custom_tool_result', tool_use_id: searchId }],
+      },
+      { type: 'mcp_tool_use', id: mcpId, name: 'mcp_echo', input: {} },
+      { type: 'mcp_tool_result', tool_use_id: mcpId, content: [{ type: 'text', text: 'ok' }] },
+    ]
+
+    const emittedStarts = []
+    for (let i = 0; i < upstreamBlocks.length; i += 1) {
+      const lines = [
+        ...rewriter.transformLine('event: content_block_start'),
+        ...rewriter.transformLine(
+          `data: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: upstreamBlocks[i] })}`,
+        ),
+        ...rewriter.transformLine(''),
+      ]
+      for (const line of lines) {
+        if (line.startsWith('data:')) emittedStarts.push(JSON.parse(line.slice(5).trim()).content_block)
+      }
+    }
+    assert.equal(emittedStarts.length, upstreamBlocks.length)
+
+    // Thinking and non-tool text block IDs stay untouched
+    assert.equal(emittedStarts[0].thinking, searchId)
+    assert.equal(emittedStarts[1].id, parentId)
+
+    // Every server/advisor/mcp tool_use + result pair unmaps to the exact same public ID
+    const pubSearch = emittedStarts[2].id
+    assert.notEqual(pubSearch, searchId)
+    assert.equal(emittedStarts[3].tool_use_id, pubSearch)
+    assert.equal(emittedStarts[3].content[0].encrypted_content, encryptedBlob)
+
+    const pubFetch = emittedStarts[4].id
+    assert.notEqual(pubFetch, fetchId)
+    assert.equal(emittedStarts[5].tool_use_id, pubFetch)
+
+    const pubToolSearch = emittedStarts[6].id
+    assert.notEqual(pubToolSearch, toolSearchId)
+    assert.equal(emittedStarts[7].tool_use_id, pubToolSearch)
+
+    const pubAdvisor = emittedStarts[8].id
+    assert.notEqual(pubAdvisor, advisorId)
+    assert.equal(emittedStarts[9].tool_use_id, pubAdvisor)
+    assert.equal(emittedStarts[9].content.encrypted_content, `enc:${advisorId}:advice`)
+
+    const pubFuture = emittedStarts[10].id
+    assert.notEqual(pubFuture, futureId)
+    assert.equal(emittedStarts[11].tool_use_id, pubFuture)
+    assert.equal(emittedStarts[11].parent_tool_use_id, unmapToolUseIdFromAccount(profileA.tool_id_seed, parentId))
+    assert.equal(emittedStarts[11].content[0].tool_use_id, pubSearch)
+
+    const pubMcp = emittedStarts[12].id
+    assert.notEqual(pubMcp, mcpId)
+    assert.equal(emittedStarts[13].tool_use_id, pubMcp)
+
+    // Non-streaming helper stays 100% consistent with SSE rewriter
+    const nonStream = rewriteOutboundSlotMessage({ role: 'assistant', content: upstreamBlocks }, { profile: profileA })
+    assert.deepEqual(nonStream.content, emittedStarts)
+
+    // Turn 2 same-slot replay restores exact upstream IDs symmetrically (including advisor/web_fetch/tool_search/future)
+    const turn2Same = applySlotForwardPipeline(
+      {
+        messages: [
+          { role: 'user', content: 'search' },
+          { role: 'assistant', content: emittedStarts },
+          { role: 'user', content: 'next' },
+        ],
+      },
+      { profile: profileA },
+    ).body.messages[1].content
+    assert.equal(turn2Same[2].id, searchId)
+    assert.equal(turn2Same[3].tool_use_id, searchId)
+    assert.equal(turn2Same[3].content[0].encrypted_content, encryptedBlob)
+    assert.equal(turn2Same[4].id, fetchId)
+    assert.equal(turn2Same[5].tool_use_id, fetchId)
+    assert.equal(turn2Same[6].id, toolSearchId)
+    assert.equal(turn2Same[7].tool_use_id, toolSearchId)
+    assert.equal(turn2Same[8].id, advisorId)
+    assert.equal(turn2Same[9].tool_use_id, advisorId)
+    assert.equal(turn2Same[10].id, futureId)
+    assert.equal(turn2Same[11].tool_use_id, futureId)
+    assert.equal(turn2Same[11].parent_tool_use_id, parentId)
+    assert.equal(turn2Same[11].content[0].tool_use_id, searchId)
+    assert.equal(turn2Same[12].id, mcpId)
+    assert.equal(turn2Same[13].tool_use_id, mcpId)
+
+    // Turn 2 cross-slot failover keeps each pair matched in slot B's isolated namespace
+    const turn2Other = applySlotForwardPipeline(
+      { messages: [{ role: 'assistant', content: emittedStarts }] },
+      { profile: profileB },
+    ).body.messages[0].content
+    assert.notEqual(turn2Other[2].id, searchId)
+    assert.notEqual(turn2Other[2].id, pubSearch)
+    assert.equal(turn2Other[3].tool_use_id, turn2Other[2].id)
+    assert.equal(turn2Other[5].tool_use_id, turn2Other[4].id)
+    assert.equal(turn2Other[7].tool_use_id, turn2Other[6].id)
+    assert.equal(turn2Other[9].tool_use_id, turn2Other[8].id)
+    assert.equal(turn2Other[11].tool_use_id, turn2Other[10].id)
+    assert.equal(turn2Other[13].tool_use_id, turn2Other[12].id)
   })
 })

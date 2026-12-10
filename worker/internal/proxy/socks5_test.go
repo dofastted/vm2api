@@ -3,9 +3,11 @@ package proxy
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 )
@@ -119,4 +121,98 @@ func search(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestDialerEnforcesProxyTimeoutUnderLongerContextDeadline(t *testing.T) {
+	for _, scheme := range []string{"SOCKS5H", "HTTP"} {
+		t.Run(scheme, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				<-done
+			}()
+
+			dialer, err := New(scheme+"://"+listener.Addr().String(), 80*time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			start := time.Now()
+			_, err = dialer.DialContext(ctx, "tcp", "api.anthropic.com:443")
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("expected stalled proxy handshake to time out")
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("caller context unexpectedly expired (%v) instead of proxy handshake timeout", ctx.Err())
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("stalled proxy handshake took %v, want < 1s (d.Timeout=80ms)", elapsed)
+			}
+		})
+	}
+}
+
+type deadlineOnlyContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineOnlyContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestDialerHonorsShorterContextDeadlineOverProxyTimeout(t *testing.T) {
+	for _, scheme := range []string{"SOCKS5H", "HTTP"} {
+		t.Run(scheme, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+
+			done := make(chan struct{})
+			defer close(done)
+			go func() {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer conn.Close()
+				<-done
+			}()
+
+			dialer, err := New(scheme+"://"+listener.Addr().String(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := deadlineOnlyContext{
+				Context:  context.Background(),
+				deadline: time.Now().Add(80 * time.Millisecond),
+			}
+
+			start := time.Now()
+			_, err = dialer.DialContext(ctx, "tcp", "api.anthropic.com:443")
+			elapsed := time.Since(start)
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("expected os.ErrDeadlineExceeded from shorter ctx deadline, got %v", err)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("stalled proxy handshake took %v, want < 1s (ctx deadline=80ms, d.Timeout=3s)", elapsed)
+			}
+		})
+	}
 }

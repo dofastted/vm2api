@@ -189,7 +189,8 @@ export function resolvePgTool(
   } catch {}
 
   if (isLocalPgDsn(connectionString)) {
-    const container = String(env?.VM2API_PG_CONTAINER || 'vm2api-postgres').trim()
+    const container =
+      env?.VM2API_PG_CONTAINER !== undefined ? String(env.VM2API_PG_CONTAINER).trim() : 'vm2api-postgres'
     if (container) {
       const probed = probeDockerToolVersion(container, tool, spawnImpl)
       if (probed && versionSatisfies(probed.major, serverMajor)) {
@@ -276,6 +277,20 @@ function applyRetention(repo, retention) {
   return drop.length
 }
 
+async function applyRetentionAsync(repo, retention) {
+  const [beyond, preBeyond] = await Promise.all([repo.beyondRetentionAsync(retention), repo.preRestoreBeyondAsync(3)])
+  const drop = [...beyond, ...preBeyond]
+  for (const rec of drop) {
+    try {
+      if (rec.file_path && fs.existsSync(rec.file_path)) await fs.promises.rm(rec.file_path, { force: true })
+    } catch {}
+    try {
+      await repo.removeAsync(rec.id)
+    } catch {}
+  }
+  return drop.length
+}
+
 function stageVmsAndConfig(ctx, tmp, includes, sha256s) {
   const vmsDir = ctx.projectRoot ? path.join(ctx.projectRoot, 'vms') : null
   if (vmsDir && fs.existsSync(vmsDir)) {
@@ -350,12 +365,29 @@ async function orderTablesByFk(client, tables) {
   return ordered
 }
 
-async function insertPgRestoreRows(client, table, cols, rows, deferredJump) {
-  if (!rows.length || !cols?.length) return
+function coercePgRestoreValue(val, dataType) {
+  if (val == null) return null
+  if (dataType === 'json' || dataType === 'jsonb') {
+    return JSON.stringify(val)
+  }
+  if (dataType === 'bytea') {
+    if (Buffer.isBuffer(val)) return val
+    if (typeof val === 'object' && val.type === 'Buffer' && Array.isArray(val.data)) {
+      return Buffer.from(val.data)
+    }
+  }
+  return val
+}
+
+async function insertPgRestoreRows(client, table, cols, rows, deferredJump, liveTableCols = null) {
+  const liveColMap = liveTableCols ? liveTableCols.get(table) : null
+  if (liveTableCols && !liveColMap) return
+  const activeCols = (cols || []).filter((c) => !liveColMap || liveColMap.has(c))
+  if (!rows.length || !activeCols.length) return
   const MAX_PG_PARAMS = 30_000
-  const colList = cols.map((c) => `"${c}"`).join(', ')
-  const batchSize = Math.max(1, Math.min(200, Math.floor(MAX_PG_PARAMS / Math.max(1, cols.length))))
-  const isClusterNodes = table === 'cluster_nodes' && cols.includes('jump_node_id') && cols.includes('id')
+  const colList = activeCols.map((c) => `"${c}"`).join(', ')
+  const batchSize = Math.max(1, Math.min(200, Math.floor(MAX_PG_PARAMS / Math.max(1, activeCols.length))))
+  const isClusterNodes = table === 'cluster_nodes' && activeCols.includes('jump_node_id') && activeCols.includes('id')
 
   for (let i = 0; i < rows.length; i += batchSize) {
     const slice = rows.slice(i, i + batchSize)
@@ -367,9 +399,10 @@ async function insertPgRestoreRows(client, table, cols, rows, deferredJump) {
         deferredJump.push([row.jump_node_id, row.id])
       }
       const ph = []
-      for (const c of cols) {
+      for (const c of activeCols) {
         ph.push(`$${pIdx++}`)
-        values.push(isClusterNodes && c === 'jump_node_id' ? null : (row[c] ?? null))
+        const rawVal = isClusterNodes && c === 'jump_node_id' ? null : (row[c] ?? null)
+        values.push(coercePgRestoreValue(rawVal, liveColMap?.get(c)))
       }
       tuples.push(`(${ph.join(', ')})`)
     }
@@ -378,7 +411,7 @@ async function insertPgRestoreRows(client, table, cols, rows, deferredJump) {
 }
 
 /** Pure-JS streaming logical dump fallback when `pg_dump` binary is not installed. */
-async function dumpPgLogicalNdjsonGz(pool, outFile) {
+export async function dumpPgLogicalNdjsonGz(pool, outFile) {
   fs.mkdirSync(path.dirname(outFile), { recursive: true })
   const gzip = zlib.createGzip({ level: 6 })
   const ws = fs.createWriteStream(outFile, { mode: 0o600 })
@@ -392,17 +425,18 @@ async function dumpPgLogicalNdjsonGz(pool, outFile) {
       gzip.once('error', reject)
     })
 
-  const tablesRes = await pool.query(`
-    SELECT table_name
-    FROM information_schema.tables
-    WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
-    ORDER BY table_name
-  `)
-  const validTables = tablesRes.rows.map((r) => r.table_name).filter((t) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
-
   const client = await pool.connect()
   try {
     await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    const tablesRes = await client.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = current_schema()
+        AND table_type = 'BASE TABLE'
+        AND table_name <> 'schema_migrations'
+      ORDER BY table_name
+    `)
+    const validTables = tablesRes.rows.map((r) => r.table_name).filter((t) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
     const orderedTables = await orderTablesByFk(client, validTables)
     await writeLine({
       type: 'meta',
@@ -478,12 +512,12 @@ export async function restorePgSnapshotJob({
         },
       )
     }
-    const restoreArgs = ['--clean', '--if-exists', '--no-owner', '--no-privileges']
+    const restoreArgs = ['--clean', '--if-exists', '--no-owner', '--no-privileges', '--single-transaction']
     if (pool) {
       try {
         const sRes = await pool.query('SELECT current_schema() AS s')
         const sc = sRes.rows[0]?.s
-        if (sc && sc !== 'public' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sc)) {
+        if (sc && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sc)) {
           restoreArgs.push(`--schema=${sc}`)
         }
       } catch {}
@@ -508,35 +542,61 @@ export async function restorePgSnapshotJob({
     await client.query("SET LOCAL lock_timeout = '30s'")
     await client.query('SET LOCAL synchronous_commit = off')
 
-    const gunzip = zlib.createGunzip()
-    const stream = fs.createReadStream(dbFile).pipe(gunzip)
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+    const liveTablesRes = await client.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = current_schema()
+        AND table_type = 'BASE TABLE'
+        AND table_name <> 'schema_migrations'
+      ORDER BY table_name
+    `)
+    const liveTables = liveTablesRes.rows
+      .map((r) => r.table_name)
+      .filter((t) => typeof t === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
+    const liveTableSet = new Set(liveTables)
+
+    const liveColsRes = await client.query(`
+      SELECT table_name, column_name, data_type
+      FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name <> 'schema_migrations'
+      ORDER BY table_name, ordinal_position
+    `)
+    const liveTableCols = new Map()
+    for (const { table_name: t, column_name: c, data_type: dt } of liveColsRes.rows) {
+      if (!liveTableSet.has(t) || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(c)) continue
+      let colMap = liveTableCols.get(t)
+      if (!colMap) {
+        colMap = new Map()
+        liveTableCols.set(t, colMap)
+      }
+      colMap.set(c, dt)
+    }
+
+    if (liveTables.length) {
+      await client.query(`TRUNCATE TABLE ${liveTables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`)
+    }
 
     const tableCols = new Map()
     const tableRows = new Map()
     const deferredJump = []
     let streamingOrdered = false
-    let truncated = false
+    const gunzip = zlib.createGunzip()
+    const stream = fs.createReadStream(dbFile).pipe(gunzip)
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
 
     for await (const line of rl) {
       if (!line) continue
       const rec = JSON.parse(line)
       if (rec.type === 'meta' && rec.fk_ordered === true && Array.isArray(rec.tables)) {
-        const safeTables = rec.tables.filter(
-          (t) => typeof t === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t) && t !== 'schema_migrations',
-        )
-        if (safeTables.length) {
-          await client.query(`TRUNCATE TABLE ${safeTables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`)
-          truncated = true
-          streamingOrdered = true
-        }
+        streamingOrdered = true
       } else if (rec.type === 'table' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rec.name)) {
         tableCols.set(rec.name, rec.columns)
         if (!streamingOrdered && !tableRows.has(rec.name)) tableRows.set(rec.name, [])
       } else if (rec.type === 'rows' && Array.isArray(rec.rows) && rec.rows.length) {
-        if (rec.table === 'schema_migrations') continue
+        if (rec.table === 'schema_migrations' || !liveTableSet.has(rec.table)) continue
         if (streamingOrdered) {
-          await insertPgRestoreRows(client, rec.table, tableCols.get(rec.table), rec.rows, deferredJump)
+          await insertPgRestoreRows(client, rec.table, tableCols.get(rec.table), rec.rows, deferredJump, liveTableCols)
         } else {
           if (!tableRows.has(rec.table)) tableRows.set(rec.table, [])
           tableRows.get(rec.table).push(...rec.rows)
@@ -545,18 +605,24 @@ export async function restorePgSnapshotJob({
     }
 
     if (!streamingOrdered) {
-      const tables = [...tableCols.keys()].filter((t) => t !== 'schema_migrations')
+      const tables = [...tableCols.keys()].filter((t) => t !== 'schema_migrations' && liveTableSet.has(t))
       const ordered = await orderTablesByFk(client, tables)
-      if (ordered.length && !truncated) {
-        await client.query(`TRUNCATE TABLE ${ordered.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`)
-      }
       for (const table of ordered) {
-        await insertPgRestoreRows(client, table, tableCols.get(table), tableRows.get(table) || [], deferredJump)
+        await insertPgRestoreRows(
+          client,
+          table,
+          tableCols.get(table),
+          tableRows.get(table) || [],
+          deferredJump,
+          liveTableCols,
+        )
       }
     }
 
-    for (const [jumpId, nodeId] of deferredJump) {
-      await client.query('UPDATE "cluster_nodes" SET "jump_node_id" = $1 WHERE "id" = $2', [jumpId, nodeId])
+    if (liveTableSet.has('cluster_nodes')) {
+      for (const [jumpId, nodeId] of deferredJump) {
+        await client.query('UPDATE "cluster_nodes" SET "jump_node_id" = $1 WHERE "id" = $2', [jumpId, nodeId])
+      }
     }
 
     // Re-sync BIGSERIAL/SERIAL sequences so post-restore inserts never collide on id=1.
@@ -626,7 +692,7 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
         try {
           const sRes = await pool.query('SELECT current_schema() AS s')
           const sc = sRes.rows[0]?.s
-          if (sc && sc !== 'public' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sc)) {
+          if (sc && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sc)) {
             dumpArgs.push(`--schema=${sc}`)
           }
         } catch {}
@@ -694,7 +760,7 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       fs.chmodSync(filePath, 0o600)
     } catch {}
 
-    const rec = repo.insert({
+    const rec = await repo.insertAsync({
       id,
       created_at: createdAt,
       kind,
@@ -708,11 +774,11 @@ export async function runPgBackupJob(ctx, { id, createdAt, kind = 'manual', note
       error: null,
       note: noteOut,
     })
-    applyRetention(repo, retention)
+    await applyRetentionAsync(repo, retention)
     return rec
   } catch (e) {
     try {
-      repo.insert({
+      await repo.insertAsync({
         id,
         created_at: createdAt,
         kind,

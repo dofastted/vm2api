@@ -7,16 +7,28 @@ export const US_TIMEZONES = Object.freeze([
 ])
 export const DEFAULT_TIMEZONE = 'America/Los_Angeles'
 
+// Building an Intl.DateTimeFormat costs tens of microseconds and the scheduler telemetry and panel views
+// validate the same handful of zones for every slot several times a second. Results never change for a
+// given input, so they are memoized; the cap only guards against unbounded junk input.
+const validTimezoneCache = new Map()
+const VALID_TIMEZONE_CACHE_MAX = 512
+
 export function validTimezone(value) {
   const timezone = String(value || '').trim()
   // Intl also accepts numeric offsets on newer Node versions; TZ needs a named zone.
   if (!timezone || /^[+-]/.test(timezone)) return ''
+  const hit = validTimezoneCache.get(timezone)
+  if (hit !== undefined) return hit
+  let resolved = ''
   try {
     // Intl accepts case-insensitive input; Linux TZ paths are case-sensitive.
-    return new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions().timeZone
+    resolved = new Intl.DateTimeFormat('en-US', { timeZone: timezone }).resolvedOptions().timeZone
   } catch {
-    return ''
+    resolved = ''
   }
+  if (validTimezoneCache.size >= VALID_TIMEZONE_CACHE_MAX) validTimezoneCache.clear()
+  validTimezoneCache.set(timezone, resolved)
+  return resolved
 }
 
 export function normalizeTimezone(value) {

@@ -29,7 +29,7 @@ hypervisor/*.env
 __pycache__/
 crates/
 !/scheduler/crates/
-/scheduler/target/
+/scheduler/target
 patches/*
 !/patches/kernel-6.12/
 .local/

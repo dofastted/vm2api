@@ -41,6 +41,17 @@ import {
   LogDetailDialog,
   type DetailState,
 } from './log-detail/log-detail-dialog'
+import { LogsAppearancePopover } from './logs-appearance-popover'
+import {
+  DEFAULT_LOGS_APPEARANCE,
+  loadColumnWidths,
+  loadLogsAppearance,
+  saveColumnWidths,
+  saveLogsAppearance,
+  type LogsAppearancePrefs,
+  type LogsColumnId,
+  type LogsColumnWidths,
+} from './logs-display-prefs'
 import { LogsFullscreen } from './logs-fullscreen'
 import {
   LOGS_QUERY_KEY,
@@ -86,9 +97,58 @@ export function LogsPage() {
   const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
     () => DEFAULT_HIDDEN_COLUMNS
   )
+  const [columnWidths, setColumnWidths] = useState<LogsColumnWidths>(() =>
+    user ? loadColumnWidths(user) : {}
+  )
+  const [appearance, setAppearance] = useState<LogsAppearancePrefs>(() =>
+    user ? loadLogsAppearance(user) : DEFAULT_LOGS_APPEARANCE
+  )
   useEffect(() => {
-    if (user) setHiddenColumns(readHiddenColumns(user))
+    if (user) {
+      setHiddenColumns(readHiddenColumns(user))
+      setColumnWidths(loadColumnWidths(user))
+      setAppearance(loadLogsAppearance(user))
+    }
   }, [user])
+
+  const handleColumnWidthChange = useCallback(
+    (col: LogsColumnId, width: number) => {
+      setColumnWidths((prev) => {
+        const next: LogsColumnWidths = { ...prev, [col]: width }
+        if (user) saveColumnWidths(user, next)
+        return next
+      })
+    },
+    [user]
+  )
+
+  const handleResetColumnWidth = useCallback(
+    (col: LogsColumnId) => {
+      setColumnWidths((prev) => {
+        if (!(col in prev)) return prev
+        const next: LogsColumnWidths = { ...prev }
+        delete next[col]
+        if (user) saveColumnWidths(user, next)
+        return next
+      })
+    },
+    [user]
+  )
+
+  const handleResetAllColumnWidths = useCallback(() => {
+    setColumnWidths({})
+    if (user) saveColumnWidths(user, {})
+  }, [user])
+
+  const handleAppearanceChange = useCallback(
+    (next: LogsAppearancePrefs) => {
+      setAppearance(next)
+      if (user) saveLogsAppearance(user, next)
+    },
+    [user]
+  )
+
+  const hasCustomWidths = Object.keys(columnWidths).length > 0
 
   // 屏蔽集来自 stats 响应而非 `GET /routing`：后者只对 admin 放行。
   const since = opsSince('1h')
@@ -318,6 +378,12 @@ export function LogsPage() {
                   }}
                 />
               </div>
+              <LogsAppearancePopover
+                appearance={appearance}
+                onAppearanceChange={handleAppearanceChange}
+                hasCustomWidths={hasCustomWidths}
+                onResetWidths={handleResetAllColumnWidths}
+              />
               <Button
                 variant='ghost'
                 size='icon'
@@ -374,6 +440,10 @@ export function LogsPage() {
             filters={apiFilters}
             autoRefreshEnabled={!isFullscreen && isAutoRefresh}
             hiddenColumns={hiddenColumns}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            appearance={appearance}
             onOpenDetail={openDetail}
           />
         </div>
@@ -390,6 +460,13 @@ export function LogsPage() {
         <LogsFullscreen
           title={VIEW_TITLES.logs}
           filters={apiFilters}
+          columnWidths={columnWidths}
+          onColumnWidthChange={handleColumnWidthChange}
+          onResetColumnWidth={handleResetColumnWidth}
+          hasCustomWidths={hasCustomWidths}
+          onResetAllColumnWidths={handleResetAllColumnWidths}
+          appearance={appearance}
+          onAppearanceChange={handleAppearanceChange}
           onOpenDetail={openDetail}
           onExit={exitFullscreen}
         />

@@ -244,6 +244,26 @@ test('every shipped PostgreSQL migration classifies without throwing', () => {
   }
 })
 
+test('027_dashboard_cost_breakdown_and_account_rollup.sql is strictly blue-green additive at 5M rows', () => {
+  const migName = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, migName), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 10, '8 single-action ADD COLUMN + 1 CREATE TABLE + 1 CREATE INDEX')
+  for (const s of stmts) {
+    assert.doesNotMatch(s, /^\s*(UPDATE|INSERT|DELETE|DROP|DO)\b/i, `disallowed DML/DDL: ${s}`)
+    assert.doesNotMatch(s, /^ALTER TABLE\s+IF EXISTS\b/i, `table IF EXISTS disallowed: ${s}`)
+  }
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name: migName, sql }],
+    tableExists: (t) => t !== 'usage_dashboard_hourly_accounts',
+    rowCount: () => 5_000_000,
+    indexMaxRows: 100_000,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
 // bg-deploy.sh 的调用方式：脚本经 stdin 交给 node，迁移文件名作参数
 function runCli(root, names, env = {}) {
   const baseEnv = { ...process.env }
@@ -365,6 +385,26 @@ test('CLI inspects live PostgreSQL 18 pg-migrations and enforces additive, row-l
       })
       assert.equal(newTblRes.status, 0, newTblRes.stdout + newTblRes.stderr)
       assert.equal(JSON.parse(newTblRes.stdout).additive, true)
+
+      // Shipped 027 migration must exit 0 via live CLI even with existing large hourly/daily tables and maxRows=0
+      const mig026Name = '027_dashboard_cost_breakdown_and_account_rollup.sql'
+      const mig026Client = new pg.Client({ connectionString: schemaUrl })
+      await mig026Client.connect()
+      try {
+        await mig026Client.query('CREATE TABLE usage_dashboard_hourly (bucket_start TIMESTAMPTZ PRIMARY KEY)')
+        await mig026Client.query('CREATE TABLE usage_dashboard_daily (bucket_date DATE PRIMARY KEY)')
+      } finally {
+        await mig026Client.end()
+      }
+      const mig026Res = runCli(ROOT, [mig026Name], {
+        VM2API_DB_DRIVER: 'postgres',
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '0',
+      })
+      assert.equal(mig026Res.status, 0, mig026Res.stdout + mig026Res.stderr)
+      const mig026Out = JSON.parse(mig026Res.stdout)
+      assert.equal(mig026Out.additive, true)
+      assert.deepEqual(mig026Out.reasons, [])
 
       // Invalid BG_MIGRATION_INDEX_MAX_ROWS fails closed with exit 1
       for (const bad of ['-2', '-1', 'abc', '1.5', '   ']) {
@@ -558,5 +598,224 @@ test('bg-deploy.sh restarts the old leader when it stopped its jobs but did not 
       assert.doesNotMatch(calls, /docker restart/, log)
       assert.match(log, /FAILED: blue did not react to SIGUSR1; removing green, blue keeps serving/)
     }
+  }
+})
+
+test('030_cluster_node_creator.sql adds three nullable creator columns and is blue-green additive (no CHECK)', () => {
+  const name = '030_cluster_node_creator.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 3, 'expected one ADD COLUMN per creator column')
+  assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/i)
+  for (const col of ['created_by_user_id', 'created_by_username', 'created_by_source']) {
+    assert.match(sql, new RegExp(`ADD COLUMN IF NOT EXISTS ${col} TEXT;`), `missing nullable column ${col}`)
+  }
+  // The guard classifies ADD COLUMN ... CHECK as non-additive (bg-deploy.sh would need --restart).
+  assert.doesNotMatch(stmts.join('\n'), /\bCHECK\b/i)
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name, sql }],
+    tableExists: () => true,
+    rowCount: () => 5_000_000,
+    indexMaxRows: 0,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
+test('028_panel_sessions.sql is strictly blue-green additive at 5M rows with no DML', () => {
+  const name = '028_panel_sessions.sql'
+  const sql = fs.readFileSync(path.join(PG_MIG_DIR, name), 'utf8')
+  const stmts = splitStatements(sql)
+  assert.equal(stmts.length, 3, 'expected CREATE TABLE + 2 CREATE INDEX statements')
+  assert.doesNotMatch(sql, /\b(?:UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/i)
+  for (const col of [
+    'token_hash',
+    'username',
+    'role',
+    'user_id',
+    'buyer_json',
+    'expires_at',
+    'created_at',
+    'updated_at',
+  ]) {
+    assert.match(sql, new RegExp(`\\b${col}\\b`), `missing column ${col}`)
+  }
+  const verdict = checkAdditive({
+    engine: 'postgres',
+    files: [{ name, sql }],
+    tableExists: (t) => t !== 'panel_sessions',
+    rowCount: () => 5_000_000,
+    indexMaxRows: 0,
+  })
+  assert.equal(verdict.additive, true, JSON.stringify(verdict.reasons))
+  assert.deepEqual(verdict.reasons, [])
+})
+
+test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and applies 025 -> 028 cleanly', {
+  skip: !PG_URL,
+}, async (t) => {
+  const { applyPgMigrations } = await import('../../src/lib/db/pg/migrations-runner.mjs')
+  await withPgTestSchema(
+    async (schemaUrl) => {
+      const cli = runCli(ROOT, ['028_panel_sessions.sql'], {
+        DATABASE_URL: schemaUrl,
+        BG_MIGRATION_INDEX_MAX_ROWS: '0',
+      })
+      assert.equal(cli.status, 0, `stdout=${cli.stdout}\nstderr=${cli.stderr}`)
+
+      // Copy shipped migrations excluding 027_* to prove gap tolerance, then apply cleanly.
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mig-gap-'))
+      t.after(() => fs.rmSync(migDir, { recursive: true, force: true }))
+      for (const f of fs.readdirSync(PG_MIG_DIR)) {
+        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('027_')) {
+          fs.copyFileSync(path.join(PG_MIG_DIR, f), path.join(migDir, f))
+        }
+      }
+
+      const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+      try {
+        await applyPgMigrations(pool, { migrationsDir: migDir })
+        // Idempotent second run with same gap.
+        await applyPgMigrations(pool, { migrationsDir: migDir })
+
+        const versions = (
+          await pool.query(
+            "SELECT version FROM schema_migrations WHERE version IN ('025', '026', '027', '028') ORDER BY version",
+          )
+        ).rows.map((r) => r.version)
+        assert.deepEqual(versions, ['025', '026', '028'])
+
+        const cols = (
+          await pool.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = 'panel_sessions'
+             ORDER BY ordinal_position`,
+          )
+        ).rows.map((r) => r.column_name)
+        assert.deepEqual(cols, [
+          'token_hash',
+          'username',
+          'role',
+          'user_id',
+          'buyer_json',
+          'expires_at',
+          'created_at',
+          'updated_at',
+        ])
+
+        const idxs = (
+          await pool.query(
+            `SELECT indexname FROM pg_indexes
+             WHERE schemaname = current_schema() AND tablename = 'panel_sessions'
+             ORDER BY indexname`,
+          )
+        ).rows.map((r) => r.indexname)
+        assert.ok(idxs.includes('idx_panel_sessions_username'), JSON.stringify(idxs))
+        assert.ok(idxs.includes('idx_panel_sessions_expires_at'), JSON.stringify(idxs))
+      } finally {
+        await pool.end()
+      }
+    },
+    { baseUrl: PG_URL },
+  )
+})
+
+test('listPgMigrationFiles fails closed before pool.connect on duplicate prefixes, and applyPgMigrations destroys failed probe clients and skips unacquired unlock', async () => {
+  const { PG_MIGRATIONS_DIR, applyPgMigrations, listPgMigrationFiles } = await import(
+    '../../src/lib/db/pg/migrations-runner.mjs'
+  )
+  assert.ok(listPgMigrationFiles(PG_MIGRATIONS_DIR).length >= 28)
+
+  // 1. Duplicate numeric prefix fails closed before checking out any client from pool.
+  const dupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-dup-mig-'))
+  try {
+    fs.writeFileSync(path.join(dupDir, '026_alpha.sql'), 'SELECT 1;\n')
+    fs.writeFileSync(path.join(dupDir, '026_beta_notx.sql'), 'SELECT 1;\n')
+    let connectCalls = 0
+    const shouldNotConnectPool = {
+      async connect() {
+        connectCalls += 1
+        throw new Error('pool.connect must not run when migration prefixes collide')
+      },
+    }
+    await assert.rejects(
+      () => applyPgMigrations(shouldNotConnectPool, { migrationsDir: dupDir }),
+      /duplicate pg migration version prefix "026".*026_alpha\.sql vs 026_beta_notx\.sql/,
+    )
+    assert.equal(connectCalls, 0)
+  } finally {
+    fs.rmSync(dupDir, { recursive: true, force: true })
+  }
+
+  // 2. Transient 57P03 probe error after pool.connect() destroys the checked-out client (`release(true)`),
+  //    and failed advisory lock acquisition never emits `pg_advisory_unlock`.
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-empty-mig-'))
+  try {
+    const released = []
+    let connectCount = 0
+    const mockPool = {
+      async connect() {
+        connectCount += 1
+        const id = connectCount
+        if (id <= 2) {
+          return {
+            async query() {
+              const err = new Error('the database system is starting up')
+              err.code = '57P03'
+              throw err
+            },
+            release(destroy) {
+              released.push({ id, destroy })
+            },
+          }
+        }
+        return {
+          async query(sql) {
+            if (String(sql).includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] }
+            return { rows: [] }
+          },
+          release(destroy) {
+            released.push({ id, destroy })
+          },
+        }
+      },
+    }
+    assert.deepEqual(await applyPgMigrations(mockPool, { migrationsDir: emptyDir, maxAttempts: 4, baseDelayMs: 1 }), [])
+    assert.deepEqual(released, [
+      { id: 1, destroy: true },
+      { id: 2, destroy: true },
+      { id: 3, destroy: undefined },
+    ])
+
+    const lockFailQueries = []
+    let lockFailReleased = false
+    const lockFailPool = {
+      async connect() {
+        return {
+          async query(sql) {
+            const text = String(sql)
+            lockFailQueries.push(text)
+            if (text === 'SELECT 1') return { rows: [{ '?column?': 1 }] }
+            if (text.includes('pg_try_advisory_lock')) throw new Error('advisory lock query failed')
+            return { rows: [] }
+          },
+          release() {
+            lockFailReleased = true
+          },
+        }
+      },
+    }
+    await assert.rejects(
+      () => applyPgMigrations(lockFailPool, { migrationsDir: emptyDir, maxAttempts: 1, baseDelayMs: 1 }),
+      /advisory lock query failed/,
+    )
+    assert.equal(lockFailReleased, true)
+    assert.equal(
+      lockFailQueries.some((q) => q.includes('pg_advisory_unlock')),
+      false,
+    )
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true })
   }
 })

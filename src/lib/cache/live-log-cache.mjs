@@ -237,6 +237,7 @@ function formatInflightEntry(raw, now) {
   }
   delete out._sessionKey
   delete out._redisSampled
+  delete out._stateConcFlushed
   return out
 }
 
@@ -262,6 +263,7 @@ export class LiveLogCache {
   constructor(
     cacheClient = null,
     {
+      stateClient = null,
       reqTtlMs = DEFAULT_REQ_TTL_MS,
       recentTtlMs = DEFAULT_RECENT_TTL_MS,
       recentMaxEntries = DEFAULT_RECENT_MAX_ENTRIES,
@@ -278,6 +280,7 @@ export class LiveLogCache {
     } = {},
   ) {
     this.cache = cacheClient
+    this.stateCache = stateClient || cacheClient
     this.reqTtlMs = Math.max(5_000, Number(reqTtlMs) || DEFAULT_REQ_TTL_MS)
     this.recentTtlMs = Math.max(1_000, Number(recentTtlMs) || DEFAULT_RECENT_TTL_MS)
     this.recentMaxEntries = Math.max(10, Number(recentMaxEntries) || DEFAULT_RECENT_MAX_ENTRIES)
@@ -449,8 +452,16 @@ export class LiveLogCache {
     }
   }
 
+  _isSplitRedis() {
+    return Boolean(this.stateCache && this.cache && this.stateCache !== this.cache)
+  }
+
+  _hasAnyRedis() {
+    return Boolean(this.cache?.hasRedis || this.stateCache?.hasRedis)
+  }
+
   _scheduleMicroBatchFlush() {
-    if (!this.cache?.hasRedis || this._pendingOps.size === 0) return
+    if (!this._hasAnyRedis() || this._pendingOps.size === 0) return
     if (this._pendingOps.size >= this.batchSize) {
       this._clearFlushTimer()
       this._dispatchPendingBatch()
@@ -471,7 +482,7 @@ export class LiveLogCache {
     this._pendingOps.clear()
     this._clearFlushTimer()
 
-    if (!this.cache?.hasRedis) return null
+    if (!this._hasAnyRedis()) return null
 
     const flushPromise = this._executePipelineBatch(ops).finally(() => {
       this._activeFlushPromises.delete(flushPromise)
@@ -480,8 +491,261 @@ export class LiveLogCache {
     return flushPromise
   }
 
+  async _execStateSessionOps(startEntries, decrSessionKeys) {
+    if (!this.stateCache?.hasRedis || (!startEntries.length && !decrSessionKeys.length)) return 0
+    const stateRedis = this.stateCache.redis
+    const deferredDecrs = []
+    let queued = 0
+    for (const item of startEntries) {
+      item.entry._stateConcFlushed = true
+    }
+    try {
+      const pipe = stateRedis.pipeline()
+      const pipeSupportsEvalSha = typeof pipe.evalsha === 'function'
+      const pipeSupportsEval = typeof pipe.eval === 'function'
+      const evalShaOps = []
+
+      for (const item of startEntries) {
+        const concKey = this.stateCache.redisKey(`${SESS_CONC_PREFIX}${item.sessionKey}`)
+        pipe.incr(concKey)
+        pipe.expire(concKey, this.sessionConcTtlSec)
+        queued += 2
+      }
+      for (const sessionKey of decrSessionKeys) {
+        const concLogical = `${SESS_CONC_PREFIX}${sessionKey}`
+        const concKey = this.stateCache.redisKey(concLogical)
+        if (pipeSupportsEvalSha) {
+          pipe.evalsha(DECR_SESSION_CONC_SHA, 1, concKey)
+          evalShaOps.push({ cmdIndex: queued, logicalKey: concLogical })
+          queued += 1
+        } else if (pipeSupportsEval) {
+          pipe.eval(DECR_SESSION_CONC_LUA, 1, concKey)
+          queued += 1
+        } else {
+          deferredDecrs.push(concLogical)
+        }
+      }
+
+      if (queued > 0) {
+        const results = await pipe.exec()
+        if (evalShaOps.length > 0 && Array.isArray(results)) {
+          for (const item of evalShaOps) {
+            const [err] = results[item.cmdIndex] || []
+            if (err && /NOSCRIPT/i.test(String(err?.message || err))) {
+              await this.stateCache.evalLua(DECR_SESSION_CONC_LUA, [item.logicalKey], [])
+            }
+          }
+        }
+      }
+      for (const logicalKey of deferredDecrs) {
+        await this.stateCache.evalLua(DECR_SESSION_CONC_LUA, [logicalKey], [])
+      }
+      return queued + deferredDecrs.length
+    } catch {
+      for (const item of startEntries) {
+        const liveEntry = this._localInflight.get(item.id)
+        if (liveEntry === item.entry) liveEntry._stateConcFlushed = false
+      }
+      if (typeof this.stateCache._recordRedisFailure === 'function') this.stateCache._recordRedisFailure()
+      else this.stateCache.l2Errors += 1
+      return 0
+    }
+  }
+
+  async _executeSplitPipelineBatch(ops) {
+    const now = Date.now()
+    const stateStartEntries = []
+    const stateDecrImmediate = []
+
+    for (const op of ops) {
+      if (op.kind === 'start') {
+        const current = this._localInflight.get(op.id)
+        if (!current || this._finishedGuard.has(op.id)) continue
+        if (op.sessionKey) {
+          stateStartEntries.push({ id: op.id, sessionKey: op.sessionKey, entry: current })
+        }
+      } else if (op.kind === 'finish' && op.sessionKey) {
+        if (op.stateConcFlushed && !op.alreadyFinished) {
+          stateDecrImmediate.push(op.sessionKey)
+        }
+      }
+    }
+
+    const runCache = async () => {
+      if (!this.cache?.hasRedis) return { queued: 0, extraDecrs: [] }
+      const redis = this.cache.redis
+      const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
+      const recentZsetKey = this.cache.redisKey(RECENT_ZSET)
+      const dummySessLogical = `${SESS_CONC_PREFIX}__none__`
+      const dummySessKey = this.cache.redisKey(dummySessLogical)
+
+      let hasInflightWrite = false
+      let recentWritesInBatch = 0
+      const deferredLuaFinishes = []
+      const extraDecrs = []
+
+      try {
+        const pipe = redis.pipeline()
+        const pipeSupportsEvalSha = typeof pipe.evalsha === 'function'
+        const pipeSupportsEval = typeof pipe.eval === 'function'
+        const evalShaOps = []
+        const crossInstanceChecks = []
+        let queuedCommands = 0
+
+        for (const op of ops) {
+          if (op.kind === 'start') {
+            const current = this._localInflight.get(op.id)
+            if (!current || this._finishedGuard.has(op.id) || !op.sampled) continue
+            const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
+            const serialized = JSON.stringify(formatInflightEntry(current, op.startedAt))
+            pipe.set(reqKey, serialized, 'PX', this.reqTtlMs)
+            pipe.zadd(inflightKey, op.startedAt, op.id)
+            hasInflightWrite = true
+            queuedCommands += 2
+          } else if (op.kind === 'phase') {
+            if (this._finishedGuard.has(op.id)) continue
+            const current = this._localInflight.get(op.id)
+            if (!current || current._redisSampled === false) continue
+            const reqKey = this.cache.redisKey(`${REQ_PREFIX}${op.id}`)
+            const payload = JSON.stringify(formatInflightEntry(current, now))
+            pipe.set(reqKey, payload, 'PX', this.reqTtlMs)
+            queuedCommands += 1
+          } else if (op.kind === 'finish_unflushed') {
+            if (op.sampled && op.recentEntry) {
+              const recentReqKey = this.cache.redisKey(`${RECENT_REQ_PREFIX}${op.id}`)
+              pipe.set(recentReqKey, JSON.stringify(op.recentEntry), 'PX', this.recentTtlMs)
+              pipe.zadd(recentZsetKey, op.completedAt, op.id)
+              recentWritesInBatch += 1
+              queuedCommands += 2
+            }
+          } else if (op.kind === 'finish' && op.sampled !== false) {
+            const recentJson = op.recentEntry ? JSON.stringify(op.recentEntry) : ''
+            const keys = [
+              inflightKey,
+              this.cache.redisKey(`${REQ_PREFIX}${op.id}`),
+              dummySessKey,
+              recentZsetKey,
+              this.cache.redisKey(`${RECENT_REQ_PREFIX}${op.id}`),
+            ]
+            // Pass hasSess='0' so redis-cache never creates or mutates live:sess:conc:* keys.
+            const args = [op.id, String(op.completedAt), recentJson, String(this.recentTtlMs), '0']
+            const logicalKeys = [
+              INFLIGHT_ZSET,
+              `${REQ_PREFIX}${op.id}`,
+              dummySessLogical,
+              RECENT_ZSET,
+              `${RECENT_REQ_PREFIX}${op.id}`,
+            ]
+            const needsCrossCheck = Boolean(op.sessionKey && !op.stateConcFlushed && !op.alreadyFinished)
+            if (recentJson) recentWritesInBatch += 1
+            if (pipeSupportsEvalSha) {
+              pipe.evalsha(FINISH_REQUEST_SHA, 5, ...keys, ...args)
+              evalShaOps.push({
+                cmdIndex: queuedCommands,
+                script: FINISH_REQUEST_LUA,
+                logicalKeys,
+                args,
+                crossSessionKey: needsCrossCheck ? op.sessionKey : null,
+              })
+              if (needsCrossCheck) crossInstanceChecks.push({ cmdIndex: queuedCommands, sessionKey: op.sessionKey })
+              queuedCommands += 1
+            } else if (pipeSupportsEval) {
+              pipe.eval(FINISH_REQUEST_LUA, 5, ...keys, ...args)
+              if (needsCrossCheck) crossInstanceChecks.push({ cmdIndex: queuedCommands, sessionKey: op.sessionKey })
+              queuedCommands += 1
+            } else {
+              deferredLuaFinishes.push({
+                logicalKeys,
+                args,
+                crossSessionKey: needsCrossCheck ? op.sessionKey : null,
+              })
+            }
+          }
+        }
+
+        if (hasInflightWrite) {
+          pipe.pexpire(inflightKey, this.reqTtlMs * 2)
+          queuedCommands += 1
+        }
+
+        if (recentWritesInBatch > 0) {
+          this._recentWritesSinceTrim += recentWritesInBatch
+          const trimDue =
+            this._lastRecentTrimAt === 0 ||
+            now - this._lastRecentTrimAt >= this.recentTrimIntervalMs ||
+            this._recentWritesSinceTrim >= this.recentMaxEntries
+          if (trimDue) {
+            this._lastRecentTrimAt = now
+            this._recentWritesSinceTrim = 0
+            pipe.zremrangebyscore(recentZsetKey, '-inf', now - this.recentTtlMs)
+            pipe.zremrangebyrank(recentZsetKey, 0, -(this.recentMaxEntries + 1))
+            pipe.pexpire(recentZsetKey, this.recentTtlMs * 2)
+            this._stats.periodicTrims += 1
+            queuedCommands += 3
+          }
+        }
+
+        const retriedIndices = new Set()
+        if (queuedCommands > 0) {
+          const results = await pipe.exec()
+          if (evalShaOps.length > 0 && Array.isArray(results)) {
+            for (const item of evalShaOps) {
+              const [err] = results[item.cmdIndex] || []
+              if (err && /NOSCRIPT/i.test(String(err?.message || err))) {
+                retriedIndices.add(item.cmdIndex)
+                const removed = await this.cache.evalLua(item.script, item.logicalKeys, item.args)
+                if (item.crossSessionKey && Number(removed) === 1) {
+                  extraDecrs.push(item.crossSessionKey)
+                }
+              }
+            }
+          }
+          if (crossInstanceChecks.length > 0 && Array.isArray(results)) {
+            for (const chk of crossInstanceChecks) {
+              if (retriedIndices.has(chk.cmdIndex)) continue
+              const [err, removed] = results[chk.cmdIndex] || []
+              if (!err && Number(removed) === 1) {
+                extraDecrs.push(chk.sessionKey)
+              }
+            }
+          }
+        }
+
+        for (const item of deferredLuaFinishes) {
+          const removed = await this.cache.evalLua(FINISH_REQUEST_LUA, item.logicalKeys, item.args)
+          if (item.crossSessionKey && Number(removed) === 1) {
+            extraDecrs.push(item.crossSessionKey)
+          }
+        }
+        return { queued: queuedCommands + deferredLuaFinishes.length, extraDecrs }
+      } catch {
+        if (typeof this.cache._recordRedisFailure === 'function') this.cache._recordRedisFailure()
+        else this.cache.l2Errors += 1
+        return { queued: 0, extraDecrs: [] }
+      }
+    }
+
+    const [cacheRes, stateQueued] = await Promise.all([
+      runCache(),
+      this._execStateSessionOps(stateStartEntries, stateDecrImmediate),
+    ])
+    let extraQueued = 0
+    if (cacheRes.extraDecrs.length > 0 && this.stateCache?.hasRedis) {
+      extraQueued = await this._execStateSessionOps([], cacheRes.extraDecrs)
+    }
+    if (cacheRes.queued > 0 || stateQueued > 0 || extraQueued > 0) {
+      this._stats.batchesFlushed += 1
+      this._stats.pipelinedOps += ops.length
+    }
+  }
+
   async _executePipelineBatch(ops) {
-    if (!ops.length || !this.cache?.hasRedis) return
+    if (!ops.length || !this._hasAnyRedis()) return
+    if (this._isSplitRedis()) {
+      await this._executeSplitPipelineBatch(ops)
+      return
+    }
+    if (!this.cache?.hasRedis) return
     const now = Date.now()
     const redis = this.cache.redis
     const inflightKey = this.cache.redisKey(INFLIGHT_ZSET)
@@ -705,6 +969,7 @@ export class LiveLogCache {
       _live: live,
       _sessionKey: sessionKey,
       _redisSampled: sampled,
+      _stateConcFlushed: false,
     }
 
     // Track locally (used for coalescing + Fail-Open fallback)
@@ -721,7 +986,7 @@ export class LiveLogCache {
     }
     this._pruneLocalInflight(this.reqTtlMs, now)
 
-    if (this.cache?.hasRedis && (sampled || sessionKey)) {
+    if ((this.cache?.hasRedis && sampled) || (this.stateCache?.hasRedis && sessionKey)) {
       this._pendingOps.set(id, {
         kind: 'start',
         id,
@@ -787,6 +1052,7 @@ export class LiveLogCache {
       _live: nextLive,
       _sessionKey: existing._sessionKey,
       _redisSampled: existing._redisSampled,
+      _stateConcFlushed: existing._stateConcFlushed,
     }
     this._localInflight.set(id, next)
 
@@ -846,13 +1112,13 @@ export class LiveLogCache {
       this._storeLocalRecent(id, recentEntry, completedAt)
     }
 
-    if (this.cache?.hasRedis) {
+    if (this._hasAnyRedis()) {
       const completedAt = recentEntry?.completed_at || now
       const prevPending = this._pendingOps.get(id)
       if (prevPending?.kind === 'start') {
         // Start was not flushed to Redis yet: collapse start+finish to eliminate
         // live:inflight and sess:conc INCR/DECR round-trips completely.
-        if (prevPending.sampled && recentEntry) {
+        if (prevPending.sampled && recentEntry && this.cache?.hasRedis) {
           this._pendingOps.set(id, {
             kind: 'finish_unflushed',
             id,
@@ -868,13 +1134,18 @@ export class LiveLogCache {
       } else if (sampled === false && alreadyFinished) {
         // Idempotent guard for duplicate finish on unsampled high-concurrency request.
       } else {
+        const inheritedStateConc = prevPending?.kind === 'finish' && prevPending.stateConcFlushed === true
+        const effectiveAlreadyFinished = prevPending?.kind === 'finish' ? prevPending.alreadyFinished : alreadyFinished
+        const effectiveSessionKey = sessionKey || (prevPending?.kind === 'finish' ? prevPending.sessionKey : null)
         this._pendingOps.set(id, {
           kind: 'finish',
           id,
           completedAt,
           recentEntry: sampled ? recentEntry : null,
-          sessionKey,
+          sessionKey: effectiveSessionKey,
           sampled,
+          stateConcFlushed: Boolean(prev?._stateConcFlushed || inheritedStateConc),
+          alreadyFinished: effectiveAlreadyFinished,
         })
         this._scheduleMicroBatchFlush()
       }
@@ -1162,14 +1433,14 @@ export class LiveLogCache {
     const unique = [...new Set(sessionKeys.filter((k) => k != null && k !== '').map(String))]
     if (!unique.length) return out
 
-    if (this.cache?.hasRedis && this._pendingOps.size > 0) {
+    if (this.stateCache?.hasRedis && this._pendingOps.size > 0) {
       await this.flushPending()
     }
 
-    if (this.cache?.hasRedis) {
+    if (this.stateCache?.hasRedis) {
       try {
-        const rKeys = unique.map((k) => this.cache.redisKey(`${SESS_CONC_PREFIX}${k}`))
-        const vals = await this.cache.redis.mget(...rKeys)
+        const rKeys = unique.map((k) => this.stateCache.redisKey(`${SESS_CONC_PREFIX}${k}`))
+        const vals = await this.stateCache.redis.mget(...rKeys)
         if (Array.isArray(vals)) {
           for (let i = 0; i < unique.length; i += 1) {
             const n = Number.parseInt(String(vals[i] ?? '0'), 10)
@@ -1178,7 +1449,7 @@ export class LiveLogCache {
           return out
         }
       } catch {
-        this.cache.l2Errors += 1
+        this.stateCache.l2Errors += 1
       }
     }
 

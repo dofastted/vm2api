@@ -22,7 +22,8 @@ pub const EMBEDDED_CLAUDE_CODE_SPEC_JSON: &str =
     include_str!("../../../../src/config/claude-code-spec.json");
 pub const SPEC_OVERRIDE_ENV: &str = "KIN_CLAUDE_CODE_SPEC_PATH";
 pub const OVERRIDE_SPEC_REL_PATH: &str = "data/claude-code-spec.override.json";
-pub const CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/current-spec.json";
+pub const CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/protocol-spec.json";
+pub const LEGACY_CLOUD_SPEC_REL_PATH: &str = "share/crag/kernels/v2/current-spec.json";
 pub const MAX_SPEC_FILE_BYTES: u64 = 2 << 20; // 2 MiB hard upper bound
 
 /// Hop-by-hop, credential, and gateway-internal headers that must NEVER be accepted
@@ -39,6 +40,7 @@ pub const FORBIDDEN_INBOUND_FORWARD_HEADERS: &[&str] = &[
     "proxy-connection",
     "upgrade",
     "cookie",
+    "x-claude-code-upload-ahead",
     "x-kin-internal-token",
     "x-internal-token",
 ];
@@ -270,6 +272,8 @@ pub struct SpecReloadOutcome {
     pub spec_sha256: String,
     pub source_tier: SpecSourceTier,
     pub fallback_warnings: Vec<String>,
+    #[serde(default)]
+    pub explicit_override_failed: bool,
 }
 
 // --- Raw JSON deserialization types (strictly validated during load) ---
@@ -868,13 +872,17 @@ impl SpecTierConfig {
         )
     }
 
-    fn resolve_tier2(&self) -> Option<PathBuf> {
+    fn resolve_tier2_candidates(&self) -> Vec<PathBuf> {
         if let Some(ref p) = self.explicit_cloud_path {
-            return Some(p.clone());
+            return vec![p.clone()];
         }
-        self.project_root
-            .as_ref()
-            .map(|root| root.join(CLOUD_SPEC_REL_PATH))
+        let Some(ref root) = self.project_root else {
+            return Vec::new();
+        };
+        vec![
+            root.join(CLOUD_SPEC_REL_PATH),
+            root.join(LEGACY_CLOUD_SPEC_REL_PATH),
+        ]
     }
 }
 
@@ -922,8 +930,9 @@ fn load_three_tier(
         }
     }
 
-    // Tier 2: Cloud CRAG-derived spec (<project_root>/share/crag/kernels/v2/current-spec.json)
-    if let Some(path) = cfg.resolve_tier2() {
+    // Tier 2: Cloud CRAG-derived spec (`share/crag/kernels/v2/protocol-spec.json`,
+    // with backward-compatible fallback to `share/crag/kernels/v2/current-spec.json`).
+    for path in cfg.resolve_tier2_candidates() {
         match ClaudeCodeSpec::load_from_path(&path) {
             Ok(spec) => {
                 return LoadedClaudeCodeSpec {
@@ -938,7 +947,7 @@ fn load_three_tier(
                 tracing::warn!(
                     tier = "cloud_crag",
                     reason = %reason,
-                    "cloud CRAG spec invalid; falling back fail-closed to embedded baseline"
+                    "cloud CRAG spec invalid; falling back fail-closed to next candidate/embedded baseline"
                 );
                 warnings.push(format!(
                     "tier2_cloud_crag: {reason}; falling back to embedded baseline"
@@ -1065,15 +1074,70 @@ impl SpecRegistry {
         self.reload_with_override_path(None)
     }
 
-    /// Re-evaluate the 3-tier priority with an optional one-shot override path
-    /// (falls back fail-closed to Tier 2 / Tier 3 if missing or invalid).
+    /// Re-evaluate the 3-tier priority with an optional one-shot override path.
+    /// When an explicit `override_path` is provided and fails to load/validate,
+    /// preserves the currently active spec fail-closed and marks `explicit_override_failed = true`.
     pub fn reload_with_override_path(&self, override_path: Option<&Path>) -> SpecReloadOutcome {
+        if let Some(explicit_path) = override_path {
+            match ClaudeCodeSpec::load_from_path(explicit_path) {
+                Ok(spec) => {
+                    let loaded = LoadedClaudeCodeSpec {
+                        spec: Arc::new(spec),
+                        source: SpecSourceTier::ManualOverride,
+                        effective_path: Some(explicit_path.to_path_buf()),
+                        fallback_warnings: Vec::new(),
+                    };
+                    let outcome = SpecReloadOutcome {
+                        effective_path: loaded.effective_path.clone(),
+                        spec_revision: loaded.spec.spec_revision.clone(),
+                        claude_version: loaded.spec.claude_version.clone(),
+                        spec_sha256: loaded.spec.sha256.clone(),
+                        source_tier: loaded.source,
+                        fallback_warnings: Vec::new(),
+                        explicit_override_failed: false,
+                    };
+                    *self
+                        .active
+                        .write()
+                        .expect("spec registry active lock poisoned") = Arc::new(loaded);
+                    return outcome;
+                }
+                Err(err) => {
+                    let warning = match err {
+                        SpecFileLoadError::NotFound => {
+                            "tier1_manual_override: explicit override path not found; retaining active spec"
+                                .to_owned()
+                        }
+                        SpecFileLoadError::Invalid(reason) => {
+                            format!(
+                                "tier1_manual_override: {reason}; retaining active spec"
+                            )
+                        }
+                    };
+                    tracing::warn!(
+                        tier = "manual_override",
+                        warning = %warning,
+                        "explicit override spec reload rejected; keeping current active spec"
+                    );
+                    let cur = self.current();
+                    return SpecReloadOutcome {
+                        effective_path: cur.effective_path.clone(),
+                        spec_revision: cur.spec.spec_revision.clone(),
+                        claude_version: cur.spec.claude_version.clone(),
+                        spec_sha256: cur.spec.sha256.clone(),
+                        source_tier: cur.source,
+                        fallback_warnings: vec![warning],
+                        explicit_override_failed: true,
+                    };
+                }
+            }
+        }
         let cfg = self
             .config
             .read()
             .expect("spec registry config lock poisoned")
             .clone();
-        let loaded = load_three_tier(&cfg, override_path, &self.embedded);
+        let loaded = load_three_tier(&cfg, None, &self.embedded);
         let outcome = SpecReloadOutcome {
             effective_path: loaded.effective_path.clone(),
             spec_revision: loaded.spec.spec_revision.clone(),
@@ -1081,6 +1145,7 @@ impl SpecRegistry {
             spec_sha256: loaded.spec.sha256.clone(),
             source_tier: loaded.source,
             fallback_warnings: loaded.fallback_warnings.clone(),
+            explicit_override_failed: false,
         };
         *self
             .active

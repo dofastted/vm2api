@@ -13,15 +13,99 @@ use gateway_platform::OutboundRequest;
 use gateway_platform::gemini_native::GeminiNativePayload;
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
 use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use http_body_util::Full;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use parking_lot::Mutex;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UnixStream;
+
+/// Node SSOT default Gemini host control Unix socket (`src/lib/gemini/host-client.mjs`).
+pub const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
+/// Fallback native worker runtime root when `socket_path.parent()/d` exceeds 96-byte sun_path
+/// (`scripts/gemini-host.py::NATIVE_RUNTIME_ROOT`).
+const NATIVE_RUNTIME_ROOT: &str = "/run/vm2api-gemini-native";
+const HEADER_ACCOUNT_ID: HeaderName = HeaderName::from_static("x-account-id");
+const DIRECT_SCAN_CACHE_TTL: Duration = Duration::from_secs(5);
+const DEFAULT_INFER_TARGET_TTL_MS: u64 = 30_000;
+const MAX_CACHED_TARGETS: usize = 1_024;
+const MAX_DIRECT_SCAN_ENTRIES: usize = 256;
+const MAX_KERNEL_JSON_BYTES: u64 = 512 * 1024;
+const MAX_INFER_TARGET_RESPONSE_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedDirectTarget {
+    socket_path: PathBuf,
+    token: Option<Arc<str>>,
+    message_path: String,
+    account_id: Option<String>,
+    ttl: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDirectTarget {
+    target: ResolvedDirectTarget,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct UdsDispatchPlan {
+    sock_path: PathBuf,
+    endpoint_path: String,
+    token: Option<Arc<str>>,
+    account_id: Option<String>,
+    cache_key: Option<(PathBuf, String)>,
+    from_cache: bool,
+    from_host_daemon: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct KernelJsonAccount {
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    env_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KernelJsonFile {
+    #[serde(default)]
+    internal_token: Option<String>,
+    #[serde(default)]
+    vm_id: Option<String>,
+    #[serde(default)]
+    accounts: Vec<KernelJsonAccount>,
+}
+
+#[derive(Debug)]
+struct KernelJsonMeta {
+    internal_token: Option<Arc<str>>,
+    vm_id: Option<String>,
+    account_ids: Vec<String>,
+    is_pool_mode: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct InferTargetResponse {
+    #[serde(default)]
+    direct: bool,
+    #[serde(default)]
+    socket_path: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    message_path: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+}
 
 pub struct CragGeminiResponse {
     pub status: StatusCode,
@@ -35,6 +119,9 @@ pub struct CragGeminiClient {
     http_bridge: Arc<ApiDirectClient>,
     connect_timeout: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
+    host_socket_override: Option<PathBuf>,
+    craggemini_socket_override: Option<PathBuf>,
+    direct_target_cache: Mutex<HashMap<(PathBuf, String), CachedDirectTarget>>,
 }
 
 impl CragGeminiClient {
@@ -49,6 +136,9 @@ impl CragGeminiClient {
             http_bridge,
             connect_timeout: Duration::from_secs(10),
             direct_dialer: None,
+            host_socket_override: None,
+            craggemini_socket_override: None,
+            direct_target_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -57,8 +147,26 @@ impl CragGeminiClient {
         self
     }
 
+    pub fn with_host_socket(mut self, host_socket: PathBuf) -> Self {
+        self.host_socket_override = Some(host_socket);
+        self
+    }
+
+    pub fn with_craggemini_socket(mut self, socket_path: PathBuf) -> Self {
+        self.craggemini_socket_override = Some(socket_path);
+        self
+    }
+
     pub fn direct_dialer(&self) -> Option<&Arc<ClusterDirectDialer>> {
         self.direct_dialer.as_ref()
+    }
+
+    pub fn invalidate_target_cache(&self, env_id: Option<&str>) {
+        let mut cache = self.direct_target_cache.lock();
+        match env_id {
+            Some(id) => cache.retain(|(_, key_id), _| key_id != id),
+            None => cache.clear(),
+        }
     }
 
     pub async fn dispatch_gemini(
@@ -98,6 +206,7 @@ impl CragGeminiClient {
                     body_policy: None,
                     model_map: BTreeMap::new(),
                     enabled: true,
+                    ..Default::default()
                 };
                 let path = format!("/v1beta/models/{model}:streamGenerateContent?alt=sse");
                 let resp = self
@@ -131,6 +240,75 @@ impl CragGeminiClient {
                 })?),
             };
 
+        self.dispatch_raw_json(
+            vm,
+            outbound.endpoint_path.as_str(),
+            &model,
+            envelope_bytes,
+            &outbound.headers,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    /// Dispatch Gemini / Antigravity Images (`POST /internal/v1/accounts/<id>/images/{generations,edits}`)
+    /// matching `CragGemini` & `src/lib/gemini/handle-images.mjs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_images(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        kind: &str,
+        payload: &serde_json::Value,
+        headers: &HeaderMap,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse, GatewayError> {
+        let op = if kind == "edits" {
+            "edits"
+        } else {
+            "generations"
+        };
+        let acct = vm
+            .and_then(|v| v.account_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let endpoint_path = match acct {
+            Some(id) => format!("/internal/v1/accounts/{id}/images/{op}"),
+            None => format!("/internal/v1/images/{op}"),
+        };
+        let model = payload
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gemini-3.1-flash-image");
+        let body_bytes = Bytes::from(serde_json::to_vec(payload).map_err(|e| {
+            GatewayError::Upstream(format!("serialize gemini images payload: {e}"))
+        })?);
+        self.dispatch_raw_json(
+            vm,
+            &endpoint_path,
+            model,
+            body_bytes,
+            headers,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_raw_json(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        endpoint_path: &str,
+        model: &str,
+        envelope_bytes: Bytes,
+        extra_headers: &HeaderMap,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse, GatewayError> {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
             .and_then(|p| self.fleet_store.read_token_cached(p).ok())
@@ -152,7 +330,7 @@ impl CragGeminiClient {
             });
 
         if let Some(base_url) = http_env_url {
-            let mut hdrs = outbound.headers.clone();
+            let mut hdrs = extra_headers.clone();
             if let Some(tok) = internal_token.as_deref() {
                 if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
                     hdrs.insert(HEADER_KIN_INTERNAL_TOKEN, hv.clone());
@@ -174,13 +352,14 @@ impl CragGeminiClient {
                 body_policy: None,
                 model_map: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             };
             let resp = self
                 .http_bridge
                 .dispatch_typed_http(
                     &ep,
-                    outbound.endpoint_path.as_str(),
-                    model,
+                    endpoint_path,
+                    model.to_owned(),
                     envelope_bytes,
                     hdrs,
                     UpstreamTlsMode::Default,
@@ -195,39 +374,125 @@ impl CragGeminiClient {
             });
         }
 
-        // 3. Default UDS dispatch to `CRAGGemini` socket.
-        let sock_path = vm
-            .and_then(|v| v.kernel_socket.clone())
-            .or_else(|| {
-                std::env::var("KIN_CRAGGEMINI_SOCKET")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| {
-                self.project_root
-                    .join("data")
-                    .join("run")
-                    .join("craggemini.sock")
-            });
+        // 3. Default UDS dispatch to `CRAGGemini` socket (resolving explicit overrides,
+        //    Node SSOT `KIN_GEMINI_HOST_SOCKET` / `/run/vm2api-gemini/d/<slot>/kernel.sock`
+        //    + `POST /infer-target`, and legacy `data/run/craggemini.sock` fallback).
+        let mut plan = self
+            .resolve_uds_dispatch_plan(vm, endpoint_path, model, extra_headers, false)
+            .await;
 
-        let (mut sender, via_direct_gate) = self.dial_gemini_http1_sender(vm, &sock_path).await?;
+        let first_attempt = self
+            .send_uds_request(
+                vm,
+                &plan,
+                internal_token.as_deref(),
+                &envelope_bytes,
+                extra_headers,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await;
+
+        // If a cached host-daemon target failed pre-connect (worker restarted/rotated dir) or
+        // rejected auth with 401 (rotated `internal_token`), invalidate cache and re-resolve once.
+        let should_retry_fresh = plan.from_cache
+            && match &first_attempt {
+                Err((_, pre_connect_failed)) if *pre_connect_failed => true,
+                Ok(resp) if resp.status == StatusCode::UNAUTHORIZED => true,
+                _ => false,
+            };
+
+        if should_retry_fresh {
+            if let Some((ref root, ref eid)) = plan.cache_key {
+                self.direct_target_cache
+                    .lock()
+                    .remove(&(root.clone(), eid.clone()));
+            }
+            let refreshed = self
+                .resolve_uds_dispatch_plan(vm, endpoint_path, model, extra_headers, true)
+                .await;
+            let target_changed = refreshed.sock_path != plan.sock_path
+                || refreshed.token.as_deref() != plan.token.as_deref()
+                || refreshed.endpoint_path != plan.endpoint_path;
+            if target_changed {
+                plan = refreshed;
+                return self
+                    .send_uds_request(
+                        vm,
+                        &plan,
+                        internal_token.as_deref(),
+                        &envelope_bytes,
+                        extra_headers,
+                        first_byte_timeout,
+                        stream_idle_timeout,
+                    )
+                    .await
+                    .map_err(|(err, _)| err);
+            }
+        }
+
+        first_attempt.map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_uds_request(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        plan: &UdsDispatchPlan,
+        fallback_token: Option<&str>,
+        envelope_bytes: &Bytes,
+        extra_headers: &HeaderMap,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse, (GatewayError, bool)> {
+        let (mut sender, _via_direct_gate) = self
+            .dial_gemini_http1_sender(vm, &plan.sock_path)
+            .await
+            .map_err(|e| (e, true))?;
+
+        // For host-managed CRAGGemini daemons (`d/<slot>/kernel.json` or `/infer-target`), each
+        // worker has its own per-process `internal_token`, which must take precedence over any
+        // global fallback token.
+        let effective_token = if plan.from_host_daemon {
+            plan.token.as_deref().or(fallback_token)
+        } else {
+            fallback_token.or(plan.token.as_deref())
+        };
 
         let mut req_builder = Request::builder()
             .method(Method::POST)
-            .uri(outbound.endpoint_path.as_str())
+            .uri(plan.endpoint_path.as_str())
             .header(HOST, "localhost")
             .header(CONTENT_TYPE, "application/json")
-            .header(CONTENT_LENGTH, envelope_bytes.len().to_string());
-        if via_direct_gate {
-            req_builder = req_builder.header(CONNECTION, "close");
-        }
+            .header(CONTENT_LENGTH, envelope_bytes.len().to_string())
+            .header(CONNECTION, "close");
 
-        for (k, v) in &outbound.headers {
+        let is_images_route = plan.endpoint_path.contains("/images/");
+        let mut saw_account_id_hdr = false;
+        for (k, v) in extra_headers {
+            if k == HOST
+                || k == CONTENT_TYPE
+                || k == CONTENT_LENGTH
+                || k == CONNECTION
+                || k == HEADER_KIN_INTERNAL_TOKEN
+                || k == HEADER_INTERNAL_TOKEN
+            {
+                continue;
+            }
+            if k == HEADER_ACCOUNT_ID {
+                saw_account_id_hdr = true;
+            }
             req_builder = req_builder.header(k, v);
         }
-        if let Some(tok) = internal_token.as_deref() {
-            if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
+        if is_images_route && !saw_account_id_hdr {
+            if let Some(acct_id) = plan.account_id.as_deref() {
+                if let Ok(hv) = HeaderValue::from_str(acct_id) {
+                    req_builder = req_builder.header(HEADER_ACCOUNT_ID, hv);
+                }
+            }
+        }
+        if let Some(tok) = effective_token.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(tok) {
                 req_builder = req_builder
                     .header(HEADER_KIN_INTERNAL_TOKEN, hv.clone())
                     .header(HEADER_INTERNAL_TOKEN, hv);
@@ -235,34 +500,48 @@ impl CragGeminiClient {
         }
 
         let http_req = req_builder
-            .body(Full::new(envelope_bytes))
-            .map_err(|e| GatewayError::Upstream(format!("build craggemini UDS request: {e}")))?;
+            .body(Full::new(envelope_bytes.clone()))
+            .map_err(|e| {
+                (
+                    GatewayError::Upstream(format!("build craggemini UDS request: {e}")),
+                    false,
+                )
+            })?;
 
         let send_fut = sender.send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| {
-                GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Connect,
-                    format!("craggemini UDS send failed: {e}"),
-                ))
+                (
+                    GatewayError::from(UpstreamStreamError::new(
+                        UpstreamTransportKind::Connect,
+                        format!("craggemini UDS send failed: {e}"),
+                    )),
+                    false,
+                )
             })?
         } else {
             match tokio::time::timeout(first_byte_timeout, send_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    return Err(GatewayError::from(UpstreamStreamError::new(
-                        UpstreamTransportKind::Connect,
-                        format!("craggemini UDS send failed: {e}"),
-                    )));
+                    return Err((
+                        GatewayError::from(UpstreamStreamError::new(
+                            UpstreamTransportKind::Connect,
+                            format!("craggemini UDS send failed: {e}"),
+                        )),
+                        false,
+                    ));
                 }
                 Err(_) => {
-                    return Err(GatewayError::from(UpstreamStreamError::new(
-                        UpstreamTransportKind::Timeout,
-                        format!(
-                            "craggemini UDS first-byte timeout after {}ms",
-                            first_byte_timeout.as_millis()
-                        ),
-                    )));
+                    return Err((
+                        GatewayError::from(UpstreamStreamError::new(
+                            UpstreamTransportKind::Timeout,
+                            format!(
+                                "craggemini UDS first-byte timeout after {}ms",
+                                first_byte_timeout.as_millis()
+                            ),
+                        )),
+                        false,
+                    ));
                 }
             }
         };
@@ -277,6 +556,306 @@ impl CragGeminiClient {
                 finished: false,
             },
         })
+    }
+
+    async fn resolve_uds_dispatch_plan(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        endpoint_path: &str,
+        model: &str,
+        extra_headers: &HeaderMap,
+        bypass_cache: bool,
+    ) -> UdsDispatchPlan {
+        let host_socket_env = std::env::var("KIN_GEMINI_HOST_SOCKET").ok();
+        let craggemini_socket_env = std::env::var("KIN_CRAGGEMINI_SOCKET").ok();
+        self.resolve_uds_dispatch_plan_with_env(
+            vm,
+            endpoint_path,
+            model,
+            extra_headers,
+            bypass_cache,
+            host_socket_env.as_deref(),
+            craggemini_socket_env.as_deref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_uds_dispatch_plan_with_env(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        endpoint_path: &str,
+        model: &str,
+        extra_headers: &HeaderMap,
+        bypass_cache: bool,
+        host_socket_env: Option<&str>,
+        craggemini_socket_env: Option<&str>,
+    ) -> UdsDispatchPlan {
+        // 1. Explicit local `vm.kernel_socket` if it actually exists on disk.
+        //    Synthesized non-existent `vms/<id>/run/kernel.sock` paths from `runtime_view`
+        //    are skipped so host-managed Gemini daemons still resolve cleanly.
+        if let Some(sock) = vm.and_then(|v| v.kernel_socket.as_ref()) {
+            if is_existing_uds_socket(sock) {
+                let sibling_token = read_sibling_kernel_json_token(sock);
+                return UdsDispatchPlan {
+                    sock_path: sock.clone(),
+                    endpoint_path: endpoint_path.to_owned(),
+                    token: sibling_token,
+                    account_id: vm.and_then(|v| v.account_id.as_deref().map(str::to_owned)),
+                    cache_key: None,
+                    from_cache: false,
+                    from_host_daemon: false,
+                };
+            }
+        }
+
+        // 2. Explicit `KIN_CRAGGEMINI_SOCKET` override.
+        let explicit_craggemini_sock = self.craggemini_socket_override.clone().or_else(|| {
+            craggemini_socket_env
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+        if let Some(sock) = explicit_craggemini_sock {
+            let sibling_token = read_sibling_kernel_json_token(&sock);
+            return UdsDispatchPlan {
+                sock_path: sock,
+                endpoint_path: endpoint_path.to_owned(),
+                token: sibling_token,
+                account_id: vm.and_then(|v| v.account_id.as_deref().map(str::to_owned)),
+                cache_key: None,
+                from_cache: false,
+                from_host_daemon: false,
+            };
+        }
+
+        let legacy_sock = self
+            .project_root
+            .join("data")
+            .join("run")
+            .join("craggemini.sock");
+        let legacy_exists = is_existing_uds_socket(&legacy_sock);
+
+        // 3. Node SSOT Gemini host socket resolution (`KIN_GEMINI_HOST_SOCKET` or default
+        //    `/run/vm2api-gemini/control.sock`):
+        //    a) Per-slot / sharded daemon discovery under `<host_socket_dir>/d/*/kernel.json`
+        //       + `kernel.sock` (and fallback `/run/vm2api-gemini-native` when unset).
+        //    b) `POST /infer-target` on `<host_socket>` when `vm` supplies `proxy_id` + `proxy_url`
+        //       (covers cold workers or non-root `0711`/`0600` directories).
+        let (host_socket, is_explicit_host) =
+            resolve_gemini_host_socket_path(self.host_socket_override.as_deref(), host_socket_env);
+        let direct_root = direct_runtime_root_for_host_socket(&host_socket);
+        let target_env_id = extract_target_env_id(vm, endpoint_path, extra_headers);
+
+        if let Some(ref root) = direct_root {
+            let cache_id = target_env_id.as_deref().unwrap_or("");
+            if !bypass_cache && !cache_id.is_empty() {
+                let cached = {
+                    let mut cache = self.direct_target_cache.lock();
+                    let key = (root.clone(), cache_id.to_owned());
+                    match cache.get(&key) {
+                        Some(entry)
+                            if Instant::now() < entry.expires_at
+                                && is_existing_uds_socket(&entry.target.socket_path) =>
+                        {
+                            Some(entry.target.clone())
+                        }
+                        Some(_) => {
+                            cache.remove(&key);
+                            None
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(target) = cached {
+                    let adapted_path = adapt_target_endpoint_path(endpoint_path, &target);
+                    return UdsDispatchPlan {
+                        sock_path: target.socket_path,
+                        endpoint_path: adapted_path,
+                        token: target.token,
+                        account_id: target.account_id,
+                        cache_key: Some((root.clone(), cache_id.to_owned())),
+                        from_cache: true,
+                        from_host_daemon: true,
+                    };
+                }
+            }
+
+            let allow_unqualified_scan = target_env_id.is_some() || !legacy_exists;
+            let mut resolved = if allow_unqualified_scan {
+                scan_direct_runtime_root(root, target_env_id.as_deref())
+            } else {
+                None
+            };
+
+            if resolved.is_none() && !is_explicit_host && allow_unqualified_scan {
+                resolved = scan_direct_runtime_root(
+                    Path::new(NATIVE_RUNTIME_ROOT),
+                    target_env_id.as_deref(),
+                );
+            }
+
+            if resolved.is_none() && is_existing_uds_socket(&host_socket) {
+                if let (Some(eid), Some(proxy_id), Some(proxy_url)) = (
+                    target_env_id.as_deref(),
+                    vm.and_then(|v| v.proxy_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    vm.and_then(|v| v.proxy_url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !v_is_http_dataplane(vm, s)),
+                ) {
+                    resolved = self
+                        .request_infer_target_via_host_socket(
+                            &host_socket,
+                            eid,
+                            proxy_id,
+                            proxy_url,
+                            model,
+                        )
+                        .await;
+                }
+            }
+
+            if let Some(target) = resolved {
+                let effective_cache_id = target_env_id
+                    .as_deref()
+                    .or(target.account_id.as_deref())
+                    .map(str::to_owned);
+                let cache_key = effective_cache_id.map(|id| (root.clone(), id));
+                if let Some(ref key) = cache_key {
+                    let mut cache = self.direct_target_cache.lock();
+                    if cache.len() >= MAX_CACHED_TARGETS {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        key.clone(),
+                        CachedDirectTarget {
+                            expires_at: Instant::now() + target.ttl,
+                            target: target.clone(),
+                        },
+                    );
+                }
+                let adapted_path = adapt_target_endpoint_path(endpoint_path, &target);
+                return UdsDispatchPlan {
+                    sock_path: target.socket_path,
+                    endpoint_path: adapted_path,
+                    token: target.token,
+                    account_id: target.account_id,
+                    cache_key,
+                    from_cache: false,
+                    from_host_daemon: true,
+                };
+            }
+        }
+
+        // 4. Legacy `data/run/craggemini.sock` fallback (or remote cluster direct-gate path).
+        if legacy_exists {
+            return UdsDispatchPlan {
+                sock_path: legacy_sock,
+                endpoint_path: endpoint_path.to_owned(),
+                token: None,
+                account_id: vm.and_then(|v| v.account_id.as_deref().map(str::to_owned)),
+                cache_key: None,
+                from_cache: false,
+                from_host_daemon: false,
+            };
+        }
+
+        if self.direct_dialer.is_some() {
+            if let Some(sock) = vm.and_then(|v| v.kernel_socket.clone()) {
+                return UdsDispatchPlan {
+                    sock_path: sock,
+                    endpoint_path: endpoint_path.to_owned(),
+                    token: None,
+                    account_id: vm.and_then(|v| v.account_id.as_deref().map(str::to_owned)),
+                    cache_key: None,
+                    from_cache: false,
+                    from_host_daemon: false,
+                };
+            }
+        }
+
+        if is_existing_uds_socket(&host_socket) {
+            tracing::warn!(
+                env_id = target_env_id.as_deref().unwrap_or("<none>"),
+                host_socket = %host_socket.display(),
+                direct_root = direct_root.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
+                legacy_sock = %legacy_sock.display(),
+                "no live CRAGGemini daemon matched under Gemini host direct root; falling back to legacy socket"
+            );
+        }
+
+        UdsDispatchPlan {
+            sock_path: legacy_sock,
+            endpoint_path: endpoint_path.to_owned(),
+            token: None,
+            account_id: vm.and_then(|v| v.account_id.as_deref().map(str::to_owned)),
+            cache_key: None,
+            from_cache: false,
+            from_host_daemon: false,
+        }
+    }
+
+    async fn request_infer_target_via_host_socket(
+        &self,
+        host_socket: &Path,
+        env_id: &str,
+        proxy_id: &str,
+        proxy_url: &str,
+        model: &str,
+    ) -> Option<ResolvedDirectTarget> {
+        let proxy_sha256 = hex::encode(Sha256::digest(proxy_url.as_bytes()));
+        let payload = serde_json::json!({
+            "id": env_id,
+            "proxy_id": proxy_id,
+            "proxy_url": proxy_url,
+            "proxy_sha256": proxy_sha256,
+            "model": model,
+        });
+        let body_bytes = Bytes::from(serde_json::to_vec(&payload).ok()?);
+        let timeout = self.connect_timeout.min(Duration::from_secs(5));
+
+        let stream = tokio::time::timeout(timeout, UnixStream::connect(host_socket))
+            .await
+            .ok()?
+            .ok()?;
+        let (mut sender, conn) = http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/infer-target")
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, body_bytes.len().to_string())
+            .header(CONNECTION, "close")
+            .body(Full::new(body_bytes))
+            .ok()?;
+
+        let resp = tokio::time::timeout(timeout, sender.send_request(req))
+            .await
+            .ok()?
+            .ok()?;
+        if resp.status() != StatusCode::OK {
+            return None;
+        }
+
+        let collected = tokio::time::timeout(timeout, resp.into_body().collect())
+            .await
+            .ok()?
+            .ok()?
+            .to_bytes();
+        if collected.len() > MAX_INFER_TARGET_RESPONSE_BYTES {
+            return None;
+        }
+        let parsed: InferTargetResponse = serde_json::from_slice(&collected).ok()?;
+        parse_valid_infer_target(parsed)
     }
 
     async fn dial_gemini_http1_sender(
@@ -367,6 +946,287 @@ fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
                 || v.dataplane.eq_ignore_ascii_case("http_mock")
                 || v.dataplane.eq_ignore_ascii_case("acp_http")
         })
+}
+
+/// Resolve the Gemini host control socket matching Node SSOT (`src/lib/gemini/host-client.mjs`):
+/// explicit override -> `KIN_GEMINI_HOST_SOCKET` -> `/run/vm2api-gemini/control.sock`.
+/// Returns `(socket_path, is_explicit)`.
+pub(crate) fn resolve_gemini_host_socket_path(
+    override_path: Option<&Path>,
+    env_val: Option<&str>,
+) -> (PathBuf, bool) {
+    if let Some(p) = override_path.filter(|p| !p.as_os_str().is_empty()) {
+        return (p.to_path_buf(), true);
+    }
+    if let Some(trimmed) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return (PathBuf::from(trimmed), true);
+    }
+    (PathBuf::from(DEFAULT_GEMINI_HOST_SOCKET), false)
+}
+
+/// Derive the per-slot / sharded direct daemon root `<host_socket_dir>/d` matching
+/// `scripts/gemini-host.py::_direct_runtime_root()`.
+pub(crate) fn direct_runtime_root_for_host_socket(host_socket: &Path) -> Option<PathBuf> {
+    host_socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("d"))
+}
+
+fn extract_account_id_from_path(endpoint_path: &str) -> Option<&str> {
+    let rest = endpoint_path.strip_prefix("/internal/v1/accounts/")?;
+    let id = rest.split('/').next()?.trim();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+fn extract_target_env_id(
+    vm: Option<&VmRuntimeRecord>,
+    endpoint_path: &str,
+    extra_headers: &HeaderMap,
+) -> Option<String> {
+    if let Some(id) = extract_account_id_from_path(endpoint_path) {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = vm
+        .and_then(|v| v.account_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = vm
+        .and_then(|v| v.node_key.strip_prefix("gemini_env:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    if let Some(id) = vm
+        .map(|v| v.vm_id.as_str().trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    extra_headers
+        .get(HEADER_ACCOUNT_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_existing_uds_socket(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        meta.file_type().is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn read_kernel_json_meta(kernel_json: &Path) -> Option<KernelJsonMeta> {
+    let meta = std::fs::metadata(kernel_json).ok()?;
+    if !meta.is_file() || meta.len() > MAX_KERNEL_JSON_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(kernel_json).ok()?;
+    let parsed: KernelJsonFile = serde_json::from_str(&raw).ok()?;
+    let internal_token = parsed
+        .internal_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
+    let vm_id = parsed
+        .vm_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_pool_mode = !parsed.accounts.is_empty();
+    let mut account_ids = Vec::with_capacity(parsed.accounts.len());
+    for acc in parsed.accounts {
+        if let Some(id) = acc
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !account_ids.iter().any(|existing| existing == id) {
+                account_ids.push(id.to_owned());
+            }
+        }
+        if let Some(id) = acc
+            .env_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !account_ids.iter().any(|existing| existing == id) {
+                account_ids.push(id.to_owned());
+            }
+        }
+    }
+    Some(KernelJsonMeta {
+        internal_token,
+        vm_id,
+        account_ids,
+        is_pool_mode,
+    })
+}
+
+fn read_sibling_kernel_json_token(sock_path: &Path) -> Option<Arc<str>> {
+    let cfg_path = sock_path.parent()?.join("kernel.json");
+    read_kernel_json_meta(&cfg_path)?.internal_token
+}
+
+fn file_mtime_or_epoch(path: &Path) -> SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn scan_direct_runtime_root(
+    direct_root: &Path,
+    env_id: Option<&str>,
+) -> Option<ResolvedDirectTarget> {
+    let entries = std::fs::read_dir(direct_root).ok()?;
+    let mut best: Option<(SystemTime, PathBuf, ResolvedDirectTarget)> = None;
+
+    for entry in entries.take(MAX_DIRECT_SCAN_ENTRIES).flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let sock = dir.join("kernel.sock");
+        if !is_existing_uds_socket(&sock) {
+            continue;
+        }
+        let cfg_path = dir.join("kernel.json");
+        let Some(meta) = read_kernel_json_meta(&cfg_path) else {
+            continue;
+        };
+
+        let matched = match env_id {
+            Some(eid) => {
+                meta.account_ids.iter().any(|id| id == eid) || meta.vm_id.as_deref() == Some(eid)
+            }
+            None => true,
+        };
+        if !matched {
+            continue;
+        }
+
+        let mtime = std::fs::metadata(&sock)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| file_mtime_or_epoch(&cfg_path));
+        let matched_id = env_id
+            .map(str::to_owned)
+            .or_else(|| meta.account_ids.first().cloned())
+            .or(meta.vm_id);
+        let message_path = if meta.is_pool_mode {
+            match matched_id.as_deref() {
+                Some(id) => format!("/internal/v1/accounts/{id}/messages"),
+                None => "/internal/v1/messages".to_owned(),
+            }
+        } else {
+            "/internal/v1/messages".to_owned()
+        };
+        let account_id = if meta.is_pool_mode { matched_id } else { None };
+        let candidate = ResolvedDirectTarget {
+            socket_path: sock,
+            token: meta.internal_token,
+            message_path,
+            account_id,
+            ttl: DIRECT_SCAN_CACHE_TTL,
+        };
+
+        let replace = match &best {
+            None => true,
+            Some((best_mtime, best_dir, _)) => {
+                mtime > *best_mtime || (mtime == *best_mtime && dir > *best_dir)
+            }
+        };
+        if replace {
+            best = Some((mtime, dir, candidate));
+        }
+    }
+
+    best.map(|(_, _, target)| target)
+}
+
+fn parse_valid_infer_target(raw: InferTargetResponse) -> Option<ResolvedDirectTarget> {
+    if !raw.direct {
+        return None;
+    }
+    let sock_str = raw.socket_path.as_deref()?.trim();
+    let sock_path = PathBuf::from(sock_str);
+    if !sock_path.is_absolute() {
+        return None;
+    }
+    let token = raw
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Arc::from)?;
+    let message_path = raw
+        .message_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("/internal/"))?
+        .to_owned();
+    let account_id = raw
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ttl_ms = raw
+        .ttl_ms
+        .filter(|&ms| (1_000..=120_000).contains(&ms))
+        .unwrap_or(DEFAULT_INFER_TARGET_TTL_MS);
+    Some(ResolvedDirectTarget {
+        socket_path: sock_path,
+        token: Some(token),
+        message_path,
+        account_id,
+        ttl: Duration::from_millis(ttl_ms),
+    })
+}
+
+fn adapt_target_endpoint_path(requested_path: &str, target: &ResolvedDirectTarget) -> String {
+    if requested_path.ends_with("/responses/compact") {
+        if let Some(prefix) = target.message_path.strip_suffix("/messages") {
+            return format!("{prefix}/responses/compact");
+        }
+        return requested_path.to_owned();
+    }
+    if requested_path.ends_with("/images/edits") || requested_path.ends_with("/images/generations")
+    {
+        let subpath = if requested_path.ends_with("/images/edits") {
+            "/images/edits"
+        } else {
+            "/images/generations"
+        };
+        if let Some(prefix) = target.message_path.strip_suffix("/messages") {
+            return format!("{prefix}{subpath}");
+        }
+        if let Some(acct_id) = target.account_id.as_deref() {
+            return format!("/internal/v1/accounts/{acct_id}{subpath}");
+        }
+        return format!("/internal/v1{subpath}");
+    }
+    if requested_path.ends_with("/messages") {
+        return target.message_path.clone();
+    }
+    requested_path.to_owned()
 }
 
 #[cfg(test)]
@@ -509,5 +1369,594 @@ mod tests {
         assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
 
         gate_task.abort();
+    }
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let short = &uuid::Uuid::new_v4().simple().to_string()[..10];
+            let path = std::env::temp_dir().join(format!("{prefix}-{short}"));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedUdsReq {
+        path: String,
+        token: Option<String>,
+        account_id: Option<String>,
+        connection: Option<String>,
+        content_type_count: usize,
+    }
+
+    async fn spawn_mock_craggemini_uds(
+        sock_path: &Path,
+        status: StatusCode,
+        resp_body: &'static [u8],
+    ) -> (Arc<Mutex<Vec<CapturedUdsReq>>>, tokio::task::JoinHandle<()>) {
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let listener = tokio::net::UnixListener::bind(sock_path).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cap_conn = Arc::clone(&cap_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let cap_req = Arc::clone(&cap_conn);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let token = req
+                                .headers()
+                                .get(HEADER_KIN_INTERNAL_TOKEN)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let account_id = req
+                                .headers()
+                                .get(HEADER_ACCOUNT_ID)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let connection = req
+                                .headers()
+                                .get(CONNECTION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let content_type_count =
+                                req.headers().get_all(CONTENT_TYPE).iter().count();
+                            let _ = req.into_body().collect().await;
+                            cap_req.lock().push(CapturedUdsReq {
+                                path,
+                                token,
+                                account_id,
+                                connection,
+                                content_type_count,
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(Full::new(Bytes::from_static(resp_body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (captured, handle)
+    }
+
+    fn sample_gemini_outbound(endpoint_path: &str) -> OutboundRequest<GeminiNativePayload> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            "x-craggemini-wire-protocol",
+            HeaderValue::from_static("gemini"),
+        );
+        OutboundRequest {
+            endpoint_path: CompactString::new(endpoint_path),
+            headers,
+            payload: GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![serde_json::json!({"role":"user","parts":[{"text":"hi"}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(serde_json::json!({
+                "request_id": "req_1",
+                "stream": true,
+                "body": {"model": "gemini-2.5-pro"}
+            })),
+        }
+    }
+
+    #[test]
+    fn default_host_socket_matches_node_ssot_when_env_unset_or_blank() {
+        let (path_unset, explicit_unset) = resolve_gemini_host_socket_path(None, None);
+        assert_eq!(path_unset, PathBuf::from("/run/vm2api-gemini/control.sock"));
+        assert!(!explicit_unset);
+        assert_eq!(
+            direct_runtime_root_for_host_socket(&path_unset),
+            Some(PathBuf::from("/run/vm2api-gemini/d"))
+        );
+
+        let (path_blank, explicit_blank) = resolve_gemini_host_socket_path(None, Some("   "));
+        assert_eq!(path_blank, PathBuf::from(DEFAULT_GEMINI_HOST_SOCKET));
+        assert!(!explicit_blank);
+
+        let (path_env, explicit_env) =
+            resolve_gemini_host_socket_path(None, Some(" /custom/gemini/control.sock "));
+        assert_eq!(path_env, PathBuf::from("/custom/gemini/control.sock"));
+        assert!(explicit_env);
+        assert_eq!(
+            direct_runtime_root_for_host_socket(&path_env),
+            Some(PathBuf::from("/custom/gemini/d"))
+        );
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_resolves_per_slot_daemon_under_host_socket_dir_with_kernel_json_token()
+     {
+        let tmp = TestTempDir::new("cg-slot");
+        let host_sock = tmp.path.join("control.sock");
+        let slot0_dir = tmp.path.join("d").join("s0-4e9838cee584");
+        let slot1_dir = tmp.path.join("d").join("s1-b56ef7ab8f6c");
+        std::fs::create_dir_all(&slot0_dir).unwrap();
+        std::fs::create_dir_all(&slot1_dir).unwrap();
+
+        let env0 = "gemini-80cf13da3229776db60c1c91";
+        let env1 = "gemini-fe8591cfb4df79b7ed996b12";
+        std::fs::write(
+            slot0_dir.join("kernel.json"),
+            serde_json::json!({
+                "internal_token": "tok-slot0-aaaaaaaaaaaaaaaaaaaaaaaa",
+                "vm_id": env0,
+                "accounts": [{ "account_id": env0, "env_id": env0 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            slot1_dir.join("kernel.json"),
+            serde_json::json!({
+                "internal_token": "tok-slot1-bbbbbbbbbbbbbbbbbbbbbbbb",
+                "vm_id": env1,
+                "accounts": [{ "account_id": env1, "env_id": env1 }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (cap0, srv0) = spawn_mock_craggemini_uds(
+            &slot0_dir.join("kernel.sock"),
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"slot\":0}]}\n\n",
+        )
+        .await;
+        let (cap1, srv1) = spawn_mock_craggemini_uds(
+            &slot1_dir.join("kernel.sock"),
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"slot\":1}]}\n\n",
+        )
+        .await;
+
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+
+        // Live ph24 / claudeify path: `vm` is `None`, env ID is carried in `endpoint_path`.
+        let outbound = sample_gemini_outbound(&format!("/internal/v1/accounts/{env1}/messages"));
+        let mut resp = client
+            .dispatch_gemini(
+                None,
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("per-slot daemon dispatch should succeed");
+        assert_eq!(resp.status, StatusCode::OK);
+        let body = resp.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("\"slot\":1"));
+
+        // Verify strict account isolation: slot0 received 0 hits, slot1 received 1 hit with exact token & headers.
+        assert!(cap0.lock().is_empty());
+        let hits1 = cap1.lock().clone();
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(
+            hits1[0].path,
+            format!("/internal/v1/accounts/{env1}/messages")
+        );
+        assert_eq!(
+            hits1[0].token.as_deref(),
+            Some("tok-slot1-bbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(hits1[0].connection.as_deref(), Some("close"));
+        assert_eq!(hits1[0].content_type_count, 1);
+
+        // Gemini Images dispatch with `vm = None` and `x-account-id` rewrites to pool-mode account route.
+        let mut img_hdrs = HeaderMap::new();
+        img_hdrs.insert(HEADER_ACCOUNT_ID, HeaderValue::from_str(env0).unwrap());
+        let img_payload = serde_json::json!({"model": "gemini-3.1-flash-image", "prompt": "cat"});
+        let img_resp = client
+            .dispatch_images(
+                None,
+                "generations",
+                &img_payload,
+                &img_hdrs,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("images per-slot daemon dispatch should succeed");
+        assert_eq!(img_resp.status, StatusCode::OK);
+        let hits0 = cap0.lock().clone();
+        assert_eq!(hits0.len(), 1);
+        assert_eq!(
+            hits0[0].path,
+            format!("/internal/v1/accounts/{env0}/images/generations")
+        );
+        assert_eq!(hits0[0].account_id.as_deref(), Some(env0));
+        assert_eq!(
+            hits0[0].token.as_deref(),
+            Some("tok-slot0-aaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        srv0.abort();
+        srv1.abort();
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_resolves_sharded_daemon_and_recovers_on_401_token_rotation() {
+        let tmp = TestTempDir::new("cg-shard");
+        let host_sock = tmp.path.join("control.sock");
+        let shard_old = tmp.path.join("d").join("sh-shard-0-111111111111");
+        std::fs::create_dir_all(&shard_old).unwrap();
+
+        let env_a = "gemini-aaaa1111bbbb2222cccc3333";
+        let env_b = "gemini-dddd4444eeee5555ffff6666";
+        std::fs::write(
+            shard_old.join("kernel.json"),
+            serde_json::json!({
+                "internal_token": "tok-old-1111111111111111111111111",
+                "vm_id": env_a,
+                "accounts": [
+                    { "account_id": env_a, "env_id": env_a },
+                    { "account_id": env_b, "env_id": env_b }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Warm cache against old shard (returns 200 on first call).
+        let (cap_old, srv_old) = spawn_mock_craggemini_uds(
+            &shard_old.join("kernel.sock"),
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"ver\":\"old\"}]}\n\n",
+        )
+        .await;
+
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+
+        let outbound = sample_gemini_outbound(&format!("/internal/v1/accounts/{env_b}/messages"));
+        let mut resp1 = client
+            .dispatch_gemini(
+                None,
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("initial sharded dispatch should succeed");
+        let body1 = resp1.body.collect_bounded(4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body1)
+                .unwrap()
+                .contains("\"ver\":\"old\"")
+        );
+        assert_eq!(cap_old.lock().len(), 1);
+
+        // Simulate worker rotation: old socket dies, new shard directory appears with fresh token.
+        srv_old.abort();
+        let _ = std::fs::remove_dir_all(&shard_old);
+        let shard_new = tmp.path.join("d").join("sh-shard-0-222222222222");
+        std::fs::create_dir_all(&shard_new).unwrap();
+        std::fs::write(
+            shard_new.join("kernel.json"),
+            serde_json::json!({
+                "internal_token": "tok-new-2222222222222222222222222",
+                "vm_id": env_a,
+                "accounts": [
+                    { "account_id": env_a, "env_id": env_a },
+                    { "account_id": env_b, "env_id": env_b }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (cap_new, srv_new) = spawn_mock_craggemini_uds(
+            &shard_new.join("kernel.sock"),
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"ver\":\"new\"}]}\n\n",
+        )
+        .await;
+
+        let mut resp2 = client
+            .dispatch_gemini(
+                None,
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("rotated sharded daemon should auto-heal");
+        let body2 = resp2.body.collect_bounded(4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body2)
+                .unwrap()
+                .contains("\"ver\":\"new\"")
+        );
+        let new_hits = cap_new.lock().clone();
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(
+            new_hits[0].token.as_deref(),
+            Some("tok-new-2222222222222222222222222")
+        );
+
+        srv_new.abort();
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_resolves_via_control_sock_infer_target_when_d_dir_empty() {
+        let tmp = TestTempDir::new("cg-ctrl");
+        let host_sock = tmp.path.join("control.sock");
+        let worker_sock = tmp.path.join("worker.sock");
+        let env_id = "gemini-cold1234567890abcdef";
+        let worker_tok = "tok-infer-target-999999999999999999";
+
+        let (worker_cap, worker_srv) = spawn_mock_craggemini_uds(
+            &worker_sock,
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"via\":\"infer-target\"}]}\n\n",
+        )
+        .await;
+
+        // Mock `gemini-host.py` `/infer-target` over `control.sock`
+        let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+        let ctrl_hits = Arc::new(AtomicUsize::new(0));
+        let ctrl_hits_srv = Arc::clone(&ctrl_hits);
+        let worker_sock_str = worker_sock.to_string_lossy().into_owned();
+        let ctrl_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = ctrl_listener.accept().await {
+                let hits = Arc::clone(&ctrl_hits_srv);
+                let sock_str = worker_sock_str.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits_req = Arc::clone(&hits);
+                        let sock_req = sock_str.clone();
+                        async move {
+                            assert_eq!(req.uri().path(), "/infer-target");
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            assert_eq!(body["id"], env_id);
+                            assert_eq!(body["proxy_id"], "px-1234abcd");
+                            assert_eq!(body["proxy_url"], "socks5://1.2.3.4:1080");
+                            assert_eq!(body["model"], "gemini-2.5-pro");
+                            assert!(body["proxy_sha256"].as_str().unwrap().len() == 64);
+                            hits_req.fetch_add(1, Ordering::SeqCst);
+                            let resp_json = serde_json::json!({
+                                "direct": true,
+                                "socket_path": sock_req,
+                                "token": worker_tok,
+                                "message_path": format!("/internal/v1/accounts/{env_id}/messages"),
+                                "account_id": env_id,
+                                "ttl_ms": 30000
+                            });
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(resp_json.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::new(env_id),
+            node_key: CompactString::new(format!("gemini_env:{env_id}")),
+            // Synthesized non-existent `vms/<id>/run/kernel.sock` must be skipped!
+            kernel_socket: Some(
+                tmp.path
+                    .join("vms")
+                    .join(env_id)
+                    .join("run")
+                    .join("kernel.sock"),
+            ),
+            account_id: Some(CompactString::new(env_id)),
+            proxy_id: Some(CompactString::const_new("px-1234abcd")),
+            proxy_url: Some("socks5://1.2.3.4:1080".to_owned()),
+            dataplane: CompactString::const_new("crag"),
+            ..Default::default()
+        };
+
+        let client = CragGeminiClient::new(
+            tmp.path.join("project"),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+
+        let outbound =
+            sample_gemini_outbound(&format!("/internal/v1/accounts/{env_id}/responses/compact"));
+        let mut resp = client
+            .dispatch_gemini(
+                Some(&vm),
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("infer-target dispatch should succeed");
+        let body = resp.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("infer-target"));
+        assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
+
+        let hits = worker_cap.lock().clone();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].path,
+            format!("/internal/v1/accounts/{env_id}/responses/compact")
+        );
+        assert_eq!(hits[0].token.as_deref(), Some(worker_tok));
+
+        // Second call hits cache (no second `/infer-target` call).
+        let _ = client
+            .dispatch_gemini(
+                Some(&vm),
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("cached infer-target dispatch should succeed");
+        assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
+
+        ctrl_srv.abort();
+        worker_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_honors_explicit_socket_override_and_legacy_fallback() {
+        let tmp = TestTempDir::new("cg-ovr");
+        let explicit_sock = tmp.path.join("explicit.sock");
+        let legacy_sock = tmp.path.join("data").join("run").join("craggemini.sock");
+        let (cap_explicit, srv_explicit) = spawn_mock_craggemini_uds(
+            &explicit_sock,
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"via\":\"explicit\"}]}\n\n",
+        )
+        .await;
+        let (cap_legacy, srv_legacy) = spawn_mock_craggemini_uds(
+            &legacy_sock,
+            StatusCode::OK,
+            b"data: {\"candidates\":[{\"via\":\"legacy\"}]}\n\n",
+        )
+        .await;
+
+        // 1. Explicit `KIN_CRAGGEMINI_SOCKET` override wins over host socket and legacy fallback.
+        let client_explicit = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(tmp.path.join("missing-control.sock"))
+        .with_craggemini_socket(explicit_sock.clone());
+
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/genv1/messages");
+        let mut resp1 = client_explicit
+            .dispatch_gemini(
+                None,
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("explicit socket override should succeed");
+        let body1 = resp1.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body1).unwrap().contains("explicit"));
+        assert_eq!(cap_explicit.lock().len(), 1);
+        assert!(cap_legacy.lock().is_empty());
+
+        // 2. Explicit existing `vm.kernel_socket` wins when present on disk.
+        let client_vm = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(tmp.path.join("missing-control.sock"));
+        let vm_existing = VmRuntimeRecord {
+            vm_id: CompactString::const_new("genv1"),
+            node_key: CompactString::const_new("gemini_env:genv1"),
+            kernel_socket: Some(explicit_sock),
+            ..Default::default()
+        };
+        let mut resp2 = client_vm
+            .dispatch_gemini(
+                Some(&vm_existing),
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("existing vm.kernel_socket should succeed");
+        let body2 = resp2.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body2).unwrap().contains("explicit"));
+        assert_eq!(cap_explicit.lock().len(), 2);
+
+        // 3. Legacy `data/run/craggemini.sock` fallback when no host daemon matches (both messages & images).
+        let mut resp3 = client_vm
+            .dispatch_gemini(
+                None,
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("legacy fallback should succeed");
+        let body3 = resp3.body.collect_bounded(4096).await.unwrap();
+        assert!(std::str::from_utf8(&body3).unwrap().contains("legacy"));
+        assert_eq!(cap_legacy.lock().len(), 1);
+
+        let mut img_hdrs = HeaderMap::new();
+        img_hdrs.insert(HEADER_ACCOUNT_ID, HeaderValue::from_static("genv1"));
+        let img_payload = serde_json::json!({"model": "gemini-3.1-flash-image", "prompt": "dog"});
+        let img_resp = client_vm
+            .dispatch_images(
+                None,
+                "generations",
+                &img_payload,
+                &img_hdrs,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("legacy images fallback should preserve /internal/v1/images/generations");
+        assert_eq!(img_resp.status, StatusCode::OK);
+        let legacy_hits = cap_legacy.lock().clone();
+        assert_eq!(legacy_hits.len(), 2);
+        assert_eq!(legacy_hits[1].path, "/internal/v1/images/generations");
+
+        srv_explicit.abort();
+        srv_legacy.abort();
     }
 }

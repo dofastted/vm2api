@@ -13,6 +13,17 @@ function normalizeOwner(value) {
   return s || null
 }
 
+// getOwner is called once per environment while building panel and integration views, and each call was a
+// synchronous round trip to PostgreSQL on the main thread. One owner snapshot per second serves all of them;
+// this controller's own writes drop it at once.
+const OWNER_SNAPSHOT_TTL_MS = 1_000
+
+function isMissingTableError(err) {
+  if (!err) return false
+  if (err.code === '42P01') return true
+  return /no such table|does not exist/i.test(String(err.message || ''))
+}
+
 export class GeminiOwnersRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -26,37 +37,55 @@ export class GeminiOwnersRepo {
       INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
       VALUES (?, ?, ?)
       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = excluded.owner_user_id
+      WHERE gemini_environment_owners.owner_user_id <> excluded.owner_user_id
     `)
     this._delete = db.prepare('DELETE FROM gemini_environment_owners WHERE env_id = ?')
+    this._ownerSnapshot = null
+    this._ownerSnapshotAt = 0
+    this._now = Date.now
+  }
+
+  _invalidateOwnerSnapshot() {
+    this._ownerSnapshot = null
+    this._ownerSnapshotAt = 0
   }
 
   getOwner(envId) {
     const id = String(envId || '').trim()
     if (!id) return null
-    try {
-      const row = this._get.get(id)
-      return normalizeOwner(row?.owner_user_id)
-    } catch {
-      return null
+    const ts = this._now()
+    if (!this._ownerSnapshot || ts - this._ownerSnapshotAt >= OWNER_SNAPSHOT_TTL_MS || ts < this._ownerSnapshotAt) {
+      this._ownerSnapshot = this.ownerMap()
+      this._ownerSnapshotAt = ts
     }
+    return this._ownerSnapshot.get(id) ?? null
   }
 
   setOwner(envId, ownerUserId) {
     const id = String(envId || '').trim()
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
+    this._invalidateOwnerSnapshot()
     if (!owner) {
-      this._delete.run(id)
+      if ((this._delete.run(id)?.changes || 0) > 0) {
+        notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      }
       return null
     }
-    this._upsert.run(id, owner, new Date().toISOString())
+    const res = this._upsert.run(id, owner, new Date().toISOString())
+    if ((res?.changes || 0) > 0) {
+      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    }
     return owner
   }
 
   remove(envId) {
     const id = String(envId || '').trim()
     if (!id) return false
-    return this._delete.run(id).changes > 0
+    this._invalidateOwnerSnapshot()
+    const removed = (this._delete.run(id)?.changes || 0) > 0
+    if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    return removed
   }
 
   ownerMap() {
@@ -66,7 +95,10 @@ export class GeminiOwnersRepo {
         const owner = normalizeOwner(row?.owner_user_id)
         if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
-    } catch {}
+    } catch (err) {
+      if (isMissingTableError(err)) return out
+      throw err
+    }
     return out
   }
 
@@ -75,8 +107,9 @@ export class GeminiOwnersRepo {
     if (!owner) return []
     try {
       return this._listByOwner.all(owner).map((r) => String(r.env_id))
-    } catch {
-      return []
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
     }
   }
 
@@ -95,8 +128,9 @@ export class GeminiOwnersRepo {
         [id],
       )
       return normalizeOwner(rows[0]?.owner_user_id)
-    } catch {
-      return null
+    } catch (err) {
+      if (isMissingTableError(err)) return null
+      throw err
     }
   }
 
@@ -107,17 +141,24 @@ export class GeminiOwnersRepo {
     if (!id) return null
     const owner = normalizeOwner(ownerUserId)
     if (!owner) {
-      await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
-      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
+      this._invalidateOwnerSnapshot()
+      if ((res?.rowCount || 0) > 0) {
+        notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+      }
       return null
     }
-    await pgPool.query(
+    const res = await pgPool.query(
       `INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
        VALUES ($1, $2, $3)
-       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = excluded.owner_user_id`,
+       ON CONFLICT(env_id) DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id
+       WHERE gemini_environment_owners.owner_user_id <> EXCLUDED.owner_user_id`,
       [id, owner, new Date().toISOString()],
     )
-    notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    this._invalidateOwnerSnapshot()
+    if ((res?.rowCount || 0) > 0) {
+      notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
+    }
     return owner
   }
 
@@ -127,7 +168,8 @@ export class GeminiOwnersRepo {
     const id = String(envId || '').trim()
     if (!id) return false
     const res = await pgPool.query('DELETE FROM gemini_environment_owners WHERE env_id = $1', [id])
-    const removed = (res.rowCount || 0) > 0
+    this._invalidateOwnerSnapshot()
+    const removed = (res?.rowCount || 0) > 0
     if (removed) notifyPrimaryTablesMutated(this.db, ['gemini_environment_owners'])
     return removed
   }
@@ -142,7 +184,10 @@ export class GeminiOwnersRepo {
         const owner = normalizeOwner(row?.owner_user_id)
         if (row?.env_id && owner) out.set(String(row.env_id), owner)
       }
-    } catch {}
+    } catch (err) {
+      if (isMissingTableError(err)) return out
+      throw err
+    }
     return out
   }
 
@@ -157,8 +202,9 @@ export class GeminiOwnersRepo {
         [owner],
       )
       return rows.map((r) => String(r.env_id))
-    } catch {
-      return []
+    } catch (err) {
+      if (isMissingTableError(err)) return []
+      throw err
     }
   }
 }

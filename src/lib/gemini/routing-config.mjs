@@ -53,9 +53,10 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     session_idle_ttl_secs: 1800,
     max_queue: 32,
     queue_timeout_ms: 10_000,
-    timeout_ms: 300_000,
+    timeout_ms: 0,
     first_byte_timeout_ms: 90_000,
     idle_timeout_ms: 180_000,
+    mcp_tool_timeout_ms: 1_800_000,
     circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
     eligibility_probe_interval_secs: 180,
@@ -255,10 +256,16 @@ export function validateGeminiRoutingPatch(body = {}) {
       }
     }
     validateIntRange(pool, 'max_queue', 0, 64, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'queue_timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'first_byte_timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'idle_timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'queue_timeout_ms', 100, 3_600_000, 'gemini.pool', 'invalid_gemini_pool')
+    if (Object.hasOwn(pool, 'timeout_ms') && pool.timeout_ms !== undefined) {
+      const t = pool.timeout_ms
+      if (typeof t !== 'number' || !Number.isInteger(t) || (t !== 0 && (t < 100 || t > 3_600_000))) {
+        throw typedError('gemini.pool.timeout_ms 必须是 0 或 100 到 3600000 之间的整数', 'invalid_gemini_pool')
+      }
+    }
+    validateIntRange(pool, 'first_byte_timeout_ms', 100, 3_600_000, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'idle_timeout_ms', 100, 3_600_000, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'mcp_tool_timeout_ms', 100, 3_600_000, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'circuit_failure_threshold', 0, 20, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'circuit_open_ms', 1_000, 600_000, 'gemini.pool', 'invalid_gemini_pool')
   }
@@ -369,14 +376,17 @@ export function normalizeGeminiRouting(raw = {}) {
     min_warm_slots: minWarm,
     session_idle_ttl_secs: idleTtl,
     max_queue: clampInt(rawPool.max_queue, 0, 64, defPool.max_queue),
-    queue_timeout_ms: clampInt(rawPool.queue_timeout_ms, 100, 600_000, defPool.queue_timeout_ms),
+    queue_timeout_ms: clampInt(rawPool.queue_timeout_ms, 100, 3_600_000, defPool.queue_timeout_ms),
     timeout_ms: isLegacyTimeoutPair
       ? defPool.timeout_ms
-      : clampInt(rawPool.timeout_ms, 100, 600_000, defPool.timeout_ms),
-    first_byte_timeout_ms: clampInt(rawPool.first_byte_timeout_ms, 100, 600_000, defPool.first_byte_timeout_ms),
+      : rawPool.timeout_ms === 0
+        ? 0
+        : clampInt(rawPool.timeout_ms, 100, 3_600_000, defPool.timeout_ms),
+    first_byte_timeout_ms: clampInt(rawPool.first_byte_timeout_ms, 100, 3_600_000, defPool.first_byte_timeout_ms),
     idle_timeout_ms: isLegacyIdleDefault
       ? defPool.idle_timeout_ms
-      : clampInt(rawPool.idle_timeout_ms, 100, 600_000, defPool.idle_timeout_ms),
+      : clampInt(rawPool.idle_timeout_ms, 100, 3_600_000, defPool.idle_timeout_ms),
+    mcp_tool_timeout_ms: clampInt(rawPool.mcp_tool_timeout_ms, 100, 3_600_000, defPool.mcp_tool_timeout_ms),
     circuit_failure_threshold: clampInt(rawPool.circuit_failure_threshold, 0, 20, defPool.circuit_failure_threshold),
     circuit_open_ms: clampInt(rawPool.circuit_open_ms, 1_000, 600_000, defPool.circuit_open_ms),
     eligibility_probe_interval_secs: eligibilityProbeInterval,
@@ -416,6 +426,7 @@ export function normalizeGeminiRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
+    ...(src.gate_derived_sessions === true ? { gate_derived_sessions: true } : {}),
     protocols,
     pool,
     sticky,

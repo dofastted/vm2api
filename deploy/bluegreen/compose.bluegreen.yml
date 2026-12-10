@@ -7,6 +7,8 @@ services:
     stop_grace_period: 3700s
     environment:
       PORT: "${BG_PORT}"
+      # kin-gateway 内嵌 Node 按颜色隔离 loopback 端口（18788/18789），避免与宿主 PORT 及另一颜色冲突
+      KIN_NODE_INTERNAL_PORT: "1${BG_PORT}"
       VM2API_CONTAINER_NAME: ${BG_NAME:-vm2api}-${BG_COLOR}
       KIN_BG_COLOR: "${BG_COLOR}"
       KIN_SHUTDOWN_DRAIN_TIMEOUT_MS: "${BG_DRAIN_MS:-3600000}"
@@ -21,3 +23,8 @@ services:
       KIN_SCHEDULER_TOKEN_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.token
       KIN_SCHEDULER_CAP_FILE: /opt/vm2api/data/run/scheduler-${BG_COLOR}.cap.json
       KIN_SCHEDULER_BIN: /opt/vm2api/image-bin/kin-scheduler
+      KIN_GATEWAY_BIN: /opt/vm2api/image-bin/kin-gateway
+      # 两个控制面各起自己的 kin-redact（共享 data/redact/redact.key）；standby 还没同步 bin/，直接用镜像里的
+      KIN_REDACT_SOCK: /opt/vm2api/data/redact/kin-redact-${BG_COLOR}.sock
+      KIN_REDACT_CAP_FILE: /opt/vm2api/data/redact/capability-${BG_COLOR}
+      KIN_REDACT_BIN: /opt/vm2api/image-bin/kin-redact

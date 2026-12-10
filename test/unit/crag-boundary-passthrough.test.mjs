@@ -32,7 +32,8 @@ import {
   thinkingSignatureKey,
 } from '../../src/lib/pool/thinking-owner.mjs'
 import { createCliNodeGuard, isCliNodeGuardTarget } from '../../src/lib/vm/cli-node-guard.mjs'
-import { CRAG_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
+import { CLAUDE_CODE_SPEC_VERSION } from '../../src/lib/protocol/claude-code-spec.mjs'
+import { CRAG_CLAUDE_VERSION, resolveActiveCragClaude } from '../../src/lib/vm/slot-engine.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -725,6 +726,8 @@ test('SSOT CRAG provider tools include advisor_tool_result and CRAG_CLAUDE_VERSI
   assert.equal(CRAG_PROVIDER_TOOL_NAMES.get('web_search_20250305'), 'web_search')
   assert.equal(CRAG_PROVIDER_HISTORY_BLOCK_TYPES.has('advisor_tool_result'), true)
   assert.match(CRAG_CLAUDE_VERSION, /^\d+\.\d+\.\d+$/)
+  assert.equal(CRAG_CLAUDE_VERSION, CLAUDE_CODE_SPEC_VERSION)
+  assert.equal(resolveActiveCragClaude('', null, {}).version, CLAUDE_CODE_SPEC_VERSION)
 
   const wrapSrc = fs.readFileSync(path.join(ROOT, 'src/lib/vm/wrap-cli-runtime.mjs'), 'utf8')
   assert.equal(wrapSrc.includes('CRAG_CLAUDE_VERSION'), true)

@@ -316,9 +316,119 @@ describe('CRAG device checkout', () => {
         {
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {},
         },
       ])
     }
+  })
+
+  it('sets Content-Type on cragDeviceApi only when sending a JSON body and keeps custom headers', async () => {
+    installBrowser()
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, data: {} }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await cragDeviceApi('/orders', {
+      method: 'POST',
+      headers: { 'X-Device-Trace': 't1' },
+      body: JSON.stringify({ plan: 'starter' }),
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/panel/crag-shop/device/orders',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'X-Device-Trace': 't1',
+          'Content-Type': 'application/json',
+        },
+      })
+    )
+  })
+})
+
+describe('request Content-Type header', () => {
+  beforeEach(() => {
+    installBrowser()
+    setSession('kin-panel-test-token')
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('omits Content-Type for bodyless requests and sets it for non-empty JSON string bodies', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ok: true, data: {} })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await panelFetch('/api/panel/me')
+    await panelFetch('/api/panel/logout', { method: 'POST' })
+    await panelFetch('/api/panel/empty', { method: 'POST', body: '' })
+    await panelFetch('/api/panel/vms/v1', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: 'slot-1' }),
+    })
+
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[2]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[3]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'Content-Type': 'application/json',
+    })
+  })
+
+  it('skips Content-Type for FormData/Blob and respects caller-supplied headers case-insensitively', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ ok: true, data: {} })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const form = new FormData()
+    form.append('file', 'abc')
+    await panelFetch('/api/panel/upload-form', { method: 'POST', body: form })
+    await panelFetch('/api/panel/upload-blob', {
+      method: 'POST',
+      body: new Blob(['raw']),
+    })
+    await panelFetch('/api/panel/raw-object', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'hello',
+    })
+    await panelFetch('/api/panel/raw-headers', {
+      method: 'POST',
+      headers: new Headers({ 'Content-Type': 'text/csv' }),
+      body: 'a,b',
+    })
+    await panelFetch('/api/panel/raw-tuples', {
+      method: 'POST',
+      headers: [['Content-Type', 'application/ndjson']],
+      body: '{}',
+    })
+
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+    })
+    expect(fetchMock.mock.calls[2]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'content-type': 'text/plain',
+    })
+    expect(fetchMock.mock.calls[3]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'content-type': 'text/csv',
+    })
+    expect(fetchMock.mock.calls[4]?.[1]?.headers).toEqual({
+      Authorization: 'Bearer kin-panel-test-token',
+      'Content-Type': 'application/ndjson',
+    })
   })
 })

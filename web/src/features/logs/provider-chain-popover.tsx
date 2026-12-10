@@ -104,7 +104,9 @@ function SingleAttempt({
               className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
             />
           ) : null}
-          <span className='min-w-0 truncate font-mono text-xs'>{name}</span>
+          <span className='logs-text-mono min-w-0 truncate font-mono'>
+            {name}
+          </span>
           {sticky ? (
             <Link2 className='h-3 w-3 shrink-0 text-violet-500' />
           ) : null}
@@ -200,7 +202,9 @@ export function ProviderChainPopover({
                 className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
               />
             ) : null}
-            <span className='min-w-0 truncate font-mono text-xs'>{name}</span>
+            <span className='logs-text-mono min-w-0 truncate font-mono'>
+              {name}
+            </span>
             <Badge variant='secondary' className='shrink-0 px-1 text-[10px]'>
               {chain.length}次
             </Badge>
@@ -306,7 +310,7 @@ export function ProviderCell({
   if (row.blockedBy) {
     return (
       <span
-        className='inline-flex items-center gap-1 rounded-md bg-orange-100 px-2 py-1 text-xs font-medium text-orange-700 dark:bg-orange-950 dark:text-orange-300'
+        className='logs-text-body inline-flex items-center gap-1 rounded-md bg-orange-100 px-2 py-1 font-medium text-orange-700 dark:bg-orange-950 dark:text-orange-300'
         title={row.blockedReason ?? row.blockedBy}
       >
         <span className='h-1.5 w-1.5 rounded-full bg-orange-600 dark:bg-orange-400' />
@@ -338,7 +342,7 @@ export function ProviderCell({
               <Tooltip delayDuration={300}>
                 <TooltipTrigger asChild>
                   <span className='flex min-w-0 cursor-help items-center gap-1'>
-                    <span className='min-w-0 truncate font-mono text-xs'>
+                    <span className='logs-text-mono min-w-0 truncate font-mono'>
                       {activeName}
                     </span>
                     {attempts != null && attempts > 1 ? (

@@ -1564,6 +1564,600 @@ def test_credential_json_export_and_in_place_rt_reauthorization():
                 assert err.status == 404 and err.code == "gemini_credential_not_found"
 
 
+def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
+    # 1. Strict proxy normalization fails closed on empty/invalid URLs and normalizes socks5:// -> socks5h://
+    assert account_mod._normalize_strict_proxy_url(None) is None
+    assert account_mod._normalize_strict_proxy_url("") is None
+    assert account_mod._normalize_strict_proxy_url("   ") is None
+    assert account_mod._normalize_strict_proxy_url("ftp://198.51.100.1:21") is None
+    assert account_mod._normalize_strict_proxy_url("http://") is None
+    assert account_mod._normalize_strict_proxy_url("socks5h://") is None
+    assert account_mod._normalize_strict_proxy_url("socks5://198.51.100.1") is None
+    assert account_mod._normalize_strict_proxy_url("http://198.51.100.1:99999") is None
+    assert account_mod._normalize_strict_proxy_url("socks5://198.51.100.1:1080\n--url=evil") is None
+    assert (
+        account_mod._normalize_strict_proxy_url("socks5://u:p@198.51.100.1:1080")
+        == "socks5h://u:p@198.51.100.1:1080"
+    )
+    assert (
+        account_mod._normalize_strict_proxy_url("http://u:p@198.51.100.1:8080")
+        == "http://u:p@198.51.100.1:8080"
+    )
+
+    curl_called = []
+
+    def fail_if_called(*_args, **_kwargs):
+        curl_called.append(True)
+        raise AssertionError("curl must not be spawned when proxy_url is missing or invalid")
+
+    with patch.object(account_mod.subprocess, "run", side_effect=fail_if_called):
+        st1, d1 = account_mod.get_json("", account_mod.GOOGLE_USERINFO)
+        st2, d2 = account_mod.post_form_json(None, account_mod.GOOGLE_OAUTH_TOKEN_URL, {"grant_type": "refresh_token"})
+    assert st1 == 0 and "proxy_url" in d1.get("_transport_error", "")
+    assert st2 == 0 and "proxy_url" in d2.get("_transport_error", "")
+    assert curl_called == []
+
+    # 2. Both post_form_json and get_json inject Go-http-client/1.1 UA + --http1.1 (never fake vscode/1.X.X) and socks5h://
+    seen_curl_configs = []
+    seen_curl_cmds = []
+
+    def fake_curl_run(cmd, *, input=None, **_kwargs):
+        seen_curl_cmds.append(list(cmd))
+        seen_curl_configs.append(input.decode("utf-8"))
+        return SimpleNamespace(returncode=0, stdout=b'{"ok":true}\n200', stderr=b"")
+
+    with patch.object(account_mod.subprocess, "run", side_effect=fake_curl_run):
+        st_post, _ = account_mod.post_form_json(
+            "socks5://198.51.100.10:1080",
+            account_mod.GOOGLE_OAUTH_TOKEN_URL,
+            {"grant_type": "refresh_token", "refresh_token": "1//06Test"},
+        )
+        st_get, _ = account_mod.get_json(
+            "socks5://198.51.100.10:1080",
+            account_mod.GOOGLE_USERINFO,
+            "Authorization: Bearer ya29.test",
+        )
+    assert st_post == 200 and st_get == 200
+    assert account_mod.NATIVE_OAUTH_USER_AGENT == "Go-http-client/1.1"
+    assert len(seen_curl_configs) == 2
+    for cmd, cfg in zip(seen_curl_cmds, seen_curl_configs):
+        assert "--http1.1" in cmd, f"expected --http1.1 in curl cmd: {cmd}"
+        assert 'proxy = "socks5h://198.51.100.10:1080"' in cfg
+        assert f"User-Agent: {account_mod.NATIVE_OAUTH_USER_AGENT}" in cfg
+
+    # 3. probe_oauth_token hits CODE_ASSIST_DAILY first with paired Hub UA + windows platform,
+    #    and on 429 NEVER rotates UA or fires 5 requests (at most Daily -> Sandbox with identical UA).
+    load_calls = []
+
+    def fake_get_json_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "win@example.test"}
+        if url.endswith("loadCodeAssist"):
+            load_calls.append((url, list(header or []), body))
+            return 429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "rate limited"}}
+        raise AssertionError(f"unexpected URL during 429 test: {url}")
+
+    with (
+        patch.object(account_mod, "get_json", side_effect=fake_get_json_429),
+        patch.object(account_mod.time, "sleep") as sleep_mock,
+    ):
+        acc = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.test-429"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert len(load_calls) == 2, f"expected at most Daily + Sandbox on 429, got {len(load_calls)}"
+    assert load_calls[0][0] == account_mod.CODE_ASSIST_DAILY + "loadCodeAssist"
+    assert load_calls[1][0] == account_mod.CODE_ASSIST_SANDBOX + "loadCodeAssist"
+    expected_win_ua = account_mod.build_hub_user_agent("windows")
+    assert f"User-Agent: {expected_win_ua}" in load_calls[0][1]
+    assert f"User-Agent: {expected_win_ua}" in load_calls[1][1]
+    assert load_calls[0][2]["metadata"]["platform"] == "WINDOWS_AMD64"
+    assert sleep_mock.called
+    assert acc["state"] == "error", f"userinfo=200 + loadCodeAssist=429 must be state=error, got {acc}"
+    assert acc["http_status"] == 429
+    assert acc["error_code"] == "gemini_quota_exhausted"
+    assert acc["error_kind"] == "rate_limited"
+
+    # 3b. probe_oauth_refresh_import when token=200 + userinfo=200 + loadCodeAssist=429 must NOT return token_doc!
+    oauth_ok_cfg = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer.apps.googleusercontent.com",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
+    }
+    with (
+        patch.object(
+            account_mod,
+            "post_form_json",
+            return_value=(200, {"access_token": "ya29.ok-at", "expires_in": 3600, "token_type": "Bearer"}),
+        ),
+        patch.object(account_mod, "get_json", side_effect=fake_get_json_429),
+        patch.object(account_mod.time, "sleep"),
+    ):
+        res_load_429 = account_mod.probe_oauth_refresh_import(
+            PROXY,
+            {"refresh_token": "1//06LoadAssist429Rt_12345"},
+            oauth_clients=oauth_ok_cfg,
+            platform="windows",
+        )
+    assert "token_doc" not in res_load_429
+    assert res_load_429["http_status"] == 429
+    assert res_load_429["error_kind"] == "rate_limited"
+    assert res_load_429["account"]["state"] == "error"
+
+    # 3c. retrieveUserQuotaSummary 403 TOS_VIOLATION surfaces eligibility='ineligible' even when fetchAvailableModels=200
+    def fake_summary_403(proxy_url, url, header=None, body=None, *, timeout=10):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "tos-summary@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-tos", "currentTier": {"id": "free-tier"}}
+        if url.endswith("fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            return 403, {"error": {"code": 403, "message": "Terms of service violation", "details": [{"reason": "TOS_VIOLATION"}]}}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_summary_403):
+        tos_acc = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.tos-summary"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert tos_acc["eligibility"] == "ineligible"
+    assert tos_acc["upstream_reason"] == "TOS_VIOLATION"
+    assert tos_acc["error_code"] == "gemini_account_ineligible"
+
+    # 3d. Antigravity-Manager oauth_client_key='antigravity_gcp' prioritizes 'cloud',
+    #     _refresh_error_account maps 429/rate_limited -> gemini_quota_exhausted,
+    #     and build_hub_fallback_user_agents('windows') stays on windows OS.
+    assert account_mod._oauth_client_order(oauth_client_key="antigravity_gcp")[0] == "cloud"
+    assert account_mod._oauth_client_order(oauth_client_key="vertex_corp")[0] == "cloud"
+    ref_429_acc = account_mod._refresh_error_account(
+        {"state": "error", "error": "rate_limited", "error_kind": "rate_limited", "http_status": 429}
+    )
+    assert ref_429_acc["error_code"] == "gemini_quota_exhausted"
+    assert ref_429_acc["http_status"] == 429
+    assert all("linux" not in ua for ua in account_mod.build_hub_fallback_user_agents("windows"))
+
+    # 4. refresh_oauth_token honors oauth_client_id hint and backs off once on 429 without cycling clients,
+    #    and probe_oauth_refresh_import preserves http_status=429 and error_kind="rate_limited".
+    oauth_cfg = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer.apps.googleusercontent.com",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
+        "KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_ID": "cid-enterprise.apps.googleusercontent.com",
+        "KIN_GEMINI_OAUTH_ENTERPRISE_CLIENT_SECRET": "sec-enterprise",
+    }
+    tried_clients = []
+
+    def fake_post_429(proxy_url, url, form_fields, *, timeout=10):
+        tried_clients.append(form_fields.get("client_id"))
+        return 429, {"error": "rate_limit_exceeded", "error_description": "Too Many Requests"}
+
+    with (
+        patch.object(account_mod, "post_form_json", side_effect=fake_post_429),
+        patch.object(account_mod.time, "sleep") as sleep_mock,
+    ):
+        res_429 = account_mod.probe_oauth_refresh_import(
+            PROXY,
+            {
+                "refresh_token": "1//06RateLimitedRt_12345",
+                "oauth_client_id": "cid-enterprise.apps.googleusercontent.com",
+            },
+            oauth_clients=oauth_cfg,
+            platform="windows",
+        )
+    assert tried_clients == [
+        "cid-enterprise.apps.googleusercontent.com",
+        "cid-enterprise.apps.googleusercontent.com",
+    ], f"expected oauth_client_id prioritized and no client cycling on 429, got {tried_clients}"
+    assert sleep_mock.called
+    assert res_429["http_status"] == 429
+    assert res_429["error_kind"] == "rate_limited"
+    assert res_429["account"]["http_status"] == 429
+    assert res_429["account"]["error_kind"] == "rate_limited"
+
+    # 5. Host create & authorize-rt forward computer_profile.platform, surface 429 gemini_quota_exhausted,
+    #    and skip duplicate background _schedule_provision_locked when call_models + ok state already populated.
+    class PlatformFixtureHost(host_mod.Host):
+        def payload_config(self):
+            return self.payload, True, self.public_key, None, "0.4.13"
+
+        def payload_identity(self, source, public_key, digest):
+            return digest
+
+        def verify_payload(self, source, public_key, install=False):
+            return "0.4.13"
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-rt-429-platform-") as temporary:
+        directory = Path(temporary)
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=1000,
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=None,
+        )
+        seen_platforms = []
+
+        def fake_read_account_ok(uid, proxy_url, method, **kwargs):
+            seen_platforms.append((method, kwargs.get("platform")))
+            return {
+                "account": {
+                    "state": "ok",
+                    "email": "win-rt@example.test",
+                    "project_id": "proj-win",
+                    "models": ["gemini-3-pro"],
+                    "checked_at": "2026-12-08T00:00:00+00:00",
+                },
+                "token_doc": {
+                    "token": {
+                        "access_token": "ya29.win",
+                        "refresh_token": "1//06WinPlatformRt_12345",
+                        "token_type": "Bearer",
+                        "expiry": "2035-01-01T00:00:00Z",
+                    },
+                    "auth_method": "consumer",
+                },
+            }
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "read_account", side_effect=fake_read_account_ok),
+            patch.object(host_mod.os, "chown"),
+        ):
+            host = PlatformFixtureHost(args)
+            created = host._request(
+                "create",
+                {
+                    "name": "win-rt@example.test",
+                    "proxy_id": "px-1",
+                    "proxy_url": PROXY,
+                    "auth_method": "oauth",
+                    "oauth_account": {"refresh_token": "1//06WinPlatformRt_12345"},
+                    "computer_profile": {
+                        "schema_version": 1,
+                        "platform": "windows",
+                        "fingerprint_rev": 1,
+                        "egress": {"bound_ip": "198.51.100.10", "request_ip_address": "198.51.100.10"},
+                        "device": {
+                            "hostname": "DESKTOP-WINRT1",
+                            "machine_id": "a" * 32,
+                            "hardware_uuid": "11111111-1111-4111-8111-111111111111",
+                            "installation_id": "22222222-2222-4222-8222-222222222222",
+                        },
+                        "account": {},
+                        "telemetry": {"enabled": True},
+                    },
+                },
+            )
+            env_id = created["id"]
+            assert seen_platforms == [("oauth_refresh_import", "windows")]
+            # Already has call_models + state == "ok" -> must NOT queue duplicate background provision even when egress is set
+            host.egress = Path("/bin/true")
+            assert host._schedule_provision_locked(env_id, PROXY) is False
+            assert env_id not in getattr(host, "_provisioning", set())
+
+            # authorize-rt also passes platform="windows", propagates 429 cleanly even on partial state,
+            # AND atomic proxy switch leaves existing proxy_id/account/call_models untouched on failure!
+            host.environments[env_id]["call_models"] = ["gemini-3-pro"]
+            with patch.object(
+                host,
+                "probe_refresh_imported_account",
+                return_value={
+                    "account": {
+                        "state": "partial",
+                        "error_code": "gemini_quota_exhausted",
+                        "error_kind": "rate_limited",
+                        "http_status": 429,
+                        "checked_at": "2026-12-08T00:00:00+00:00",
+                    },
+                    "error_kind": "rate_limited",
+                    "http_status": 429,
+                },
+            ) as probe_mock:
+                try:
+                    host._request(
+                        "authorize-rt",
+                        {
+                            "id": env_id,
+                            "previous_proxy_id": "px-1",
+                            "proxy_id": "px-2",
+                            "proxy_url": "http://user:pass@198.51.100.20:8080",
+                            "request_ip_address": "198.51.100.20",
+                            "oauth_account": {"refresh_token": "1//06WinPlatformRt_99999"},
+                        },
+                    )
+                    raise AssertionError("expected Failure 429 on rate-limited authorize-rt")
+                except host_mod.Failure as err:
+                    assert err.status == 429 and err.code == "gemini_quota_exhausted"
+                assert probe_mock.call_args.kwargs.get("platform") == "windows"
+            # Existing env must be 100% intact after failed atomic proxy-switch authorize-rt!
+            assert host.environments[env_id]["proxy_id"] == "px-1"
+            assert host.environments[env_id]["account"]["email"] == "win-rt@example.test"
+            assert host.environments[env_id]["call_models"] == ["gemini-3-pro"]
+
+            # Atomic proxy switch inside authorize-rt succeeds and updates proxy_id + computer_profile egress
+            with (
+                patch.object(
+                    host,
+                    "probe_refresh_imported_account",
+                    return_value={
+                        "account": {
+                            "state": "ok",
+                            "email": "switched@example.test",
+                            "project_id": "proj-switched",
+                            "models": ["gemini-3-pro"],
+                            "checked_at": "2026-12-08T00:01:00+00:00",
+                        },
+                        "token_doc": {
+                            "token": {
+                                "access_token": "ya29.switched",
+                                "refresh_token": "1//06SwitchedRt_12345",
+                                "token_type": "Bearer",
+                                "expiry": "2035-01-01T00:00:00Z",
+                            },
+                            "auth_method": "consumer",
+                        },
+                    },
+                ),
+                patch.object(host, "_schedule_warm_locked"),
+            ):
+                switched = host._request(
+                    "authorize-rt",
+                    {
+                        "id": env_id,
+                        "previous_proxy_id": "px-1",
+                        "proxy_id": "px-2",
+                        "proxy_url": "http://user:pass@198.51.100.20:8080",
+                        "request_ip_address": "198.51.100.20",
+                        "computer_profile": {
+                            "schema_version": 1,
+                            "platform": "windows",
+                            "fingerprint_rev": 1,
+                            "egress": {"bound_ip": "198.51.100.10", "request_ip_address": "198.51.100.20"},
+                            "device": {
+                                "hostname": "DESKTOP-WINRT1",
+                                "machine_id": "a" * 32,
+                                "hardware_uuid": "11111111-1111-4111-8111-111111111111",
+                                "installation_id": "22222222-2222-4222-8222-222222222222",
+                            },
+                            "account": {},
+                            "telemetry": {"enabled": True},
+                        },
+                        "oauth_account": {"refresh_token": "1//06SwitchedRt_12345"},
+                    },
+                )
+            assert switched["proxy_id"] == "px-2"
+            assert host.environments[env_id]["proxy_id"] == "px-2"
+            assert host.environments[env_id]["computer_profile"]["egress"]["request_ip_address"] == "198.51.100.20"
+
+            # _schedule_provision_locked must NOT queue background provision when account is 429 or ineligible
+            host.environments[env_id]["call_models"] = []
+            host.environments[env_id]["account"] = {"state": "partial", "http_status": 429, "error_code": "gemini_quota_exhausted"}
+            assert host._schedule_provision_locked(env_id, PROXY) is False
+            host.environments[env_id]["account"] = {"state": "partial", "eligibility": "ineligible"}
+            assert host._schedule_provision_locked(env_id, PROXY) is False
+
+            # 6. Access-token-only import (`create` with access_token, no refresh_token) must raise 429
+            #    when probe_imported_account hits 429 on loadCodeAssist OR fetchAvailableModels!
+            env_count_before = len(host.environments)
+            for acc_429 in (
+                {
+                    "state": "error",
+                    "http_status": 429,
+                    "error_code": "gemini_quota_exhausted",
+                    "error_kind": "rate_limited",
+                    "checked_at": "2026-12-08T00:00:00+00:00",
+                },
+                {
+                    "state": "partial",
+                    "http_status": 429,
+                    "error_code": "gemini_quota_exhausted",
+                    "error_kind": "rate_limited",
+                    "checked_at": "2026-12-08T00:00:00+00:00",
+                },
+            ):
+                with patch.object(host, "probe_imported_account", return_value=acc_429):
+                    try:
+                        host._request(
+                            "create",
+                            {
+                                "name": "at-only-429@example.test",
+                                "proxy_id": "px-1",
+                                "proxy_url": PROXY,
+                                "auth_method": "oauth",
+                                "oauth_account": {
+                                    "access_token": "ya29.access-only-429-token",
+                                    "expiry_timestamp": 4102444800,
+                                },
+                            },
+                        )
+                        raise AssertionError("expected Failure 429 on access-token-only import")
+                    except host_mod.Failure as err:
+                        assert err.status == 429 and err.code == "gemini_quota_exhausted"
+            assert len(host.environments) == env_count_before
+
+    # 7. probe_oauth_token(..., imported=True) sets error_kind='rate_limited' on 429,
+    #    and probe_oauth_token detects 429 across ALL four endpoints (user, assist, model, summary)
+    #    while falling back Daily -> Sandbox (never Prod) for fetchAvailableModels & retrieveUserQuotaSummary.
+    with (
+        patch.object(account_mod, "get_json", side_effect=fake_get_json_429),
+        patch.object(account_mod.time, "sleep"),
+    ):
+        imp_429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.imp-429"}, "auth_method": "consumer"},
+            imported=True,
+            platform="windows",
+        )
+    assert imp_429["state"] == "error"
+    assert imp_429["http_status"] == 429
+    assert imp_429["error_code"] == "gemini_quota_exhausted"
+    assert imp_429["error_kind"] == "rate_limited"
+
+    # 7a. fetchAvailableModels & retrieveUserQuotaSummary fall back Daily -> Sandbox (never Prod) on 429/503
+    fallback_urls = []
+
+    def fake_daily_to_sandbox_ok(proxy_url, url, header=None, body=None, *, timeout=10):
+        fallback_urls.append(url)
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "sandbox@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-sb", "currentTier": {"id": "free-tier"}}
+        if url == account_mod.CODE_ASSIST_DAILY + "fetchAvailableModels":
+            return 429, {"error": {"code": 429, "message": "daily models 429"}}
+        if url == account_mod.CODE_ASSIST_SANDBOX + "fetchAvailableModels":
+            return 200, {"models": {"gemini-3-pro": {"modelProvider": "MODEL_PROVIDER_GOOGLE"}}}
+        if url == account_mod.CODE_ASSIST_DAILY + "retrieveUserQuotaSummary":
+            return 503, {"error": {"code": 503, "message": "daily summary 503"}}
+        if url == account_mod.CODE_ASSIST_SANDBOX + "retrieveUserQuotaSummary":
+            return 200, {
+                "groups": [
+                    {
+                        "displayName": "Gemini",
+                        "buckets": [
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.9}
+                        ],
+                    }
+                ]
+            }
+        raise AssertionError(f"unexpected URL (must not hit Prod for quota APIs): {url}")
+
+    with (
+        patch.object(account_mod, "get_json", side_effect=fake_daily_to_sandbox_ok),
+        patch.object(account_mod.time, "sleep") as sb_sleep,
+    ):
+        sb_ok = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.sb-ok"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert sb_ok["state"] == "ok"
+    assert sb_ok["models"] == ["gemini-3-pro"]
+    assert len(sb_ok["quota_groups"]) == 1
+    assert sb_sleep.called
+    assert not any(u.startswith(account_mod.CODE_ASSIST) for u in fallback_urls)
+
+    # 7b. 429 on fetchAvailableModels (Daily + Sandbox both 429) -> state='error', http_status=429, error_kind='rate_limited'
+    def fake_model_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "m429@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-m429", "currentTier": {"id": "free-tier"}}
+        if url.endswith("fetchAvailableModels"):
+            assert not url.startswith(account_mod.CODE_ASSIST), f"must not hit Prod: {url}"
+            return 429, {"error": {"code": 429, "message": "models rate limited"}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            return 200, {"groups": []}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with (
+        patch.object(account_mod, "get_json", side_effect=fake_model_429),
+        patch.object(account_mod.time, "sleep"),
+    ):
+        m429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.m429"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert m429["state"] == "error"
+    assert m429["http_status"] == 429
+    assert m429["error_code"] == "gemini_quota_exhausted"
+    assert m429["error_kind"] == "rate_limited"
+
+    # 7c. 429 on retrieveUserQuotaSummary (Daily + Sandbox both 429, while user/assist/models=200)
+    #     must NOT be silently dropped -> state='error', http_status=429, error_kind='rate_limited'
+    summary_429_urls = []
+
+    def fake_summary_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "s429@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-s429", "currentTier": {"id": "free-tier"}}
+        if url.endswith("fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            summary_429_urls.append(url)
+            return 429, {"error": {"code": 429, "message": "summary rate limited"}}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with (
+        patch.object(account_mod, "get_json", side_effect=fake_summary_429),
+        patch.object(account_mod.time, "sleep") as sum_sleep,
+    ):
+        s429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.s429"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert summary_429_urls == [
+        account_mod.CODE_ASSIST_DAILY + "retrieveUserQuotaSummary",
+        account_mod.CODE_ASSIST_SANDBOX + "retrieveUserQuotaSummary",
+    ]
+    assert sum_sleep.called
+    assert s429["state"] == "error"
+    assert s429["http_status"] == 429
+    assert s429["error_code"] == "gemini_quota_exhausted"
+    assert s429["error_kind"] == "rate_limited"
+
+    # 7d. 429 on userinfo (while assist/models=200) -> state='error', http_status=429, error_kind='rate_limited'
+    def fake_user_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        if url == account_mod.GOOGLE_USERINFO:
+            return 429, {"error": {"code": 429, "message": "userinfo rate limited"}}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-u429", "currentTier": {"id": "free-tier"}}
+        if url.endswith("fetchAvailableModels"):
+            return 200, {"models": {"gemini-3-pro": {}}}
+        if url.endswith("retrieveUserQuotaSummary"):
+            return 200, {"groups": []}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_user_429):
+        u429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.u429"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert u429["state"] == "error"
+    assert u429["http_status"] == 429
+    assert u429["error_code"] == "gemini_quota_exhausted"
+    assert u429["error_kind"] == "rate_limited"
+
+    # 7e. 429 on onboardUser must immediately fail with 429 WITHOUT firing fetchAvailableModels/retrieveUserQuotaSummary
+    onboard_429_calls = []
+
+    def fake_onboard_429(proxy_url, url, header=None, body=None, *, timeout=10):
+        onboard_429_calls.append(url)
+        if url == account_mod.GOOGLE_USERINFO:
+            return 200, {"email": "onboard429@example.test"}
+        if url.endswith("loadCodeAssist"):
+            return 200, {"allowedTiers": [{"id": "free-tier", "isDefault": True}]}
+        if url.endswith("onboardUser"):
+            return 429, {"error": {"code": 429, "message": "onboard rate limited"}}
+        raise AssertionError(f"must not call {url} after onboardUser 429")
+
+    with patch.object(account_mod, "get_json", side_effect=fake_onboard_429):
+        ob429 = account_mod.probe_oauth_token(
+            PROXY,
+            {"token": {"access_token": "ya29.ob429"}, "auth_method": "consumer"},
+            platform="windows",
+        )
+    assert ob429["state"] == "error"
+    assert ob429["http_status"] == 429
+    assert ob429["error_code"] == "gemini_quota_exhausted"
+    assert ob429["error_kind"] == "rate_limited"
+    assert not any(u.endswith("fetchAvailableModels") or u.endswith("retrieveUserQuotaSummary") for u in onboard_429_calls)
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -1577,4 +2171,5 @@ if __name__ == "__main__":
     test_read_account_timeout_and_periodic_transient_tolerance()
     test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable()
     test_credential_json_export_and_in_place_rt_reauthorization()
+    test_strict_proxy_antigravity_ua_daily_first_and_429_backoff()
     print("OK")

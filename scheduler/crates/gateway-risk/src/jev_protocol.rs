@@ -301,15 +301,29 @@ impl VerdictCache {
         if ttl.is_zero() {
             return;
         }
-        if !self.map.contains_key(&key) {
+        if self.map.remove(&key).is_some() {
+            self.order.retain(|k| k != &key);
+        }
+        while let Some(front) = self.order.front() {
+            if self.map.get(front).is_some_and(|e| e.expires_at <= now) {
+                if let Some(expired) = self.order.pop_front() {
+                    self.map.remove(&expired);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.map.len() >= VERDICT_CACHE_MAX_ITEMS {
+            self.map.retain(|_, v| v.expires_at > now);
+            self.order.retain(|k| self.map.contains_key(k));
             while self.map.len() >= VERDICT_CACHE_MAX_ITEMS {
                 let Some(front) = self.order.pop_front() else {
                     break;
                 };
                 self.map.remove(&front);
             }
-            self.order.push_back(key.clone());
         }
+        self.order.push_back(key.clone());
         self.map.insert(
             key,
             CachedVerdict {
@@ -641,11 +655,19 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
                     let parsed: JevSystemOneResponse = match serde_json::from_slice(&resp.body) {
                         Ok(p) => p,
                         Err(_) => {
-                            return Ok(JevClassification::unavailable("审核评分无效"));
+                            skipped_urls.insert(target.url.clone());
+                            if first_http_err.is_none() {
+                                first_http_err = Some("审核评分无效".to_owned());
+                            }
+                            continue;
                         }
                     };
                     let Some(verdict) = evaluate_systemone_decision(&parsed, &cfg) else {
-                        return Ok(JevClassification::unavailable("审核评分无效"));
+                        skipped_urls.insert(target.url.clone());
+                        if first_http_err.is_none() {
+                            first_http_err = Some("审核评分无效".to_owned());
+                        }
+                        continue;
                     };
 
                     if !target.api_key.is_empty() {
@@ -1348,5 +1370,94 @@ mod tests {
             parsed.prescreen.unwrap().system_prompt,
             DEFAULT_PRESCREEN_SYSTEM_PROMPT
         );
+    }
+
+    #[tokio::test]
+    async fn systemone_fails_over_to_backup_host_when_primary_returns_invalid_200_payload() {
+        let transport = Arc::new(MockTransport::new(vec![
+            // Primary relay returns HTML 200 challenge/proxy page instead of JEV JSON
+            Ok(JevHttpResponse {
+                status: 200,
+                body: b"<html><body>502 gateway html on 200</body></html>".to_vec(),
+            }),
+            // Backup JEV host returns valid scores
+            Ok(JevHttpResponse {
+                status: 200,
+                body: serde_json::to_vec(&json!({
+                    "answers": {
+                        "usage_policy": { "noul": 0.96 },
+                        "nsfw": { "noul": 0.99 },
+                        "abuse": { "noul": 0.94 },
+                        "distill": { "noul": 0.97 }
+                    }
+                }))
+                .unwrap(),
+            }),
+        ]));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+        let cfg = json!({
+            "enabled": true,
+            "provider": "jev",
+            "api_keys": [
+                "https://bad-relay.example/v1/systemone key-a",
+                "https://backup-jev.example/v1/systemone key-b"
+            ],
+            "safety_threshold": 0.5,
+            "dedup_sec": 60
+        });
+        let res = classifier
+            .classify(
+                "Check how tokio::select handles cancellation",
+                &cfg,
+                "req-fo-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.action, JevAction::Pass);
+        assert_eq!(transport.recorded_calls().len(), 2);
+    }
+
+    #[test]
+    fn verdict_cache_refreshes_reinserted_key_order_and_purges_expired_before_live_eviction() {
+        let mut cache = VerdictCache::default();
+        let t0 = Instant::now();
+        let ttl_short = Duration::from_secs(5);
+        let ttl_long = Duration::from_secs(120);
+
+        cache.insert(
+            "hot-key".to_owned(),
+            JevClassification::safe(Some(0.95), Some(0.45)),
+            ttl_short,
+            t0,
+        );
+        for i in 1..VERDICT_CACHE_MAX_ITEMS {
+            cache.insert(
+                format!("filler-{i}"),
+                JevClassification::safe(Some(0.9), Some(0.4)),
+                ttl_long,
+                t0,
+            );
+        }
+
+        // `hot-key` expires at t0 + 6s and is freshly re-classified & re-inserted with long TTL.
+        let t1 = t0 + Duration::from_secs(6);
+        assert!(cache.get("hot-key", t1).is_none());
+        cache.insert(
+            "hot-key".to_owned(),
+            JevClassification::safe(Some(0.99), Some(0.49)),
+            ttl_long,
+            t1,
+        );
+
+        // Inserting a brand-new key at capacity must evict `filler-1`, NOT the newly refreshed `hot-key`.
+        cache.insert(
+            "newcomer".to_owned(),
+            JevClassification::safe(Some(0.88), Some(0.38)),
+            ttl_long,
+            t1,
+        );
+        assert!(cache.get("hot-key", t1).is_some());
+        assert!(cache.get("newcomer", t1).is_some());
+        assert!(cache.get("filler-1", t1).is_none());
     }
 }

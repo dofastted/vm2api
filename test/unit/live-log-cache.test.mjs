@@ -1,6 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { LiveLogCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
+import fs from 'node:fs'
+import { EntityCache, OWNER_KEYS_PREFIX } from '../../src/lib/cache/entity-cache.mjs'
+import {
+  BillingCache,
+  ConcurrencyCache,
+  DashboardCache,
+  LiveLogCache,
+  MultiTierCacheClient,
+  closeCacheRuntime,
+  initCacheRuntime,
+} from '../../src/lib/cache/index.mjs'
+import { isSameRedisConfig, resolveRedisConfig, resolveRedisStateConfig } from '../../src/lib/db/pg/config.mjs'
+import { withCredentialRefreshLock } from '../../src/lib/oauth/oauth-credentials.mjs'
+import { classifyJev, resumePausedJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
 
 /** Minimal in-memory Redis mock supporting LiveLogCache commands, pipelines + Lua scripts. */
 function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = {}) {
@@ -948,4 +961,564 @@ test('MultiTierCacheClient getOrSetSWR bypass invalidates slower inflight load a
   } finally {
     await client.close()
   }
+})
+
+test('MultiTierCacheClient.invalidate resolves depth >3 versioned Redis keys via extraPrefixes without bumping epochs', async () => {
+  const mockRedis = createLiveMockRedis()
+  mockRedis.get = async (k) => (await mockRedis.mget(k))[0]
+  mockRedis.publish = async () => 1
+
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  try {
+    const deepPrefix = 'a:b:c:d:'
+    const prefixes = ['a:', 'a:b:', 'a:b:c:', deepPrefix]
+    const k1 = 'a:b:c:d:k1'
+    const k2 = 'a:b:c:d:k2'
+
+    // Seed non-zero epoch on depth-4 prefix so default auto-prefix resolution (depth <= 3) differs.
+    await client.invalidate({ prefixes: [deepPrefix], broadcast: false })
+    const epochBefore = mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value
+    assert.equal(epochBefore, '1')
+
+    await client.set(k1, { id: 1 }, { ttlMs: 30_000, prefixes })
+    await client.set(k2, { id: 2 }, { ttlMs: 30_000, prefixes })
+    const rk1 = await client.resolveRedisKey(k1, prefixes)
+    const rk2 = await client.resolveRedisKey(k2, prefixes)
+    const rk1Default = await client.resolveRedisKey(k1)
+    assert.notEqual(rk1, rk1Default, 'depth-4 prefix epoch must produce a distinct versioned Redis key')
+    assert.equal(mockRedis.store.has(rk1), true)
+    assert.equal(mockRedis.store.has(rk2), true)
+
+    // Without extraPrefixes, single-key invalidate misses the depth-4 versioned Redis key.
+    await client.invalidate({ keys: [k1], broadcast: false })
+    assert.equal(mockRedis.store.has(rk1), true)
+
+    // With extraPrefixes, single-key invalidate deletes k1 cleanly without bumping epoch or evicting sibling k2.
+    await client.invalidate({ keys: [k1], extraPrefixes: [deepPrefix], broadcast: false })
+    assert.equal(mockRedis.store.has(rk1), false, 'depth-4 versioned key must be actively deleted')
+    assert.equal(mockRedis.store.has(rk2), true, 'sibling key must remain cached')
+    assert.equal(
+      mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value,
+      epochBefore,
+      'extraPrefixes must not bump epoch',
+    )
+    assert.equal((await client.get(k2, { prefixes })).hit, true)
+
+    // Combining keys + prefixes deletes the pre-bump versioned Redis key AND bumps the prefix epoch.
+    await client.invalidate({ keys: [k2], prefixes: [deepPrefix], broadcast: false })
+    assert.equal(mockRedis.store.has(rk2), false, 'pre-bump versioned key must be actively deleted')
+    assert.equal(mockRedis.store.get(`vm2api:epoch:${deepPrefix}`)?.value, '2')
+  } finally {
+    client.redis = null
+    client.redisReady = false
+    await client.close()
+  }
+})
+
+test('EntityCache OWNER_KEYS_PREFIX stays <= 3 colons and stays coherent with invalidateNames(api_keys)', async () => {
+  assert.equal(OWNER_KEYS_PREFIX, 'entity:ownerkeys:')
+  assert.ok((OWNER_KEYS_PREFIX.match(/:/g) || []).length <= 3, 'prefix depth must not exceed MAX_AUTO_PREFIX_DEPTH')
+
+  // Guard against reintroducing legacy depth-4 owner-keys prefix in usage-logs-view.mjs.
+  const usageLogsSrc = fs.readFileSync(new URL('../../src/lib/db/repos/usage-logs-view.mjs', import.meta.url), 'utf8')
+  assert.equal(usageLogsSrc.includes('entity:names:api_keys:owner-keys:'), false)
+  assert.equal(usageLogsSrc.includes("'entity:ownerkeys:'"), true)
+
+  const mockRedis = createLiveMockRedis()
+  mockRedis.get = async (k) => (await mockRedis.mget(k))[0]
+  mockRedis.publish = async () => 1
+
+  const client = new MultiTierCacheClient({ redisConfig: null })
+  client.redis = mockRedis
+  client.redisReady = true
+  const entity = new EntityCache(client)
+  const ownerPrefixes = ['entity:', OWNER_KEYS_PREFIX]
+  try {
+    await client.set(`${OWNER_KEYS_PREFIX}u1`, ['k1'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await client.set(`${OWNER_KEYS_PREFIX}u2`, ['k2'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.getEntityNames('api_keys', ['k1'], async () => new Map([['k1', 'Key One']]))
+
+    // Single-owner invalidation evicts only u1 on both L1 and Redis L2.
+    await entity.invalidateOwnerKeys('u1')
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u1`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u1`, { prefixes: ownerPrefixes })).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u2`, { prefixes: ownerPrefixes })).hit, true)
+
+    // invalidateNames('api_keys') clears BOTH api_keys names and ownerkeys across L1 & L2.
+    await client.set(`${OWNER_KEYS_PREFIX}u1`, ['k1'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.invalidateNames('api_keys')
+    assert.equal(client.getL1('entity:names:api_keys:k1').hit, false)
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u1`).hit, false)
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u2`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u1`, { prefixes: ownerPrefixes })).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u2`, { prefixes: ownerPrefixes })).hit, false)
+
+    // invalidateNames() (full flush) also clears ownerkeys.
+    await client.set(`${OWNER_KEYS_PREFIX}u3`, ['k3'], { ttlMs: 30_000, prefixes: ownerPrefixes })
+    await entity.invalidateNames()
+    assert.equal(client.getL1(`${OWNER_KEYS_PREFIX}u3`).hit, false)
+    assert.equal((await client.get(`${OWNER_KEYS_PREFIX}u3`, { prefixes: ownerPrefixes })).hit, false)
+  } finally {
+    client.redis = null
+    client.redisReady = false
+    await client.close()
+  }
+})
+
+test('resolveRedisStateConfig, isSameRedisConfig, and initCacheRuntime single-Redis fallback', async () => {
+  assert.equal(resolveRedisStateConfig({ env: {} }), null)
+  assert.equal(resolveRedisStateConfig({ env: { REDIS_STATE_URL: '   ' } }), null)
+  // Default docker-compose.yml single-Redis env inherits REDIS_PASSWORD into REDIS_STATE_PASSWORD
+  // alongside port/db/tls defaults; without REDIS_STATE_URL or REDIS_STATE_HOST it must stay null.
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_STATE_URL: '',
+        REDIS_STATE_HOST: '',
+        REDIS_STATE_PORT: '6380',
+        VM2API_REDIS_STATE_PORT: '6380',
+        REDIS_STATE_PASSWORD: 'inherited-password',
+        VM2API_REDIS_STATE_PASSWORD: 'inherited-password',
+        REDIS_STATE_DB: '0',
+        REDIS_STATE_ENABLE_TLS: '0',
+      },
+    }),
+    null,
+    'REDIS_STATE_PASSWORD alone must NOT trigger dual-Redis when URL and HOST are unset/empty',
+  )
+  assert.equal(
+    resolveRedisStateConfig({ env: { VM2API_REDIS_DISABLED: '1', REDIS_STATE_URL: 'redis://127.0.0.1:6380/0' } }),
+    null,
+  )
+
+  const fromUrl = resolveRedisStateConfig({
+    env: {
+      VM2API_REDIS_STATE_URL: 'rediss://:pref@state.internal:6380/2',
+      REDIS_STATE_URL: 'redis://127.0.0.1:6380/0',
+      VM2API_REDIS_KEY_PREFIX: 'custom:',
+    },
+  })
+  assert.equal(fromUrl.url, 'rediss://:pref@state.internal:6380/2')
+  assert.equal(fromUrl.keyPrefix, 'custom:')
+
+  const fromFields = resolveRedisStateConfig({
+    env: {
+      REDIS_STATE_HOST: '127.0.0.1',
+      VM2API_REDIS_STATE_PORT: '6380',
+      REDIS_STATE_PASSWORD: 'secret',
+      REDIS_STATE_DB: '3',
+      REDIS_STATE_ENABLE_TLS: '1',
+    },
+  })
+  assert.equal(fromFields.host, '127.0.0.1')
+  assert.equal(fromFields.port, 6380)
+  assert.equal(fromFields.password, 'secret')
+  assert.equal(fromFields.db, 3)
+  assert.deepEqual(fromFields.tls, {})
+  assert.equal(fromFields.keyPrefix, 'vm2api:')
+
+  // Canonical endpoint equivalence prevents duplicate connections when REDIS_STATE_URL aliases REDIS_URL
+  const cacheUrlA = resolveRedisConfig({ env: { REDIS_URL: 'redis://:pw@127.0.0.1:6379' } })
+  const cacheUrlB = resolveRedisStateConfig({ env: { REDIS_STATE_URL: 'redis://:pw@127.0.0.1:6379/0' } })
+  const cacheFields = resolveRedisConfig({
+    env: { REDIS_HOST: '127.0.0.1', REDIS_PORT: '6379', REDIS_PASSWORD: 'pw', REDIS_DB: '0' },
+  })
+  assert.equal(isSameRedisConfig(cacheUrlA, cacheUrlB), true)
+  assert.equal(isSameRedisConfig(cacheUrlB, cacheFields), true)
+  assert.equal(
+    isSameRedisConfig(
+      { url: 'redis://[::1]:6379/', keyPrefix: 'vm2api:' },
+      { host: '::1', port: 6379, db: 0, keyPrefix: 'vm2api:' },
+    ),
+    true,
+  )
+  assert.equal(
+    isSameRedisConfig(cacheUrlA, resolveRedisStateConfig({ env: { REDIS_STATE_URL: 'redis://:pw@127.0.0.1:6380/0' } })),
+    false,
+  )
+  assert.equal(
+    isSameRedisConfig(cacheUrlA, resolveRedisStateConfig({ env: { REDIS_STATE_URL: 'redis://:pw@127.0.0.1:6379/1' } })),
+    false,
+  )
+  assert.equal(
+    isSameRedisConfig(
+      cacheUrlA,
+      resolveRedisStateConfig({ env: { REDIS_STATE_URL: 'rediss://:pw@127.0.0.1:6379/0' } }),
+    ),
+    false,
+  )
+  assert.equal(
+    isSameRedisConfig(
+      { url: 'redis://127.0.0.1:6379/0', keyPrefix: 'a:' },
+      { url: 'redis://127.0.0.1:6379/0', keyPrefix: 'b:' },
+    ),
+    false,
+  )
+
+  // Single-Redis / L1-only runtime aliases stateClient === client with dual_redis: false
+  await closeCacheRuntime()
+  try {
+    const rt = await initCacheRuntime({ redisConfig: null, redisStateConfig: null })
+    assert.equal(rt.stateClient, rt.client)
+    assert.equal(rt.billing.stateCache, rt.client)
+    assert.equal(rt.dashboard.stateCache, rt.client)
+    assert.equal(rt.liveLogs.stateCache, rt.client)
+    assert.equal(rt.concurrency.cache, rt.client)
+    assert.equal(rt.stats().dual_redis, false)
+  } finally {
+    await closeCacheRuntime()
+  }
+})
+
+test('Dual-Redis split routes stateful keys to stateClient and cache keys to cacheClient (including eviction, duplicates, cross-instance finish, and JEV pause)', async () => {
+  const cacheRedis = createLiveMockRedis()
+  const stateRedis = createLiveMockRedis()
+  // Extend mock eval/set for lock SET NX, Lua release/renew, and BillingCache scripts
+  const attachExtraRedis = (r) => {
+    const origSet = r.set.bind(r)
+    const origEval = r.eval.bind(r)
+    r.get = async (k) => {
+      const e = r.store.get(k)
+      return e && e.type === 'str' ? e.value : null
+    }
+    r.pttl = async () => 30_000
+    r.publish = async () => 1
+    r.time = async () => [String(Math.floor(Date.now() / 1000)), '0']
+    r.set = async (k, v, ...args) => {
+      if (args.some((a) => String(a).toUpperCase() === 'NX') && r.store.has(k)) return null
+      return origSet(k, v, ...args)
+    }
+    r.eval = async (script, numKeys, ...rest) => {
+      const keys = rest.slice(0, numKeys)
+      const args = rest.slice(numKeys)
+      if (script.includes("redis.call('GET', KEYS[1]) == ARGV[1]")) {
+        const cur = r.store.get(keys[0])?.value
+        if (cur !== args[0]) return 0
+        if (script.includes('PEXPIRE')) return r.pexpire(keys[0], Number(args[1]))
+        return r.del(keys[0])
+      }
+      if (script.includes('HINCRBYFLOAT') && script.includes('SADD')) {
+        const [hashKey, dirtyKey] = keys
+        r.store.set(hashKey, { type: 'hash', value: { requests: args[0], cost: args[6] }, expiresAt: 0 })
+        r.store.set(dirtyKey, { type: 'set', value: new Set([args[8]]), expiresAt: 0 })
+        return 1
+      }
+      if (script.includes('local delta = tonumber(ARGV[1])')) {
+        const cur = Number(r.store.get(keys[0])?.value || 0)
+        const next = cur + Number(args[0])
+        await origSet(keys[0], String(next), 'PX', Number(args[1]))
+        return String(next)
+      }
+      return origEval(script, numKeys, ...rest)
+    }
+  }
+  attachExtraRedis(cacheRedis)
+  attachExtraRedis(stateRedis)
+
+  const cacheClient = new MultiTierCacheClient({ redisConfig: null })
+  cacheClient.redis = cacheRedis
+  cacheClient.redisReady = true
+  const stateClient = new MultiTierCacheClient({ redisConfig: null, enablePubSub: false })
+  stateClient.redis = stateRedis
+  stateClient.redisReady = true
+  cacheClient.setLockClient(stateClient)
+
+  const liveA = new LiveLogCache(cacheClient, { stateClient, reqTtlMs: 300_000, recentTtlMs: 15_000 })
+  const liveB = new LiveLogCache(cacheClient, { stateClient, reqTtlMs: 300_000, recentTtlMs: 15_000 })
+
+  try {
+    // 1. LiveLogCache: live:inflight/live:req/live:recent -> cacheRedis; live:sess:conc -> stateRedis
+    const t0 = Date.now()
+    await liveA.startRequest('split_1', { started_at: t0, session_id: 's_split', model: 'claude' })
+    await liveA.flushPending()
+    assert.equal(cacheRedis.store.has('vm2api:live:req:split_1'), true)
+    assert.equal(cacheRedis.store.has('vm2api:live:inflight'), true)
+    assert.equal(cacheRedis.store.has('vm2api:live:sess:conc:s_split'), false)
+    assert.equal(stateRedis.store.get('vm2api:live:sess:conc:s_split')?.value, '1')
+    assert.equal(stateRedis.store.has('vm2api:live:req:split_1'), false)
+    assert.equal((await liveA.getActiveSessionCounts(['s_split'])).get('s_split'), 1)
+
+    // Duplicate pre-flush finishRequest must preserve stateConcFlushed and decrement exactly once
+    await liveA.finishRequest('split_1', { status: 200, completed_at: t0 + 10 })
+    await liveA.finishRequest('split_1', { status: 200, completed_at: t0 + 11 })
+    await liveA.flushPending()
+    assert.equal(cacheRedis.store.has('vm2api:live:req:split_1'), false)
+    assert.equal(cacheRedis.store.has('vm2api:live:recent:req:split_1'), true)
+    assert.equal(cacheRedis.store.has('vm2api:live:sess:conc:s_split'), false)
+    assert.equal(stateRedis.store.has('vm2api:live:sess:conc:s_split'), false)
+
+    // Post-flush duplicate finish must stay idempotent even when another request shares the session
+    await liveA.startRequest('split_keep', { started_at: t0 + 20, session_id: 's_split', model: 'claude' })
+    await liveA.flushPending()
+    await liveA.finishRequest('split_1', { status: 200, completed_at: t0 + 21 })
+    await liveA.flushPending()
+    assert.equal(stateRedis.store.get('vm2api:live:sess:conc:s_split')?.value, '1')
+
+    // Simulated volatile-lru eviction of live:inflight in cacheRedis must NOT leak live:sess:conc in stateRedis
+    cacheRedis.store.delete('vm2api:live:inflight')
+    await liveA.finishRequest('split_keep', { status: 200, completed_at: t0 + 30 })
+    await liveA.flushPending()
+    assert.equal(stateRedis.store.has('vm2api:live:sess:conc:s_split'), false)
+
+    // Cross-instance finish (started on A, finished on B) decrements stateRedis once via removed === 1
+    await liveA.startRequest('split_xinst', { started_at: t0 + 40, session_id: 's_xinst', model: 'claude' })
+    await liveA.flushPending()
+    assert.equal(stateRedis.store.get('vm2api:live:sess:conc:s_xinst')?.value, '1')
+    await liveB.finishRequest('split_xinst', { session_id: 's_xinst', status: 200, completed_at: t0 + 50 })
+    await liveB.flushPending()
+    assert.equal(stateRedis.store.has('vm2api:live:sess:conc:s_xinst'), false)
+
+    // Start + finish in same micro-batch (finish_unflushed) writes recent to cacheRedis and 0 keys to stateRedis
+    const statePipesBefore = stateRedis.pipelineExecCount
+    await liveA.startRequest('split_fast', { started_at: t0 + 60, session_id: 's_fast', model: 'claude' })
+    await liveA.finishRequest('split_fast', { status: 200, completed_at: t0 + 61 })
+    await liveA.flushPending()
+    assert.equal(stateRedis.pipelineExecCount, statePipesBefore)
+    assert.equal(cacheRedis.store.has('vm2api:live:recent:req:split_fast'), true)
+
+    // High-concurrency unsampled start/finish touches stateRedis only
+    const liveHc = new LiveLogCache(cacheClient, {
+      stateClient,
+      highConcurrencyMode: true,
+      highConcurrencySampleRate: 10,
+    })
+    await liveHc.startRequest('hc_s1', { started_at: t0 + 70, session_id: 's_hc' }) // sampled (#1)
+    await liveHc.startRequest('hc_s2', { started_at: t0 + 71, session_id: 's_hc' }) // unsampled (#2)
+    await liveHc.flushPending()
+    assert.equal(cacheRedis.store.has('vm2api:live:req:hc_s2'), false)
+    assert.equal(stateRedis.store.get('vm2api:live:sess:conc:s_hc')?.value, '2')
+    await liveHc.finishRequest('hc_s2', { status: 200, completed_at: t0 + 72 })
+    await liveHc.finishRequest('hc_s1', { status: 200, completed_at: t0 + 73 })
+    await liveHc.flushPending()
+    assert.equal(stateRedis.store.has('vm2api:live:sess:conc:s_hc'), false)
+    liveHc.clearLocal()
+
+    // Independent fail-open: cacheRedis errors do NOT block live:sess:conc writes to stateRedis
+    cacheRedis.failWrites = true
+    try {
+      await liveA.startRequest('split_cfail', { started_at: t0 + 80, session_id: 's_cfail', model: 'claude' })
+      await liveA.flushPending()
+      assert.equal(stateRedis.store.get('vm2api:live:sess:conc:s_cfail')?.value, '1')
+      await liveA.finishRequest('split_cfail', { status: 200, completed_at: t0 + 81 })
+      await liveA.flushPending()
+      assert.equal(stateRedis.store.has('vm2api:live:sess:conc:s_cfail'), false)
+    } finally {
+      cacheRedis.failWrites = false
+    }
+
+    // 2. BillingCache: billing:bal:* -> cacheRedis; billing:keyusage:* & billing:rl:* -> stateRedis; epoch:* -> cacheRedis
+    const billing = new BillingCache(cacheClient, { stateClient })
+    await billing.setUserBalance('u_split', 50)
+    await billing.accumulateKeyUsage('k_split', { requests: 3, cost: 1.5 })
+    await billing.recordKeyWindowUsage('k_split', '1h', 2.5, 60_000)
+    assert.equal(cacheRedis.store.has('vm2api:billing:bal:u_split'), true)
+    assert.equal(stateRedis.store.has('vm2api:billing:bal:u_split'), false)
+    assert.equal(stateRedis.store.has('vm2api:billing:keyusage:delta:k_split'), true)
+    assert.equal(stateRedis.store.has('vm2api:billing:keyusage:dirty'), true)
+    assert.equal(cacheRedis.store.has('vm2api:billing:keyusage:dirty'), false)
+    assert.equal(stateRedis.store.has('vm2api:billing:rl:k_split:1h'), true)
+    assert.equal(cacheRedis.store.has('vm2api:billing:rl:k_split:1h'), false)
+
+    await billing.invalidateApiKey('k_split')
+    assert.equal(cacheRedis.store.has('vm2api:epoch:billing:rl:k_split:'), true)
+    assert.equal(
+      [...stateRedis.store.keys()].some((k) => k.startsWith('vm2api:epoch:')),
+      false,
+      'epoch:* must never be written to redis-state',
+    )
+    const afterInvRl = await billing.recordKeyWindowUsage('k_split', '1h', 1.0, 60_000)
+    assert.equal(afterInvRl, 1.0, 'versioned billing:rl:* key must reset after epoch bump on redis-cache')
+    assert.equal(
+      [...cacheRedis.store.keys()].some((k) => !k.startsWith('vm2api:epoch:') && k.includes('billing:rl:')),
+      false,
+      'versioned billing:rl:* key must stay on redis-state',
+    )
+    assert.ok(
+      [...stateRedis.store.keys()].some((k) => k.startsWith('vm2api:v:') && k.endsWith(':billing:rl:k_split:1h')),
+      'versioned billing:rl:* key must be created in redis-state after epoch bump',
+    )
+
+    // 3. DashboardCache (dash:* -> cacheRedis, leader:lock:* -> stateRedis) & delegated lock:* -> stateRedis
+    const dash = new DashboardCache(cacheClient, { stateClient })
+    await dash.getOrSetSWR('stats', { k: 1 }, async () => ({ ok: true }), { freshTtlMs: 5_000, ttlMs: 15_000 })
+    assert.ok([...cacheRedis.store.keys()].some((k) => k.startsWith('vm2api:dash:stats:')))
+    assert.equal(
+      [...stateRedis.store.keys()].some((k) => k.startsWith('vm2api:dash:')),
+      false,
+    )
+    const leader = await dash.acquireLeaderLock('agg-split', 10_000)
+    assert.equal(leader.acquired, true)
+    assert.equal(stateRedis.store.has('vm2api:leader:lock:agg-split'), true)
+    assert.equal(cacheRedis.store.has('vm2api:leader:lock:agg-split'), false)
+    assert.equal(await dash.renewLeaderLock('agg-split', leader.token, 15_000), true)
+    assert.equal(await dash.releaseLeaderLock('agg-split', leader.token), true)
+    assert.equal(stateRedis.store.has('vm2api:leader:lock:agg-split'), false)
+
+    const oauthLock = await cacheClient.acquireDistributedLock('oauth_refresh:codex:vm1', { ttlMs: 10_000 })
+    assert.equal(oauthLock.acquired, true)
+    assert.equal(stateRedis.store.has('vm2api:lock:oauth_refresh:codex:vm1'), true)
+    assert.equal(cacheRedis.store.has('vm2api:lock:oauth_refresh:codex:vm1'), false)
+    assert.equal(await cacheClient.renewDistributedLock('oauth_refresh:codex:vm1', oauthLock, 12_000), true)
+    assert.equal(await cacheClient.releaseDistributedLock('oauth_refresh:codex:vm1', oauthLock), true)
+    assert.equal(stateRedis.store.has('vm2api:lock:oauth_refresh:codex:vm1'), false)
+
+    // When redis-cache is down/circuit-open while redis-state is healthy, hasLockRedis stays true
+    // and withCredentialRefreshLock still acquires the distributed lock on redis-state.
+    cacheClient._cbOpenUntil = Date.now() + 60_000
+    assert.equal(cacheClient.hasRedis, false)
+    assert.equal(cacheClient.hasLockRedis, true)
+    let sawLockCacheDown = false
+    try {
+      await withCredentialRefreshLock(
+        'codex:vm-cache-down',
+        async () => {
+          sawLockCacheDown =
+            stateRedis.store.has('vm2api:lock:oauth_refresh:codex:vm-cache-down') &&
+            !cacheRedis.store.has('vm2api:lock:oauth_refresh:codex:vm-cache-down')
+        },
+        { cacheClient, ttlMs: 5_000, waitMs: 100 },
+      )
+    } finally {
+      cacheClient._cbOpenUntil = 0
+    }
+    assert.equal(sawLockCacheDown, true, 'OAuth lock must stay on redis-state when redis-cache circuit is open')
+    assert.equal(stateRedis.store.has('vm2api:lock:oauth_refresh:codex:vm-cache-down'), false)
+
+    // Conversely, when redis-cache is healthy but redis-state is down, hasLockRedis is false (fail-open).
+    stateClient.redisReady = false
+    assert.equal(cacheClient.hasRedis, true)
+    assert.equal(cacheClient.hasLockRedis, false)
+    try {
+      const res = await withCredentialRefreshLock('codex:vm-state-down', async () => 'local-ok', {
+        cacheClient,
+        ttlMs: 5_000,
+        waitMs: 50,
+      })
+      assert.equal(res, 'local-ok')
+    } finally {
+      stateClient.redisReady = true
+    }
+
+    // 4. ConcurrencyCache(stateClient) keeps sticky:* on stateRedis
+    const conc = new ConcurrencyCache(stateClient)
+    await conc.setSticky('sess-sticky-1', { vm: 'vm-1' }, { ttlMs: 60_000 })
+    assert.equal(stateRedis.store.has('vm2api:sticky:sess-sticky-1'), true)
+    assert.equal(cacheRedis.store.has('vm2api:sticky:sess-sticky-1'), false)
+
+    // 5. JEV intercept: risk:jev:pause:* -> stateRedis, risk:jev:verdict:* -> cacheRedis
+    const rtMock = { client: cacheClient, stateClient }
+    const jevCfg = {
+      enabled: true,
+      hard_regex_enabled: false,
+      base_url: 'http://127.0.0.1:9',
+      api_keys: ['sk-jev-split-1', 'sk-jev-split-2'],
+      model: 'jev-latest',
+      timeout_ms: 500,
+      dedup_sec: 60,
+      cache: rtMock,
+    }
+    let firstHit = true
+    const verdict = await classifyJev(
+      'dual redis jev routing probe',
+      jevCfg,
+      async () => {
+        if (firstHit) {
+          firstHit = false
+          return { ok: false, status: 429 }
+        }
+        return { ok: true, json: async () => ({ answers: { usage_policy: { noul: 0.95 } } }) }
+      },
+      t0 + 500,
+    )
+    assert.equal(verdict.action, 'pass')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(
+      [...stateRedis.store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length,
+      1,
+      'risk:jev:pause:* must be stored in redis-state',
+    )
+    assert.equal(
+      [...cacheRedis.store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length,
+      0,
+      'risk:jev:pause:* must NOT be stored in redis-cache',
+    )
+    assert.equal(
+      [...cacheRedis.store.keys()].filter((k) => k.includes('risk:jev:verdict:')).length,
+      1,
+      'risk:jev:verdict:* must be stored in redis-cache',
+    )
+    assert.equal(
+      [...stateRedis.store.keys()].filter((k) => k.includes('risk:jev:verdict:')).length,
+      0,
+      'risk:jev:verdict:* must NOT be stored in redis-state',
+    )
+    const invEvents = []
+    cacheClient.onInvalidate((ev) => invEvents.push(ev))
+    await resumePausedJevKeys(jevCfg, '', t0 + 600, { cache: rtMock })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal([...stateRedis.store.keys()].filter((k) => k.startsWith('vm2api:risk:jev:pause:')).length, 0)
+    assert.ok(invEvents.some((ev) => Array.isArray(ev.keys) && ev.keys.some((k) => k.startsWith('risk:jev:pause:'))))
+  } finally {
+    liveA.clearLocal()
+    liveB.clearLocal()
+    await cacheClient.close()
+    await stateClient.close()
+  }
+})
+
+test('resolveRedisStateConfig disables loopback fallback when primary Redis is external and honors disabled flag', () => {
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+        REDIS_STATE_HOST: '127.0.0.1',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_HOST: '10.20.30.40',
+        REDIS_STATE_HOST: 'localhost',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        VM2API_REDIS_STATE_DISABLED: '1',
+        REDIS_STATE_URL: 'redis://127.0.0.1:6380/0',
+      },
+    }),
+    null,
+  )
+
+  const localDual = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@127.0.0.1:6379/0',
+      REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+      REDIS_STATE_PASSWORD: 'secret',
+    },
+  })
+  assert.equal(localDual?.host, '127.0.0.1')
+  assert.equal(localDual?.port, 6380)
+
+  const explicitOverride = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+      VM2API_REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+    },
+  })
+  assert.equal(explicitOverride?.host, '127.0.0.1')
+  assert.equal(explicitOverride?.port, 6380)
 })

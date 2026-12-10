@@ -17,11 +17,13 @@ import {
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiPromptProblem,
+  cragGeminiSystemPlacementFromCompat,
   geminiWafCatalogFromRouting,
   geminiWafConfigFromRouting,
   geminiWafConfigProblem,
   isGeminiWafPureWildcardPattern,
   normalizeGeminiWafConfig,
+  sanitizeGoogleUiText,
   type GeminiWafCatalog,
   type GeminiWafPreviewResponse,
   type GeminiWafSanitizerConfig,
@@ -123,10 +125,15 @@ describe('Google system prompt panel', () => {
     expect(payload).toEqual({
       provider: 'google',
       mode: 'official_full',
+      system_placement: 'contents',
       system_prompt: {
         official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
         global_prompt: 'Be terse.',
-        caller_system: '‹调用方 system›',
+      },
+      contents_attachment: {
+        placement: 'first_user_message',
+        wrapper: '<attached_system_prompt>',
+        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
       },
     })
     expect(JSON.stringify(payload)).not.toMatch(/crag|antigravity|\bagy\b/i)
@@ -351,10 +358,241 @@ describe('Google system prompt panel', () => {
       provider: 'google',
       mode: 'official_full',
       inbound_system_mode: 'strict_pure',
+      system_placement: 'contents',
+      effective_placement: 'stripped',
       system_prompt: {
         official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
       },
     })
+  })
+
+  it('normalizes, validates, switches, and previews craggemini_system_placement separately from inbound content mode', () => {
+    expect(cragGeminiSystemPlacementFromCompat(undefined)).toBe('contents')
+    expect(
+      cragGeminiSystemPlacementFromCompat({
+        craggemini_system_placement: 'system_prompt_append',
+      })
+    ).toBe('system_prompt_append')
+    for (const alias of [
+      'contents',
+      'CONTENTS',
+      'user_attachment',
+      'userattachment',
+      'attach',
+      'user_contents',
+    ]) {
+      expect(
+        cragGeminiSystemPlacementFromCompat({
+          craggemini_system_placement: alias,
+        })
+      ).toBe('contents')
+    }
+
+    expect(
+      cragGeminiPromptProblem({
+        craggemini_system_placement: 'system_prompt_append',
+      })
+    ).toBeNull()
+    expect(
+      cragGeminiPromptProblem({ craggemini_system_placement: 'contents' })
+    ).toBeNull()
+    const badPlacement = cragGeminiPromptProblem({
+      craggemini_system_placement: 'user_attachment',
+    })
+    expect(badPlacement).toContain('落位通道无效')
+    expect(badPlacement).not.toMatch(/crag|antigravity|\bagy\b/i)
+
+    expect(sanitizeGoogleUiText('craggemini_system_placement')).toBe(
+      '系统提示词落位通道'
+    )
+
+    // Default panel separates 内容策略 and 落位通道 with contents active by default
+    const defaultHtml = renderToStaticMarkup(
+      <CragGeminiPanel compat={{}} onChange={() => {}} />
+    )
+    expect(defaultHtml).toContain('入站系统提示词模式（内容策略）')
+    expect(defaultHtml).toContain('入站系统提示词落位通道')
+    expect(defaultHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-system-placement-contents")(?=[^>]*aria-checked="true")/
+    )
+    expect(defaultHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-system-placement-system_prompt_append")(?=[^>]*aria-checked="false")/
+    )
+    expect(defaultHtml).toContain('google-contents-placement-callout')
+    expect(defaultHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Switching system_prompt_append <-> contents updates craggemini_system_placement cleanly
+    const onChange = vi.fn()
+    const appendTree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_placement: 'system_prompt_append',
+      },
+      onChange,
+    })
+    const contentsBtn = elements(appendTree).find(
+      (el) => el.props['data-testid'] === 'google-system-placement-contents'
+    )
+    expect(contentsBtn).toBeDefined()
+    ;(contentsBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'contents',
+    })
+
+    const contentsTree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'default',
+        craggemini_system_placement: 'contents',
+      },
+      onChange,
+    })
+    const appendBtn = elements(contentsTree).find(
+      (el) =>
+        el.props['data-testid'] ===
+        'google-system-placement-system_prompt_append'
+    )
+    expect(appendBtn).toBeDefined()
+    ;(appendBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenLastCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'system_prompt_append',
+    })
+
+    // Contents preview keeps globalPrompt in .systemPrompt.append and wraps caller in <attached_system_prompt>
+    const contentsHtml = renderToStaticMarkup(
+      <CragGeminiPanel
+        compat={{
+          craggemini_persona_preset: 'official_full',
+          craggemini_system_prompt: 'Always respond concisely.',
+          craggemini_inbound_system_mode: 'default',
+          craggemini_system_placement: 'contents',
+        }}
+        onChange={() => {}}
+      />
+    )
+    expect(contentsHtml).toContain(
+      'data-testid="google-placement-preview-badge"'
+    )
+    expect(contentsHtml).toContain(
+      'data-testid="google-contents-placement-callout"'
+    )
+    expect(contentsHtml).toContain('systemInstruction · 锁定原样')
+    expect(contentsHtml).toContain('.systemPrompt.append · 全局保留')
+    expect(contentsHtml).toContain('contents[0] · 首条用户消息前部（WAF 后）')
+    expect(contentsHtml).toContain('&lt;attached_system_prompt&gt;')
+    expect(contentsHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+  })
+
+  it('disables and annotates placement selector when strict_pure is active while preserving stored placement config', () => {
+    const strictWithContentsCompat = {
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'strict_pure',
+      craggemini_system_placement: 'contents',
+    }
+    const strictHtml = renderToStaticMarkup(
+      <CragGeminiPanel compat={strictWithContentsCompat} onChange={() => {}} />
+    )
+    expect(strictHtml).toContain(
+      'data-testid="google-placement-overridden-notice"'
+    )
+    expect(strictHtml).toContain('已被严格纯净覆盖')
+    expect(strictHtml).toContain('已保留 · 已覆盖')
+    expect(strictHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-system-placement-system_prompt_append")(?=[^>]*disabled="")(?=[^>]*aria-disabled="true")/
+    )
+    expect(strictHtml).toMatch(
+      /<button(?=[^>]*data-testid="google-system-placement-contents")(?=[^>]*disabled="")(?=[^>]*aria-disabled="true")(?=[^>]*aria-checked="true")/
+    )
+    expect(strictHtml).not.toContain(
+      'data-testid="google-contents-placement-callout"'
+    )
+    expect(strictHtml).not.toContain('&lt;attached_system_prompt&gt;\n‹调用方')
+    expect(strictHtml).not.toMatch(
+      /crag|antigravity|libagy_bridge|modelapiinterface|ModelRequest|\bagy\b/i
+    )
+
+    // Guard against fake toggle + verify switching inboundMode preserves craggemini_system_placement
+    const onChange = vi.fn()
+    const strictTree = CragGeminiPanel({
+      compat: strictWithContentsCompat,
+      onChange,
+    })
+    const strictEls = elements(strictTree)
+    const disabledAppendBtn = strictEls.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'google-system-placement-system_prompt_append'
+    )
+    expect(disabledAppendBtn?.props.disabled).toBe(true)
+    ;(disabledAppendBtn!.props.onClick as () => void)()
+    expect(onChange).not.toHaveBeenCalled()
+
+    const defaultModeBtn = strictEls.find(
+      (el) => el.props['data-testid'] === 'google-inbound-mode-default'
+    )
+    ;(defaultModeBtn!.props.onClick as () => void)()
+    expect(onChange).toHaveBeenCalledWith({
+      craggemini_persona_preset: 'official_full',
+      craggemini_inbound_system_mode: 'default',
+      craggemini_system_placement: 'contents',
+    })
+
+    // Raw JSON reflects contents placement and omits empty <attached_system_prompt> shell under strict_pure
+    const contentsJson = buildGoogleRawJsonPayload(
+      'official_full',
+      'Global note.',
+      true,
+      'default',
+      [],
+      'contents'
+    )
+    expect(contentsJson).toEqual({
+      provider: 'google',
+      mode: 'official_full',
+      system_placement: 'contents',
+      system_prompt: {
+        official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
+        global_prompt: 'Global note.',
+      },
+      contents_attachment: {
+        placement: 'first_user_message',
+        wrapper: '<attached_system_prompt>',
+        text: '<attached_system_prompt>\n‹调用方 system›\n</attached_system_prompt>',
+      },
+    })
+
+    const strictContentsJson = buildGoogleRawJsonPayload(
+      'official_full',
+      'Global note.',
+      true,
+      'strict_pure',
+      [],
+      'contents'
+    )
+    expect(strictContentsJson).toEqual({
+      provider: 'google',
+      mode: 'official_full',
+      inbound_system_mode: 'strict_pure',
+      system_placement: 'contents',
+      effective_placement: 'stripped',
+      system_prompt: {
+        official_base: '<Google 官方系统提示词与工作区规则（锁定原样）>',
+        global_prompt: 'Global note.',
+      },
+    })
+    expect('contents_attachment' in strictContentsJson).toBe(false)
+    expect(JSON.stringify(contentsJson)).not.toMatch(
+      /crag|antigravity|\bagy\b/i
+    )
   })
 })
 

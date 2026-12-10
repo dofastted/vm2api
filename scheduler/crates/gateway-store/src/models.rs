@@ -5,13 +5,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-/// Maximum UTF-8 byte length persisted in `request_log_debug.record_json` (512 KiB).
-pub const MAX_DEBUG_RECORD_BYTES: usize = 512 * 1024;
+/// Default maximum UTF-8 byte length persisted in `request_log_debug.record_json` (4 MiB, aligned with `#3233`).
+pub const MAX_DEBUG_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Sentinel `owner_id` placed on platform-owned nodes by Node `SchedulerRuntime` (`__platform__`).
 pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
 /// Fail-closed sentinel `owner_id` for `permission_tier = "tenant"` keys lacking a valid tenant owner.
 pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
+/// Non-matching sentinel `node_key` placed in `ApiKeyScope::allowed_node_keys` when an unbound
+/// scoped key resolves to zero eligible backend nodes (`src/lib/scheduler/scheduler-runtime.mjs:4350`),
+/// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
+pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
@@ -41,11 +45,31 @@ pub struct ApiKeyAuthRecord {
     pub window_1d: WindowQuotaState,
     pub window_7d: WindowQuotaState,
     pub max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub quota_requests: i64,
+    #[serde(default)]
+    pub quota_requests_used: i64,
+    #[serde(default)]
+    pub rpm: u32,
+    #[serde(default)]
+    pub owner_max_concurrency: Option<u32>,
+    #[serde(default)]
+    pub key_name: Option<CompactString>,
+    #[serde(default)]
+    pub key_prefix: Option<CompactString>,
+    #[serde(default)]
+    pub key_suffix: Option<CompactString>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
 }
 
 fn strip_cc_1m_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         trimmed[..trimmed.len() - 4].trim()
     } else {
         trimmed
@@ -58,6 +82,177 @@ impl ApiKeyAuthRecord {
             || self.role.eq_ignore_ascii_case("master")
             || self.role.eq_ignore_ascii_case("admin")
             || self.role.eq_ignore_ascii_case("super")
+    }
+
+    /// True only for master API key (`__master__`) or admin panel sessions (`__panel:*` with
+    /// master/admin/super role). Managed `sk-*` keys owned by an admin user have `role = "admin"`
+    /// in SQLite/PG (`users.role`), so they remain managed keys and cannot forge `x-vm2api-pool`.
+    pub fn is_master_session(&self) -> bool {
+        self.id.as_str() == "__master__"
+            || self.role.eq_ignore_ascii_case("master")
+            || (self.id.starts_with("__panel:") && self.is_master_or_admin_role())
+    }
+
+    pub fn effective_category(&self) -> &'static str {
+        match self.policy_str("category") {
+            Some(c) if c.eq_ignore_ascii_case("api") => "api",
+            Some(c) if c.eq_ignore_ascii_case("all") => "all",
+            _ => "oauth",
+        }
+    }
+
+    pub fn effective_group_type(&self) -> &'static str {
+        match self.policy_str("group_type") {
+            Some(g) if g.eq_ignore_ascii_case("anthropic") || g.eq_ignore_ascii_case("claude") => {
+                "anthropic"
+            }
+            Some(g) if g.eq_ignore_ascii_case("openai") || g.eq_ignore_ascii_case("codex") => {
+                "openai"
+            }
+            Some(g) if g.eq_ignore_ascii_case("gemini") || g.eq_ignore_ascii_case("google") => {
+                "gemini"
+            }
+            _ => "all",
+        }
+    }
+
+    pub fn is_resource_tier(&self) -> bool {
+        !self.is_master_session()
+            && self
+                .policy_str("permission_tier")
+                .is_some_and(|t| t.eq_ignore_ascii_case("resource"))
+    }
+
+    pub fn default_bound_pool_id(&self) -> Option<PoolId> {
+        self.policy_str("default_pool_id")
+            .map(CompactString::from)
+            .or_else(|| self.allowed_pool_ids.first().cloned())
+    }
+
+    pub fn has_pool_binding(&self) -> bool {
+        !self.allowed_pool_ids.is_empty()
+            || self.policy_str("default_pool_id").is_some()
+            || (!self.is_master_session()
+                && self
+                    .policy_str("pool_binding_mode")
+                    .is_some_and(|m| m.eq_ignore_ascii_case("strict_pool")))
+    }
+
+    /// Authorize an optional `x-vm2api-pool` header against this API key's pool scope.
+    /// Unbound non-master managed keys never adopt caller-supplied `x-vm2api-pool` headers.
+    pub fn resolve_requested_pool_id(&self, requested_header: Option<&str>) -> Option<PoolId> {
+        let default_pool = self.default_bound_pool_id();
+        let requested = requested_header.map(str::trim).filter(|s| !s.is_empty());
+        match requested {
+            Some(p)
+                if (self.is_master_session() && !self.has_pool_binding())
+                    || self.allowed_pool_ids.iter().any(|ap| ap.as_str() == p)
+                    || default_pool.as_deref() == Some(p) =>
+            {
+                Some(CompactString::from(p))
+            }
+            _ => default_pool,
+        }
+    }
+
+    /// Returns `None` when VM selection is unconstrained within the resolved pool/owner scope,
+    /// or `Some(vm_ids)` when constrained (`Some(vec![])` = zero VMs allowed, Fail-Closed).
+    pub fn constrained_vm_pins(&self) -> Option<Vec<CompactString>> {
+        if self.effective_category() == "api" || self.effective_group_type() == "gemini" {
+            return Some(Vec::new());
+        }
+        if self.is_resource_tier() || !self.allowed_vms.is_empty() {
+            return Some(self.allowed_vms.clone());
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsGeminiEnv` (`src/lib/admin/key-scope.mjs:381-393`).
+    /// Returns `None` when unconstrained, or `Some(env_ids)` (`Some(vec![])` = zero envs allowed).
+    pub fn constrained_gemini_env_pins(&self) -> Option<Vec<CompactString>> {
+        if self.effective_category() == "api"
+            || !matches!(self.effective_group_type(), "gemini" | "all")
+        {
+            return Some(Vec::new());
+        }
+        let envs = self.policy_string_list("allowed_gemini_envs");
+        if self.is_resource_tier() || !envs.is_empty() {
+            return Some(envs);
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsEndpoint` (`src/lib/admin/key-scope.mjs:336-342,370-379`).
+    /// Returns `None` when unconstrained across allowed API endpoints, or `Some(endpoint_ids)`.
+    pub fn constrained_endpoint_pins(&self) -> Option<Vec<CompactString>> {
+        let cat = self.effective_category();
+        if cat != "api" && cat != "all" {
+            return Some(Vec::new());
+        }
+        let list_pins = self.policy_string_list("allowed_endpoints");
+        if let Some(pin) = self.policy_str("api_endpoint_id") {
+            if list_pins.is_empty() {
+                return Some(vec![CompactString::from(pin)]);
+            }
+            return Some(
+                list_pins
+                    .into_iter()
+                    .filter(|id| id.as_str() == pin)
+                    .collect(),
+            );
+        }
+        if self.is_resource_tier() || !list_pins.is_empty() {
+            return Some(list_pins);
+        }
+        None
+    }
+
+    /// 1:1 port of `keyAllowsAgentSessions` (`src/lib/admin/key-scope.mjs:1134-1216`).
+    pub fn check_agent_sessions_access(
+        &self,
+        routing_raw: &serde_json::Value,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let agent_cfg = routing_raw.get("agent_sessions");
+        if self.id.as_str() == "__master__" {
+            if agent_cfg
+                .and_then(|v| v.get("allow_master"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return Err((
+                    "agent_sessions_forbidden",
+                    "API key is not authorized for /v1/agent/sessions",
+                ));
+            }
+            return Ok(());
+        }
+        if self.id.starts_with("__panel:") {
+            if !self.is_master_or_admin_role()
+                || agent_cfg
+                    .and_then(|v| v.get("allow_panel_admin"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+            {
+                return Err((
+                    "agent_sessions_forbidden",
+                    "API key is not authorized for /v1/agent/sessions",
+                ));
+            }
+            return Ok(());
+        }
+        if matches!(self.effective_group_type(), "gemini" | "openai") {
+            return Err((
+                "key_group_mismatch",
+                "This key cannot access Claude agent sessions",
+            ));
+        }
+        if self.effective_category() == "api" {
+            return Err((
+                "agent_sessions_forbidden",
+                "API-only key is not authorized for CRAG agent sessions",
+            ));
+        }
+        Ok(())
     }
 
     pub fn policy_str(&self, key: &str) -> Option<&str> {
@@ -85,6 +280,66 @@ impl ApiKeyAuthRecord {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn policy_i64(&self, key: &str) -> Option<i64> {
+        self.tier_policy
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(key))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    }
+
+    pub fn effective_expires_at(&self) -> Option<&str> {
+        self.expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.policy_str("expires_at"))
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        let Some(raw) = self.effective_expires_at() else {
+            return false;
+        };
+        crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
+    }
+
+    pub fn effective_quota_requests(&self) -> i64 {
+        if self.quota_requests > 0 {
+            self.quota_requests
+        } else {
+            self.policy_i64("quota_requests").unwrap_or(0).max(0)
+        }
+    }
+
+    pub fn effective_quota_requests_used(&self) -> i64 {
+        if self.quota_requests_used > 0 {
+            self.quota_requests_used
+        } else {
+            self.policy_i64("quota_requests_used").unwrap_or(0).max(0)
+        }
+    }
+
+    pub fn effective_rpm(&self) -> u32 {
+        if self.rpm > 0 {
+            self.rpm
+        } else {
+            self.policy_i64("rpm")
+                .map(|v| v.clamp(0, u32::MAX as i64) as u32)
+                .unwrap_or(0)
+        }
+    }
+
+    /// Owner user concurrency cap (`users.concurrency`, 0/None = unlimited; admin/master = None).
+    pub fn effective_owner_max_concurrency(&self) -> u32 {
+        if self.id.as_str() == "__master__"
+            || self.id.starts_with("__panel:")
+            || self.is_master_or_admin_role()
+        {
+            return 0;
+        }
+        self.owner_max_concurrency.unwrap_or(0)
     }
 
     /// 1:1 port of `ownerScopeFromRequest` + `ownerScopeFromApiKey` + `ownerIdForRustScope`
@@ -207,6 +462,36 @@ impl ApiKeyAuthRecord {
         (mode, explicit_default, allowed)
     }
 
+    fn model_matches_allowlist(&self, req_trimmed: &str) -> bool {
+        if self
+            .allowed_models
+            .iter()
+            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
+            return true;
+        }
+        let req_base = strip_cc_1m_suffix(req_trimmed);
+        let req_lower = req_trimmed.to_ascii_lowercase();
+        self.allowed_models.iter().any(|entry| {
+            let entry_trimmed = entry.trim();
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+                return true;
+            }
+            let pat_lower = entry_trimmed.to_ascii_lowercase();
+            pat_lower
+                .strip_suffix('*')
+                .is_some_and(|prefix| req_lower.starts_with(prefix))
+        })
+    }
+
+    pub fn allows_model(&self, requested_model: &str) -> bool {
+        if self.is_master_session() || self.allowed_models.is_empty() {
+            return true;
+        }
+        let req_trimmed = requested_model.trim();
+        !req_trimmed.is_empty() && self.model_matches_allowlist(req_trimmed)
+    }
+
     /// 1:1 port of `keyAllowsModel` (`[1m]` suffix normalization) + wildcard prefix expansion
     /// (`src/lib/admin/key-models.mjs:68-74` & `src/lib/scheduler/scheduler-runtime.mjs:1079-1084`).
     pub fn effective_scheduler_allowed_models(&self, requested_model: &str) -> Vec<CompactString> {
@@ -217,30 +502,37 @@ impl ApiKeyAuthRecord {
         if req_trimmed.is_empty() {
             return self.allowed_models.clone();
         }
-        let exact_hit = self
-            .allowed_models
-            .iter()
-            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed));
-        if exact_hit {
-            return self.allowed_models.clone();
-        }
-        let req_base = strip_cc_1m_suffix(req_trimmed);
-        let req_lower = req_trimmed.to_ascii_lowercase();
-        let matched = self.allowed_models.iter().any(|entry| {
-            let entry_trimmed = entry.trim();
-            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
-                return true;
-            }
-            let pat_lower = entry_trimmed.to_ascii_lowercase();
-            pat_lower
-                .strip_suffix('*')
-                .is_some_and(|prefix| req_lower.starts_with(prefix))
-        });
+        let matched = self.model_matches_allowlist(req_trimmed);
         let mut out = self.allowed_models.clone();
-        if matched {
+        if matched
+            && !out
+                .iter()
+                .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
             out.push(CompactString::from(req_trimmed));
         }
         out
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RpmCheckResult {
+    pub allowed: bool,
+    pub current: u32,
+    pub limit: u32,
+    pub retry_after_sec: u64,
+    pub reset_at_ms: u64,
+}
+
+impl RpmCheckResult {
+    pub fn allowed_unlimited(now_ms: u64) -> Self {
+        Self {
+            allowed: true,
+            current: 0,
+            limit: 0,
+            retry_after_sec: 0,
+            reset_at_ms: now_ms,
+        }
     }
 }
 
@@ -281,6 +573,15 @@ impl Drop for ConcurrencyPermit {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStateRecord {
+    pub status: CompactString,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<CompactString>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VmRuntimeRecord {
     pub vm_id: CompactString,
@@ -293,13 +594,112 @@ pub struct VmRuntimeRecord {
     pub credentials_file: Option<PathBuf>,
     pub account_id: Option<CompactString>,
     pub plan_tier: Option<CompactString>,
+    #[serde(default)]
+    pub proxy_id: Option<CompactString>,
     pub proxy_url: Option<String>,
     pub proxy_ready: bool,
     pub owner_id: Option<CompactString>,
     pub schedulable: bool,
     pub fingerprint_machine_id: Option<CompactString>,
+    /// Linux guest `/etc/machine-id` recorded in `fingerprint.guest_machine_id`
+    /// (distinct from 64-hex CC telemetry `fingerprint.machine_id`).
+    #[serde(default)]
+    pub guest_machine_id: Option<CompactString>,
+    /// Whether this slot runs on a KVM hypervisor (`runtime.type` / `runtime_type`
+    /// in `kvm | qemu | libvirt`), matching `isKvmRuntime` in `src/lib/vm/runtime-kind.mjs`.
+    #[serde(default)]
+    pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
+    #[serde(default)]
+    pub persona_preset: Option<String>,
+    /// Per-account canonical model entitlement denials (`accounts.extra.unified.model_denied_until`).
+    #[serde(default)]
+    pub model_denied_until: BTreeMap<String, u64>,
+    /// Per-model runtime cooldown/health state (`account_runtime.model_states_json`).
+    #[serde(default)]
+    pub model_states: BTreeMap<String, ModelStateRecord>,
+    /// Optional per-slot model allowlist (`allowed_models` / `policy.allowed_models`).
+    #[serde(default)]
+    pub allowed_models: Vec<CompactString>,
+    /// Optional Gemini quota bucket (`"gemini"`, `"3p"`, `"gemini-argon-wtu"`).
+    #[serde(default)]
+    pub quota_group: Option<CompactString>,
+    /// Optional Gemini per-model/effort quota key override.
+    #[serde(default)]
+    pub model_group: Option<CompactString>,
+    /// Whether `GeminiEnv` bypasses per-model group quota gates.
+    #[serde(default)]
+    pub bypass_model_group_quota: bool,
+    /// Optional per-slot 64-hex HMAC seed for account-isolated outbound session derivation
+    /// (`machine_profile.session_id_seed`).
+    #[serde(default)]
+    pub session_id_seed: Option<CompactString>,
+    /// Persisted per-slot session epoch (`vm.slot_epoch`, default 0).
+    #[serde(default)]
+    pub slot_epoch: u64,
+}
+
+impl VmRuntimeRecord {
+    /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
+    /// in `model_states` at `now_ms`.
+    pub fn is_model_denied_or_cooling(&self, model: &str, now_ms: u64) -> bool {
+        let needle = model.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if self
+            .model_denied_until
+            .iter()
+            .any(|(k, &until)| until > now_ms && k.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+        self.model_states.iter().any(|(k, st)| {
+            if !k.eq_ignore_ascii_case(needle) {
+                return false;
+            }
+            if st.cooldown_until_ms.is_some_and(|u| u > now_ms) {
+                return true;
+            }
+            let s = st.status.as_str();
+            s.eq_ignore_ascii_case("denied")
+                || s.eq_ignore_ascii_case("model_denied")
+                || s.eq_ignore_ascii_case("unsupported")
+        })
+    }
+
+    /// Collect all model keys actively denied or cooling at `now_ms`.
+    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (model, &until) in &self.model_denied_until {
+            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                out.push(model.clone());
+            }
+        }
+        for (model, st) in &self.model_states {
+            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
+                || st.status.eq_ignore_ascii_case("denied")
+                || st.status.eq_ignore_ascii_case("model_denied")
+                || st.status.eq_ignore_ascii_case("unsupported");
+            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
+                out.push(model.clone());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpointKeyRecord {
+    pub id: CompactString,
+    pub api_key: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub cooldown_until_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -314,6 +714,83 @@ pub struct ApiEndpointRecord {
     pub body_policy: Option<serde_json::Value>,
     pub model_map: BTreeMap<String, String>,
     pub enabled: bool,
+    /// All enabled sub-keys from `api_endpoint_keys` ordered by `(created_at, id)`.
+    #[serde(default)]
+    pub api_key_entries: Vec<ApiEndpointKeyRecord>,
+    /// Whether upstream 401/403/429 key cooling is disabled for this endpoint.
+    #[serde(default)]
+    pub disable_cooling: bool,
+    /// Optional model routing prefix (`<prefix>/<alias>`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, Vec<String>>,
+}
+
+impl ApiEndpointRecord {
+    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
+    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
+    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
+        if !self.api_key_entries.is_empty() {
+            return self.api_key_entries.clone();
+        }
+        if self.api_key.is_empty() {
+            return Vec::new();
+        }
+        vec![ApiEndpointKeyRecord {
+            id: CompactString::const_new("legacy"),
+            api_key: self.api_key.clone(),
+            proxy_url: self.proxy_url.clone(),
+            disabled: false,
+            cooldown_until_ms: None,
+        }]
+    }
+}
+
+/// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.
+/// Prefers managed `proxy_id`; otherwise normalizes `proxy_url` to `scheme://host[:port]`
+/// with any `userinfo@`, path, query, and fragment stripped so credentials never leak.
+pub fn sanitize_exit_id(proxy_id: Option<&str>, proxy_url: Option<&str>) -> Option<String> {
+    if let Some(id) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_owned());
+    }
+    let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let (scheme, rest) = if let Some((s, r)) = raw.split_once("://") {
+        (s.trim().to_ascii_lowercase(), r)
+    } else {
+        ("socks5".to_owned(), raw)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
+}
+
+impl VmRuntimeRecord {
+    /// Credential-free egress exit identity (`proxy_id` preferred over sanitized `proxy_url`).
+    /// `http_mock` VMs overload `proxy_url` as their mock target URL, so only `proxy_id` applies there.
+    pub fn exit_id(&self) -> Option<String> {
+        let url = if self.dataplane.eq_ignore_ascii_case("http_mock") {
+            None
+        } else {
+            self.proxy_url.as_deref()
+        };
+        sanitize_exit_id(self.proxy_id.as_deref(), url)
+    }
+}
+
+impl ApiEndpointRecord {
+    /// Credential-free egress exit identity derived from sanitized `proxy_url`.
+    pub fn exit_id(&self) -> Option<String> {
+        sanitize_exit_id(None, self.proxy_url.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -439,12 +916,26 @@ pub struct RequestAttemptRow {
     pub provider_request_id: Option<String>,
 }
 
-/// 3-column `request_log_debug` row (`request_id`, `ts`, `record_json` UTF-8 truncated to 512 KiB).
+/// 3-column `request_log_debug` row (`request_id`, `ts`, `record_json` UTF-8 truncated to configured debug cap).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RequestDebugRow {
     pub request_id: String,
     pub ts: String,
     pub record_json: String,
+}
+
+/// Compact Gemini local tool-continuation drain record appended onto
+/// `request_log_debug.record_json.hop_meta.tool_continuations`, matching
+/// `src/lib/admin/request-log.mjs` & `src/lib/db/repos/usage-logs-view.mjs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContinuationRecord {
+    pub request_id: String,
+    pub ts: String,
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 impl RequestDebugRow {
@@ -454,7 +945,7 @@ impl RequestDebugRow {
             ts,
             record_json: crate::log_sink::truncate_debug_record_json(
                 record_json,
-                MAX_DEBUG_RECORD_BYTES,
+                crate::log_sink::resolve_max_debug_record_bytes(),
             ),
         }
     }
@@ -477,12 +968,38 @@ pub struct InflightMeta {
     pub request_id: CompactString,
     pub api_key_id: Option<CompactString>,
     pub owner_id: Option<CompactString>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
     pub protocol: CompactString,
     pub model: CompactString,
     pub session_id: Option<CompactString>,
     pub vm_id: Option<CompactString>,
     pub started_at_ms: u64,
     pub phase: CompactString,
+    #[serde(default)]
+    pub attempt_count: u32,
+    #[serde(default)]
+    pub ttft_ms: Option<i64>,
+    #[serde(default)]
+    pub account_id: Option<CompactString>,
+    #[serde(default)]
+    pub outbound_session_id: Option<CompactString>,
+    #[serde(default)]
+    pub vm_owner_user_id: Option<CompactString>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub has_tools: Option<bool>,
+    #[serde(default)]
+    pub method: Option<CompactString>,
+    #[serde(default)]
+    pub path: Option<CompactString>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub client_ip: Option<CompactString>,
+    #[serde(default)]
+    pub log_mode: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -542,6 +1059,66 @@ pub struct ViolationEvent {
     pub rule_id: Option<CompactString>,
     pub detail: Option<String>,
     pub occurred_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KeyUsagePeriodSpec {
+    pub name: String,
+    pub since: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyUsagePeriodModel {
+    pub model: Option<String>,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyUsagePeriodBucket {
+    pub since: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    pub cost: f64,
+    pub models: Vec<KeyUsagePeriodModel>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyRecentCursor {
+    pub created_at: String,
+    pub id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyRecentRequestRow {
+    pub id: String,
+    pub request_id: Option<String>,
+    pub created_at: String,
+    pub model: Option<String>,
+    pub status: Option<i64>,
+    pub error_code: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub actual_cost: Option<f64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct KeyRecentRequestsPage {
+    pub items: Vec<KeyRecentRequestRow>,
+    pub has_more: bool,
+    pub next: Option<KeyRecentCursor>,
 }
 
 #[cfg(test)]
@@ -655,5 +1232,106 @@ mod tests {
                 .effective_scheduler_allowed_models("claude-sonnet-4-6")
                 .contains(&CompactString::const_new("claude-sonnet-4-6"))
         );
+    }
+
+    #[test]
+    fn key_pool_header_and_resource_pin_constraints_are_fail_closed() {
+        // 1) Unbound managed key (even owned by admin user role) cannot forge x-vm2api-pool
+        let unbound_managed = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_managed_1"),
+            role: CompactString::const_new("admin"),
+            tier_policy: Some(serde_json::json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "platform",
+                "pool_binding_mode": "legacy_scope",
+            })),
+            ..Default::default()
+        };
+        assert!(!unbound_managed.is_master_session());
+        assert_eq!(
+            unbound_managed.resolve_requested_pool_id(Some("pool_vip")),
+            None
+        );
+
+        // 2) Master key and admin panel session CAN select arbitrary pool when unbound
+        let master = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            ..Default::default()
+        };
+        assert!(master.is_master_session());
+        assert_eq!(
+            master
+                .resolve_requested_pool_id(Some("pool_vip"))
+                .as_deref(),
+            Some("pool_vip")
+        );
+        let panel_admin = ApiKeyAuthRecord {
+            id: CompactString::const_new("__panel:alice__"),
+            role: CompactString::const_new("admin"),
+            ..Default::default()
+        };
+        assert!(panel_admin.is_master_session());
+        let panel_user = ApiKeyAuthRecord {
+            id: CompactString::const_new("__panel:bob__"),
+            role: CompactString::const_new("panel_user"),
+            ..Default::default()
+        };
+        assert!(!panel_user.is_master_session());
+        assert!(
+            panel_user
+                .check_agent_sessions_access(&serde_json::json!({}))
+                .is_err()
+        );
+
+        // 3) Resource-tier key with VM pins denies unpinned Gemini/API channels (`Some([])`)
+        let vm_resource_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_res_vm"),
+            role: CompactString::const_new("user"),
+            allowed_vms: vec![CompactString::const_new("vm-1")],
+            tier_policy: Some(serde_json::json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "resource",
+                "allowed_gemini_envs": [],
+                "allowed_endpoints": [],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            vm_resource_key.constrained_vm_pins(),
+            Some(vec![CompactString::const_new("vm-1")])
+        );
+        assert_eq!(vm_resource_key.constrained_gemini_env_pins(), Some(vec![]));
+        assert_eq!(vm_resource_key.constrained_endpoint_pins(), Some(vec![]));
+
+        // 4) Disjoint api_endpoint_id + allowed_endpoints fails closed (`Some([])`)
+        let api_disjoint = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_api_disjoint"),
+            role: CompactString::const_new("user"),
+            tier_policy: Some(serde_json::json!({
+                "category": "api",
+                "group_type": "all",
+                "permission_tier": "platform",
+                "api_endpoint_id": "ep1",
+                "allowed_endpoints": ["ep2"],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(api_disjoint.constrained_endpoint_pins(), Some(vec![]));
+        assert_eq!(
+            api_disjoint.check_agent_sessions_access(&serde_json::json!({})),
+            Err((
+                "agent_sessions_forbidden",
+                "API-only key is not authorized for CRAG agent sessions"
+            ))
+        );
+    }
+
+    #[test]
+    fn strip_cc_1m_suffix_handles_multibyte_utf8_model_names_without_panicking() {
+        assert_eq!(strip_cc_1m_suffix("claude-模型ab"), "claude-模型ab");
+        assert_eq!(strip_cc_1m_suffix("claude-模型 [1M]"), "claude-模型");
     }
 }

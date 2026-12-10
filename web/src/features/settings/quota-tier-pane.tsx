@@ -314,12 +314,12 @@ function ClaudeGates({
           label='临界带宽'
           desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
-          min={1}
+          min={0}
           max={15}
           step={1}
           format={(value) => `${value}%`}
           fallback={5}
-          presets={[3, 5, 10]}
+          presets={[0, 3, 5, 10]}
           onChange={(value) => onQuotaChange({ critical_band: value / 100 })}
         />
         <StepperSetting
@@ -699,7 +699,7 @@ export function QuotaTierPane({
         ),
         critical_band: Math.min(
           0.15,
-          Math.max(0.01, numberOf(draftQuota.critical_band, 0.05))
+          Math.max(0, numberOf(draftQuota.critical_band, 0.05))
         ),
         gate_overshoot: Math.min(
           0.1,

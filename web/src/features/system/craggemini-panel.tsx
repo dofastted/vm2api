@@ -31,10 +31,12 @@ import {
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiRuleProblem,
+  cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
   createEmptyCragGeminiRule,
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
+  type CragGeminiSystemPlacement,
   type CragGeminiSystemPromptRule,
   type GeminiWafCatalog,
   type GeminiWafPreviewRequest,
@@ -74,20 +76,43 @@ const INBOUND_MODE_OPTIONS: readonly {
     value: 'default',
     label: '默认保留',
     shortLabel: '默认',
-    description: '保留各 CLI 请求传入的系统提示词。',
+    description: '保留各 CLI 请求传入的用户系统提示词，交由下方落位通道处理。',
   },
   {
     value: 'strict_pure',
     label: '严格纯净模式',
     shortLabel: '严格纯净',
-    description: '直接移除所有 CLI 入站系统提示词，仅保留 Google 基础策略。',
+    description:
+      '纯净剥离所有 CLI 入站系统提示词（仅保留 Google 基础策略或全局提示词），同时覆盖落位通道。',
   },
   {
     value: 'keyword_replace',
     label: '关键字匹配替换/移除',
     shortLabel: '关键字过滤',
     description:
-      '按规则替换或移除命中内容，仅作用于请求的 system 提示词，不影响用户或工具消息。',
+      '按规则改写或移除命中内容后保留，仅作用于请求的 system 提示词，不影响用户或工具消息。',
+  },
+]
+
+const SYSTEM_PLACEMENT_OPTIONS: readonly {
+  value: CragGeminiSystemPlacement
+  label: string
+  shortLabel: string
+  description: string
+}[] = [
+  {
+    value: 'contents',
+    label: '首条用户消息内嵌（contents · 默认）',
+    shortLabel: 'contents 内嵌',
+    description:
+      '默认策略：经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部，保持官方 systemInstruction 纯净；首轮超 190 KB 或 compact 自动回退 .systemPrompt.append。',
+  },
+  {
+    value: 'system_prompt_append',
+    label: '系统提示词追加（.systemPrompt.append）',
+    shortLabel: '.systemPrompt.append',
+    description:
+      '写入 .systemPrompt.append，兼容旧行为且支持最大 4 MB；全局系统提示词与调用方 system 均保留在系统提示词槽位。',
   },
 ]
 
@@ -104,11 +129,13 @@ function GooglePromptPreview({
   mode,
   globalPrompt,
   inboundMode,
+  placement,
   rules,
 }: {
   mode: CragGeminiPersona
   globalPrompt: string
   inboundMode: CragGeminiInboundSystemMode
+  placement: CragGeminiSystemPlacement
   rules: readonly CragGeminiSystemPromptRule[]
 }) {
   const [withCaller, setWithCaller] = useState(true)
@@ -122,12 +149,16 @@ function GooglePromptPreview({
 
   const trimmedGlobal = globalPrompt.trim()
   const layers: GoogleLayer[] = []
+  const effectiveContents =
+    inboundMode !== 'strict_pure' && placement === 'contents'
 
   if (mode === 'official_full') {
     layers.push({
       id: 'google_official',
       label: '官方提示词',
-      placement: 'system · 锁定原样',
+      placement: effectiveContents
+        ? 'systemInstruction · 锁定原样'
+        : 'system · 锁定原样',
       tone: 'bg-ok-1 text-ok-5 border-ok-2/60 dark:bg-ok-1/70',
       text: '保留 Google 官方系统提示词与工作区规则原样出站。',
     })
@@ -136,7 +167,11 @@ function GooglePromptPreview({
     layers.push({
       id: 'google_global',
       label: '全局系统提示词',
-      placement: mode === 'official_full' ? 'system · 追加' : 'system · 前置',
+      placement: effectiveContents
+        ? '.systemPrompt.append · 全局保留'
+        : mode === 'official_full'
+          ? 'system · 追加'
+          : 'system · 前置',
       tone: 'bg-select-surface text-select-fg border-select-border/40',
       text: globalPrompt,
     })
@@ -154,14 +189,19 @@ function GooglePromptPreview({
     layers.push({
       id: 'caller_system',
       label: '调用方提示词',
-      placement:
-        inboundMode === 'keyword_replace'
+      placement: effectiveContents
+        ? inboundMode === 'keyword_replace'
+          ? 'contents[0] · 首条用户消息前部（规则过滤 + WAF 后）'
+          : 'contents[0] · 首条用户消息前部（WAF 后）'
+        : inboundMode === 'keyword_replace'
           ? 'system · 规则过滤（仅作用于 system）'
           : mode === 'official_full'
             ? 'system · 追加'
             : 'system · 直通',
       tone: 'bg-caution-1 text-caution-5 border-caution-2/60 dark:bg-caution-1/75',
-      text: filteredCaller,
+      text: effectiveContents
+        ? `<attached_system_prompt>\n${filteredCaller}\n</attached_system_prompt>`
+        : filteredCaller,
       highlighted: true,
     })
   }
@@ -185,6 +225,15 @@ function GooglePromptPreview({
           {inboundMode !== 'default' && inboundOption ? (
             <Badge variant='outline' className='font-normal'>
               {inboundOption.shortLabel}
+            </Badge>
+          ) : null}
+          {effectiveContents ? (
+            <Badge
+              variant='outline'
+              data-testid='google-placement-preview-badge'
+              className='font-normal'
+            >
+              contents 内嵌
             </Badge>
           ) : null}
           <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
@@ -248,7 +297,11 @@ function GooglePromptPreview({
                   全局提示词
                 </span>
                 <span className='font-medium text-foreground'>
-                  {trimmedGlobal ? '已配置前置段' : '未配置'}
+                  {trimmedGlobal
+                    ? effectiveContents
+                      ? '已配置（.systemPrompt.append）'
+                      : '已配置前置段'
+                    : '未配置'}
                 </span>
               </div>
               <div className='rounded-lg bg-card/80 px-2.5 py-2'>
@@ -259,8 +312,12 @@ function GooglePromptPreview({
                   {inboundMode === 'strict_pure'
                     ? '严格纯净 · 已移除'
                     : inboundMode === 'keyword_replace'
-                      ? `关键字过滤（${enabledRuleCount} 条）`
-                      : '调用方原样直通'}
+                      ? effectiveContents
+                        ? `关键字过滤（${enabledRuleCount} 条）· 首条 user 内嵌`
+                        : `关键字过滤（${enabledRuleCount} 条）`
+                      : effectiveContents
+                        ? '首条 user 内嵌（contents）'
+                        : '调用方原样直通'}
                 </span>
               </div>
             </div>
@@ -279,6 +336,30 @@ function GooglePromptPreview({
             <span>
               严格纯净模式已开启：所有 CLI
               入站系统提示词将被直接移除，不会改写用户消息。
+              {placement === 'contents'
+                ? '（已配置的 contents 落位通道当前被严格纯净模式覆盖，不会生成空的 <attached_system_prompt> 块。）'
+                : ''}
+            </span>
+          </div>
+        ) : null}
+
+        {effectiveContents ? (
+          <div
+            data-testid='google-contents-placement-callout'
+            className='animate-prompt-pane-in flex items-start gap-2.5 rounded-xl border border-select-border/40 bg-select-surface/40 px-3.5 py-2.5 text-xs text-foreground/90'
+          >
+            <Layers
+              className='mt-0.5 size-3.5 shrink-0 text-select-fg'
+              aria-hidden
+            />
+            <span>
+              落位通道已设为 contents：全局系统提示词保留在{' '}
+              <code>.systemPrompt.append</code>
+              ；调用方 system 经策略与 WAF 净化后，若非空则包裹为{' '}
+              <code>&lt;attached_system_prompt&gt;</code>{' '}
+              独立块放入首条用户消息前部，保持官方{' '}
+              <code>systemInstruction</code> 纯净（首轮超 190 KB 或 compact
+              请求自动回退 <code>.systemPrompt.append</code>）。
             </span>
           </div>
         ) : null}
@@ -304,7 +385,7 @@ function GooglePromptPreview({
         ) : null}
 
         {layers.length ? (
-          <ol key={`${mode}-${inboundMode}`} className='space-y-3'>
+          <ol key={`${mode}-${inboundMode}-${placement}`} className='space-y-3'>
             {layers.map((layer, index) => (
               <li
                 key={layer.id}
@@ -368,7 +449,8 @@ function GooglePromptPreview({
                 globalPrompt,
                 withCaller,
                 inboundMode,
-                rules
+                rules,
+                placement
               )
             }
           />
@@ -404,6 +486,8 @@ export function CragGeminiPanel({
   const active = cragGeminiPersonaFromCompat(compat)
   const globalPrompt = cragGeminiGlobalPromptFromCompat(compat)
   const inboundMode = cragGeminiInboundModeFromCompat(compat)
+  const placement = cragGeminiSystemPlacementFromCompat(compat)
+  const placementOverridden = inboundMode === 'strict_pure'
   const rules = cragGeminiSystemPromptRulesFromCompat(compat)
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
 
@@ -548,12 +632,20 @@ export function CragGeminiPanel({
 
               <div className='space-y-3 border-t border-border/60 pt-4'>
                 <div className='space-y-1'>
-                  <Label className='text-sm font-medium'>
-                    入站系统提示词模式
-                  </Label>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <Label className='text-sm font-medium'>
+                      入站系统提示词模式（内容策略）
+                    </Label>
+                    <Badge
+                      variant='secondary'
+                      className='text-[10px] font-normal'
+                    >
+                      内容处理
+                    </Badge>
+                  </div>
                   <p className='text-xs text-muted-foreground'>
-                    控制进入 Google 账号模型的 CLI 请求中 system
-                    提示词的处理方式。
+                    决定进入 Google 账号模型的 CLI 入站 system
+                    提示词如何保留、改写或剥离。
                   </p>
                 </div>
 
@@ -842,11 +934,115 @@ export function CragGeminiPanel({
                 ) : null}
               </div>
 
+              <div className='space-y-3 border-t border-border/60 pt-4'>
+                <div className='space-y-1'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <Label className='text-sm font-medium'>
+                      入站系统提示词落位通道
+                    </Label>
+                    <Badge
+                      variant={placementOverridden ? 'outline' : 'secondary'}
+                      data-testid='google-placement-status-badge'
+                      className='text-[10px] font-normal'
+                    >
+                      {placementOverridden
+                        ? '已被严格纯净覆盖'
+                        : placement === 'contents'
+                          ? 'contents 内嵌'
+                          : '.systemPrompt.append'}
+                    </Badge>
+                  </div>
+                  <p className='text-xs text-muted-foreground'>
+                    控制保留或过滤后的调用方 system
+                    最终写入系统槽位还是首条用户消息前部；与上方内容策略正交。
+                  </p>
+                </div>
+
+                {placementOverridden ? (
+                  <div
+                    data-testid='google-placement-overridden-notice'
+                    className='rounded-xl border border-caution-2/70 bg-caution-1/40 px-3.5 py-2.5 text-[11px] leading-5 text-caution-5 dark:bg-caution-1/25'
+                  >
+                    当前内容策略为「严格纯净模式」，调用方入站 system
+                    已完全剥离，落位通道暂不生效（已保留配置「
+                    {placement === 'contents'
+                      ? '首条用户消息内嵌（contents）'
+                      : '系统提示词追加（.systemPrompt.append）'}
+                    」，切回保留或过滤模式后立即恢复）。
+                  </div>
+                ) : null}
+
+                <div
+                  role='radiogroup'
+                  aria-label='入站系统提示词落位通道'
+                  aria-disabled={placementOverridden || undefined}
+                  className='space-y-2'
+                >
+                  {SYSTEM_PLACEMENT_OPTIONS.map((option) => {
+                    const selected = placement === option.value
+                    return (
+                      <button
+                        key={option.value}
+                        type='button'
+                        role='radio'
+                        aria-checked={selected}
+                        aria-disabled={placementOverridden || undefined}
+                        disabled={placementOverridden}
+                        data-testid={`google-system-placement-${option.value}`}
+                        onClick={() => {
+                          if (placementOverridden) return
+                          onChange({
+                            ...compat,
+                            craggemini_system_placement: option.value,
+                          })
+                        }}
+                        className={cn(
+                          'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                          placementOverridden &&
+                            'cursor-not-allowed opacity-60',
+                          selected
+                            ? 'border-primary/60 bg-primary/5 text-foreground'
+                            : 'border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground'
+                        )}
+                      >
+                        <div className='flex items-center justify-between gap-2'>
+                          <span className='text-xs font-medium text-foreground'>
+                            {option.label}
+                          </span>
+                          {selected ? (
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium',
+                                placementOverridden
+                                  ? 'bg-muted text-muted-foreground'
+                                  : 'bg-ok-1 text-ok-5 dark:bg-ok-1/80'
+                              )}
+                            >
+                              <Check className='size-2.5' aria-hidden />
+                              {placementOverridden ? '已保留 · 已覆盖' : '已选'}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className='mt-1 text-[11px] leading-4 text-muted-foreground'>
+                          {option.description}
+                        </p>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
                 <p>
-                  {active === 'official_full'
-                    ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
-                    : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}
+                  {inboundMode === 'strict_pure'
+                    ? '当前启用严格纯净模式：所有调用方传入的 system / systemInstruction / developer 消息均被剥离，仅保留官方基础策略或全局系统提示词。'
+                    : placement === 'contents'
+                      ? active === 'official_full'
+                        ? '保留 Google 官方系统提示词（systemInstruction）纯净；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
+                        : '不注入 Google 官方系统提示词；全局提示词留在 .systemPrompt.append，调用方 system 经 WAF 净化后以内嵌 <attached_system_prompt> 放入首条用户消息前部（超 190 KB 或 compact 自动回退 .systemPrompt.append）。'
+                      : active === 'official_full'
+                        ? '保留 Google 官方系统提示词不作改动；调用方传入的 system / systemInstruction 经安全清洗后追加到末尾。'
+                        : '不注入 Google 官方系统提示词；调用方传入的 system / systemInstruction 直接作为系统提示词出站，均为空时发送空串。'}
                 </p>
                 <p>
                   统一汇总请求中的 system、systemInstruction、instructions 与
@@ -865,6 +1061,7 @@ export function CragGeminiPanel({
             mode={active}
             globalPrompt={globalPrompt}
             inboundMode={inboundMode}
+            placement={placement}
             rules={rules}
           />
         </section>

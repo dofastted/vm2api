@@ -1,15 +1,28 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createResponseHeadersSseFilter } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createSseJsonBridge } from '../../src/lib/protocol/responses-ws.mjs'
 import {
   buildClaudeCodeNoopDeltaKeepalive,
   buildPingKeepalive,
+  buildResponsesInProgressKeepalive,
   compareSemver,
   createDownstreamKeepalive,
+  isCodexUserAgent,
   observeKeepaliveEvent,
+  parseSseDataLine,
   resolveKeepaliveChunk,
   shouldUseClaudeCodeNoopDeltaKeepalive,
 } from '../../src/lib/protocol/stream-keepalive.mjs'
+
+const CODEX_USER_AGENTS = [
+  'codex_cli_rs/0.120.0 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14',
+  'codex-tui/0.120.0 (Mac OS 15.5.0; arm64) Apple_Terminal/455.1',
+  'codex_exec/0.120.0 (Ubuntu 24.04; x86_64) unknown',
+  'codex_vscode/0.4.20 (Windows 11 Pro; x86_64) vscode/1.99.0',
+  'codex_chatgpt_desktop/0.120.0 (Mac OS 15.5.0; arm64) unknown',
+  'Codex Desktop/0.120.0 (Mac OS 15.5.0; arm64) unknown',
+]
 
 test('noop delta keepalive is for official CLI 2.1.193+', () => {
   assert.equal(shouldUseClaudeCodeNoopDeltaKeepalive('claude-cli/2.1.193 (external, cli)'), true)
@@ -66,6 +79,78 @@ test('keepalive chunk uses ping for older CLI or after block stop', () => {
 test('OpenAI protocol keepalive is an SSE comment', () => {
   assert.equal(resolveKeepaliveChunk({ protocol: 'openai.chat' }), ': keepalive\n\n')
   assert.equal(resolveKeepaliveChunk({ protocol: 'openai.responses' }), ': keepalive\n\n')
+})
+
+test('Codex is recognized by the originator that starts its User-Agent', () => {
+  for (const ua of CODEX_USER_AGENTS) assert.equal(isCodexUserAgent(ua), true, ua)
+  for (const ua of [
+    '',
+    'claude-cli/2.1.241 (external, cli)',
+    'OpenAI/JS 5.10.1',
+    'OpenAI/Python 1.99.0',
+    'my-codex-proxy/1.0',
+    'codexfoo/1.0',
+  ]) {
+    assert.equal(isCodexUserAgent(ua), false, ua)
+  }
+})
+
+test('Codex Responses keepalive is a response.in_progress event, not a comment', () => {
+  for (const userAgent of CODEX_USER_AGENTS) {
+    assert.equal(
+      resolveKeepaliveChunk({ protocol: 'openai.responses', userAgent }),
+      buildResponsesInProgressKeepalive(),
+      userAgent,
+    )
+  }
+  const chunk = buildResponsesInProgressKeepalive()
+  assert.match(chunk, /^event: response\.in_progress\n/)
+  assert.ok(chunk.endsWith('\n\n'))
+  const dataLines = chunk.split('\n').filter((line) => line.startsWith('data:'))
+  assert.equal(dataLines.length, 1)
+  assert.deepEqual(parseSseDataLine(dataLines[0]), { type: 'response.in_progress' })
+})
+
+test('Responses WebSocket SSE bridge forwards the Codex keepalive event without touching the response', () => {
+  const bridge = createSseJsonBridge()
+  bridge.push('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","output":[]}}\n\n')
+  bridge.push(buildResponsesInProgressKeepalive())
+  bridge.finish()
+  assert.deepEqual(
+    bridge.frames.map((frame) => frame.type),
+    ['response.created', 'response.in_progress'],
+  )
+  assert.equal(bridge.terminal, null)
+  assert.deepEqual(bridge.snapshot(), { id: 'resp_1', output: [], incompleteReason: null })
+})
+
+test('Codex keepalive is limited to the Responses protocol and other clients keep the comment', () => {
+  const codex = CODEX_USER_AGENTS[0]
+  assert.equal(
+    resolveKeepaliveChunk({ protocol: 'openai.responses', userAgent: 'OpenAI/JS 5.10.1' }),
+    ': keepalive\n\n',
+  )
+  assert.equal(resolveKeepaliveChunk({ protocol: 'openai.chat', userAgent: codex }), ': keepalive\n\n')
+  assert.equal(resolveKeepaliveChunk({ protocol: 'anthropic.messages', userAgent: codex }), buildPingKeepalive())
+  assert.equal(resolveKeepaliveChunk({ protocol: 'google.gemini', userAgent: codex }), '')
+})
+
+test('createDownstreamKeepalive sends Codex response.in_progress events while the upstream is silent', async () => {
+  const writes = []
+  const keepalive = createDownstreamKeepalive({
+    intervalMs: 20,
+    userAgent: CODEX_USER_AGENTS[0],
+    protocol: 'openai.responses',
+    write: (chunk) => writes.push(chunk),
+  })
+  keepalive.arm()
+  keepalive.observeLine('event: response.created')
+  keepalive.observeLine('data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1"}}')
+  keepalive.observeLine('')
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  keepalive.stop()
+  assert.ok(writes.length > 0)
+  for (const chunk of writes) assert.equal(chunk, buildResponsesInProgressKeepalive())
 })
 
 test('Google Gemini protocol suppresses SSE comment keepalive for Go genai SDK compatibility', async () => {

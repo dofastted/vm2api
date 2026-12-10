@@ -70,11 +70,13 @@
 | `POST` | `/api/integration/v1/vms/:id/oauth/auth-url` | `credentials:write` | 生成 Anthropic OAuth / Setup Token 授权链接 |
 | `POST` | `/api/integration/v1/vms/:id/oauth/exchange` | `credentials:write` | 提交 OAuth 授权码换票 |
 | `POST` | `/api/integration/v1/vms/import` | `credentials:write` | 导入账号凭证（Cookie / Setup Token / OAuth JSON / API Key） |
+| `POST` | `/api/integration/v1/vms/package` | `vms:write` + `credentials:write`（含内联代理另需 `proxies:write`） | 无状态完整 JSON 包导入（支持 Anthropic Docker/KVM、Codex、Gemini，自动按顺序创建新 VM，忽略 `vm.id`，保留指纹/代理/邮箱/凭证；仅支持导入，不开放明文导出） |
 | `POST` | `/api/integration/v1/vms/:id/credential/clear` | `credentials:write` | 清掉槽里已导入的账号凭证，槽和容器保留（可再导入新号）；只能清本令牌经 `POST /vms` 建的槽（记录里的 `integration_token_id`），其余返回 403 `vm_not_owned` |
 | `GET` | `/api/integration/v1/gemini/environments` | `vms:read` | 列出 Gemini 环境（支持 `?supplier_id=` 过滤） |
 | `GET` | `/api/integration/v1/gemini/environments/:id` | `vms:read` | 获取单个 Gemini 环境详情 |
 | `GET` | `/api/integration/v1/gemini/environments/:id/stats` | `vms:read` | 获取单个 Gemini 环境的用量统计（含按模型汇总） |
 | `POST` | `/api/integration/v1/gemini/environments` | `vms:write` | 创建 Gemini 环境（支持自动分配代理与 `supplier` 标记） |
+| `POST` | `/api/integration/v1/gemini/package` | `vms:write` + `credentials:write`（含内联代理另需 `proxies:write`） | 无状态 Gemini 完整 JSON 包导入（保留环境指纹、`installation_id`、代理与 OAuth/API Key 凭据，顺序分配新 `g-XX` 槽位；仅支持导入，不开放明文导出） |
 | `PATCH` | `/api/integration/v1/gemini/environments/:id` | `vms:write` | 更新 Gemini 环境元数据/状态 |
 | `PATCH` | `/api/integration/v1/gemini/environments/:id/supplier` | `vms:write` | 更新或清除 Gemini 环境的供应商归属标记 |
 | `POST` | `/api/integration/v1/gemini/environments/:id/import` | `credentials:write` | 导入 Gemini 凭证 |

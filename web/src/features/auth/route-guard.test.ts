@@ -4,6 +4,7 @@ import type { MeResponse } from '@/types/panel-auth'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import { LS_TOKEN } from '@/lib/session'
+import { meQueryOptions } from './queries'
 import { guardPanelRoute } from './route-guard'
 
 const toastError = vi.hoisted(() => vi.fn())
@@ -151,5 +152,25 @@ describe('panel route guard', () => {
     expect(thrown).toBeInstanceOf(ApiError)
     expect((thrown as ApiError).status).toBe(502)
     expect(storage.has(LS_TOKEN)).toBe(true)
+  })
+
+  it('caches /api/panel/me for 5 minutes and refetches immediately after removal', async () => {
+    expect(meQueryOptions().staleTime).toBe(5 * 60_000)
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(meResponse(200, TENANT))
+      .mockResolvedValueOnce(meResponse(200, SUPER))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = client()
+    await expect(guard(queryClient, '/vm')).resolves.toEqual(TENANT)
+    await expect(guard(queryClient, '/keys')).resolves.toEqual(TENANT)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Login, logout, and 401 expiry clear `['panel', 'me']` directly so staleTime does not linger.
+    queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+    await expect(guard(queryClient, '/overview')).resolves.toEqual(SUPER)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })

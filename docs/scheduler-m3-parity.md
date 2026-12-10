@@ -254,12 +254,12 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 所有验证均在临时目录与本地 UDS/loopback 运行，严禁读写仓库 `vms/`、`data/` 或生产环境。
 
 ```bash
-# 1. Rust 门禁、单测、Release 压测与二进制编译
+# 1. Rust 门禁、单测、Release 压测与二进制编译（启用 mise + mr-boxington 时自动复用共享缓存，勿设 CARGO_TARGET_DIR）
 cd scheduler
-RUSTUP_TOOLCHAIN=1.86.0 cargo fmt --check
-RUSTUP_TOOLCHAIN=1.86.0 cargo clippy --workspace --all-targets -- -D warnings
-RUSTUP_TOOLCHAIN=1.86.0 cargo test --workspace --locked
-RUSTUP_TOOLCHAIN=1.86.0 cargo test --release --locked --test http_uds_integration -- --nocapture
+cargo +1.86.0 fmt --check
+cargo +1.86.0 clippy --workspace --all-targets -- -D warnings
+cargo +1.86.0 test --workspace --locked
+cargo +1.86.0 test --release --locked --test http_uds_integration -- --nocapture
 cd ..
 npm run build:scheduler
 

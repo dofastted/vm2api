@@ -386,16 +386,16 @@ fn body_prep_transforms_tools_eager_streaming_cache_breakpoints_and_thinking() {
     assert!(out.get("thread").is_none());
     assert!(out.get("diagnostics").is_none());
 
-    // Tool names rewritten to mcp__* with reverse map, eager_input_streaming respected.
-    assert_eq!(out["tools"][0]["name"], "mcp__my_custom_tool");
+    // Tool names rewritten to 3-segment mcp__ext__* with reverse map, eager_input_streaming respected.
+    assert_eq!(out["tools"][0]["name"], "mcp__ext__my_custom_tool");
     assert_eq!(out["tools"][0]["eager_input_streaming"], true);
-    assert_eq!(out["tools"][1]["name"], "mcp__opt_out_tool");
+    assert_eq!(out["tools"][1]["name"], "mcp__ext__opt_out_tool");
     assert_eq!(out["tools"][1]["eager_input_streaming"], false);
     assert!(out["tools"][2].get("eager_input_streaming").is_none());
-    assert_eq!(out["tool_choice"]["name"], "mcp__my_custom_tool");
+    assert_eq!(out["tool_choice"]["name"], "mcp__ext__my_custom_tool");
     assert_eq!(
         prep.tool_name_reverse
-            .get("mcp__my_custom_tool")
+            .get("mcp__ext__my_custom_tool")
             .map(String::as_str),
         Some("my_custom_tool")
     );
@@ -491,6 +491,40 @@ fn feistel_tool_id_bijection_and_conversation_ttl_pin() {
         pin.pin("conv-1", CacheTtl::OneHour, 1_000 + 60_000 + 5 * 60_000),
         CacheTtl::OneHour
     );
+}
+
+#[test]
+fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
+    let input = b"data: one\n\ndata: two\r\n\r\ndata: three\n\r\npartial";
+    let expected = [
+        Bytes::from_static(b"data: one\n\n"),
+        Bytes::from_static(b"data: two\r\n\r\n"),
+        Bytes::from_static(b"data: three\n\r\n"),
+    ];
+    for split in 0..=input.len() {
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut frames = decoder.push(&input[..split]).unwrap();
+        frames.extend(decoder.push(&input[split..]).unwrap());
+        assert_eq!(frames, expected, "split at {split}");
+        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    }
+}
+
+#[test]
+fn sse_decoder_keeps_a_long_frame_intact_when_fed_line_by_line() {
+    let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
+    let line = b": comment\r\n";
+    let mut expected = line.repeat(4096);
+    expected.extend_from_slice(b"\r\n");
+    for _ in 0..4096 {
+        assert!(decoder.push(line).unwrap().is_empty());
+    }
+    assert!(decoder.push(b"\r").unwrap().is_empty());
+    assert_eq!(
+        decoder.push(b"\n: next\n\n").unwrap(),
+        [Bytes::from(expected), Bytes::from_static(b": next\n\n")]
+    );
+    assert_eq!(decoder.finish(), None);
 }
 
 // --- Multi-byte UTF-8 split across arbitrary 1-byte chunks ---
@@ -793,7 +827,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
     let wire_id = map_tool_use_id_for_account(seed, orig_id);
 
     let mut tool_name_restore = BTreeMap::new();
-    tool_name_restore.insert("mcp__custom_fn".to_owned(), "custom_fn".to_owned());
+    tool_name_restore.insert("mcp__ext__custom_fn".to_owned(), "custom_fn".to_owned());
 
     let mask_cfg = PersonaResponseMaskConfig::build(
         &["SECRET_INJECTED_BLOCK_XYZ".to_owned()],
@@ -828,7 +862,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi SECRET_INJECTED_\"}}}}\n\n",
             "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"BLOCK_XYZ ok\"}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
-            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__custom_fn\",\"input\":{{}}}}}}\n\n",
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{wire_id}\",\"name\":\"mcp__ext__custom_fn\",\"input\":{{}}}}}}\n\n",
             "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
             "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
         ),
@@ -1783,18 +1817,18 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][0]["content"][0]["tool_references"][0]["tool_name"],
-        "mcp__alpha_lookup"
+        "mcp__ext__alpha_lookup"
     );
     assert_eq!(
         body["messages"][0]["content"][1]["content"]["tool_references"][0]["tool_name"],
-        "mcp__beta_search"
+        "mcp__ext__beta_search"
     );
     assert_eq!(
-        reverse.get("mcp__alpha_lookup").map(String::as_str),
+        reverse.get("mcp__ext__alpha_lookup").map(String::as_str),
         Some("alpha_lookup")
     );
     assert_eq!(
-        reverse.get("mcp__beta_search").map(String::as_str),
+        reverse.get("mcp__ext__beta_search").map(String::as_str),
         Some("beta_search")
     );
 
@@ -1804,7 +1838,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
         "index": 0,
         "content_block": {
             "type": "tool_search_tool_result",
-            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__alpha_lookup"}]
+            "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__alpha_lookup"}]
         }
     });
     assert!(restore_tool_names_in_event(&mut sse_top, &reverse));
@@ -1820,7 +1854,7 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
             "type": "tool_search_tool_result",
             "content": {
                 "type": "tool_search_tool_search_result",
-                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__beta_search"}]
+                "tool_references": [{"type": "tool_reference", "tool_name": "mcp__ext__beta_search"}]
             }
         }
     });
@@ -2120,24 +2154,46 @@ fn body_prep_verified_official_tool_passthrough_vs_third_party_mcp_rewrite() {
         )
         .unwrap();
         let out: serde_json::Value = serde_json::from_slice(&prep.body_bytes).unwrap();
-        assert_eq!(out["tools"][0]["name"], "mcp__FutureCcTool_2027");
+        assert_eq!(out["tools"][0]["name"], "mcp__ext__FutureCcTool_2027");
         assert_eq!(
             prep.tool_name_reverse
-                .get("mcp__FutureCcTool_2027")
+                .get("mcp__ext__FutureCcTool_2027")
                 .map(String::as_str),
             Some("FutureCcTool_2027")
         );
         assert_eq!(out["tools"][0]["input_schema"], custom_schema);
     }
 
-    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption.
+    // 3. Invalid tool name (>64 chars or illegal characters) does NOT get verified passthrough exemption
+    //    and non-official custom tools ALWAYS serialize as valid 3-segment `mcp__ext__<sanitized_name>`.
     let spec = ClaudeCodeSpec::embedded();
     assert!(!is_valid_anthropic_tool_name("bad tool!"));
     assert!(!is_valid_anthropic_tool_name(&"a".repeat(65)));
     assert_eq!(
         wire_tool_name_with_spec("bad tool!", true, true, true, None, false, &spec),
-        "mcp__bad tool!"
+        "mcp__ext__bad_tool_"
     );
+    assert_eq!(
+        wire_tool_name_with_spec("bash", true, false, true, None, false, &spec),
+        "mcp__ext__bash"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec(
+            "alterdo.media.video",
+            false,
+            false,
+            true,
+            None,
+            false,
+            &spec
+        ),
+        "mcp__ext__alterdo_media_video"
+    );
+    assert_eq!(
+        wire_tool_name_with_spec("mcp__git__status", false, false, true, None, false, &spec),
+        "mcp__git__status"
+    );
+    assert!(crate::spec::FORBIDDEN_INBOUND_FORWARD_HEADERS.contains(&"x-claude-code-upload-ahead"));
 }
 
 #[test]
@@ -2187,29 +2243,29 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
     let reverse = rewrite_tool_names_mcp_in_place(&mut body, false, true, false);
     assert_eq!(
         body["messages"][1]["content"][0]["tool"]["definition"]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     assert_eq!(
         body["messages"][1]["content"][1]["tool"]["name"],
-        "mcp__extra_ref_tool"
+        "mcp__ext__extra_ref_tool"
     );
     assert_eq!(
         body["messages"][1]["content"][2]["tool"]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     // Provider server tool `advisor` inside `tool_removal` must NOT be rewritten.
     assert_eq!(body["messages"][1]["content"][3]["tool"]["name"], "advisor");
-    assert_eq!(body["tool_choice"]["name"], "mcp__inline_lookup");
+    assert_eq!(body["tool_choice"]["name"], "mcp__ext__inline_lookup");
     assert_eq!(
         body["messages"][2]["content"][0]["name"],
-        "mcp__inline_lookup"
+        "mcp__ext__inline_lookup"
     );
     assert_eq!(
-        reverse.get("mcp__inline_lookup").map(String::as_str),
+        reverse.get("mcp__ext__inline_lookup").map(String::as_str),
         Some("inline_lookup")
     );
     assert_eq!(
-        reverse.get("mcp__extra_ref_tool").map(String::as_str),
+        reverse.get("mcp__ext__extra_ref_tool").map(String::as_str),
         Some("extra_ref_tool")
     );
 
@@ -2219,17 +2275,17 @@ fn body_prep_tool_addition_and_tool_removal_rewrite_and_restore() {
         "type": "message",
         "role": "assistant",
         "content": [
-            {"type": "tool_use", "id": "toolu_1", "name": "mcp__inline_lookup", "input": {}},
+            {"type": "tool_use", "id": "toolu_1", "name": "mcp__ext__inline_lookup", "input": {}},
             {
                 "type": "tool_addition",
                 "tool": {
                     "type": "tool_definition",
-                    "definition": {"name": "mcp__inline_lookup", "input_schema": {"type": "object"}}
+                    "definition": {"name": "mcp__ext__inline_lookup", "input_schema": {"type": "object"}}
                 }
             },
             {
                 "type": "tool_removal",
-                "tool": {"type": "tool_reference", "name": "mcp__extra_ref_tool"}
+                "tool": {"type": "tool_reference", "name": "mcp__ext__extra_ref_tool"}
             }
         ]
     });
@@ -4067,4 +4123,107 @@ fn issue_3231_empty_foreign_thinking_assistant_after_env_system_does_not_strand_
     assert_eq!(merged_user.len(), 2);
     assert_eq!(merged_user[0]["text"], "first user");
     assert_eq!(merged_user[1]["text"], "second user");
+}
+
+#[test]
+fn spec_registry_prefers_protocol_spec_json_falls_back_to_current_spec_and_fails_closed_on_bad_override()
+ {
+    use crate::spec::{
+        CLOUD_SPEC_REL_PATH, EMBEDDED_CLAUDE_CODE_SPEC_JSON, LEGACY_CLOUD_SPEC_REL_PATH,
+        SpecRegistry, SpecSourceTier,
+    };
+
+    assert_eq!(
+        CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/protocol-spec.json"
+    );
+    assert_eq!(
+        LEGACY_CLOUD_SPEC_REL_PATH,
+        "share/crag/kernels/v2/current-spec.json"
+    );
+
+    let tmp = std::env::temp_dir().join(format!(
+        "spec-proto-fallback-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v2_dir = tmp.join("share").join("crag").join("kernels").join("v2");
+    std::fs::create_dir_all(&v2_dir).unwrap();
+
+    let mut legacy_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    legacy_spec["spec_revision"] = json!("2026-12-08.legacy");
+    std::fs::write(
+        v2_dir.join("current-spec.json"),
+        serde_json::to_string_pretty(&legacy_spec).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Only `current-spec.json` present -> Tier-2 loads legacy fallback.
+    let reg = SpecRegistry::new(tmp.clone());
+    assert_eq!(reg.current().source, SpecSourceTier::CloudCrag);
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.legacy");
+
+    // 2. Write canonical `protocol-spec.json` -> Tier-2 prefers `protocol-spec.json`.
+    let mut canonical_spec: serde_json::Value =
+        serde_json::from_str(EMBEDDED_CLAUDE_CODE_SPEC_JSON).unwrap();
+    canonical_spec["spec_revision"] = json!("2026-12-08.canonical");
+    std::fs::write(
+        v2_dir.join("protocol-spec.json"),
+        serde_json::to_string_pretty(&canonical_spec).unwrap(),
+    )
+    .unwrap();
+    let outcome = reg.reload();
+    assert!(!outcome.explicit_override_failed);
+    assert_eq!(outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    // 3. Explicit invalid/missing override path fails closed and keeps active spec intact!
+    let bad_outcome = reg.reload_with_override_path(Some(&tmp.join("does-not-exist.json")));
+    assert!(bad_outcome.explicit_override_failed);
+    assert_eq!(bad_outcome.spec_revision, "2026-12-08.canonical");
+    assert_eq!(reg.spec().spec_revision, "2026-12-08.canonical");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
+    let state = KeepaliveState::default();
+    for ua in [
+        "codex/1",
+        "codex_cli_rs/1",
+        "codex-tui/1",
+        "codex_exec/1",
+        "codex_vscode/1",
+        "codex_chatgpt_desktop/1",
+        "Codex Desktop/1",
+        " codex/1",
+    ] {
+        assert!(should_use_codex_responses_keepalive(ua), "{ua}");
+        let frame = state.resolve_chunk("openai.responses", ua).unwrap();
+        assert_eq!(frame, build_codex_responses_keepalive());
+        assert_eq!(
+            &frame[..],
+            b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
+        );
+        assert_eq!(
+            state.resolve_chunk("openai.chat", ua).unwrap(),
+            build_comment_keepalive()
+        );
+        assert!(state.resolve_chunk("google.gemini", ua).is_none());
+        assert_eq!(
+            resolve_raw_stream_keepalive("anthropic.messages", ua),
+            build_comment_keepalive()
+        );
+    }
+    for ua in ["", "my-codex-proxy/1", "codexfoo/1", "curl/1", "codex"] {
+        assert!(!should_use_codex_responses_keepalive(ua), "{ua}");
+        assert_eq!(
+            state.resolve_chunk("openai.responses", ua).unwrap(),
+            build_comment_keepalive()
+        );
+    }
 }

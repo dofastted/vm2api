@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   callGoWorker,
+  callWorkerGet,
   extractCragCallerHeaders,
   finalizeWorkerPayload,
   prepareWorkerPayload,
@@ -33,6 +34,7 @@ import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-ru
 import { classifyUpstreamResult } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { createAnthropicSseErrorRemapper } from '../../src/lib/protocol/stream-truncation.mjs'
+import { deriveAccountSlotSessionId } from '../../src/lib/identity/tool-id-mapping.mjs'
 
 test('restoreUncommittedHop keeps a structured upstream code', () => {
   const restored = restoreUncommittedHop({
@@ -3116,4 +3118,134 @@ test('2.1.337 x-claude-1p-* headers forward on verified official CRAG hops, stri
     'x-claude-1p-bad\nkey': 'nope',
   })
   assert.deepEqual(extracted, { 'x-claude-code-session-id': 'sess_3p', 'x-claude-1p-request-class': 'main' })
+
+  // Non-verified hops WITH x-claude-code-parent-session-id propagate parent correlation & subagent class
+  // across BOTH nativeOwnsHeaders (cragPrint=true) and fallback (cragPrint=false), applying slot derivation & purification
+  const parentSid = '33333333-3333-4333-8333-333333333333'
+  const subagentReqHeaders = {
+    'user-agent': 'Go-http-client/2.0',
+    'x-claude-code-parent-session-id': parentSid,
+    'x-claude-code-request-class': 'subagent',
+    'x-claude-1p-request-class': 'subagent',
+    'x-claude-code-agent-id': 'spoof-agent-dropped',
+  }
+  for (const cragPrint of [true, false]) {
+    const plain = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+    })
+    assert.equal(plain.envelope.headers?.['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(plain.envelope.headers?.['x-claude-code-request-class'], 'subagent')
+    assert.equal(plain.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+    assert.equal(plain.envelope.headers?.['x-claude-code-agent-id'], undefined)
+
+    // With slot machine_profile.session_id_seed: parent session ID is derived into slot space (never leaks raw UUID)
+    const seededExec = {
+      ...exec,
+      vm: { ...exec.vm, machine_profile: { session_id_seed: 'seed-subagent-nonverified-a' } },
+    }
+    const seeded = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec: seededExec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+      slotEpoch: 2,
+    })
+    const expectedDerived = deriveAccountSlotSessionId({
+      sessionIdSeed: 'seed-subagent-nonverified-a',
+      clientSessionId: parentSid,
+      vmId: 'vm-1p-headers',
+      slotEpoch: 2,
+    })
+    assert.notEqual(expectedDerived, parentSid)
+    assert.equal(seeded.envelope.headers?.['x-claude-code-parent-session-id'], expectedDerived)
+    assert.equal(seeded.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+
+    // With slotSwitched=true (no session_id_seed): parent session ID is purified via derivePurifiedParentSessionId
+    const switched = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: subagentReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+      slotSwitched: true,
+    })
+    assert.ok(switched.envelope.headers?.['x-claude-code-parent-session-id'])
+    assert.notEqual(switched.envelope.headers?.['x-claude-code-parent-session-id'], parentSid)
+    assert.equal(switched.envelope.headers?.['x-claude-1p-request-class'], 'subagent')
+  }
+})
+
+test('callWorkerGet /internal/oauth/usage prefers active CRAG UDS /internal/v1/oauth/usage over kin-worker', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-crag-usage-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const slotDir = path.join(root, 'vm-crag-usage')
+  const runDir = path.join(slotDir, 'run')
+  const homeDir = path.join(slotDir, 'cli-home')
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.mkdirSync(homeDir, { recursive: true })
+  fs.writeFileSync(path.join(runDir, 'internal.token'), 'crag-usage-tok\n', { mode: 0o600 })
+
+  const seenPaths = []
+  let statusToReturn = 200
+  const kernelSock = path.join(runDir, 'kernel.sock')
+  const kernelServer = http.createServer((req, res) => {
+    seenPaths.push({ url: req.url, token: req.headers['x-kin-internal-token'] })
+    res.statusCode = statusToReturn
+    res.setHeader('content-type', 'application/json')
+    if (statusToReturn === 200) {
+      res.end(JSON.stringify({ five_hour: { utilization: 17 }, seven_day: { utilization: 42 } }))
+    } else {
+      res.end(JSON.stringify({ error: { code: 'unavailable' } }))
+    }
+  })
+  await new Promise((resolve, reject) => {
+    kernelServer.once('error', reject)
+    kernelServer.listen(kernelSock, resolve)
+  })
+  t.after(async () => {
+    await new Promise((resolve) => kernelServer.close(resolve))
+  })
+
+  const exec = {
+    vmId: 'vm-crag-usage',
+    homeDir,
+    vm: {
+      id: 'vm-crag-usage',
+      runtime: {
+        kernel_socket: kernelSock,
+        worker_run_dir: runDir,
+        worker_token_file: path.join(runDir, 'internal.token'),
+      },
+    },
+  }
+  const hit = await callWorkerGet(exec, '/internal/oauth/usage', { timeoutMs: 3000 })
+  assert.equal(hit.ok, true)
+  assert.equal(hit.status, 200)
+  assert.equal(hit.via, 'crag-kernel')
+  assert.equal(hit.body?.five_hour?.utilization, 17)
+  assert.deepEqual(seenPaths, [{ url: '/internal/v1/oauth/usage', token: 'crag-usage-tok' }])
+
+  // If CRAG kernel returns 503/404 (not ready), fall back cleanly to panel kin-worker without returning crag 503.
+  statusToReturn = 503
+  const fallback = await callWorkerGet(exec, '/internal/oauth/usage', { timeoutMs: 3000 })
+  assert.equal(seenPaths.length, 2)
+  assert.equal(fallback.via, 'panel-worker')
+  assert.equal(fallback.body?.error?.code, 'proxy_required')
 })

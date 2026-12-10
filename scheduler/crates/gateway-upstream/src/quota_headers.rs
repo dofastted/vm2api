@@ -1,4 +1,4 @@
-use crate::error::parse_rfc3339_ms;
+use crate::error::{civil_to_unix_ms, parse_rfc3339_ms};
 use compact_str::CompactString;
 use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
@@ -84,7 +84,103 @@ fn is_rejected_status_header(headers: &HeaderMap, name: &str) -> bool {
     raw.eq_ignore_ascii_case("rejected") || raw.eq_ignore_ascii_case("rate_limited")
 }
 
-/// Parse `retry-after` header (numeric seconds, or RFC3339 timestamp relative to `now_ms`).
+fn parse_http_month(s: &str) -> Option<u32> {
+    if s.eq_ignore_ascii_case("jan") {
+        Some(1)
+    } else if s.eq_ignore_ascii_case("feb") {
+        Some(2)
+    } else if s.eq_ignore_ascii_case("mar") {
+        Some(3)
+    } else if s.eq_ignore_ascii_case("apr") {
+        Some(4)
+    } else if s.eq_ignore_ascii_case("may") {
+        Some(5)
+    } else if s.eq_ignore_ascii_case("jun") {
+        Some(6)
+    } else if s.eq_ignore_ascii_case("jul") {
+        Some(7)
+    } else if s.eq_ignore_ascii_case("aug") {
+        Some(8)
+    } else if s.eq_ignore_ascii_case("sep") {
+        Some(9)
+    } else if s.eq_ignore_ascii_case("oct") {
+        Some(10)
+    } else if s.eq_ignore_ascii_case("nov") {
+        Some(11)
+    } else if s.eq_ignore_ascii_case("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let second: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+/// Parse an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, `RFC 850`, or `asctime`) into Unix ms.
+pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_weekday, rest)) = trimmed.split_once(',') {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        // IMF-fixdate: `21 Oct 2015 07:28:00 GMT`
+        if tokens.len() == 5
+            && (tokens[4].eq_ignore_ascii_case("GMT") || tokens[4].eq_ignore_ascii_case("UTC"))
+        {
+            let day: u32 = tokens[0].parse().ok()?;
+            let month = parse_http_month(tokens[1])?;
+            if tokens[2].len() != 4 {
+                return None;
+            }
+            let year: i64 = tokens[2].parse().ok()?;
+            let (hour, minute, second) = parse_hms(tokens[3])?;
+            return civil_to_unix_ms(year, month, day, hour, minute, second);
+        }
+        // RFC 850: `06-Nov-94 08:49:37 GMT`
+        if tokens.len() == 3
+            && (tokens[2].eq_ignore_ascii_case("GMT") || tokens[2].eq_ignore_ascii_case("UTC"))
+        {
+            let mut dparts = tokens[0].split('-');
+            let day: u32 = dparts.next()?.parse().ok()?;
+            let month = parse_http_month(dparts.next()?)?;
+            let yy_str = dparts.next()?;
+            if dparts.next().is_some() || yy_str.len() != 2 {
+                return None;
+            }
+            let yy: i64 = yy_str.parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (hour, minute, second) = parse_hms(tokens[1])?;
+            return civil_to_unix_ms(year, month, day, hour, minute, second);
+        }
+        return None;
+    }
+
+    // asctime: `Sun Nov  6 08:49:37 1994`
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() == 5 {
+        let month = parse_http_month(tokens[1])?;
+        let day: u32 = tokens[2].parse().ok()?;
+        let (hour, minute, second) = parse_hms(tokens[3])?;
+        if tokens[4].len() != 4 {
+            return None;
+        }
+        let year: i64 = tokens[4].parse().ok()?;
+        return civil_to_unix_ms(year, month, day, hour, minute, second);
+    }
+    None
+}
+
+/// Parse `retry-after` header (numeric seconds, RFC3339 timestamp, or RFC 9110 HTTP-date relative to `now_ms`).
 pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     let raw = header_str(headers, "retry-after")?;
     if raw.is_empty() {
@@ -96,10 +192,11 @@ pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
         }
         return None;
     }
-    if let Some(target_ms) = parse_rfc3339_ms(raw) {
+    if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
         if target_ms > now_ms {
-            return Some(((target_ms - now_ms) / 1000).max(1));
+            return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
         }
+        return None;
     }
     None
 }
@@ -131,16 +228,35 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
 
 /// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
-    let parsed = parse_anthropic_ratelimit_headers(headers)?;
-    let resets_at_ms = match (parsed.quota_reset_5h_at_ms, parsed.quota_reset_7d_at_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+    let parsed = parse_anthropic_ratelimit_headers(headers);
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rejected_fable_7d =
+        is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d_oi-status")
+            || rep_claim.contains("seven_day_overage_included")
+            || rep_claim.contains("7d_oi");
+    let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
+    if parsed.is_none() && !rejected_fable_7d && fable_reset_ms.is_none() {
+        return None;
+    }
+    let p = parsed.unwrap_or_default();
+    let resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
+        fable_reset_ms
+            .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
+    } else {
+        match (p.quota_reset_5h_at_ms, p.quota_reset_7d_at_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+        }
     };
     Some(QuotaHeaders {
-        quota_util_5h_pct: parsed.quota_util_5h_pct,
-        quota_util_7d_pct: parsed.quota_util_7d_pct,
+        quota_util_5h_pct: p.quota_util_5h_pct,
+        quota_util_7d_pct: p.quota_util_7d_pct,
         resets_at_ms,
     })
 }
@@ -151,6 +267,10 @@ fn is_proxy_edge_403(text_lower: &str) -> bool {
         || text_lower.contains("cloudflare")
         || text_lower.contains("cf-ray")
         || text_lower.contains("just a moment")
+        || text_lower.contains("proxy")
+        || text_lower.contains("captcha")
+        || text_lower.contains("turnstile")
+        || text_lower.contains("challenge-platform")
 }
 
 fn is_org_disabled(text_lower: &str) -> bool {
@@ -170,6 +290,40 @@ fn is_grant_revoked(text_lower: &str) -> bool {
         || text_lower.contains("token_revoked")
         || text_lower.contains("invalidated oauth token")
         || text_lower.contains("oauth_revoked")
+}
+
+pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
+    text_lower.contains("tos_violation")
+        || text_lower.contains("account_suspended")
+        || text_lower.contains("account_tos_disabled")
+        || text_lower.contains("gemini_account_ineligible")
+        || text_lower.contains("account_ineligible")
+        || text_lower.contains("terms of service")
+        || text_lower.contains("service has been disabled in this account")
+        || text_lower.contains("违反服务条款")
+        || text_lower.contains("因违反服务条款已停用")
+        || text_lower.contains("account has been suspended")
+        || text_lower.contains("account is suspended")
+        || text_lower.contains("account suspended")
+        || text_lower.contains("account has been disabled")
+        || text_lower.contains("account is disabled")
+        || text_lower.contains("account has been banned")
+        || text_lower.contains("account is banned")
+}
+
+pub(crate) fn is_permanent_ban_text(text_lower: &str) -> bool {
+    is_org_disabled(text_lower)
+        || is_grant_revoked(text_lower)
+        || is_google_permanent_ban_text(text_lower)
+}
+
+fn is_google_auth_dead_403(text_lower: &str) -> bool {
+    is_google_permanent_ban_text(text_lower)
+        || text_lower.contains("validation_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("reauth_required")
+        || text_lower.contains("permission_denied")
 }
 
 fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
@@ -213,6 +367,10 @@ fn is_license_error_text(text_lower: &str) -> bool {
 
 fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
+}
+
+fn is_runtime_queue_full_text(text_lower: &str) -> bool {
+    text_lower.contains("runtime_queue_full") || text_lower.contains("runtime queue is full")
 }
 
 fn has_short_window_zero(headers: &HeaderMap) -> bool {
@@ -266,15 +424,16 @@ pub fn parse_passive_upstream_signals(
                 (true, Some(CompactString::const_new("auth_dead")))
             }
         } else if code == 403
+            && !text_lower.trim().is_empty()
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
             && (is_grant_revoked(&text_lower)
+                || is_google_auth_dead_403(&text_lower)
                 || text_lower.contains("authentication_error")
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
                 || text_lower.contains("invalid x-api-key")
-                || text_lower.contains("invalid api key")
-                || text_lower.is_empty())
+                || text_lower.contains("invalid api key"))
         {
             (true, Some(CompactString::const_new("auth_dead")))
         } else {
@@ -333,7 +492,7 @@ pub fn classify_upstream_http_response(
     }
 
     if signals.auth_dead {
-        let error_class = if is_org_disabled(&text_lower) || is_grant_revoked(&text_lower) {
+        let error_class = if is_permanent_ban_text(&text_lower) {
             ErrorClass::PermanentBan
         } else {
             ErrorClass::AuthError
@@ -384,15 +543,22 @@ pub fn classify_upstream_http_response(
             reason: CompactString::const_new("proxy_edge_403"),
             retry_after_sec: signals.retry_after_sec,
         },
-        403 => UpstreamHttpClassification {
-            error_class: ErrorClass::AuthError,
-            retryable: true,
-            retry_same_account: false,
-            auth_dead: true,
-            refusal: false,
-            reason: CompactString::const_new("upstream_403"),
-            retry_after_sec: signals.retry_after_sec,
-        },
+        403 => {
+            let empty_body = text_lower.trim().is_empty();
+            UpstreamHttpClassification {
+                error_class: ErrorClass::AuthError,
+                retryable: true,
+                retry_same_account: false,
+                auth_dead: !empty_body,
+                refusal: false,
+                reason: CompactString::const_new(if empty_body {
+                    "upstream_403_empty"
+                } else {
+                    "upstream_403"
+                }),
+                retry_after_sec: signals.retry_after_sec,
+            }
+        }
         408 | 504 => UpstreamHttpClassification {
             error_class: ErrorClass::Timeout,
             retryable: true,
@@ -402,11 +568,20 @@ pub fn classify_upstream_http_response(
             reason: CompactString::const_new("provider_timeout"),
             retry_after_sec: signals.retry_after_sec,
         },
+        409 if text_lower.contains("principal_identity_drift") => UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("principal_identity_drift"),
+            retry_after_sec: signals.retry_after_sec,
+        },
         429 => {
-            let exhausted = signals.rejected_5h
-                || signals.rejected_7d
-                || signals.rejected_fable_7d
-                || is_plan_limit_text(&text_lower);
+            let account_exhausted =
+                signals.rejected_5h || signals.rejected_7d || is_plan_limit_text(&text_lower);
+            let fable_exhausted = !account_exhausted && signals.rejected_fable_7d;
+            let exhausted = account_exhausted || fable_exhausted;
             UpstreamHttpClassification {
                 error_class: if exhausted {
                     ErrorClass::QuotaExhausted
@@ -417,8 +592,10 @@ pub fn classify_upstream_http_response(
                 retry_same_account: signals.short_window_limited && !exhausted,
                 auth_dead: false,
                 refusal: false,
-                reason: CompactString::const_new(if exhausted {
+                reason: CompactString::const_new(if account_exhausted {
                     "account_quota_exhausted"
+                } else if fable_exhausted {
+                    "fable_rate_limited"
                 } else {
                     "rate_limited_429"
                 }),
@@ -434,8 +611,40 @@ pub fn classify_upstream_http_response(
             reason: CompactString::const_new("provider_overloaded"),
             retry_after_sec: signals.retry_after_sec,
         },
+        503 if is_runtime_queue_full_text(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("runtime_queue_full"),
+            retry_after_sec: signals.retry_after_sec,
+        },
         500..=599 => {
-            if signals.overloaded {
+            if text_lower.contains("acp_models_uninitialized") {
+                // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
+                // full agy worker respawn before returning `acp_models_uninitialized`; skip
+                // same-account retries and fail over immediately to another healthy account.
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Server5xx,
+                    retryable: true,
+                    retry_same_account: false,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("acp_models_uninitialized"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            } else if text_lower.contains("acp_worker_draining") {
+                UpstreamHttpClassification {
+                    error_class: ErrorClass::Server5xx,
+                    retryable: true,
+                    retry_same_account: true,
+                    auth_dead: false,
+                    refusal: false,
+                    reason: CompactString::const_new("acp_worker_draining"),
+                    retry_after_sec: signals.retry_after_sec,
+                }
+            } else if signals.overloaded {
                 UpstreamHttpClassification {
                     error_class: ErrorClass::Overloaded529,
                     retryable: true,
@@ -476,6 +685,384 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
         },
     }
+}
+
+/// Extract embedded Google / CRAGGemini retry delay (in seconds, rounded up, clamped to 30d)
+/// from error bodies such as:
+/// - `"retryDelay": "42s"` / `"retryDelay": "1500ms"` / `"retryDelay": "1.5s"`
+/// - `retry-after-ms=45000`
+/// - `Retry requires 12000ms wait` / `Provider requested 30000ms wait`
+pub fn parse_google_retry_after_sec(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    const MAX_RETRY_SEC: u64 = 30 * 86_400;
+    let lower = text.to_ascii_lowercase();
+
+    // 1. `retry-after-ms=<N>` / `retry requires <N>ms wait` / `provider requested <N>ms wait`
+    for marker in [
+        "retry-after-ms=",
+        "retry-after-ms = ",
+        "retry requires ",
+        "provider requested ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = lower[idx + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(ms) = digits.parse::<u64>() {
+                    if ms > 0 {
+                        return Some(ms.div_ceil(1000).clamp(1, MAX_RETRY_SEC));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. JSON `"retryDelay": "42s"` or `"retryDelay": "1500ms"`
+    if let Some(idx) = lower.find("\"retrydelay\"") {
+        let rest = &lower[idx + "\"retrydelay\"".len()..];
+        if let Some(colon) = rest.find(':') {
+            let after_colon = rest[colon + 1..].trim_start();
+            let val_str = if let Some(stripped) = after_colon.strip_prefix('"') {
+                stripped.split('"').next().unwrap_or("")
+            } else {
+                after_colon
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                    .next()
+                    .unwrap_or("")
+            }
+            .trim();
+            if let Some(ms_str) = val_str.strip_suffix("ms") {
+                if let Ok(ms) = ms_str.trim().parse::<f64>() {
+                    if ms.is_finite() && ms > 0.0 {
+                        return Some(((ms / 1000.0).ceil() as u64).clamp(1, MAX_RETRY_SEC));
+                    }
+                }
+            } else if let Some(s_str) = val_str.strip_suffix('s') {
+                if let Ok(secs) = s_str.trim().parse::<f64>() {
+                    if secs.is_finite() && secs > 0.0 {
+                        return Some((secs.ceil() as u64).clamp(1, MAX_RETRY_SEC));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_gemini_context_overflow_text(text_lower: &str) -> bool {
+    text_lower.contains("context_length_exceeded")
+        || text_lower.contains("prompt is too long")
+        || text_lower.contains("context length")
+        || text_lower.contains("too many tokens")
+        || text_lower.contains("input token count exceeds")
+        || text_lower.contains("exceeds the maximum number of tokens")
+        || text_lower.contains("request payload size exceeds")
+}
+
+fn is_gemini_refusal_text(text_lower: &str) -> bool {
+    is_refusal_text(text_lower)
+        || text_lower.contains("gemini_content_rejected")
+        || text_lower.contains("prohibited_content")
+        || text_lower.contains("blocked by safety")
+        || text_lower.contains("safety_ratings")
+}
+
+fn is_gemini_non_retryable_client_code(text_lower: &str) -> bool {
+    text_lower.contains("gemini_invalid_request")
+        || text_lower.contains("gemini_unsupported_turn")
+        || text_lower.contains("gemini_inference_bad_input")
+        || text_lower.contains("gemini_inference_tool_blocked")
+        || text_lower.contains("gemini_inference_output_limit")
+        || text_lower.contains("gemini_tool_call_required")
+        || text_lower.contains("gemini_native_config_invalid")
+        || text_lower.contains("gemini_subscription_sync_pending")
+        || text_lower.contains("gemini_proxy_calibration_mismatch")
+        || text_lower.contains("conversation_not_found")
+}
+
+fn is_gemini_account_quota_exhausted_text(text_lower: &str) -> bool {
+    text_lower.contains("account_quota_exhausted")
+        || text_lower.contains("insufficient_g1_credits_balance")
+        || text_lower.contains("individual quota reached")
+        || text_lower.contains("plan limit")
+        || text_lower.contains("hit your limit")
+        || text_lower.contains("daily limit")
+        || text_lower.contains("weekly limit")
+        || text_lower.contains("subscription quota")
+}
+
+fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
+    text_lower.contains("resource_exhausted")
+        || text_lower.contains("resource has been exhausted")
+        || text_lower.contains("model_capacity_exhausted")
+        || text_lower.contains("no capacity available")
+        || text_lower.contains("gemini_quota_exhausted")
+        || text_lower.contains("rate_limit_exceeded")
+        || text_lower.contains("cooldown_fast_fail")
+        || text_lower.contains("quota exceeded")
+        || text_lower.contains("too many requests")
+}
+
+fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("validation_required")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("reauth_required")
+        || text_lower.contains("gemini_location_unsupported")
+        || text_lower.contains("user location is not supported")
+        || text_lower.contains("gemini_auth_failed")
+        || text_lower.contains("gemini_oauth_required")
+        || text_lower.contains("gemini_client_unsupported")
+        || text_lower.contains("unauthenticated")
+}
+
+fn is_gemini_busy_or_conflict_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_operation_busy")
+        || text_lower.contains("gemini_session_conflict")
+        || is_runtime_queue_full_text(text_lower)
+}
+
+fn is_gemini_proxy_or_transport_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_proxy_error")
+        || text_lower.contains("gemini_proxy_unavailable")
+        || is_proxy_edge_403(text_lower)
+}
+
+fn is_gemini_worker_or_timeout_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_native_worker_unavailable")
+        || text_lower.contains("gemini_native_bridge_timeout")
+        || text_lower.contains("gemini_inference_start_failed")
+        || text_lower.contains("gemini_inference_timeout")
+        || text_lower.contains("deadline_exceeded")
+}
+
+fn is_gemini_upstream_switch_text(text_lower: &str) -> bool {
+    text_lower.contains("gemini_upstream_unavailable")
+        || text_lower.contains("gemini_inference_failed")
+        || text_lower.contains("gemini_inference_invalid_output")
+        || text_lower.contains("gemini_host_protocol_error")
+        || text_lower.contains("acp_models_uninitialized")
+        || text_lower.contains("acp_worker_draining")
+        || text_lower.contains("model_capacity_exhausted")
+        || text_lower.contains("no capacity available")
+        || text_lower.contains("\"status\":\"unavailable\"")
+        || text_lower.contains("\"status\": \"unavailable\"")
+        || text_lower.contains("\"status\":\"internal\"")
+        || text_lower.contains("\"status\": \"internal\"")
+}
+
+/// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
+/// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
+/// accounts, while keeping refusals, context overflow, license errors, and invalid requests terminal.
+pub fn classify_gemini_upstream_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> UpstreamHttpClassification {
+    let raw = body_snippet.unwrap_or("");
+    let text_lower = raw.to_ascii_lowercase();
+    let code = status.as_u16();
+    let retry_after_sec =
+        parse_retry_after_sec(headers, now_ms).or_else(|| parse_google_retry_after_sec(raw));
+
+    if is_gemini_refusal_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Refusal,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: true,
+            reason: CompactString::const_new("gemini_content_rejected"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_license_error_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("crag_license_denied"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_gemini_context_overflow_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::ContextTooLong,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("context_length_exceeded"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_permanent_ban_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::PermanentBan,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: true,
+            refusal: false,
+            reason: CompactString::const_new("gemini_account_suspended"),
+            retry_after_sec,
+        };
+    }
+
+    if is_gemini_auth_switch_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: true,
+            refusal: false,
+            reason: CompactString::const_new("gemini_auth_failed"),
+            retry_after_sec,
+        };
+    }
+
+    if text_lower.contains("gemini_model_unavailable") {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Server5xx,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_model_unavailable"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_gemini_busy_or_conflict_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_operation_busy"),
+            retry_after_sec,
+        };
+    }
+
+    if is_gemini_proxy_or_transport_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Transport,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_proxy_error"),
+            retry_after_sec,
+        };
+    }
+
+    if is_gemini_worker_or_timeout_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Timeout,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_inference_timeout"),
+            retry_after_sec,
+        };
+    }
+
+    if code == 429
+        || is_gemini_account_quota_exhausted_text(&text_lower)
+        || is_gemini_capacity_or_rate_limit_text(&text_lower)
+    {
+        let account_exhausted = is_gemini_account_quota_exhausted_text(&text_lower);
+        return UpstreamHttpClassification {
+            error_class: if account_exhausted {
+                ErrorClass::QuotaExhausted
+            } else {
+                ErrorClass::RateLimit429
+            },
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new(if account_exhausted {
+                "account_quota_exhausted"
+            } else {
+                "gemini_rate_limit_429"
+            }),
+            retry_after_sec,
+        };
+    }
+
+    if is_gemini_non_retryable_client_code(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: false,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("gemini_invalid_request"),
+            retry_after_sec: None,
+        };
+    }
+
+    if is_gemini_upstream_switch_text(&text_lower) {
+        let overloaded = code == 529 || is_overloaded_text(&text_lower);
+        return UpstreamHttpClassification {
+            error_class: if overloaded {
+                ErrorClass::Overloaded529
+            } else {
+                ErrorClass::Server5xx
+            },
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new(if text_lower.contains("acp_models_uninitialized") {
+                "acp_models_uninitialized"
+            } else if overloaded {
+                "provider_overloaded"
+            } else {
+                "gemini_upstream_unavailable"
+            }),
+            retry_after_sec,
+        };
+    }
+
+    let mut base = classify_upstream_http_response(status, headers, body_snippet, now_ms);
+    if base.retry_after_sec.is_none() {
+        base.retry_after_sec = retry_after_sec;
+    }
+    // For Gemini 5xx / timeout / overloaded / 401 / 403 errors, prefer switching accounts immediately
+    // rather than burning retries on the failing Gemini account.
+    if base.retryable && matches!(code, 401 | 403 | 408 | 429 | 500..=599) {
+        base.retry_same_account = false;
+    }
+    base
+}
+
+/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) via the same SSOT.
+pub fn classify_gemini_canonical_error(
+    status: u16,
+    code: &str,
+    message: &str,
+) -> UpstreamHttpClassification {
+    let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let combined = if code.is_empty() {
+        message.to_owned()
+    } else if message.is_empty() {
+        code.to_owned()
+    } else {
+        format!("{code}: {message}")
+    };
+    classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&combined), 0)
 }
 
 /// Push parsed passive quota headers directly into the in-process `SchedulerEngine`
@@ -572,4 +1159,382 @@ pub fn apply_upstream_response_telemetry(
             nodes: vec![upd],
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderName, HeaderValue};
+
+    #[test]
+    fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
+        // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480000 ms
+        let target_ms = 1_445_412_480_000u64;
+        let now_ms = target_ms - 12_300; // 12.3s before target -> rounds up to 13s
+
+        for fmt in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wednesday, 21-Oct-15 07:28:00 GMT",
+            "Wed Oct 21 07:28:00 2015",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", HeaderValue::from_static(fmt));
+            assert_eq!(parse_retry_after_sec(&headers, now_ms), Some(13), "{fmt}");
+            assert_eq!(parse_retry_after_sec(&headers, target_ms), None, "{fmt}");
+            assert_eq!(
+                parse_retry_after_sec(&headers, target_ms + 5_000),
+                None,
+                "{fmt}"
+            );
+        }
+
+        // Single-digit day asctime + numeric + RFC3339 + invalid HTTP-date
+        let mut h_asctime = HeaderMap::new();
+        h_asctime.insert(
+            "retry-after",
+            HeaderValue::from_static("Sun Nov  6 08:49:37 1994"),
+        );
+        assert_eq!(
+            parse_retry_after_sec(&h_asctime, 784_111_777_000 - 5_000),
+            Some(5)
+        );
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(
+            "retry-after",
+            HeaderValue::from_static("Wed, 31 Feb 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_sec(&h_bad, 0), None);
+    }
+
+    #[test]
+    fn fable_7d_oi_429_with_allowed_5h_and_7d_classifies_as_fable_rate_limited_with_7d_oi_reset() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("100249"));
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            HeaderValue::from_static("1796770000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-status",
+            HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.55"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-reset",
+            HeaderValue::from_static("1797100000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-status",
+            HeaderValue::from_static("rejected"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-utilization",
+            HeaderValue::from_static("1.0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_oi-reset",
+            HeaderValue::from_static("1796857200"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            HeaderValue::from_static("seven_day_overage_included"),
+        );
+
+        let cls = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ),
+            1_796_756_951_000,
+        );
+        assert_eq!(cls.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(cls.reason.as_str(), "fable_rate_limited");
+        assert!(!cls.retry_same_account);
+        assert_eq!(cls.retry_after_sec, Some(100_249));
+
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        assert_eq!(qh.quota_util_5h_pct, Some(0.0));
+        assert_eq!(qh.quota_util_7d_pct, Some(55.0));
+        assert_eq!(qh.resets_at_ms, Some(1_796_857_200_000));
+    }
+
+    #[test]
+    fn fable_7d_oi_rejected_without_its_own_reset_header_falls_back_to_requests_reset() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-reset", "1796770000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1797100000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-requests-reset", "2026-12-12T00:00:00Z"),
+        ] {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+        let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+        // 2026-12-12T00:00:00Z, not the earlier 5h reset that an account-level rejection would use.
+        assert_eq!(qh.resets_at_ms, Some(1_797_033_600_000));
+    }
+
+    #[test]
+    fn fable_7d_oi_rejected_together_with_5h_or_7d_stays_account_level() {
+        for (rejected_window, other_window, reset_5h, reset_7d, expected_reset_ms) in [
+            ("5h", "7d", "1796770000", "1797100000", 1_796_770_000_000),
+            ("7d", "5h", "1796770000", "1797100000", 1_796_770_000_000),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (
+                    format!("anthropic-ratelimit-unified-{rejected_window}-status"),
+                    "rejected",
+                ),
+                (
+                    format!("anthropic-ratelimit-unified-{other_window}-status"),
+                    "allowed",
+                ),
+                ("anthropic-ratelimit-unified-5h-reset".to_owned(), reset_5h),
+                ("anthropic-ratelimit-unified-7d-reset".to_owned(), reset_7d),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-status".to_owned(),
+                    "rejected",
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d_oi-reset".to_owned(),
+                    "1796857200",
+                ),
+                (
+                    "anthropic-ratelimit-unified-representative-claim".to_owned(),
+                    "seven_day_overage_included",
+                ),
+            ] {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            let cls = classify_upstream_http_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                Some(
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+                ),
+                1_796_756_951_000,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::QuotaExhausted,
+                "{rejected_window}"
+            );
+            assert_eq!(
+                cls.reason.as_str(),
+                "account_quota_exhausted",
+                "{rejected_window}"
+            );
+            // The account-level reset (earliest of 5h/7d) still wins; 7d_oi must not stretch it.
+            let qh = to_scheduler_quota_headers(&headers).expect("quota headers present");
+            assert_eq!(
+                qh.resets_at_ms,
+                Some(expected_reset_ms),
+                "{rejected_window}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_google_retry_after_sec_extracts_embedded_durations() {
+        assert_eq!(
+            parse_google_retry_after_sec(r#"{"error":{"details":[{"retryDelay":"42s"}]}}"#),
+            Some(42)
+        );
+        assert_eq!(
+            parse_google_retry_after_sec(r#"{"retryDelay": "1500ms"}"#),
+            Some(2)
+        );
+        assert_eq!(
+            parse_google_retry_after_sec("upstream failed retry-after-ms=12000"),
+            Some(12)
+        );
+        assert_eq!(
+            parse_google_retry_after_sec("Retry requires 5001ms wait, exceeds retry.maxDelayMs"),
+            Some(6)
+        );
+        assert_eq!(parse_google_retry_after_sec("no delay here"), None);
+    }
+
+    #[test]
+    fn classify_upstream_http_response_fails_over_on_409_principal_identity_drift() {
+        let headers = HeaderMap::new();
+        let drift = classify_upstream_http_response(
+            StatusCode::CONFLICT,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"principal_identity_drift","message":"incoming credential account_uuid (9999) drifted from locked principal (1111)"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(drift.error_class, ErrorClass::AuthError);
+        assert!(drift.retryable);
+        assert!(!drift.retry_same_account);
+        assert!(!drift.auth_dead);
+        assert_eq!(drift.reason.as_str(), "principal_identity_drift");
+
+        let generic_409 = classify_upstream_http_response(
+            StatusCode::CONFLICT,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"conflict_error","message":"resource conflict"}}"#,
+            ),
+            0,
+        );
+        assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn classify_gemini_upstream_response_switches_on_google_errors_and_stops_on_client_errors() {
+        let headers = HeaderMap::new();
+
+        // 1. Model capacity / resource exhausted 429 -> switch account (not same-account retry)
+        let cap = classify_gemini_upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"MODEL_CAPACITY_EXHAUSTED","details":[{"retryDelay":"18s"}]}}"#,
+            ),
+            0,
+        );
+        assert_eq!(cap.error_class, ErrorClass::RateLimit429);
+        assert!(cap.retryable);
+        assert!(!cap.retry_same_account);
+        assert_eq!(cap.retry_after_sec, Some(18));
+
+        // 2. Account-wide quota exhausted -> QuotaExhausted + switch account
+        let quota = classify_gemini_upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            Some(r#"{"error":{"message":"Individual quota reached"}}"#),
+            0,
+        );
+        assert_eq!(quota.error_class, ErrorClass::QuotaExhausted);
+        assert!(quota.retryable);
+        assert!(!quota.retry_same_account);
+
+        // 3. Permanent ban / TOS disabled -> PermanentBan + switch account
+        let ban = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(
+                r#"{"error":{"code":"gemini_account_suspended","message":"Terms of Service violation"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(ban.error_class, ErrorClass::PermanentBan);
+        assert!(ban.retryable);
+        assert!(ban.auth_dead);
+
+        // 4. Verification / location unsupported -> AuthError + switch account
+        let loc = classify_gemini_upstream_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(
+                r#"{"error":{"code":"gemini_location_unsupported","message":"User location is not supported"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(loc.error_class, ErrorClass::AuthError);
+        assert!(loc.retryable);
+        assert!(loc.auth_dead);
+
+        // 5. Busy / session conflict (even on 409/400) -> KernelBusy + switch account
+        let busy = classify_gemini_upstream_response(
+            StatusCode::CONFLICT,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_operation_busy","message":"busy"}}"#),
+            0,
+        );
+        assert_eq!(busy.error_class, ErrorClass::KernelBusy);
+        assert!(busy.retryable);
+        assert!(!busy.retry_same_account);
+
+        // 6. Proxy / worker / model unavailable -> switch account
+        let proxy = classify_gemini_upstream_response(
+            StatusCode::BAD_GATEWAY,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_proxy_error"}}"#),
+            0,
+        );
+        assert_eq!(proxy.error_class, ErrorClass::Transport);
+        assert!(proxy.retryable);
+
+        let worker = classify_gemini_upstream_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_native_worker_unavailable"}}"#),
+            0,
+        );
+        assert_eq!(worker.error_class, ErrorClass::Timeout);
+        assert!(worker.retryable);
+
+        let model_unavail = classify_gemini_upstream_response(
+            StatusCode::NOT_FOUND,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_model_unavailable"}}"#),
+            0,
+        );
+        assert!(model_unavail.retryable);
+        assert_eq!(model_unavail.reason.as_str(), "gemini_model_unavailable");
+
+        // 7. Terminal client / safety / context errors -> never switch
+        let refusal = classify_gemini_upstream_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_content_rejected","message":"PROHIBITED_CONTENT"}}"#),
+            0,
+        );
+        assert_eq!(refusal.error_class, ErrorClass::Refusal);
+        assert!(!refusal.retryable);
+
+        let ctx = classify_gemini_upstream_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(r#"{"error":{"message":"input token count exceeds maximum"}}"#),
+            0,
+        );
+        assert_eq!(ctx.error_class, ErrorClass::ContextTooLong);
+        assert!(!ctx.retryable);
+
+        let invalid = classify_gemini_upstream_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(r#"{"error":{"code":"gemini_invalid_request","message":"bad field"}}"#),
+            0,
+        );
+        assert_eq!(invalid.error_class, ErrorClass::Client4xx);
+        assert!(!invalid.retryable);
+
+        // 8. Canonical SSE error path reuses the same SSOT
+        let sse = classify_gemini_canonical_error(
+            429,
+            "RESOURCE_EXHAUSTED",
+            "Retry requires 9000ms wait",
+        );
+        assert_eq!(sse.error_class, ErrorClass::RateLimit429);
+        assert!(sse.retryable);
+        assert_eq!(sse.retry_after_sec, Some(9));
+    }
 }

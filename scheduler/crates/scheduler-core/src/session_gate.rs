@@ -117,6 +117,7 @@ impl SessionGateTable {
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(ScheduleError::SessionInFlight);
                     }
+                    state.waiters.retain(|w| !w.tx.is_closed());
                     if state.waiters.len() >= queue_max as usize {
                         self.metrics
                             .reject_queue_full
@@ -139,7 +140,18 @@ impl SessionGateTable {
             completed: false,
         };
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut wait_guard.rx).await {
+        let effective_timeout_ms = if timeout_ms == 0 {
+            scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+
+        match tokio::time::timeout(
+            Duration::from_millis(effective_timeout_ms),
+            &mut wait_guard.rx,
+        )
+        .await
+        {
             Ok(Ok(tok)) => {
                 wait_guard.completed = true;
                 Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
@@ -277,5 +289,43 @@ impl Drop for SessionWaitGuard {
                 handoff_or_remove_occupied(occ, tok, &self.table.next_token);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scheduler_proto::ModelFamily;
+
+    #[tokio::test]
+    async fn closed_waiters_are_pruned_before_queue_max_check() {
+        let table = Arc::new(SessionGateTable::new());
+        let key = ScopedSessionKey::new("pool_prune", ModelFamily::Claude, "sess-prune");
+        let g1 = table.acquire(&key, false, 1, 2_000).await.unwrap();
+
+        // Simulate a cancelled waiter whose `rx` was already closed before its Drop took the shard lock.
+        let (stale_tx, mut stale_rx) = oneshot::channel();
+        stale_rx.close();
+        if let Some(mut state) = table.gates.get_mut(&key) {
+            state.waiters.push_back(GateWaiter {
+                waiter_id: 999_999,
+                tx: stale_tx,
+            });
+        }
+
+        // With queue_max = 1, a live waiter MUST prune the closed waiter and enqueue cleanly (no SessionQueueFull).
+        let t2 = Arc::clone(&table);
+        let k2 = key.clone();
+        let h2 = tokio::spawn(async move { t2.acquire(&k2, false, 1, 2_000).await });
+        while table.peek(&key).1 != 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(g1);
+        let g2 = h2
+            .await
+            .unwrap()
+            .expect("live waiter must not hit spurious SessionQueueFull");
+        drop(g2);
+        assert_eq!(table.active_count(), 0);
     }
 }

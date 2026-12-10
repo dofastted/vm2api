@@ -61,6 +61,7 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 - 后端：`npm run test:ci`，加上本次改动的测试文件（`npm run test:unit -- <名称>`）。
 - 前端：`pnpm -C web test:ci`，加上改动的测试文件；改了类型或构建配置时跑 `pnpm -C web build`。
 - Go：只在改动的模块里跑 `go test ./...`。
+- Rust（`scheduler/`）：`npm run test:rust`（启用 `mise` + `mr-boxington` 后自动按 `scheduler/mise.toml` 锁定 `1.86.0` 并复用共享缓存，勿设 `CARGO_TARGET_DIR`；未装 `mise` 时用 `cargo +1.86.0`）。
 - 只改文档时不跑业务测试。格式化只处理改过的文件，见 [FORMAT.md](FORMAT.md)。
 
 全量回归、全仓格式检查和 ARM 构建交给 CI 手动触发（`ci` 工作流的 `full=true` / `arm64=true`），本地不重复。

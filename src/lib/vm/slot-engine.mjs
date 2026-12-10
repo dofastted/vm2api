@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { OFFICIAL_303_PRESET, parsePersonaPreset } from '../identity/persona-template.mjs'
 import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
+import { CLAUDE_CODE_SPEC_VERSION } from '../protocol/claude-code-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import {
   CUSTOM_OS_STORE_GUEST_DIR,
@@ -50,7 +51,7 @@ export const REMOTE_CRAG_ENTRY = `${REMOTE_LIVE_DIR}/crag-kernel`
 export const CRAG_CLAUDE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/
 export const CRAG_CLAUDE_DIR_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
 export const CRAG_CLAUDE_PATH_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
-export const CRAG_CLAUDE_VERSION = '2.1.321'
+export const CRAG_CLAUDE_VERSION = CLAUDE_CODE_SPEC_VERSION || '2.1.337'
 export const REMOTE_CRAG_CLAUDE = `${REMOTE_LIVE_DIR}/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const LOCAL_CRAG_CLAUDE = `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const CONTAINER_CRAG_V2_CLAUDE = LOCAL_CRAG_CLAUDE

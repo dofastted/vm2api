@@ -22,6 +22,7 @@ import {
   synthesizeProtocolResponse,
 } from '../../src/lib/admin/health-probe.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { createGeminiPublicHandler, runGeminiLoopbackTestChat } from '../../src/lib/gemini/routes.mjs'
 
@@ -588,6 +589,9 @@ test('health probes never run concurrently across models, slots, platforms, or s
 })
 
 test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE entry without scheduler.complete bypass', async (t) => {
+  if (!getTestPgUrl()) return t.skip('requires VM2API_TEST_PG_URL')
+  const testDb = await openTestDatabase({ prefix: 'gem-hp-loopback', global: true })
+  t.after(() => testDb.close())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
@@ -701,11 +705,14 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   assert.equal(streamCalls.length, 1)
   assert.equal(streamCalls[0].sessionEphemeral, true)
   assert.ok(streamCalls[0].outboundBody, 'buildTargetBody must run via full public handler')
-  assert.ok(
-    typeof streamCalls[0].outboundBody.systemInstruction?.parts?.[0]?.text === 'string' &&
-      streamCalls[0].outboundBody.systemInstruction.parts[0].text.length > 0,
-    'Google health probe must carry systemInstruction',
+  // Default craggemini_system_placement is `contents` (#3523): the system prompt rides in the first
+  // user turn inside <attached_system_prompt>, not in systemInstruction.
+  assert.match(
+    String(streamCalls[0].outboundBody.contents?.[0]?.parts?.[0]?.text ?? ''),
+    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    'Google health probe must carry its system prompt in the first contents turn',
   )
+  assert.equal(streamCalls[0].outboundBody.systemInstruction, undefined)
   assert.ok(
     Array.isArray(streamCalls[0].outboundBody.tools?.[0]?.functionDeclarations) &&
       streamCalls[0].outboundBody.tools[0].functionDeclarations.length > 0,
@@ -818,4 +825,135 @@ test('Google probe excludes quota-exhausted models and never records a bogus gem
 
   monitor.stop()
   emptyMonitor.stop()
+})
+
+test('createGeminiPublicHandler serves Google & ag-* probes from global cache_default when realtime_probe is off', async () => {
+  let schedulerCalls = 0
+  const finishedLogs = []
+  const monitor = createHealthProbeMonitor({
+    config: {
+      cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      realtime_probe: false,
+    },
+    runGeminiProbe: async () => {
+      throw new Error('realtime probe must not execute automatically when realtime_probe is false')
+    },
+  })
+  assert.deepEqual(monitor.start({ immediate: true }), {
+    started: false,
+    reason: 'realtime_probe_disabled',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: sendJson,
+    readBody: async (req) => req.body,
+    scheduler: {
+      catalog: async () => ({
+        accounts: [{ id: 'env-a' }],
+        models: [{ id: 'gemini-2.5-flash' }, { id: 'ag-claude-sonnet-4-6' }],
+      }),
+      stream: async () => {
+        schedulerCalls += 1
+        throw new Error('should not schedule probe')
+      },
+    },
+    requestLog: {
+      start: () => ({ request_id: 'req-gem-default-1', t0: Date.now() }),
+      finish: (_ctx, bag) => finishedLogs.push(bag),
+    },
+    getHealthMonitor: () => monitor,
+  })
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/gemini-2.5-flash:generateContent'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'Reply with pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    const data = res.bodyJson()
+    assert.equal(data.modelVersion, 'gemini-2.5-flash')
+    assert.equal(data.candidates[0].content.parts[0].text, 'pong')
+    assert.equal(schedulerCalls, 0)
+    assert.equal(finishedLogs.at(-1).via, HEALTH_VIA_CACHE)
+  }
+
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/ag-claude-sonnet-4-6:streamGenerateContent?alt=sse'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    assert.match(res.bodyText(), /"text":"ok"/)
+    assert.equal(schedulerCalls, 0)
+  }
+
+  monitor.stop()
+})
+
+test('createGeminiPublicHandler bypasses gemini protocol gate, empty pool, and custom model restriction when cache_default is on while enforcing key allowed_models', async () => {
+  const monitor = createHealthProbeMonitor({
+    config: {
+      cache_default: { enabled: true, text: 'ok', pong_text: 'pong' },
+      realtime_probe: false,
+      cache_models: ['only-one'],
+      cache_model: 'legacy-override',
+    },
+  })
+  const handler = createGeminiPublicHandler({
+    json: sendJson,
+    readBody: async (req) => req.body,
+    getRoutingConfig: () => ({ gemini: { enabled: true, protocols: { 'openai-chat': false, gemini: false } } }),
+    scheduler: {
+      catalog: async () => ({ accounts: [], models: [] }),
+      stream: async () => {
+        throw new Error('empty pool must not be called for cached probe')
+      },
+    },
+    preDispatch: async () => ({ action: 'block', status: 429, error_code: 'rate_limited', message: 'blocked by JEV' }),
+    getHealthMonitor: () => monitor,
+  })
+
+  // 1. Disallowed protocol + empty pool + custom unknown model + JEV block still returns cached pong with requested model echoed.
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1/chat/completions'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k-all', group_type: 'all' }
+    req.body = { model: 'deepseek-chat', messages: [{ role: 'user', content: 'Reply with pong' }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 200)
+    const data = res.bodyJson()
+    assert.equal(data.model, 'deepseek-chat')
+    assert.equal(data.choices[0].message.content, 'pong')
+  }
+
+  // 2. Key allowed_models restriction remains strictly enforced.
+  {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = '/v1beta/models/gemini-2.5-flash:generateContent'
+    req.headers = { 'user-agent': 'curl/8.5.0' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'k-restricted', group_type: 'gemini', allowed_models: ['gemini-3-flash'] }
+    req.body = { contents: [{ role: 'user', parts: [{ text: 'pong' }] }] }
+    const res = makeRes()
+    await handler(req, res)
+    assert.equal(res.statusCode, 400)
+    assert.match(res.bodyJson().error.message, /gemini-2\.5-flash/)
+  }
+
+  monitor.stop()
 })

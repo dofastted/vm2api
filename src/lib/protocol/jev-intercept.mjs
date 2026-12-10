@@ -2383,6 +2383,21 @@ function activeCacheClient(override = null) {
   }
 }
 
+function activeStateClient(override = null) {
+  try {
+    const rt = override || getCacheRuntime()
+    const state = rt?.stateClient || rt?.client || (typeof rt?.getRedisClient === 'function' ? rt : null)
+    if (!state || state.enabled === false) return null
+    if (rt?.client && rt.client !== state && rt.client.enabled !== false) {
+      ensureJevCacheInvalidationListener(rt.client)
+    }
+    ensureJevCacheInvalidationListener(state)
+    return state
+  } catch {
+    return null
+  }
+}
+
 function compactCachedVerdict(verdict) {
   if (!verdict || typeof verdict !== 'object') return verdict
   const { state: _omitted, ...rest } = verdict
@@ -2519,7 +2534,7 @@ registerLocalCacheClearer((ctx) => {
 })
 
 function syncPauseToRedis(id, row, now, cacheOverride = null) {
-  const client = activeCacheClient(cacheOverride)
+  const client = activeStateClient(cacheOverride)
   if (!client?.hasRedis) return
   const redis = client.getRedisClient?.()
   if (!redis || typeof redis.set !== 'function') return
@@ -2537,25 +2552,27 @@ function syncPauseToRedis(id, row, now, cacheOverride = null) {
 function clearPausedKeysInRedis(ids, cacheOverride = null) {
   const uniqueIds = [...new Set((ids || []).filter(Boolean))]
   if (!uniqueIds.length) return
-  const client = activeCacheClient(cacheOverride)
-  if (!client) return
+  const stateClient = activeStateClient(cacheOverride)
+  const cacheClient = activeCacheClient(cacheOverride)
+  const broadcastClient = cacheClient || stateClient
+  if (!broadcastClient) return
   const logicalKeys = uniqueIds.map(jevPauseRedisKey)
-  if (client.hasRedis) {
-    const redis = client.getRedisClient?.()
+  if (stateClient?.hasRedis) {
+    const redis = stateClient.getRedisClient?.()
     if (redis && typeof redis.del === 'function') {
-      const redisKeys = logicalKeys.map((k) => client.redisKey(k))
+      const redisKeys = logicalKeys.map((k) => stateClient.redisKey(k))
       Promise.resolve()
         .then(() => redis.del(...redisKeys))
         .catch(() => {})
     }
   }
-  if (typeof client.invalidate === 'function') {
-    client.invalidate({ keys: logicalKeys }).catch(() => {})
+  if (typeof broadcastClient.invalidate === 'function') {
+    broadcastClient.invalidate({ keys: logicalKeys }).catch(() => {})
   }
 }
 
 async function syncPausedJevKeysFromRedis(targets, now = Date.now(), cacheOverride = null) {
-  const client = activeCacheClient(cacheOverride)
+  const client = activeStateClient(cacheOverride)
   if (!client?.hasRedis) return
   const redis = client.getRedisClient?.()
   if (!redis || typeof redis.mget !== 'function') return

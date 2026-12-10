@@ -17,9 +17,9 @@ export const DEFAULT_DRAIN_INTERVAL_MS = 1_000
 
 export const DEFAULT_TIMEOUTS = Object.freeze({
   health: 300,
-  bootstrap: 3_000,
-  syncConfig: 1_000,
-  pushTelemetry: 200,
+  bootstrap: 15_000,
+  syncConfig: 5_000,
+  pushTelemetry: 1_000,
   heartbeat: 200,
   commit: 200,
   release: 300,

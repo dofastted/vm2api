@@ -632,3 +632,185 @@ test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic C
   assert.equal(pgRes.usage_5h, 2.5)
   sqlite.close()
 })
+
+test('cap-hit sync flush uses targeted markQuotaExhausted without clobbering concurrent DB edits', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-caphit-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'api_keys_caphit' })
+  const store = new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: true })
+  t.after(async () => {
+    store.stopUsageFlusher()
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const created = store.create({
+    name: 'cap-hit-key',
+    max_concurrency: 4,
+    rpm: 60,
+    quota: 10,
+  })
+  assert.equal(store.authenticate(created.key).ok, true)
+
+  // Simulate a concurrent admin/worker DB update that has not yet refreshed store._keySnapshots
+  testDb.db
+    .prepare(
+      "UPDATE api_keys SET name = 'concurrent-admin-edit', max_concurrency = 9, rpm = 180, quota_used = 3 WHERE id = ?",
+    )
+    .run(created.id)
+
+  // Hit the $10 USD quota cap in write-behind mode -> triggers _applyDeltaSyncImmediate + markQuotaExhausted
+  const afterHit = store.recordUsage(created.id, { input_tokens: 500, output_tokens: 200, cost: 10 })
+  assert.equal(afterHit.status, 'quota_exhausted')
+
+  const dbRow = store.repo.getById(created.id)
+  assert.equal(dbRow.status, 'quota_exhausted')
+  assert.equal(dbRow.name, 'concurrent-admin-edit', 'must not overwrite concurrent name edit via full-row repo.update')
+  assert.equal(dbRow.max_concurrency, 9, 'must not overwrite concurrent max_concurrency edit via full-row repo.update')
+  assert.equal(dbRow.rpm, 180, 'must not overwrite concurrent rpm edit via full-row repo.update')
+  assert.equal(dbRow.quota_used, 13, 'must atomically add $10 onto concurrent $3 DB quota_used')
+
+  // Verify PgSyncDb classifies PG_MARK_QUOTA_EXHAUSTED_SQL as a full api_keys status mutation (not routine usage)
+  const mutatedSqls = []
+  const fakePgDb = {
+    engine: 'postgres',
+    _recordMutation(sql) {
+      mutatedSqls.push(sql)
+    },
+    prepare(sql) {
+      return {
+        get() {
+          return { ...dbRow, status: 'quota_exhausted' }
+        },
+        all() {
+          return []
+        },
+        run() {
+          return { changes: 0 }
+        },
+      }
+    },
+  }
+  const pgRepo = new ApiKeysRepo(fakePgDb)
+  const marked = pgRepo.markQuotaExhausted(created.id, { nowMs: Date.now() })
+  assert.equal(marked.status, 'quota_exhausted')
+  assert.equal(mutatedSqls.length, 1)
+  const { isRoutineApiKeyUsageUpdate } = await import('../../src/lib/db/pg/pg-sync-db.mjs')
+  assert.equal(
+    isRoutineApiKeyUsageUpdate(mutatedSqls[0]),
+    false,
+    'markQuotaExhausted changes status and must trigger full api_keys mutation notification',
+  )
+})
+
+test('write-behind and batch flush evict cache.apiKeys on USD, request-count, and spend-window cap hits', async (t) => {
+  const { getCacheRuntime } = await import('../../src/lib/cache/index.mjs')
+  const cache = getCacheRuntime()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-capinv-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'api_keys_capinv' })
+  const store = new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: true })
+  t.after(async () => {
+    store.stopUsageFlusher()
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const invalidations = []
+  const origInvalidateHash = cache.apiKeys.invalidateHash.bind(cache.apiKeys)
+  cache.apiKeys.invalidateHash = async (ck, reason) => {
+    invalidations.push({ ck, reason })
+    return origInvalidateHash(ck, reason)
+  }
+  t.after(() => {
+    cache.apiKeys.invalidateHash = origInvalidateHash
+  })
+
+  const siblingStore = new ApiKeyStore({ dataDir: dir, db: testDb.db, writeBehindUsage: false })
+
+  // 0) USD cap hit (`usdHit`) evicts L1 immediately with quota_exhausted (no putSync race) and blocks sibling canAccept()
+  const usdKey = store.create({ name: 'usd-cap', quota: 4 })
+  const usdRow = store.repo.getById(usdKey.id)
+  const usdCk = store._cacheKey(usdRow.key_hash)
+  assert.equal(store.authenticate(usdKey.key).ok, true)
+  assert.equal(cache.apiKeys.getSync(usdCk).hit, true)
+
+  store.recordUsage(usdKey.id, { cost: 4 })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cache.apiKeys.getSync(usdCk).hit, false, 'usdHit must evict L1 without racing synchronous putSync')
+  assert.ok(
+    invalidations.some((e) => e.ck === usdCk && e.reason === 'quota_exhausted'),
+    'usdHit must broadcast quota_exhausted invalidation',
+  )
+  const usdSiblingAuth = siblingStore.authenticate(usdKey.key)
+  assert.equal(usdSiblingAuth.ok, true)
+  const usdGate = siblingStore.canAccept(usdSiblingAuth.record)
+  assert.equal(usdGate.ok, false)
+  assert.equal(usdGate.code, 'api_key_quota_exhausted')
+  assert.equal(usdGate.limit_type, 'usd_quota')
+  assert.equal(usdGate.status, 402)
+
+  // 1) Request-count cap hit (`reqHit`) evicts L1 immediately without putSync race and blocks sibling canAccept()
+  const reqKey = store.create({ name: 'req-cap', quota_requests: 2 })
+  const reqRow = store.repo.getById(reqKey.id)
+  const reqCk = store._cacheKey(reqRow.key_hash)
+  assert.equal(store.authenticate(reqKey.key).ok, true)
+  assert.equal(cache.apiKeys.getSync(reqCk).hit, true)
+
+  store.recordUsage(reqKey.id, { cost: 0.01 })
+  assert.equal(cache.apiKeys.getSync(reqCk).hit, true, 'below cap stays hot in L1')
+
+  store.recordUsage(reqKey.id, { cost: 0.01 })
+  await store.flushPendingUsage()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cache.apiKeys.getSync(reqCk).hit, false, 'reqHit must evict L1 instead of leaving putSync entry')
+  assert.ok(
+    invalidations.some((e) => e.ck === reqCk && e.reason === 'requests_quota_hit'),
+    'reqHit must broadcast requests_quota_hit invalidation',
+  )
+  const reqSiblingAuth = siblingStore.authenticate(reqKey.key)
+  assert.equal(reqSiblingAuth.ok, true)
+  const reqGate = siblingStore.canAccept(reqSiblingAuth.record)
+  assert.equal(reqGate.ok, false)
+  assert.equal(reqGate.code, 'api_key_quota_exhausted')
+  assert.equal(reqGate.limit_type, 'requests_quota')
+  assert.equal(reqGate.status, 429)
+
+  // 2) Spend-window cap hit (`winHit`) evicts L1 immediately with rate_window_hit and blocks sibling canAccept()
+  const winKey = store.create({ name: 'win-cap', rate_limit_5h: 5 })
+  const winRow = store.repo.getById(winKey.id)
+  const winCk = store._cacheKey(winRow.key_hash)
+  assert.equal(store.authenticate(winKey.key).ok, true)
+  assert.equal(cache.apiKeys.getSync(winCk).hit, true)
+
+  store.recordUsage(winKey.id, { cost: 5 })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cache.apiKeys.getSync(winCk).hit, false, 'winHit must evict L1 without putSync race')
+  assert.ok(
+    invalidations.some((e) => e.ck === winCk && e.reason === 'rate_window_hit'),
+    'winHit must broadcast rate_window_hit invalidation',
+  )
+  const winSiblingAuth = siblingStore.authenticate(winKey.key)
+  assert.equal(winSiblingAuth.ok, true)
+  const winGate = siblingStore.canAccept(winSiblingAuth.record)
+  assert.equal(winGate.ok, false)
+  assert.equal(winGate.code, 'api_key_rate_limit')
+  assert.equal(winGate.limit_type, 'spend_5h')
+  assert.equal(winGate.status, 402)
+  // 3) Batch flushPendingUsage reaching cap via concurrent DB spend evicts L1 instead of putSync
+  const flushKey = store.create({ name: 'flush-cap', rate_limit_5h: 10 })
+  const flushRow = store.repo.getById(flushKey.id)
+  const flushCk = store._cacheKey(flushRow.key_hash)
+  assert.equal(store.authenticate(flushKey.key).ok, true)
+  store.recordUsage(flushKey.id, { cost: 4 })
+  assert.equal(cache.apiKeys.getSync(flushCk).hit, true)
+
+  // Another instance recorded $6 in DB; when our $4 dirty delta flushes, merged usage_5h reaches 10 >= 10
+  const nowIso = new Date().toISOString()
+  testDb.db.prepare('UPDATE api_keys SET usage_5h = 6, window_5h_start = ? WHERE id = ?').run(nowIso, flushKey.id)
+  store._pendingUsage.delete(flushKey.id)
+  await store.flushPendingUsage()
+  assert.equal(cache.apiKeys.getSync(flushCk).hit, false, 'flushPendingUsage at cap must invalidate instead of putSync')
+  assert.ok(
+    invalidations.some((e) => e.ck === flushCk && e.reason === 'quota_cap_flushed'),
+    'flushPendingUsage reaching cap must emit quota_cap_flushed invalidation',
+  )
+})

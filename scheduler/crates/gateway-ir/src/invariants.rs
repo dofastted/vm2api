@@ -16,8 +16,8 @@
 //!    and `<pasted_content id="xxxx">` blocks as protected and syncs `RoutingFacts` flags.
 
 use crate::model::{
-    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaSource,
-    NormalizedFlatRequest, OfficialHarnessKind,
+    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, NormalizedFlatRequest,
+    OfficialHarnessKind,
 };
 use crate::protection::{FenceProtectionMode, transform_with_protection};
 use std::borrow::Cow;
@@ -31,8 +31,9 @@ impl NormalizedFlatRequest {
     /// Idempotent: calling `after_parse()` multiple times produces an identical IR state.
     pub fn after_parse(&mut self) {
         self.enforce_tool_pairing_and_turns();
-        self.scrub_undefined_and_illegal_global_cache_scope();
+        self.scrub_undefined_placeholders();
         self.enforce_directive_leading_vs_mid_turn_split();
+        self.strip_illegal_global_cache_scope();
         self.enforce_protocol_semantics();
         self.lock_readonly_assets_and_sync_facts();
     }
@@ -271,40 +272,18 @@ impl NormalizedFlatRequest {
     /// Invariant 4: Scrub Cherry Studio `"[undefined]"` placeholders (respecting code fences and
     /// `<pasted_content>`) and strip `cache_control.scope == "global"` on all blocks except
     /// leading `OfficialHarness(TopSystemBoilerplate)` (`#3084`).
-    fn scrub_undefined_and_illegal_global_cache_scope(&mut self) {
-        // 1. Directives
+    fn scrub_undefined_placeholders(&mut self) {
+        // 1. Directives: clean `"[undefined]"` placeholders.
         for dir in &mut self.directives {
             dir.text = scrub_undefined_protected(&dir.text).into_owned();
-
-            let allow_global_scope = dir.position == DirectivePos::Leading
-                && dir.origin
-                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate);
-            if !allow_global_scope {
-                if let Some(cc) = &mut dir.cache_control {
-                    cc.strip_global_scope();
-                }
-                if let Some(tc) = &mut dir.turn_controls {
-                    if let Some(cc) = &mut tc.cache_control {
-                        cc.strip_global_scope();
-                    }
-                }
-            }
         }
 
-        // 2. Items: clean `"[undefined]"`, drop pure-`"[undefined]"` text blocks, and strip `"global"` scope.
+        // 2. Items: clean `"[undefined]"` and drop pure-`"[undefined]"` text blocks, remapping `AfterItem`.
         let old_len = self.items.len();
         let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_len];
         let mut kept: Vec<FlatItem> = Vec::with_capacity(old_len);
 
         for (old_idx, mut item) in std::mem::take(&mut self.items).into_iter().enumerate() {
-            if item
-                .cache_scope
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("global"))
-            {
-                item.cache_scope = None;
-            }
-
             let mut drop_empty_dirty = false;
             if !item.readonly_protected && !item.block.has_readonly_asset() {
                 match &mut item.block {
@@ -339,7 +318,46 @@ impl NormalizedFlatRequest {
         self.remap_directive_positions(&old_to_new_last);
         self.recompute_turn_indices();
 
-        // 3. Tools: clean `description` and strip illegal `"global"` cache scope.
+        // 3. Tools: clean `description`.
+        for tool in &mut self.tools {
+            if let Some(desc) = &mut tool.description {
+                if let Cow::Owned(updated) = scrub_undefined_protected(desc) {
+                    *desc = updated;
+                }
+            }
+        }
+    }
+
+    /// Enforce `#3084`: strip `cache_control.scope == "global"` on all blocks except leading
+    /// `OfficialHarness(TopSystemBoilerplate)` AFTER placeholder drops and directive position
+    /// normalization have settled final `DirectivePos` and `DirectiveOrigin`.
+    fn strip_illegal_global_cache_scope(&mut self) {
+        for dir in &mut self.directives {
+            let allow_global_scope = dir.position == DirectivePos::Leading
+                && dir.origin
+                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate);
+            if !allow_global_scope {
+                if let Some(cc) = &mut dir.cache_control {
+                    cc.strip_global_scope();
+                }
+                if let Some(tc) = &mut dir.turn_controls {
+                    if let Some(cc) = &mut tc.cache_control {
+                        cc.strip_global_scope();
+                    }
+                }
+            }
+        }
+
+        for item in &mut self.items {
+            if item
+                .cache_scope
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("global"))
+            {
+                item.cache_scope = None;
+            }
+        }
+
         for tool in &mut self.tools {
             if tool
                 .cache_scope
@@ -347,11 +365,6 @@ impl NormalizedFlatRequest {
                 .is_some_and(|s| s.eq_ignore_ascii_case("global"))
             {
                 tool.cache_scope = None;
-            }
-            if let Some(desc) = &mut tool.description {
-                if let Cow::Owned(updated) = scrub_undefined_protected(desc) {
-                    *desc = updated;
-                }
             }
         }
     }
@@ -383,6 +396,11 @@ impl NormalizedFlatRequest {
                     // Also re-check `#3084`: mid-turn directives can never hold `"global"` scope.
                     if let Some(cc) = &mut dir.cache_control {
                         cc.strip_global_scope();
+                    }
+                    if let Some(tc) = &mut dir.turn_controls {
+                        if let Some(cc) = &mut tc.cache_control {
+                            cc.strip_global_scope();
+                        }
                     }
                 }
                 // Placed before the first `Assistant` (or no `Assistant` exists yet):
@@ -420,8 +438,16 @@ impl NormalizedFlatRequest {
         let dir_cache = self.directives.iter().any(|d| d.cache_ttl().is_some());
         let item_cache = self.items.iter().any(|i| i.cache_ttl.is_some());
         let tool_cache = self.tools.iter().any(|t| t.cache_ttl.is_some());
-        self.semantics.has_client_cache_marks =
-            self.semantics.has_client_cache_marks || dir_cache || item_cache || tool_cache;
+        let root_cache = self
+            .passthrough
+            .extra_fields
+            .get("cache_control")
+            .is_some_and(serde_json::Value::is_object);
+        self.semantics.has_client_cache_marks = self.semantics.has_client_cache_marks
+            || dir_cache
+            || item_cache
+            || tool_cache
+            || root_cache;
     }
 
     /// Invariant 5: Lock `readonly_protected` on non-text / signed / sealed / `<pasted_content>`
@@ -457,7 +483,7 @@ impl NormalizedFlatRequest {
                         has_media = true;
                         if attachments.iter().any(|m| {
                             m.kind == crate::model::MediaKind::Image
-                                && matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+                                && m.source.is_remote_http_url()
                         }) {
                             has_remote_images = true;
                         }
@@ -559,4 +585,111 @@ fn scrub_undefined_protected(text: &str) -> Cow<'_, str> {
             Cow::Borrowed(segment)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        CacheControlMark, DirectiveRole, ReminderWrapper, SystemDirective, TurnControls,
+    };
+    use compact_str::CompactString;
+
+    #[test]
+    fn after_parse_preserves_global_scope_when_leading_placeholder_drops_and_strips_mid_turn_turn_controls_global()
+     {
+        let mut req = NormalizedFlatRequest {
+            items: vec![
+                FlatItem {
+                    turn_index: 0,
+                    role: FlatRole::User,
+                    block: FlatBlock::Text {
+                        text: " [undefined] ".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: Some(CompactString::const_new("global")),
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+                FlatItem {
+                    turn_index: 1,
+                    role: FlatRole::User,
+                    block: FlatBlock::Text {
+                        text: "Hello".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+                FlatItem {
+                    turn_index: 2,
+                    role: FlatRole::Assistant,
+                    block: FlatBlock::Text {
+                        text: "Hi there".to_owned(),
+                        signature: None,
+                    },
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: false,
+                },
+            ],
+            directives: vec![
+                SystemDirective {
+                    origin: DirectiveOrigin::OfficialHarness(
+                        OfficialHarnessKind::TopSystemBoilerplate,
+                    ),
+                    role_hint: DirectiveRole::System,
+                    position: DirectivePos::AfterItem(0),
+                    wrapper: ReminderWrapper::Plain,
+                    text: "You are Claude Code, Anthropic's official CLI for Claude.".to_owned(),
+                    cache_control: Some(CacheControlMark::global_one_hour()),
+                    turn_controls: None,
+                },
+                SystemDirective {
+                    origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                    role_hint: DirectiveRole::System,
+                    position: DirectivePos::AfterItem(2),
+                    wrapper: ReminderWrapper::Plain,
+                    text: "# Environment".to_owned(),
+                    cache_control: None,
+                    turn_controls: Some(TurnControls {
+                        output_config: None,
+                        clear_at: None,
+                        cache_control: Some(CacheControlMark::global_one_hour()),
+                    }),
+                },
+            ],
+            ..NormalizedFlatRequest::default()
+        };
+
+        req.after_parse();
+
+        // Pure `"[undefined]"` item 0 was dropped, remapping `AfterItem(0)` -> `Leading`,
+        // so the official `TopSystemBoilerplate` directive retains `scope: "global"`.
+        assert_eq!(req.directives[0].position, DirectivePos::Leading);
+        assert_eq!(
+            req.directives[0]
+                .cache_control
+                .as_ref()
+                .and_then(|c| c.scope.as_deref()),
+            Some("global")
+        );
+
+        // Mid-turn directive's `turn_controls.cache_control` must have `"global"` stripped (#3084),
+        // while preserving its `1h` TTL.
+        let mid_tc_cc = req.directives[1]
+            .turn_controls
+            .as_ref()
+            .and_then(|tc| tc.cache_control.as_ref())
+            .expect("turn_controls.cache_control preserved");
+        assert_eq!(mid_tc_cc.scope, None);
+        assert_eq!(mid_tc_cc.ttl, Some(crate::model::CacheTtl::OneHour));
+    }
 }

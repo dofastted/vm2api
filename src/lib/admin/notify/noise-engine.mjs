@@ -165,11 +165,12 @@ export function createNoiseEngine({ repo = null } = {}) {
         cooldown_sec:
           rawSig.cooldown_sec != null ? Math.max(30, Number(rawSig.cooldown_sec)) : Math.max(30, defaultCooldownSec),
         escalation_delta: rawSig.escalation_delta == null ? null : Number(rawSig.escalation_delta),
-        repeat_on_cooldown: Boolean(rawSig.repeat_on_cooldown || rawSig.severity === 'p0'),
+        repeat_on_cooldown: rawSig.repeat_on_cooldown === true,
         supports_recovery: rawSig.supports_recovery !== false,
         details: rawSig.details || [],
         metrics: rawSig.metrics || null,
         reason: rawSig.reason || null,
+        issue_accounts: Array.isArray(rawSig.issue_accounts) ? rawSig.issue_accounts : null,
       }
 
       if (seenFingerprints.has(sig.fingerprint)) continue

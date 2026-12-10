@@ -1,10 +1,12 @@
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
-    InflightMeta, RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal,
-    RoutingSnapshot, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+    InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
+    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal, RoutingSnapshot,
+    RpmCheckResult, ToolContinuationRecord, UsageLogRow, ViolationEvent, VmRuntimeRecord,
 };
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +24,111 @@ pub trait AuthStore: Send + Sync {
         max: u32,
     ) -> Result<ConcurrencyPermit, StoreError>;
 
+    async fn acquire_key_and_user_concurrency(
+        &self,
+        key_id: &str,
+        key_max: u32,
+        _user_id: Option<&str>,
+        _user_max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.acquire_concurrency(key_id, key_max).await
+    }
+
+    async fn check_and_incr_rpm(
+        &self,
+        _key_id: &str,
+        _limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        Ok(RpmCheckResult::allowed_unlimited(now_ms))
+    }
+
+    async fn peek_rpm_count(&self, _key_id: &str, _now_ms: u64) -> u32 {
+        0
+    }
+
+    async fn check_rpm_peek(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let current = self.peek_rpm_count(key_id, now_ms).await;
+        if current >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
+            });
+        }
+        Ok(RpmCheckResult {
+            allowed: true,
+            current,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+        })
+    }
+
+    async fn rollback_rpm(&self, _key_id: &str, _reset_at_ms: u64) {}
+
+    async fn active_concurrency_counts(
+        &self,
+        _key_id: &str,
+        _user_id: Option<&str>,
+    ) -> (usize, usize) {
+        (0, 0)
+    }
+
+    async fn key_usage_periods(
+        &self,
+        _key_id: &str,
+        periods: &[KeyUsagePeriodSpec],
+    ) -> Result<BTreeMap<String, KeyUsagePeriodBucket>, StoreError> {
+        let mut out = BTreeMap::new();
+        for p in periods {
+            out.insert(
+                p.name.clone(),
+                KeyUsagePeriodBucket {
+                    since: p.since.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    async fn key_recent_requests(
+        &self,
+        _key_id: &str,
+        _limit: usize,
+        _before: Option<&KeyRecentCursor>,
+    ) -> Result<KeyRecentRequestsPage, StoreError> {
+        Ok(KeyRecentRequestsPage::default())
+    }
+
+    async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(None)
+    }
+
+    async fn load_account_extra_json(
+        &self,
+        _account_id: Option<&str>,
+        _vm_id: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(None)
+    }
+
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError>;
 }
 
@@ -29,7 +136,16 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn routing(&self) -> Arc<RoutingSnapshot>;
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
     fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
+    fn list_gemini_envs(&self) -> Vec<Arc<VmRuntimeRecord>> {
+        self.list_vms()
+            .into_iter()
+            .filter(|vm| vm.node_key.starts_with("gemini_env:"))
+            .collect()
+    }
     fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        Vec::new()
+    }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
 }
 
@@ -41,6 +157,16 @@ pub trait LogSink: Send + Sync {
     fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
     fn enqueue_attempt(&self, row: RequestAttemptRow);
     fn enqueue_debug(&self, row: RequestDebugRow);
+    /// Fold a zero-token Gemini local tool-continuation drain turn into its parent
+    /// token-bearing request (`usage_logs.duration_ms += duration_ms` and append to
+    /// `request_log_debug.hop_meta.tool_continuations`).
+    fn merge_tool_continuation(
+        &self,
+        _parent_request_id: &str,
+        _duration_ms: i64,
+        _continuation: ToolContinuationRecord,
+    ) {
+    }
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
     fn clear_inflight(&self, req_id: &str);
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;

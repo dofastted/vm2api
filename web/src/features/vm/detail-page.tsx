@@ -139,7 +139,9 @@ export function VmDetailPage() {
   return <VmDetailBody key={id} id={id} tab={tab} onTabChange={setTab} />
 }
 
-function VmDetailBody({
+const SEED_TAB_POLL_MS = 4_000
+
+export function VmDetailBody({
   id,
   tab: wantedTab,
   onTabChange,
@@ -164,12 +166,12 @@ function VmDetailBody({
   })
   const detail = useQuery({
     ...vmQueryOptions(id),
-    refetchInterval: wantedTab === 'seed' ? 2000 : false,
+    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   const seed = useQuery({
     ...vmSeedQueryOptions(id),
     enabled: perms.admin && wantedTab === 'seed',
-    refetchInterval: wantedTab === 'seed' ? 2000 : false,
+    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   const cragTelemetry =
     detail.data?.kernel?.telemetry?.state === 'launch_policy' ||
@@ -177,7 +179,8 @@ function VmDetailBody({
   const seedUploadLog = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
     enabled: perms.admin && wantedTab === 'seed' && seedDebug,
-    refetchInterval: seedDebug && wantedTab === 'seed' ? 2000 : false,
+    refetchInterval:
+      seedDebug && wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
   })
   usePoolSeatStream()
 

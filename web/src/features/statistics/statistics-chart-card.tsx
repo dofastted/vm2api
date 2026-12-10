@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { QueryClientContext, useQuery } from '@tanstack/react-query'
 import type {
   StatsDimension,
   StatsMetric,
@@ -88,6 +88,7 @@ export function StatisticsChartCard({
   className?: string
   dimensionLabels?: Partial<Record<StatsDimension, string>>
 }) {
+  const queryClient = useContext(QueryClientContext)
   const [range, setRange] = useState<StatsRange>('today')
   const [dimension, setDimension] = useState<StatsDimension>(dimensions[0])
   const [metric, setMetric] = useState<StatsMetric>('cost')
@@ -99,6 +100,19 @@ export function StatisticsChartCard({
     : dimensions[0]
 
   const stats = useQuery(statisticsQueryOptions(range, activeDimension, tz))
+  const prefetchStats = (
+    nextRange: StatsRange,
+    nextDimension: StatsDimension
+  ) => {
+    if (
+      !queryClient ||
+      (nextRange === range && nextDimension === activeDimension)
+    )
+      return
+    void queryClient.prefetchQuery(
+      statisticsQueryOptions(nextRange, nextDimension, tz)
+    )
+  }
   const data = stats.isPlaceholderData ? undefined : stats.data
   const awaitingSelection = stats.isPlaceholderData || stats.isLoading
   const series = useMemo(() => data?.series ?? [], [data])
@@ -212,6 +226,8 @@ export function StatisticsChartCard({
                   key={dim}
                   active={activeDimension === dim}
                   onClick={() => changeDimension(dim)}
+                  onMouseEnter={() => prefetchStats(range, dim)}
+                  onFocus={() => prefetchStats(range, dim)}
                 >
                   {dimensionLabels?.[dim] ?? DIMENSION_LABELS[dim]}
                 </ToggleChip>
@@ -243,6 +259,8 @@ export function StatisticsChartCard({
               data-active={range === option.id}
               aria-pressed={range === option.id}
               onClick={() => changeRange(option.id)}
+              onMouseEnter={() => prefetchStats(option.id, activeDimension)}
+              onFocus={() => prefetchStats(option.id, activeDimension)}
               className={cn(
                 'cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors',
                 'border-l border-border/50 first:border-l-0 dark:border-white/[0.06]',
@@ -505,10 +523,14 @@ export function StatisticsChartCard({
 function ToggleChip({
   active,
   onClick,
+  onMouseEnter,
+  onFocus,
   children,
 }: {
   active: boolean
   onClick: () => void
+  onMouseEnter?: () => void
+  onFocus?: () => void
   children: string
 }) {
   return (
@@ -517,6 +539,8 @@ function ToggleChip({
       data-active={active}
       aria-pressed={active}
       onClick={onClick}
+      onMouseEnter={onMouseEnter}
+      onFocus={onFocus}
       className='cursor-pointer rounded px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-foreground data-[active=true]:bg-background data-[active=true]:text-foreground data-[active=true]:shadow-sm'
     >
       {children}

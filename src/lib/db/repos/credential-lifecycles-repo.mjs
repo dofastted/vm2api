@@ -673,14 +673,23 @@ function buildLifecycleWhere(filters = {}, { dialect = 'sqlite', ignoreStatus = 
     }
   }
   const rawTimeField = cleanStr(filters.timeField ?? filters.time_field)?.toLowerCase()
-  const timeCol = rawTimeField === 'ended_at' ? 'ended_at' : 'loaded_at'
   const since = cleanStr(filters.since)
-  if (since) {
-    where.push(`${timeCol} >= ${ph(since)}`)
-  }
   const until = cleanStr(filters.until)
-  if (until) {
-    where.push(`${timeCol} <= ${ph(until)}`)
+  if (rawTimeField === 'active') {
+    if (since) {
+      where.push(`(ended_at IS NULL OR ended_at >= ${ph(since)})`)
+    }
+    if (until) {
+      where.push(`loaded_at <= ${ph(until)}`)
+    }
+  } else {
+    const timeCol = rawTimeField === 'ended_at' ? 'ended_at' : 'loaded_at'
+    if (since) {
+      where.push(`${timeCol} >= ${ph(since)}`)
+    }
+    if (until) {
+      where.push(`${timeCol} <= ${ph(until)}`)
+    }
   }
 
   return {
@@ -1280,6 +1289,35 @@ export async function listActiveCredentialLifecyclesPgAsync(pgPool, { provider =
     params,
   )
   return (res?.rows || []).map(decodeCredentialLifecycleRow).filter(Boolean)
+}
+
+/**
+ * Async PostgreSQL batch lookup of the latest active lifecycle per `slot_id`
+ * (`0 Atomics.wait`). Uses `DISTINCT ON (slot_id)` matching `getActiveBySlot()`
+ * ordering (`loaded_at DESC, created_at DESC`).
+ * @param {import('pg').Pool|null} pgPool
+ * @param {string[]} slotIds
+ * @returns {Promise<Map<string, object>>}
+ */
+export async function listActiveCredentialLifecyclesBySlotsPgAsync(pgPool, slotIds = []) {
+  const map = new Map()
+  if (!pgPool || typeof pgPool.query !== 'function') return map
+  const cleaned = [...new Set((slotIds || []).map((v) => cleanStr(v)).filter(Boolean))]
+  if (!cleaned.length) return map
+  const res = await pgPool.query(
+    `SELECT DISTINCT ON (slot_id) ${SELECT_COLS}
+     FROM credential_lifecycles
+     WHERE slot_id = ANY($1::text[]) AND status = 'active'
+     ORDER BY slot_id ASC, loaded_at DESC, created_at DESC`,
+    [cleaned],
+  )
+  for (const row of res?.rows || []) {
+    const decoded = decodeCredentialLifecycleRow(row)
+    if (decoded && !map.has(decoded.slot_id)) {
+      map.set(decoded.slot_id, decoded)
+    }
+  }
+  return map
 }
 
 export async function listSlotCredentialLifecyclesPgAsync(

@@ -10,7 +10,8 @@ use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
 use dashmap::DashMap;
 use gateway_platform::codex_oauth::{
-    CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelEnvelope,
+    CODEX_KERNEL_RESPONSES_PACKED_PATH, CODEX_KERNEL_RESPONSES_PATH, CodexKernelAccount,
+    CodexKernelEnvelope,
 };
 use gateway_store::{ApiEndpointRecord, FleetSnapshotStore, VmRuntimeRecord};
 use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
@@ -38,12 +39,14 @@ pub enum CodexBodyStream {
         finished: bool,
     },
     Http(ApiDirectBodyStream),
+    Buffered(Option<Bytes>),
 }
 
 impl CodexBodyStream {
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
         match self {
             Self::Http(s) => s.next_chunk().await,
+            Self::Buffered(slot) => slot.take().filter(|b| !b.is_empty()).map(Ok),
             Self::Uds {
                 incoming,
                 idle_timeout,
@@ -117,6 +120,68 @@ impl CodexBodyStream {
     }
 }
 
+const SHARED_ACCOUNT_GEN_TTL: Duration = Duration::from_secs(30);
+const MAX_ACCOUNT_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MISMATCH_BODY_BYTES: usize = 64 * 1024;
+
+struct ResolvedCodexTarget {
+    socket_path: PathBuf,
+    token: Option<Arc<str>>,
+    is_shared: bool,
+}
+
+fn is_codex_per_slot_mode() -> bool {
+    std::env::var("KIN_CODEX_KERNEL_MODE")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "per-slot" | "perslot" | "single" | "abi1"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn extract_token_from_text(raw: &str) -> Option<Arc<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return val
+                .get("internal_token")
+                .or_else(|| val.get("token"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Arc::from);
+        }
+    }
+    Some(Arc::from(trimmed))
+}
+
+fn header_upstream_sent_is_zero(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-kin-upstream-sent")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
+}
+
+fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let code = val
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| val.get("code"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    code == Some("account_generation_mismatch")
+}
+
 struct PooledUdsSender {
     sender: http1::SendRequest<Full<Bytes>>,
     returned_at: Instant,
@@ -127,6 +192,7 @@ pub struct CodexUdsClient {
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
+    shared_account_gens: DashMap<(PathBuf, String), (u64, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
@@ -143,6 +209,7 @@ impl CodexUdsClient {
             fleet_store,
             http_bridge,
             pool: DashMap::new(),
+            shared_account_gens: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
@@ -158,20 +225,253 @@ impl CodexUdsClient {
         self.direct_dialer.as_ref()
     }
 
-    fn resolve_socket_path(&self, vm: &VmRuntimeRecord) -> PathBuf {
-        if let Some(ref sock) = vm.kernel_socket {
-            return sock.clone();
+    fn read_token_file_if_present(&self, path: &Path) -> Option<Arc<str>> {
+        if !path.exists() {
+            return None;
         }
-        if let Ok(env_sock) = std::env::var("KIN_CODEX_KERNEL_SOCK") {
-            let trimmed = env_sock.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+        let raw = self
+            .fleet_store
+            .read_token_cached(path)
+            .ok()
+            .or_else(|| std::fs::read_to_string(path).ok().map(Arc::from))?;
+        extract_token_from_text(&raw)
+    }
+
+    fn resolve_per_slot_token(&self, vm: &VmRuntimeRecord) -> Option<Arc<str>> {
+        vm.worker_token_file
+            .as_deref()
+            .and_then(|p| self.fleet_store.read_token_cached(p).ok())
+            .and_then(|raw| extract_token_from_text(&raw))
+            .or_else(|| {
+                std::env::var("KIN_CODEX_INTERNAL_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| Arc::from(s.trim()))
+            })
+    }
+
+    /// Resolve shared ABI 2 daemon paths (`<project_root>/vms/run/codex-shared-kernel.{json,sock,token}`)
+    /// matching `sharedCodexKernelPaths` in `src/lib/transport/codex-kernel-supervisor.mjs`.
+    fn resolve_shared_daemon_info(&self) -> (PathBuf, Option<Arc<str>>) {
+        let run_dir = self.project_root.join("vms").join("run");
+        let cfg_path = run_dir.join("codex-shared-kernel.json");
+        let token_path = run_dir.join("codex-shared-kernel.token");
+
+        let mut sock_path = run_dir.join("codex-shared-kernel.sock");
+        let mut cfg_token: Option<Arc<str>> = None;
+
+        if cfg_path.exists() {
+            let raw_cfg = self
+                .fleet_store
+                .read_token_cached(&cfg_path)
+                .ok()
+                .or_else(|| std::fs::read_to_string(&cfg_path).ok().map(Arc::from));
+            if let Some(raw) = raw_cfg {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(sp) = val
+                        .get("socket_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sock_path = PathBuf::from(sp);
+                    }
+                    cfg_token = val
+                        .get("internal_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Arc::from);
+                }
             }
         }
-        self.project_root
-            .join("data")
-            .join("run")
-            .join("codex-kernel.sock")
+
+        let token = self
+            .read_token_file_if_present(&token_path)
+            .or(cfg_token)
+            .or_else(|| {
+                std::env::var("KIN_CODEX_INTERNAL_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| Arc::from(s.trim()))
+            });
+
+        (sock_path, token)
+    }
+
+    fn resolve_codex_target(&self, vm: &VmRuntimeRecord) -> ResolvedCodexTarget {
+        let per_slot_token = self.resolve_per_slot_token(vm);
+        let fallback_sock = || {
+            if let Some(ref sock) = vm.kernel_socket {
+                return sock.clone();
+            }
+            if let Ok(env_sock) = std::env::var("KIN_CODEX_KERNEL_SOCK") {
+                let trimmed = env_sock.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+            self.project_root
+                .join("data")
+                .join("run")
+                .join("codex-kernel.sock")
+        };
+
+        // Remote cluster slots are dialed via TLS 1.3 direct gate (never via local shared daemon).
+        if self
+            .direct_dialer
+            .as_ref()
+            .is_some_and(|d| d.resolve_vm_node_id(&self.project_root, vm).is_some())
+        {
+            return ResolvedCodexTarget {
+                socket_path: fallback_sock(),
+                token: per_slot_token,
+                is_shared: false,
+            };
+        }
+
+        let allow_shared = !is_codex_per_slot_mode();
+        let (shared_sock, shared_token) = if allow_shared {
+            self.resolve_shared_daemon_info()
+        } else {
+            (PathBuf::new(), None)
+        };
+
+        if let Some(ref explicit_sock) = vm.kernel_socket {
+            if allow_shared && !shared_sock.as_os_str().is_empty() && *explicit_sock == shared_sock
+            {
+                return ResolvedCodexTarget {
+                    socket_path: shared_sock,
+                    token: shared_token.or(per_slot_token),
+                    is_shared: true,
+                };
+            }
+            if explicit_sock.exists() {
+                return ResolvedCodexTarget {
+                    socket_path: explicit_sock.clone(),
+                    token: per_slot_token,
+                    is_shared: false,
+                };
+            }
+        }
+
+        if allow_shared && !shared_sock.as_os_str().is_empty() && shared_sock.exists() {
+            return ResolvedCodexTarget {
+                socket_path: shared_sock,
+                token: shared_token.or(per_slot_token),
+                is_shared: true,
+            };
+        }
+
+        if !vm.vm_id.is_empty() {
+            let per_slot_sock = self
+                .project_root
+                .join("vms")
+                .join(vm.vm_id.as_str())
+                .join("run")
+                .join("codex-kernel.sock");
+            if per_slot_sock.exists() {
+                return ResolvedCodexTarget {
+                    socket_path: per_slot_sock,
+                    token: per_slot_token,
+                    is_shared: false,
+                };
+            }
+        }
+
+        ResolvedCodexTarget {
+            socket_path: fallback_sock(),
+            token: per_slot_token,
+            is_shared: false,
+        }
+    }
+
+    async fn resolve_shared_account_generation(
+        &self,
+        sock_path: &Path,
+        token: Option<&str>,
+        account_ref: &str,
+        force_refresh: bool,
+    ) -> Option<u64> {
+        let ref_clean = account_ref.trim();
+        if ref_clean.is_empty() {
+            return None;
+        }
+        let cache_key = (sock_path.to_path_buf(), ref_clean.to_owned());
+        let now = Instant::now();
+        if !force_refresh {
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, fetched_at) = *entry.value();
+                if now.duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL && env_gen >= 1 {
+                    return Some(env_gen);
+                }
+            }
+        }
+
+        let mut sender = self.checkout_or_dial(sock_path).await.ok()?;
+        let mut req_builder = Request::builder()
+            .method(Method::GET)
+            .uri("/internal/v1/accounts")
+            .header(HOST, "localhost");
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(tok) {
+                req_builder = req_builder
+                    .header(HEADER_KIN_INTERNAL_TOKEN, hv.clone())
+                    .header(HEADER_INTERNAL_TOKEN, hv);
+            }
+        }
+        let req = req_builder.body(Full::new(Bytes::new())).ok()?;
+        let timeout = self.connect_timeout.min(Duration::from_secs(5));
+        let resp = tokio::time::timeout(timeout, sender.send_request(req))
+            .await
+            .ok()?
+            .ok()?;
+        let (parts, incoming) = resp.into_parts();
+        if !parts.status.is_success() {
+            return None;
+        }
+        let mut body_stream = CodexBodyStream::Uds {
+            incoming,
+            idle_timeout: timeout,
+            finished: false,
+        };
+        let bytes = body_stream
+            .collect_bounded(MAX_ACCOUNT_LIST_BYTES)
+            .await
+            .ok()?;
+        if sender.is_ready() {
+            self.return_sender(sock_path, sender);
+        }
+
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let accounts = parsed.get("accounts").and_then(|v| v.as_array())?;
+        let fetched_at = Instant::now();
+        let mut matched: Option<u64> = None;
+        for item in accounts {
+            let Some(item_ref) = item
+                .get("ref")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(env_gen) = item
+                .get("env_generation")
+                .and_then(|v| v.as_u64())
+                .filter(|&g| g >= 1)
+            else {
+                continue;
+            };
+            self.shared_account_gens.insert(
+                (sock_path.to_path_buf(), item_ref.to_owned()),
+                (env_gen, fetched_at),
+            );
+            if item_ref == ref_clean {
+                matched = Some(env_gen);
+            }
+        }
+        matched
     }
 
     fn resolve_http_mock_url(&self, vm: &VmRuntimeRecord) -> Option<String> {
@@ -225,6 +525,7 @@ impl CodexUdsClient {
                 body_policy: None,
                 model_map: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             };
             let resp = self
                 .http_bridge
@@ -246,29 +547,253 @@ impl CodexUdsClient {
             });
         }
 
-        let sock_path = self.resolve_socket_path(vm);
         let path = if use_packed {
             CODEX_KERNEL_RESPONSES_PACKED_PATH
         } else {
             CODEX_KERNEL_RESPONSES_PATH
         };
-        let payload_bytes = Bytes::from(
-            serde_json::to_vec(envelope)
-                .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?,
+        let target = self.resolve_codex_target(vm);
+        let account_ref = envelope
+            .account
+            .as_ref()
+            .map(|a| a.account_ref.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| vm.vm_id.trim())
+            .to_owned();
+
+        let (payload_bytes, sent_gen) =
+            if target.is_shared && envelope.account.is_none() && !account_ref.is_empty() {
+                let env_gen = self
+                    .resolve_shared_account_generation(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        &account_ref,
+                        false,
+                    )
+                    .await
+                    .unwrap_or(1);
+                let mut patched = envelope.clone();
+                patched.account = Some(CodexKernelAccount {
+                    account_ref: account_ref.clone(),
+                    env_generation: env_gen,
+                });
+                let bytes = Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
+                    GatewayError::Upstream(format!("serialize codex envelope: {e}"))
+                })?);
+                (bytes, Some(env_gen))
+            } else {
+                let env_gen = envelope.account.as_ref().map(|a| a.env_generation);
+                let bytes = Bytes::from(serde_json::to_vec(envelope).map_err(|e| {
+                    GatewayError::Upstream(format!("serialize codex envelope: {e}"))
+                })?);
+                (bytes, env_gen)
+            };
+
+        let mut resp = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                path,
+                payload_bytes,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+
+        // Parity with `src/lib/transport/codex-kernel-client.mjs` (`isSafeGenerationMismatch`):
+        // strictly retry once ONLY when status == 409, `x-kin-upstream-sent: 0`, and error code is
+        // `account_generation_mismatch` (guarantees zero upstream submission).
+        if target.is_shared
+            && resp.status == StatusCode::CONFLICT
+            && header_upstream_sent_is_zero(&resp.headers)
+            && !account_ref.is_empty()
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_account_generation_mismatch(&err_bytes) {
+                if let Some(next_gen) = self
+                    .resolve_shared_account_generation(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        &account_ref,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 && Some(next_gen) != sent_gen {
+                        let mut patched = envelope.clone();
+                        patched.account = Some(CodexKernelAccount {
+                            account_ref,
+                            env_generation: next_gen,
+                        });
+                        let retry_bytes =
+                            Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize codex envelope: {e}"))
+                            })?);
+                        return self
+                            .send_uds_post_bytes_resolved(
+                                vm,
+                                &target,
+                                path,
+                                retry_bytes,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await;
+                    }
+                }
+            }
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Buffered(Some(err_bytes)),
+            });
+        }
+
+        Ok(resp)
+    }
+
+    /// Dispatch a Codex shared account operation (`POST /internal/v1/accounts/<ref>/ops/<op>`,
+    /// e.g. `search`, `images_generate`, `images_edit`) matching `callCodexAccountOp` in
+    /// `src/lib/transport/codex-kernel-client.mjs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_account_op(
+        &self,
+        vm: &VmRuntimeRecord,
+        account_ref: &str,
+        op: &str,
+        env_generation: u64,
+        request_id: Option<&str>,
+        body: Option<&serde_json::Value>,
+        headers: &BTreeMap<String, String>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let acct_clean = account_ref.trim();
+        let op_clean = op.trim();
+        if acct_clean.is_empty() || op_clean.is_empty() {
+            return Err(GatewayError::Upstream(
+                "account_ref and op are required for codex account op".to_owned(),
+            ));
+        }
+        let target = self.resolve_codex_target(vm);
+        let effective_gen = if env_generation >= 1 {
+            env_generation
+        } else if target.is_shared {
+            self.resolve_shared_account_generation(
+                &target.socket_path,
+                target.token.as_deref(),
+                acct_clean,
+                false,
+            )
+            .await
+            .unwrap_or(1)
+        } else {
+            1
+        };
+        let path = format!("/internal/v1/accounts/{acct_clean}/ops/{op_clean}");
+        let mut env_obj = serde_json::Map::new();
+        env_obj.insert(
+            "env_generation".to_owned(),
+            serde_json::Value::from(effective_gen.max(1)),
+        );
+        if let Some(rid) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            env_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+        }
+        if let Some(b) = body {
+            env_obj.insert("body".to_owned(), b.clone());
+        }
+        if !headers.is_empty() {
+            env_obj.insert(
+                "headers".to_owned(),
+                serde_json::to_value(headers)
+                    .unwrap_or(serde_json::Value::Object(Default::default())),
+            );
+        }
+        let envelope_bytes = Bytes::from(
+            serde_json::to_vec(&serde_json::Value::Object(env_obj)).map_err(|e| {
+                GatewayError::Upstream(format!("serialize codex account op envelope: {e}"))
+            })?,
         );
 
-        let token_opt = vm
-            .worker_token_file
-            .as_deref()
-            .and_then(|p| self.fleet_store.read_token_cached(p).ok())
-            .or_else(|| {
-                std::env::var("KIN_CODEX_INTERNAL_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| Arc::from(s.trim()))
+        if let Some(mock_base) = self.resolve_http_mock_url(vm) {
+            let mut hdrs = HeaderMap::new();
+            for (k, v) in headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
+                    hdrs.insert(hn, hv);
+                }
+            }
+            let ep = ApiEndpointRecord {
+                id: vm.vm_id.clone(),
+                node_key: vm.node_key.clone(),
+                base_url: mock_base,
+                api_key: String::new(),
+                protocol: "openai_responses".into(),
+                proxy_url: None,
+                headers: BTreeMap::new(),
+                body_policy: None,
+                model_map: BTreeMap::new(),
+                enabled: true,
+                ..Default::default()
+            };
+            let model = body
+                .and_then(|v| v.get("model"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let resp = self
+                .http_bridge
+                .dispatch_typed_http(
+                    &ep,
+                    &path,
+                    model,
+                    envelope_bytes,
+                    hdrs,
+                    UpstreamTlsMode::Default,
+                    first_byte_timeout,
+                    stream_idle_timeout,
+                )
+                .await?;
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Http(resp.body),
             });
+        }
 
-        let (mut sender, via_direct_gate) = self.checkout_or_dial_vm(vm, &sock_path).await?;
+        self.send_uds_post_bytes_resolved(
+            vm,
+            &target,
+            &path,
+            envelope_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    async fn send_uds_post_bytes_resolved(
+        &self,
+        vm: &VmRuntimeRecord,
+        target: &ResolvedCodexTarget,
+        path: &str,
+        payload_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let sock_path = &target.socket_path;
+        let token_opt = target.token.as_deref();
+
+        let (mut sender, via_direct_gate) = self.checkout_or_dial_vm(vm, sock_path).await?;
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(path)
@@ -279,7 +804,7 @@ impl CodexUdsClient {
             req_builder = req_builder.header(CONNECTION, "close");
         }
 
-        if let Some(tok) = token_opt.as_deref() {
+        if let Some(tok) = token_opt {
             if let Ok(hv) = HeaderValue::from_str(tok.trim()) {
                 req_builder = req_builder
                     .header(HEADER_KIN_INTERNAL_TOKEN, hv.clone())
@@ -322,7 +847,7 @@ impl CodexUdsClient {
 
         let (parts, incoming) = resp.into_parts();
         if !via_direct_gate && sender.is_ready() {
-            self.return_sender(&sock_path, sender);
+            self.return_sender(sock_path, sender);
         }
 
         Ok(CodexUpstreamResponse {
@@ -385,13 +910,15 @@ impl CodexUdsClient {
         sock_path: &Path,
     ) -> Result<http1::SendRequest<Full<Bytes>>, GatewayError> {
         let now = Instant::now();
-        if let Some(mut q) = self.pool.get_mut(sock_path) {
-            while let Some(mut item) = q.pop_front() {
-                if now.duration_since(item.returned_at) <= self.idle_ttl
-                    && item.sender.ready().await.is_ok()
-                {
-                    return Ok(item.sender);
-                }
+        loop {
+            let candidate = self.pool.get_mut(sock_path).and_then(|mut q| q.pop_front());
+            let Some(mut item) = candidate else {
+                break;
+            };
+            if now.duration_since(item.returned_at) <= self.idle_ttl
+                && item.sender.ready().await.is_ok()
+            {
+                return Ok(item.sender);
             }
         }
 
@@ -562,8 +1089,11 @@ mod tests {
             }
         });
 
-        let local_sock =
-            std::env::temp_dir().join(format!("codex-local-{}.sock", uuid::Uuid::new_v4()));
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let mut local_sock = std::env::temp_dir().join(format!("cu-{short_id}.s"));
+        if local_sock.as_os_str().len() >= 100 {
+            local_sock = PathBuf::from("/tmp").join(format!("cu-{short_id}.s"));
+        }
         let _ = std::fs::remove_file(&local_sock);
         let uds_listener = UnixListener::bind(&local_sock).unwrap();
         let srv_uds_hits = Arc::clone(&uds_hits);
@@ -655,5 +1185,413 @@ mod tests {
         gate_task.abort();
         uds_task.abort();
         let _ = std::fs::remove_file(&local_sock);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn checkout_or_dial_drops_dashmap_guard_before_awaiting_sender_ready() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let mut sock_path = std::env::temp_dir().join(format!("cl-{short_id}.s"));
+        if sock_path.as_os_str().len() >= 100 {
+            sock_path = PathBuf::from("/tmp").join(format!("cl-{short_id}.s"));
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (body_release_tx, body_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let rx_slot = std::sync::Mutex::new(Some(body_release_rx));
+            let svc = service_fn(move |_req: Request<Incoming>| {
+                let maybe_rx = rx_slot.lock().unwrap().take();
+                async move {
+                    let stream = futures_util::stream::once(async move {
+                        if let Some(rx) = maybe_rx {
+                            let _ = rx.await;
+                        }
+                        Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(
+                            b"event: response.completed\ndata: {}\n\n",
+                        )))
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(http_body_util::StreamBody::new(stream))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = srv_http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+
+        let client = Arc::new(CodexUdsClient::new(
+            std::env::temp_dir(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        ));
+
+        let raw_stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (mut sender, conn) = http1::Builder::new()
+            .handshake(TokioIo::new(raw_stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let first_req = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/v1/codex/responses")
+            .header(HOST, "localhost")
+            .header(CONTENT_LENGTH, "2")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let first_resp = sender.send_request(first_req).await.unwrap();
+        // Put the in-flight HTTP/1.1 sender into the pool so `checkout_or_dial` suspends on `ready().await`.
+        client.return_sender(&sock_path, sender);
+
+        let client_checkout = Arc::clone(&client);
+        let sock_checkout = sock_path.clone();
+        let checkout_fut = async move {
+            let mut checked_out = client_checkout
+                .checkout_or_dial(&sock_checkout)
+                .await
+                .unwrap();
+            assert!(checked_out.ready().await.is_ok());
+        };
+
+        let client_contend = Arc::clone(&client);
+        let sock_contend = sock_path.clone();
+        let contend_fut = async move {
+            tokio::task::yield_now().await;
+            // Must not deadlock on DashMap shard lock while `checkout_or_dial` awaits `sender.ready()`.
+            assert!(client_contend.pool.get_mut(&sock_contend).is_some());
+            let _ = body_release_tx.send(());
+            let _ = first_resp.into_body().collect().await.unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(checkout_fut, contend_fut);
+        })
+        .await
+        .expect("pool access deadlocked while checkout_or_dial awaited sender.ready()");
+
+        srv_task.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn codex_uds_discovers_shared_abi2_daemon_and_injects_account_generation() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let project_root = PathBuf::from("/tmp").join(format!("cxsh-{short_id}"));
+        let run_dir = project_root.join("vms").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let shared_sock = run_dir.join("codex-shared-kernel.sock");
+        let _ = std::fs::remove_file(&shared_sock);
+        let shared_token = "shared-secret-tok-1234";
+        std::fs::write(
+            run_dir.join("codex-shared-kernel.json"),
+            serde_json::json!({
+                "socket_path": shared_sock.to_string_lossy(),
+                "internal_token": shared_token,
+                "max_accounts": 1024
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let accounts_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&shared_sock).unwrap();
+        let srv_accounts_hits = Arc::clone(&accounts_hits);
+        let srv_post_hits = Arc::clone(&post_hits);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acc_hits = Arc::clone(&srv_accounts_hits);
+                let p_hits = Arc::clone(&srv_post_hits);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let acc_hits = Arc::clone(&acc_hits);
+                        let p_hits = Arc::clone(&p_hits);
+                        async move {
+                            let tok = req
+                                .headers()
+                                .get("x-kin-internal-token")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if tok != shared_token {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .body(Full::new(Bytes::from_static(b"unauthorized")))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET
+                                && req.uri().path() == "/internal/v1/accounts"
+                            {
+                                acc_hits.fetch_add(1, Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "registry_state": "ready",
+                                    "accounts": [
+                                        {"ref": "vm-codex-01", "env_generation": 3, "state": "ready"}
+                                    ]
+                                })
+                                .to_string();
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap());
+                            }
+                            p_hits.fetch_add(1, Ordering::SeqCst);
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            let acct_ref = parsed["account"]["ref"].as_str().unwrap_or("");
+                            let env_gen = parsed["account"]["env_generation"].as_u64().unwrap_or(0);
+                            assert_eq!(acct_ref, "vm-codex-01");
+                            assert_eq!(env_gen, 3);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-codex-via", "shared-abi2")
+                                .body(Full::new(Bytes::from_static(
+                                    b"event: response.completed\ndata: {}\n\n",
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct EmptyTokenFleet;
+        impl FleetSnapshotStore for EmptyTokenFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            project_root.clone(),
+            Arc::new(EmptyTokenFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        // Simulate real production state: `vm.kernel_socket` points to nonexistent per-slot path,
+        // and `envelope.account` is `None`.
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-codex-01"),
+            node_key: CompactString::const_new("codex_vm:vm-codex-01"),
+            kernel_socket: Some(project_root.join("vms/vm-codex-01/run/kernel.sock")),
+            ..Default::default()
+        };
+        let mut env = sample_codex_envelope();
+        env.account = None;
+
+        let mut resp1 = client
+            .dispatch_responses(
+                &vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("first shared dispatch should succeed");
+        assert_eq!(resp1.status, StatusCode::OK);
+        assert_eq!(resp1.headers.get("x-codex-via").unwrap(), "shared-abi2");
+        let _ = resp1.body.collect_bounded(4096).await.unwrap();
+
+        // Second call reuses cached generation (GET /internal/v1/accounts still called once).
+        let mut resp2 = client
+            .dispatch_responses(
+                &vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("second shared dispatch should succeed");
+        assert_eq!(resp2.status, StatusCode::OK);
+        let _ = resp2.body.collect_bounded(4096).await.unwrap();
+        assert_eq!(accounts_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(post_hits.load(Ordering::SeqCst), 2);
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[tokio::test]
+    async fn codex_uds_retries_safe_409_generation_mismatch_only_when_upstream_sent_zero() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let project_root = PathBuf::from("/tmp").join(format!("cx409-{short_id}"));
+        let run_dir = project_root.join("vms").join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let shared_sock = run_dir.join("codex-shared-kernel.sock");
+        let _ = std::fs::remove_file(&shared_sock);
+        std::fs::write(run_dir.join("codex-shared-kernel.token"), "tok-409\n").unwrap();
+
+        let live_gen = Arc::new(AtomicUsize::new(1));
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&shared_sock).unwrap();
+        let srv_gen = Arc::clone(&live_gen);
+        let srv_posts = Arc::clone(&post_attempts);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let lg = Arc::clone(&srv_gen);
+                let pa = Arc::clone(&srv_posts);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let lg = Arc::clone(&lg);
+                        let pa = Arc::clone(&pa);
+                        async move {
+                            if req.method() == Method::GET
+                                && req.uri().path() == "/internal/v1/accounts"
+                            {
+                                let g = lg.load(Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "accounts": [{"ref": "vm-01", "env_generation": g}]
+                                })
+                                .to_string();
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            let attempt = pa.fetch_add(1, Ordering::SeqCst) + 1;
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
+                            let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                            let got_gen = parsed["account"]["env_generation"].as_u64().unwrap_or(0);
+                            if attempt == 1 {
+                                assert_eq!(got_gen, 1);
+                                // Bump generation on the daemon and return safe 409 (x-kin-upstream-sent: 0).
+                                lg.store(2, Ordering::SeqCst);
+                                return Ok(Response::builder()
+                                    .status(StatusCode::CONFLICT)
+                                    .header("x-kin-upstream-sent", "0")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"error":{"code":"account_generation_mismatch"}}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            if attempt == 2 {
+                                assert_eq!(got_gen, 2);
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"ok-after-refresh")))
+                                    .unwrap());
+                            }
+                            // Attempt 3: unsafe 409 (x-kin-upstream-sent: 1) -> must NOT retry!
+                            lg.store(3, Ordering::SeqCst);
+                            Ok(Response::builder()
+                                .status(StatusCode::CONFLICT)
+                                .header("x-kin-upstream-sent", "1")
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"error":{"code":"account_generation_mismatch"}}"#,
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct FsFleet;
+        impl FleetSnapshotStore for FsFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            project_root.clone(),
+            Arc::new(FsFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-01"),
+            node_key: CompactString::const_new("codex_vm:vm-01"),
+            ..Default::default()
+        };
+        let mut env = sample_codex_envelope();
+        env.account = None;
+
+        // Safe 409 (upstream_sent=0) -> auto-refreshes gen 1->2 and succeeds!
+        let mut resp = client
+            .dispatch_responses(
+                &vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(
+            resp.body.collect_bounded(1024).await.unwrap(),
+            Bytes::from_static(b"ok-after-refresh")
+        );
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
+
+        // Unsafe 409 (upstream_sent=1) -> strictly NO retry, returns 409 with preserved body!
+        let mut resp_unsafe = client
+            .dispatch_responses(
+                &vm,
+                &env,
+                false,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unsafe.status, StatusCode::CONFLICT);
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 3);
+        let body_unsafe = resp_unsafe.body.collect_bounded(1024).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body_unsafe)
+                .unwrap()
+                .contains("account_generation_mismatch")
+        );
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&project_root);
     }
 }

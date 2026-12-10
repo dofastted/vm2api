@@ -632,6 +632,84 @@ test('bridge healer waits for an async liveness answer before deciding (#1495)',
   assert.deepEqual(started, ['px-a'], 'a pending promise is truthy; the answer has to be awaited')
 })
 
+test('bridge healer checks and restarts eg-shared once for shared-mode local slots without starting per-vm helpers', async () => {
+  const checked = []
+  const startedPerVm = []
+  const startedShared = []
+  const records = {
+    'vm-sh-1': {
+      id: 'vm-sh-1',
+      status: 'running',
+      runtime: { egress_mode: 'shared', shared_ip: '100.64.0.2' },
+      proxy: SOCKS,
+    },
+    'vm-sh-2': {
+      id: 'vm-sh-2',
+      status: 'running',
+      runtime: { egress_mode: 'shared', shared_ip: '100.64.0.3' },
+      proxy: { id: 'px-b', host: '203.0.113.8', port: 1080, url: 'socks5://203.0.113.8:1080' },
+    },
+    'vm-pv-1': { id: 'vm-pv-1', status: 'running', runtime: { egress_mode: 'per-vm' }, proxy: SOCKS },
+  }
+  let now = 0
+  const heal = createSlotBridgeHealer({
+    projectRoot: '/unused',
+    minIntervalMs: 60_000,
+    now: () => now,
+    logger: quiet,
+    ops: {
+      getVm: (_root, id) => records[id],
+      egressAlive: async (id) => {
+        checked.push(id)
+        return false
+      },
+      ensureProxyEgress: (proxy) => {
+        startedPerVm.push(proxy.id)
+        return { ok: true }
+      },
+      ensureSharedEgress: (vm) => {
+        startedShared.push(vm.id)
+        return { ok: true }
+      },
+      cluster: () => null,
+    },
+  })
+  const vms = [
+    { id: 'vm-sh-1', status: 'running' },
+    { id: 'vm-sh-2', status: 'running' },
+    { id: 'vm-pv-1', status: 'running' },
+  ]
+  await heal(vms)
+  assert.deepEqual(checked, ['eg-shared', 'px-a'])
+  assert.deepEqual(startedShared, ['vm-sh-1'])
+  assert.deepEqual(startedPerVm, ['px-a'])
+  now = 30_000
+  await heal(vms)
+  assert.deepEqual(startedShared, ['vm-sh-1'], 'shared helper respects minIntervalMs backoff')
+
+  // Default path uses reloadSharedEgress (no shared-claims.json created or leaked when egress.json is absent).
+  const root = project([records['vm-sh-1']])
+  const warns = []
+  const healDefault = createSlotBridgeHealer({
+    projectRoot: root,
+    minIntervalMs: 60_000,
+    now: () => 100_000,
+    logger: { warn: (msg) => warns.push(String(msg)) },
+    ops: {
+      getVm: (_root, id) => records[id],
+      egressAlive: async () => false,
+      cluster: () => null,
+    },
+  })
+  await healDefault([{ id: 'vm-sh-1', status: 'running' }])
+  assert.ok(warns.some((w) => w.includes('no persisted routes to reload')))
+  assert.equal(
+    fs.existsSync(path.join(root, 'data', 'run', 'egress', 'eg-shared', 'shared-claims.json')),
+    false,
+    'bridge healer must not allocate or leak shared-claims.json',
+  )
+})
+
 test('host Codex diagnosis skips container and kin-eg-px-local bridge checks and verifies computer identity', async () => {
   const vm = {
     id: 'vm-codex-host-diag',

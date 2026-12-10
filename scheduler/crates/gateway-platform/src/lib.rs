@@ -224,6 +224,7 @@ mod tests {
             output_config: Some(json!({"effort": "medium"})),
             diagnostics: Some(json!({})),
             stream: true,
+            ..Default::default()
         };
 
         let raw_json = serde_json::to_string(&payload).unwrap();

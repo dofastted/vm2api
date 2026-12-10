@@ -19,6 +19,25 @@ test('docker-compose.yml pins PGDATA for postgres:18-alpine, defaults driver to 
   assert.doesNotMatch(compose, /vm2api_change_me|vm2api_redis_change_me/)
 })
 
+test('docker-compose.yml sets PG18 shm_size, safe parameterized tuning flags, pg_stat_statements, volatile-lru, and --no-auth-warning', () => {
+  const compose = fs.readFileSync(path.join(ROOT, 'docker-compose.yml'), 'utf8')
+  assert.match(compose, /shm_size:\s*\$\{PG_SHM_SIZE:-256mb\}/)
+  assert.match(compose, /io_method=\$\{PG_IO_METHOD:-worker\}/)
+  assert.doesNotMatch(compose, /io_method=\$\{PG_IO_METHOD:-io_uring\}/)
+  assert.doesNotMatch(compose, /io_method=io_uring/)
+  assert.match(compose, /io_workers=\$\{PG_IO_WORKERS:-4\}/)
+  assert.match(compose, /wal_compression=\$\{PG_WAL_COMPRESSION:-lz4\}/)
+  assert.match(compose, /wal_buffers=\$\{PG_WAL_BUFFERS:-16MB\}/)
+  assert.match(compose, /random_page_cost=\$\{PG_RANDOM_PAGE_COST:-1\.1\}/)
+  assert.match(compose, /log_min_duration_statement=\$\{PG_LOG_MIN_DURATION_MS:-200\}/)
+  assert.match(compose, /autovacuum_vacuum_insert_scale_factor=\$\{PG_AUTOVACUUM_INSERT_SCALE_FACTOR:-0\.05\}/)
+  assert.match(compose, /shared_preload_libraries=pg_stat_statements/)
+  assert.match(compose, /pg_stat_statements\.max=5000/)
+  assert.match(compose, /pg_stat_statements\.track=top/)
+  assert.match(compose, /--maxmemory-policy[\s\S]*\$\{REDIS_MAXMEMORY_POLICY:-volatile-lru\}/)
+  assert.match(compose, /redis-cli -a .*--no-auth-warning ping \| grep -q PONG/)
+})
+
 test('docker-compose.local.yml mounts local PG and Redis directories cleanly', () => {
   const local = fs.readFileSync(path.join(ROOT, 'docker-compose.local.yml'), 'utf8')
   assert.match(local, /\/var\/lib\/postgresql\/data/)
@@ -129,7 +148,22 @@ test('deploy/replace-db-to-pg.sh enforces pre-stop dependency/connectivity check
   assert.match(script, /run_sqlite_preflight/)
   assert.match(script, /EnvironmentFile=/)
   assert.match(script, /\.env\.postgres/)
-  assert.match(script, /--maxmemory 256mb --maxmemory-policy allkeys-lru/)
+  assert.match(script, /--pgdg-pg18/)
+  assert.match(script, /VM2API_PGDG_PG18/)
+  assert.match(script, /setup_pgdg_pg18_apt_repo/)
+  assert.match(script, /apt\.postgresql\.org\/pub\/repos\/apt/)
+  assert.match(script, /postgresql-18 postgresql-client-18/)
+  assert.match(script, /--shm-size "\$\{PG_SHM_SIZE:-256mb\}"/)
+  assert.match(script, /io_method="\$\{PG_IO_METHOD:-worker\}"/)
+  assert.doesNotMatch(script, /io_method="?\$\{PG_IO_METHOD:-io_uring\}/)
+  assert.match(
+    script,
+    /--maxmemory "\$\{REDIS_MAXMEMORY:-256mb\}" --maxmemory-policy "\$\{REDIS_MAXMEMORY_POLICY:-volatile-lru\}"/,
+  )
+  assert.doesNotMatch(script, /--maxmemory-policy allkeys-lru/)
+  assert.match(script, /apply_native_pg_conf/)
+  assert.match(script, /apply_native_redis_conf/)
+  assert.match(script, /99-vm2api\.conf/)
   assert.match(script, /GRANT ALL ON SCHEMA public/)
   assert.match(script, /ensure_base_host_deps/)
   assert.match(script, /ensure_docker_runtime/)
@@ -154,6 +188,118 @@ test('deploy/replace-db-to-pg.sh enforces pre-stop dependency/connectivity check
     script,
     /cleanup_on_failure\(\)[\s\S]*stop_control_plane "\$MODE" "\$BG_ACTIVE"[\s\S]*start_control_plane "\$MODE" "\$BG_ACTIVE" 1/,
   )
+})
+
+test('deploy/replace-db-to-pg.sh native PG/Redis tuning helpers detect lz4/pglz fallback, gate PG18 io_method, enforce memory tiers, and emit Redis 7/8-safe redis.conf', (t) => {
+  if (process.platform === 'win32') return
+
+  const script = fs.readFileSync(path.join(ROOT, 'deploy/replace-db-to-pg.sh'), 'utf8')
+  const beginMarker = '# --- Native PG/Redis tuning helpers (begin) ---'
+  const endMarker = '# --- Native PG/Redis tuning helpers (end) ---'
+  const beginIdx = script.indexOf(beginMarker)
+  const endIdx = script.indexOf(endMarker, beginIdx)
+  assert.ok(beginIdx >= 0 && endIdx > beginIdx, 'tuning helper markers must exist')
+  const helpers = script.slice(beginIdx, endIdx)
+
+  const runBash = (body, extraEnv = {}) => {
+    const cleanEnv = { PATH: process.env.PATH, ...extraEnv }
+    return spawnSync('bash', ['-c', `set -euo pipefail\n${helpers}\n${body}\n`], {
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-tune-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+  // 1. WAL compression auto-detection via pg_config --configure (--with-lz4 vs fallback pglz)
+  const pgCfgLz4 = path.join(tmpDir, 'pg_config_lz4')
+  const pgCfgNoLz4 = path.join(tmpDir, 'pg_config_nolz4')
+  fs.writeFileSync(pgCfgLz4, "#!/usr/bin/env bash\necho '--prefix=/usr --with-lz4 --with-openssl'\n", {
+    mode: 0o755,
+  })
+  fs.writeFileSync(pgCfgNoLz4, "#!/usr/bin/env bash\necho '--prefix=/usr --with-openssl'\n", {
+    mode: 0o755,
+  })
+
+  const rLz4 = runBash(`detect_pg_wal_compression 18 "${pgCfgLz4}"`)
+  assert.equal(rLz4.status, 0, rLz4.stderr)
+  assert.equal(rLz4.stdout.trim(), 'lz4')
+
+  const rPglz = runBash(`detect_pg_wal_compression 18 "${pgCfgNoLz4}"`)
+  assert.equal(rPglz.status, 0, rPglz.stderr)
+  assert.equal(rPglz.stdout.trim(), 'pglz')
+
+  const rMissing = runBash(`detect_pg_wal_compression 18 "${path.join(tmpDir, 'missing')}"`)
+  assert.equal(rMissing.status, 0, rMissing.stderr)
+  assert.equal(rMissing.stdout.trim(), 'pglz')
+
+  const rOverride = runBash(`detect_pg_wal_compression 18 "${pgCfgNoLz4}"`, {
+    PG_WAL_COMPRESSION: 'zstd',
+  })
+  assert.equal(rOverride.status, 0, rOverride.stderr)
+  assert.equal(rOverride.stdout.trim(), 'zstd')
+
+  // 2. PG18 drop-in emits io_method='worker', io_workers, pg_stat_statements, and tiered RAM defaults
+  const rPg18Small = runBash('render_native_pg_conf 18 5432 lz4 4 1')
+  assert.equal(rPg18Small.status, 0, rPg18Small.stderr)
+  assert.match(rPg18Small.stdout, /^listen_addresses = '127\.0\.0\.1'$/m)
+  assert.match(rPg18Small.stdout, /^port = 5432$/m)
+  assert.match(rPg18Small.stdout, /^shared_buffers = '256MB'$/m)
+  assert.match(rPg18Small.stdout, /^effective_cache_size = '768MB'$/m)
+  assert.match(rPg18Small.stdout, /^work_mem = '8MB'$/m)
+  assert.match(rPg18Small.stdout, /^wal_compression = 'lz4'$/m)
+  assert.match(rPg18Small.stdout, /^log_min_duration_statement = 200$/m)
+  assert.match(rPg18Small.stdout, /^autovacuum_vacuum_insert_scale_factor = 0\.05$/m)
+  assert.match(rPg18Small.stdout, /^shared_preload_libraries = 'pg_stat_statements'$/m)
+  assert.match(rPg18Small.stdout, /^pg_stat_statements\.max = 5000$/m)
+  assert.match(rPg18Small.stdout, /^pg_stat_statements\.track = 'top'$/m)
+  assert.match(rPg18Small.stdout, /^io_method = 'worker'$/m)
+  assert.match(rPg18Small.stdout, /^io_workers = 2$/m)
+
+  const rPg18Large = runBash('render_native_pg_conf 18 5433 pglz 32 1')
+  assert.equal(rPg18Large.status, 0, rPg18Large.stderr)
+  assert.match(rPg18Large.stdout, /^shared_buffers = '2GB'$/m)
+  assert.match(rPg18Large.stdout, /^effective_cache_size = '8GB'$/m)
+  assert.match(rPg18Large.stdout, /^maintenance_work_mem = '512MB'$/m)
+  assert.match(rPg18Large.stdout, /^max_wal_size = '4GB'$/m)
+  assert.match(rPg18Large.stdout, /^io_workers = 6$/m)
+  assert.match(rPg18Large.stdout, /^wal_compression = 'pglz'$/m)
+
+  // 3. Pre-PG18 (e.g. Debian 12 PG15 / Ubuntu 24.04 PG16 / Debian 13 PG17) omits PG18-only io_method/io_workers
+  const rPg16 = runBash('render_native_pg_conf 16 5432 pglz 16 0')
+  assert.equal(rPg16.status, 0, rPg16.stderr)
+  assert.match(rPg16.stdout, /^shared_buffers = '1GB'$/m)
+  assert.match(rPg16.stdout, /^effective_cache_size = '4GB'$/m)
+  assert.doesNotMatch(rPg16.stdout, /^io_method\b/m)
+  assert.doesNotMatch(rPg16.stdout, /^io_workers\b/m)
+  assert.doesNotMatch(rPg16.stdout, /^shared_preload_libraries\b/m)
+
+  // 4. Native redis.conf drop-in: strict loopback bind, protected-mode, escaped requirepass, AOF, volatile-lru, Redis 7.0+ safe
+  const rRedis = runBash("render_native_redis_conf 6380 's3cr\"et\\pw' 16")
+  assert.equal(rRedis.status, 0, rRedis.stderr)
+  assert.match(rRedis.stdout, /^bind 127\.0\.0\.1 ::1$/m)
+  assert.match(rRedis.stdout, /^protected-mode yes$/m)
+  assert.match(rRedis.stdout, /^port 6380$/m)
+  assert.match(rRedis.stdout, /^requirepass "s3cr\\"et\\\\pw"$/m)
+  assert.match(rRedis.stdout, /^appendonly yes$/m)
+  assert.match(rRedis.stdout, /^appendfsync everysec$/m)
+  assert.match(rRedis.stdout, /^auto-aof-rewrite-percentage 100$/m)
+  assert.match(rRedis.stdout, /^maxmemory 512mb$/m)
+  assert.match(rRedis.stdout, /^maxmemory-policy volatile-lru$/m)
+  assert.doesNotMatch(rRedis.stdout, /\b(HEXPIRE|HPEXPIRE|HGETEX|HSETEX)\b/i)
+
+  // 5. PGDG codename resolution for Debian 12/13 & Ubuntu 24.04 (rejects non-Debian/Ubuntu)
+  const deb13 = path.join(tmpDir, 'os-deb13')
+  const ubu24 = path.join(tmpDir, 'os-ubu24')
+  const alpine = path.join(tmpDir, 'os-alpine')
+  fs.writeFileSync(deb13, 'ID=debian\nVERSION_CODENAME=trixie\n')
+  fs.writeFileSync(ubu24, 'ID=ubuntu\nVERSION_CODENAME="noble"\n')
+  fs.writeFileSync(alpine, 'ID=alpine\nVERSION_ID=3.21\n')
+  assert.equal(runBash(`resolve_pgdg_apt_codename "${deb13}"`).stdout.trim(), 'trixie')
+  assert.equal(runBash(`resolve_pgdg_apt_codename "${ubu24}"`).stdout.trim(), 'noble')
+  assert.notEqual(runBash(`resolve_pgdg_apt_codename "${alpine}"`).status, 0)
 })
 
 test('deploy/install.sh auto-installs PG dependencies, guards SQLite upgrades, and exposes PG flags + db-migrate', () => {

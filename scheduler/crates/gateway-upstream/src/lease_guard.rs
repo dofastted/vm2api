@@ -17,6 +17,7 @@ pub struct LeaseGuard {
     engine: Arc<SchedulerEngine>,
     lease_id: LeaseId,
     node_key: Option<NodeKey>,
+    exit_id: Option<String>,
     committed: AtomicBool,
     released: bool,
 }
@@ -27,6 +28,7 @@ impl LeaseGuard {
             engine,
             lease_id,
             node_key: None,
+            exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
         }
@@ -37,9 +39,23 @@ impl LeaseGuard {
             engine,
             lease_id,
             node_key: Some(node_key),
+            exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
         }
+    }
+
+    pub fn with_exit_id(mut self, exit_id: Option<String>) -> Self {
+        self.exit_id = exit_id;
+        self
+    }
+
+    pub fn set_exit_id(&mut self, exit_id: Option<String>) {
+        self.exit_id = exit_id;
+    }
+
+    pub fn exit_id(&self) -> Option<&str> {
+        self.exit_id.as_deref()
     }
 
     pub fn lease_id(&self) -> &LeaseId {
@@ -72,6 +88,9 @@ impl LeaseGuard {
     /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();
+        if req.exit_id.is_none() {
+            req.exit_id = self.exit_id.take();
+        }
         self.released = true;
         self.engine.release(req)
     }
@@ -95,6 +114,7 @@ impl LeaseGuard {
             tokens_used,
             quota_headers,
             cooldown_scope: None,
+            exit_id: None,
         })
     }
 
@@ -112,6 +132,7 @@ impl LeaseGuard {
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         })
     }
 
@@ -122,6 +143,7 @@ impl LeaseGuard {
         failure: FailureReport,
         ttft_ms: Option<u64>,
     ) -> ReleaseResponse {
+        let exit_id = failure.exit_id.or_else(|| self.exit_id.clone());
         self.release(ReleaseRequest {
             lease_id: LeaseId::default(),
             outcome,
@@ -138,6 +160,7 @@ impl LeaseGuard {
             tokens_used: None,
             quota_headers: failure.quota_headers,
             cooldown_scope: failure.cooldown_scope,
+            exit_id,
         })
     }
 
@@ -148,11 +171,14 @@ impl LeaseGuard {
     /// which synchronously pops the old lease before any `.await` point.
     pub async fn switch_to(
         mut self,
-        failure: FailureReport,
+        mut failure: FailureReport,
         next_attempt: AcquireRequest,
     ) -> Result<(AcquireResponse, LeaseGuard), ScheduleError> {
         let engine = Arc::clone(&self.engine);
         let old_lease_id = self.lease_id.clone();
+        if failure.exit_id.is_none() {
+            failure.exit_id = self.exit_id.clone();
+        }
         self.released = true;
 
         let resp = engine
@@ -194,7 +220,160 @@ impl Drop for LeaseGuard {
                 tokens_used: None,
                 quota_headers: None,
                 cooldown_scope: None,
+                exit_id: self.exit_id.take(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compact_str::CompactString;
+    use scheduler_core::EngineOptions;
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, ErrorClass, MemberRole,
+        NodeCapacityConfig, NodeType, PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+
+    fn test_engine_two_nodes() -> Arc<SchedulerEngine> {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        let mut nodes = Vec::new();
+        let mut members = Vec::new();
+        for (idx, id) in ["ep1", "ep2"].iter().enumerate() {
+            let node_key = CompactString::from(format!("api_endpoint:{id}"));
+            nodes.push(BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::from(*id),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10u16.saturating_sub(idx as u16),
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            });
+            members.push(PoolMemberConfig {
+                node_key,
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::from(*id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: Some(10u16.saturating_sub(idx as u16)),
+                sub_weight_override: None,
+                member_order: (idx as i32) + 1,
+            });
+        }
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-lg"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool-lg"),
+                    members,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+        });
+        engine
+    }
+
+    #[tokio::test]
+    async fn direct_release_inherits_guard_exit_id_preventing_false_poison_rollback() {
+        let engine = test_engine_two_nodes();
+        let acq1: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-shared-proxy",
+            "origin_pool_id": "pool-lg",
+            "api_key_scope": {
+                "api_key_id": "ak_lg",
+                "allowed_pool_ids": ["pool-lg"]
+            },
+            "model": "claude-sonnet-4-6",
+            "session_id": "sess-lg-1",
+            "skip_session_gate": true
+        }))
+        .unwrap();
+        let lease1 = engine.acquire(acq1).await.unwrap();
+        let key1 = lease1.selected_node.node_key.clone();
+        let guard1 = LeaseGuard::with_node(Arc::clone(&engine), lease1.lease_id, key1.clone())
+            .with_exit_id(Some("proxy-exit-shared".to_owned()));
+        guard1.release(ReleaseRequest {
+            lease_id: LeaseId::default(),
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("edge_403".to_owned()),
+            error_message: Some("proxy blocked".to_owned()),
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+
+        let acq2: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-shared-proxy",
+            "attempt_no": 2,
+            "origin_pool_id": "pool-lg",
+            "api_key_scope": {
+                "api_key_id": "ak_lg",
+                "allowed_pool_ids": ["pool-lg"]
+            },
+            "model": "claude-sonnet-4-6",
+            "session_id": "sess-lg-1",
+            "exclude_nodes": [key1],
+            "skip_session_gate": true
+        }))
+        .unwrap();
+        let lease2 = engine.acquire(acq2).await.unwrap();
+        let key2 = lease2.selected_node.node_key.clone();
+        let guard2 = LeaseGuard::with_node(Arc::clone(&engine), lease2.lease_id, key2.clone())
+            .with_exit_id(Some("proxy-exit-shared".to_owned()));
+        guard2.release(ReleaseRequest {
+            lease_id: LeaseId::default(),
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("edge_403".to_owned()),
+            error_message: Some("proxy blocked".to_owned()),
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+        });
+
+        // Because both guards propagated the same `proxy-exit-shared` exit_id, PoisonTracker
+        // must NOT treat this as 2 independent node poison hits and must NOT roll back failures.
+        let (_, _, _, fails1) = engine.node_health_snapshot(key1.as_str());
+        let (_, _, _, fails2) = engine.node_health_snapshot(key2.as_str());
+        assert_eq!(fails1, 1);
+        assert_eq!(fails2, 1);
     }
 }

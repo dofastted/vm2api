@@ -4,7 +4,11 @@ import http from 'node:http'
 import net from 'node:net'
 import { once } from 'node:events'
 import { createSocksProxyAgent } from '../../src/lib/vm/proxy-agent.mjs'
-import { createNodeEgressSocks } from '../../src/lib/cluster/node-egress-socks.mjs'
+import {
+  MAX_CONNECTIONS,
+  createNodeEgressSocks,
+  resolveNodeEgressMaxConnections,
+} from '../../src/lib/cluster/node-egress-socks.mjs'
 
 function get(url, agent) {
   return new Promise((resolve, reject) => {
@@ -69,4 +73,14 @@ test('a wrong secret never opens a channel', async (t) => {
   forged.password = 'x'.repeat(48)
   await assert.rejects(get('http://127.0.0.1:1/', createSocksProxyAgent(forged.toString())))
   assert.equal(opened, false)
+})
+
+test('maxConnections defaults to 2048 and honours valid env overrides', () => {
+  assert.equal(MAX_CONNECTIONS, 2048)
+  assert.equal(resolveNodeEgressMaxConnections({}), 2048)
+  assert.equal(resolveNodeEgressMaxConnections({ KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS: '4096' }), 4096)
+  assert.equal(resolveNodeEgressMaxConnections({ KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS: '999999' }), 65536)
+  assert.equal(resolveNodeEgressMaxConnections({ KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS: '0' }), 2048)
+  assert.equal(resolveNodeEgressMaxConnections({ KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS: '-5' }), 2048)
+  assert.equal(resolveNodeEgressMaxConnections({ KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS: 'abc' }), 2048)
 })

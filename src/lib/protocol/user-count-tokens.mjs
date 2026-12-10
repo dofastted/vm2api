@@ -479,7 +479,8 @@ export function estimateGeminiCountTokens(body = {}) {
 
 export async function handleUserCountTokens(req, res, deps) {
   const json = (...args) => deps.json(...args)
-  if (!deps.requireAuth(req, res)) return
+  const authFn = typeof deps.requireAuthAsync === 'function' ? deps.requireAuthAsync : deps.requireAuth
+  if (!(await authFn(req, res))) return
   const routing =
     typeof deps.getRoutingConfig === 'function'
       ? deps.getRoutingConfig()
@@ -657,14 +658,21 @@ export async function handleUserCountTokens(req, res, deps) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
     return json(res, gate.error.status, gate.error.body)
   }
+  const activePoolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
+  const activeSchedulerRuntime =
+    (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
+    activePoolScheduler?.schedulerRuntime ||
+    null
   const peeked = await peekCurrentAccount({
-    poolScheduler: typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler,
+    poolScheduler: activePoolScheduler,
     stickyRouter: deps.stickyRouter,
     req,
     inbound,
     model: parsed.body.model,
     usersRepo: deps.apiKeyStore?.users || null,
     keyScopeOverride: poolKeyScopeOverride,
+    poolAccess,
+    schedulerRuntime: activeSchedulerRuntime,
   })
   if (!peeked.ok) {
     return sendPoolFail(res, json, peeked, { panelDiagnostics })
@@ -982,7 +990,8 @@ async function peekCodexUsageVm({
 /** The account the scheduler would pick next. Claude first, then Codex; `platform` narrows to one. */
 export async function handleUserUsage(req, res, deps) {
   const json = (...args) => deps.json(...args)
-  if (!deps.requireAuth(req, res)) return
+  const authFn = typeof deps.requireAuthAsync === 'function' ? deps.requireAuthAsync : deps.requireAuth
+  if (!(await authFn(req, res))) return
   const wanted = usagePlatformOf(req)
   if (!wanted.ok) {
     const err = makeError({
@@ -995,8 +1004,6 @@ export async function handleUserUsage(req, res, deps) {
     return json(res, err.status, err.body)
   }
   const keyScope = keyScopeFromRequest(req)
-  const poolDenial = vmPoolDenial(keyScope)
-  if (poolDenial) return sendPoolFail(res, json, { code: ErrorCode.VM_POOL_UNAVAILABLE, message: poolDenial.message })
   if (wanted.platform && keyScope.group_type !== 'all' && keyScope.group_type !== wanted.platform) {
     return sendPoolFail(res, json, { code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type })
   }
@@ -1033,7 +1040,22 @@ export async function handleUserUsage(req, res, deps) {
       vms,
       ownerScope,
     })
+    if (
+      !poolAccess.ok &&
+      poolAccess.reason === 'missing' &&
+      !explicitPoolIntent &&
+      keyScope.vm_pool_id &&
+      !keyScope.vm_pool_error
+    ) {
+      poolAccess = { ok: true, legacy: true, effectivePool: null }
+    }
     if (!poolAccess.ok) {
+      if (!explicitPoolIntent) {
+        const legacyDenial = vmPoolDenial(keyScope)
+        if (legacyDenial) {
+          return sendPoolFail(res, json, { code: ErrorCode.VM_POOL_UNAVAILABLE, message: legacyDenial.message })
+        }
+      }
       const err = makeError({
         type: ErrorType.PERMISSION,
         code: poolAccess.code || 'pool_unavailable',
@@ -1053,6 +1075,12 @@ export async function handleUserUsage(req, res, deps) {
           allowed_vms: poolAccess.allowedVmIds || [],
         }
       : null
+  if (!poolKeyScopeOverride) {
+    const poolDenial = vmPoolDenial(keyScope)
+    if (poolDenial) {
+      return sendPoolFail(res, json, { code: ErrorCode.VM_POOL_UNAVAILABLE, message: poolDenial.message })
+    }
+  }
 
   let peeked = null
   if (wanted.platform !== 'openai') {

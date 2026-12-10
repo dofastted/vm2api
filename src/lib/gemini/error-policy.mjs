@@ -249,11 +249,17 @@ export function resolveTargetedGeminiQuotaPauseMs(failure, { defaultMs = QUOTA_E
     : QUOTA_EXHAUSTED_MIN_COOLDOWN_MS
 }
 
+/**
+ * Gemini, Argon and third-party (Claude/GPT) models draw on separate Antigravity quota groups, so a quota 429 —
+ * including account-level wording such as "Individual quota reached" or a weekly limit — only proves that the
+ * request's own group is depleted. Cool that group and keep the account routable for the other groups; fall back
+ * to the whole account (`*`) only when the request's group is unknown.
+ */
 export function resolveGeminiCooldownScope(model = null, { accountWide = false, quotaGroup = null } = {}) {
-  if (accountWide) return '*'
   const explicitGroup = typeof quotaGroup === 'string' && quotaGroup.trim() ? quotaGroup.trim() : null
   const group = explicitGroup || (typeof model === 'string' && model.trim() ? quotaGroupForModel(model) : null)
-  return group ? `group:${group}` : null
+  if (group) return `group:${group}`
+  return accountWide ? '*' : null
 }
 
 const HARD_QUOTA_UPSTREAM_REASONS = new Set([

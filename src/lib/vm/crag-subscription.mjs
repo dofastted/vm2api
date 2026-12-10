@@ -1236,7 +1236,7 @@ export function createCragSubscription({
       }
       const rights = readLocalRights()
       if (!rights.claims) return usageUnverified()
-      if (localKvm && exclusiveState) return EXCLUSIVE_BUSY
+      if (localKvm && exclusiveState?.mutating) return EXCLUSIVE_BUSY
       const { license } = getCragLicense(projectRoot, vm)
       if (!license.valid) {
         if (localKvm) {
@@ -1281,20 +1281,21 @@ export function createCragSubscription({
 
   /**
    * Any roster change republishes the single host entitlement every slot's grant
-   * is derived from, so an in-flight exclusive operation cannot be narrowed to the
-   * slot it names. Rather than deny every local KVM slot for the whole operation
-   * (#1307: 27 slots, ~25 minutes of rolling 403s during a per-slot migration),
-   * wait for it to finish and re-run the same checks against the settled host.
+   * is derived from, so an operation that is still changing the host rights cannot
+   * be narrowed to the slot it names. Rather than deny every local KVM slot for the
+   * whole operation (#1307: 27 slots, ~25 minutes of rolling 403s during a per-slot
+   * migration), wait for the rights to settle and re-run the same checks. Once they
+   * have, the rest of the operation only re-delivers them to every guest, and
+   * admission publishes its own slot's binding on demand, so it does not wait for that.
    */
   async function admitInference({ vm, routing, health, slotWaitDeadlineMs } = {}) {
     const first = await admitOnce({ vm, routing, health })
     if (first !== EXCLUSIVE_BUSY) return first
     // Running inside the work body itself: waiting here would wait on us.
     if (exclusiveScope.getStore()) return usageUnverified()
-    const pending = exclusiveState
     const budgetMs = exclusiveWaitBudgetMs(slotWaitDeadlineMs)
     const retryable = { retryable: true, retryAfterSeconds: Math.max(1, Math.ceil(budgetMs / 1000)) }
-    if (!(await settledWithin(pending, budgetMs))) return usageUnverified(retryable)
+    if (!(await settledWithin({ done: exclusiveState?.rightsSettled }, budgetMs))) return usageUnverified(retryable)
     // One retry only: back-to-back operations must not chain a request forever.
     const second = await admitOnce({ vm, routing, health })
     return second === EXCLUSIVE_BUSY ? usageUnverified(retryable) : second
@@ -1849,9 +1850,9 @@ export function createCragSubscription({
     if (!vm?.id) return { ok: false, reason: 'missing_vm' }
     const liveCrag = health?.runtime_variant === 'crag-v2' || (!health?.runtime_variant && health?.dataplane === 'crag')
     if (!liveCrag && resolveKernelDataplane(vm, routing) !== 'crag') return { ok: false, reason: 'not_crag' }
-    if (exclusiveState && !exclusiveScope.getStore()) {
+    if (exclusiveState?.mutating && !exclusiveScope.getStore()) {
       const budgetMs = exclusiveWaitBudgetMs(slotWaitDeadlineMs)
-      if (!(await settledWithin(exclusiveState, budgetMs))) {
+      if (!(await settledWithin({ done: exclusiveState.rightsSettled }, budgetMs))) {
         return { ok: false, reason: 'exclusive_busy' }
       }
     }
@@ -1905,8 +1906,16 @@ export function createCragSubscription({
 
   async function exclusive(work, { blockBefore = false } = {}) {
     if (exclusiveState) throw fail('crag_subscription_busy', 409)
-    let settle
-    exclusiveState = { since: Date.now(), done: new Promise((resolve) => (settle = resolve)) }
+    let settle, settleRights
+    const state = {
+      since: Date.now(),
+      // Host rights may change until the work body ends and publications are released;
+      // local KVM admission waits for this part only (see admitInference).
+      mutating: true,
+      rightsSettled: new Promise((resolve) => (settleRights = resolve)),
+      done: new Promise((resolve) => (settle = resolve)),
+    }
+    exclusiveState = state
     const release = holdKvmCragSubscriptionPublications(projectRoot)
     let result, failure
     try {
@@ -1918,6 +1927,11 @@ export function createCragSubscription({
       failure = error
     } finally {
       release()
+      // The rights are settled. Re-delivering them to every guest one by one takes about a
+      // minute on a host with a few dozen local KVM slots; admission publishes its own slot's
+      // binding on demand (why recover() can skip this step), so it no longer waits for that.
+      state.mutating = false
+      settleRights()
       try {
         await restoreKvmBindings()
       } catch (error) {
@@ -2200,10 +2214,10 @@ export function createCragSubscription({
   }
 
   function redeem(value, renewal, expectedHost, orderId) {
+    const redemption_code = typeof value === 'string' && value.trim()
+    if (!validVoucher(redemption_code)) return Promise.reject(fail('crag_subscription_invalid_request', 400))
     return exclusive(
       async () => {
-        const redemption_code = typeof value === 'string' && value.trim()
-        if (!validVoucher(redemption_code)) throw fail('crag_subscription_invalid_request', 400)
         const hostId = identity()
         if (expectedHost && hostId !== expectedHost) throw hostIdentityChanged()
         const packageDigest = renewal ? undefined : hostPackageDigest(projectRoot)
@@ -2681,10 +2695,23 @@ export function createCragSubscription({
       const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
       const safeOffset = Number.isInteger(offset) && offset >= 0 && offset <= 1_000_000 ? offset : 0
       const hostId = identity()
-      const data = await authority('orders', hostId, optionalCredential(hostId), {
-        limit: safeLimit,
-        offset: safeOffset,
-      })
+      if (!optionalCredential(hostId)) {
+        await status().catch(() => {})
+      }
+      let data
+      try {
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      } catch (error) {
+        if (error?.code !== 'auth_forbidden') throw error
+        await status().catch(() => {})
+        data = await authority('orders', hostId, optionalCredential(hostId), {
+          limit: safeLimit,
+          offset: safeOffset,
+        })
+      }
       return {
         host_id: typeof data.host_id === 'string' ? data.host_id : hostId,
         product: typeof data.product === 'string' ? data.product : 'crag-v2',

@@ -39,6 +39,14 @@ import {
   proxyDnsEmptyTypes,
   sharedDnsEmptyTypes,
   memberEndpoint,
+  resolveEgressEngine,
+  resolveEgressBin,
+  resetEgressEngineFallbackWarnings,
+  rotateEgressLogIfOversized,
+  translatePanelPoolConfig,
+  translateProxyRowMetadata,
+  enrichSharedRoutesForEngine,
+  egressConfigFor,
 } from '../../src/lib/vm/egress.mjs'
 import { hostProxyUrlForVm } from '../../src/lib/vm/slot-host.mjs'
 
@@ -335,11 +343,11 @@ test('names stay short and stable per proxy id', () => {
   assert.ok(chainName('px-a1b2c3d4').startsWith('KEG'))
 })
 
-test('ports are even/odd pair in 20000-35999', () => {
+test('ports are even/odd pair in 20000-31999 (disjoint from ephemeral 32768-60999)', () => {
   const a = portsForProxy('px-a1b2c3d4')
   const b = portsForProxy('px-ffffffff')
   assert.equal(a.dns, a.tcp + 1)
-  assert.ok(a.tcp >= 20000 && a.tcp < 36000)
+  assert.ok(a.tcp >= 20000 && a.dns < 32000)
   assert.notEqual(a.tcp, b.tcp)
 })
 
@@ -545,7 +553,14 @@ test('local egress readiness is direct and does not require kin-egress', () => {
 })
 
 test('dns primary preserves auto and built-in fallback order', () => {
-  const defaults = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query', '8.8.8.8:53', '1.1.1.1:53']
+  const defaults = [
+    'https://1.1.1.1/dns-query',
+    'https://8.8.8.8/dns-query',
+    '8.8.8.8:53',
+    '1.1.1.1:53',
+    'https://cloudflare-dns.com/dns-query',
+    'https://dns.google/dns-query',
+  ]
   assert.equal(dnsUpstreamChain('auto'), '')
   assert.equal(validDnsPrimary('auto'), true)
   for (const primary of defaults) {
@@ -556,7 +571,6 @@ test('dns primary preserves auto and built-in fallback order', () => {
 
 test('custom HTTPS DNS upstreams precede the unchanged default fallbacks', () => {
   for (const primary of [
-    'https://cloudflare-dns.com/dns-query',
     'https://dns.example.com:8443/custom/path?key=a%2Cb',
     'https://9.9.9.9/dns-query',
     'https://[2606:4700:4700::1111]/dns-query',
@@ -566,7 +580,7 @@ test('custom HTTPS DNS upstreams precede the unchanged default fallbacks', () =>
     assert.equal(validDnsPrimary(primary), true, primary)
     assert.equal(
       dnsUpstreamChain(primary),
-      `${primary},https://1.1.1.1/dns-query,https://8.8.8.8/dns-query,8.8.8.8:53,1.1.1.1:53`,
+      `${primary},https://1.1.1.1/dns-query,https://8.8.8.8/dns-query,8.8.8.8:53,1.1.1.1:53,https://cloudflare-dns.com/dns-query,https://dns.google/dns-query`,
     )
   }
 })
@@ -899,4 +913,447 @@ test('the async egress probe returns the same verdict as the sync one (#1495)', 
   const sync = inspectEgressProcess(dir, 'px-none', { runtime: 'process' })
   assert.deepEqual(await inspectEgressProcessAsync(dir, 'px-none', { runtime: 'process' }), sync)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('resolveEgressBin enforces priority, default rust with one-shot go fallback, go rollback, and explicit rust fail-closed', async () => {
+  resetEgressEngineFallbackWarnings()
+  const root = '/fake-root'
+  const rustBin = path.join(root, 'bin', 'kin-proxy')
+  const goBin = path.join(root, 'bin', 'kin-egress')
+  const clusterRust = path.join(root, 'cluster-bin-amd64', 'kin-proxy')
+  const clusterGo = path.join(root, 'cluster-bin-amd64', 'kin-egress')
+  const has = (...paths) => {
+    const set = new Set(paths)
+    return (p) => set.has(p)
+  }
+
+  // Default engine is rust (non-explicit).
+  assert.deepEqual(resolveEgressEngine({}), { engine: 'rust', explicit: false })
+  assert.deepEqual(resolveEgressEngine({ KIN_EGRESS_ENGINE: 'GO' }), { engine: 'go', explicit: true })
+  assert.deepEqual(resolveEgressEngine({ KIN_EGRESS_ENGINE: 'rust' }), { engine: 'rust', explicit: true })
+
+  // 1. Explicit KIN_EGRESS_BIN / KIN_CLUSTER_EGRESS_BIN always wins.
+  const envOverride = resolveEgressBin({
+    projectRoot: root,
+    env: { KIN_EGRESS_BIN: '/custom/kin-egress', KIN_EGRESS_ENGINE: 'rust' },
+    includeSystemBins: false,
+    exists: has(rustBin),
+  })
+  assert.equal(envOverride.ok, true)
+  assert.equal(envOverride.bin, '/custom/kin-egress')
+  assert.equal(envOverride.engine, 'go')
+  assert.equal(envOverride.source, 'env:KIN_EGRESS_BIN')
+
+  const clusterOverride = resolveEgressBin({
+    projectRoot: root,
+    cluster: true,
+    env: { KIN_CLUSTER_EGRESS_BIN: '/amd64/kin-proxy', KIN_EGRESS_BIN: '/custom/kin-egress' },
+    includeSystemBins: false,
+    exists: has(),
+  })
+  assert.equal(clusterOverride.bin, '/amd64/kin-proxy')
+  assert.equal(clusterOverride.engine, 'rust')
+
+  // 2. Default (unset) picks bin/kin-proxy when present.
+  const defRust = resolveEgressBin({
+    projectRoot: root,
+    env: {},
+    includeSystemBins: false,
+    exists: has(rustBin, goBin),
+  })
+  assert.equal(defRust.ok, true)
+  assert.equal(defRust.bin, rustBin)
+  assert.equal(defRust.engine, 'rust')
+  assert.equal(defRust.fallback, false)
+
+  // 3. KIN_EGRESS_ENGINE=go rolls back to bin/kin-egress even when bin/kin-proxy exists.
+  const rollbackGo = resolveEgressBin({
+    projectRoot: root,
+    env: { KIN_EGRESS_ENGINE: 'go' },
+    includeSystemBins: false,
+    exists: has(rustBin, goBin),
+  })
+  assert.equal(rollbackGo.ok, true)
+  assert.equal(rollbackGo.bin, goBin)
+  assert.equal(rollbackGo.engine, 'go')
+  assert.equal(rollbackGo.source, 'engine:go')
+
+  // 4. Explicit KIN_EGRESS_ENGINE=rust fails closed when kin-proxy is missing (no fallback to kin-egress).
+  const strictRust = resolveEgressBin({
+    projectRoot: root,
+    env: { KIN_EGRESS_ENGINE: 'rust' },
+    includeSystemBins: false,
+    exists: has(goBin),
+  })
+  assert.equal(strictRust.ok, false)
+  assert.equal(strictRust.code, 'egress_rust_binary_missing')
+  assert.match(strictRust.error, /kin-proxy binary not found/)
+
+  // 5. Default (unset) warns ONCE and smoothly falls back to kin-egress when kin-proxy is missing.
+  const warnings = []
+  const fb1 = resolveEgressBin({
+    projectRoot: root,
+    env: {},
+    includeSystemBins: false,
+    exists: has(goBin),
+    warn: (m) => warnings.push(m),
+  })
+  const fb2 = resolveEgressBin({
+    projectRoot: root,
+    env: {},
+    includeSystemBins: false,
+    exists: has(goBin),
+    warn: (m) => warnings.push(m),
+  })
+  assert.equal(fb1.ok, true)
+  assert.equal(fb1.bin, goBin)
+  assert.equal(fb1.engine, 'go')
+  assert.equal(fb1.fallback, true)
+  assert.equal(fb2.bin, goBin)
+  assert.equal(warnings.length, 1, 'fallback warning must be emitted once per root')
+
+  // 6. Cluster arm64 control plane confines lookup to cluster-bin-amd64 (never picks arm64 bin/kin-proxy).
+  resetEgressEngineFallbackWarnings()
+  const armClusterFb = resolveEgressBin({
+    projectRoot: root,
+    cluster: true,
+    arch: 'arm64',
+    env: {},
+    includeSystemBins: false,
+    exists: has(rustBin, path.join(root, 'cluster-bin-amd64'), clusterGo),
+    warn: () => {},
+  })
+  assert.equal(armClusterFb.ok, true)
+  assert.equal(armClusterFb.bin, clusterGo)
+  assert.equal(armClusterFb.engine, 'go')
+
+  const armClusterRust = resolveEgressBin({
+    projectRoot: root,
+    cluster: true,
+    arch: 'arm64',
+    env: {},
+    includeSystemBins: false,
+    exists: has(rustBin, path.join(root, 'cluster-bin-amd64'), clusterRust, clusterGo),
+  })
+  assert.equal(armClusterRust.ok, true)
+  assert.equal(armClusterRust.bin, clusterRust)
+  assert.equal(armClusterRust.engine, 'rust')
+
+  // 7. startEgressProcess propagates explicit KIN_EGRESS_ENGINE=rust fail-closed refusal.
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-eg-strict-rust-'))
+  const savedEngine = process.env.KIN_EGRESS_ENGINE
+  const savedBin = process.env.KIN_EGRESS_BIN
+  try {
+    process.env.KIN_EGRESS_ENGINE = 'rust'
+    delete process.env.KIN_EGRESS_BIN
+    const res = await startEgressProcess({
+      projectRoot: tmpRoot,
+      proxyId: 'px-strict',
+      proxyUrl: 'socks5h://192.0.2.1:1080',
+      tcpPort: 0,
+      dnsPort: 0,
+      listenHost: '127.0.0.1',
+      runtime: 'process',
+    })
+    assert.equal(res.ok, false)
+    assert.equal(res.code, 'egress_rust_binary_missing')
+  } finally {
+    if (savedEngine === undefined) delete process.env.KIN_EGRESS_ENGINE
+    else process.env.KIN_EGRESS_ENGINE = savedEngine
+    if (savedBin === undefined) delete process.env.KIN_EGRESS_BIN
+    else process.env.KIN_EGRESS_BIN = savedBin
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('panel 13-key config translation, double-probe guard, and shared route rust vs go split', () => {
+  const poolConfig = {
+    probe_interval_min: 30,
+    probe_timeout_ms: 4500,
+    max_failures: 4,
+    boot_grace_min: 15,
+    enabled: true,
+    disconnect_on_error: false,
+    geo_timeout_ms: 8000,
+    follow_proxy_timezone: true,
+    bind_limit: 5,
+    bind_limit_gemini: 1,
+    dns_primary: '8.8.8.8:53',
+    dns_disable_svcb_https: true,
+    ipv6_enabled: false,
+  }
+  const translated = translatePanelPoolConfig(poolConfig, { env: {} })
+  assert.deepEqual(translated.probe, { enabled: false, interval_ms: 1_800_000, timeout_ms: 4500 })
+  assert.deepEqual(translated.fsm, { cooldown_threshold: 4, boot_grace_ms: 900_000 })
+  assert.ok(translated.dnsUpstream.startsWith('8.8.8.8:53,'))
+  assert.deepEqual(translated.defaultDnsEmptyTypes, [64, 65])
+  assert.equal(translated.ipv6Enabled, false)
+
+  // Double-probe storm guard: probe.enabled only flips true when KIN_PROXY_INTERNAL_PROBE=1 AND enabled !== false.
+  assert.equal(translatePanelPoolConfig(poolConfig, { env: { KIN_PROXY_INTERNAL_PROBE: '1' } }).probe.enabled, true)
+  assert.equal(
+    translatePanelPoolConfig({ ...poolConfig, enabled: false }, { env: { KIN_PROXY_INTERNAL_PROBE: '1' } }).probe
+      .enabled,
+    false,
+  )
+  // Unset numeric keys are omitted rather than duplicating DEFAULT_CONFIG in egress.mjs.
+  const partial = translatePanelPoolConfig({ enabled: true }, { env: {} })
+  assert.deepEqual(partial.probe, { enabled: false })
+  assert.equal(partial.fsm, undefined)
+
+  // Single-proxy metadata mapping.
+  const manualMeta = translateProxyRowMetadata(
+    {
+      id: 'px-local-fwd',
+      host: '127.0.0.1',
+      port: 7890,
+      domain_forward: true,
+      dns_disable_svcb_https: true,
+      enabled: false,
+      last_error: null,
+      owner_user_id: 'tenant-a',
+    },
+    { ipv6Enabled: false, entityId: 'vm-1', entityKind: 'vm' },
+  )
+  assert.deepEqual(manualMeta, {
+    proxy_id: 'px-local-fwd',
+    domain_forward: true,
+    dns_empty_types: [64, 65],
+    manually_disabled: true,
+    tls_probe_required: true,
+    tenant_id: 'tenant-a',
+    entity_id: 'vm-1',
+    entity_kind: 'vm',
+  })
+
+  // Error-disabled proxy (`last_error !== null`) is NOT manually_disabled; IPv6 while ipv6_enabled=false is policy_blocked.
+  const errV6Meta = translateProxyRowMetadata(
+    {
+      id: 'px-v6',
+      host: '2001:db8::1',
+      port: 1080,
+      enabled: false,
+      last_error: 'dial timeout',
+    },
+    { ipv6Enabled: false },
+  )
+  assert.equal(errV6Meta.manually_disabled, undefined)
+  assert.equal(errV6Meta.policy_blocked, true)
+  assert.equal(errV6Meta.tls_probe_required, undefined)
+
+  // Shared routes: Rust carries independent per-route domain_forward & dns_empty_types; Go strips & keeps mutual exclusion.
+  const proxies = [
+    {
+      id: 'px-a',
+      host: '198.51.100.1',
+      port: 1080,
+      domain_forward: true,
+      dns_disable_svcb_https: true,
+      owner_user_id: 'u1',
+    },
+    { id: 'px-b', host: '198.51.100.2', port: 1080, domain_forward: false, dns_disable_svcb_https: false },
+  ]
+  const rawRoutes = [
+    { vm_ip: '100.64.16.3', proxy_url: 'socks5h://198.51.100.1:1080' },
+    { vm_ip: '100.64.16.4', proxy_url: 'socks5h://198.51.100.2:1080' },
+  ]
+  const rustRoutes = enrichSharedRoutesForEngine(rawRoutes, {
+    engine: 'rust',
+    proxies,
+    poolConfig,
+    members: [
+      { ip: '100.64.16.3', vmId: 'vm-a' },
+      { ip: '100.64.16.4', vmId: 'vm-b' },
+    ],
+    topDnsEmptyTypes: [65],
+  })
+  assert.equal(rustRoutes[0].proxy_id, 'px-a')
+  assert.equal(rustRoutes[0].domain_forward, true)
+  assert.deepEqual(rustRoutes[0].dns_empty_types, [64, 65])
+  assert.equal(rustRoutes[0].tenant_id, 'u1')
+  assert.equal(rustRoutes[0].entity_id, 'vm-a')
+  assert.equal(rustRoutes[0].entity_kind, 'vm')
+  assert.equal(rustRoutes[1].domain_forward, undefined)
+  assert.deepEqual(rustRoutes[1].dns_empty_types, [], 'explicit opt-out when top-level dns_empty_types is non-empty')
+
+  const goCfg = egressConfigFor({
+    proxyId: 'eg-shared',
+    listenTcp: '100.64.16.1:18080',
+    listenDns: '100.64.16.1:18053',
+    domainForward: true,
+    routes: rustRoutes,
+    poolConfig,
+    engine: 'go',
+  })
+  assert.equal(goCfg.domain_forward, undefined, 'Go engine must forbid domain_forward with shared routes')
+  assert.equal(goCfg.fsm, undefined)
+  assert.equal(goCfg.probe, undefined)
+  assert.deepEqual(goCfg.routes, rawRoutes)
+})
+
+test('Dockerfiles, entrypoint, and release workflow package static musl kin-proxy as default while keeping kin-egress rollback', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '../..')
+  const amd64 = fs.readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8')
+  const arm64 = fs.readFileSync(path.join(repoRoot, 'deploy/Dockerfile.arm64-control'), 'utf8')
+  const entry = fs.readFileSync(path.join(repoRoot, 'scripts/docker-entrypoint.sh'), 'utf8')
+  const compose = fs.readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8')
+  const release = fs.readFileSync(path.join(repoRoot, '.github/workflows/release.yml'), 'utf8')
+  assert.match(amd64, /x86_64-unknown-linux-musl/)
+  assert.match(amd64, /CC_x86_64_unknown_linux_musl=musl-gcc/)
+  assert.doesNotMatch(amd64, /CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc/)
+  assert.match(amd64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
+  assert.doesNotMatch(amd64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
+  assert.doesNotMatch(compose, /KIN_EGRESS_BIN:\s*\/opt\/vm2api\/bin\/kin-egress/)
+  assert.match(arm64, /aarch64-unknown-linux-musl/)
+  assert.match(arm64, /CC_aarch64_unknown_linux_musl=musl-gcc/)
+  assert.match(arm64, /COPY --from=scheduler \/out\/kin-proxy \/opt\/vm2api\/image-bin\/kin-proxy/)
+  assert.match(arm64, /COPY --from=helpers \/out\/kin-egress /)
+  assert.doesNotMatch(arm64, /KIN_EGRESS_BIN=\/opt\/vm2api\/bin\/kin-egress/)
+  assert.doesNotMatch(arm64, /KIN_CLUSTER_EGRESS_BIN=\/opt\/vm2api\/cluster-bin-amd64\/kin-egress/)
+  assert.match(entry, /ensure_bin kin-proxy/)
+  assert.match(entry, /ensure_bin kin-egress/)
+  assert.match(release, /kin-proxy-linux-amd64/)
+  assert.match(release, /kin-proxy-linux-arm64/)
+})
+
+test('enrichSharedRoutesForEngine isolates shared host:port sticky-session proxies and strips conflicting proxy_id', () => {
+  // Two residential sticky-session proxies sharing gate.example:1080 with distinct credentials.
+  const proxies = [
+    {
+      id: 'px-1',
+      scheme: 'socks5',
+      host: '198.51.100.50',
+      port: 1080,
+      username: 'sess-1',
+      password: 'pw1',
+      domain_forward: true,
+      dns_disable_svcb_https: true,
+      owner_user_id: 'tenant-1',
+    },
+    {
+      id: 'px-2',
+      scheme: 'socks5',
+      host: '198.51.100.50',
+      port: 1080,
+      username: 'sess-2',
+      password: 'pw2',
+      domain_forward: false,
+      dns_disable_svcb_https: false,
+      owner_user_id: 'tenant-2',
+    },
+  ]
+  const rawRoutes = [
+    { vm_ip: '100.64.16.10', proxy_url: 'socks5h://sess-1:pw1@198.51.100.50:1080' },
+    { vm_ip: '100.64.16.11', proxy_url: 'socks5h://sess-2:pw2@198.51.100.50:1080' },
+    // Unregistered 3rd sticky session on the exact same ambiguous host:port: must NOT inherit px-1!
+    { vm_ip: '100.64.16.12', proxy_url: 'socks5h://sess-3:pw3@198.51.100.50:1080' },
+  ]
+  const out = enrichSharedRoutesForEngine(rawRoutes, {
+    engine: 'rust',
+    proxies,
+    members: [
+      { ip: '100.64.16.10', vmId: 'vm-1' },
+      // Stale prevProxyId pointing at px-1 for sess-2 URL must be rejected because full URL disagrees.
+      { ip: '100.64.16.11', vmId: 'vm-2', proxyId: 'px-1' },
+      { ip: '100.64.16.12', vmId: 'vm-3' },
+    ],
+  })
+  assert.equal(out[0].proxy_id, 'px-1')
+  assert.equal(out[0].domain_forward, true)
+  assert.deepEqual(out[0].dns_empty_types, [64, 65])
+  assert.equal(out[0].tenant_id, 'tenant-1')
+
+  assert.equal(out[1].proxy_id, 'px-2', 'sess-2 must match px-2, never collide with px-1')
+  assert.equal(out[1].domain_forward, undefined)
+  assert.equal(out[1].dns_empty_types, undefined)
+  assert.equal(out[1].tenant_id, 'tenant-2')
+
+  assert.equal(
+    out[2].proxy_id,
+    undefined,
+    'ambiguous host:port without exact credential match must leave proxy_id empty',
+  )
+  assert.equal(out[2].domain_forward, undefined)
+  assert.equal(out[2].tenant_id, undefined)
+
+  // Defense-in-depth: inline duplicate proxy_id with conflicting proxy_url must be stripped.
+  const stripped = enrichSharedRoutesForEngine(
+    [
+      { vm_ip: '100.64.16.20', proxy_url: 'socks5h://a:1@198.51.100.60:1080' },
+      { vm_ip: '100.64.16.21', proxy_url: 'socks5h://b:2@198.51.100.60:1080' },
+    ],
+    {
+      engine: 'rust',
+      proxies: [],
+      members: [
+        { ip: '100.64.16.20', proxy: { id: 'px-dup' } },
+        { ip: '100.64.16.21', proxy: { id: 'px-dup' } },
+      ],
+    },
+  )
+  assert.equal(stripped[0].proxy_id, undefined)
+  assert.equal(stripped[1].proxy_id, undefined)
+})
+
+test('process mode restarts instead of reusing when binary fingerprint changes under identical egress.json', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const fx = egressFixture(t, 'px-binfp-switch')
+  const first = await fx.start()
+  assert.equal(first.ok, true)
+  assert.equal(first.reused, false)
+  await waitForProcess(() => inspectEgressProcess(fx.root, 'px-binfp-switch').ok)
+
+  // Identical config + identical egress.binfp => reused.
+  const same = await fx.start()
+  assert.equal(same.ok, true)
+  assert.equal(same.reused, true)
+  assert.equal(same.pid, first.pid)
+
+  // Simulate engine switch / binary upgrade (egress.json byte-identical, egress.binfp differs).
+  fs.writeFileSync(path.join(fx.dir, 'egress.binfp'), '0000000000000000\n', { mode: 0o600 })
+  const switched = await fx.start()
+  assert.equal(switched.ok, true)
+  assert.equal(switched.reused, false, 'mismatched binfp must restart helper even when egress.json is unchanged')
+  assert.notEqual(switched.pid, first.pid)
+  assert.equal(egressPidActive(first.pid), false)
+
+  // Unknown non-empty KIN_EGRESS_ENGINE emits a one-shot warning before defaulting to rust.
+  resetEgressEngineFallbackWarnings()
+  const warns = []
+  assert.deepEqual(resolveEgressEngine({ KIN_EGRESS_ENGINE: 'golang' }, { warn: (m) => warns.push(m) }), {
+    engine: 'rust',
+    explicit: false,
+  })
+  assert.deepEqual(resolveEgressEngine({ KIN_EGRESS_ENGINE: 'golang' }, { warn: (m) => warns.push(m) }), {
+    engine: 'rust',
+    explicit: false,
+  })
+  assert.equal(warns.length, 1)
+  assert.match(warns[0], /unknown KIN_EGRESS_ENGINE/)
+})
+
+test('process mode persists kin-egress logs to egress.log and rotates oversized files', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'egress-log-rot-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const logPath = path.join(dir, 'egress.log')
+  fs.writeFileSync(logPath, 'a'.repeat(128))
+  assert.equal(rotateEgressLogIfOversized(logPath, { maxBytes: 64, maxBackups: 2 }), true)
+  assert.equal(fs.readFileSync(`${logPath}.1`, 'utf8'), 'a'.repeat(128))
+  assert.equal(fs.existsSync(logPath), false)
+
+  fs.writeFileSync(logPath, 'b'.repeat(128))
+  assert.equal(rotateEgressLogIfOversized(logPath, { maxBytes: 64, maxBackups: 2 }), true)
+  assert.equal(fs.readFileSync(`${logPath}.1`, 'utf8'), 'b'.repeat(128))
+  assert.equal(fs.readFileSync(`${logPath}.2`, 'utf8'), 'a'.repeat(128))
+  assert.equal(fs.existsSync(`${logPath}.3`), false)
+
+  if (process.platform === 'linux' && fs.existsSync(egressBin)) {
+    const fx = egressFixture(t, 'px-log-persist')
+    const started = await fx.start()
+    assert.equal(started.ok, true)
+    const runtimeLog = path.join(fx.dir, 'egress.log')
+    await waitForProcess(() => fs.existsSync(runtimeLog) && fs.readFileSync(runtimeLog, 'utf8').includes('ready'))
+    assert.match(fs.readFileSync(runtimeLog, 'utf8'), /ready/)
+  }
 })

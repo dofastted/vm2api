@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -18,6 +19,8 @@ import (
 	"github.com/dofastted/kin-gateway/worker/internal/credential"
 	kinoauth "github.com/dofastted/kin-gateway/worker/internal/oauth"
 	kinproxy "github.com/dofastted/kin-gateway/worker/internal/proxy"
+	"github.com/imroc/req/v3"
+	utls "github.com/refraction-networking/utls"
 )
 
 func TestAllowedHeaderKeepsCapturedIdentityAndDropsSecrets(t *testing.T) {
@@ -274,6 +277,161 @@ func TestInferenceAndOAuthClientsAreDistinct(t *testing.T) {
 	}
 	if infer.Transport == oauth.Transport {
 		t.Fatal("inference and OAuth share a transport")
+	}
+}
+
+func TestOAuthClientsPropagateTimeout(t *testing.T) {
+	proxyURL, _, closeProxy := startRelaySOCKS(t)
+	defer closeProxy()
+
+	proxied, err := NewOAuthHTTPClient(proxyURL, true, 17*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxied.Timeout != 17*time.Second {
+		t.Fatalf("NewOAuthHTTPClient Timeout = %v, want 17s", proxied.Timeout)
+	}
+
+	proxiedDefault, err := NewOAuthHTTPClient(proxyURL, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxiedDefault.Timeout != 60*time.Second {
+		t.Fatalf("NewOAuthHTTPClient default Timeout = %v, want 60s", proxiedDefault.Timeout)
+	}
+
+	refused, err := NewOAuthHTTPClient("", false, 19*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refused.Timeout != 19*time.Second {
+		t.Fatalf("refuseHTTPClient Timeout = %v, want 19s", refused.Timeout)
+	}
+
+	transparent, err := NewTransparentOAuthHTTPClient(23 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transparent.Timeout != 23*time.Second {
+		t.Fatalf("NewTransparentOAuthHTTPClient Timeout = %v, want 23s", transparent.Timeout)
+	}
+
+	transparentDefault, err := NewTransparentOAuthHTTPClient(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transparentDefault.Timeout != 60*time.Second {
+		t.Fatalf("NewTransparentOAuthHTTPClient default Timeout = %v, want 60s", transparentDefault.Timeout)
+	}
+
+	anthropicOAuth, err := NewAnthropicOAuthHTTPClient(proxyURL, true, 17*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anthropicOAuth.Timeout != 17*time.Second {
+		t.Fatalf("NewAnthropicOAuthHTTPClient Timeout = %v, want 17s", anthropicOAuth.Timeout)
+	}
+	anthropicTransparent, err := NewTransparentAnthropicOAuthHTTPClient(23 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anthropicTransparent.Timeout != 23*time.Second {
+		t.Fatalf("NewTransparentAnthropicOAuthHTTPClient Timeout = %v, want 23s", anthropicTransparent.Timeout)
+	}
+}
+
+func TestSameOriginNormalizesHTTPSPortCaseInsensitively(t *testing.T) {
+	upper := &url.URL{Scheme: "HTTPS", Host: "api.anthropic.com"}
+	explicit := &url.URL{Scheme: "https", Host: "api.anthropic.com:443"}
+	if !sameOrigin(upper, explicit) {
+		t.Fatalf("sameOrigin(%q, %q) = false, want true", upper, explicit)
+	}
+}
+
+func TestAnthropicOAuthHTTPClientForcesHTTP1ALPN(t *testing.T) {
+	spec := node24HTTP1ClientHelloSpecValue()
+	var alpn []string
+	for _, ext := range spec.Extensions {
+		if a, ok := ext.(*utls.ALPNExtension); ok {
+			alpn = append(alpn, a.AlpnProtocols...)
+		}
+	}
+	if len(alpn) != 1 || alpn[0] != "http/1.1" {
+		t.Fatalf("node24HTTP1ClientHelloSpecValue ALPN = %v, want [http/1.1]", alpn)
+	}
+
+	var mu sync.Mutex
+	var protos []string
+	var alpns []string
+	var offeredALPN [][]string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos = append(protos, r.Proto)
+		if r.TLS != nil {
+			alpns = append(alpns, r.TLS.NegotiatedProtocol)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			offeredALPN = append(offeredALPN, append([]string(nil), chi.SupportedProtos...))
+			mu.Unlock()
+			return nil, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	anthropicClient, err := NewTransparentAnthropicOAuthHTTPClient(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := anthropicClient.Transport.(*req.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", anthropicClient.Transport)
+	}
+	tr.TLSClientConfig.InsecureSkipVerify = true
+	res, err := anthropicClient.Get(srv.URL + "/api/oauth/usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", res.StatusCode)
+	}
+
+	chromeClient, err := NewTransparentOAuthHTTPClient(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chromeTr, ok := chromeClient.Transport.(*req.Transport)
+	if !ok {
+		t.Fatalf("unexpected chrome transport type %T", chromeClient.Transport)
+	}
+	chromeTr.TLSClientConfig.InsecureSkipVerify = true
+	res2, err := chromeClient.Get(srv.URL + "/oauth/token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res2.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(protos) != 2 || len(alpns) != 2 || len(offeredALPN) != 2 {
+		t.Fatalf("captured protos=%v alpns=%v offered=%v, want 2 requests", protos, alpns, offeredALPN)
+	}
+	if len(offeredALPN[0]) != 1 || offeredALPN[0][0] != "http/1.1" {
+		t.Fatalf("Anthropic OAuth client offered ALPN=%v, want [http/1.1]", offeredALPN[0])
+	}
+	if protos[0] != "HTTP/1.1" || alpns[0] != "http/1.1" {
+		t.Fatalf("Anthropic OAuth client used proto=%q alpn=%q (offered=%v), want HTTP/1.1 / http/1.1", protos[0], alpns[0], offeredALPN[0])
+	}
+	if protos[1] != "HTTP/2.0" || alpns[1] != "h2" {
+		t.Fatalf("Control Chrome OAuth client used proto=%q alpn=%q, want HTTP/2.0 / h2", protos[1], alpns[1])
 	}
 }
 

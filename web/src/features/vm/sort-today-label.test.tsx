@@ -1,10 +1,33 @@
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
-import { VmDetailPage } from './detail-page'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListPage } from './list-page'
-import { officialCcBootstrapQueryOptions } from './queries'
+import {
+  officialCcBootstrapQueryOptions,
+  vmSeedQueryOptions,
+  vmSeedUploadLogQueryOptions,
+} from './queries'
+
+const recordedQueries = vi.hoisted(
+  () =>
+    [] as Array<{ queryKey?: readonly unknown[]; refetchInterval?: unknown }>
+)
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: ((opts: {
+      queryKey?: readonly unknown[]
+      refetchInterval?: unknown
+    }) => {
+      recordedQueries.push(opts)
+      return actual.useQuery(opts as never)
+    }) as typeof actual.useQuery,
+  }
+})
 
 vi.mock('@/lib/api', () => ({ api: vi.fn(), isApiError: () => false }))
 vi.mock('@tanstack/react-router', () => ({
@@ -36,6 +59,10 @@ vi.mock('@/components/ui/select', () => ({
 }))
 
 describe('VM today sort wording and query convergence', () => {
+  beforeEach(() => {
+    recordedQueries.length = 0
+  })
+
   it('names the Shanghai-calendar sort as Beijing time and does not poll /usage for admin', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -92,6 +119,49 @@ describe('VM today sort wording and query convergence', () => {
     const vmsQuery = client.getQueryCache().find({ queryKey: ['panel', 'vms'] })
     expect(vmsQuery).toBeDefined()
     expect(vmsQuery?.observers[0]?.options.refetchInterval).toBeUndefined()
+  })
+
+  it('polls VmDetailBody seed tab queries at 4s instead of 2s', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: { id: 'vm-01', name: 'slot-01' },
+    })
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='seed' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+
+    const findQuery = (key: readonly unknown[]) =>
+      recordedQueries.find(
+        (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
+      )
+
+    expect(findQuery(['panel', 'vm', 'vm-01'])?.refetchInterval).toBe(4_000)
+    expect(
+      findQuery(vmSeedQueryOptions('vm-01').queryKey)?.refetchInterval
+    ).toBe(4_000)
+    expect(
+      findQuery(vmSeedUploadLogQueryOptions('vm-01').queryKey)?.refetchInterval
+    ).toBe(false)
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01'])?.refetchInterval).toBe(false)
+    expect(
+      findQuery(vmSeedQueryOptions('vm-01').queryKey)?.refetchInterval
+    ).toBe(false)
   })
 
   it('unifies official-cc-bootstrap queryKey under panel/vm/:id/official-cc', () => {

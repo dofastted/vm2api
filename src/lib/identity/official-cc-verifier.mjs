@@ -22,6 +22,10 @@ import {
   CRS_OFFICIAL_CONTINUATION,
 } from './official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from './official-cc-system-2.1.303-full.mjs'
+// The spec claude-code-spec.mjs loaded (it honours KIN_CLAUDE_CODE_SPEC_PATH), not a second static copy of
+// src/config/claude-code-spec.json: with the override set the two could differ, and when src/config is a host
+// mount without that file the static import makes the module (and the control plane) fail to load.
+import { CLAUDE_CODE_SPEC as claudeCodeSpec } from '../protocol/claude-code-spec.mjs'
 
 export const FINGERPRINT_SALT = '59cf53e54c78'
 
@@ -62,11 +66,14 @@ const META_WRAPPER_TAG_TOKENS = Object.freeze([
   '</local-command-caveat>',
 ])
 
-/** Strict case-sensitive PascalCase built-in tool allowlist for CC 2.1.321–2.1.332. */
+/** Strict case-sensitive PascalCase built-in tool allowlist synced with `claude-code-spec.json` SSOT. */
 export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
   new Set([
     'Agent',
     'Artifact',
+    'ArtifactCheck',
+    'ArtifactComments',
+    'ArtifactData',
     'AskUserQuestion',
     'Bash',
     'BashOutput',
@@ -131,6 +138,9 @@ export const OFFICIAL_CLAUDE_CODE_TOOL_NAMES = Object.freeze(
     'WebSearch',
     'Workflow',
     'Write',
+    ...(Array.isArray(claudeCodeSpec?.tools?.official_builtin_names)
+      ? claudeCodeSpec.tools.official_builtin_names
+      : []),
   ]),
 )
 
@@ -331,11 +341,22 @@ export function isOfficialClaudeToolName(
   if (!rawName) return false
   if (OFFICIAL_CLAUDE_CODE_TOOL_NAMES.has(rawName)) return true
   if (OFFICIAL_MCP_TOOL_RE.test(rawName)) {
-    if (!allowOpenClawMcp && rawName.startsWith('mcp__openclaw__')) return false
+    if (!allowOpenClawMcp && asciiLower(rawName).startsWith('mcp__openclaw__')) return false
     return true
   }
   if (allowClassifierTool && rawName === 'classify_result') return true
   return false
+}
+
+/**
+ * Verified Desktop Chat / Cowork (`local-agent`) sessions omit the 3 Code-mode
+ * filesystem/shell tools (`Bash`/`PowerShell`, `Read`, `Edit`), sending only
+ * Agent SDK / Artifact / MCP tools (#3054). Require >= 1 tool and every tool in
+ * `tools` to match the strict official Claude tool allowlist.
+ */
+function hasOfficialOnlyToolSet(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return false
+  return tools.every((tool) => tool && typeof tool === 'object' && isOfficialClaudeToolName(tool.name, tool))
 }
 
 /**
@@ -539,6 +560,15 @@ export function textMatchesCloneSignature(rawText) {
   // Toonflow
   if (/^\s*你是\s*Toonflow\b/im.test(text)) return 'toonflow'
 
+  // CodeBuddy / WorkBuddy
+  if (
+    /^\s*(?:You are|你是)\s*(?:CodeBuddy|WorkBuddy)\b/im.test(text) ||
+    /<codebuddy_background_info>/i.test(text) ||
+    /(?:@tencent-ai\/codebuddy-code|cnb\.cool\/codebuddy\/codebuddy-code)/i.test(text)
+  ) {
+    return 'codebuddy'
+  }
+
   return null
 }
 
@@ -578,6 +608,7 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
     return 'codex'
   }
   if (/\b(?:cline|roo-code|kilo-code)\b/i.test(ua)) return 'cline'
+  if (/\b(?:codebuddy|workbuddy)\b/i.test(ua)) return 'codebuddy'
 
   // Tool-level clone detection
   const tools = Array.isArray(body?.tools) ? body.tools : []
@@ -585,7 +616,7 @@ export function detectCloneHarness(reqOrHeaders = {}, body = {}) {
     const name = stripInvisibleUnicode(tool?.name ?? tool?.function?.name ?? '').trim()
     if (!name) continue
     if (name === '__pi_deferred_placeholder__') return 'pi'
-    if (name.startsWith('mcp__openclaw__')) return 'openclaw'
+    if (asciiLower(name).startsWith('mcp__openclaw__')) return 'openclaw'
   }
 
   // System-level clone detection (per-block AND combined, zero-width stripped)
@@ -1304,7 +1335,12 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     if (!isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })) {
       return makeResult('spoofed_cc', ['missing_official_system_prefix'])
     }
-    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools) {
+    const hasDesktopLocalAgentTools =
+      !hasCoreTools &&
+      hasVerifiedDesktopHeaders(h) &&
+      (!billing.present || billing.entrypoint === 'local-agent') &&
+      hasOfficialOnlyToolSet(tools)
+    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools && !hasDesktopLocalAgentTools) {
       return makeResult('spoofed_cc', ['missing_standard_tools'])
     }
 
@@ -1368,7 +1404,12 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     if (!validSystem) {
       return makeResult('third_party', ['missing_official_system_prefix'])
     }
-    if (!isProxiedAux && !hasCoreTools) {
+    const hasProxiedCoworkTools =
+      !hasCoreTools &&
+      billing.entrypoint === 'local-agent' &&
+      isVerifiedProxiedCoworkLocalAgent(h, safeBody, blocks) &&
+      hasOfficialOnlyToolSet(tools)
+    if (!isProxiedAux && !hasCoreTools && !hasProxiedCoworkTools) {
       return makeResult('third_party', ['missing_standard_tools'])
     }
     return makeResult('official_proxied')

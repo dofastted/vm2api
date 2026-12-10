@@ -375,6 +375,9 @@ export type NotifyEvents = {
   anthropic_400_burst?: boolean
   platform_error_spike?: boolean
   server_resource_high?: boolean
+  subscription_expiring?: boolean
+  api_key_expiring?: boolean
+  crag_license_expiring?: boolean
 }
 
 export type NotifyQuietHoursConfig = {
@@ -400,6 +403,9 @@ export type NotifyThresholdsConfig = {
   cpu_pct: number
   mem_pct: number
   disk_pct: number
+  subscription_expiry_warn_days?: number
+  api_key_expiry_warn_days?: number
+  crag_license_expiry_warn_days?: number
 }
 
 export type NotifyReportSchedule = {
@@ -655,8 +661,33 @@ export type NotifyOperationalSnapshot = Record<string, unknown> & {
       cpu_pct: number
       mem_pct: number
       disk_pct: number
+      disks?: {
+        mount: string
+        total?: number | null
+        used?: number | null
+        pct: number
+      }[]
     }[]
   }
+  issue_accounts?: {
+    platform: string
+    plan?: string | null
+    email?: string | null
+    status?: string
+    revoked?: boolean
+    invalid?: boolean
+    issue_at?: string | null
+  }[]
+  pools_summary?: {
+    name: string
+    count: number
+    accounts: {
+      platform: string
+      plan?: string | null
+      email?: string | null
+      state?: string
+    }[]
+  }[]
 }
 
 export type NotifyStatus = {

@@ -108,17 +108,22 @@ pub fn sha1_hex(data: &[u8]) -> String {
 }
 
 /// Constant-time string comparison.
+///
+/// Avoids early return on length mismatch and shields byte loads with `black_box`
+/// so the loop is not lowered to a short-circuit `memcmp`.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
+    let ab = std::hint::black_box(a.as_bytes());
+    let bb = std::hint::black_box(b.as_bytes());
+    let mut diff = ab.len() ^ bb.len();
+    for (i, &x) in ab.iter().enumerate() {
+        let y = if i < bb.len() {
+            std::hint::black_box(bb[i])
+        } else {
+            0
+        };
+        diff |= usize::from(x ^ y);
     }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -150,5 +155,17 @@ mod tests {
     fn sha1_matches_standard_vectors() {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+
+    #[test]
+    fn constant_time_eq_distinguishes_length_and_byte_differences() {
+        assert!(constant_time_eq("", ""));
+        assert!(constant_time_eq("secret-token-123", "secret-token-123"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-124"));
+        assert!(!constant_time_eq("secret-token-123", "Secret-token-123"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-12"));
+        assert!(!constant_time_eq("secret-token-12", "secret-token-123"));
+        assert!(!constant_time_eq("", "non-empty"));
+        assert!(!constant_time_eq("non-empty", ""));
     }
 }

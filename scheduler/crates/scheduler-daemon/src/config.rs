@@ -19,32 +19,36 @@ impl DaemonConfig {
     }
 
     pub fn parse_from(args: &[String]) -> Result<Self, String> {
-        let mut socket_path = env::var("KIN_SCHEDULER_SOCK")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        Self::parse_with_env(args, |k| env::var(k).ok())
+    }
+
+    pub fn parse_with_env<F>(args: &[String], get_env: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut socket_path = get_env("KIN_SCHEDULER_SOCK")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let mut listen_addr = env::var("KIN_SCHEDULER_LISTEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let mut token = env::var("KIN_SCHEDULER_TOKEN")
-            .ok()
+        let mut listen_addr = get_env("KIN_SCHEDULER_LISTEN")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let mut token_file = env::var("KIN_SCHEDULER_TOKEN_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let mut token = get_env("KIN_SCHEDULER_TOKEN")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut token_file = get_env("KIN_SCHEDULER_TOKEN_FILE")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let mut cap_file = env::var("KIN_SCHEDULER_CAP_FILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let mut cap_file = get_env("KIN_SCHEDULER_CAP_FILE")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let mut lease_ttl_ms: u64 = env::var("KIN_SCHEDULER_LEASE_TTL_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let mut lease_ttl_ms: u64 = get_env("KIN_SCHEDULER_LEASE_TTL_MS")
+            .and_then(|v| v.trim().parse().ok())
             .unwrap_or(120_000);
-        let mut reap_interval_ms: u64 = env::var("KIN_SCHEDULER_REAP_INTERVAL_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let mut reap_interval_ms: u64 = get_env("KIN_SCHEDULER_REAP_INTERVAL_MS")
+            .and_then(|v| v.trim().parse().ok())
             .unwrap_or(5_000);
 
         let mut i = 0usize;
@@ -54,7 +58,13 @@ impl DaemonConfig {
                 Some((k, v)) => (k, Some(v)),
                 None => (raw.as_str(), None),
             };
+            if !flag.starts_with('-') {
+                return Err(format!("unexpected positional argument '{raw}'"));
+            }
             let norm = flag.trim_start_matches('-');
+            if norm.is_empty() {
+                return Err(format!("unknown argument '{raw}'"));
+            }
             let mut next_val = || -> Result<String, String> {
                 if let Some(v) = inline_val {
                     Ok(v.to_owned())
@@ -74,34 +84,56 @@ impl DaemonConfig {
                 }
                 "socket" => {
                     let v = next_val()?;
-                    socket_path = if v.is_empty() {
-                        None
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        socket_path = None;
                     } else {
-                        Some(PathBuf::from(v))
-                    };
+                        socket_path = Some(PathBuf::from(trimmed));
+                        listen_addr = None;
+                    }
                 }
                 "listen" => {
                     let v = next_val()?;
-                    listen_addr = if v.is_empty() { None } else { Some(v) };
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        listen_addr = None;
+                    } else {
+                        listen_addr = Some(trimmed.to_owned());
+                        socket_path = None;
+                    }
                 }
                 "token" => {
                     token = Some(next_val()?.trim().to_owned());
                 }
                 "token-file" | "token_file" => {
-                    token_file = Some(PathBuf::from(next_val()?));
+                    let v = next_val()?;
+                    let trimmed = v.trim();
+                    token_file = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
                 }
                 "cap-file" | "cap_file" => {
-                    cap_file = Some(PathBuf::from(next_val()?));
+                    let v = next_val()?;
+                    let trimmed = v.trim();
+                    cap_file = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
                 }
                 "lease-ttl-ms" | "lease_ttl_ms" => {
                     let v = next_val()?;
                     lease_ttl_ms = v
+                        .trim()
                         .parse()
                         .map_err(|_| format!("invalid lease-ttl-ms '{v}'"))?;
                 }
                 "reap-interval-ms" | "reap_interval_ms" => {
                     let v = next_val()?;
                     reap_interval_ms = v
+                        .trim()
                         .parse()
                         .map_err(|_| format!("invalid reap-interval-ms '{v}'"))?;
                 }
@@ -141,5 +173,55 @@ impl DaemonConfig {
             lease_ttl_ms: lease_ttl_ms.max(100),
             reap_interval_ms: reap_interval_ms.max(50),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_listen_overrides_env_socket_and_cli_socket_overrides_env_listen() {
+        let env_sock = HashMap::from([
+            ("KIN_SCHEDULER_SOCK", "/tmp/from-env.sock"),
+            ("KIN_SCHEDULER_TOKEN", "tok-1"),
+        ]);
+        let cfg = DaemonConfig::parse_with_env(&args(&["--listen", "127.0.0.1:9100"]), |k| {
+            env_sock.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap();
+        assert_eq!(cfg.socket_path, None);
+        assert_eq!(cfg.listen_addr.as_deref(), Some("127.0.0.1:9100"));
+
+        let env_listen = HashMap::from([
+            ("KIN_SCHEDULER_LISTEN", "127.0.0.1:9200"),
+            ("KIN_SCHEDULER_TOKEN", "tok-2"),
+        ]);
+        let cfg2 = DaemonConfig::parse_with_env(&args(&["--socket=/tmp/cli.sock"]), |k| {
+            env_listen.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap();
+        assert_eq!(cfg2.socket_path, Some(PathBuf::from("/tmp/cli.sock")));
+        assert_eq!(cfg2.listen_addr, None);
+    }
+
+    #[test]
+    fn rejects_positional_and_empty_dash_args_and_normalizes_empty_cap_file() {
+        let env_tok = HashMap::from([("KIN_SCHEDULER_TOKEN", "tok-3")]);
+        let get_env = |k: &str| env_tok.get(k).map(|v| (*v).to_owned());
+
+        assert!(DaemonConfig::parse_with_env(&args(&["listen", "127.0.0.1:1"]), get_env).is_err());
+        assert!(DaemonConfig::parse_with_env(&args(&["--"]), get_env).is_err());
+        assert!(DaemonConfig::parse_with_env(&args(&["-"]), get_env).is_err());
+
+        let cfg = DaemonConfig::parse_with_env(&args(&["--cap-file=", "--token-file=  "]), get_env)
+            .unwrap();
+        assert_eq!(cfg.cap_file, None);
+        assert_eq!(cfg.listen_addr.as_deref(), Some("127.0.0.1:0"));
     }
 }

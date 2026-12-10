@@ -68,13 +68,18 @@ live_attempts AS (
 ),
 archived_attempts AS (
   SELECT e.request_id,
-         COALESCE((elem->>'attempt_no')::bigint, 0) AS attempt_no,
-         COALESCE((elem->>'id')::bigint, 0) AS sort_id,
+         CASE WHEN (elem->>'attempt_no') ~ '^-?[0-9]+$' THEN (elem->>'attempt_no')::bigint ELSE 0 END AS attempt_no,
+         CASE WHEN (elem->>'id') ~ '^-?[0-9]+$' THEN (elem->>'id')::bigint ELSE 0 END AS sort_id,
          elem AS row_json,
          2 AS prio
   FROM refusal_evidence_logs e
   JOIN active_ids a ON a.request_id = e.request_id
-  CROSS JOIN LATERAL jsonb_array_elements(e.attempts_json::jsonb) AS elem
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE
+      WHEN LEFT(LTRIM(e.attempts_json), 1) = '[' THEN e.attempts_json::jsonb
+      ELSE '[]'::jsonb
+    END
+  ) AS elem
   WHERE e.attempts_json IS NOT NULL
     AND e.attempts_json <> ''
     AND EXISTS (SELECT 1 FROM live_attempts la WHERE la.request_id = e.request_id)
@@ -183,7 +188,11 @@ WHERE request_id NOT IN (
     WHERE source_request_id IS NOT NULL AND source_request_id <> ''
 )
 AND request_id NOT IN (
-  SELECT request_id FROM evidence_files WHERE pinned_until IS NOT NULL AND pinned_until > $1
+  SELECT request_id FROM evidence_files
+    WHERE pinned_until IS NOT NULL
+      AND pinned_until > $1
+      AND request_id IS NOT NULL
+      AND request_id <> ''
 )
 `
 
@@ -253,6 +262,26 @@ function listReferencedRequestIds(db) {
     }
   }
   return [...ids]
+}
+
+function listPinnedEvidenceRequestIds(db, nowIso) {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT request_id FROM evidence_files
+         WHERE pinned_until IS NOT NULL AND pinned_until > ?
+           AND request_id IS NOT NULL AND request_id != ''`,
+      )
+      .all(nowIso)
+    const ids = []
+    for (const r of rows) {
+      if (r?.request_id) ids.push(String(r.request_id))
+    }
+    return ids
+  } catch (err) {
+    if (isMissingTableError(err)) return []
+    throw err
+  }
 }
 
 function listEvidenceRefs(stmt, requestId) {
@@ -367,21 +396,25 @@ export function pruneOrphanedRefusalEvidence(db = getDb(), { nowIso = new Date()
       .prepare(
         `DELETE FROM refusal_evidence_logs WHERE request_id NOT IN (${ACTIVE_REFUSAL_SOURCE_IDS_SQL})
            AND request_id NOT IN (
-             SELECT request_id FROM evidence_files WHERE pinned_until IS NOT NULL AND pinned_until > ?)`,
+             SELECT request_id FROM evidence_files
+               WHERE pinned_until IS NOT NULL
+                 AND pinned_until > ?
+                 AND request_id IS NOT NULL
+                 AND request_id != '')`,
       )
       .run(nowIso)
     return Number(res?.changes || 0)
   } catch (err) {
     if (!isMissingTableError(err)) throw err
-    // Fallback for partial test schemas where only a subset of refusal tables exist:
+    // Fallback for partial test schemas where only a subset of refusal/evidence tables exist:
     try {
-      const activeIds = listReferencedRequestIds(db)
-      if (!activeIds.length) {
+      const keepIds = [...new Set([...listReferencedRequestIds(db), ...listPinnedEvidenceRequestIds(db, nowIso)])]
+      if (!keepIds.length) {
         return Number(db.prepare('DELETE FROM refusal_evidence_logs').run()?.changes || 0)
       }
-      const placeholders = activeIds.map(() => '?').join(', ')
+      const placeholders = keepIds.map(() => '?').join(', ')
       return Number(
-        db.prepare(`DELETE FROM refusal_evidence_logs WHERE request_id NOT IN (${placeholders})`).run(...activeIds)
+        db.prepare(`DELETE FROM refusal_evidence_logs WHERE request_id NOT IN (${placeholders})`).run(...keepIds)
           ?.changes || 0,
       )
     } catch (innerErr) {

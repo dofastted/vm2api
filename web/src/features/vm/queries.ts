@@ -158,9 +158,11 @@ export type CragCloudOrder = {
 
 export type CragCloudVoucher = {
   code_id: string
+  label?: string | null
   sku?: string | null
   slot_limit: number | 'unlimited'
   months?: number | null
+  duration_days?: number | null
   redeemed_at?: number | null
   expires_at?: number | null
   revoked_at?: number | null

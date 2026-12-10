@@ -1470,21 +1470,39 @@ export function createGeminiCragSubscription({
       const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
       const safeOffset = Number.isInteger(offset) && offset >= 0 && offset <= 1_000_000 ? offset : 0
       const hostId = resolveHostId(false)
-      const rawCred = readOptionalFile(credentialFile, 128)?.trim()
-      const cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
-      let local = null
-      try {
-        local = readLocalEntitlement(packageAuthority())
-      } catch {
-        local = null
+      const readAuthState = () => {
+        const rawCred = readOptionalFile(credentialFile, 128)?.trim()
+        const cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+        let local = null
+        try {
+          local = readLocalEntitlement(packageAuthority())
+        } catch {
+          local = null
+        }
+        return { cred, local }
       }
-      const data = await callAuthorityWithRecovery(
-        'orders',
-        hostId,
-        cred,
-        { limit: safeLimit, offset: safeOffset },
-        local,
-      )
+      const bootstrapCredential = async () => {
+        try {
+          const authority = await ensurePackageAuthority()
+          await withLock(() => syncFromAuthorityLocked(authority))
+        } catch {
+          // Best-effort credential bootstrap; fall through to authority call for exact error.
+        }
+      }
+      let { cred, local } = readAuthState()
+      if (!cred) {
+        await bootstrapCredential()
+        ;({ cred, local } = readAuthState())
+      }
+      let data
+      try {
+        data = await callAuthorityWithRecovery('orders', hostId, cred, { limit: safeLimit, offset: safeOffset }, local)
+      } catch (error) {
+        if (error?.code !== 'auth_forbidden') throw error
+        await bootstrapCredential()
+        ;({ cred, local } = readAuthState())
+        data = await callAuthorityWithRecovery('orders', hostId, cred, { limit: safeLimit, offset: safeOffset }, local)
+      }
       return {
         host_id: typeof data.host_id === 'string' ? data.host_id : hostId,
         product: typeof data.product === 'string' ? data.product : CRAG_GEMINI_PRODUCT,

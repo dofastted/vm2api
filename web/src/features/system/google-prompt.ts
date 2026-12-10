@@ -4,6 +4,7 @@ type Compat = Record<string, unknown>
 export type CragGeminiPersona = 'official_full' | 'zero'
 export type CragGeminiInboundSystemMode =
   'default' | 'strict_pure' | 'keyword_replace'
+export type CragGeminiSystemPlacement = 'system_prompt_append' | 'contents'
 export type CragGeminiRuleMatchType = 'literal' | 'regex'
 export type CragGeminiRuleAction = 'remove' | 'replace'
 
@@ -22,6 +23,10 @@ export const CRAGGEMINI_INBOUND_SYSTEM_MODES = [
   'default',
   'strict_pure',
   'keyword_replace',
+] as const
+export const CRAGGEMINI_SYSTEM_PLACEMENTS = [
+  'contents',
+  'system_prompt_append',
 ] as const
 export const CRAGGEMINI_RULE_MAX_COUNT = 64
 export const CRAGGEMINI_RULE_ID_MAX = 64
@@ -66,6 +71,23 @@ export function cragGeminiInboundModeFromCompat(
     .toLowerCase()
   if (raw === 'strict_pure' || raw === 'keyword_replace') return raw
   return 'default'
+}
+
+export function cragGeminiSystemPlacementFromCompat(
+  compat: Compat | undefined
+): CragGeminiSystemPlacement {
+  const raw = String(compat?.craggemini_system_placement ?? '')
+    .trim()
+    .toLowerCase()
+  if (
+    raw === 'system_prompt_append' ||
+    raw === 'system' ||
+    raw === 'append' ||
+    raw === 'system_instruction'
+  ) {
+    return 'system_prompt_append'
+  }
+  return 'contents'
 }
 
 export function normalizeCragGeminiRule(
@@ -199,6 +221,13 @@ export function cragGeminiPromptProblem(
       return `Google 入站系统提示词模式无效：${rawMode}`
     }
   }
+  const rawPlacement = compat?.craggemini_system_placement
+  if (rawPlacement != null && String(rawPlacement).trim() !== '') {
+    const placement = String(rawPlacement).trim().toLowerCase()
+    if (placement !== 'system_prompt_append' && placement !== 'contents') {
+      return `Google 系统提示词落位通道无效：${rawPlacement}`
+    }
+  }
   const rawRules = compat?.craggemini_system_prompt_rules
   if (rawRules != null) {
     if (!Array.isArray(rawRules)) {
@@ -257,7 +286,8 @@ export function buildGoogleRawJsonPayload(
   globalPrompt: string,
   withCaller: boolean,
   inboundMode: CragGeminiInboundSystemMode = 'default',
-  rules: readonly CragGeminiSystemPromptRule[] = []
+  rules: readonly CragGeminiSystemPromptRule[] = [],
+  placement: CragGeminiSystemPlacement = 'contents'
 ) {
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
@@ -275,11 +305,20 @@ export function buildGoogleRawJsonPayload(
     inboundMode === 'keyword_replace'
       ? rules.filter((r) => r.enabled && r.pattern.trim())
       : []
+  const placedInContents = placement === 'contents'
 
   return {
     provider: 'google',
     mode,
     ...(inboundMode !== 'default' ? { inbound_system_mode: inboundMode } : {}),
+    ...(placedInContents
+      ? {
+          system_placement: placement,
+          ...(inboundMode === 'strict_pure'
+            ? { effective_placement: 'stripped' }
+            : {}),
+        }
+      : {}),
     ...(inboundMode === 'keyword_replace'
       ? { active_rule_count: activeRules.length }
       : {}),
@@ -289,8 +328,19 @@ export function buildGoogleRawJsonPayload(
           ? '<Google 官方系统提示词与工作区规则（锁定原样）>'
           : null,
       ...(trimmedGlobal ? { global_prompt: globalPrompt } : {}),
-      ...(callerSystem !== undefined ? { caller_system: callerSystem } : {}),
+      ...(!placedInContents && callerSystem !== undefined
+        ? { caller_system: callerSystem }
+        : {}),
     },
+    ...(placedInContents && callerSystem !== undefined
+      ? {
+          contents_attachment: {
+            placement: 'first_user_message',
+            wrapper: '<attached_system_prompt>',
+            text: `<attached_system_prompt>\n${callerSystem}\n</attached_system_prompt>`,
+          },
+        }
+      : {}),
   }
 }
 
@@ -756,6 +806,7 @@ export function sanitizeGoogleUiText(text: string): string {
   return text
     .replace(/\bcraggemini_inbound_system_mode\b/gi, '入站系统提示词模式')
     .replace(/\bcraggemini_system_prompt_rules\b/gi, '入站关键字规则')
+    .replace(/\bcraggemini_system_placement\b/gi, '系统提示词落位通道')
     .replace(/antigravity[\s-]*官方/gi, 'Google 官方')
     .replace(/零[\s]*antigravity[\s]*身份/gi, '零官方身份')
     .replace(/antigravity/gi, 'Google 官方')

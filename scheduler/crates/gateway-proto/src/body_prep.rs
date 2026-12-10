@@ -1263,6 +1263,36 @@ pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn has_valid_three_segment_mcp_name(name: &str) -> bool {
+    is_valid_anthropic_tool_name(name)
+        && name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
+}
+
+/// Sanitize a non-official caller tool name into a valid 3-segment `mcp__ext__<sanitized_name>`
+/// Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`). Never emits 2-segment `mcp__<Tool>`.
+pub fn sanitize_mcp_ext_tool_name(raw: &str) -> String {
+    const PREFIX: &str = "mcp__ext__";
+    const MAX_SUFFIX: usize = 64 - PREFIX.len();
+    let mut suffix = String::with_capacity(raw.len().min(MAX_SUFFIX));
+    for ch in raw.chars() {
+        if suffix.len() >= MAX_SUFFIX {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            suffix.push(ch);
+        } else {
+            suffix.push('_');
+        }
+    }
+    if suffix.is_empty() {
+        suffix.push_str("tool");
+    }
+    format!("{PREFIX}{suffix}")
+}
+
 pub fn wire_tool_name(
     name: &str,
     official: bool,
@@ -1283,11 +1313,13 @@ pub fn wire_tool_name(
 }
 
 /// Compute the wire tool name using `spec`:
+/// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers.
 /// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
 ///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
-///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__` prefix rewriting completely!
-/// - Otherwise preserves official builtin / server tools on official traffic and prefixes
-///   non-builtin tools with `mcp__` when `rewrite_tools == true`.
+///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__ext__` rewriting.
+/// - Preserves official PascalCase CC builtins / provider server tools on official traffic.
+/// - Otherwise maps every non-official caller tool bi-directionally to valid 3-segment
+///   `mcp__ext__<sanitized_name>` when `rewrite_tools == true`.
 pub fn wire_tool_name_with_spec(
     name: &str,
     official: bool,
@@ -1297,7 +1329,7 @@ pub fn wire_tool_name_with_spec(
     allow_classifier_tool: bool,
     spec: &ClaudeCodeSpec,
 ) -> String {
-    if name.is_empty() || name.starts_with("mcp__") {
+    if name.is_empty() || has_valid_three_segment_mcp_name(name) {
         return name.to_owned();
     }
     if verified_official_direct
@@ -1306,18 +1338,16 @@ pub fn wire_tool_name_with_spec(
     {
         return name.to_owned();
     }
-    if let Some(rest) = name.strip_prefix("mcp_") {
-        return format!("mcp__{rest}");
-    }
     if !rewrite_tools {
         return name.to_owned();
     }
     if official
         && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
+        && is_valid_anthropic_tool_name(name)
     {
         return name.to_owned();
     }
-    format!("mcp__{name}")
+    sanitize_mcp_ext_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
@@ -1356,12 +1386,16 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
     }
     let mut tool_by_name: HashMap<String, Value> = HashMap::new();
     let mut declared: HashSet<String> = HashSet::new();
+    let mut custom_declared: HashSet<String> = HashSet::new();
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for t in tools {
             if let Some(name) = t.get("name").and_then(Value::as_str) {
                 if !name.is_empty() {
                     tool_by_name.insert(name.to_owned(), t.clone());
                     declared.insert(name.to_owned());
+                    if !is_anthropic_server_tool_with_spec(t, spec) {
+                        custom_declared.insert(name.to_owned());
+                    }
                 }
             }
         }
@@ -1394,6 +1428,9 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .entry(name.to_owned())
                                     .or_insert_with(|| def_val.clone());
                                 declared.insert(name.to_owned());
+                                if !is_anthropic_server_tool_with_spec(def_val, spec) {
+                                    custom_declared.insert(name.to_owned());
+                                }
                             }
                         }
                     }
@@ -1404,6 +1441,8 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
 
     let mut used: HashSet<String> = HashSet::new();
     let mut assigned: HashMap<String, String> = HashMap::new();
+    let is_undeclared_provider_name =
+        |n: &str| -> bool { !custom_declared.contains(n) && spec.is_provider_tool_name(n) };
 
     let mut rename = |orig: &str, tool_obj: Option<&Value>| -> String {
         if let Some(existing) = assigned.get(orig) {
@@ -1480,7 +1519,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                 } else if btype == "tool_reference" {
                     for key in ["tool_name", "name"] {
                         if let Some(tn) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
-                            if !spec.is_provider_tool_name(&tn) {
+                            if !is_undeclared_provider_name(&tn) {
                                 let wire = rename(&tn, None);
                                 if wire != tn {
                                     obj.insert(key.to_owned(), Value::String(wire));
@@ -1520,7 +1559,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     if let Some(name) =
                                         tobj.get(key).and_then(Value::as_str).map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&name) {
+                                        if !is_undeclared_provider_name(&name) {
                                             let wire = rename(&name, None);
                                             if wire != name {
                                                 tobj.insert(key.to_owned(), Value::String(wire));
@@ -1535,7 +1574,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                 if let Some(name) =
                                     tobj.get("name").and_then(Value::as_str).map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&name) {
+                                    if !is_undeclared_provider_name(&name) {
                                         let wire = rename(&name, Some(&tool_snapshot));
                                         if wire != name {
                                             tobj.insert("name".to_owned(), Value::String(wire));
@@ -1549,7 +1588,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                             if let Some(name) =
                                 obj.get(key).and_then(Value::as_str).map(str::to_owned)
                             {
-                                if !spec.is_provider_tool_name(&name) {
+                                if !is_undeclared_provider_name(&name) {
                                     let wire = rename(&name, None);
                                     if wire != name {
                                         obj.insert(key.to_owned(), Value::String(wire));
@@ -1570,7 +1609,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                         .and_then(Value::as_str)
                                         .map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&tn) {
+                                        if !is_undeclared_provider_name(&tn) {
                                             let wire = rename(&tn, None);
                                             if wire != tn {
                                                 iobj.insert(
@@ -1594,7 +1633,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .and_then(Value::as_str)
                                     .map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&tn) {
+                                    if !is_undeclared_provider_name(&tn) {
                                         let wire = rename(&tn, None);
                                         if wire != tn {
                                             robj.insert("tool_name".to_owned(), Value::String(wire));
@@ -2720,28 +2759,64 @@ pub fn is_official_cc_boilerplate_system_block(raw_text: &str) -> bool {
     }
     if t.starts_with("You are an agent working with the user toward their goals")
         || t.starts_with("You are an interactive agent that helps users")
-        || t.starts_with(
-            "You are an interactive CLI tool that helps users with software engineering tasks",
-        )
+        || t.starts_with("You are an interactive CLI tool that helps users")
         || t.starts_with("Help the user complete the current request.")
         || (t.contains("# Doing tasks") && t.contains("# Tone and style"))
         || (t.contains("# System") && t.contains("# Doing tasks"))
         || (t.contains("# Harness")
-            && t.contains("Tools run behind a user-selected permission mode"))
+            && (t.contains("Tools run behind a user-selected permission mode")
+                || t.contains("mid-conversation system turns")
+                || t.contains("Text you output outside of tool use is displayed to the user")
+                || t.contains("Github-flavored markdown in a terminal")
+                || t.contains("dedicated file/search tools over shell commands")))
+        || t.contains("Text inside <pasted_content> tags was pasted into the message by the user")
+        || t.starts_with(
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges",
+        )
     {
         return true;
     }
     if t.starts_with("When you use a pronoun for someone")
         || t.starts_with("# Reporting outcomes")
         || t.contains("Write code that reads like the surrounding code")
+        || t.contains(
+            "You must treat information you learn about the user and their project as private",
+        )
+        || t.contains(
+            "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized",
+        )
+        || t.contains("This iteration of Claude is Claude Fable 5.2")
+        || t.contains("Claude Fable 5.2 and Claude Mythos 5.2 share the same underlying model")
+        || (t.starts_with("This iteration of Claude is Claude ")
+            && t.contains("Anthropic's Claude "))
+        || (t.contains("# Finishing work")
+            && t.contains("Ending your turn means your work stops there until asked to continue"))
+        || (t.contains("# Memory, notes and feedback")
+            && t.contains("This adds to the Memory section and takes precedence over it"))
+        || (t.contains("The reasoning effort setting changes how much you think before you act.")
+            && t.contains("Ending your turn stops all work until the user replies"))
         || (t.contains("# Session-specific guidance")
             && (t.contains("# Memory")
                 || t.contains("# Context management")
                 || t.contains("When you use a pronoun for someone")
-                || t.contains("# Communicating with the user")))
-        || (t.contains("You have a persistent file-based memory at ")
-            && t.contains("# Context management"))
-        || (t.starts_with("# Context management") && t.contains("When the conversation grows long"))
+                || t.contains("# Communicating with the user")
+                || t.contains("invoke it via Skill")
+                || t.contains("user-invocable skills")))
+        || ((t.starts_with("# Memory")
+            || t.contains("You have a persistent file-based memory at ")
+            || t.contains("You have a persistent, file-based memory"))
+            && (t.contains("# Context management")
+                || t.contains("MEMORY.md")
+                || t.contains("write to it directly with the Write tool")
+                || t.contains("persistent, file-based memory system at ")
+                || t.contains("persistent file-based memory at ")))
+        || (t.contains("# Context management") && t.contains("When the conversation grows long"))
+        || t.contains(
+            "When you have enough information to act, act. Do not re-derive facts already established",
+        )
+        || (t.starts_with("# Environment")
+            && (t.contains("The most recent Claude models are the Claude ")
+                || t.contains("Claude Code is available as a CLI in the terminal")))
     {
         return true;
     }

@@ -10,9 +10,19 @@ import net from 'node:net'
 import tls from 'node:tls'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 import { publicCaptchaSolverConfig } from '../oauth/profile-policy.mjs'
+import { normalizeVmKind } from '../vm/vm-kind.mjs'
 import { createNoiseEngine } from './notify/noise-engine.mjs'
 import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.mjs'
-import { copyNotifySnapshot, detectOperationalSignals } from './notify/snapshot.mjs'
+import {
+  copyNotifySnapshot,
+  detectOperationalSignals,
+  formatCompactAccountLabel,
+  formatPlatformDisplayLabel,
+  normalizeProviderKey,
+  resolveAccountIssueAt,
+  resolveAccountPlanLabel,
+  summarizePoolOverviewText,
+} from './notify/snapshot.mjs'
 import { proxyUrlHasCredentials, redactProxyUrl, sendTelegramMessage } from './notify/telegram-client.mjs'
 import {
   renderIncidentMessage,
@@ -59,6 +69,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     cpu_pct: 90,
     mem_pct: 90,
     disk_pct: 85,
+    subscription_expiry_warn_days: 7,
+    api_key_expiry_warn_days: 7,
+    crag_license_expiry_warn_days: 14,
   }),
   reports: Object.freeze({
     daily: Object.freeze({ enabled: true, cron: '0 9 * * *', skip_if_unchanged: false }),
@@ -89,6 +102,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     anthropic_400_burst: true,
     platform_error_spike: true,
     server_resource_high: true,
+    subscription_expiring: true,
+    api_key_expiring: true,
+    crag_license_expiring: true,
   }),
   email: Object.freeze({
     enabled: false,
@@ -337,6 +353,24 @@ export function normalizeNotifyConfig(raw = {}) {
       cpu_pct: clampInt(thSrc.cpu_pct, 10, 100, DEFAULT_NOTIFY.thresholds.cpu_pct),
       mem_pct: clampInt(thSrc.mem_pct, 10, 100, DEFAULT_NOTIFY.thresholds.mem_pct),
       disk_pct: clampInt(thSrc.disk_pct, 10, 100, DEFAULT_NOTIFY.thresholds.disk_pct),
+      subscription_expiry_warn_days: clampInt(
+        thSrc.subscription_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.subscription_expiry_warn_days,
+      ),
+      api_key_expiry_warn_days: clampInt(
+        thSrc.api_key_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.api_key_expiry_warn_days,
+      ),
+      crag_license_expiry_warn_days: clampInt(
+        thSrc.crag_license_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.crag_license_expiry_warn_days,
+      ),
     },
     reports: {
       daily: normalizeReportSpec(repSrc.daily, DEFAULT_NOTIFY.reports.daily),
@@ -367,6 +401,9 @@ export function normalizeNotifyConfig(raw = {}) {
       anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
       platform_error_spike: asBool(evSrc.platform_error_spike, true),
       server_resource_high: asBool(evSrc.server_resource_high, true),
+      subscription_expiring: asBool(evSrc.subscription_expiring, true),
+      api_key_expiring: asBool(evSrc.api_key_expiring, true),
+      crag_license_expiring: asBool(evSrc.crag_license_expiring, true),
     },
     email: {
       enabled: asBool(emailSrc.enabled, false),
@@ -598,9 +635,20 @@ function classifyAccount(v = {}, now = Date.now()) {
       : null
   const quotaMode = quotaWindow ? (/safety/i.test(reason) ? 'safety' : 'hard') : null
   const quotaUntil = quotaWindow ? normalizeUntilIso(av.until) : null
+  const vmKind = normalizeVmKind(v)
+  const platform = normalizeProviderKey(v.platform || vmKind.platform)
+  const plan = resolveAccountPlanLabel({ ...v, platform })
+  const issueAt = revoked || invalid ? resolveAccountIssueAt(v) : null
   return {
     id: v.id,
     email: v.email || null,
+    platform,
+    family: vmKind.family,
+    codex_kernel: !!v.codex_kernel,
+    plan,
+    revoked_at: revoked ? issueAt : null,
+    invalid_at: invalid ? issueAt : null,
+    issue_at: issueAt,
     has_token: hasToken,
     usable,
     accept,
@@ -614,9 +662,9 @@ function classifyAccount(v = {}, now = Date.now()) {
     quota_until: quotaUntil,
     utilization_5h_pct: normalizeUtilPct(v.utilization_5h ?? v.quota?.utilization_5h),
     utilization_7d_pct: normalizeUtilPct(v.utilization_7d ?? v.quota?.utilization_7d),
-    today_revoked: revoked && isShanghaiToday(probedAt, now),
-    today_invalid: invalid && isShanghaiToday(probedAt, now),
-    today_unavailable: hasToken && !usable && isShanghaiToday(probedAt, now),
+    today_revoked: revoked && isShanghaiToday(issueAt || probedAt, now),
+    today_invalid: invalid && isShanghaiToday(issueAt || probedAt, now),
+    today_unavailable: hasToken && !usable && isShanghaiToday(issueAt || probedAt, now),
     status,
     key,
     reason: reason || null,
@@ -995,7 +1043,8 @@ function shanghaiClock(iso) {
 }
 
 function accountLine(a) {
-  return `${a.id}${a.email ? ' ' + a.email : ''} ${a.status}`
+  const label = formatCompactAccountLabel(a)
+  return a?.status ? `${label} · ${a.status}` : label
 }
 
 function todayIssueAccounts(snap) {
@@ -1046,7 +1095,12 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
     details.push(`阈值 ${event.min_available}`)
   }
   if (event?.id) {
-    details.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
+    if (event.type === 'vm_down') {
+      details.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
+    } else {
+      const label = formatCompactAccountLabel(event)
+      details.push([label, event.status || ''].filter(Boolean).join(' · '))
+    }
   }
   if (event?.type === 'account_quota_5h' || event?.type === 'account_quota_7d') {
     const modeLabel = event.quota_mode === 'safety' ? '安全线限制' : '硬上限 / 上游拒绝'
@@ -1115,18 +1169,60 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
       details.push(`涉及密钥指纹 ${event.key_fingerprints.join('、')}`)
     }
   }
-  if (event?.ids?.length) {
+  if (Array.isArray(event?.accounts) && event.accounts.length) {
+    details.push(`涉及 ${event.count || event.accounts.length} 个`)
+    for (const acc of event.accounts.slice(0, 5)) {
+      details.push(`· ${accountLine(acc)}`)
+    }
+    if (event.accounts.length > 5) {
+      details.push(`· 另有 ${event.accounts.length - 5} 个`)
+    }
+  } else if (event?.ids?.length) {
     details.push(`新增 ${event.count || event.ids.length} 个`)
   }
   lines.push(...details)
-  const todayIssues = todayIssueAccounts(snap)
-  const preview = todayIssues.slice(0, 5)
+  const eventType = event?.type || ''
+  const isOverviewEvent = !eventType || eventType === 'digest' || eventType === 'test'
+  const poolRows = (() => {
+    if (!isOverviewEvent) return []
+    if (Array.isArray(snap?.pools_summary) && snap.pools_summary.length) return snap.pools_summary
+    if (!Array.isArray(snap?.pools) || !snap.pools.length) return []
+    const byId = new Map((snap.accounts || []).map((a) => [a.id, a]))
+    return snap.pools
+      .map((pool) => {
+        const ids = Array.isArray(pool.all_members) ? pool.all_members.map((m) => m.id) : pool.member_ids || []
+        const matched = ids.map((id) => byId.get(id)).filter(Boolean)
+        return matched.length
+          ? { name: pool.name || pool.slug || pool.id, count: matched.length, accounts: matched }
+          : null
+      })
+      .filter(Boolean)
+  })()
+  if (poolRows.length) {
+    lines.push('')
+    lines.push('调度池概览')
+    for (const pool of poolRows.slice(0, 8)) {
+      const overview = summarizePoolOverviewText(pool)
+      if (overview) lines.push(`· ${pool.name}: ${overview}`)
+    }
+  }
+  const showTodayIssues =
+    !event?.id &&
+    !(Array.isArray(event?.accounts) && event.accounts.length) &&
+    (isOverviewEvent ||
+      eventType === 'pool_empty' ||
+      eventType === 'pool_low' ||
+      eventType === 'pool_recovered' ||
+      eventType === 'revoked' ||
+      eventType === 'invalid')
+  const todayIssues = showTodayIssues ? todayIssueAccounts(snap) : []
+  const preview = todayIssues.slice(0, 3)
   const issues = preview.map((row) => `· ${accountLine(row)}`)
   if (issues.length) {
     lines.push('')
-    lines.push('今日不可用 / 失效')
+    lines.push('今日新增异常')
     const more = todayIssues.length - preview.length
-    if (more > 0) issues.push(`· 另有 ${more} 个`)
+    if (more > 0) issues.push(`· 另有 ${more} 个，详见通知看板`)
     lines.push(...issues)
   }
   const time = snap?.at ? shanghaiClock(snap.at) : ''
@@ -1818,14 +1914,23 @@ export function createSchedulerPoolSnapshot(repoFactory, { log = console.warn } 
       return repo
         .list()
         .filter((pool) => pool.enabled !== false)
-        .map((pool) => ({
-          id: pool.id,
-          name: pool.name,
-          slug: pool.slug,
-          member_ids: (pool.members || [])
-            .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
-            .map((m) => m.node_id),
-        }))
+        .map((pool) => {
+          const enabledMembers = (pool.members || []).filter((m) => m.enabled !== false)
+          const item = {
+            id: pool.id,
+            name: pool.name,
+            slug: pool.slug,
+            member_ids: enabledMembers
+              .filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm')
+              .map((m) => m.node_id),
+          }
+          Object.defineProperty(item, 'all_members', {
+            value: enabledMembers.map((m) => ({ id: m.node_id, node_type: m.node_type })),
+            enumerable: false,
+            configurable: true,
+          })
+          return item
+        })
     } catch (err) {
       log?.('[notify] poolSnapshot failed:', err?.message || err)
       return []
@@ -1842,9 +1947,20 @@ export function createNotifyMonitor(opts = {}) {
   let lastPruneAt = 0
   let inflight = null
   let timer = null
+  let confirmTimer = null
+  let startupHydrated = false
   const lastSent = new Map()
   const pendingVmDown = new Map()
+  const pendingCredentialConfirm = new Map()
+  const confirmedBadSent = new Map()
   const nowFn = opts.now || (() => Date.now())
+  const confirmWaitMs = opts.confirmWaitMs != null ? Math.max(0, Number(opts.confirmWaitMs)) : 30_000
+  const confirmPollMs =
+    opts.confirmPollMs != null
+      ? Math.max(10, Number(opts.confirmPollMs))
+      : confirmWaitMs > 0
+        ? Math.max(1000, Math.min(10_000, Math.floor(confirmWaitMs / 3)))
+        : 0
   const auditRepo = opts.auditRepo || null
   const noiseEngine = createNoiseEngine({ repo: auditRepo })
 
@@ -2093,11 +2209,172 @@ export function createNotifyMonitor(opts = {}) {
     return now - prev >= wait * 1000
   }
 
+  const clearConfirmTimer = () => {
+    if (confirmTimer) {
+      clearTimeout(confirmTimer)
+      confirmTimer = null
+    }
+  }
+
+  const scheduleConfirmRecheck = () => {
+    clearConfirmTimer()
+    if (!pendingCredentialConfirm.size) return
+    if (timer == null && opts.scheduleConfirm !== true) return
+    const now = nowFn()
+    let minDelay = confirmPollMs || confirmWaitMs
+    for (const entry of pendingCredentialConfirm.values()) {
+      const remain = Math.max(25, entry.first_seen_at + confirmWaitMs - now + 25)
+      if (remain < minDelay) minDelay = remain
+    }
+    confirmTimer = setTimeout(
+      () => {
+        confirmTimer = null
+        runOnce({ send: true }).catch(() => {})
+      },
+      Math.max(15, minDelay),
+    )
+    if (typeof confirmTimer.unref === 'function') confirmTimer.unref()
+  }
+
+  const reconcileCredentialConfirmations = async ({ prev, next, started }) => {
+    if (confirmWaitMs <= 0 || !next) return []
+    const ev = config.events || DEFAULT_NOTIFY.events
+    const before = accountMap(prev)
+    const after = accountMap(next)
+
+    for (const row of after.values()) {
+      const revokedKey = `revoked:${row.id}`
+      const invalidKey = `invalid:${row.id}`
+      const downKey = `account_down:${row.id}`
+      if (row.usable && !row.revoked && !row.invalid) {
+        pendingCredentialConfirm.delete(revokedKey)
+        pendingCredentialConfirm.delete(invalidKey)
+        pendingCredentialConfirm.delete(downKey)
+        confirmedBadSent.delete(revokedKey)
+        confirmedBadSent.delete(invalidKey)
+        confirmedBadSent.delete(downKey)
+        continue
+      }
+      if (!row.has_token) {
+        pendingCredentialConfirm.delete(revokedKey)
+        pendingCredentialConfirm.delete(invalidKey)
+        pendingCredentialConfirm.delete(downKey)
+        continue
+      }
+
+      const kinds = []
+      if (ev.revoked && row.revoked) kinds.push('revoked')
+      else pendingCredentialConfirm.delete(revokedKey)
+      if (ev.invalid && row.invalid) kinds.push('invalid')
+      else pendingCredentialConfirm.delete(invalidKey)
+      if (ev.account_down && !row.usable) kinds.push('account_down')
+      else pendingCredentialConfirm.delete(downKey)
+
+      const old = before.get(row.id)
+      for (const kind of kinds) {
+        const k = `${kind}:${row.id}`
+        if (confirmedBadSent.has(k)) continue
+        const entry = pendingCredentialConfirm.get(k)
+        if (entry) {
+          if (started > entry.last_checked_at || entry.checks < 2) {
+            entry.checks += 1
+            entry.last_checked_at = started
+          }
+          entry.account = { ...row, issue_at: row.issue_at || entry.issue_at }
+          continue
+        }
+        const newlyEntered =
+          prev && (kind === 'revoked' ? !old?.revoked : kind === 'invalid' ? !old?.invalid : !old || old.usable)
+        if (!newlyEntered) continue
+        pendingCredentialConfirm.set(k, {
+          id: row.id,
+          kind,
+          first_seen_at: started,
+          last_checked_at: started,
+          checks: 1,
+          issue_at: row.issue_at || new Date(started).toISOString(),
+          account: { ...row, issue_at: row.issue_at || new Date(started).toISOString() },
+        })
+      }
+    }
+
+    const readyByKind = { revoked: [], invalid: [], account_down: [] }
+    for (const [k, entry] of [...pendingCredentialConfirm.entries()]) {
+      const current = after.get(entry.id)
+      if (!current || current.usable || !current.has_token) {
+        pendingCredentialConfirm.delete(k)
+        continue
+      }
+      const elapsed = started - entry.first_seen_at
+      if (elapsed < confirmWaitMs) continue
+      if (typeof opts.confirmCredential === 'function') {
+        try {
+          const checkRes = await opts.confirmCredential(entry.account)
+          entry.checks += 1
+          if (
+            checkRes === false ||
+            checkRes?.recovered === true ||
+            checkRes?.usable === true ||
+            checkRes?.confirmed === false
+          ) {
+            pendingCredentialConfirm.delete(k)
+            continue
+          }
+        } catch {}
+      }
+      if (entry.checks < 2) continue
+      pendingCredentialConfirm.delete(k)
+      confirmedBadSent.set(k, started)
+      readyByKind[entry.kind].push(entry.account)
+    }
+
+    const out = []
+    if (readyByKind.revoked.length) {
+      out.push({
+        type: 'revoked',
+        title: EVENT_TITLES.revoked,
+        count: readyByKind.revoked.length,
+        ids: readyByKind.revoked.map((a) => a.id),
+        accounts: readyByKind.revoked,
+      })
+    }
+    if (readyByKind.invalid.length) {
+      out.push({
+        type: 'invalid',
+        title: EVENT_TITLES.invalid,
+        count: readyByKind.invalid.length,
+        ids: readyByKind.invalid.map((a) => a.id),
+        accounts: readyByKind.invalid,
+      })
+    }
+    for (const acc of readyByKind.account_down) {
+      out.push({
+        type: 'account_down',
+        title: EVENT_TITLES.account_down,
+        id: acc.id,
+        email: acc.email || null,
+        platform: acc.platform,
+        plan: acc.plan,
+        status: acc.status,
+        issue_at: acc.issue_at,
+      })
+    }
+    return out
+  }
+
   const runOnce = async ({ send = true, force = false, digest = false } = {}) => {
     if (inflight) return inflight
     inflight = (async () => {
       const started = nowFn()
       lastRunAt = started
+      if (!startupHydrated && auditRepo?.getIncidentState) {
+        startupHydrated = true
+        try {
+          const prevDigest = auditRepo.getIncidentState('legacy:digest')
+          const ms = prevDigest?.last_sent_at ? Date.parse(prevDigest.last_sent_at) : 0
+          if (Number.isFinite(ms) && ms > 0) lastSent.set('digest', ms)
+        } catch {}
+      }
       if (auditRepo && started - lastPruneAt >= 86_400_000) {
         lastPruneAt = started
         try {
@@ -2130,12 +2407,24 @@ export function createNotifyMonitor(opts = {}) {
         } catch {}
       }
       snapshot = next
-      const events = detectPoolNotifyEvents(prev, next, config)
-      const hasAnomalies = events.length > 0
+      const rawEvents = detectPoolNotifyEvents(prev, next, config)
+      const confirmedCredEvents = await reconcileCredentialConfirmations({ prev, next, started })
+      const events =
+        confirmWaitMs > 0
+          ? [
+              ...rawEvents.filter((e) => e.type !== 'revoked' && e.type !== 'invalid' && e.type !== 'account_down'),
+              ...confirmedCredEvents,
+            ]
+          : rawEvents
+      if (pendingCredentialConfirm.size > 0) scheduleConfirmRecheck()
+      else clearConfirmTimer()
+
+      const operationalActive = Boolean(next?.platforms || next?.servers || next?.anthropic_400_recent)
+      const hasAnomalies = events.length > 0 || pendingCredentialConfirm.size > 0
       const wantScheduledDigest = config.events.digest && (!prev || allowed('digest', started))
       if (digest) {
         events.push({ type: 'digest', title: EVENT_TITLES.digest })
-      } else if (wantScheduledDigest) {
+      } else if (wantScheduledDigest && allowed('digest', started)) {
         if (config.anti_noise?.skip_healthy_digest && !hasAnomalies) {
           if (auditRepo) {
             noiseEngine.recordHealthySkip({
@@ -2159,8 +2448,28 @@ export function createNotifyMonitor(opts = {}) {
       for (const event of events) {
         if (event.type === 'vm_down') pendingVmDown.set(event.id, { event, channels: null })
       }
+      const moveCredToNoise = operationalActive
       const deliveries = [
-        ...events.filter((event) => event.type !== 'vm_down'),
+        ...events.filter((event) => {
+          if (event.type === 'vm_down') return false
+          // Avoid double alerting when operational noiseEngine already owns platform pool alerts.
+          if (event.type === 'pool_recovered' && !lastSent.has('pool_empty') && !lastSent.has('pool_low')) {
+            return false
+          }
+          if (
+            operationalActive &&
+            (event.type === 'pool_empty' || event.type === 'pool_low' || event.type === 'pool_recovered')
+          ) {
+            return false
+          }
+          if (
+            moveCredToNoise &&
+            (event.type === 'revoked' || event.type === 'invalid' || event.type === 'account_down')
+          ) {
+            return false
+          }
+          return true
+        }),
         ...[...pendingVmDown.values()].map((row) => row.event),
       ]
       lastEvents = events
@@ -2183,7 +2492,7 @@ export function createNotifyMonitor(opts = {}) {
                   : event.type === 'digest'
                     ? 'info'
                     : 'p1',
-              platform: 'all',
+              platform: event.platform || 'all',
               fingerprint: event.id
                 ? `${event.type}:${event.id}`
                 : event.pool_id
@@ -2194,6 +2503,24 @@ export function createNotifyMonitor(opts = {}) {
             deliveryOptions,
           )
           lastSent.set(cooldownKeyFor(event), started)
+          if (event.type === 'digest' && out.ok && auditRepo?.upsertIncidentState) {
+            const nowIso = new Date(started).toISOString()
+            try {
+              auditRepo.upsertIncidentState({
+                fingerprint: 'legacy:digest',
+                event_type: 'digest',
+                severity: 'info',
+                platform: 'all',
+                state: 'meta',
+                first_seen_at: nowIso,
+                last_seen_at: nowIso,
+                last_sent_at: nowIso,
+                sent_count: 1,
+                resolved_at: null,
+                meta: { supports_recovery: false },
+              })
+            } catch {}
+          }
           if (!out.ok) {
             deliveryError = out.error || 'notify_delivery_failed'
             if (event.type === 'vm_down' && out.failedChannels.length) {
@@ -2206,9 +2533,72 @@ export function createNotifyMonitor(opts = {}) {
           dispatched.push({ type: event.type, ok: out.ok, result: out.result, ...(out.ok ? {} : { error: out.error }) })
         }
 
-        // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK)
-        if (next?.platforms || next?.servers || next?.anthropic_400_recent) {
-          const opSignals = detectOperationalSignals(next, config, started)
+        // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK, confirmed credentials)
+        if (operationalActive) {
+          // An item that expired days ago and was never alerted is not announced when this check first
+          // sees it (an upgrade would otherwise dump every long-dead key and account in one card). One
+          // already being tracked stays in the list so renewing it still sends the recovery.
+          const opSignals = detectOperationalSignals(next, config, started).filter((signal) => {
+            if (!signal.stale_expired) return true
+            const state = noiseEngine.getState(signal.fingerprint)?.state
+            return state === 'firing' || state === 'pending_debounce'
+          })
+          if (moveCredToNoise) {
+            for (const ev of events) {
+              if (ev.type !== 'revoked' && ev.type !== 'invalid' && ev.type !== 'account_down') continue
+              const accountsList = Array.isArray(ev.accounts)
+                ? ev.accounts
+                : [
+                    {
+                      id: ev.id,
+                      email: ev.email || null,
+                      platform: ev.platform,
+                      plan: ev.plan,
+                      status: ev.status || '不可用',
+                      revoked: ev.type === 'revoked',
+                      invalid: ev.type === 'invalid',
+                      issue_at: ev.issue_at,
+                    },
+                  ]
+              const byPlatform = new Map()
+              for (const acc of accountsList) {
+                const p = normalizeProviderKey(acc.platform)
+                if (!byPlatform.has(p)) byPlatform.set(p, [])
+                byPlatform.get(p).push(acc)
+              }
+              for (const [p, accs] of byPlatform.entries()) {
+                const label = formatPlatformDisplayLabel(p)
+                const kindLabel = ev.type === 'revoked' ? '凭证吊销' : ev.type === 'invalid' ? '凭证失效' : '账号不可用'
+                const idKey = accs
+                  .map((a) => String(a.id || ''))
+                  .filter(Boolean)
+                  .sort()
+                  .join(',')
+                opSignals.push({
+                  fingerprint: `cred_unavail:${ev.type}:${p}:${idKey || started}`,
+                  event_type: ev.type,
+                  severity: 'p1',
+                  platform: p,
+                  title: `${label} ${kindLabel}（30s 复核确认）`,
+                  value: accs.length,
+                  debounce_sec: 0,
+                  cooldown_sec: Math.max(300, Number(config.cooldown_sec || 1800)),
+                  repeat_on_cooldown: false,
+                  supports_recovery: false,
+                  issue_accounts: accs.map((a) => ({
+                    platform: a.platform || p,
+                    plan: a.plan,
+                    email: a.email || null,
+                    status: a.status || (ev.type === 'revoked' ? '已吊销' : '已失效'),
+                    revoked: ev.type === 'revoked',
+                    invalid: ev.type === 'invalid',
+                    issue_at: a.issue_at,
+                  })),
+                  details: [`经 30s 窗口持续复核确认，共 ${accs.length} 个账号100%不可用`],
+                })
+              }
+            }
+          }
           const { sendBatches, recoveries } = noiseEngine.evaluate(opSignals, { cfg: config, now: started })
           for (const batch of sendBatches) {
             const msg = renderIncidentMessage(batch.events, next, config, { baseUrl: opts.baseUrl })
@@ -2256,6 +2646,7 @@ export function createNotifyMonitor(opts = {}) {
   }
 
   const stop = () => {
+    clearConfirmTimer()
     if (timer) {
       clearInterval(timer)
       timer = null

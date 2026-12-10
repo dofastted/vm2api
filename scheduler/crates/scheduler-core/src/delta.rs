@@ -9,8 +9,8 @@
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    DrainResponse, NodePenaltyDto, PenaltyDeleteKeyDto, StickyBindingDto, StickyDeleteKeyDto,
-    StickyResetWatermarkDto,
+    DailySessionCreationDto, DrainResponse, NodePenaltyDto, PenaltyDeleteKeyDto, StickyBindingDto,
+    StickyDeleteKeyDto, StickyResetWatermarkDto,
 };
 use std::collections::HashMap;
 
@@ -32,11 +32,20 @@ struct Versioned<T> {
     op: T,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct DailyCreationKey {
+    platform: CompactString,
+    account_key: CompactString,
+    day_key: CompactString,
+    session_id: CompactString,
+}
+
 #[derive(Clone, Debug)]
 enum BatchMarker {
     Sticky(StickyDeleteKeyDto, u64),
     Penalty(PenaltyDeleteKeyDto, u64),
     ResetWatermark(CompactString, u64),
+    DailySessionCreation(DailyCreationKey, u64),
 }
 
 #[derive(Default)]
@@ -46,6 +55,7 @@ struct DeltaState {
     sticky: HashMap<StickyDeleteKeyDto, Versioned<StickyDeltaOp>>,
     penalties: HashMap<PenaltyDeleteKeyDto, Versioned<PenaltyDeltaOp>>,
     reset_watermarks: HashMap<CompactString, Versioned<StickyResetWatermarkDto>>,
+    daily_session_creations: HashMap<DailyCreationKey, Versioned<DailySessionCreationDto>>,
     inflight_batches: HashMap<u64, Vec<BatchMarker>>,
 }
 
@@ -61,7 +71,10 @@ impl DirtyDeltaRing {
 
     pub fn pending_count(&self) -> usize {
         let g = self.inner.lock();
-        g.sticky.len() + g.penalties.len() + g.reset_watermarks.len()
+        g.sticky.len()
+            + g.penalties.len()
+            + g.reset_watermarks.len()
+            + g.daily_session_creations.len()
     }
 
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
@@ -142,6 +155,20 @@ impl DirtyDeltaRing {
             .or_insert(Versioned { rev, op: dto });
     }
 
+    pub fn record_daily_session_creation(&self, dto: DailySessionCreationDto) {
+        let key = DailyCreationKey {
+            platform: dto.platform.clone(),
+            account_key: dto.account_key.clone(),
+            day_key: dto.day_key.clone(),
+            session_id: dto.session_id.clone(),
+        };
+        let mut g = self.inner.lock();
+        g.next_rev += 1;
+        let rev = g.next_rev;
+        g.daily_session_creations
+            .insert(key, Versioned { rev, op: dto });
+    }
+
     /// Acknowledge an optional previous `ack_batch_id` and optionally drain up to `max_items`.
     pub fn drain(
         &self,
@@ -170,6 +197,14 @@ impl DirtyDeltaRing {
                                 g.reset_watermarks.remove(&k);
                             }
                         }
+                        BatchMarker::DailySessionCreation(k, rev) => {
+                            if g.daily_session_creations
+                                .get(&k)
+                                .is_some_and(|v| v.rev == rev)
+                            {
+                                g.daily_session_creations.remove(&k);
+                            }
+                        }
                     }
                 }
             }
@@ -184,7 +219,11 @@ impl DirtyDeltaRing {
                 penalty_upserts: Vec::new(),
                 penalty_deletes: Vec::new(),
                 sticky_reset_watermarks: Vec::new(),
-                remaining: g.sticky.len() + g.penalties.len() + g.reset_watermarks.len(),
+                daily_session_creations: Vec::new(),
+                remaining: g.sticky.len()
+                    + g.penalties.len()
+                    + g.reset_watermarks.len()
+                    + g.daily_session_creations.len(),
             };
         }
 
@@ -193,6 +232,7 @@ impl DirtyDeltaRing {
         let mut penalty_upserts = Vec::new();
         let mut penalty_deletes = Vec::new();
         let mut sticky_reset_watermarks = Vec::new();
+        let mut daily_session_creations = Vec::new();
         let mut markers = Vec::new();
         let mut taken = 0usize;
 
@@ -229,6 +269,15 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
+        for (k, v) in &g.daily_session_creations {
+            if taken >= max_items {
+                break;
+            }
+            daily_session_creations.push(v.op.clone());
+            markers.push(BatchMarker::DailySessionCreation(k.clone(), v.rev));
+            taken += 1;
+        }
+
         let batch_id = if markers.is_empty() {
             None
         } else {
@@ -244,7 +293,10 @@ impl DirtyDeltaRing {
             Some(bid)
         };
 
-        let total_pending = g.sticky.len() + g.penalties.len() + g.reset_watermarks.len();
+        let total_pending = g.sticky.len()
+            + g.penalties.len()
+            + g.reset_watermarks.len()
+            + g.daily_session_creations.len();
         DrainResponse {
             ok: true,
             batch_id,
@@ -253,6 +305,7 @@ impl DirtyDeltaRing {
             penalty_upserts,
             penalty_deletes,
             sticky_reset_watermarks,
+            daily_session_creations,
             remaining: total_pending.saturating_sub(taken),
         }
     }

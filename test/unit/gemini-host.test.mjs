@@ -339,6 +339,52 @@ test('Gemini inventory hides evidence after same-ID endpoint or credential edits
   assert.deepEqual((await read()).last_inference, evidence)
 })
 
+test('cached Gemini inventory keeps disabled proxies visible and hides evidence after credential rotation', async () => {
+  const proxy = { ...bound }
+  let current = proxyUrl
+  let listed = 0
+  const evidence = {
+    state: 'completed',
+    model,
+    started_at: '2030-01-01T00:00:00+00:00',
+    finished_at: '2030-01-01T00:00:01+00:00',
+    error_code: null,
+  }
+  const run = setup(
+    () => {
+      listed++
+      return {
+        environments: [
+          {
+            ...record,
+            auth_state: 'authorized',
+            last_inference: evidence,
+            last_inference_proxy_sha256: createHash('sha256').update(proxyUrl).digest('hex'),
+          },
+        ],
+      }
+    },
+    proxy,
+    () => current,
+    { inventorySwrMs: 10_000, now: () => 1_000 },
+  )
+  const check = async (ready, expectedEvidence) => {
+    const { body } = await run('GET', root)
+    assert.equal(body.data.available, true)
+    assert.equal(body.data.environments[0].proxy_ready, ready)
+    assert.deepEqual(body.data.environments[0].last_inference, expectedEvidence)
+    assert.doesNotMatch(JSON.stringify(body), /fixture:private|fixture:rotated|last_inference_proxy_sha256/)
+    assert.equal(listed, 1, 'reads within one cache window must never fetch the host again')
+  }
+  await check(true, evidence)
+  proxy.enabled = false
+  await check(false, null)
+  proxy.enabled = true
+  await check(true, evidence)
+  current = proxyUrl.replace('private', 'rotated')
+  await check(true, null)
+})
+
 test('Gemini host inference evidence follows admitted runs and their bindings', { timeout: 15_000 }, () => {
   execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-host-evidence.py', import.meta.url))], {
     stdio: 'pipe',

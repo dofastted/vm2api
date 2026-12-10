@@ -10,6 +10,7 @@ import {
 import {
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
+  cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
   geminiWafConfigFromRouting,
   normalizeGeminiWafConfig,
@@ -29,13 +30,18 @@ export function systemPromptSaveToast(
     const label =
       cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
     const inboundMode = cragGeminiInboundModeFromCompat(compat)
+    const placement = cragGeminiSystemPlacementFromCompat(compat)
     const inboundSuffix =
       inboundMode === 'strict_pure'
         ? ' · 严格纯净模式'
         : inboundMode === 'keyword_replace'
           ? ' · 关键字过滤'
           : ''
-    return `已保存 · Google · ${label}${inboundSuffix}`
+    const placementSuffix =
+      inboundMode !== 'strict_pure' && placement === 'contents'
+        ? ' · 首条用户消息内嵌'
+        : ''
+    return `已保存 · Google · ${label}${inboundSuffix}${placementSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
@@ -68,6 +74,12 @@ export function compatibilityPatch(
     )
   ) {
     full.craggemini_inbound_system_mode = cragGeminiInboundModeFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(draft, 'craggemini_system_placement')
+  ) {
+    full.craggemini_system_placement =
+      cragGeminiSystemPlacementFromCompat(draft)
   }
   if (
     Object.prototype.hasOwnProperty.call(

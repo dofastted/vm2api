@@ -6,6 +6,8 @@ import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
+import fs from 'node:fs'
+import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import ssh2 from 'ssh2'
 import { createAuthHandler } from '../../src/lib/cluster/ssh-auth.mjs'
@@ -15,12 +17,21 @@ import {
   ClusterError,
   connectSsh,
   hostKeyDigest,
+  KEEPALIVE_COUNT_MAX,
   SshLink,
 } from '../../src/lib/cluster/ssh-link.mjs'
-import { buildCreateSpec, demuxDockerLog, normalizeImageRef } from '../../src/lib/cluster/docker-remote.mjs'
+import {
+  buildCreateSpec,
+  demuxDockerLog,
+  inspectExec,
+  normalizeImageRef,
+  openExecTty,
+} from '../../src/lib/cluster/docker-remote.mjs'
 import { ClusterManager, parseNodeInput } from '../../src/lib/cluster/cluster-manager.mjs'
 import { ClusterNodesRepo } from '../../src/lib/db/repos/cluster-nodes-repo.mjs'
 import { createClusterRoutes } from '../../src/lib/cluster/cluster-routes.mjs'
+import { tarBuffer } from '../../src/lib/cluster/tar.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const { Server, utils } = ssh2
 
@@ -351,6 +362,9 @@ test('ClusterNodesRepo caches directLinks in memory, isolates clones, and invali
       host_key_sha256 TEXT NOT NULL DEFAULT '',
       jump_node_id TEXT,
       platform TEXT,
+      created_by_user_id TEXT,
+      created_by_username TEXT,
+      created_by_source TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -450,6 +464,9 @@ test('ClusterNodesRepo _loadDirectLinksCacheAsync does not backfill stale rows a
       host_key_sha256 TEXT NOT NULL DEFAULT '',
       jump_node_id TEXT,
       platform TEXT,
+      created_by_user_id TEXT,
+      created_by_username TEXT,
+      created_by_source TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -707,4 +724,434 @@ test('createClusterRoutes evicts containerTtyCache when containerLogs throws usi
   assert.deepEqual(responses.at(-1).body.data.lines, [{ stream: 'stdout', text: 'mux-line\n' }])
   assert.equal(jsonCalls, 2, 'evicted containerTtyCache must force fresh /json inspect')
   assert.equal(logsCalls, 4)
+})
+
+test('ClusterManager.listAsync and GET /nodes use single-query pgPool reads without sync DB calls and preserve #3188 cache gen guard', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec(`
+    CREATE TABLE cluster_nodes (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      host TEXT NOT NULL,
+      port INTEGER NOT NULL DEFAULT 22,
+      username TEXT NOT NULL DEFAULT 'root',
+      auth_type TEXT NOT NULL DEFAULT 'password',
+      password TEXT,
+      private_key TEXT,
+      passphrase TEXT,
+      host_key_alg TEXT NOT NULL DEFAULT 'ssh-ed25519',
+      host_key_sha256 TEXT NOT NULL DEFAULT '',
+      jump_node_id TEXT,
+      platform TEXT,
+      created_by_user_id TEXT,
+      created_by_username TEXT,
+      created_by_source TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `)
+  const nodeRows = [
+    {
+      id: 'node-lin',
+      label: 'Linux',
+      host: '10.0.0.1',
+      port: 22,
+      username: 'root',
+      auth_type: 'password',
+      host_key_alg: 'ssh-ed25519',
+      host_key_sha256: 'SHA256:lin',
+      jump_node_id: null,
+      created_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+      platform: 'linux',
+    },
+    {
+      id: 'node-mac',
+      label: 'Mac',
+      host: '10.0.0.2',
+      port: 22,
+      username: 'kin',
+      auth_type: 'key',
+      host_key_alg: 'ssh-ed25519',
+      host_key_sha256: 'SHA256:mac',
+      jump_node_id: null,
+      created_at: '2026-12-01T00:00:01.000Z',
+      updated_at: '2026-12-01T00:00:01.000Z',
+      platform: 'darwin',
+    },
+  ]
+  let linkRows = [{ node_id: 'node-lin', address: '198.51.100.1', port: 2443, token: 'secret-old', cert_sha256: null }]
+  let releaseFirstDirectRead = null
+  let directSelectCalls = 0
+  let nodeSelectSqls = []
+  const fakePgPool = {
+    async query(sql, params = []) {
+      if (sql.includes('FROM cluster_nodes ORDER BY')) {
+        nodeSelectSqls.push(sql)
+        const withPlatform = sql.includes(', platform FROM')
+        return {
+          rows: nodeRows.map((r) => {
+            const copy = { ...r }
+            if (!withPlatform) delete copy.platform
+            return copy
+          }),
+        }
+      }
+      if (sql.includes('FROM cluster_node_direct_links')) {
+        directSelectCalls += 1
+        const snap = linkRows.map((r) => ({ ...r }))
+        if (directSelectCalls === 1) {
+          await new Promise((resolve) => {
+            releaseFirstDirectRead = resolve
+          })
+        }
+        return { rows: snap }
+      }
+      if (sql.startsWith('INSERT INTO cluster_node_direct_links')) {
+        linkRows = [{ node_id: params[0], address: params[1], port: params[2], token: params[3], cert_sha256: null }]
+        return { rowCount: 1, rows: [] }
+      }
+      throw new Error(`unexpected SQL: ${sql}`)
+    },
+  }
+
+  const repo = new ClusterNodesRepo(db, { pgPool: fakePgPool })
+  // Poison sync access after construction to prove hot GET paths never touch sync prepare/statements.
+  db.prepare = () => {
+    throw new Error('sync db.prepare must not run on PG async GET')
+  }
+  repo._list = {
+    all() {
+      throw new Error('sync repo._list.all must not run on PG async GET')
+    },
+  }
+
+  // Default listAsync() keeps PUBLIC_COLUMNS shape (no platform key).
+  const plainNodes = await repo.listAsync()
+  assert.equal(plainNodes.length, 2)
+  assert.equal(Object.hasOwn(plainNodes[0], 'platform'), false)
+
+  const manager = new ClusterManager({ repo, dataDir: os.tmpdir() })
+  const responses = []
+  const routes = createClusterRoutes({
+    manager,
+    json: (_res, status, body) => {
+      responses.push({ status, body })
+      return true
+    },
+    readBody: async () => ({}),
+    ok: (data) => ({ ok: true, data }),
+    cacheTtlMs: 3_000,
+  })
+
+  // Concurrent direct-link mutation while GET /nodes directLinksAsync is in flight (#3188 gen guard).
+  const firstGet = routes.handle({ method: 'GET' }, {}, new URL('http://localhost/api/panel/cluster/nodes'))
+  await Promise.resolve()
+  await repo.setDirectLinkAsync('node-lin', { address: '198.51.100.2', port: 3443, token: 'secret-new' })
+  releaseFirstDirectRead()
+  await firstGet
+
+  const firstItems = responses.at(-1).body.data.items
+  assert.equal(firstItems.length, 2)
+  assert.equal(firstItems[0].platform, 'linux')
+  assert.equal(firstItems[1].platform, 'darwin')
+  assert.equal(firstItems[0].direct_link.port, 2443)
+  assert.equal(Object.hasOwn(firstItems[0].direct_link, 'token'), false, 'gate token must never leave GET /nodes')
+
+  // Bypass route SWR: _directLinksCache must NOT have cached the stale 2443 row.
+  await routes.handle({ method: 'GET' }, {}, new URL('http://localhost/api/panel/cluster/nodes?refresh=1'))
+  const freshItems = responses.at(-1).body.data.items
+  assert.equal(freshItems[0].direct_link.address, '198.51.100.2')
+  assert.equal(freshItems[0].direct_link.port, 3443)
+  assert.equal(directSelectCalls, 2)
+
+  // Next ?refresh=1 reuses the freshly populated _directLinksCache (still 2 direct-link queries).
+  await routes.handle({ method: 'GET' }, {}, new URL('http://localhost/api/panel/cluster/nodes?refresh=1'))
+  assert.equal(directSelectCalls, 2)
+  assert.ok(nodeSelectSqls.some((s) => s.includes(', platform FROM cluster_nodes')))
+})
+
+test('ClusterManager.localStatus uses repo.listAsync via _natObserverAsync and coalesces concurrent callers', async () => {
+  let listAsyncCalls = 0
+  let releaseList
+  const repo = {
+    list() {
+      throw new Error('sync repo.list must not run during async localStatus')
+    },
+    async listAsync() {
+      listAsyncCalls += 1
+      await new Promise((resolve) => {
+        releaseList = resolve
+      })
+      return [
+        { id: 'jumped', label: 'Jumped', jump_node_id: 'direct' },
+        { id: 'direct', label: 'Direct', jump_node_id: null },
+      ]
+    },
+  }
+  const manager = new ClusterManager({ repo, dataDir: os.tmpdir(), listen: { host: '127.0.0.1', port: 8787 } })
+  const observedExecs = []
+  const fakeClient = {
+    exec(cmd, cb) {
+      observedExecs.push(cmd)
+      const stream = new EventEmitter()
+      stream.stderr = new EventEmitter()
+      cb(null, stream)
+      setImmediate(() => {
+        stream.emit('data', Buffer.from('203.0.113.55 54321 22'))
+        stream.emit('exit', 0)
+        stream.emit('close')
+      })
+    },
+  }
+  manager.links.set('jumped', { state: 'ready', client: { exec: () => assert.fail('jumped node cannot observe NAT') } })
+  manager.links.set('direct', { state: 'ready', client: fakeClient })
+
+  const routes = createClusterRoutes({
+    manager,
+    json: (res, status, body) => {
+      res.status = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    ok: (data) => ({ ok: true, data }),
+  })
+  const r1 = {}
+  const r2 = {}
+  const localUrl = new URL('http://localhost/api/panel/cluster/local')
+  const p1 = routes.handle({ method: 'GET' }, r1, localUrl)
+  const p2 = routes.handle({ method: 'GET' }, r2, localUrl)
+  await Promise.resolve()
+  releaseList()
+  await Promise.all([p1, p2])
+
+  assert.equal(listAsyncCalls, 1, 'concurrent GET /local must share one in-flight _natObserverAsync/localStatus')
+  assert.equal(r1.status, 200)
+  assert.equal(r2.status, 200)
+  assert.equal(r1.body.data.nat.public_ip, '203.0.113.55')
+  assert.deepEqual(r1.body.data.nat.observed_via, { id: 'direct', label: 'Direct' })
+  assert.equal(observedExecs.length, 1)
+})
+
+test('PG18 GET /api/panel/cluster/nodes and /local execute 0 Atomics.wait and 0 db.prepare and match sync parity', {
+  skip: !getTestPgUrl(),
+}, async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'kin_cluster_p5' })
+  t.after(() => pg.close())
+  const repo = new ClusterNodesRepo(pg.db)
+  repo.insert({
+    id: 'node-pg-lin',
+    label: 'PG Linux',
+    host: '10.10.0.1',
+    port: 22,
+    username: 'root',
+    auth_type: 'password',
+    password: 'secret-password',
+    host_key_alg: 'ssh-ed25519',
+    host_key_sha256: 'SHA256:pglin',
+  })
+  repo.insert({
+    id: 'node-pg-mac',
+    label: 'PG Mac',
+    host: '10.10.0.2',
+    port: 22,
+    username: 'kin',
+    auth_type: 'password',
+    password: 'secret-password-2',
+    host_key_alg: 'ssh-ed25519',
+    host_key_sha256: 'SHA256:pgmac',
+  })
+  repo.setPlatform('node-pg-mac', 'darwin')
+  repo.setDirectLink('node-pg-lin', { address: '198.51.100.10', port: 2443, token: 't'.repeat(64) })
+  const expectedSync = new ClusterManager({ repo, dataDir: os.tmpdir() }).list()
+
+  // Drop direct-links cache so cold GET /nodes must query cluster_node_direct_links asynchronously.
+  repo.invalidateDirectLinksCache()
+  const manager = new ClusterManager({ repo, dataDir: os.tmpdir(), listen: { host: '127.0.0.1', port: 8787 } })
+  const routes = createClusterRoutes({
+    manager,
+    json: (res, status, body) => {
+      res.status = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    ok: (data) => ({ ok: true, data }),
+    cacheTtlMs: 3_000,
+  })
+
+  let waitCalls = 0
+  let prepareCalls = 0
+  const origWait = Atomics.wait
+  const origPrepare = pg.db.prepare.bind(pg.db)
+  Atomics.wait = (...args) => {
+    waitCalls += 1
+    return origWait(...args)
+  }
+  pg.db.prepare = (...args) => {
+    prepareCalls += 1
+    return origPrepare(...args)
+  }
+  t.after(() => {
+    Atomics.wait = origWait
+    pg.db.prepare = origPrepare
+  })
+
+  const nodesRes = {}
+  await routes.handle({ method: 'GET' }, nodesRes, new URL('http://localhost/api/panel/cluster/nodes'))
+  assert.equal(nodesRes.status, 200)
+  assert.deepEqual(nodesRes.body.data.items, expectedSync)
+  assert.equal(nodesRes.body.data.items.find((n) => n.id === 'node-pg-mac').platform, 'darwin')
+  assert.deepEqual(nodesRes.body.data.items.find((n) => n.id === 'node-pg-lin').direct_link, {
+    address: '198.51.100.10',
+    port: 2443,
+    state: 'pending',
+    latency_ms: null,
+    error: null,
+    gate_error: null,
+    checked_at: null,
+  })
+
+  const refreshRes = {}
+  await routes.handle({ method: 'GET' }, refreshRes, new URL('http://localhost/api/panel/cluster/nodes?refresh=1'))
+  assert.equal(refreshRes.status, 200)
+  assert.deepEqual(refreshRes.body.data.items, expectedSync)
+
+  const localRes = {}
+  await routes.handle({ method: 'GET' }, localRes, new URL('http://localhost/api/panel/cluster/local'))
+  assert.equal(localRes.status, 200)
+  assert.equal(localRes.body.ok, true)
+
+  assert.equal(waitCalls, 0, 'PG18 GET /cluster/nodes and /local must execute 0 Atomics.wait')
+  assert.equal(prepareCalls, 0, 'PG18 GET /cluster/nodes and /local must execute 0 sync db.prepare')
+})
+
+test('inspectExec forwards timeoutMs, openExecTty marks hijacked stream long, and SSH keepalive allows 60s jitter', async (t) => {
+  assert.equal(KEEPALIVE_COUNT_MAX, 6)
+  const execId = 'e'.repeat(64)
+  const server = http.createServer((req, res) => {
+    if (req.url === `/exec/${execId}/json`) {
+      // Never respond so custom timeoutMs triggers promptly instead of waiting 10s.
+      return
+    }
+    if (req.url === '/containers/kin-01/exec') {
+      res.setHeader('content-type', 'application/json')
+      res.writeHead(201).end(JSON.stringify({ Id: execId }))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n')
+    socket.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(() => resolve()))
+  })
+  const { port } = server.address()
+  const callOpts = []
+  const connect = (opts) => {
+    callOpts.push(opts || null)
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1')
+      sock.once('connect', () => resolve(sock))
+      sock.once('error', reject)
+    })
+  }
+  const started = Date.now()
+  await assert.rejects(inspectExec(connect, execId, { timeoutMs: 80 }), (err) => err.code === 'docker_timeout')
+  assert.ok(Date.now() - started < 2_000, 'inspectExec must honor custom timeoutMs instead of waiting 10s')
+
+  callOpts.length = 0
+  const opened = await openExecTty(connect, 'kin-01', { cmd: ['/bin/sh'] })
+  opened.stream.destroy()
+  assert.deepEqual(callOpts, [null, { long: true }])
+})
+
+test('tarBuffer handles empty-string and UTF-8 string bodies, S_IFREG mode bits, and exact file sizes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tar-test-'))
+  try {
+    const filePath = path.join(tmpDir, 'sample.txt')
+    fs.writeFileSync(filePath, 'hello-ustar')
+    const st = fs.statSync(filePath)
+
+    const archive = await tarBuffer([
+      { name: 'empty.txt', body: '' },
+      { name: 'utf8.txt', body: '你好世界\n' },
+      { name: 'statmode.txt', src: filePath, mode: st.mode },
+    ])
+
+    assert.equal(archive.length, 512 + 1024 + 1024 + 1024)
+
+    const emptySizeOctal = archive.subarray(124, 135).toString('ascii')
+    assert.equal(Number.parseInt(emptySizeOctal, 8), 0)
+
+    const utf8Header = archive.subarray(512, 1024)
+    const utf8Size = Number.parseInt(utf8Header.subarray(124, 135).toString('ascii'), 8)
+    assert.equal(utf8Size, Buffer.byteLength('你好世界\n', 'utf8'))
+    assert.equal(archive.subarray(1024, 1024 + utf8Size).toString('utf8'), '你好世界\n')
+
+    const statHeader = archive.subarray(1536, 2048)
+    assert.equal(statHeader.subarray(108, 116).toString('ascii'), '0000000\0')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('PG18 keeps VPS creator metadata through edits and excludes it from ordinary node reads', {
+  skip: !getTestPgUrl(),
+}, async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'kin_vps_creator' })
+  t.after(close)
+  const repo = new ClusterNodesRepo(db, { pgPool })
+  const spec = {
+    label: 'QA',
+    port: 22,
+    username: 'ssh-user',
+    auth_type: 'password',
+    password: 'test-vps-password',
+    host_key_alg: 'ssh-ed25519',
+    host_key_sha256: 'SHA256:' + 'A'.repeat(43),
+  }
+  const creator = { source: 'session', user_id: 'panel-account-a', username: 'operator' }
+  const master = { source: 'master_key', user_id: null, username: null }
+  const now = '2026-12-08T00:00:00.000Z'
+  const old = repo.insert({ ...spec, id: 'node-old', host: 'old.example.test' }, now)
+  const manager = new ClusterManager({ repo, dataDir: os.tmpdir() })
+  t.mock.method(manager, '_attach', () => {})
+  const first = manager.add({ ...spec, host: 'first.example.test', created_by: master }, creator)
+  assert.deepEqual(first.created_by, creator)
+  // What was persisted (not just the returned view) is the verified creator, not the submitted one.
+  assert.deepEqual(repo.list({ includeCreatedBy: true }).find((node) => node.id === first.id).created_by, creator)
+  const second = await repo.insertAsync(
+    { ...spec, id: 'node-second', host: 'second.example.test', created_by: master },
+    now,
+  )
+  assert.equal(repo.updateLabel(first.id, 'Renamed', first.updated_at).label, 'Renamed')
+  const expected = { [old.id]: null, [first.id]: creator, [second.id]: master }
+
+  assert.deepEqual(
+    Object.fromEntries(repo.list({ includeCreatedBy: true }).map((node) => [node.id, node.created_by])),
+    expected,
+  )
+  const withCreators = await repo.listAsync({ includePlatform: true, includeCreatedBy: true })
+  assert.deepEqual(Object.fromEntries(withCreators.map((node) => [node.id, node.created_by])), expected)
+  assert.equal(withCreators.find((node) => node.id === first.id).label, 'Renamed')
+  assert.ok(withCreators.every((node) => !Object.hasOwn(node, 'password')))
+  assert.ok((await repo.listAsync()).every((node) => !Object.hasOwn(node, 'created_by')))
+  // The manager's synchronous list forwards the projection too (route fallback when listAsync is absent).
+  assert.deepEqual(
+    Object.fromEntries(manager.list({ includeCreatedBy: true }).map((node) => [node.id, node.created_by])),
+    expected,
+  )
+  assert.ok(manager.list().every((node) => !Object.hasOwn(node, 'created_by')))
+  assert.deepEqual(
+    Object.fromEntries((await manager.listAsync({ includeCreatedBy: true })).map((node) => [node.id, node.created_by])),
+    expected,
+  )
+  assert.equal(Object.hasOwn(repo.get(first.id), 'created_by'), false)
 })

@@ -28,6 +28,7 @@ import {
   backfillMissingOwnerUserIdsPgAsync,
   createEmptyLifecycleSummary,
   insertCredentialLifecycleEventsBatchPgAsync,
+  listActiveCredentialLifecyclesBySlotsPgAsync,
   listActiveCredentialLifecyclesPgAsync,
   listCredentialLifecyclesPgAsync,
   listSlotCredentialLifecyclesPgAsync,
@@ -448,11 +449,18 @@ function matchesLifecycleFilters(row, filters = {}, { ignoreStatus = false } = {
     if (!haystack.some((v) => v.includes(q))) return false
   }
   const rawTimeField = cleanStr(filters.timeField ?? filters.time_field)?.toLowerCase()
-  const timeVal = rawTimeField === 'ended_at' ? cleanStr(row.ended_at) : cleanStr(row.loaded_at)
   const since = cleanStr(filters.since)
-  if (since && (!timeVal || timeVal < since)) return false
   const until = cleanStr(filters.until)
-  if (until && (!timeVal || timeVal > until)) return false
+  if (rawTimeField === 'active') {
+    const loadedAt = cleanStr(row.loaded_at)
+    const endedAt = cleanStr(row.ended_at)
+    if (since && endedAt && endedAt < since) return false
+    if (until && (!loadedAt || loadedAt > until)) return false
+  } else {
+    const timeVal = rawTimeField === 'ended_at' ? cleanStr(row.ended_at) : cleanStr(row.loaded_at)
+    if (since && (!timeVal || timeVal < since)) return false
+    if (until && (!timeVal || timeVal > until)) return false
+  }
   return true
 }
 
@@ -580,7 +588,20 @@ export function createCredentialLifecycleTracker({
   const pendingEventIdemKeys = new Set()
 
   let flushInFlight = null
+  /** @type {Set<string>|null} terminal lifecycle_ids currently being flushed to DB */
+  let flushingEndedIds = null
+  /** Monotonic generation bumped on local termination/swap/migration-out and ended-flush completion. */
+  let lifecycleEndGen = 0
+  /** @type {Map<string, number>} canonical slot_id -> latest end/eviction generation */
+  const slotEndGen = new Map()
   let timer = null
+
+  function bumpSlotEndGen(slotId) {
+    const key = cleanStr(slotId)
+    if (!key) return
+    lifecycleEndGen += 1
+    slotEndGen.set(key, lifecycleEndGen)
+  }
   let stopped = false
   let ownerBackfilled = false
   /** Legacy single-slot listener preserved for `setEndedListener` compatibility. */
@@ -853,6 +874,7 @@ export function createCredentialLifecycleTracker({
       existing.updated_at = loadedIso
       markStructuralDirty(existing)
       activeBySlot.delete(canonical)
+      bumpSlotEndGen(canonical)
       swappedFrom = existing
     }
 
@@ -1061,6 +1083,7 @@ export function createCredentialLifecycleTracker({
     row.last_state = normalizedStatus
     row.updated_at = atIso
     activeBySlot.delete(canonical)
+    bumpSlotEndGen(canonical)
     markStructuralDirty(row)
 
     if (!suppressEvents) {
@@ -1158,6 +1181,7 @@ export function createCredentialLifecycleTracker({
         rememberPersistedBeforeMutate(prev)
         if (oldId !== newId) {
           activeBySlot.delete(oldId)
+          bumpSlotEndGen(oldId)
           prev.slot_id = newId
           activeBySlot.set(newId, prev)
         }
@@ -1595,11 +1619,26 @@ export function createCredentialLifecycleTracker({
       }
     }
 
+    const batchEndedIds = new Set()
+    const batchEndedSlots = new Set()
+    for (const row of batch.structural) {
+      if (row?.lifecycle_id && row.status !== 'active') {
+        batchEndedIds.add(row.lifecycle_id)
+        if (row.slot_id) batchEndedSlots.add(row.slot_id)
+      }
+      const prevSnap = batch.snapshots?.get(row?.lifecycle_id)
+      if (prevSnap?.slot_id && prevSnap.slot_id !== row?.slot_id) {
+        batchEndedSlots.add(prevSnap.slot_id)
+      }
+    }
+    flushingEndedIds = batchEndedIds.size ? batchEndedIds : null
     flushInFlight = run()
     try {
       return await flushInFlight
     } finally {
+      for (const slotId of batchEndedSlots) bumpSlotEndGen(slotId)
       flushInFlight = null
+      flushingEndedIds = null
     }
   }
 
@@ -1932,6 +1971,30 @@ export function createCredentialLifecycleTracker({
     return { items: combined.slice(0, limit), total, by_event_type: byEventType }
   }
 
+  function isUnflushedEndedLifecycle(lifecycleId) {
+    if (!lifecycleId) return false
+    const pending = pendingStructural.get(lifecycleId)
+    if (pending && pending.status !== 'active') return true
+    return Boolean(flushingEndedIds?.has(lifecycleId))
+  }
+
+  function snapshotUnflushedEndedIds() {
+    let ids = null
+    for (const [id, row] of pendingStructural) {
+      if (row && row.status !== 'active') {
+        if (!ids) ids = new Set()
+        ids.add(id)
+      }
+    }
+    if (flushingEndedIds) {
+      for (const id of flushingEndedIds) {
+        if (!ids) ids = new Set()
+        ids.add(id)
+      }
+    }
+    return ids
+  }
+
   function getSlotLifecycleSummary(slotId, nowMs = Date.now()) {
     const canonical = resolveCanonicalSlotId(slotId)
     if (!canonical) return null
@@ -1939,9 +2002,89 @@ export function createCredentialLifecycleTracker({
     if (active) return formatLifecycleSummary(active, nowMs)
     if (!resolvedPgPool) {
       const fromDb = repo.getActiveBySlot(canonical)
-      if (fromDb) return formatLifecycleSummary(fromDb, nowMs)
+      if (fromDb && !isUnflushedEndedLifecycle(fromDb.lifecycle_id)) return formatLifecycleSummary(fromDb, nowMs)
     }
     return null
+  }
+
+  /**
+   * Batch-prefetch active lifecycle summaries for a list of VM objects or slot IDs
+   * in 1 async PG18 query (`ANY($1::text[])`, `0 Atomics.wait`), respecting
+   * `canonicalSlotId` semantics and skipping unflushed ended lifecycles so local
+   * terminations are never resurrected before flush completes.
+   * @param {Array<string|object>} items
+   * @param {{ nowMs?: number, pgPool?: import('pg').Pool|null }} [opts]
+   * @returns {Promise<Map<string, object|null>>}
+   */
+  async function prefetchSlotLifecycleSummariesAsync(
+    items = [],
+    { nowMs = Date.now(), pgPool: overridePool = null } = {},
+  ) {
+    const result = new Map()
+    const missing = []
+    const seenKeys = new Set()
+    const missingCanonicals = new Set()
+
+    for (const item of items || []) {
+      const isObj = item && typeof item === 'object'
+      const rawKey = isObj
+        ? cleanStr(item.id ?? item.slot_id ?? item.slotId ?? item.raw_id ?? item.rawId)
+        : cleanStr(item)
+      if (!rawKey || seenKeys.has(rawKey)) continue
+      seenKeys.add(rawKey)
+      const provider = isObj ? normalizeSlotProvider(item) : null
+      const canonical = resolveCanonicalSlotId(rawKey, provider || null)
+      if (!canonical) {
+        result.set(rawKey, null)
+        continue
+      }
+      const active = activeBySlot.get(canonical)
+      if (active) {
+        result.set(rawKey, formatLifecycleSummary(active, nowMs))
+        continue
+      }
+      missing.push({ rawKey, canonical, startSlotGen: slotEndGen.get(canonical) ?? 0 })
+      missingCanonicals.add(canonical)
+    }
+
+    if (!missing.length) return result
+
+    const pool = overridePool && typeof overridePool.query === 'function' ? overridePool : resolvedPgPool
+    if (pool) {
+      const endedBeforeAwait = snapshotUnflushedEndedIds()
+      const fetched = await listActiveCredentialLifecyclesBySlotsPgAsync(pool, [...missingCanonicals])
+      for (const { rawKey, canonical, startSlotGen } of missing) {
+        const liveNow = activeBySlot.get(canonical)
+        if (liveNow) {
+          result.set(rawKey, formatLifecycleSummary(liveNow, nowMs))
+          continue
+        }
+        const row = fetched.get(canonical) || null
+        const slotGenChanged = (slotEndGen.get(canonical) ?? 0) !== startSlotGen
+        if (
+          row &&
+          !slotGenChanged &&
+          !endedBeforeAwait?.has(row.lifecycle_id) &&
+          !isUnflushedEndedLifecycle(row.lifecycle_id)
+        ) {
+          activeBySlot.set(canonical, row)
+          result.set(rawKey, formatLifecycleSummary(row, nowMs))
+        } else {
+          result.set(rawKey, null)
+        }
+      }
+      return result
+    }
+
+    for (const { rawKey, canonical } of missing) {
+      const fromDb = repo.getActiveBySlot(canonical)
+      if (fromDb && !isUnflushedEndedLifecycle(fromDb.lifecycle_id)) {
+        result.set(rawKey, formatLifecycleSummary(fromDb, nowMs))
+      } else {
+        result.set(rawKey, null)
+      }
+    }
+    return result
   }
 
   function getActiveLifecycleMap(nowMs = Date.now()) {
@@ -2089,6 +2232,7 @@ export function createCredentialLifecycleTracker({
     recordAttemptError,
     backfillExistingSlots,
     getSlotLifecycleSummary,
+    prefetchSlotLifecycleSummariesAsync,
     getSlotLifecycleDetail,
     getSlotLifecycleDetailAsync,
     getActiveLifecycleMap,

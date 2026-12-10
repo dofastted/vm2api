@@ -303,3 +303,102 @@ func TestStoreSaveExcludesAndStripsEmail(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreTransitionFromAPIKeyToOAuthAndSetupTokenToOAuth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials.json")
+	store := NewStore(path)
+
+	futureGen := time.Now().Add(time.Hour).UnixMilli()
+	savedAPI, err := store.Save(Credential{
+		Type:       TypeAPIKey,
+		APIKey:     "sk-ant-api03-initial",
+		BaseURL:    "https://proxy.example.test",
+		Generation: futureGen,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clearing BaseURL on an API key update removes stale baseUrl / base_url.
+	_, docAfterAPI, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	docAfterAPI["anthropicApiKey"].(map[string]any)["base_url"] = "https://legacy.example.test"
+	if _, err := store.Save(Credential{
+		Type:   TypeAPIKey,
+		APIKey: "sk-ant-api03-updated",
+	}, docAfterAPI); err != nil {
+		t.Fatal(err)
+	}
+	loadedAPI, docClearedBase, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedAPI.BaseURL != "" {
+		t.Fatalf("expected cleared BaseURL, got %q", loadedAPI.BaseURL)
+	}
+
+	// Transitioning from API key to official-setup-token removes anthropicApiKey
+	// and advances generation monotonically beyond top-level kinGeneration.
+	savedSetup, err := store.Save(Credential{
+		Type:        TypeOfficialSetupToken,
+		AccessToken: "sk-ant-oat01-setup",
+		ExpiresAt:   time.Now().Add(24 * time.Hour).UnixMilli(),
+	}, docClearedBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if savedSetup.Generation <= savedAPI.Generation {
+		t.Fatalf("generation regressed across apikey->setup transition: got %d <= %d", savedSetup.Generation, savedAPI.Generation)
+	}
+	loadedSetup, docSetup, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedSetup.Type != TypeOfficialSetupToken || loadedSetup.IsAPIKey() || loadedSetup.Token() != "sk-ant-oat01-setup" {
+		t.Fatalf("loaded after apikey->setup transition = %#v", loadedSetup)
+	}
+	if _, ok := docSetup["anthropicApiKey"]; ok {
+		t.Fatalf("anthropicApiKey must be removed when saving non-API-key credential: %#v", docSetup)
+	}
+
+	// Transitioning from official-setup-token to refreshable OAuth clears claudeAiOauth.type
+	// so Load() reports TypeOAuth and NeedsRefresh() re-enables OAuth refresh.
+	nearExpiry := time.Now().Add(30 * time.Second).UnixMilli()
+	if _, err := store.Save(Credential{
+		Type:         TypeOAuth,
+		AccessToken:  "sk-ant-oat01-oauth",
+		RefreshToken: "sk-ant-ort01-refresh",
+		ExpiresAt:    nearExpiry,
+	}, docSetup); err != nil {
+		t.Fatal(err)
+	}
+	loadedOAuth, docOAuth, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedOAuth.Type != TypeOAuth || loadedOAuth.RefreshToken != "sk-ant-ort01-refresh" {
+		t.Fatalf("loaded after setup->oauth transition = %#v", loadedOAuth)
+	}
+	if !loadedOAuth.NeedsRefresh(time.Now(), 5*time.Minute) {
+		t.Fatal("refreshable OAuth credential after setup->oauth transition must report NeedsRefresh")
+	}
+
+	// Injecting legacy snake_case refresh_token and switching back to official-setup-token strips both keys.
+	docOAuth["claudeAiOauth"].(map[string]any)["refresh_token"] = "sk-ant-ort01-legacy-snake"
+	if _, err := store.Save(Credential{
+		Type:        TypeOfficialSetupToken,
+		AccessToken: "sk-ant-oat01-setup-2",
+		ExpiresAt:   time.Now().Add(24 * time.Hour).UnixMilli(),
+	}, docOAuth); err != nil {
+		t.Fatal(err)
+	}
+	loadedClean, _, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedClean.RefreshToken != "" {
+		t.Fatalf("snake_case refresh_token leaked back after official-setup-token save: %q", loadedClean.RefreshToken)
+	}
+}

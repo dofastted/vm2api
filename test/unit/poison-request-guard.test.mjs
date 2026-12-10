@@ -316,3 +316,8 @@ test('a success below the ceiling is remembered as the floor but does not lift t
   assert.equal(g.refusedVms(sized(65)).length, 1)
   assert.equal(g.refusedVms(sized(41)).length, 0, 'a request the VM has been seen to serve is not refused')
 })
+
+test('default maxEntries supports 5000+ slot fleets', () => {
+  const g = new PoisonRequestGuard()
+  assert.equal(g.maxEntries, 8192)
+})

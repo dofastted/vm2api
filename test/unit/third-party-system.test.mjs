@@ -992,3 +992,122 @@ test('Anthropic brand sanitizer prefix cache: multi-turn reuse, moved cache_cont
   assert.equal(getSanitizerPrefixCacheStats().system_misses, 0)
   clearSanitizerPrefixCache()
 })
+
+test('fixed-official officialTraffic=false strips CC 2.1.337, future CC, and standalone model-delta boilerplate while preserving /compact, Explore, custom, and empty prompts', async () => {
+  const { OFFICIAL_321_MODEL_GUIDANCE_DELTAS } = await import('../../src/lib/identity/official-profiles.mjs')
+  const guidance337 = renderOfficial303Guidance({ cwd: '/Users/dev/app', model: 'claude-opus-5-5' })
+  const futureCcHarness =
+    'You are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n - New 2.2.0 future capability line.'
+  const futureCcGuidance =
+    'When you use a pronoun for someone — the user or anyone else you mention — and their pronouns have not been stated, use they/them.\n\n# Session-specific guidance\n - Future 2.2.0 rule.\n\n# Context management\nWhen the conversation grows long, some or all of the current context is summarized; the summary is provided in the next context window.\n\n<total_tokens>14888888 tokens left</total_tokens>'
+  const env337 =
+    '# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/dev/app\n - The most recent Claude models are the Claude 5 family.'
+
+  // 1. Standalone 2.1.337 model-guidance deltas (all models) + ticking <total_tokens> are stripped on both officialTraffic=true and false
+  const standaloneDeltas = [
+    ...Object.values(OFFICIAL_321_MODEL_GUIDANCE_DELTAS).flatMap((delta) =>
+      [delta?.prefix, delta?.after_confirm, delta?.suffix].filter((s) => typeof s === 'string' && s.trim()),
+    ),
+    '<total_tokens>14912345 tokens left</total_tokens>',
+  ]
+  assert.ok(standaloneDeltas.length >= 6)
+  for (const deltaText of standaloneDeltas) {
+    assert.equal(
+      isOfficialCcBoilerplateSystemBlock(deltaText),
+      true,
+      `officialTraffic=true must strip delta: ${deltaText.slice(0, 60)}`,
+    )
+    const stripped3p = dedupAndRelocateSystemForFixedOfficial(
+      {
+        model: 'claude-opus-5-5',
+        system: [{ type: 'text', text: deltaText }],
+        messages: [{ role: 'user', content: 'ping' }],
+      },
+      { officialTraffic: false },
+    )
+    assert.equal(stripped3p.moved, false, `officialTraffic=false must drop standalone delta: ${deltaText.slice(0, 60)}`)
+    assert.equal('system' in stripped3p.body, false)
+    assert.deepEqual(stripped3p.body.messages, [{ role: 'user', content: 'ping' }])
+  }
+
+  // 2. CC 2.1.337 official-only system on non-Anthropic/Spoofed-CC (officialTraffic=false): zero <system-reminder>, zero dual prompt
+  const cc337Only = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-sonnet-5-5',
+      system: [
+        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.337.9ab; cc_entrypoint=cli; cch=00000;' },
+        { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+        { type: 'text', text: OFFICIAL_303_HARNESS, cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+        { type: 'text', text: guidance337, cache_control: { type: 'ephemeral', ttl: '1h' } },
+        { type: 'text', text: env337 },
+      ],
+      messages: [{ role: 'user', content: 'hello' }],
+    },
+    { officialTraffic: false },
+  )
+  assert.equal(cc337Only.changed, true)
+  assert.equal(cc337Only.moved, false)
+  assert.equal('system' in cc337Only.body, false)
+  assert.deepEqual(cc337Only.body.messages, [{ role: 'user', content: 'hello' }])
+
+  // 3. Future CC version + custom prompt (and CC boilerplate inside role=developer/system): ONLY custom prompt enters <system-reminder>
+  const futurePlusCustom = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-opus-5-5',
+      system: [
+        { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.2.0.abc; cc_entrypoint=cli;' },
+        { type: 'text', text: futureCcHarness },
+        { type: 'text', text: futureCcGuidance },
+        { type: 'text', text: 'Always reply in concise bullet points.' },
+      ],
+      messages: [
+        { role: 'developer', content: OFFICIAL_321_FULL_AGENT_PROMPT },
+        { role: 'user', content: 'audit this file' },
+      ],
+    },
+    { officialTraffic: false },
+  )
+  assert.equal(futurePlusCustom.changed, true)
+  assert.equal(futurePlusCustom.moved, true)
+  assert.equal('system' in futurePlusCustom.body, false)
+  assert.deepEqual(futurePlusCustom.body.messages, [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: wrap('Always reply in concise bullet points.') },
+        { type: 'text', text: 'audit this file' },
+      ],
+    },
+  ])
+
+  // 4. /compact summarizer, Explore subagent, and custom prompts are NEVER dropped as boilerplate
+  for (const preserved of [
+    'You are a helpful AI assistant tasked with summarizing conversations.',
+    'You are a file search specialist for Claude Code. Search the codebase thoroughly.',
+    'Respond only with valid JSON matching the schema.',
+  ]) {
+    const res = dedupAndRelocateSystemForFixedOfficial(
+      {
+        model: 'claude-sonnet-5-5',
+        system: [{ type: 'text', text: preserved }],
+        messages: [{ role: 'user', content: 'go' }],
+      },
+      { officialTraffic: false },
+    )
+    assert.equal(res.moved, true, `must preserve: ${preserved}`)
+    assert.equal('system' in res.body, false)
+    assert.deepEqual(res.body.messages[0].content, [
+      { type: 'text', text: wrap(preserved) },
+      { type: 'text', text: 'go' },
+    ])
+  }
+
+  // 5. Empty / whitespace / absent system prompt produces zero bogus <system-reminder>
+  for (const emptySys of [undefined, '', '   \n\t  ', []]) {
+    const body = { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: 'hi' }] }
+    if (emptySys !== undefined) body.system = emptySys
+    const res = dedupAndRelocateSystemForFixedOfficial(body, { officialTraffic: false })
+    assert.equal(res.moved, false)
+    assert.deepEqual(res.body.messages, [{ role: 'user', content: 'hi' }])
+  }
+})

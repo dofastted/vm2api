@@ -123,7 +123,8 @@ function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
   if (signal?.aborted) {
     return Promise.reject(makeRefreshAbortError(signal))
   }
-  const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
+  const cacheRuntime = opts?.cacheClient ? null : getCacheRuntime()
+  const cacheClient = opts?.cacheClient || cacheRuntime?.stateClient || cacheRuntime?.client || null
   const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
   let release
   const gate = new Promise((resolve) => {
@@ -149,7 +150,8 @@ function runSerializedCredentialLock(localKey, key, fn, opts = {}) {
       let renewTimer = null
       const lockName = `oauth_refresh:${key}`
       try {
-        if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+        const lockRedisReady = Boolean(cacheClient?.hasLockRedis ?? cacheClient?.hasRedis)
+        if (useDistributed && lockRedisReady && typeof cacheClient.acquireDistributedLock === 'function') {
           let res = null
           try {
             res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
@@ -631,6 +633,7 @@ export function readWorkerCredentialFile(homeDir) {
         mode: 'apikey',
         access_token: apiKey,
         api_key: apiKey,
+        ...(api?.baseUrl || api?.base_url ? { base_url: api.baseUrl || api.base_url } : {}),
         refresh_token: '',
         expires_at: null,
         email: api?.email || null,
@@ -1098,10 +1101,28 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   }
   const expiresAtMs = expiresAtToMs(n.expires_at) || null
   let previousType = null
-  try {
-    const prev = JSON.parse(fs.readFileSync(file, 'utf8'))
-    previousType = normalizeSubscriptionType(prev?.claudeAiOauth?.subscriptionType)
-  } catch {}
+  if (options.inheritSubscriptionType !== false) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const prevUuid = String(prev?.claudeAiOauth?.accountUuid || prev?.claudeAiOauth?.account_uuid || '')
+        .trim()
+        .toLowerCase()
+      const nextUuid = String(n.account_uuid || '')
+        .trim()
+        .toLowerCase()
+      const prevOrg = String(prev?.claudeAiOauth?.orgUuid || prev?.claudeAiOauth?.org_uuid || '')
+        .trim()
+        .toLowerCase()
+      const nextOrg = String(n.org_uuid || '')
+        .trim()
+        .toLowerCase()
+      const sameUuid = !prevUuid || !nextUuid || prevUuid === nextUuid
+      const sameOrg = !prevOrg || !nextOrg || prevOrg === nextOrg
+      if (sameUuid && sameOrg) {
+        previousType = normalizeSubscriptionType(prev?.claudeAiOauth?.subscriptionType)
+      }
+    } catch {}
+  }
   const subscriptionType =
     normalizeSubscriptionType(cred.subscription_type || cred.subscriptionType) ||
     normalizeSubscriptionType(cred.account_tier) ||
@@ -1250,7 +1271,14 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
 export function persistOauthToVm(
   vmPath,
   cred,
-  { acceptLiveGrant = false, operatorImport = false, forceReseed = false, lifecycleTracker = null, actor = null } = {},
+  {
+    acceptLiveGrant = false,
+    operatorImport = false,
+    forceReseed = false,
+    lifecycleTracker = null,
+    actor = null,
+    machineProfileOptions = null,
+  } = {},
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
@@ -1321,7 +1349,10 @@ export function persistOauthToVm(
         orgUuid: vm.claude.org_uuid || null,
         timezoneHint: validTimezone(vm.proxy?.geo?.timezone) || validTimezone(vm.timezone) || undefined,
       },
-      { forceReseed },
+      {
+        ...(machineProfileOptions && typeof machineProfileOptions === 'object' ? machineProfileOptions : {}),
+        forceReseed,
+      },
     )
     if (!vm.timezone && profile?.timezone) vm.timezone = profile.timezone
     if (!vm.locale && profile?.locale) vm.locale = profile.locale

@@ -1,6 +1,19 @@
 # 共享出口的内核参数
 
-折叠出口网络（一个节点一个网桥、一个 `kin-egress` helper）把瓶颈从 Docker 地址池移走之后，下一批限制来自内核。`kin-egress`（与 `kin-worker`、`kin-slot-gate` 同属仓库 `worker/` 目录）是长期保留的 Go 基础设施模块，并非错误合入代码。本文给出需要抬高的参数、**计算依据**和按节点规模的推荐值。
+折叠出口网络（一个节点一个网桥、一个出口 helper）把瓶颈从 Docker 地址池移走之后，下一批限制来自内核。**默认出口引擎为静态编译的 Rust `bin/kin-proxy`**（`scheduler/crates/proxy-{core,daemon}`），同时镜像保留 Go `bin/kin-egress`（`worker/` 目录，底层基础设施模块）供一键秒回滚。本文给出引擎选择与需要抬高的内核参数、**计算依据**和按节点规模的推荐值。
+
+## 出口代理引擎选择与一键回滚
+
+控制面通过单一真源 helper `resolveEgressBin()` 选择出口二进制（优先级从高到低）：
+
+1. **`KIN_EGRESS_BIN`**（集群节点分发优先 **`KIN_CLUSTER_EGRESS_BIN`**）：显式指定绝对路径时始终优先。
+2. **`KIN_EGRESS_ENGINE=go`**：强制切回 Go `bin/kin-egress`（**一行秒回滚**，无需改 `egress.json` 路径；二进制指纹变化会自动重建 helper）。
+3. **`KIN_EGRESS_ENGINE=rust`**：强制使用 Rust `bin/kin-proxy`；若缺失二进制则 **fail-closed 报错拒绝**（`egress_rust_binary_missing`），不静默回退。
+4. **未设置（默认 `rust`）**：打包镜像默认含静态 `musl` 版 `bin/kin-proxy`（100% 默认走 Rust）；未编 Rust 的本地开发树若缺失 `bin/kin-proxy` 且存在 `bin/kin-egress`，会打印一次告警并平滑回退 `bin/kin-egress`。
+
+- **ARM64 控制面 + amd64 远端集群节点**：ARM64 镜像本地槽位默认运行原生静态 `aarch64` `bin/kin-proxy`；`cluster-bin-amd64` 保留静态 Go `kin-egress` 作兜底（若将 Release 附件 `kin-proxy-linux-amd64` 放至 `/opt/vm2api/cluster-bin-amd64/kin-proxy` 则自动优先使用），绝不会将 `aarch64` 二进制推送至 `amd64` 节点。
+- **内置主动探活开关（`KIN_PROXY_INTERNAL_PROBE`）**：为避免与控制面串行 `probeAll()` 叠加造成双倍探活风暴，控制面下发的 `egress.json` 默认固定 `probe.enabled = false`；仅在显式设置 `KIN_PROXY_INTERNAL_PROBE=1` 且面板代理池启用开关为开时置为 `true`。
+- **共享模式按路由独立策略**：使用 Rust `bin/kin-proxy` 时，共享网桥的每条 `routes[]` 支持独立的 `domain_forward` 与 `dns_empty_types`（`dns_empty_types` 在查共享 DNS 缓存前按路由判定，`domain_forward` 在 DNS 观察与 TCP 改写阶段按路由判定，同一 `exit_id` 下互不污染）；切回 `KIN_EGRESS_ENGINE=go` 时自动恢复 Go 交集与互斥守卫。
 
 本文只负责说明依据，**不负责替生产调参**：具体值要按机器实际内存和负载定，改之前读依据、改之后看 `dmesg`。
 

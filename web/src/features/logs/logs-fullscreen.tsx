@@ -4,7 +4,15 @@ import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { Eye, EyeOff, Minimize2 } from 'lucide-react'
 import { formatCurrency } from '@/lib/usage-format'
 import { Button } from '@/components/ui/button'
+import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import { LogsAppearanceControls } from './logs-appearance-popover'
+import {
+  DEFAULT_LOGS_APPEARANCE,
+  type LogsAppearancePrefs,
+  type LogsColumnId,
+  type LogsColumnWidths,
+} from './logs-display-prefs'
 import { usageLogsOverviewQueryOptions } from './queries'
 import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
 
@@ -46,11 +54,25 @@ function Metric({
 export function LogsFullscreen({
   title,
   filters,
+  columnWidths,
+  onColumnWidthChange,
+  onResetColumnWidth,
+  hasCustomWidths = false,
+  onResetAllColumnWidths,
+  appearance = DEFAULT_LOGS_APPEARANCE,
+  onAppearanceChange,
   onOpenDetail,
   onExit,
 }: {
   title: string
   filters: UsageLogFilters
+  columnWidths?: LogsColumnWidths
+  onColumnWidthChange?: (col: LogsColumnId, width: number) => void
+  onResetColumnWidth?: (col: LogsColumnId) => void
+  hasCustomWidths?: boolean
+  onResetAllColumnWidths?: () => void
+  appearance?: LogsAppearancePrefs
+  onAppearanceChange?: (next: LogsAppearancePrefs) => void
   onOpenDetail: OpenDetail
   onExit: () => void
 }) {
@@ -156,6 +178,17 @@ export function LogsFullscreen({
               aria-label='隐藏虚拟机列'
             />
           </div>
+          {onAppearanceChange ? (
+            <>
+              <Separator />
+              <LogsAppearanceControls
+                appearance={appearance}
+                onAppearanceChange={onAppearanceChange}
+                hasCustomWidths={hasCustomWidths}
+                onResetWidths={() => onResetAllColumnWidths?.()}
+              />
+            </>
+          ) : null}
         </div>
       </div>
 
@@ -167,6 +200,10 @@ export function LogsFullscreen({
           hideStatusBar
           hideScrollToTop
           hiddenColumns={hideProvider ? ['provider'] : undefined}
+          columnWidths={columnWidths}
+          onColumnWidthChange={onColumnWidthChange}
+          onResetColumnWidth={onResetColumnWidth}
+          appearance={appearance}
           bodyClassName='h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] md:h-[calc(100dvh_-_56px_-_32px_-_40px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
           onOpenDetail={onOpenDetail}
         />

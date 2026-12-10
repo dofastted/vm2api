@@ -1,8 +1,16 @@
 use crate::cache::GatewayCache;
+use crate::config::{
+    PanelAdminConfig, PanelSessionStoreMode, resolve_panel_admin_from_env,
+    resolve_panel_session_store_mode_from_env,
+};
 use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use crate::db::StoreDatabase;
 use crate::error::StoreError;
-use crate::models::{ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, WindowQuotaState};
+use crate::models::{
+    ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, KeyRecentCursor, KeyRecentRequestRow,
+    KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodModel, KeyUsagePeriodSpec,
+    RpmCheckResult, WindowQuotaState,
+};
 use crate::traits::AuthStore;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
@@ -12,7 +20,7 @@ use parking_lot::Mutex;
 use redis::Script;
 use scheduler_proto::PoolId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -40,6 +48,9 @@ const BILLING_INFLIGHT_PREFIX: &str = "billing:keyusage:inflight:";
 const BILLING_INFLIGHT_ZSET_KEY: &str = "billing:keyusage:inflight_zset";
 const CONC_SLOT_PREFIX: &str = "conc:slot:";
 const CONC_ACTIVE_INDEX_KEY: &str = "conc:active:scopes";
+const PANEL_SESSION_REDIS_KEY_PREFIX: &str = "session:panel:";
+const RPM_KEY_PREFIX: &str = "rpm:";
+const MAX_LOCAL_RPM_ENTRIES: usize = 16_384;
 
 const DEFAULT_API_KEY_L1_TTL_MS: u64 = 15_000;
 const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
@@ -89,6 +100,10 @@ local inflightZset = KEYS[4]
 local keyId = ARGV[1]
 local nowMs = tonumber(ARGV[2]) or 0
 local leaseUntil = tonumber(ARGV[3]) or 0
+local leaseGen = ARGV[4] or ''
+if leaseGen == '' then
+  leaseGen = tostring(leaseUntil)
+end
 
 local existingLease = redis.call('ZSCORE', inflightZset, keyId)
 if existingLease and tonumber(existingLease) > nowMs then
@@ -99,15 +114,17 @@ local deltaVals = redis.call('HGETALL', deltaKey)
 for i = 1, #deltaVals, 2 do
   local f = deltaVals[i]
   local v = deltaVals[i + 1]
-  if f == 'last_used_at' then
-    local prev = redis.call('HGET', inflightKey, f)
-    if (not prev) or (v > prev) then
-      redis.call('HSET', inflightKey, f, v)
-    end
-  else
-    local num = tonumber(v) or 0
-    if num ~= 0 then
-      redis.call('HINCRBYFLOAT', inflightKey, f, num)
+  if f ~= '_lease_gen' then
+    if f == 'last_used_at' then
+      local prev = redis.call('HGET', inflightKey, f)
+      if (not prev) or (v > prev) then
+        redis.call('HSET', inflightKey, f, v)
+      end
+    else
+      local num = tonumber(v) or 0
+      if num ~= 0 then
+        redis.call('HINCRBYFLOAT', inflightKey, f, num)
+      end
     end
   end
 end
@@ -116,16 +133,36 @@ if #deltaVals > 0 then
 end
 redis.call('SREM', dirtyKey, keyId)
 
+redis.call('HDEL', inflightKey, '_lease_gen')
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
+  redis.call('HSET', inflightKey, '_lease_gen', leaseGen)
   redis.call('PERSIST', inflightKey)
   redis.call('ZADD', inflightZset, leaseUntil, keyId)
   redis.call('PERSIST', inflightZset)
-  return vals
+  return redis.call('HGETALL', inflightKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
 return {}
+"#;
+
+const ACK_KEY_USAGE_LUA: &str = r#"
+local inflightKey = KEYS[1]
+local inflightZset = KEYS[2]
+local keyId = ARGV[1]
+local expectedGen = ARGV[2] or ''
+
+local curGen = redis.call('HGET', inflightKey, '_lease_gen')
+if not curGen then
+  return 0
+end
+if expectedGen ~= '' and curGen ~= expectedGen then
+  return 0
+end
+redis.call('DEL', inflightKey)
+redis.call('ZREM', inflightZset, keyId)
+return 1
 "#;
 
 const RECLAIM_KEY_USAGE_LUA: &str = r#"
@@ -134,31 +171,52 @@ local inflightKey = KEYS[2]
 local dirtyKey = KEYS[3]
 local inflightZset = KEYS[4]
 local keyId = ARGV[1]
+local expectedGen = ARGV[2] or ''
+local nowMs = tonumber(ARGV[3]) or 0
+
+if expectedGen ~= '' then
+  local curGen = redis.call('HGET', inflightKey, '_lease_gen')
+  if curGen ~= expectedGen then
+    return 0
+  end
+elseif nowMs > 0 then
+  local activeLease = redis.call('ZSCORE', KEYS[4], ARGV[1])
+  if activeLease and tonumber(activeLease) > nowMs then
+    return 0
+  end
+end
 
 local vals = redis.call('HGETALL', inflightKey)
-if #vals > 0 then
-  for i = 1, #vals, 2 do
-    local f = vals[i]
-    local v = vals[i + 1]
+local hasData = false
+for i = 1, #vals, 2 do
+  local f = vals[i]
+  local v = vals[i + 1]
+  if f ~= '_lease_gen' then
     if f == 'last_used_at' then
-      local prev = redis.call('HGET', deltaKey, f)
-      if (not prev) or (v > prev) then
-        redis.call('HSET', deltaKey, f, v)
+      if v ~= '' then
+        hasData = true
+        local prev = redis.call('HGET', deltaKey, f)
+        if (not prev) or (v > prev) then
+          redis.call('HSET', deltaKey, f, v)
+        end
       end
     else
       local num = tonumber(v) or 0
       if num ~= 0 then
+        hasData = true
         redis.call('HINCRBYFLOAT', deltaKey, f, num)
       end
     end
   end
+end
+if hasData then
   redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
   redis.call('PERSIST', dirtyKey)
 end
 redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
-return #vals > 0 and 1 or 0
+return hasData and 1 or 0
 "#;
 
 const ACQUIRE_SLOT_LUA: &str = r#"
@@ -199,6 +257,11 @@ fn claim_key_usage_script() -> &'static Script {
     SCRIPT.get_or_init(|| Script::new(CLAIM_KEY_USAGE_LUA))
 }
 
+fn ack_key_usage_script() -> &'static Script {
+    static SCRIPT: OnceLock<Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| Script::new(ACK_KEY_USAGE_LUA))
+}
+
 fn reclaim_key_usage_script() -> &'static Script {
     static SCRIPT: OnceLock<Script> = OnceLock::new();
     SCRIPT.get_or_init(|| Script::new(RECLAIM_KEY_USAGE_LUA))
@@ -218,6 +281,14 @@ fn release_slot_script() -> &'static Script {
 struct VersionedCacheEnvelope<T> {
     v: u32,
     data: T,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaimedBillingBatch {
+    pub entries: Vec<AccumulatedBillingDelta>,
+    pub redis_claims: Vec<(String, String)>,
+    pub local_entries: Vec<AccumulatedBillingDelta>,
+    pub reclaimed: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -351,6 +422,13 @@ pub enum QuotaCheckVerdict {
     StatusDisabled {
         status: String,
     },
+    Expired {
+        expires_at: String,
+    },
+    RequestsQuotaExhausted {
+        limit: i64,
+        used: i64,
+    },
     UsdQuotaExhausted {
         limit: f64,
         used: f64,
@@ -363,10 +441,28 @@ pub enum QuotaCheckVerdict {
     },
 }
 
-/// Check static status, USD quota, and open 5h/1d/7d rolling spend windows.
+/// Extract `(quota_requests, quota_requests_used)` from `ApiKeyAuthRecord`.
+pub fn extract_request_quota(rec: &ApiKeyAuthRecord) -> (i64, i64) {
+    (
+        rec.effective_quota_requests(),
+        rec.effective_quota_requests_used(),
+    )
+}
+
+/// Check static status, expiration, request quota, USD quota, and open 5h/1d/7d rolling spend windows.
 pub fn check_api_key_quota(rec: &ApiKeyAuthRecord, now_ms: u64) -> QuotaCheckVerdict {
+    let req_limit = rec.effective_quota_requests();
+    let req_used = rec.effective_quota_requests_used();
     if rec.status != "active" {
         if rec.status == "quota_exhausted" {
+            let has_usd_quota = rec.quota_limit.is_some_and(|l| l > 0.0);
+            let usd_exhausted = has_usd_quota && rec.quota_used >= rec.quota_limit.unwrap_or(0.0);
+            if !usd_exhausted && req_limit > 0 && req_used >= req_limit {
+                return QuotaCheckVerdict::RequestsQuotaExhausted {
+                    limit: req_limit,
+                    used: req_used,
+                };
+            }
             return QuotaCheckVerdict::UsdQuotaExhausted {
                 limit: rec.quota_limit.unwrap_or(0.0),
                 used: rec.quota_used,
@@ -374,6 +470,17 @@ pub fn check_api_key_quota(rec: &ApiKeyAuthRecord, now_ms: u64) -> QuotaCheckVer
         }
         return QuotaCheckVerdict::StatusDisabled {
             status: rec.status.to_string(),
+        };
+    }
+    if rec.is_expired(now_ms) {
+        return QuotaCheckVerdict::Expired {
+            expires_at: rec.effective_expires_at().unwrap_or_default().to_owned(),
+        };
+    }
+    if req_limit > 0 && req_used >= req_limit {
+        return QuotaCheckVerdict::RequestsQuotaExhausted {
+            limit: req_limit,
+            used: req_used,
         };
     }
     if let Some(limit) = rec.quota_limit {
@@ -423,6 +530,10 @@ pub struct AuthStoreConfig {
     pub master_api_key: Option<String>,
     /// Path to Node's persisted panel session registry (`data/panel-sessions.json`).
     pub panel_sessions_file: Option<PathBuf>,
+    /// Optional explicit panel session store mode (`None` reads `VM2API_SESSION_STORE`, default `redis`).
+    pub panel_session_store_mode: Option<PanelSessionStoreMode>,
+    /// Optional explicit configured env-admin metadata (`None` reads `VM2API_ADMIN_*` / `KIN_ADMIN_*`).
+    pub panel_admin: Option<PanelAdminConfig>,
     pub l1_ttl: Duration,
     pub l2_ttl: Duration,
     pub neg_ttl: Duration,
@@ -437,6 +548,8 @@ impl Default for AuthStoreConfig {
             hash_secret: None,
             master_api_key: None,
             panel_sessions_file: None,
+            panel_session_store_mode: None,
+            panel_admin: None,
             l1_ttl: Duration::from_millis(DEFAULT_API_KEY_L1_TTL_MS),
             l2_ttl: Duration::from_millis(DEFAULT_API_KEY_L2_TTL_MS),
             neg_ttl: Duration::from_millis(DEFAULT_API_KEY_NEG_TTL_MS),
@@ -470,17 +583,159 @@ pub fn resolve_master_api_key(explicit: Option<&str>) -> Option<String> {
 
 #[derive(Clone, Debug, Deserialize)]
 struct PanelSessionEntry {
-    #[serde(default)]
+    #[serde(default, alias = "username")]
     user: String,
     #[serde(default)]
-    role: String,
+    role: Option<String>,
+    #[serde(default, alias = "userId")]
+    user_id: Option<serde_json::Value>,
     #[serde(default)]
-    exp: u64,
+    buyer: Option<serde_json::Value>,
+    #[serde(default)]
+    exp: f64,
+}
+
+fn json_id_to_non_empty_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+impl PanelSessionEntry {
+    fn is_active_at(&self, now_ms: u64) -> bool {
+        self.exp.is_finite() && self.exp > now_ms as f64
+    }
+
+    fn bound_user_id(&self) -> Option<String> {
+        if let Some(uid) = self.user_id.as_ref().and_then(json_id_to_non_empty_string) {
+            return Some(uid);
+        }
+        self.buyer
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .and_then(|obj| obj.get("id"))
+            .and_then(json_id_to_non_empty_string)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PanelUserRow {
+    id: String,
+    role: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ResolvedPanelSubject {
+    user: String,
+    role: String,
+}
+
+enum PanelSessionLookup {
+    Hit(PanelSessionEntry),
+    Expired,
+    Miss,
+}
+
+/// Fail-closed validation matching `src/lib/core/security.mjs` (`resolveActivePanelSessionSubject`).
+/// Rejects deleted/disabled DB users and username delete+recreate `user_id` mismatches.
+/// Permits `user_row == None` only for a live configured env-admin session with no bound user id.
+fn resolve_active_panel_session_subject(
+    entry: &PanelSessionEntry,
+    user_row: Option<&PanelUserRow>,
+    configured_admin: &PanelAdminConfig,
+) -> Option<ResolvedPanelSubject> {
+    let user = entry.user.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let entry_role = entry
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bound_id = entry.bound_user_id();
+    if let Some(rec) = user_row {
+        if rec.status.as_deref() != Some("active") {
+            return None;
+        }
+        if let Some(ref bid) = bound_id {
+            if !rec.id.is_empty() && rec.id != *bid {
+                return None;
+            }
+        }
+        let role = rec
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(entry_role)
+            .unwrap_or("user");
+        return Some(ResolvedPanelSubject {
+            user: user.to_owned(),
+            role: role.to_owned(),
+        });
+    }
+    let is_env_admin = configured_admin.password_configured
+        && !configured_admin.username.is_empty()
+        && user == configured_admin.username
+        && entry_role.is_none_or(|r| r == "admin")
+        && bound_id.is_none();
+    if !is_env_admin {
+        return None;
+    }
+    Some(ResolvedPanelSubject {
+        user: user.to_owned(),
+        role: "admin".to_owned(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStatSig {
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+impl FileStatSig {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct PanelSessionsCache {
-    mtime: Option<SystemTime>,
+    sig: Option<FileStatSig>,
     entries: HashMap<String, PanelSessionEntry>,
 }
 
@@ -506,15 +761,18 @@ pub fn resolve_api_key_hash_secret(explicit: Option<&str>) -> String {
     "kin-development-api-key-hash-secret".to_string()
 }
 
-/// Concrete production `AuthStore` supporting L1 (`DashMap`) + L2 Redis + PG18 / SQLite,
+/// Concrete production `AuthStore` supporting L1 (`DashMap`) + L2 Redis + PG18,
 /// rolling 5h/1d/7d windows, distributed concurrency slots, two-phase Redis Lua billing
-/// write-behind, and synchronous cap-hit immediate flush + invalidation.
+/// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
+/// immediate flush + invalidation.
 pub struct GatewayAuthStore {
     db: StoreDatabase,
     cache: Arc<GatewayCache>,
     hash_secret: String,
     master_api_key: Option<String>,
     panel_sessions_file: Option<PathBuf>,
+    panel_session_store_mode: PanelSessionStoreMode,
+    panel_admin: PanelAdminConfig,
     panel_sessions_cache: Arc<Mutex<PanelSessionsCache>>,
     l1_ttl: Duration,
     l2_ttl: Duration,
@@ -528,10 +786,12 @@ pub struct GatewayAuthStore {
     pending_overlay: Arc<DashMap<String, AccumulatedBillingDelta>>,
     /// Local dirty queue fallback when Redis is absent or transiently unavailable.
     local_dirty_queue: Arc<DashMap<String, AccumulatedBillingDelta>>,
-    /// Keys whose Redis claim/reclaim needs recovery on the next pass.
-    pending_recover_keys: Arc<Mutex<HashSet<String>>>,
-    /// In-process concurrency slots (`key_id` -> `slot_token -> expires_at`).
+    /// Keys whose Redis claim/reclaim needs recovery on the next pass (`key_id -> Option<lease_gen>`).
+    pending_recover_keys: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// In-process concurrency slots (`scope` -> `slot_token -> expires_at`).
     local_slots: Arc<DashMap<String, HashMap<String, Instant>>>,
+    /// In-process fallback RPM buckets (`key:{id}:{bucket}` -> `(count, expires_at_ms)`).
+    local_rpm: Arc<DashMap<String, (u32, u64)>>,
     slot_seq: AtomicU64,
 }
 
@@ -539,12 +799,20 @@ impl GatewayAuthStore {
     pub fn new(db: StoreDatabase, cache: Arc<GatewayCache>, config: AuthStoreConfig) -> Arc<Self> {
         let hash_secret = resolve_api_key_hash_secret(config.hash_secret.as_deref());
         let master_api_key = resolve_master_api_key(config.master_api_key.as_deref());
+        let panel_session_store_mode = config
+            .panel_session_store_mode
+            .unwrap_or_else(resolve_panel_session_store_mode_from_env);
+        let panel_admin = config
+            .panel_admin
+            .unwrap_or_else(resolve_panel_admin_from_env);
         let store = Arc::new(Self {
             db,
             cache: Arc::clone(&cache),
             hash_secret,
             master_api_key,
             panel_sessions_file: config.panel_sessions_file,
+            panel_session_store_mode,
+            panel_admin,
             panel_sessions_cache: Arc::new(Mutex::new(PanelSessionsCache::default())),
             l1_ttl: config.l1_ttl,
             l2_ttl: config.l2_ttl,
@@ -555,8 +823,9 @@ impl GatewayAuthStore {
             key_snapshots: Arc::new(DashMap::new()),
             pending_overlay: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
-            pending_recover_keys: Arc::new(Mutex::new(HashSet::new())),
+            pending_recover_keys: Arc::new(Mutex::new(HashMap::new())),
             local_slots: Arc::new(DashMap::new()),
+            local_rpm: Arc::new(DashMap::new()),
             slot_seq: AtomicU64::new(1),
         });
 
@@ -594,78 +863,249 @@ impl GatewayAuthStore {
             owner_id: None,
             role: CompactString::const_new("master"),
             status: CompactString::const_new("active"),
-            allowed_vms: Vec::new(),
-            allowed_pool_ids: Vec::new(),
-            allowed_models: Vec::new(),
-            tier_policy: None,
             rate_multiplier: 1.0,
-            quota_limit: None,
-            quota_used: 0.0,
-            window_5h: WindowQuotaState::default(),
-            window_1d: WindowQuotaState::default(),
-            window_7d: WindowQuotaState::default(),
-            max_concurrency: None,
+            ..ApiKeyAuthRecord::default()
         })
     }
 
-    fn verify_panel_session(&self, raw_token: &str, now_ms: u64) -> Option<ApiKeyAuthRecord> {
-        if !raw_token.starts_with(PANEL_TOKEN_PREFIX) {
-            return None;
-        }
+    fn lookup_legacy_panel_session_file(
+        &self,
+        token_hash: &str,
+        now_ms: u64,
+    ) -> Option<PanelSessionEntry> {
         let path = self.panel_sessions_file.as_ref()?;
         let mut cache = self.panel_sessions_cache.lock();
-        match std::fs::metadata(path).and_then(|m| m.modified()) {
-            Ok(mtime) => {
-                if cache.mtime != Some(mtime) {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let sig = FileStatSig::from_metadata(&meta);
+                if cache.sig != Some(sig) {
                     if let Ok(content) = std::fs::read_to_string(path) {
-                        if let Ok(parsed) =
-                            serde_json::from_str::<HashMap<String, PanelSessionEntry>>(&content)
+                        if let Ok(raw_map) = serde_json::from_str::<
+                            serde_json::Map<String, serde_json::Value>,
+                        >(&content)
                         {
-                            cache.entries = parsed;
-                            cache.mtime = Some(mtime);
+                            let mut next = HashMap::with_capacity(raw_map.len());
+                            for (stored_key, val) in raw_map {
+                                if let Ok(entry) = serde_json::from_value::<PanelSessionEntry>(val)
+                                {
+                                    if !entry.user.trim().is_empty() && entry.is_active_at(now_ms) {
+                                        let key = if stored_key.starts_with(PANEL_TOKEN_PREFIX) {
+                                            sha256_hex(stored_key.as_bytes())
+                                        } else {
+                                            stored_key
+                                        };
+                                        next.insert(key, entry);
+                                    }
+                                }
+                            }
+                            cache.entries = next;
+                            cache.sig = Some(sig);
                         }
                     }
                 }
             }
             Err(_) => {
                 cache.entries.clear();
-                cache.mtime = None;
+                cache.sig = None;
                 return None;
             }
         }
-        let token_hash = sha256_hex(raw_token.as_bytes());
-        let entry = cache.entries.get(&token_hash)?;
-        if entry.exp <= now_ms {
+        let entry = cache.entries.get(token_hash)?.clone();
+        if !entry.is_active_at(now_ms) {
+            cache.entries.remove(token_hash);
             return None;
         }
-        let user = entry.user.trim();
-        if user.is_empty() {
-            return None;
+        Some(entry)
+    }
+
+    async fn read_panel_session_from_redis(
+        &self,
+        token_hash: &str,
+        now_ms: u64,
+    ) -> PanelSessionLookup {
+        // Strictly routed to `redis-state` (aliases primary only in single-Redis mode).
+        let Some(mut conn) = self.cache.state_redis_connection() else {
+            return PanelSessionLookup::Miss;
+        };
+        let key = self
+            .cache
+            .redis_key(&format!("{PANEL_SESSION_REDIS_KEY_PREFIX}{token_hash}"));
+        let raw: Option<Option<String>> = self
+            .cache
+            .state_redis_op(async { redis::cmd("GET").arg(&key).query_async(&mut conn).await })
+            .await;
+        let Some(Some(payload)) = raw else {
+            return PanelSessionLookup::Miss;
+        };
+        match serde_json::from_str::<PanelSessionEntry>(&payload) {
+            Ok(entry) if !entry.user.trim().is_empty() && entry.exp.is_finite() => {
+                if entry.is_active_at(now_ms) {
+                    PanelSessionLookup::Hit(entry)
+                } else {
+                    PanelSessionLookup::Expired
+                }
+            }
+            Ok(_) => {
+                tracing::warn!("ignoring malformed panel session entry in redis-state");
+                PanelSessionLookup::Miss
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to decode panel session JSON from redis-state");
+                PanelSessionLookup::Miss
+            }
         }
-        let raw_role = entry.role.trim();
-        let role =
-            if raw_role.eq_ignore_ascii_case("admin") || raw_role.eq_ignore_ascii_case("super") {
-                CompactString::const_new("master")
+    }
+
+    async fn read_panel_session_from_pg(
+        &self,
+        token_hash: &str,
+        now_ms: u64,
+    ) -> PanelSessionLookup {
+        let client = match self.db.pool().get().await {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(error = %err, "panel session PG fallback pool error");
+                return PanelSessionLookup::Miss;
+            }
+        };
+        let row = match client
+            .query_opt(
+                "SELECT username, role, user_id, buyer_json, \
+                        ROUND(EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT AS exp_ms, \
+                        (expires_at > NOW()) AS active \
+                 FROM panel_sessions \
+                 WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if err.code().map(|c| c.code()) != Some("42P01") {
+                    tracing::warn!(error = %err, "panel session PG fallback query failed");
+                }
+                return PanelSessionLookup::Miss;
+            }
+        };
+        let Some(row) = row else {
+            return PanelSessionLookup::Miss;
+        };
+        let exp_ms: i64 = row.get(4);
+        let active: bool = row.get(5);
+        if !active || exp_ms <= 0 || (exp_ms as u64) <= now_ms {
+            return PanelSessionLookup::Expired;
+        }
+        let user: String = row.get(0);
+        if user.trim().is_empty() {
+            return PanelSessionLookup::Miss;
+        }
+        let role: Option<String> = row.get(1);
+        let user_id: Option<String> = row.get(2);
+        let buyer_json: Option<String> = row.get(3);
+        let buyer = buyer_json.as_deref().and_then(|raw| {
+            if raw.is_empty() {
+                None
             } else {
-                CompactString::const_new("panel_user")
-            };
+                serde_json::from_str::<serde_json::Value>(raw).ok()
+            }
+        });
+        PanelSessionLookup::Hit(PanelSessionEntry {
+            user,
+            role,
+            user_id: user_id.map(serde_json::Value::String),
+            buyer,
+            exp: exp_ms as f64,
+        })
+    }
+
+    async fn load_panel_user_from_pg(
+        &self,
+        username: &str,
+    ) -> Result<Option<PanelUserRow>, StoreError> {
+        let client = self
+            .db
+            .pool()
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let row = client
+            .query_opt(
+                "SELECT id, role, status \
+                 FROM users \
+                 WHERE LOWER(username) = LOWER($1) AND deleted_at IS NULL \
+                 LIMIT 1",
+                &[&username],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        Ok(row.map(|r| PanelUserRow {
+            id: r.get(0),
+            role: r.get(1),
+            status: r.get(2),
+        }))
+    }
+
+    async fn verify_panel_session(&self, raw_token: &str, now_ms: u64) -> Option<ApiKeyAuthRecord> {
+        if !raw_token.starts_with(PANEL_TOKEN_PREFIX) {
+            return None;
+        }
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let entry = match self.panel_session_store_mode {
+            PanelSessionStoreMode::File => {
+                self.lookup_legacy_panel_session_file(&token_hash, now_ms)?
+            }
+            PanelSessionStoreMode::Redis => {
+                match self
+                    .read_panel_session_from_redis(&token_hash, now_ms)
+                    .await
+                {
+                    PanelSessionLookup::Hit(e) => e,
+                    PanelSessionLookup::Expired => return None,
+                    PanelSessionLookup::Miss => {
+                        match self.read_panel_session_from_pg(&token_hash, now_ms).await {
+                            PanelSessionLookup::Hit(e) => e,
+                            PanelSessionLookup::Expired => return None,
+                            PanelSessionLookup::Miss => {
+                                self.lookup_legacy_panel_session_file(&token_hash, now_ms)?
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let user_trimmed = entry.user.trim();
+        if user_trimmed.is_empty() {
+            return None;
+        }
+        // Fail-closed active user verification (F01 parity with `server.mjs` `requireAuthAsync`).
+        let user_row = match self.load_panel_user_from_pg(user_trimmed).await {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    user = user_trimmed,
+                    "panel session active-user check failed; rejecting fail-closed"
+                );
+                return None;
+            }
+        };
+        let subject =
+            resolve_active_panel_session_subject(&entry, user_row.as_ref(), &self.panel_admin)?;
+        let role = if subject.role.eq_ignore_ascii_case("admin")
+            || subject.role.eq_ignore_ascii_case("super")
+        {
+            CompactString::const_new("master")
+        } else {
+            CompactString::const_new("panel_user")
+        };
         Some(ApiKeyAuthRecord {
-            id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{user}__")),
+            id: CompactString::from(format!("{PANEL_SESSION_KEY_PREFIX}{}__", subject.user)),
             key_hash: CompactString::from(token_hash),
-            owner_id: Some(CompactString::from(user)),
+            owner_id: Some(CompactString::from(subject.user)),
             role,
             status: CompactString::const_new("active"),
-            allowed_vms: Vec::new(),
-            allowed_pool_ids: Vec::new(),
-            allowed_models: Vec::new(),
-            tier_policy: None,
             rate_multiplier: 1.0,
-            quota_limit: None,
-            quota_used: 0.0,
-            window_5h: WindowQuotaState::default(),
-            window_1d: WindowQuotaState::default(),
-            window_7d: WindowQuotaState::default(),
-            max_concurrency: None,
+            ..ApiKeyAuthRecord::default()
         })
     }
 
@@ -679,13 +1119,159 @@ impl GatewayAuthStore {
     }
 
     pub fn active_local_concurrency(&self, key_id: &str) -> usize {
+        self.count_local_scope_slots(&format!("key:{key_id}"))
+            .max(self.count_local_scope_slots(key_id))
+    }
+
+    fn count_local_scope_slots(&self, scope: &str) -> usize {
         let now = Instant::now();
-        if let Some(mut entry) = self.local_slots.get_mut(key_id) {
+        if let Some(mut entry) = self.local_slots.get_mut(scope) {
             entry.retain(|_, exp| *exp > now);
             entry.len()
         } else {
             0
         }
+    }
+
+    async fn count_scope_slots(&self, scope: &str) -> usize {
+        if let Some(mut conn) = self.cache.state_redis_connection() {
+            let slot_key = self
+                .cache
+                .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
+            let res: Option<i64> = self
+                .cache
+                .state_redis_op(async {
+                    let now_pair: (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await?;
+                    let cutoff = now_pair.0.saturating_sub(self.slot_ttl_sec as i64);
+                    let _: i64 = redis::cmd("ZREMRANGEBYSCORE")
+                        .arg(&slot_key)
+                        .arg("-inf")
+                        .arg(cutoff)
+                        .query_async(&mut conn)
+                        .await?;
+                    redis::cmd("ZCARD")
+                        .arg(&slot_key)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await;
+            if let Some(c) = res {
+                return c.max(0) as usize;
+            }
+        }
+        self.count_local_scope_slots(scope)
+    }
+
+    async fn acquire_scope_slot(
+        &self,
+        scope: &str,
+        token: &str,
+        max: u32,
+    ) -> Result<Box<dyn FnOnce() + Send>, ()> {
+        if let Some(mut conn) = self.cache.state_redis_connection() {
+            let slot_key = self
+                .cache
+                .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
+            let active_key = self.cache.redis_key(CONC_ACTIVE_INDEX_KEY);
+            let script = acquire_slot_script();
+            let res: Option<i32> = self
+                .cache
+                .state_redis_op(async {
+                    script
+                        .key(&slot_key)
+                        .key(&active_key)
+                        .arg(self.slot_ttl_sec.to_string())
+                        .arg(max.to_string())
+                        .arg(token)
+                        .arg(scope)
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await;
+            match res {
+                Some(1) => {
+                    let release_cache = Arc::clone(&self.cache);
+                    let release_conn = conn.clone();
+                    let release_token = token.to_string();
+                    let release_scope = scope.to_string();
+                    let release_slot_key = slot_key.clone();
+                    let release_active_key = active_key.clone();
+                    let handle = tokio::runtime::Handle::try_current().ok();
+                    let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        if let Some(rt) = handle {
+                            rt.spawn(async move {
+                                let mut c = release_conn;
+                                let script = release_slot_script();
+                                let _: Option<i32> = release_cache
+                                    .state_redis_op(async {
+                                        script
+                                            .key(&release_slot_key)
+                                            .key(&release_active_key)
+                                            .arg(&release_token)
+                                            .arg(&release_scope)
+                                            .invoke_async(&mut c)
+                                            .await
+                                    })
+                                    .await;
+                            });
+                        }
+                    });
+                    return Ok(on_drop);
+                }
+                Some(_) => {
+                    return Err(());
+                }
+                None => {
+                    // Fail-open to local concurrency tracker if Redis timed out / tripped circuit.
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(self.slot_ttl_sec);
+        let mut entry = self.local_slots.entry(scope.to_string()).or_default();
+        entry.retain(|_, exp| *exp > now);
+        if entry.len() >= max as usize {
+            return Err(());
+        }
+        entry.insert(token.to_string(), expires);
+        drop(entry);
+
+        let slots = Arc::clone(&self.local_slots);
+        let drop_scope = scope.to_string();
+        let drop_token = token.to_string();
+        let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut remove_scope = false;
+            if let Some(mut map) = slots.get_mut(&drop_scope) {
+                map.remove(&drop_token);
+                if map.is_empty() {
+                    remove_scope = true;
+                }
+            }
+            if remove_scope {
+                slots.remove_if(&drop_scope, |_, m| m.is_empty());
+            }
+        });
+        Ok(on_drop)
+    }
+
+    fn prune_local_rpm(&self, now_ms: u64) {
+        if self.local_rpm.len() < MAX_LOCAL_RPM_ENTRIES {
+            return;
+        }
+        self.local_rpm.retain(|_, (_, exp)| *exp > now_ms);
+    }
+
+    async fn redis_now_sec(&self) -> Option<u64> {
+        let mut conn = self.cache.state_redis_connection()?;
+        let sec: Option<i64> = self
+            .cache
+            .state_redis_op(async {
+                let pair: (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await?;
+                Ok(pair.0)
+            })
+            .await;
+        sec.filter(|&s| s > 0).map(|s| s as u64)
     }
 
     /// Spawn a background tokio task that periodically flushes dirty billing deltas.
@@ -740,6 +1326,7 @@ impl GatewayAuthStore {
             .clone()
             .unwrap_or_else(|| ms_to_iso(now_ms));
         rec.quota_used += overlay.cost_usd;
+        rec.quota_requests_used = rec.effective_quota_requests_used() + overlay.quota_requests_used;
         rec.window_5h = roll_spend_window(
             &rec.window_5h,
             WINDOW_5H_MS,
@@ -762,10 +1349,13 @@ impl GatewayAuthStore {
             &now_iso_str,
         );
         if rec.status == "active" {
-            if let Some(limit) = rec.quota_limit {
-                if limit > 0.0 && rec.quota_used >= limit {
-                    rec.status = CompactString::const_new("quota_exhausted");
-                }
+            let usd_hit = rec
+                .quota_limit
+                .is_some_and(|limit| limit > 0.0 && rec.quota_used >= limit);
+            let req_limit = rec.effective_quota_requests();
+            let req_hit = req_limit > 0 && rec.quota_requests_used >= req_limit;
+            if usd_hit || req_hit {
+                rec.status = CompactString::const_new("quota_exhausted");
             }
         }
         rec
@@ -776,12 +1366,6 @@ impl GatewayAuthStore {
         key_hash: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let hash = key_hash.to_string();
-                sqlite
-                    .read(move |conn| load_api_key_sqlite(conn, &hash, false))
-                    .await
-            }
             StoreDatabase::Postgres(pool) => load_api_key_pg(pool, key_hash, false).await,
         }
     }
@@ -791,12 +1375,6 @@ impl GatewayAuthStore {
         key_id: &str,
     ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
         match &self.db {
-            StoreDatabase::Sqlite(sqlite) => {
-                let id = key_id.to_string();
-                sqlite
-                    .read(move |conn| load_api_key_sqlite(conn, &id, true))
-                    .await
-            }
             StoreDatabase::Postgres(pool) => load_api_key_pg(pool, key_id, true).await,
         }
     }
@@ -805,7 +1383,7 @@ impl GatewayAuthStore {
         if entry.is_empty() {
             return;
         }
-        if let Some(mut conn) = self.cache.redis_connection() {
+        if let Some(mut conn) = self.cache.state_redis_connection() {
             let hash_key = self
                 .cache
                 .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, entry.key_id));
@@ -813,7 +1391,7 @@ impl GatewayAuthStore {
             let script = accumulate_key_usage_script();
             let res: Option<i32> = self
                 .cache
-                .redis_op(async {
+                .state_redis_op(async {
                     script
                         .key(&hash_key)
                         .key(&dirty_key)
@@ -844,19 +1422,23 @@ impl GatewayAuthStore {
             .or_insert_with(|| entry.clone());
     }
 
-    async fn reclaim_redis_inflight_keys(&self, key_ids: &[String]) -> usize {
-        if key_ids.is_empty() {
+    async fn reclaim_redis_inflight_items(
+        &self,
+        items: &[(String, Option<String>)],
+        now_ms: u64,
+    ) -> usize {
+        if items.is_empty() {
             return 0;
         }
-        let Some(mut conn) = self.cache.redis_connection() else {
+        let Some(mut conn) = self.cache.state_redis_connection() else {
             return 0;
         };
         let dirty_key = self.cache.redis_key(BILLING_DIRTY_SET_KEY);
         let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
         let script = reclaim_key_usage_script();
         let mut reclaimed = 0usize;
-        for key_id in key_ids {
-            if self.cache.is_redis_circuit_open() {
+        for (key_id, expected_gen) in items {
+            if self.cache.is_state_redis_circuit_open() {
                 break;
             }
             let delta_key = self
@@ -865,21 +1447,38 @@ impl GatewayAuthStore {
             let inflight_key = self
                 .cache
                 .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, key_id));
+            let expected_arg = expected_gen.as_deref().unwrap_or("");
+            let now_arg = if expected_gen.is_some() {
+                "0".to_string()
+            } else {
+                now_ms.to_string()
+            };
             let res: Option<i32> = self
                 .cache
-                .redis_op(async {
+                .state_redis_op(async {
                     script
                         .key(&delta_key)
                         .key(&inflight_key)
                         .key(&dirty_key)
                         .key(&zset_key)
                         .arg(key_id)
+                        .arg(expected_arg)
+                        .arg(&now_arg)
                         .invoke_async(&mut conn)
                         .await
                 })
                 .await;
             if let Some(v) = res {
-                self.pending_recover_keys.lock().remove(key_id);
+                let mut guard = self.pending_recover_keys.lock();
+                let should_clear = match (guard.get(key_id), expected_gen.as_ref()) {
+                    (Some(Some(stored)), Some(used)) => stored == used,
+                    (Some(_), None) => true,
+                    (Some(None), Some(_)) => true,
+                    (None, _) => false,
+                };
+                if should_clear {
+                    guard.remove(key_id);
+                }
                 if v > 0 {
                     reclaimed += 1;
                 }
@@ -888,29 +1487,30 @@ impl GatewayAuthStore {
         reclaimed
     }
 
-    /// Pop up to `batch_size` dirty billing deltas using lossless two-phase Redis Lua
-    /// (`RECLAIM` expired 30s ZSET leases -> `SRANDMEMBER` -> `CLAIM` -> `ACK`) plus local fallback.
-    pub async fn pop_dirty_billing_entries(
-        &self,
-        batch_size: usize,
-    ) -> (Vec<AccumulatedBillingDelta>, usize) {
+    /// Claim up to `batch_size` dirty billing deltas using F05 lease-generation Redis Lua
+    /// (`RECLAIM` expired 30s ZSET leases -> `SRANDMEMBER` -> `CLAIM` with `_lease_gen`) plus local fallback.
+    /// Does NOT delete Redis `inflight` keys until the caller explicitly invokes
+    /// [`ack_claimed_billing_entries`] after PG18 persistence succeeds (or [`reclaim_claimed_billing_entries`] on failure).
+    pub async fn claim_dirty_billing_entries(&self, batch_size: usize) -> ClaimedBillingBatch {
         let limit = batch_size.clamp(1, 5_000);
         let mut merged: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
+        let mut redis_claims: Vec<(String, String)> = Vec::new();
+        let mut local_entries: Vec<AccumulatedBillingDelta> = Vec::new();
         let mut reclaimed_count = 0usize;
 
-        if let Some(mut conn) = self.cache.redis_connection() {
+        if let Some(mut conn) = self.cache.state_redis_connection() {
             let dirty_key = self.cache.redis_key(BILLING_DIRTY_SET_KEY);
             let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
             let now_ms = current_time_ms();
 
-            // Step A: Reclaim pending recovery keys + lease-expired inflight keys.
-            let mut to_reclaim: HashSet<String> = {
+            // Step A: Reclaim pending recovery keys (with lease_gen) + lease-expired inflight keys.
+            let mut to_reclaim: BTreeMap<String, Option<String>> = {
                 let guard = self.pending_recover_keys.lock();
-                guard.iter().cloned().collect()
+                guard.iter().map(|(k, g)| (k.clone(), g.clone())).collect()
             };
             let expired: Option<Vec<String>> = self
                 .cache
-                .redis_op(async {
+                .state_redis_op(async {
                     redis::cmd("ZRANGEBYSCORE")
                         .arg(&zset_key)
                         .arg("-inf")
@@ -925,20 +1525,20 @@ impl GatewayAuthStore {
             if let Some(list) = expired {
                 for id in list {
                     if !id.is_empty() {
-                        to_reclaim.insert(id);
+                        to_reclaim.entry(id).or_insert(None);
                     }
                 }
             }
-            if !to_reclaim.is_empty() && !self.cache.is_redis_circuit_open() {
-                let ids: Vec<String> = to_reclaim.into_iter().collect();
-                reclaimed_count += self.reclaim_redis_inflight_keys(&ids).await;
+            if !to_reclaim.is_empty() && !self.cache.is_state_redis_circuit_open() {
+                let items: Vec<(String, Option<String>)> = to_reclaim.into_iter().collect();
+                reclaimed_count += self.reclaim_redis_inflight_items(&items, now_ms).await;
             }
 
-            // Step B: Peek candidate dirty keyIds via SRANDMEMBER (non-destructive).
-            if !self.cache.is_redis_circuit_open() {
+            // Step B: Peek candidate dirty keyIds via SRANDMEMBER and move them to inflight under a unique `_lease_gen`.
+            if !self.cache.is_state_redis_circuit_open() {
                 let picked: Option<Vec<String>> = self
                     .cache
-                    .redis_op(async {
+                    .state_redis_op(async {
                         redis::cmd("SRANDMEMBER")
                             .arg(&dirty_key)
                             .arg(limit as isize)
@@ -950,13 +1550,18 @@ impl GatewayAuthStore {
                     if !key_ids.is_empty() {
                         let lease_until = now_ms + self.inflight_lease_ms;
                         let claim_script = claim_key_usage_script();
-                        let mut acked_ids = Vec::new();
-                        let mut failed_ids = Vec::new();
+                        let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
+                        let mut failed_items: Vec<(String, Option<String>)> = Vec::new();
+                        let mut empty_claims: Vec<(String, String)> = Vec::new();
 
                         for key_id in key_ids {
-                            if self.cache.is_redis_circuit_open() {
+                            if !seen.insert(key_id.clone()) {
+                                continue;
+                            }
+                            if self.cache.is_state_redis_circuit_open() {
                                 break;
                             }
+                            let lease_gen = uuid::Uuid::new_v4().simple().to_string();
                             let delta_key = self
                                 .cache
                                 .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, key_id));
@@ -965,7 +1570,7 @@ impl GatewayAuthStore {
                                 .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, key_id));
                             let res: Option<Vec<String>> = self
                                 .cache
-                                .redis_op(async {
+                                .state_redis_op(async {
                                     claim_script
                                         .key(&delta_key)
                                         .key(&inflight_key)
@@ -974,61 +1579,54 @@ impl GatewayAuthStore {
                                         .arg(&key_id)
                                         .arg(now_ms.to_string())
                                         .arg(lease_until.to_string())
+                                        .arg(&lease_gen)
                                         .invoke_async(&mut conn)
                                         .await
                                 })
                                 .await;
                             match res {
                                 Some(raw) => {
+                                    if raw.is_empty() {
+                                        continue;
+                                    }
                                     if let Some(parsed) = parse_redis_hash_reply(&key_id, &raw) {
                                         if !parsed.is_empty() {
                                             merged.insert(key_id.clone(), parsed);
-                                            acked_ids.push(key_id);
+                                            redis_claims.push((key_id, lease_gen));
+                                        } else {
+                                            empty_claims.push((key_id, lease_gen));
                                         }
+                                    } else {
+                                        empty_claims.push((key_id, lease_gen));
                                     }
                                 }
                                 None => {
-                                    failed_ids.push(key_id);
+                                    failed_items.push((key_id, Some(lease_gen)));
                                 }
                             }
                         }
 
-                        // Step C: ACK claimed keys ONLY after receiving payloads.
-                        if !acked_ids.is_empty() && !self.cache.is_redis_circuit_open() {
-                            let mut pipe = redis::pipe();
-                            for id in &acked_ids {
-                                pipe.cmd("DEL").arg(
-                                    self.cache
-                                        .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, id)),
-                                );
-                            }
-                            let mut zrem_cmd = redis::cmd("ZREM");
-                            zrem_cmd.arg(&zset_key);
-                            for id in &acked_ids {
-                                zrem_cmd.arg(id);
-                            }
-                            pipe.add_command(zrem_cmd);
-                            let _: Option<()> = self
-                                .cache
-                                .redis_op(async { pipe.query_async(&mut conn).await })
-                                .await;
+                        if !empty_claims.is_empty() && !self.cache.is_state_redis_circuit_open() {
+                            let _ = self.ack_claimed_billing_entries(&empty_claims).await;
                         }
 
-                        if !failed_ids.is_empty() {
+                        if !failed_items.is_empty() {
                             {
                                 let mut guard = self.pending_recover_keys.lock();
-                                for id in &failed_ids {
-                                    guard.insert(id.clone());
+                                for (id, gen_opt) in &failed_items {
+                                    guard.insert(id.clone(), gen_opt.clone());
                                 }
                             }
-                            let _ = self.reclaim_redis_inflight_keys(&failed_ids).await;
+                            let _ = self
+                                .reclaim_redis_inflight_items(&failed_items, now_ms)
+                                .await;
                         }
                     }
                 }
             }
         }
 
-        // Drain locally buffered dirty entries (no-Redis mode or transient fallback).
+        // Step C: Drain locally buffered dirty entries (no-Redis mode or transient fallback).
         if !self.local_dirty_queue.is_empty() && merged.len() < limit {
             let candidate_keys: Vec<String> = self
                 .local_dirty_queue
@@ -1042,6 +1640,7 @@ impl GatewayAuthStore {
                 }
                 if let Some((_, delta)) = self.local_dirty_queue.remove(&key_id) {
                     if !delta.is_empty() {
+                        local_entries.push(delta.clone());
                         merged
                             .entry(key_id)
                             .and_modify(|e| e.merge_from(&delta))
@@ -1054,7 +1653,103 @@ impl GatewayAuthStore {
         // BTreeMap guarantees deterministic key_id ascending order; also run explicit helper.
         let mut entries: Vec<AccumulatedBillingDelta> = merged.into_values().collect();
         sort_billing_entries_by_key_id(&mut entries);
-        (entries, reclaimed_count)
+        ClaimedBillingBatch {
+            entries,
+            redis_claims,
+            local_entries,
+            reclaimed: reclaimed_count,
+        }
+    }
+
+    /// Post-commit ACK of claimed Redis `inflight` hashes guarded by `_lease_gen` (`ACK_KEY_USAGE_LUA`).
+    /// Stale callers with an outdated `lease_gen` return `0` without deleting another worker's lease.
+    pub async fn ack_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
+        if claims.is_empty() {
+            return 0;
+        }
+        let Some(mut conn) = self.cache.state_redis_connection() else {
+            tracing::warn!(
+                claim_count = claims.len(),
+                "state redis unavailable during post-commit billing ACK; leases will expire naturally"
+            );
+            return 0;
+        };
+        let zset_key = self.cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
+        let ack_script = ack_key_usage_script();
+        let mut acked = 0usize;
+        for (key_id, lease_gen) in claims {
+            if self.cache.is_state_redis_circuit_open() {
+                tracing::warn!(
+                    key_id = %key_id,
+                    "state redis circuit open during post-commit billing ACK; lease left for expiry recovery"
+                );
+                break;
+            }
+            let inflight_key = self
+                .cache
+                .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, key_id));
+            let res: Option<i32> = self
+                .cache
+                .state_redis_op(async {
+                    ack_script
+                        .key(&inflight_key)
+                        .key(&zset_key)
+                        .arg(key_id)
+                        .arg(lease_gen)
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await;
+            match res {
+                Some(v) if v > 0 => acked += 1,
+                Some(_) => {
+                    tracing::debug!(
+                        key_id = %key_id,
+                        "post-commit billing ACK skipped due to superseded or missing lease generation"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        key_id = %key_id,
+                        "post-commit billing ACK failed transiently against state redis"
+                    );
+                }
+            }
+        }
+        acked
+    }
+
+    /// Reclaim unacknowledged Redis `inflight` deltas back into live `delta` + `dirty` on DB failure,
+    /// guarded by `_lease_gen` (`RECLAIM_KEY_USAGE_LUA`). Queues `(key_id, Some(lease_gen))` for
+    /// next-pass recovery if Redis itself is transiently unreachable.
+    pub async fn reclaim_claimed_billing_entries(&self, claims: &[(String, String)]) -> usize {
+        if claims.is_empty() {
+            return 0;
+        }
+        {
+            let mut guard = self.pending_recover_keys.lock();
+            for (key_id, lease_gen) in claims {
+                guard.insert(key_id.clone(), Some(lease_gen.clone()));
+            }
+        }
+        let items: Vec<(String, Option<String>)> = claims
+            .iter()
+            .map(|(k, g)| (k.clone(), Some(g.clone())))
+            .collect();
+        self.reclaim_redis_inflight_items(&items, 0).await
+    }
+
+    /// Compatibility helper: pop and immediately ACK dirty billing deltas.
+    /// Production write-behind flusher uses [`claim_dirty_billing_entries`] + post-commit [`ack_claimed_billing_entries`].
+    pub async fn pop_dirty_billing_entries(
+        &self,
+        batch_size: usize,
+    ) -> (Vec<AccumulatedBillingDelta>, usize) {
+        let batch = self.claim_dirty_billing_entries(batch_size).await;
+        if !batch.redis_claims.is_empty() {
+            let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
+        }
+        (batch.entries, batch.reclaimed)
     }
 
     async fn readd_dirty_entries(&self, entries: &[AccumulatedBillingDelta]) {
@@ -1100,37 +1795,35 @@ impl GatewayAuthStore {
             StoreDatabase::Postgres(pool) => {
                 apply_billing_batch_pg(pool, &sorted, now_iso_str, strong_commit).await
             }
-            StoreDatabase::Sqlite(sqlite) => {
-                let iso = now_iso_str.to_string();
-                sqlite
-                    .write(move |conn| apply_billing_batch_sqlite(conn, &sorted, &iso))
-                    .await
-            }
         }
     }
 
-    /// Flush up to `batch_size` dirty billing deltas to PG18 (sorted `UNNEST`) or SQLite WAL.
-    /// On DB failure, re-adds all entries additively so zero billing deltas are ever lost.
+    /// Flush up to `batch_size` dirty billing deltas to PG18 (sorted `UNNEST`).
+    /// Follows F05 post-commit lease-generation ACK: Redis `inflight` hashes stay intact until PG18
+    /// commits; on DB failure, reclaims claimed Redis keys (by `lease_gen`) and re-adds local entries.
     pub async fn flush_pending_billing(
         &self,
         batch_size: usize,
     ) -> Result<BillingFlushReport, StoreError> {
-        let (entries, reclaimed) = self.pop_dirty_billing_entries(batch_size).await;
-        if entries.is_empty() {
+        let batch = self.claim_dirty_billing_entries(batch_size).await;
+        if batch.entries.is_empty() {
             return Ok(BillingFlushReport {
                 flushed: 0,
                 failed: 0,
-                reclaimed,
+                reclaimed: batch.reclaimed,
             });
         }
         let now_ms = current_time_ms();
         let now_iso_str = ms_to_iso(now_ms);
         match self
-            .apply_billing_batch_to_db(&entries, now_ms, &now_iso_str, false)
+            .apply_billing_batch_to_db(&batch.entries, now_ms, &now_iso_str, false)
             .await
         {
             Ok(updated_rows) => {
-                for entry in &entries {
+                if !batch.redis_claims.is_empty() {
+                    let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
+                }
+                for entry in &batch.entries {
                     self.subtract_local_overlay(entry);
                 }
                 let mut exhausted_cache_keys = Vec::new();
@@ -1177,13 +1870,20 @@ impl GatewayAuthStore {
                         .await;
                 }
                 Ok(BillingFlushReport {
-                    flushed: entries.len(),
+                    flushed: batch.entries.len(),
                     failed: 0,
-                    reclaimed,
+                    reclaimed: batch.reclaimed,
                 })
             }
             Err(err) => {
-                self.readd_dirty_entries(&entries).await;
+                if !batch.redis_claims.is_empty() {
+                    let _ = self
+                        .reclaim_claimed_billing_entries(&batch.redis_claims)
+                        .await;
+                }
+                if !batch.local_entries.is_empty() {
+                    self.readd_dirty_entries(&batch.local_entries).await;
+                }
                 Err(err)
             }
         }
@@ -1300,10 +2000,14 @@ impl AuthStore for GatewayAuthStore {
         let now_ms = current_time_ms();
 
         // 0. Synthetic auth parity (`src/server.mjs` `requireAuthAsync`):
-        //    Panel session tokens (`kin-panel-*` from `data/panel-sessions.json`) and
-        //    Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass DB & negative cache.
-        if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms) {
-            return Ok(Some(panel_rec));
+        //    Panel session tokens (`kin-panel-*` from `redis-state` -> PG `panel_sessions` ->
+        //    legacy `data/panel-sessions.json`, validated fail-closed against `users` / env-admin)
+        //    and Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass `api_keys` cache.
+        if raw_key.starts_with(PANEL_TOKEN_PREFIX) {
+            if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms).await {
+                return Ok(Some(panel_rec));
+            }
+            return Ok(self.verify_master_api_key(raw_key));
         }
         if let Some(master_rec) = self.verify_master_api_key(raw_key) {
             return Ok(Some(master_rec));
@@ -1351,7 +2055,7 @@ impl AuthStore for GatewayAuthStore {
             }
         }
 
-        // 4. Authoritative DB lookup (SQLite read pool / PG18 pool)
+        // 4. Authoritative DB lookup (PG18 pool)
         let db_rec = self.load_key_by_hash_from_db(&hash).await?;
         let Some(rec) = db_rec else {
             self.cache.set_neg_cached(hash, self.neg_ttl);
@@ -1384,106 +2088,434 @@ impl AuthStore for GatewayAuthStore {
         key_id: &str,
         max: u32,
     ) -> Result<ConcurrencyPermit, StoreError> {
+        self.acquire_key_and_user_concurrency(key_id, max, None, 0)
+            .await
+    }
+
+    async fn acquire_key_and_user_concurrency(
+        &self,
+        key_id: &str,
+        key_max: u32,
+        user_id: Option<&str>,
+        user_max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
         let seq = self.slot_seq.fetch_add(1, Ordering::Relaxed);
         let token = format!("{}:{}:{seq}", std::process::id(), current_time_ms());
 
-        if max == 0 {
-            return Ok(ConcurrencyPermit::new(key_id, token, None));
-        }
-
-        let scope = format!("key:{key_id}");
-        if let Some(mut conn) = self.cache.redis_connection() {
-            let slot_key = self
-                .cache
-                .redis_key(&format!("{}{}", CONC_SLOT_PREFIX, scope));
-            let active_key = self.cache.redis_key(CONC_ACTIVE_INDEX_KEY);
-            let script = acquire_slot_script();
-            let res: Option<i32> = self
-                .cache
-                .redis_op(async {
-                    script
-                        .key(&slot_key)
-                        .key(&active_key)
-                        .arg(self.slot_ttl_sec.to_string())
-                        .arg(max.to_string())
-                        .arg(&token)
-                        .arg(&scope)
-                        .invoke_async(&mut conn)
-                        .await
-                })
-                .await;
-            match res {
-                Some(1) => {
-                    let release_cache = Arc::clone(&self.cache);
-                    let release_conn = conn.clone();
-                    let release_token = token.clone();
-                    let release_scope = scope.clone();
-                    let release_slot_key = slot_key.clone();
-                    let release_active_key = active_key.clone();
-                    let handle = tokio::runtime::Handle::try_current().ok();
-                    let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
-                        if let Some(rt) = handle {
-                            rt.spawn(async move {
-                                let mut c = release_conn;
-                                let script = release_slot_script();
-                                let _: Option<i32> = release_cache
-                                    .redis_op(async {
-                                        script
-                                            .key(&release_slot_key)
-                                            .key(&release_active_key)
-                                            .arg(&release_token)
-                                            .arg(&release_scope)
-                                            .invoke_async(&mut c)
-                                            .await
-                                    })
-                                    .await;
-                            });
-                        }
-                    });
-                    return Ok(ConcurrencyPermit::new(key_id, token, Some(on_drop)));
-                }
-                Some(_) => {
+        let key_release = if key_max > 0 {
+            let scope = format!("key:{key_id}");
+            match self.acquire_scope_slot(&scope, &token, key_max).await {
+                Ok(cb) => Some(cb),
+                Err(()) => {
                     return Err(StoreError::ConcurrencyLimitExceeded {
                         key_id: key_id.to_string(),
-                        max,
+                        max: key_max,
                     });
                 }
-                None => {
-                    // Fail-open to local concurrency tracker if Redis timed out / tripped circuit.
+            }
+        } else {
+            None
+        };
+
+        let user_release = if user_max > 0 {
+            if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let scope = format!("user:{uid}");
+                match self.acquire_scope_slot(&scope, &token, user_max).await {
+                    Ok(cb) => Some(cb),
+                    Err(()) => {
+                        if let Some(cb) = key_release {
+                            cb();
+                        }
+                        return Err(StoreError::UserConcurrencyLimitExceeded {
+                            user_id: uid.to_string(),
+                            max: user_max,
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let on_drop: Option<Box<dyn FnOnce() + Send>> = match (key_release, user_release) {
+            (None, None) => None,
+            (Some(k), None) => Some(k),
+            (None, Some(u)) => Some(u),
+            (Some(k), Some(u)) => Some(Box::new(move || {
+                k();
+                u();
+            })),
+        };
+        Ok(ConcurrencyPermit::new(key_id, token, on_drop))
+    }
+
+    async fn check_and_incr_rpm(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        if let Some(now_sec) = self.redis_now_sec().await {
+            if let Some(mut conn) = self.cache.state_redis_connection() {
+                let bucket = now_sec / WIN_SEC;
+                let reset_sec = (bucket + 1) * WIN_SEC;
+                let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+                let rkey = self
+                    .cache
+                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+                let count_opt: Option<i64> = self
+                    .cache
+                    .state_redis_op(async {
+                        let count: i64 =
+                            redis::cmd("INCR").arg(&rkey).query_async(&mut conn).await?;
+                        let _: i64 = redis::cmd("EXPIRE")
+                            .arg(&rkey)
+                            .arg((WIN_SEC * 2) as i64)
+                            .query_async(&mut conn)
+                            .await?;
+                        Ok(count)
+                    })
+                    .await;
+                if let Some(raw_count) = count_opt {
+                    let count = raw_count.max(0) as u32;
+                    if count > limit {
+                        let mut decr_conn = conn;
+                        let _: Option<i64> = self
+                            .cache
+                            .state_redis_op(async {
+                                redis::cmd("DECR")
+                                    .arg(&rkey)
+                                    .query_async(&mut decr_conn)
+                                    .await
+                            })
+                            .await;
+                        return Ok(RpmCheckResult {
+                            allowed: false,
+                            current: limit.max(count.saturating_sub(1)),
+                            limit,
+                            retry_after_sec,
+                            reset_at_ms: reset_sec * 1_000,
+                        });
+                    }
+                    return Ok(RpmCheckResult {
+                        allowed: true,
+                        current: count,
+                        limit,
+                        retry_after_sec: 0,
+                        reset_at_ms: reset_sec * 1_000,
+                    });
                 }
             }
         }
 
-        // In-process concurrency tracker fallback.
-        let now = Instant::now();
-        let expires = now + Duration::from_secs(self.slot_ttl_sec);
-        let mut entry = self.local_slots.entry(key_id.to_string()).or_default();
-        entry.retain(|_, exp| *exp > now);
-        if entry.len() >= max as usize {
-            return Err(StoreError::ConcurrencyLimitExceeded {
-                key_id: key_id.to_string(),
-                max,
+        // Local fixed-window bucket fallback matching `ConcurrencyCache.checkAndIncrRpm`.
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let local_key = format!("key:{key_id}:{bucket}");
+        self.prune_local_rpm(now_ms);
+        let expires_at_ms = (reset_sec + WIN_SEC) * 1_000;
+        let mut entry = self
+            .local_rpm
+            .entry(local_key)
+            .or_insert((0, expires_at_ms));
+        if entry.1 <= now_ms {
+            *entry = (0, expires_at_ms);
+        }
+        if entry.0 >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current: entry.0,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
             });
         }
-        entry.insert(token.clone(), expires);
-        drop(entry);
+        entry.0 += 1;
+        Ok(RpmCheckResult {
+            allowed: true,
+            current: entry.0,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+        })
+    }
 
-        let slots = Arc::clone(&self.local_slots);
-        let drop_key_id = key_id.to_string();
-        let drop_token = token.clone();
-        let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let mut remove_key = false;
-            if let Some(mut map) = slots.get_mut(&drop_key_id) {
-                map.remove(&drop_token);
-                if map.is_empty() {
-                    remove_key = true;
+    async fn peek_rpm_count(&self, key_id: &str, now_ms: u64) -> u32 {
+        if key_id.is_empty() {
+            return 0;
+        }
+        const WIN_SEC: u64 = 60;
+        if let Some(now_sec) = self.redis_now_sec().await {
+            if let Some(mut conn) = self.cache.state_redis_connection() {
+                let bucket = now_sec / WIN_SEC;
+                let rkey = self
+                    .cache
+                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+                let val: Option<Option<String>> = self
+                    .cache
+                    .state_redis_op(async {
+                        redis::cmd("GET").arg(&rkey).query_async(&mut conn).await
+                    })
+                    .await;
+                if let Some(raw_opt) = val {
+                    return raw_opt
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .max(0) as u32;
                 }
             }
-            if remove_key {
-                slots.remove_if(&drop_key_id, |_, m| m.is_empty());
+        }
+        let bucket = (now_ms / 1_000) / WIN_SEC;
+        let local_key = format!("key:{key_id}:{bucket}");
+        self.local_rpm
+            .get(&local_key)
+            .filter(|e| e.1 > now_ms)
+            .map(|e| e.0)
+            .unwrap_or(0)
+    }
+
+    async fn check_rpm_peek(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        if let Some(now_sec) = self.redis_now_sec().await {
+            if let Some(mut conn) = self.cache.state_redis_connection() {
+                let bucket = now_sec / WIN_SEC;
+                let reset_sec = (bucket + 1) * WIN_SEC;
+                let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+                let rkey = self
+                    .cache
+                    .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+                let val: Option<Option<String>> = self
+                    .cache
+                    .state_redis_op(async {
+                        redis::cmd("GET").arg(&rkey).query_async(&mut conn).await
+                    })
+                    .await;
+                if let Some(raw_opt) = val {
+                    let count = raw_opt
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        .max(0) as u32;
+                    if count >= limit {
+                        return Ok(RpmCheckResult {
+                            allowed: false,
+                            current: count,
+                            limit,
+                            retry_after_sec,
+                            reset_at_ms: reset_sec * 1_000,
+                        });
+                    }
+                    return Ok(RpmCheckResult {
+                        allowed: true,
+                        current: count,
+                        limit,
+                        retry_after_sec: 0,
+                        reset_at_ms: reset_sec * 1_000,
+                    });
+                }
             }
-        });
-        Ok(ConcurrencyPermit::new(key_id, token, Some(on_drop)))
+        }
+
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let local_key = format!("key:{key_id}:{bucket}");
+        let count = self
+            .local_rpm
+            .get(&local_key)
+            .filter(|e| e.1 > now_ms)
+            .map(|e| e.0)
+            .unwrap_or(0);
+        if count >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current: count,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
+            });
+        }
+        Ok(RpmCheckResult {
+            allowed: true,
+            current: count,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+        })
+    }
+
+    async fn rollback_rpm(&self, key_id: &str, reset_at_ms: u64) {
+        const WIN_SEC: u64 = 60;
+        if key_id.is_empty() || reset_at_ms < WIN_SEC * 1_000 {
+            return;
+        }
+        let bucket = (reset_at_ms / 1_000 / WIN_SEC).saturating_sub(1);
+        if let Some(mut conn) = self.cache.state_redis_connection() {
+            let rkey = self
+                .cache
+                .redis_key(&format!("{RPM_KEY_PREFIX}key:{key_id}:{bucket}"));
+            let rolled: Option<i64> = self
+                .cache
+                .state_redis_op(async {
+                    redis::Script::new(
+                        "local v = tonumber(redis.call('GET', KEYS[1]) or '0') or 0; \
+                         if v > 0 then return redis.call('DECR', KEYS[1]) end; \
+                         return 0",
+                    )
+                    .key(&rkey)
+                    .invoke_async(&mut conn)
+                    .await
+                })
+                .await;
+            if rolled.is_some() {
+                return;
+            }
+        }
+        let local_key = format!("key:{key_id}:{bucket}");
+        if let Some(mut entry) = self.local_rpm.get_mut(&local_key) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+
+    async fn active_concurrency_counts(
+        &self,
+        key_id: &str,
+        user_id: Option<&str>,
+    ) -> (usize, usize) {
+        let key_cnt = self.count_scope_slots(&format!("key:{key_id}")).await;
+        let user_cnt = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(uid) => self.count_scope_slots(&format!("user:{uid}")).await,
+            None => 0,
+        };
+        (key_cnt, user_cnt)
+    }
+
+    async fn key_usage_periods(
+        &self,
+        key_id: &str,
+        periods: &[KeyUsagePeriodSpec],
+    ) -> Result<BTreeMap<String, KeyUsagePeriodBucket>, StoreError> {
+        let mut sorted: Vec<KeyUsagePeriodSpec> = periods.to_vec();
+        sorted.sort_by(|a, b| b.since.cmp(&a.since));
+        if key_id.is_empty() || sorted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let raw_rows = match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                query_key_usage_periods_pg(pool, key_id, &sorted).await?
+            }
+        };
+        Ok(fold_key_period_rows(&sorted, &raw_rows))
+    }
+
+    async fn key_recent_requests(
+        &self,
+        key_id: &str,
+        limit: usize,
+        before: Option<&KeyRecentCursor>,
+    ) -> Result<KeyRecentRequestsPage, StoreError> {
+        if key_id.is_empty() {
+            return Ok(KeyRecentRequestsPage::default());
+        }
+        let n = limit.clamp(1, KEY_SELF_RECENT_MAX);
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                query_key_recent_requests_pg(pool, key_id, n, before).await
+            }
+        }
+    }
+
+    async fn read_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        let key_s = key.trim();
+        if key_s.is_empty() {
+            return Ok(None);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = client
+                    .query_opt(
+                        "SELECT value FROM settings WHERE key = $1::text LIMIT 1",
+                        &[&key_s],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                Ok(row.and_then(|r| {
+                    let s: String = r.get(0);
+                    serde_json::from_str::<serde_json::Value>(&s).ok()
+                }))
+            }
+        }
+    }
+
+    async fn load_account_extra_json(
+        &self,
+        account_id: Option<&str>,
+        vm_id: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let aid = account_id.map(str::trim).filter(|s| !s.is_empty());
+        let vid = vm_id.map(str::trim).filter(|s| !s.is_empty());
+        if aid.is_none() && vid.is_none() {
+            return Ok(None);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = if let Some(a) = aid {
+                    client
+                        .query_opt(
+                            "SELECT extra FROM accounts WHERE id = $1::text AND deleted_at IS NULL LIMIT 1",
+                            &[&a],
+                        )
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?
+                } else {
+                    None
+                };
+                let row = match row {
+                    Some(r) => Some(r),
+                    None => {
+                        if let Some(v) = vid {
+                            client
+                                .query_opt(
+                                    "SELECT extra FROM accounts WHERE vm_id = $1::text AND deleted_at IS NULL LIMIT 1",
+                                    &[&v],
+                                )
+                                .await
+                                .map_err(|e| StoreError::Database(e.to_string()))?
+                        } else {
+                            None
+                        }
+                    }
+                };
+                Ok(row.and_then(|r| {
+                    let s: String = r.get(0);
+                    serde_json::from_str::<serde_json::Value>(&s).ok()
+                }))
+            }
+        }
     }
 
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
@@ -1514,6 +2546,8 @@ impl AuthStore for GatewayAuthStore {
         if let Some(base) = base_rec {
             let mut next = base.clone();
             next.quota_used += acc.cost_usd;
+            next.quota_requests_used =
+                next.effective_quota_requests_used() + acc.quota_requests_used;
             next.window_5h = roll_spend_window(
                 &base.window_5h,
                 WINDOW_5H_MS,
@@ -1540,6 +2574,8 @@ impl AuthStore for GatewayAuthStore {
                 .quota_limit
                 .map(|lim| lim > 0.0 && next.quota_used >= lim)
                 .unwrap_or(false);
+            let req_limit = next.effective_quota_requests();
+            let req_hit = req_limit > 0 && next.quota_requests_used >= req_limit;
             let win_hit = [
                 (&next.window_5h, WINDOW_5H_MS),
                 (&next.window_1d, WINDOW_1D_MS),
@@ -1552,10 +2588,10 @@ impl AuthStore for GatewayAuthStore {
                     .unwrap_or(false)
             });
 
-            if usd_hit && next.status == "active" {
+            if (usd_hit || req_hit) && next.status == "active" {
                 next.status = CompactString::const_new("quota_exhausted");
             }
-            if usd_hit || win_hit {
+            if usd_hit || req_hit || win_hit {
                 hit_cap = true;
             }
             projected = Some(next);
@@ -1664,295 +2700,6 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-fn load_api_key_sqlite(
-    conn: &rusqlite::Connection,
-    lookup: &str,
-    by_id: bool,
-) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-    let where_col = if by_id { "k.id" } else { "k.key_hash" };
-    let sql = format!(
-        "SELECT
-            k.id,
-            COALESCE(k.key_hash, ''),
-            k.user_id,
-            COALESCE(k.status, 'active'),
-            COALESCE(k.allowed_vms, '[]'),
-            k.vm_pool_id,
-            COALESCE(k.allowed_models, '[]'),
-            COALESCE(k.quota, 0.0),
-            COALESCE(k.quota_used, 0.0),
-            COALESCE(k.rate_limit_5h, 0.0),
-            COALESCE(k.usage_5h, 0.0),
-            k.window_5h_start,
-            COALESCE(k.rate_limit_1d, 0.0),
-            COALESCE(k.usage_1d, 0.0),
-            k.window_1d_start,
-            COALESCE(k.rate_limit_7d, 0.0),
-            COALESCE(k.usage_7d, 0.0),
-            k.window_7d_start,
-            COALESCE(k.max_concurrency, 0),
-            COALESCE(k.category, 'oauth'),
-            COALESCE(k.group_type, 'all'),
-            k.group_id,
-            k.expires_at,
-            COALESCE(k.quota_requests, 0),
-            COALESCE(k.quota_requests_used, 0),
-            COALESCE(k.rpm, 0)
-         FROM api_keys k
-         WHERE {where_col} = ?1 AND k.deleted_at IS NULL
-         LIMIT 1"
-    );
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let mut rows = stmt
-        .query(rusqlite::params![lookup])
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let Some(row) = rows
-        .next()
-        .map_err(|e| StoreError::Database(e.to_string()))?
-    else {
-        return Ok(None);
-    };
-
-    let id: String = row
-        .get(0)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let key_hash: String = row
-        .get(1)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let user_id: Option<String> = row
-        .get(2)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let status: String = row
-        .get(3)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let allowed_vms_raw: String = row
-        .get(4)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let vm_pool_id: Option<String> = row
-        .get(5)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let allowed_models_raw: String = row
-        .get(6)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let quota: f64 = row
-        .get(7)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let quota_used: f64 = row
-        .get(8)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rate_limit_5h: f64 = row
-        .get(9)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let usage_5h: f64 = row
-        .get(10)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let window_5h_start: Option<String> = row
-        .get(11)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rate_limit_1d: f64 = row
-        .get(12)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let usage_1d: f64 = row
-        .get(13)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let window_1d_start: Option<String> = row
-        .get(14)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rate_limit_7d: f64 = row
-        .get(15)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let usage_7d: f64 = row
-        .get(16)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let window_7d_start: Option<String> = row
-        .get(17)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let max_concurrency_raw: i64 = row
-        .get(18)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let category: String = row
-        .get(19)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let group_type: String = row
-        .get(20)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let group_id: Option<i64> = row
-        .get(21)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let expires_at: Option<String> = row
-        .get(22)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let quota_requests: i64 = row
-        .get(23)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let quota_requests_used: i64 = row
-        .get(24)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    let rpm: i64 = row
-        .get(25)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    // Check owner status in `users` when `user_id` is set (matching `api-keys.mjs`).
-    let mut role = CompactString::const_new("user");
-    if let Some(ref uid) = user_id {
-        let owner_res: Result<(String, String), rusqlite::Error> = conn.query_row(
-            "SELECT status, COALESCE(role, 'user') FROM users WHERE id = ?1 AND deleted_at IS NULL",
-            rusqlite::params![uid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        );
-        match owner_res {
-            Ok((owner_status, owner_role)) => {
-                if owner_status != "active" {
-                    return Ok(None);
-                }
-                role = CompactString::from(owner_role);
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // If users table exists and owner is missing/deleted, revoke access.
-                let users_exists: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if users_exists > 0 {
-                    return Ok(None);
-                }
-            }
-            Err(_) => {}
-        }
-    }
-
-    // Load group rate_multiplier (defaults to 1.0 if table/row missing).
-    let rate_multiplier: f64 = conn
-        .query_row(
-            "SELECT rate_multiplier FROM groups WHERE id = ?1 AND deleted_at IS NULL",
-            rusqlite::params![group_id.unwrap_or(1)],
-            |r| r.get::<_, f64>(0),
-        )
-        .unwrap_or(1.0);
-
-    // Load pool bindings from `api_key_pool_bindings` (optional table in older test schemas),
-    // ordered by `is_default DESC, pool_id` matching `scheduler-pools-repo.mjs:306`.
-    let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
-    let mut default_binding_pool_id: Option<String> = None;
-    if let Ok(mut p_stmt) = conn.prepare(
-        "SELECT pool_id, COALESCE(is_default, 0) FROM api_key_pool_bindings WHERE api_key_id = ?1 ORDER BY is_default DESC, pool_id",
-    ) {
-        if let Ok(p_rows) = p_stmt.query_map(rusqlite::params![&id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
-        }) {
-            for (pid, is_def) in p_rows.flatten() {
-                if !pid.is_empty() {
-                    if is_def != 0 && default_binding_pool_id.is_none() {
-                        default_binding_pool_id = Some(pid.clone());
-                    }
-                    allowed_pool_ids.push(CompactString::from(pid));
-                }
-            }
-        }
-    } else if let Ok(mut p_stmt) =
-        conn.prepare("SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = ?1")
-    {
-        if let Ok(p_rows) = p_stmt.query_map(rusqlite::params![&id], |r| r.get::<_, String>(0)) {
-            for pid in p_rows.flatten() {
-                if !pid.is_empty() {
-                    allowed_pool_ids.push(CompactString::from(pid));
-                }
-            }
-        }
-    }
-    if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
-        }
-    }
-
-    // Best-effort read of multi-tier (`005`) & scheduler-center (`008`) columns when present
-    // in SQLite schema (gracefully absent in minimal unit-test fixtures).
-    let query_opt_text = |col: &str| -> Option<String> {
-        let q = format!("SELECT {col} FROM api_keys WHERE id = ?1");
-        conn.query_row(&q, rusqlite::params![&id], |r| {
-            r.get::<_, Option<String>>(0)
-        })
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-    };
-    let key_owner_id = query_opt_text("owner_id");
-    let permission_tier = query_opt_text("permission_tier").unwrap_or_else(|| {
-        if key_owner_id.is_some() {
-            "tenant".to_owned()
-        } else {
-            "platform".to_owned()
-        }
-    });
-    let pool_binding_mode =
-        query_opt_text("pool_binding_mode").unwrap_or_else(|| "legacy_scope".to_owned());
-    let default_pool_id = query_opt_text("default_pool_id")
-        .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
-    let allowed_endpoints = parse_string_list(query_opt_text("allowed_endpoints").as_deref());
-    let allowed_gemini_envs = parse_string_list(query_opt_text("allowed_gemini_envs").as_deref());
-
-    let tier_policy = serde_json::json!({
-        "category": category,
-        "group_type": group_type,
-        "group_id": group_id.unwrap_or(1),
-        "expires_at": expires_at,
-        "quota_requests": quota_requests,
-        "quota_requests_used": quota_requests_used,
-        "rpm": rpm,
-        "owner_id": key_owner_id,
-        "permission_tier": permission_tier,
-        "pool_binding_mode": pool_binding_mode,
-        "default_pool_id": default_pool_id,
-        "allowed_endpoints": allowed_endpoints,
-        "allowed_gemini_envs": allowed_gemini_envs,
-    });
-
-    Ok(Some(ApiKeyAuthRecord {
-        id: CompactString::from(id),
-        key_hash: CompactString::from(key_hash),
-        owner_id: user_id.map(CompactString::from),
-        role,
-        status: CompactString::from(status),
-        allowed_vms: parse_string_list(Some(&allowed_vms_raw)),
-        allowed_pool_ids,
-        allowed_models: parse_string_list(Some(&allowed_models_raw)),
-        tier_policy: Some(tier_policy),
-        rate_multiplier,
-        quota_limit: positive_limit(quota),
-        quota_used,
-        window_5h: WindowQuotaState {
-            limit: positive_limit(rate_limit_5h),
-            used: usage_5h,
-            window_start: window_5h_start,
-        },
-        window_1d: WindowQuotaState {
-            limit: positive_limit(rate_limit_1d),
-            used: usage_1d,
-            window_start: window_1d_start,
-        },
-        window_7d: WindowQuotaState {
-            limit: positive_limit(rate_limit_7d),
-            used: usage_7d,
-            window_start: window_7d_start,
-        },
-        max_concurrency: if max_concurrency_raw > 0 {
-            Some(max_concurrency_raw as u32)
-        } else {
-            None
-        },
-    }))
-}
-
 const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.id,
     COALESCE(k.key_hash, ''),
@@ -1988,7 +2735,14 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id,
+    COALESCE(u.concurrency, 0)::integer,
+    k.name,
+    k.key_prefix,
+    k.key_suffix,
+    k.created_at,
+    k.last_used_at
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2030,7 +2784,14 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.default_pool_id,
     COALESCE(k.pool_binding_mode, 'legacy_scope'),
     COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]')
+    COALESCE(k.allowed_gemini_envs, '[]'),
+    k.api_endpoint_id,
+    COALESCE(u.concurrency, 0)::integer,
+    k.name,
+    k.key_prefix,
+    k.key_suffix,
+    k.created_at,
+    k.last_used_at
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -2038,6 +2799,8 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
  LIMIT 1"#;
 
 const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
+const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
+    "SELECT id, jev_profile FROM scheduler_pools WHERE id = ANY($1)";
 
 async fn load_api_key_pg(
     pool: &deadpool_postgres::Pool,
@@ -2124,6 +2887,34 @@ async fn load_api_key_pg_with_client(
     let pool_binding_mode: String = row.get(32);
     let allowed_endpoints_raw: String = row.get(33);
     let allowed_gemini_envs_raw: String = row.get(34);
+    let api_endpoint_id: Option<String> = row
+        .get::<_, Option<String>>(35)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let owner_conc_raw: i32 = row.get(36);
+    let key_name: Option<CompactString> = row
+        .get::<_, Option<String>>(37)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let key_prefix: Option<CompactString> = row
+        .get::<_, Option<String>>(38)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let key_suffix: Option<CompactString> = row
+        .get::<_, Option<String>>(39)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
+    let created_at: Option<String> = row
+        .get::<_, Option<String>>(40)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let last_used_at: Option<String> = row
+        .get::<_, Option<String>>(41)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
@@ -2141,14 +2932,70 @@ async fn load_api_key_pg_with_client(
             }
         }
     }
+    let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
-        if let Some(pid) = vm_pool_id.as_deref().filter(|s| !s.is_empty()) {
-            allowed_pool_ids.push(CompactString::from(pid));
+        if let Some(pid) = &effective_vm_pool_id {
+            allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
     let default_pool_id = db_default_pool_id
         .or(default_binding_pool_id)
-        .or_else(|| vm_pool_id.clone().filter(|s| !s.is_empty()));
+        .or(effective_vm_pool_id);
+
+    let mut candidate_pool_ids: Vec<String> = Vec::new();
+    if let Some(def_pid) = &default_pool_id {
+        if !def_pid.is_empty() {
+            candidate_pool_ids.push(def_pid.clone());
+        }
+    }
+    for pid in &allowed_pool_ids {
+        if !pid.is_empty() && !candidate_pool_ids.iter().any(|c| c == pid.as_str()) {
+            candidate_pool_ids.push(pid.to_string());
+        }
+    }
+    let mut pool_jev_profiles = serde_json::Map::new();
+    if !candidate_pool_ids.is_empty() {
+        if let Ok(sp_stmt) = client
+            .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
+            .await
+        {
+            if let Ok(sp_rows) = client.query(&sp_stmt, &[&candidate_pool_ids]).await {
+                for sr in sp_rows {
+                    let pid: String = sr.get(0);
+                    let prof: Option<String> = sr.get(1);
+                    let pid_trimmed = pid.trim();
+                    if let Some(norm) = prof
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| {
+                            matches!(
+                                s.as_str(),
+                                "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
+                            )
+                        })
+                    {
+                        if !pid_trimmed.is_empty() {
+                            pool_jev_profiles
+                                .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let default_jev_profile: Option<String> = default_pool_id
+        .as_deref()
+        .and_then(|pid| pool_jev_profiles.get(pid))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
 
     let tier_policy = serde_json::json!({
         "category": category,
@@ -2162,15 +3009,30 @@ async fn load_api_key_pg_with_client(
         "permission_tier": permission_tier,
         "pool_binding_mode": pool_binding_mode,
         "default_pool_id": default_pool_id,
+        "jev_profile": default_jev_profile,
+        "pool_jev_profiles": pool_jev_profiles,
+        "api_endpoint_id": api_endpoint_id,
         "allowed_endpoints": parse_string_list(Some(&allowed_endpoints_raw)),
         "allowed_gemini_envs": parse_string_list(Some(&allowed_gemini_envs_raw)),
     });
+
+    let resolved_role = owner_role.unwrap_or_else(|| "user".to_string());
+    let owner_max_concurrency = if user_id.is_some()
+        && !resolved_role.eq_ignore_ascii_case("admin")
+        && !resolved_role.eq_ignore_ascii_case("master")
+        && !resolved_role.eq_ignore_ascii_case("super")
+        && owner_conc_raw > 0
+    {
+        Some(owner_conc_raw as u32)
+    } else {
+        None
+    };
 
     Ok(Some(ApiKeyAuthRecord {
         id: CompactString::from(id),
         key_hash: CompactString::from(key_hash),
         owner_id: user_id.map(CompactString::from),
-        role: CompactString::from(owner_role.unwrap_or_else(|| "user".to_string())),
+        role: CompactString::from(resolved_role),
         status: CompactString::from(status),
         allowed_vms: parse_string_list(Some(&allowed_vms_raw)),
         allowed_pool_ids,
@@ -2199,6 +3061,16 @@ async fn load_api_key_pg_with_client(
         } else {
             None
         },
+        expires_at,
+        quota_requests: quota_requests.max(0),
+        quota_requests_used: quota_requests_used.max(0),
+        rpm: rpm.max(0) as u32,
+        owner_max_concurrency,
+        key_name,
+        key_prefix,
+        key_suffix,
+        created_at,
+        last_used_at,
     }))
 }
 
@@ -2250,7 +3122,10 @@ const APPLY_BILLING_BATCH_PG_SQL: &str = r#"
       ELSE k.window_7d_start
     END,
     status = CASE
-      WHEN k.status = 'active' AND COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota
+      WHEN k.status = 'active' AND (
+        (COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota)
+        OR (COALESCE(k.quota_requests, 0) > 0 AND (COALESCE(k.quota_requests_used, 0) + v.quota_requests_used) >= k.quota_requests)
+      )
       THEN 'quota_exhausted'
       ELSE k.status
     END,
@@ -2382,114 +3257,6 @@ async fn apply_billing_batch_pg(
     Ok(refreshed)
 }
 
-const APPLY_BILLING_BATCH_SQLITE_SQL: &str = r#"
-  UPDATE api_keys SET
-    requests = COALESCE(requests, 0) + ?1,
-    quota_requests_used = COALESCE(quota_requests_used, 0) + ?2,
-    tokens_in = COALESCE(tokens_in, 0) + ?3,
-    tokens_out = COALESCE(tokens_out, 0) + ?4,
-    cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?5,
-    cache_creation_tokens = COALESCE(cache_creation_tokens, 0) + ?6,
-    quota_used = COALESCE(quota_used, 0) + ?7,
-    usage_5h = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = '' OR julianday(window_5h_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_5h_start)) * 86400000.0) >= 18000000
-      THEN ?7
-      ELSE COALESCE(usage_5h, 0) + ?7
-    END,
-    window_5h_start = CASE
-      WHEN window_5h_start IS NULL OR window_5h_start = '' OR julianday(window_5h_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_5h_start)) * 86400000.0) >= 18000000
-      THEN ?8
-      ELSE window_5h_start
-    END,
-    usage_1d = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = '' OR julianday(window_1d_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_1d_start)) * 86400000.0) >= 86400000
-      THEN ?7
-      ELSE COALESCE(usage_1d, 0) + ?7
-    END,
-    window_1d_start = CASE
-      WHEN window_1d_start IS NULL OR window_1d_start = '' OR julianday(window_1d_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_1d_start)) * 86400000.0) >= 86400000
-      THEN ?8
-      ELSE window_1d_start
-    END,
-    usage_7d = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = '' OR julianday(window_7d_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_7d_start)) * 86400000.0) >= 604800000
-      THEN ?7
-      ELSE COALESCE(usage_7d, 0) + ?7
-    END,
-    window_7d_start = CASE
-      WHEN window_7d_start IS NULL OR window_7d_start = '' OR julianday(window_7d_start) IS NULL
-        OR ROUND((julianday(?8) - julianday(window_7d_start)) * 86400000.0) >= 604800000
-      THEN ?8
-      ELSE window_7d_start
-    END,
-    status = CASE
-      WHEN status = 'active' AND COALESCE(quota, 0) > 0 AND (COALESCE(quota_used, 0) + ?7) >= quota
-      THEN 'quota_exhausted'
-      ELSE status
-    END,
-    last_used_at = CASE
-      WHEN ?9 IS NOT NULL AND ?9 <> '' AND (last_used_at IS NULL OR ?9 > last_used_at)
-      THEN ?9
-      ELSE COALESCE(last_used_at, ?8)
-    END,
-    updated_at = ?8
-  WHERE id = ?10 AND deleted_at IS NULL
-"#;
-
-fn apply_billing_batch_sqlite(
-    conn: &mut rusqlite::Connection,
-    sorted_entries: &[AccumulatedBillingDelta],
-    now_iso_str: &str,
-) -> Result<Vec<ApiKeyAuthRecord>, StoreError> {
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-
-    let mut updated_ids = Vec::with_capacity(sorted_entries.len());
-    {
-        let mut update_stmt = tx
-            .prepare_cached(APPLY_BILLING_BATCH_SQLITE_SQL)
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-
-        for entry in sorted_entries {
-            let last_used = entry.last_used_at.as_deref().unwrap_or(now_iso_str);
-            let changed = update_stmt
-                .execute(rusqlite::params![
-                    entry.requests,
-                    entry.quota_requests_used,
-                    entry.tokens_in,
-                    entry.tokens_out,
-                    entry.cache_read_tokens,
-                    entry.cache_creation_tokens,
-                    entry.cost_usd,
-                    now_iso_str,
-                    last_used,
-                    &entry.key_id,
-                ])
-                .map_err(|e| StoreError::Database(e.to_string()))?;
-            if changed > 0 {
-                updated_ids.push(entry.key_id.clone());
-            }
-        }
-    }
-
-    let mut refreshed = Vec::with_capacity(updated_ids.len());
-    for id in updated_ids {
-        if let Some(rec) = load_api_key_sqlite(&tx, &id, true)? {
-            refreshed.push(rec);
-        }
-    }
-
-    tx.commit()
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-    Ok(refreshed)
-}
-
 pub(crate) fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2509,16 +3276,27 @@ pub(crate) fn now_iso() -> String {
 }
 
 pub(crate) fn parse_iso_to_ms(s: &str) -> Option<u64> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.timestamp_millis().max(0) as u64)
+    let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis().max(0) as u64);
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt.and_utc().timestamp_millis().max(0) as u64);
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Some(ndt.and_utc().timestamp_millis().max(0) as u64);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod master_panel_auth_tests {
     use super::*;
     use crate::cache::{GatewayCache, GatewayCacheConfig};
-    use crate::config::{DbBackend, StoreConfig};
+    use crate::db::build_pg_pool;
+    use crate::db::test_pg::IsolatedPgSchema;
 
     #[tokio::test]
     async fn master_key_and_panel_session_auth_parity() {
@@ -2545,27 +3323,26 @@ mod master_panel_auth_tests {
         )
         .unwrap();
 
-        let store_cfg = StoreConfig {
-            project_root: dir.clone(),
-            data_dir: dir.clone(),
-            db_driver: DbBackend::Sqlite,
-            ..StoreConfig::default()
-        };
-        let db = StoreDatabase::open(&store_cfg).unwrap();
-        if let StoreDatabase::Sqlite(ref sqlite) = db {
-            sqlite
-                .write(|conn| {
-                    conn.execute_batch(
-                        "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, deleted_at TEXT);
-                         CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, rate_multiplier REAL DEFAULT 1.0, deleted_at TEXT);
-                         CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, key TEXT, key_hash TEXT, status TEXT, user_id TEXT, group_id INTEGER, max_concurrency INTEGER, quota REAL, quota_used REAL, rate_limit_5h REAL, rate_limit_1d REAL, rate_limit_7d REAL, usage_5h REAL, usage_1d REAL, usage_7d REAL, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests INTEGER, quota_requests_used INTEGER, rpm INTEGER);
-                         CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);",
-                    )
-                    .map_err(|e| StoreError::Database(e.to_string()))
-                })
+        let pg = IsolatedPgSchema::open("auth_mp", 4).await;
+        let db = if let Some(ref schema) = pg {
+            let client = schema.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL, role TEXT, status TEXT, concurrency INTEGER DEFAULT 0, deleted_at TEXT);
+                     INSERT INTO users (id, username, role, status) VALUES ('u_alice', 'alice', 'admin', 'active');
+                     INSERT INTO users (id, username, role, status) VALUES ('u_bob', 'bob', 'user', 'active');
+                     CREATE TABLE groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency BIGINT, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm BIGINT, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, last_used_at TEXT);
+                     CREATE TABLE api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);",
+                )
                 .await
                 .unwrap();
-        }
+            schema.db()
+        } else {
+            StoreDatabase::Postgres(
+                build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2).unwrap(),
+            )
+        };
         let cache = Arc::new(GatewayCache::connect(GatewayCacheConfig::default()).await);
         let auth = GatewayAuthStore::new(
             db,
@@ -2573,11 +3350,15 @@ mod master_panel_auth_tests {
             AuthStoreConfig {
                 master_api_key: Some("sk-master-super-secret".to_owned()),
                 panel_sessions_file: Some(sessions_path.clone()),
+                panel_admin: Some(PanelAdminConfig {
+                    username: "envadmin".to_owned(),
+                    password_configured: false,
+                }),
                 ..AuthStoreConfig::default()
             },
         );
 
-        // 1) Master key constant-time verification
+        // 1) Master key constant-time verification (synthetic, zero DB hit)
         let master = auth
             .authenticate_api_key("sk-master-super-secret")
             .await
@@ -2586,39 +3367,151 @@ mod master_panel_auth_tests {
         assert_eq!(master.id.as_str(), MASTER_API_KEY_ID);
         assert_eq!(master.role.as_str(), "master");
         assert_eq!(master.status.as_str(), "active");
+
+        // 2) Pure offline checks: legacy file dual-read + F01 resolve_active_panel_session_subject
+        let alice_entry = auth
+            .lookup_legacy_panel_session_file(&sha256_hex(admin_tok.as_bytes()), now_ms)
+            .expect("legacy file lookup must load active hashed entry");
+        assert_eq!(alice_entry.user, "alice");
         assert!(
-            auth.authenticate_api_key("sk-wrong-key")
-                .await
-                .unwrap()
+            auth.lookup_legacy_panel_session_file(&sha256_hex(expired_tok.as_bytes()), now_ms)
+                .is_none()
+        );
+        let no_env_admin = PanelAdminConfig {
+            username: "admin".to_owned(),
+            password_configured: false,
+        };
+        let live_env_admin = PanelAdminConfig {
+            username: "admin".to_owned(),
+            password_configured: true,
+        };
+        // Deleted user (rec=None) fails closed unless matching live env-admin without bound id.
+        assert!(
+            resolve_active_panel_session_subject(&alice_entry, None, &live_env_admin).is_none()
+        );
+        let env_entry = PanelSessionEntry {
+            user: "admin".to_owned(),
+            role: Some("admin".to_owned()),
+            user_id: None,
+            buyer: None,
+            exp: (now_ms + 60_000) as f64,
+        };
+        assert!(resolve_active_panel_session_subject(&env_entry, None, &no_env_admin).is_none());
+        assert_eq!(
+            resolve_active_panel_session_subject(&env_entry, None, &live_env_admin),
+            Some(ResolvedPanelSubject {
+                user: "admin".to_owned(),
+                role: "admin".to_owned(),
+            })
+        );
+        // Bound user_id blocks env-admin fallback AND blocks recreated user with different id.
+        let bound_env = PanelSessionEntry {
+            user_id: Some(serde_json::json!("u_old")),
+            ..env_entry.clone()
+        };
+        assert!(resolve_active_panel_session_subject(&bound_env, None, &live_env_admin).is_none());
+        let recreated = PanelUserRow {
+            id: "u_new".to_owned(),
+            role: Some("admin".to_owned()),
+            status: Some("active".to_owned()),
+        };
+        assert!(
+            resolve_active_panel_session_subject(&bound_env, Some(&recreated), &live_env_admin)
+                .is_none()
+        );
+        // Disabled DB user is rejected even when username matches configured env-admin.
+        let disabled_admin = PanelUserRow {
+            id: "u_admin".to_owned(),
+            role: Some("admin".to_owned()),
+            status: Some("disabled".to_owned()),
+        };
+        assert!(
+            resolve_active_panel_session_subject(
+                &env_entry,
+                Some(&disabled_admin),
+                &live_env_admin
+            )
+            .is_none()
+        );
+        // Authoritative DB role overrides stale session role (demoted admin -> user).
+        let demoted = PanelUserRow {
+            id: "u_alice".to_owned(),
+            role: Some("user".to_owned()),
+            status: Some("active".to_owned()),
+        };
+        assert_eq!(
+            resolve_active_panel_session_subject(&alice_entry, Some(&demoted), &no_env_admin),
+            Some(ResolvedPanelSubject {
+                user: "alice".to_owned(),
+                role: "user".to_owned(),
+            })
+        );
+        // buyer.id acts as bound_id when user_id is absent.
+        let buyer_entry = PanelSessionEntry {
+            user: "bob".to_owned(),
+            role: Some("user".to_owned()),
+            user_id: None,
+            buyer: Some(serde_json::json!({ "id": "u_bob_old" })),
+            exp: (now_ms + 60_000) as f64,
+        };
+        let bob_recreated = PanelUserRow {
+            id: "u_bob_new".to_owned(),
+            role: Some("user".to_owned()),
+            status: Some("active".to_owned()),
+        };
+        assert!(
+            resolve_active_panel_session_subject(&buyer_entry, Some(&bob_recreated), &no_env_admin)
                 .is_none()
         );
 
-        // 2) Panel admin session -> master role; non-admin -> panel_user; expired -> None
-        let panel_admin = auth
-            .authenticate_api_key(admin_tok)
-            .await
-            .unwrap()
-            .expect("admin panel token must authenticate");
-        assert_eq!(panel_admin.id.as_str(), "__panel:alice__");
-        assert_eq!(panel_admin.role.as_str(), "master");
-        assert_eq!(panel_admin.owner_id.as_deref(), Some("alice"));
-
-        let panel_user = auth
-            .authenticate_api_key(user_tok)
-            .await
-            .unwrap()
-            .expect("user panel token must authenticate");
-        assert_eq!(panel_user.id.as_str(), "__panel:bob__");
-        assert_eq!(panel_user.role.as_str(), "panel_user");
-
-        assert!(
-            auth.authenticate_api_key(expired_tok)
+        // 3) Full async authenticate_api_key against live PG (when TEST_PG_URL is set)
+        if pg.is_some() {
+            let panel_admin = auth
+                .authenticate_api_key(admin_tok)
                 .await
                 .unwrap()
-                .is_none()
-        );
+                .expect("admin panel token must authenticate");
+            assert_eq!(panel_admin.id.as_str(), "__panel:alice__");
+            assert_eq!(panel_admin.role.as_str(), "master");
+            assert_eq!(panel_admin.owner_id.as_deref(), Some("alice"));
 
-        // 3) Synthetic keys must never enqueue billing deltas into api_keys table
+            let panel_user = auth
+                .authenticate_api_key(user_tok)
+                .await
+                .unwrap()
+                .expect("user panel token must authenticate");
+            assert_eq!(panel_user.id.as_str(), "__panel:bob__");
+            assert_eq!(panel_user.role.as_str(), "panel_user");
+
+            assert!(
+                auth.verify_panel_session(expired_tok, now_ms)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                auth.authenticate_api_key("sk-wrong-key")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                auth.authenticate_api_key(expired_tok)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            auth.record_billing_delta(BillingDelta {
+                api_key_id: panel_admin.id.clone(),
+                requests: 1,
+                cost_usd: 1.0,
+                ..BillingDelta::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // 4) Synthetic keys must never enqueue billing deltas into api_keys table
         auth.record_billing_delta(BillingDelta {
             api_key_id: master.id.clone(),
             requests: 1,
@@ -2627,16 +3520,11 @@ mod master_panel_auth_tests {
         })
         .await
         .unwrap();
-        auth.record_billing_delta(BillingDelta {
-            api_key_id: panel_admin.id.clone(),
-            requests: 1,
-            cost_usd: 1.0,
-            ..BillingDelta::default()
-        })
-        .await
-        .unwrap();
         assert_eq!(auth.pending_billing_count(), 0);
 
+        if let Some(schema) = pg {
+            schema.cleanup().await;
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2645,61 +3533,66 @@ mod master_panel_auth_tests {
 mod atomic_window_tests {
     use super::*;
     use crate::cache::GatewayCacheConfig;
-    use crate::config::{DbBackend, StoreConfig};
+    use crate::db::build_pg_pool;
+    use crate::db::test_pg::IsolatedPgSchema;
     use crate::traits::AuthStore;
-    use uuid::Uuid;
 
     #[tokio::test]
-    async fn redisless_dual_process_concurrent_sqlite_billing_preserves_every_cent_and_rolls_windows_atomically()
+    async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_rolls_windows_atomically()
      {
-        let dir = std::env::temp_dir().join(format!("kin_atomic_auth_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mk_db = || {
-            StoreDatabase::open(&StoreConfig {
-                data_dir: dir.clone(),
-                db_driver: DbBackend::Sqlite,
-                ..StoreConfig::default()
-            })
-            .unwrap()
+        let Some(pg) = IsolatedPgSchema::open("auth_atomic", 8).await else {
+            return;
         };
-
-        let db_a = mk_db();
-        if let StoreDatabase::Sqlite(ref sq) = db_a {
-            sq.write(|conn| {
-                conn.execute_batch(
-                    "CREATE TABLE api_keys (
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 0, deleted_at TEXT);
+                     CREATE TABLE groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     CREATE TABLE api_keys (
                         id TEXT PRIMARY KEY,
+                        name TEXT,
                         key_hash TEXT,
+                        key_prefix TEXT,
+                        key_suffix TEXT,
                         user_id TEXT,
                         status TEXT DEFAULT 'active',
                         allowed_vms TEXT DEFAULT '[]',
                         vm_pool_id TEXT,
                         allowed_models TEXT DEFAULT '[]',
-                        quota REAL DEFAULT 0,
-                        quota_used REAL DEFAULT 0,
-                        rate_limit_5h REAL DEFAULT 0,
-                        usage_5h REAL DEFAULT 0,
+                        quota DOUBLE PRECISION DEFAULT 0,
+                        quota_used DOUBLE PRECISION DEFAULT 0,
+                        rate_limit_5h DOUBLE PRECISION DEFAULT 0,
+                        usage_5h DOUBLE PRECISION DEFAULT 0,
                         window_5h_start TEXT,
-                        rate_limit_1d REAL DEFAULT 0,
-                        usage_1d REAL DEFAULT 0,
+                        rate_limit_1d DOUBLE PRECISION DEFAULT 0,
+                        usage_1d DOUBLE PRECISION DEFAULT 0,
                         window_1d_start TEXT,
-                        rate_limit_7d REAL DEFAULT 0,
-                        usage_7d REAL DEFAULT 0,
+                        rate_limit_7d DOUBLE PRECISION DEFAULT 0,
+                        usage_7d DOUBLE PRECISION DEFAULT 0,
                         window_7d_start TEXT,
-                        max_concurrency INTEGER DEFAULT 0,
+                        max_concurrency BIGINT DEFAULT 0,
                         category TEXT DEFAULT 'oauth',
                         group_type TEXT DEFAULT 'all',
-                        group_id INTEGER,
+                        group_id BIGINT,
                         expires_at TEXT,
-                        quota_requests INTEGER DEFAULT 0,
-                        quota_requests_used INTEGER DEFAULT 0,
-                        requests INTEGER DEFAULT 0,
-                        tokens_in INTEGER DEFAULT 0,
-                        tokens_out INTEGER DEFAULT 0,
-                        cache_read_tokens INTEGER DEFAULT 0,
-                        cache_creation_tokens INTEGER DEFAULT 0,
-                        rpm INTEGER DEFAULT 0,
+                        quota_requests BIGINT DEFAULT 0,
+                        quota_requests_used BIGINT DEFAULT 0,
+                        requests BIGINT DEFAULT 0,
+                        tokens_in BIGINT DEFAULT 0,
+                        tokens_out BIGINT DEFAULT 0,
+                        cache_read_tokens BIGINT DEFAULT 0,
+                        cache_creation_tokens BIGINT DEFAULT 0,
+                        rpm BIGINT DEFAULT 0,
+                        owner_id TEXT,
+                        permission_tier TEXT,
+                        pool_binding_mode TEXT,
+                        default_pool_id TEXT,
+                        api_endpoint_id TEXT,
+                        allowed_endpoints TEXT,
+                        allowed_gemini_envs TEXT,
+                        created_at TEXT,
                         last_used_at TEXT,
                         updated_at TEXT,
                         deleted_at TEXT
@@ -2707,14 +3600,14 @@ mod atomic_window_tests {
                     INSERT INTO api_keys (id, key_hash, status, quota)
                     VALUES ('k-race-1', 'hash-race-1', 'active', 100.0);",
                 )
-                .map_err(|e| StoreError::Database(e.to_string()))
-            })
-            .await
-            .unwrap();
+                .await
+                .unwrap();
         }
 
         // Two completely independent GatewayAuthStore instances without Redis (simulating Rust + sibling writer)
-        let db_b = mk_db();
+        let db_a = pg.db();
+        let pool_b = build_pg_pool(&pg.url, 8).unwrap();
+        let db_b = StoreDatabase::Postgres(pool_b.clone());
         let store_a = GatewayAuthStore::new(
             db_a.clone(),
             Arc::new(GatewayCache::new(GatewayCacheConfig::default())),
@@ -2761,41 +3654,32 @@ mod atomic_window_tests {
         }
 
         // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
-        let check_row = |db: &StoreDatabase| {
-            let db = db.clone();
-            async move {
-                if let StoreDatabase::Sqlite(ref sq) = db {
-                    sq.read(|conn| {
-                        conn.query_row(
-                            "SELECT requests, quota_requests_used, tokens_in, tokens_out,
-                                    quota_used, usage_5h, window_5h_start, usage_1d, usage_7d
-                             FROM api_keys WHERE id = 'k-race-1'",
-                            [],
-                            |r| {
-                                Ok((
-                                    r.get::<_, i64>(0)?,
-                                    r.get::<_, i64>(1)?,
-                                    r.get::<_, i64>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                    r.get::<_, f64>(4)?,
-                                    r.get::<_, f64>(5)?,
-                                    r.get::<_, Option<String>>(6)?,
-                                    r.get::<_, f64>(7)?,
-                                    r.get::<_, f64>(8)?,
-                                ))
-                            },
-                        )
-                        .map_err(|e| StoreError::Database(e.to_string()))
-                    })
-                    .await
-                    .unwrap()
-                } else {
-                    unreachable!()
-                }
-            }
+        let check_row = |pool: deadpool_postgres::Pool| async move {
+            let client = pool.get().await.unwrap();
+            let r = client
+                .query_one(
+                    "SELECT requests, quota_requests_used, tokens_in, tokens_out,
+                            quota_used, usage_5h, window_5h_start, usage_1d, usage_7d
+                     FROM api_keys WHERE id = 'k-race-1'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (
+                r.get::<_, i64>(0),
+                r.get::<_, i64>(1),
+                r.get::<_, i64>(2),
+                r.get::<_, i64>(3),
+                r.get::<_, f64>(4),
+                r.get::<_, f64>(5),
+                r.get::<_, Option<String>>(6),
+                r.get::<_, f64>(7),
+                r.get::<_, f64>(8),
+            )
         };
 
-        let (reqs, q_reqs, t_in, t_out, q_used, u5h, w5_start, u1d, u7d) = check_row(&db_a).await;
+        let (reqs, q_reqs, t_in, t_out, q_used, u5h, w5_start, u1d, u7d) =
+            check_row(pg.pool.clone()).await;
         assert_eq!(reqs, 40);
         assert_eq!(q_reqs, 40);
         assert_eq!(t_in, 4_000);
@@ -2808,25 +3692,23 @@ mod atomic_window_tests {
 
         // 1ms BEFORE 5h window expiry -> still accumulates into `usage_5h`!
         let before_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS - 1);
-        if let StoreDatabase::Sqlite(ref sq) = db_a {
-            sq.write(move |conn| {
-                apply_billing_batch_sqlite(
-                    conn,
-                    &[AccumulatedBillingDelta {
-                        key_id: "k-race-1".to_string(),
-                        requests: 1,
-                        quota_requests_used: 1,
-                        cost_usd: 1.5,
-                        last_used_at: Some(before_5h_iso.clone()),
-                        ..Default::default()
-                    }],
-                    &before_5h_iso,
-                )
-            })
-            .await
-            .unwrap();
-        }
-        let (_, _, _, _, _, u5h_before, w5_before, u1d_before, _) = check_row(&db_a).await;
+        apply_billing_batch_pg(
+            &pg.pool,
+            &[AccumulatedBillingDelta {
+                key_id: "k-race-1".to_string(),
+                requests: 1,
+                quota_requests_used: 1,
+                cost_usd: 1.5,
+                last_used_at: Some(before_5h_iso.clone()),
+                ..Default::default()
+            }],
+            &before_5h_iso,
+            true,
+        )
+        .await
+        .unwrap();
+        let (_, _, _, _, _, u5h_before, w5_before, u1d_before, _) =
+            check_row(pg.pool.clone()).await;
         assert!((u5h_before - 11.5).abs() < 1e-9);
         assert_eq!(w5_before, w5_start);
         assert!((u1d_before - 11.5).abs() < 1e-9);
@@ -2834,32 +3716,536 @@ mod atomic_window_tests {
         // Exact 5h boundary (`+18_000_000 ms`) -> `usage_5h` resets to `2.0`, while `usage_1d` & `usage_7d` accumulate to `13.5`!
         let at_5h_iso = ms_to_iso(initial_w5_ms + WINDOW_5H_MS);
         let at_5h_expected = at_5h_iso.clone();
-        if let StoreDatabase::Sqlite(ref sq) = db_a {
-            sq.write(move |conn| {
-                apply_billing_batch_sqlite(
-                    conn,
-                    &[AccumulatedBillingDelta {
-                        key_id: "k-race-1".to_string(),
-                        requests: 1,
-                        quota_requests_used: 1,
-                        cost_usd: 2.0,
-                        last_used_at: Some(at_5h_iso.clone()),
-                        ..Default::default()
-                    }],
-                    &at_5h_iso,
-                )
-            })
-            .await
-            .unwrap();
-        }
+        apply_billing_batch_pg(
+            &pg.pool,
+            &[AccumulatedBillingDelta {
+                key_id: "k-race-1".to_string(),
+                requests: 1,
+                quota_requests_used: 1,
+                cost_usd: 2.0,
+                last_used_at: Some(at_5h_iso.clone()),
+                ..Default::default()
+            }],
+            &at_5h_iso,
+            true,
+        )
+        .await
+        .unwrap();
         let (_, _, _, _, q_after, u5h_after, w5_after, u1d_after, u7d_after) =
-            check_row(&db_a).await;
+            check_row(pg.pool.clone()).await;
         assert!((q_after - 13.5).abs() < 1e-9);
         assert!((u5h_after - 2.0).abs() < 1e-9);
         assert_eq!(w5_after.as_deref(), Some(at_5h_expected.as_str()));
         assert!((u1d_after - 13.5).abs() < 1e-9);
         assert!((u7d_after - 13.5).abs() < 1e-9);
 
-        let _ = std::fs::remove_dir_all(dir);
+        pool_b.close();
+        pg.cleanup().await;
     }
+
+    #[tokio::test]
+    async fn p2_key_gate_expires_requests_rpm_and_user_concurrency_parity() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p2_gate", 8).await else {
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        let past_iso = ms_to_iso(base_ms - 1_000);
+        let future_iso = ms_to_iso(base_ms + 3_600_000);
+
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_tenant', 'user', 'active', 1), ('u_admin', 'admin', 'active', 1);",
+                )
+                .await
+                .unwrap();
+            let secret = resolve_api_key_hash_secret(None);
+            let h_exp = hmac_sha256_hex(secret.as_bytes(), b"sk-p2-expired");
+            let h_req = hmac_sha256_hex(secret.as_bytes(), b"sk-p2-req");
+            let h_u2 = hmac_sha256_hex(secret.as_bytes(), b"sk-p2-user2");
+            let h_adm = hmac_sha256_hex(secret.as_bytes(), b"sk-p2-admin");
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, status, user_id, group_id, max_concurrency, expires_at, quota_requests, quota_requests_used, rpm)
+                     VALUES ($1, 'exp-key', $2, 'sk-vm-aa', '1111', 'active', 'u_tenant', 1, 4, $3, 0, 0, 0),
+                            ($4, 'req-key', $5, 'sk-vm-bb', '2222', 'active', 'u_tenant', 1, 4, $6, 2, 1, 2),
+                            ($7, 'user2-key', $8, 'sk-vm-cc', '3333', 'active', 'u_tenant', 1, 4, NULL, 0, 0, 0),
+                            ($9, 'admin-key', $10, 'sk-vm-dd', '4444', 'active', 'u_admin', 1, 4, NULL, 0, 0, 0)",
+                    &[
+                        &"ak_exp", &h_exp, &past_iso,
+                        &"ak_req", &h_req, &future_iso,
+                        &"ak_u2", &h_u2,
+                        &"ak_adm", &h_adm,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
+
+        // 1. Expired key check
+        let rec_exp = auth
+            .authenticate_api_key("sk-p2-expired")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            check_api_key_quota(&rec_exp, base_ms),
+            QuotaCheckVerdict::Expired { .. }
+        ));
+        assert_eq!(rec_exp.effective_owner_max_concurrency(), 1);
+        assert_eq!(rec_exp.key_prefix.as_deref(), Some("sk-vm-aa"));
+
+        // 2. Admin owner is never capped by `users.concurrency`
+        let rec_adm = auth
+            .authenticate_api_key("sk-p2-admin")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_adm.effective_owner_max_concurrency(), 0);
+
+        // 3. Request quota tracking & cap hit flip to `quota_exhausted`
+        let rec_req = auth
+            .authenticate_api_key("sk-p2-req")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            check_api_key_quota(&rec_req, base_ms),
+            QuotaCheckVerdict::Allowed
+        );
+        assert_eq!(rec_req.effective_rpm(), 2);
+        auth.record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("ak_req"),
+            requests: 1,
+            cost_usd: 0.0,
+            now_ms: base_ms,
+            force_sync_flush: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let rec_req_after = auth
+            .authenticate_api_key("sk-p2-req")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_req_after.status.as_str(), "quota_exhausted");
+        assert!(matches!(
+            check_api_key_quota(&rec_req_after, base_ms),
+            QuotaCheckVerdict::RequestsQuotaExhausted { limit: 2, used: 2 }
+        ));
+
+        // 4. RPM sliding/minute bucket check without inflating rejected counter
+        let r1 = auth.check_and_incr_rpm("ak_req", 2, base_ms).await.unwrap();
+        assert!(r1.allowed && r1.current == 1);
+        let r2 = auth
+            .check_and_incr_rpm("ak_req", 2, base_ms + 1_000)
+            .await
+            .unwrap();
+        assert!(r2.allowed && r2.current == 2);
+        let r3 = auth
+            .check_and_incr_rpm("ak_req", 2, base_ms + 2_000)
+            .await
+            .unwrap();
+        assert!(!r3.allowed && r3.current == 2 && r3.retry_after_sec >= 1);
+        assert_eq!(auth.peek_rpm_count("ak_req", base_ms + 2_000).await, 2);
+        let peek_full = auth
+            .check_rpm_peek("ak_req", 2, base_ms + 2_000)
+            .await
+            .unwrap();
+        assert!(!peek_full.allowed && peek_full.current == 2 && peek_full.retry_after_sec >= 1);
+        auth.rollback_rpm("ak_req", r2.reset_at_ms).await;
+        let peek_after_rb = auth
+            .check_rpm_peek("ak_req", 2, base_ms + 2_000)
+            .await
+            .unwrap();
+        assert!(peek_after_rb.allowed && peek_after_rb.current == 1);
+        assert_eq!(auth.peek_rpm_count("ak_req", base_ms + 2_000).await, 1);
+        let r4 = auth
+            .check_and_incr_rpm("ak_req", 2, base_ms + 60_000)
+            .await
+            .unwrap();
+        assert!(r4.allowed && r4.current == 1);
+
+        // 5. User concurrency cap shared across two keys + key-slot rollback on user-cap hit
+        let p1 = auth
+            .acquire_key_and_user_concurrency("ak_req", 4, Some("u_tenant"), 1)
+            .await
+            .unwrap();
+        let err = auth
+            .acquire_key_and_user_concurrency("ak_u2", 4, Some("u_tenant"), 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::UserConcurrencyLimitExceeded { max: 1, .. }
+        ));
+        assert_eq!(
+            auth.active_concurrency_counts("ak_u2", Some("u_tenant"))
+                .await,
+            (0, 1)
+        );
+        drop(p1);
+        let _p2 = auth
+            .acquire_key_and_user_concurrency("ak_u2", 4, Some("u_tenant"), 1)
+            .await
+            .unwrap();
+
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn p2_key_usage_periods_and_recent_requests_cursor_pagination_parity() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p2_self", 4).await else {
+            return;
+        };
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    r#"
+                    CREATE TABLE usage_logs (
+                      id TEXT PRIMARY KEY,
+                      request_id TEXT,
+                      created_at TEXT NOT NULL,
+                      model TEXT,
+                      requested_model TEXT,
+                      upstream_model TEXT,
+                      status BIGINT,
+                      error_code TEXT,
+                      api_key_id TEXT,
+                      input_tokens BIGINT DEFAULT 0,
+                      output_tokens BIGINT DEFAULT 0,
+                      cache_read_tokens BIGINT DEFAULT 0,
+                      cache_creation_tokens BIGINT DEFAULT 0,
+                      actual_cost DOUBLE PRECISION,
+                      duration_ms BIGINT
+                    );
+                    INSERT INTO usage_logs (id, request_id, created_at, model, requested_model, status, error_code, api_key_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, actual_cost, duration_ms)
+                    VALUES
+                      ('log-1', 'req-1', '2026-12-01T10:00:00.000Z', 'claude-sonnet-4-5', 'claude-sonnet-4-5', 200, NULL, 'ak_1', 100, 50, 0, 0, 0.01, 120),
+                      ('log-2', 'req-2', '2026-12-07T08:00:00.000Z', NULL, 'claude-opus-4-6', 200, NULL, 'ak_1', 200, 100, 50, 10, 0.05, 250),
+                      ('log-3', 'req-3', '2026-12-07T09:00:00.000Z', 'claude-sonnet-4-5', 'claude-sonnet-4-5', 429, 'rate_limited', 'ak_1', 10, 0, 0, 0, 0.0, 15);
+                    "#,
+                )
+                .await
+                .unwrap();
+        }
+
+        let cache = Arc::new(GatewayCache::connect(GatewayCacheConfig::default()).await);
+        let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
+        let periods = vec![
+            KeyUsagePeriodSpec {
+                name: "today".to_owned(),
+                since: "2026-12-07T00:00:00.000Z".to_owned(),
+            },
+            KeyUsagePeriodSpec {
+                name: "30d".to_owned(),
+                since: "2026-11-08T00:00:00.000Z".to_owned(),
+            },
+        ];
+        let buckets = auth.key_usage_periods("ak_1", &periods).await.unwrap();
+        assert_eq!(buckets["today"].requests, 2);
+        assert_eq!(buckets["today"].total_tokens, 370);
+        assert_eq!(buckets["30d"].requests, 3);
+        assert_eq!(
+            buckets["30d"].models[0].model.as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        let page1 = auth.key_recent_requests("ak_1", 2, None).await.unwrap();
+        assert!(page1.has_more);
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].id, "log-3");
+        assert_eq!(page1.items[1].id, "log-2");
+        assert_eq!(page1.items[1].model.as_deref(), Some("claude-opus-4-6"));
+
+        let page2 = auth
+            .key_recent_requests("ak_1", 2, page1.next.as_ref())
+            .await
+            .unwrap();
+        assert!(!page2.has_more);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].id, "log-1");
+
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn local_rpm_peek_does_not_burn_slots_and_rollback_restores_exact_bucket() {
+        let pool = build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2).unwrap();
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(
+            crate::db::StoreDatabase::Postgres(pool),
+            cache,
+            AuthStoreConfig::default(),
+        );
+        let base_ms: u64 = 1_800_000_000_000;
+
+        for offset in [0_u64, 1_000, 2_000] {
+            let peek = auth
+                .check_rpm_peek("ak_local_1", 1, base_ms + offset)
+                .await
+                .unwrap();
+            assert!(peek.allowed && peek.current == 0);
+        }
+        assert_eq!(auth.peek_rpm_count("ak_local_1", base_ms + 2_000).await, 0);
+
+        let acq = auth
+            .check_and_incr_rpm("ak_local_1", 1, base_ms + 59_000)
+            .await
+            .unwrap();
+        assert!(acq.allowed && acq.current == 1);
+        let blocked = auth
+            .check_rpm_peek("ak_local_1", 1, base_ms + 59_500)
+            .await
+            .unwrap();
+        assert!(!blocked.allowed && blocked.current == 1 && blocked.retry_after_sec >= 1);
+
+        // Rollback via `reset_at_ms` targets the exact bucket even if called after minute rollover.
+        auth.rollback_rpm("ak_local_1", acq.reset_at_ms).await;
+        assert_eq!(auth.peek_rpm_count("ak_local_1", base_ms + 59_500).await, 0);
+        let re_peek = auth
+            .check_rpm_peek("ak_local_1", 1, base_ms + 59_500)
+            .await
+            .unwrap();
+        assert!(re_peek.allowed && re_peek.current == 0);
+    }
+}
+
+const CLIENT_MODEL_SQL: &str =
+    "COALESCE(NULLIF(model, ''), NULLIF(requested_model, ''), NULLIF(upstream_model, ''))";
+const KEY_SELF_MODELS: usize = 50;
+const KEY_SELF_RECENT_MAX: usize = 100;
+
+struct RawKeyPeriodRow {
+    model: Option<String>,
+    band: usize,
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
+    cost: f64,
+}
+
+fn round_cost_6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn fold_key_period_rows(
+    sorted_periods: &[KeyUsagePeriodSpec],
+    rows: &[RawKeyPeriodRow],
+) -> BTreeMap<String, KeyUsagePeriodBucket> {
+    let mut out = BTreeMap::new();
+    for (idx, period) in sorted_periods.iter().enumerate() {
+        let mut bucket = KeyUsagePeriodBucket {
+            since: period.since.clone(),
+            ..Default::default()
+        };
+        let mut by_model: HashMap<Option<String>, KeyUsagePeriodModel> = HashMap::new();
+        for row in rows {
+            if row.band > idx {
+                continue;
+            }
+            bucket.requests += row.requests;
+            bucket.input_tokens += row.input_tokens;
+            bucket.output_tokens += row.output_tokens;
+            bucket.cache_read_tokens += row.cache_read_tokens;
+            bucket.cache_creation_tokens += row.cache_creation_tokens;
+            bucket.total_tokens += row.input_tokens
+                + row.output_tokens
+                + row.cache_read_tokens
+                + row.cache_creation_tokens;
+            bucket.cost = round_cost_6(bucket.cost + row.cost);
+
+            let entry = by_model
+                .entry(row.model.clone())
+                .or_insert_with(|| KeyUsagePeriodModel {
+                    model: row.model.clone(),
+                    ..Default::default()
+                });
+            entry.requests += row.requests;
+            entry.input_tokens += row.input_tokens;
+            entry.output_tokens += row.output_tokens;
+            entry.cache_read_tokens += row.cache_read_tokens;
+            entry.cache_creation_tokens += row.cache_creation_tokens;
+            entry.total_tokens += row.input_tokens
+                + row.output_tokens
+                + row.cache_read_tokens
+                + row.cache_creation_tokens;
+            entry.cost = round_cost_6(entry.cost + row.cost);
+        }
+        let mut models: Vec<KeyUsagePeriodModel> = by_model.into_values().collect();
+        models.sort_by(|a, b| {
+            b.cost
+                .total_cmp(&a.cost)
+                .then_with(|| b.requests.cmp(&a.requests))
+        });
+        models.truncate(KEY_SELF_MODELS);
+        bucket.models = models;
+        out.insert(period.name.clone(), bucket);
+    }
+    out
+}
+
+async fn query_key_usage_periods_pg(
+    pool: &deadpool_postgres::Pool,
+    key_id: &str,
+    sorted_periods: &[KeyUsagePeriodSpec],
+) -> Result<Vec<RawKeyPeriodRow>, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut params_str: Vec<String> = Vec::with_capacity(sorted_periods.len() + 2);
+    let mut bands = String::new();
+    for (i, p) in sorted_periods.iter().enumerate() {
+        params_str.push(p.since.clone());
+        if i > 0 {
+            bands.push(' ');
+        }
+        bands.push_str(&format!(
+            "WHEN created_at >= ${}::text THEN {i}",
+            params_str.len()
+        ));
+    }
+    params_str.push(key_id.to_owned());
+    let key_idx = params_str.len();
+    params_str.push(
+        sorted_periods
+            .last()
+            .map(|p| p.since.clone())
+            .unwrap_or_default(),
+    );
+    let earliest_idx = params_str.len();
+
+    let sql = format!(
+        "SELECT {CLIENT_MODEL_SQL} AS model,
+                (CASE {bands} END)::bigint AS band,
+                COUNT(*)::bigint AS requests,
+                COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                COALESCE(SUM(actual_cost), 0.0)::double precision AS cost
+         FROM usage_logs
+         WHERE api_key_id = ${key_idx}::text AND created_at >= ${earliest_idx}::text
+         GROUP BY 1, 2"
+    );
+    let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params_str
+        .iter()
+        .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    let rows = client
+        .query(&sql, &param_refs)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RawKeyPeriodRow {
+            model: r.get(0),
+            band: r.get::<_, Option<i64>>(1).unwrap_or(i64::MAX).max(0) as usize,
+            requests: r.get(2),
+            input_tokens: r.get(3),
+            output_tokens: r.get(4),
+            cache_read_tokens: r.get(5),
+            cache_creation_tokens: r.get(6),
+            cost: r.get(7),
+        })
+        .collect())
+}
+
+async fn query_key_recent_requests_pg(
+    pool: &deadpool_postgres::Pool,
+    key_id: &str,
+    limit: usize,
+    before: Option<&KeyRecentCursor>,
+) -> Result<KeyRecentRequestsPage, StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+    let mut str_params = vec![key_id.to_owned()];
+    let mut where_parts = vec!["api_key_id = $1::text".to_owned()];
+    if let Some(cur) = before {
+        if let Some(id) = cur.id.as_ref().filter(|s| !s.is_empty()) {
+            str_params.push(cur.created_at.clone());
+            let ts_idx = str_params.len();
+            str_params.push(id.clone());
+            let id_idx = str_params.len();
+            where_parts.push(format!("created_at <= ${ts_idx}::text"));
+            where_parts.push(format!(
+                "(created_at < ${ts_idx}::text OR (created_at = ${ts_idx}::text AND id < ${id_idx}::text))"
+            ));
+        } else {
+            str_params.push(cur.created_at.clone());
+            let ts_idx = str_params.len();
+            where_parts.push(format!("created_at < ${ts_idx}::text"));
+        }
+    }
+    let limit_i64 = (limit + 1) as i64;
+    let limit_idx = str_params.len() + 1;
+    let sql = format!(
+        "SELECT id, request_id, created_at, {CLIENT_MODEL_SQL} AS model,
+                status::bigint, error_code,
+                COALESCE(input_tokens, 0)::bigint, COALESCE(output_tokens, 0)::bigint,
+                COALESCE(cache_read_tokens, 0)::bigint, COALESCE(cache_creation_tokens, 0)::bigint,
+                actual_cost::double precision, duration_ms::bigint
+         FROM usage_logs
+         WHERE {}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ${limit_idx}::bigint",
+        where_parts.join(" AND ")
+    );
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = str_params
+        .iter()
+        .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    params.push(&limit_i64);
+
+    let rows = client
+        .query(&sql, &params)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    let mut all: Vec<KeyRecentRequestRow> = rows
+        .into_iter()
+        .map(|r| KeyRecentRequestRow {
+            id: r.get(0),
+            request_id: r.get(1),
+            created_at: r.get(2),
+            model: r.get(3),
+            status: r.get(4),
+            error_code: r.get(5),
+            input_tokens: r.get(6),
+            output_tokens: r.get(7),
+            cache_read_tokens: r.get(8),
+            cache_creation_tokens: r.get(9),
+            actual_cost: r.get(10),
+            duration_ms: r.get(11),
+        })
+        .collect();
+    let has_more = all.len() > limit;
+    all.truncate(limit);
+    let next = if has_more {
+        all.last().map(|last| KeyRecentCursor {
+            created_at: last.created_at.clone(),
+            id: Some(last.id.clone()),
+        })
+    } else {
+        None
+    };
+    Ok(KeyRecentRequestsPage {
+        items: all,
+        has_more,
+        next,
+    })
 }

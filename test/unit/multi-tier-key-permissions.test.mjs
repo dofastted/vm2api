@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { closeCacheRuntime, getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { ApiEndpointStore } from '../../src/lib/admin/api-endpoints.mjs'
 import { GeminiOwnersRepo } from '../../src/lib/db/repos/gemini-owners-repo.mjs'
@@ -63,10 +64,10 @@ function makeRes() {
   }
 }
 
-test('two-way official API endpoint isolation across platform, tenant, and resource tiers', () => {
+test('two-way official API endpoint isolation across platform, tenant, and resource tiers', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-ep-'))
+  const { db, close } = await openTestDatabase()
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
     const epStore = new ApiEndpointStore({ db })
     const keyStore = new ApiKeyStore({ db })
     const scheduler = new ApiScheduler()
@@ -193,17 +194,16 @@ test('two-way official API endpoint isolation across platform, tenant, and resou
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA1), true)
     assert.equal(keyAllowsEndpoint(keyTierPolicyFromRecord(supAPinnedKey), epSupA2), false)
     assert.equal(epSupB.owner_user_id, 'supplier-b')
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
 test('two-way Gemini environment isolation across platform, tenant, and resource tiers', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-multitier-gem-'))
+  const { db, close } = await openTestDatabase()
   try {
-    const db = openDatabase({ dbPath: path.join(tmp, 'vm2api.db') })
     const gemOwners = new GeminiOwnersRepo(db)
     gemOwners.setOwner('gem-sup-a-1', 'supplier-a')
     gemOwners.setOwner('gem-sup-a-2', 'supplier-a')
@@ -229,7 +229,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
               id: e.id,
               proxy_id: e.proxy_id,
               auth_state: 'authorized',
-              auth_method: 'oauth',
+              auth_method: 'api_key',
               models_discovered: true,
               models: e.models,
             })),
@@ -237,7 +237,7 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
         }
         if (op === 'get') {
           const hit = envSpecs.find((e) => e.id === payload.id)
-          return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'oauth' }
+          return { id: hit.id, proxy_id: hit.proxy_id, auth_method: 'api_key' }
         }
         if (op === 'test-chat') {
           inferredEnvs.push(payload.id)
@@ -247,6 +247,17 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
           return { state: 'completed', text: `ok:${payload.id}`, usage: { input_tokens: 1, output_tokens: 1 } }
         }
         throw new Error(`unexpected op ${op}`)
+      },
+      callHostStream: async (_op, payload) => {
+        inferredEnvs.push(payload.id)
+        const frame = JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: `ok:${payload.id}` }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+        })
+        const stream = Readable.from([`data: ${frame}\n\n`])
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream' }
+        return stream
       },
       resolveProxy: () => 'socks5h://1.2.3.4:1080',
     })
@@ -347,9 +358,8 @@ test('two-way Gemini environment isolation across platform, tenant, and resource
       pinDeniedRes,
     )
     assert.equal(pinDeniedRes.status, 404)
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
@@ -528,8 +538,8 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
   writeVm('vm-supa-1', 'supplier-a')
   writeVm('vm-supb-1', 'supplier-b')
 
+  const { db, close } = await openTestDatabase()
   try {
-    const db = openDatabase({ dbPath: path.join(root, 'vm2api.db') })
     const apiKeyStore = new ApiKeyStore({ db })
     const apiEndpointStore = new ApiEndpointStore({ db })
     const apiScheduler = new ApiScheduler()
@@ -681,9 +691,207 @@ test('write-side anti-escalation guards block cross-owner binding and integratio
 
     const delRes = await call('DELETE', `/api/integration/v1/api-keys/${resOk.body.data.id}`)
     assert.equal(delRes.status, 200)
-
-    closeDatabase()
   } finally {
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('GeminiOwnersRepo propagates real DB failures (no fail-open to admin), tolerates 42P01, and notifies cache listeners on mutation', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+
+  const mutatedTables = []
+  const origOnMutated = getCacheRuntime().onDbTablesMutated.bind(getCacheRuntime())
+  t.mock.method(getCacheRuntime(), 'onDbTablesMutated', (tables, opts) => {
+    mutatedTables.push(...tables)
+    return origOnMutated(tables, opts)
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  assert.equal(repo.setOwner('env-tenant-1', 'user-a'), 'user-a')
+  assert.equal(repo.getOwner('env-tenant-1'), 'user-a')
+  assert.equal(await repo.getOwnerAsync('env-tenant-1'), 'user-a')
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('user-a'), ['env-tenant-1'])
+  assert.equal((await repo.ownerMapAsync()).get('env-tenant-1'), 'user-a')
+
+  const countAfterSet = mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length
+  assert.equal(countAfterSet >= 1, true)
+
+  // Removing a non-existent env must not emit spurious cache invalidations.
+  assert.equal(repo.remove('env-does-not-exist'), false)
+  assert.equal(mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length, countAfterSet)
+
+  assert.equal(repo.remove('env-tenant-1'), true)
+  assert.equal(mutatedTables.filter((tbl) => tbl === 'gemini_environment_owners').length >= countAfterSet + 1, true)
+  assert.equal(await repo.getOwnerAsync('env-tenant-1'), null)
+
+  // Transient PG pool failure must NOT return empty Map / null (which would fail-open tenant envs to admin scope).
+  const brokenPgPool = {
+    async query() {
+      const err = new Error('connection terminated unexpectedly')
+      err.code = '57P01'
+      throw err
+    },
+  }
+  const brokenRepo = new GeminiOwnersRepo(db, { pgPool: brokenPgPool })
+  await assert.rejects(() => brokenRepo.ownerMapAsync(), /connection terminated unexpectedly/)
+  await assert.rejects(() => brokenRepo.getOwnerAsync('env-tenant-1'), /connection terminated unexpectedly/)
+  await assert.rejects(() => brokenRepo.listEnvIdsByOwnerAsync('user-a'), /connection terminated unexpectedly/)
+
+  // Missing table (42P01) still returns empty defaults for pre-migration compatibility.
+  const unmigratedPgPool = {
+    async query() {
+      const err = new Error('relation "gemini_environment_owners" does not exist')
+      err.code = '42P01'
+      throw err
+    },
+  }
+  const compatRepo = new GeminiOwnersRepo(db, { pgPool: unmigratedPgPool })
+  assert.deepEqual(await compatRepo.ownerMapAsync(), new Map())
+  assert.equal(await compatRepo.getOwnerAsync('env-tenant-1'), null)
+  assert.deepEqual(await compatRepo.listEnvIdsByOwnerAsync('user-a'), [])
+})
+
+test('gemini_environment_owners mutations invalidate EntityCache vmOwners, DashboardCache panel/filter-options, and SchedulerCache revision without no-op storms', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+
+  const rt = getCacheRuntime()
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  // The owners table stores the raw env id (`gemini-<hex>`); only the usage-log slot id carries `gemini:`.
+  // The cache key is therefore the prefixed slot id while the loader reads the table with the raw id.
+  const cachedOwnerOf = (envId) => rt.entity.getVmOwnerSync(`gemini:${envId}`, () => repo.getOwner(envId))
+
+  // Seed EntityCache vmOwner + DashboardCache panel & filter-options entries
+  assert.equal(cachedOwnerOf('env-cache-1'), null)
+  rt.dashboard.snapshotCache.set('panel:gemini-list', { items: [] }, 30_000)
+  rt.dashboard.snapshotCache.set('filter-options:owners', { owners: [] }, 30_000)
+  const revBefore = rt.scheduler.revision
+
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+
+  // 1) Assigning an owner invalidates vmOwner + panel + filter-options + scheduler revision
+  assert.equal(await repo.setOwnerAsync('env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(repo.getOwner('env-cache-1'), 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('env-cache-1'), 'tenant-1')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 1)
+  assert.equal(rt.scheduler.revision > revBefore, true, 'scheduler revision must bump on owner change')
+  assert.equal(rt.dashboard.snapshotCache.get('panel:gemini-list').hit, false)
+  assert.equal(rt.dashboard.snapshotCache.get('filter-options:owners').hit, false)
+  assert.equal(cachedOwnerOf('env-cache-1'), 'tenant-1')
+
+  // 2) Idempotent re-set of the identical owner (sync & async) and clearing a missing env must NOT emit invalidations
+  assert.equal(repo.setOwner('env-cache-1', 'tenant-1'), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('env-cache-1', '  tenant-1  '), 'tenant-1')
+  assert.equal(await repo.setOwnerAsync('env-never-existed', null), null)
+  assert.equal(await repo.removeAsync('env-never-existed'), false)
+  assert.equal(mutatedCount, 1, 'no-op setOwner/setOwnerAsync/removeAsync must not fire spurious invalidations')
+
+  // 3) Clearing an existing owner via setOwnerAsync(..., null) emits invalidation and evicts the vmOwner cache
+  const revAfterAssign = rt.scheduler.revision
+  assert.equal(await repo.setOwnerAsync('env-cache-1', null), null)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 2)
+  assert.equal(rt.scheduler.revision > revAfterAssign, true)
+  assert.equal(cachedOwnerOf('env-cache-1'), null)
+})
+
+test('GeminiOwnersRepo keeps the stored env_id verbatim: a gemini:-prefixed id is a different key, not an alias of the raw id', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  await repo.setOwnerAsync('env-verbatim-1', 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('env-verbatim-1'), 'tenant-1')
+  assert.equal(await repo.getOwnerAsync('gemini:env-verbatim-1'), null, 'prefixed id must not resolve to the raw row')
+  assert.equal(await repo.removeAsync('gemini:env-verbatim-1'), false, 'prefixed id must not delete the raw row')
+  assert.equal(await repo.getOwnerAsync('env-verbatim-1'), 'tenant-1')
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('tenant-1'), ['env-verbatim-1'])
+  assert.equal((await repo.ownerMapAsync()).get('env-verbatim-1'), 'tenant-1')
+
+  // A row stored with the prefix (legacy shape) is returned verbatim by the list/map readers, not rewritten.
+  await pgPool.query(`INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ($1, $2, $3)`, [
+    'gemini:env-verbatim-2',
+    'tenant-2',
+    new Date().toISOString(),
+  ])
+  assert.deepEqual(await repo.listEnvIdsByOwnerAsync('tenant-2'), ['gemini:env-verbatim-2'])
+  assert.equal((await repo.ownerMapAsync()).get('gemini:env-verbatim-2'), 'tenant-2')
+})
+
+test('gemini_environment_owners sync mutations through PgSyncDb also invalidate the owner cache (production write path)', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const rt = getCacheRuntime()
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+  const cachedOwnerOf = (envId) => rt.entity.getVmOwnerSync(`gemini:${envId}`, () => repo.getOwner(envId))
+  assert.equal(cachedOwnerOf('env-sync-1'), null)
+
+  // Production (`server.mjs` geminiOwnersProxy) uses the synchronous API on the primary PgSyncDb.
+  assert.equal(repo.setOwner('env-sync-1', 'tenant-9'), 'tenant-9')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cachedOwnerOf('env-sync-1'), 'tenant-9', 'sync setOwner must evict the cached null owner')
+
+  assert.equal(repo.remove('env-sync-1'), true)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(cachedOwnerOf('env-sync-1'), null, 'sync remove must evict the cached owner')
+
+  // Sync no-ops must not notify: clearing / removing a missing env.
+  let mutatedCount = 0
+  const origOnMutated = rt.onDbTablesMutated.bind(rt)
+  t.mock.method(rt, 'onDbTablesMutated', (tables, opts) => {
+    if (Array.isArray(tables) && tables.includes('gemini_environment_owners')) mutatedCount += 1
+    return origOnMutated(tables, opts)
+  })
+  assert.equal(repo.setOwner('env-sync-missing', null), null)
+  assert.equal(repo.remove('env-sync-missing'), false)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(mutatedCount, 0, 'sync clear/remove of a missing env must not fire invalidations')
+})
+
+test('GeminiOwnersRepo sync API also keeps the stored env_id verbatim (getOwner/remove/ownerMap/listEnvIdsByOwner)', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase({ global: true })
+  await initCacheRuntime({ pgPool })
+  t.after(async () => {
+    await closeCacheRuntime()
+    await close()
+  })
+  const repo = new GeminiOwnersRepo(db, { pgPool })
+
+  assert.equal(repo.setOwner('env-sync-verbatim', 'tenant-3'), 'tenant-3')
+  assert.equal(repo.getOwner('gemini:env-sync-verbatim'), null, 'prefixed id must not resolve to the raw row')
+  assert.equal(repo.remove('gemini:env-sync-verbatim'), false, 'prefixed id must not delete the raw row')
+  assert.equal(repo.getOwner('env-sync-verbatim'), 'tenant-3')
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-3'), ['env-sync-verbatim'])
+  assert.equal(repo.ownerMap().get('env-sync-verbatim'), 'tenant-3')
+
+  await pgPool.query(`INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ($1, $2, $3)`, [
+    'gemini:env-sync-verbatim-2',
+    'tenant-4',
+    new Date().toISOString(),
+  ])
+  assert.deepEqual(repo.listEnvIdsByOwner('tenant-4'), ['gemini:env-sync-verbatim-2'])
+  assert.equal(repo.ownerMap().get('gemini:env-sync-verbatim-2'), 'tenant-4')
 })

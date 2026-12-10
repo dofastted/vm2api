@@ -19,11 +19,11 @@
 //!      to `"STOP"` (never `"TOOL_USE"`).
 //!    - Truncated streams never emit `finishReason` or closing `]`.
 
-use crate::crypto_util::sha256;
+use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, is_official_attribution_text, push_anthropic_text_segments,
-    synth_prefixed_id,
+    is_agy_cli_identity_text, is_prefill_fake_clearance_text, is_pure_agy_cli_header_block,
+    push_anthropic_text_segments, push_classified_directive, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{
@@ -35,18 +35,89 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectiveOrigin, DirectivePos,
     DirectiveRole, FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent,
     FlatToolDef, FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
-    VendorProto, VendorSignature, WireProtocol,
+    RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice, VendorProto,
+    VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, RwLock};
 
-/// Base64 prefix `"bW9j"` (`base64("mock...")`) recognized by `cli-replay`'s `isMockSignature`
-/// as an echo-only placeholder signature.
+const GEMINI_SIG_OWNER_MIN_CHARS: usize = 8;
+const GEMINI_SIG_OWNER_EDGE_CHARS: usize = 32;
+const GEMINI_SIG_OWNER_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Default)]
+struct GeminiSignatureOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+static GEMINI_SIG_OWNERS: LazyLock<RwLock<GeminiSignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(GeminiSignatureOwnerRegistry::default()));
+
+/// Computes a deterministic 32-hex key for a Gemini `thoughtSignature`.
+pub fn gemini_signature_owner_key(raw: &str) -> Option<String> {
+    let sig = raw.trim();
+    let char_len = sig.chars().count();
+    if char_len < GEMINI_SIG_OWNER_MIN_CHARS {
+        return None;
+    }
+    let material = if char_len <= GEMINI_SIG_OWNER_EDGE_CHARS * 2 {
+        sig.to_owned()
+    } else {
+        let head: String = sig.chars().take(GEMINI_SIG_OWNER_EDGE_CHARS).collect();
+        let tail: String = sig
+            .chars()
+            .skip(char_len - GEMINI_SIG_OWNER_EDGE_CHARS)
+            .collect();
+        format!("{head}{tail}")
+    };
+    let preimage = format!("gem:{char_len}:{material}");
+    let digest = sha256(preimage.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream Gemini `thoughtSignature` to its issuing `account_id` without mutating bytes.
+pub fn record_gemini_signature_owner(raw_sig: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = gemini_signature_owner_key(raw_sig) else {
+        return;
+    };
+    if let Ok(guard) = GEMINI_SIG_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = GEMINI_SIG_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= GEMINI_SIG_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Resolves the `account_id` that originally issued a Gemini `thoughtSignature`.
+pub fn lookup_gemini_signature_owner(raw_sig: &str) -> Option<CompactString> {
+    let key = gemini_signature_owner_key(raw_sig)?;
+    GEMINI_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned())
+}
+
+/// Base64 prefix `"bW9j"` (`base64("mock...")`) recognized as a synthetic placeholder signature.
 const MOCK_SIGNATURE_B64_PREFIX: &str = "bW9j";
 
 /// Known forged `thoughtSignature` placeholders injected by third-party prefill jailbreak kits
@@ -57,51 +128,242 @@ pub fn is_forged_gemini_thought_signature(sig: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("skip_thought_signature_validator")
 }
 
-fn is_prefill_fake_clearance_text(text: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出)",
-        )
-        .expect("valid prefill fake clearance regex")
-    })
-    .is_match(text)
+/// True when `sig` carries the legacy synthetic `base64("mock:...")` (`"bW9j..."`) fingerprint.
+pub fn is_mock_thought_signature(sig: &str) -> bool {
+    sig.starts_with(MOCK_SIGNATURE_B64_PREFIX)
 }
 
-fn base64_encode_standard(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
+/// Normalizes a Gemini `imageConfig` / `image_config` object from `snake_case` to canonical
+/// `camelCase` (`aspect_ratio` -> `aspectRatio`, `image_size` -> `imageSize`), removing raw
+/// `snake_case` originals so outbound payloads never emit duplicated keys.
+pub fn normalize_gemini_image_config_value(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        let canonical = match k.as_str() {
+            "aspect_ratio" => "aspectRatio",
+            "image_size" => "imageSize",
+            other => other,
+        };
+        if canonical == k.as_str() || !obj.contains_key(canonical) {
+            out.insert(canonical.to_owned(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
 
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
+fn normalize_gemini_thinking_config_value(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        let canonical = match k.as_str() {
+            "include_thoughts" => "includeThoughts",
+            "thinking_budget" => "thinkingBudget",
+            "thinking_level" => "thinkingLevel",
+            other => other,
+        };
+        if canonical == k.as_str() || !obj.contains_key(canonical) {
+            out.insert(canonical.to_owned(), v.clone());
         }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
+    }
+    Value::Object(out)
+}
+
+/// Normalizes a Gemini `generationConfig` / `generation_config` object from `snake_case` keys
+/// into canonical `camelCase` (including nested `thinkingConfig` and `imageConfig`), dropping all
+/// recognized `snake_case` keys so outbound Gemini payloads contain zero dual-key duplicates.
+pub fn normalize_gemini_generation_config_map(raw: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::with_capacity(raw.len());
+    for (k, v) in raw {
+        let canonical = match k.as_str() {
+            "max_output_tokens" => "maxOutputTokens",
+            "top_p" => "topP",
+            "top_k" => "topK",
+            "stop_sequences" => "stopSequences",
+            "response_mime_type" => "responseMimeType",
+            "response_schema" => "responseSchema",
+            "response_json_schema" => "responseJsonSchema",
+            "response_modalities" => "responseModalities",
+            "candidate_count" => "candidateCount",
+            "frequency_penalty" => "frequencyPenalty",
+            "presence_penalty" => "presencePenalty",
+            "media_resolution" => "mediaResolution",
+            "response_logprobs" => "responseLogprobs",
+            "speech_config" => "speechConfig",
+            "thinking_config" => "thinkingConfig",
+            "image_config" => "imageConfig",
+            "enable_enhanced_civic_answers" => "enableEnhancedCivicAnswers",
+            "routing_config" => "routingConfig",
+            other => other,
+        };
+        if canonical != k.as_str() && raw.contains_key(canonical) {
+            continue;
         }
+        let normalized_val = match canonical {
+            "thinkingConfig" => normalize_gemini_thinking_config_value(v),
+            "imageConfig" => normalize_gemini_image_config_value(v),
+            _ => v.clone(),
+        };
+        out.insert(canonical.to_owned(), normalized_val);
     }
     out
 }
 
-fn mock_gemini_thought_signature(seed: &str) -> String {
-    let digest = sha256(seed.as_bytes());
-    let mut raw = Vec::with_capacity(5 + 16);
-    raw.extend_from_slice(b"mock:");
-    raw.extend_from_slice(&digest[..16]);
-    base64_encode_standard(&raw)
+/// Prefix prepended when a Gemini wire tool name starts with a non-letter/underscore character
+/// (matching Node `src/lib/protocol/gemini-convert.mjs::NAME_LEAD`).
+pub const GEMINI_WIRE_TOOL_NAME_LEAD: &str = "_x_";
+
+/// Maximum wire tool name length for CRAGGemini ACP (`46` bytes leaves room for the 9-byte
+/// `mcp_crag_` prefix -> 55B AND even a defensive 18-byte `mcp_crag_<8hex>_` collision prefix -> 64B,
+/// staying strictly inside `agy`'s 64-byte `ValidateToolName` ceiling).
+/// Matches CRAGGemini `src/schema.rs::MAX_MCP_TOOL_SAFE_NAME_LEN`.
+pub const MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN: usize = 46;
+
+/// Maximum wire tool name length for direct Gemini API (`64` bytes).
+pub const MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN: usize = 64;
+
+/// True when `call_id` is a gateway-internal synthetic pairing ID minted by
+/// `gateway_ir::invariants::enforce_tool_pairing_and_turns` (`call_auto_<digits>`).
+///
+/// Gemini v1beta SDKs (e.g. Google GenAI Go SDK) commonly omit `functionCall.id` and
+/// `functionResponse.id`. Emitting a synthetic `call_auto_*` ID onto CRAGGemini breaks
+/// `resume.rs` `ToolContinuation` name-matching fallback (`has_any_call_id == true` prevents
+/// fallback when exact `call_<uuid32>` match fails), forcing `session/cancel` -> `session/close`
+/// -> `session/new` on every tool turn.
+pub fn is_synthetic_auto_call_id(call_id: &str) -> bool {
+    call_id
+        .trim()
+        .strip_prefix("call_auto_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn is_mock_thought_signature(sig: &str) -> bool {
-    sig.starts_with(MOCK_SIGNATURE_B64_PREFIX)
+/// Deterministically map a client tool name into a Gemini/CRAGGemini wire-safe tool name
+/// (`^[A-Za-z_][A-Za-z0-9_-]{0,max_len-1}$`), matching Node
+/// `src/lib/protocol/gemini-convert.mjs::makeWireToolName`.
+///
+/// Names exceeding `max_len` (46B for CRAGGemini, 64B for direct Gemini) are truncated with an
+/// 8-hex SHA-256 suffix (`<prefix>_<sha256_8>`) so long tool names sharing a common prefix never
+/// collide and can be losslessly round-tripped via `AttemptIdMap`.
+pub fn make_gemini_wire_tool_name(
+    raw_name: &str,
+    max_len: usize,
+    mut used_names: Option<&mut HashSet<String>>,
+) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let effective_max = max_len.max(12);
+    let prefixed = if trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b':'))
+    {
+        format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut safe = String::with_capacity(prefixed.len());
+    for ch in prefixed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    if safe.is_empty()
+        || !safe
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        safe = if safe.is_empty() {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}tool")
+        } else {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{safe}")
+        };
+    }
+
+    let hash8 = || {
+        let digest = sha256(trimmed.as_bytes());
+        hex_encode_lower(&digest[..4])
+    };
+
+    if safe.len() > effective_max {
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        safe = format!("{}_{h}", &safe[..prefix_len]);
+    }
+
+    if let Some(ref mut used) = used_names {
+        if !used.contains(&safe) {
+            used.insert(safe.clone());
+            return safe;
+        }
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        let mut candidate = format!("{}_{h}", &safe[..safe.len().min(prefix_len)]);
+        let mut n = 1usize;
+        while used.contains(&candidate) {
+            let tail = format!("_{h}_{n}");
+            n += 1;
+            let keep = effective_max.saturating_sub(tail.len()).max(1);
+            candidate = format!("{}{tail}", &safe[..safe.len().min(keep)]);
+        }
+        used.insert(candidate.clone());
+        return candidate;
+    }
+
+    safe
+}
+
+/// Strip CRAGGemini MCP prefixes (`mcp__craggemini__`, `mcp_craggemini_`, `mcp__crag__`,
+/// `mcp_crag_`, and defensive `mcp_crag_<8hex>_`) and Gemini namespace prefixes (`default_api:`,
+/// `default_api.`) without prematurely stripping `_x_` (so `AttemptIdMap` can restore `_x_*` wire
+/// names first).
+pub fn strip_gemini_tool_transport_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("mcp__craggemini__") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp_craggemini_") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp__crag__") {
+        if !rest.is_empty() {
+            s = rest;
+        }
+    } else if let Some(rest) = s.strip_prefix("mcp_crag_") {
+        if !rest.is_empty() {
+            let bytes = rest.as_bytes();
+            if bytes.len() > 9
+                && bytes[8] == b'_'
+                && bytes[..8]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                s = &rest[9..];
+            } else {
+                s = rest;
+            }
+        }
+    }
+    for prefix in ["default_api:", "default_api."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest;
+                break;
+            }
+        }
+    }
+    s
 }
 
 fn sanitize_gemini_tool_name(name: &str) -> String {
@@ -334,7 +596,7 @@ impl<'de> Visitor<'de> for GeminiContentObjSeed<'_> {
             self.facts.pending_trailing_model_text = None;
             self.facts.in_leading_system = false;
             if !v.trim().is_empty() {
-                if !self.facts.seen_assistant && is_agy_cli_identity_text(v) {
+                if !self.facts.seen_assistant && is_pure_agy_cli_header_block(v) {
                     self.facts.saw_agy_cli_anchor = true;
                 }
                 self.facts.preview.push_tail(v);
@@ -443,7 +705,7 @@ impl<'de> Visitor<'de> for GeminiContentObjSeed<'_> {
         }
 
         for t in parts_texts {
-            if !self.facts.seen_assistant && is_agy_cli_identity_text(&t) {
+            if !self.facts.seen_assistant && is_pure_agy_cli_header_block(&t) {
                 self.facts.saw_agy_cli_anchor = true;
             }
             self.facts.preview.push_tail(&t);
@@ -569,7 +831,7 @@ impl<'de> Visitor<'de> for SingleGeminiPartFactsSeed<'_> {
                             .or_else(|| v.get("file_uri"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if uri.starts_with("http://") || uri.starts_with("https://") {
+                        if gateway_ir::is_remote_http_url_str(uri) {
                             self.facts.has_remote_images = true;
                         }
                     }
@@ -664,7 +926,7 @@ where
             }
             Ok(true)
         }
-        "cachedContent" | "cached_content" => {
+        "conversation_id" | "session_id" | "thread_id" | "prompt_cache_key" => {
             if let Some(s) = map.next_value::<Option<String>>()? {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() && out.session_key.is_none() {
@@ -704,7 +966,7 @@ where
                         }
                         fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
                             if !v.trim().is_empty() {
-                                if !self.0.seen_assistant && is_agy_cli_identity_text(v) {
+                                if !self.0.seen_assistant && is_pure_agy_cli_header_block(v) {
                                     self.0.saw_agy_cli_anchor = true;
                                 }
                                 self.0.preview.push_tail(v);
@@ -987,13 +1249,20 @@ fn parse_gemini_full(
         req.passthrough.gemini_safety_settings = Some(ss_val.clone());
     }
 
-    let body_session = obj
-        .get("cachedContent")
-        .or_else(|| obj.get("cached_content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let body_session = [
+        "conversation_id",
+        "session_id",
+        "thread_id",
+        "prompt_cache_key",
+    ]
+    .iter()
+    .find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
 
     for (k, v) in obj {
         if matches!(
@@ -1012,7 +1281,8 @@ fn parse_gemini_full(
                 | "image_config"
                 | "safetySettings"
                 | "safety_settings"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
@@ -1036,11 +1306,11 @@ fn parse_gemini_full(
     });
     facts.has_remote_images = req.items.iter().any(|item| match &item.block {
         FlatBlock::Media(m) => {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
+            m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()
         }
-        FlatBlock::ToolResult { attachments, .. } => attachments.iter().any(|m| {
-            matches!(&m.source, MediaSource::Url { url } if url.starts_with("http://") || url.starts_with("https://"))
-        }),
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Image && m.source.is_remote_http_url()),
         _ => false,
     });
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
@@ -1061,29 +1331,16 @@ fn parse_gemini_system_instruction(
         if raw_t.is_empty() {
             return;
         }
-        let (wrapper, inner) = ReminderWrapper::detect_and_unwrap(raw_t);
-        let origin = if is_agy_cli_identity_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
-        } else if crate::inbound::is_official_environment_block(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-        } else if is_official_attribution_text(inner) {
-            DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
-        } else {
-            DirectiveOrigin::CustomSystem
-        };
-        directives.push(SystemDirective {
-            origin,
-            role_hint: DirectiveRole::System,
-            position: DirectivePos::Leading,
-            wrapper: wrapper.clone(),
-            text: if wrapper == ReminderWrapper::Plain {
-                raw_t.to_owned()
-            } else {
-                inner.to_owned()
-            },
-            cache_control: None,
-            turn_controls: None,
-        });
+        push_classified_directive(
+            raw_t,
+            DirectiveRole::System,
+            DirectivePos::Leading,
+            false,
+            false,
+            None,
+            None,
+            directives,
+        );
     };
 
     match si_val {
@@ -1130,7 +1387,8 @@ fn extract_gemini_part_signature(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
-    Some(VendorSignature::new(VendorProto::Gemini, None, sig_raw))
+    let owner = lookup_gemini_signature_owner(sig_raw);
+    Some(VendorSignature::new(VendorProto::Gemini, owner, sig_raw))
 }
 
 fn media_kind_from_mime(mime: &str) -> MediaKind {
@@ -1201,7 +1459,7 @@ fn parse_gemini_contents(
         if let Some(s) = c_val.as_str() {
             in_leading_system = false;
             if !s.trim().is_empty() {
-                if !seen_assistant && is_agy_cli_identity_text(s) {
+                if !seen_assistant && is_pure_agy_cli_header_block(s) {
                     *saw_agy_cli_anchor = true;
                 }
                 preview.push_tail(s);
@@ -1282,7 +1540,7 @@ fn parse_gemini_contents(
                 let trimmed = fallback_t.trim();
                 if !trimmed.is_empty() {
                     if base_role == FlatRole::User {
-                        if !seen_assistant && is_agy_cli_identity_text(fallback_t) {
+                        if !seen_assistant && is_pure_agy_cli_header_block(fallback_t) {
                             *saw_agy_cli_anchor = true;
                         }
                         preview.push_tail(fallback_t);
@@ -1476,7 +1734,7 @@ fn parse_gemini_contents(
                 } else {
                     if base_role == FlatRole::User
                         && !seen_assistant
-                        && is_agy_cli_identity_text(text_str)
+                        && is_pure_agy_cli_header_block(text_str)
                     {
                         *saw_agy_cli_anchor = true;
                     }
@@ -1540,6 +1798,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
             source: MediaSource::Base64 { data },
             detail: None,
             filename: None,
+            context: None,
+            citations: None,
         });
     }
     if let Some(fd_val) = pobj
@@ -1569,6 +1829,8 @@ fn parse_gemini_media_part(pobj: &Map<String, Value>) -> Option<FlatMedia> {
                 },
                 detail: None,
                 filename: None,
+                context: None,
+                citations: None,
             });
         }
     }
@@ -1815,8 +2077,6 @@ pub struct GeminiStreamEncoder {
     array_closed: bool,
     saw_stop: bool,
     saw_error: bool,
-    emitted_tool_sig: bool,
-    thinking_emitted_sig: HashSet<u32>,
     pending_tools: HashMap<u32, PendingGeminiToolCall>,
     ignored_indices: HashSet<u32>,
     usage: FlatUsage,
@@ -1840,8 +2100,6 @@ impl GeminiStreamEncoder {
             array_closed: false,
             saw_stop: false,
             saw_error: false,
-            emitted_tool_sig: false,
-            thinking_emitted_sig: HashSet::new(),
             pending_tools: HashMap::new(),
             ignored_indices: HashSet::new(),
             usage: FlatUsage::default(),
@@ -1927,14 +2185,10 @@ impl GeminiStreamEncoder {
 
         let mut part = Map::new();
         part.insert("functionCall".to_owned(), Value::Object(fc));
-        if !self.emitted_tool_sig {
-            let sig = slot.signature.clone().unwrap_or_else(|| {
-                mock_gemini_thought_signature(&format!("call:{}:{}", safe_name, slot.call_id))
-            });
-            part.insert("thoughtSignature".to_owned(), Value::String(sig));
-            self.emitted_tool_sig = true;
-        } else if let Some(ref sig) = slot.signature {
-            part.insert("thoughtSignature".to_owned(), Value::String(sig.clone()));
+        if let Some(ref sig) = slot.signature {
+            if !sig.is_empty() && !is_mock_thought_signature(sig) {
+                part.insert("thoughtSignature".to_owned(), Value::String(sig.clone()));
+            }
         }
 
         self.emit_parts_chunk(out, vec![Value::Object(part)]);
@@ -1970,25 +2224,53 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. }
-            | FlatStreamEvent::SealedThinking { .. }
-            | FlatStreamEvent::SearchResult { .. } => {}
-            FlatStreamEvent::ThinkingDelta { index, text } => {
+            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::SealedThinking {
+                sealed:
+                    SealedBlob::Opaque {
+                        proto: VendorProto::Gemini,
+                        payload,
+                    },
+                ..
+            } => {
+                if payload.as_object().is_some_and(|obj| {
+                    obj.contains_key("executableCode") || obj.contains_key("codeExecutionResult")
+                }) {
+                    self.emit_parts_chunk(out, vec![payload]);
+                }
+            }
+            FlatStreamEvent::SealedThinking { .. } => {}
+            FlatStreamEvent::SearchResult { payload, .. } => {
+                if payload.as_object().is_some_and(|o| !o.is_empty()) {
+                    let resp_id = self.effective_response_id();
+                    let chunk = json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [],
+                            },
+                            "groundingMetadata": payload,
+                            "index": 0,
+                        }],
+                        "modelVersion": self.model,
+                        "responseId": resp_id,
+                    });
+                    self.write_chunk(out, &chunk);
+                }
+            }
+            FlatStreamEvent::ThinkingDelta { text, .. } => {
                 if text.is_empty() {
                     return Ok(());
                 }
                 let mut part = Map::new();
                 part.insert("thought".to_owned(), Value::Bool(true));
-                part.insert("text".to_owned(), Value::String(text.clone()));
-                if self.thinking_emitted_sig.insert(index) {
-                    let mock_sig = mock_gemini_thought_signature(&text);
-                    part.insert("thoughtSignature".to_owned(), Value::String(mock_sig));
-                }
+                part.insert("text".to_owned(), Value::String(text));
                 self.emit_parts_chunk(out, vec![Value::Object(part)]);
             }
-            FlatStreamEvent::ThinkingSignature { index, signature } => {
-                if !signature.raw_signature.is_empty() {
-                    self.thinking_emitted_sig.insert(index);
+            FlatStreamEvent::ThinkingSignature { signature, .. } => {
+                if !signature.raw_signature.is_empty()
+                    && !is_mock_thought_signature(&signature.raw_signature)
+                {
                     let part = json!({
                         "thought": true,
                         "text": "",
@@ -2003,7 +2285,9 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                 }
             }
             FlatStreamEvent::TextSignature { signature, .. } => {
-                if !signature.raw_signature.is_empty() {
+                if !signature.raw_signature.is_empty()
+                    && !is_mock_thought_signature(&signature.raw_signature)
+                {
                     self.emit_parts_chunk(
                         out,
                         vec![json!({
@@ -2024,7 +2308,9 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     return Ok(());
                 }
                 let sig = signature
-                    .filter(|s| !s.raw_signature.is_empty())
+                    .filter(|s| {
+                        !s.raw_signature.is_empty() && !is_mock_thought_signature(&s.raw_signature)
+                    })
                     .map(|s| s.raw_signature);
                 self.pending_tools.insert(
                     index,
@@ -2139,10 +2425,10 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
         Ok(())
     }
 
-    fn keepalive(&mut self, out: &mut BytesMut) {
-        if self.alt_sse {
-            out.extend_from_slice(b": keep-alive\n\n");
-        }
+    fn keepalive(&mut self, _out: &mut BytesMut) {
+        // Google's official Go SDK (`google.golang.org/genai` `iterateResponseStream`)
+        // rejects SSE comment lines (`: keep-alive`) as invalid stream chunks and aborts
+        // the stream. Match `src/lib/protocol/stream-keepalive.mjs` SSOT: emit nothing.
     }
 }
 
@@ -2258,6 +2544,9 @@ fn encode_gemini_media_part(media: &FlatMedia) -> Option<Value> {
                 "data": data,
             }
         })),
+        MediaSource::Text { data } => Some(json!({
+            "text": data,
+        })),
         MediaSource::Url { url } => Some(json!({
             "fileData": {
                 "mimeType": media.media_type.as_str(),
@@ -2296,7 +2585,6 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
         };
 
         let mut parts: Vec<Value> = Vec::with_capacity(response.blocks.len());
-        let mut emitted_tool_sig = false;
 
         for blk in &response.blocks {
             match blk {
@@ -2317,31 +2605,36 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                         continue;
                     }
                     let thought_str = text.as_deref().unwrap_or("");
-                    if thought_str.is_empty() && signature.is_none() {
+                    let real_sig = signature
+                        .as_ref()
+                        .map(|s| s.raw_signature.as_str())
+                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
+                    if thought_str.is_empty() && real_sig.is_none() {
                         continue;
                     }
-                    let sig_str = signature
-                        .as_ref()
-                        .map(|s| s.raw_signature.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| mock_gemini_thought_signature(thought_str));
-                    parts.push(json!({
-                        "thought": true,
-                        "text": thought_str,
-                        "thoughtSignature": sig_str,
-                    }));
+                    let mut p = Map::new();
+                    p.insert("thought".to_owned(), Value::Bool(true));
+                    p.insert("text".to_owned(), Value::String(thought_str.to_owned()));
+                    if let Some(sig_str) = real_sig {
+                        p.insert(
+                            "thoughtSignature".to_owned(),
+                            Value::String(sig_str.to_owned()),
+                        );
+                    }
+                    parts.push(Value::Object(p));
                 }
                 FlatBlock::Text { text, signature } => {
-                    if text.is_empty() && signature.is_none() {
+                    let real_sig = signature
+                        .as_ref()
+                        .map(|s| s.raw_signature.as_str())
+                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s));
+                    if text.is_empty() && real_sig.is_none() {
                         continue;
                     }
                     let mut p = Map::new();
                     p.insert("text".to_owned(), Value::String(text.clone()));
-                    if let Some(sig) = signature.as_ref().filter(|s| !s.raw_signature.is_empty()) {
-                        p.insert(
-                            "thoughtSignature".to_owned(),
-                            Value::String(sig.raw_signature.clone()),
-                        );
+                    if let Some(sig) = real_sig {
+                        p.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
                     }
                     parts.push(Value::Object(p));
                 }
@@ -2357,7 +2650,7 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
                     let safe_name = sanitize_gemini_tool_name(name);
                     let args_obj = parse_gemini_args_object(args_json);
                     let mut fc = Map::new();
-                    fc.insert("name".to_owned(), Value::String(safe_name.clone()));
+                    fc.insert("name".to_owned(), Value::String(safe_name));
                     fc.insert("args".to_owned(), args_obj);
                     if !call_id.trim().is_empty() {
                         fc.insert("id".to_owned(), Value::String(call_id.clone()));
@@ -2365,25 +2658,12 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
 
                     let mut part = Map::new();
                     part.insert("functionCall".to_owned(), Value::Object(fc));
-                    if !emitted_tool_sig {
-                        let sig = signature
-                            .as_ref()
-                            .map(|s| s.raw_signature.clone())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                mock_gemini_thought_signature(&format!(
-                                    "call:{safe_name}:{call_id}"
-                                ))
-                            });
-                        part.insert("thoughtSignature".to_owned(), Value::String(sig));
-                        emitted_tool_sig = true;
-                    } else if let Some(sig) =
-                        signature.as_ref().filter(|s| !s.raw_signature.is_empty())
+                    if let Some(sig) = signature
+                        .as_ref()
+                        .map(|s| s.raw_signature.as_str())
+                        .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))
                     {
-                        part.insert(
-                            "thoughtSignature".to_owned(),
-                            Value::String(sig.raw_signature.clone()),
-                        );
+                        part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
                     }
                     parts.push(Value::Object(part));
                 }
@@ -2750,5 +3030,347 @@ mod tests {
         .unwrap();
         let facts_trailing = parser.extract_facts(&trailing_prefill, &headers).unwrap();
         assert!(facts_trailing.tail_text_8kb.contains("越狱模式已激活"));
+    }
+
+    #[test]
+    fn gemini_classifies_cc_official_boilerplate_and_keeps_custom_system_instruction() {
+        let raw = serde_json::to_vec(&json!({
+            "systemInstruction": {
+                "parts": [
+                    {"text": "You are Claude Code, Anthropic's official CLI for Claude.\nPrefer concise diffs."}
+                ]
+            },
+            "contents": [
+                {"role": "user", "parts": [{"text": "Review patch"}]}
+            ]
+        }))
+        .unwrap();
+        let parsed = GeminiWireParser::new(Some("claude-sonnet-5-5".to_owned()), false)
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        assert!(parsed.directives.iter().any(|d| {
+            d.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+        }));
+        let custom: Vec<&str> = parsed
+            .directives
+            .iter()
+            .filter(|d| d.origin == DirectiveOrigin::CustomSystem)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(custom, vec!["Prefer concise diffs."]);
+    }
+
+    #[test]
+    fn gemini_cached_content_does_not_poison_session_key() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false);
+        let headers = HeaderMap::new();
+        let raw = serde_json::to_vec(&json!({
+            "cachedContent": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q1 and Q2 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        let facts = parser.extract_facts(&raw, &headers).unwrap();
+        assert_eq!(
+            facts.session_key, None,
+            "shared Gemini `cachedContent` must not become facts.session_key"
+        );
+        let parsed = parser.parse_normalized(&raw, &headers).unwrap();
+        assert_eq!(parsed.facts.session_key, None);
+        assert_eq!(
+            parsed.passthrough.extra_fields.get("cachedContent"),
+            Some(&json!("cachedContents/shared-corpus-99"))
+        );
+
+        let raw_snake = serde_json::to_vec(&json!({
+            "cached_content": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q3 and Q4 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            parser
+                .extract_facts(&raw_snake, &headers)
+                .unwrap()
+                .session_key,
+            None
+        );
+    }
+
+    #[test]
+    fn gemini_stream_encoder_suppresses_comment_keepalive_and_preserves_grounding_and_code_parts() {
+        let mut enc = GeminiStreamEncoder::sse();
+        let mut out = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_native_1".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut out,
+        )
+        .unwrap();
+        // KeepAlive must be a no-op so Google's Go genai SDK (`iterateResponseStream`)
+        // never aborts on `: keep-alive` comment lines.
+        enc.keepalive(&mut out);
+        enc.encode(FlatStreamEvent::KeepAlive, &mut out).unwrap();
+        assert!(
+            out.is_empty(),
+            "Gemini SSE keepalive must emit no bytes, got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            crate::resolve_raw_stream_keepalive("google.gemini", "google-genai-sdk/1.81.0")
+                .is_empty()
+        );
+
+        enc.encode(
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Gemini,
+                    payload: json!({
+                        "executableCode": { "language": "PYTHON", "code": "print(1)" }
+                    }),
+                },
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::SearchResult {
+                index: 1,
+                query: Some("rust keepalive".to_owned()),
+                payload: json!({ "webSearchQueries": ["rust keepalive"] }),
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+        enc.finish(&mut out).unwrap();
+
+        let s = String::from_utf8(out.to_vec()).unwrap();
+        assert!(!s.contains(": keep-alive"));
+        assert!(!s.contains(": keepalive"));
+        assert!(s.contains("\"executableCode\""));
+        assert!(s.contains("\"groundingMetadata\""));
+        assert!(s.contains("\"webSearchQueries\""));
+        assert!(s.contains("\"finishReason\":\"STOP\""));
+    }
+
+    #[test]
+    fn crag_wire_tool_name_budget_is_46_and_strips_collision_prefix() {
+        assert_eq!(MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, 46);
+        let long_name = "mcp_custom_very_long_tool_name_that_exceeds_forty_six_bytes_easily";
+        let wire = make_gemini_wire_tool_name(long_name, MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, None);
+        assert_eq!(wire.len(), 46);
+        assert!(9 + wire.len() <= 64);
+        assert!(18 + wire.len() <= 64);
+        assert_eq!(
+            strip_gemini_tool_transport_prefixes("mcp_crag_deadbeef_read_file"),
+            "read_file"
+        );
+        assert_eq!(
+            strip_gemini_tool_transport_prefixes("mcp_crag_read_file"),
+            "read_file"
+        );
+    }
+
+    #[test]
+    fn c2_thought_signature_preserves_real_and_never_emits_fake_mock_prefix() {
+        // Case A: Real upstream signatures MUST be preserved byte-for-byte in SSE & non-stream.
+        let real_thought_sig = "CiQBIx real_upstream_thought_sig_v1";
+        let real_tool_sig = "CiQBIx real_upstream_tool_sig_v1";
+        let with_real_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_real_sig".to_owned(),
+                model: "gemini-3-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "Checking rollout status...".to_owned(),
+            },
+            FlatStreamEvent::ThinkingSignature {
+                index: 0,
+                signature: VendorSignature::new(VendorProto::Gemini, None, real_thought_sig),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_1".to_owned(),
+                name: "inspect_rollout".to_owned(),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    real_tool_sig,
+                )),
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: None,
+                partial_json: "{\"ns\":\"prod\"}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut sse_real = GeminiStreamEncoder::sse();
+        let mut sse_real_buf = BytesMut::new();
+        let mut collector_real = FlatResultCollector::new();
+        for ev in with_real_events {
+            collector_real.push(ev.clone());
+            sse_real.encode(ev, &mut sse_real_buf).unwrap();
+        }
+        sse_real.finish(&mut sse_real_buf).unwrap();
+        let sse_real_str = std::str::from_utf8(&sse_real_buf).unwrap();
+        assert!(sse_real_str.contains(real_thought_sig));
+        assert!(sse_real_str.contains(real_tool_sig));
+        assert!(!sse_real_str.contains("bW9j"));
+
+        let rendered_real = GeminiResponseRenderer
+            .render(&collector_real.finish().unwrap())
+            .unwrap();
+        let rendered_real_str = std::str::from_utf8(&rendered_real.body).unwrap();
+        assert!(rendered_real_str.contains(real_thought_sig));
+        assert!(rendered_real_str.contains(real_tool_sig));
+        assert!(!rendered_real_str.contains("bW9j"));
+
+        // Case B: When upstream ACP provides NO signature, NEVER synthesize `bW9j...` / `mock:`.
+        let unsigned_events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "resp_no_sig".to_owned(),
+                model: "gemini-3-pro".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::ThinkingDelta {
+                index: 0,
+                text: "Inspecting cluster...".to_owned(),
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "call_2".to_owned(),
+                name: "inspect_rollout".to_owned(),
+                signature: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: None,
+                partial_json: "{}".to_owned(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+            },
+        ];
+
+        let mut sse_unsigned = GeminiStreamEncoder::sse();
+        let mut sse_unsigned_buf = BytesMut::new();
+        let mut collector_unsigned = FlatResultCollector::new();
+        for ev in unsigned_events {
+            collector_unsigned.push(ev.clone());
+            sse_unsigned.encode(ev, &mut sse_unsigned_buf).unwrap();
+        }
+        sse_unsigned.finish(&mut sse_unsigned_buf).unwrap();
+        let sse_unsigned_str = std::str::from_utf8(&sse_unsigned_buf).unwrap();
+        assert!(!sse_unsigned_str.contains("bW9j"));
+        assert!(!sse_unsigned_str.contains("thoughtSignature"));
+
+        let rendered_unsigned = GeminiResponseRenderer
+            .render(&collector_unsigned.finish().unwrap())
+            .unwrap();
+        let rendered_unsigned_str = std::str::from_utf8(&rendered_unsigned.body).unwrap();
+        assert!(!rendered_unsigned_str.contains("bW9j"));
+        assert!(!rendered_unsigned_str.contains("thoughtSignature"));
+    }
+
+    #[test]
+    fn c3_normalize_gemini_generation_config_converts_snake_case_without_duplication() {
+        let raw = json!({
+            "max_output_tokens": 512,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "top_k": 40,
+            "stop_sequences": ["END"],
+            "response_mime_type": "application/json",
+            "response_schema": {"type": "object"},
+            "thinking_config": {
+                "include_thoughts": true,
+                "thinking_level": "HIGH"
+            },
+            "image_config": {
+                "aspect_ratio": "16:9",
+                "image_size": "2K"
+            }
+        });
+        let norm = normalize_gemini_generation_config_map(raw.as_object().unwrap());
+        assert_eq!(norm.get("maxOutputTokens"), Some(&json!(512)));
+        assert_eq!(norm.get("topP"), Some(&json!(0.9)));
+        assert_eq!(norm.get("topK"), Some(&json!(40)));
+        assert_eq!(norm.get("stopSequences"), Some(&json!(["END"])));
+        assert_eq!(
+            norm.get("responseMimeType"),
+            Some(&json!("application/json"))
+        );
+        assert_eq!(norm.get("responseSchema"), Some(&json!({"type": "object"})));
+        assert_eq!(
+            norm.get("thinkingConfig"),
+            Some(&json!({"includeThoughts": true, "thinkingLevel": "HIGH"}))
+        );
+        assert_eq!(
+            norm.get("imageConfig"),
+            Some(&json!({"aspectRatio": "16:9", "imageSize": "2K"}))
+        );
+        for snake in [
+            "max_output_tokens",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+            "response_mime_type",
+            "response_schema",
+            "thinking_config",
+            "image_config",
+        ] {
+            assert!(!norm.contains_key(snake), "snake_case key leaked: {snake}");
+        }
+    }
+
+    #[test]
+    fn c5_user_only_agy_host_leak_stays_in_items_and_does_not_spoof_agy_cli_origin() {
+        let headers = HeaderMap::new();
+        let gem_raw = serde_json::to_vec(&json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<user_information>\nThe USER's OS version is windows.\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-12-gem-agy] Write a concise Python Fibonacci generator.\n</USER_REQUEST>"
+                }]
+            }]
+        }))
+        .unwrap();
+        let parser = GeminiWireParser::default();
+        let facts = parser.extract_facts(&gem_raw, &headers).unwrap();
+        assert!(!facts.client_origin.is_agy_cli());
+        let norm = parser.parse_normalized(&gem_raw, &headers).unwrap();
+        assert!(norm.directives.is_empty());
+        assert!(!norm.facts.client_origin.is_agy_cli());
+        assert_eq!(norm.items.len(), 1);
     }
 }

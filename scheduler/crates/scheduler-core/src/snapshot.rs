@@ -235,6 +235,23 @@ impl IndexedSnapshot {
             .unwrap_or(&[])
     }
 
+    /// Built-in default virtual pools synthesized by `SchedulerRuntime.buildConfigSnapshot`.
+    /// Unlike explicit user-configured pools, these pools always exist in the snapshot even
+    /// while a backend daemon (e.g. `vm2api-gemini`) is still warming up or temporarily has
+    /// zero enabled members. Treating an empty built-in virtual pool as `PoolExhausted` (503)
+    /// rather than `PoolUnavailable` (403) avoids emitting non-retryable 403s during cold
+    /// startup / standby cutover / daemon restart windows.
+    pub fn is_builtin_virtual_pool_id(pool_id: &str) -> bool {
+        matches!(
+            pool_id,
+            "__virtual_claude__"
+                | "__virtual_codex__"
+                | "__virtual_gemini__"
+                | "__virtual_api__"
+                | "__virtual_all__"
+        )
+    }
+
     /// Fail-Closed pool authorization and liveness validation.
     pub fn resolve_authorized_pool(
         &self,
@@ -248,12 +265,6 @@ impl IndexedSnapshot {
         if !pool.enabled {
             return Err(ScheduleError::PoolUnavailable(format!(
                 "pool '{pool_id}' is disabled"
-            )));
-        }
-
-        if !pool.members.iter().any(|m| m.enabled) {
-            return Err(ScheduleError::PoolUnavailable(format!(
-                "pool '{pool_id}' has no enabled members"
             )));
         }
 
@@ -279,6 +290,12 @@ impl IndexedSnapshot {
             return Err(ScheduleError::PoolForbidden(format!(
                 "api key '{}' is not authorized for pool '{pool_id}'",
                 scope.api_key_id
+            )));
+        }
+
+        if !pool.members.iter().any(|m| m.enabled) && !Self::is_builtin_virtual_pool_id(pool_id) {
+            return Err(ScheduleError::PoolUnavailable(format!(
+                "pool '{pool_id}' has no enabled members"
             )));
         }
 
@@ -378,6 +395,12 @@ impl IndexedSnapshot {
 }
 
 fn effective_pool_prompt_mode(raw: &ConfigSnapshot, pool: &PoolConfig) -> SystemPromptMode {
+    if matches!(
+        pool.provider_scope,
+        ProviderScope::Openai | ProviderScope::Google
+    ) {
+        return SystemPromptMode::Passthrough;
+    }
     let raw_mode = if pool.system_prompt_mode == SystemPromptMode::InheritGlobal {
         raw.global_prompt_policy.mode
     } else {
@@ -442,5 +465,48 @@ fn build_prompt_policy(
             client_system_policy: None,
             source,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_prompt_allowed_treats_openai_and_google_pools_as_passthrough() {
+        let mut raw = ConfigSnapshot::default();
+        raw.global_prompt_policy.mode = SystemPromptMode::Official;
+        let snap = IndexedSnapshot::from_config(raw);
+
+        let anthropic_passthrough = PoolConfig {
+            id: compact_str::CompactString::const_new("p-anth-pass"),
+            provider_scope: ProviderScope::Anthropic,
+            system_prompt_mode: SystemPromptMode::Passthrough,
+            allow_cross_prompt_fallback: false,
+            ..Default::default()
+        };
+        let anthropic_official = PoolConfig {
+            id: compact_str::CompactString::const_new("p-anth-off"),
+            provider_scope: ProviderScope::Mixed,
+            system_prompt_mode: SystemPromptMode::InheritGlobal,
+            allow_cross_prompt_fallback: false,
+            ..Default::default()
+        };
+        let openai_default = PoolConfig {
+            id: compact_str::CompactString::const_new("p-openai"),
+            provider_scope: ProviderScope::Openai,
+            system_prompt_mode: SystemPromptMode::InheritGlobal,
+            ..Default::default()
+        };
+        let google_default = PoolConfig {
+            id: compact_str::CompactString::const_new("p-google"),
+            provider_scope: ProviderScope::Google,
+            system_prompt_mode: SystemPromptMode::InheritGlobal,
+            ..Default::default()
+        };
+
+        assert!(snap.fallback_prompt_allowed(&anthropic_passthrough, &openai_default));
+        assert!(snap.fallback_prompt_allowed(&anthropic_passthrough, &google_default));
+        assert!(!snap.fallback_prompt_allowed(&anthropic_official, &openai_default));
+        assert!(!snap.fallback_prompt_allowed(&anthropic_official, &google_default));
     }
 }

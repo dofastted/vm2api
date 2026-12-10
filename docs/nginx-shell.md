@@ -90,3 +90,57 @@ grep -o 'assets/ws-terminal[^"]*' /var/www/kin-console/index.html
 ```
 
 这两个 200，但握手不是 101：只查 nginx location，不用重编 `web/dist`，也不用重启 Node。
+
+## 静态资源与 JSON 响应压缩（gzip / brotli）
+
+管理台静态资源与较大的 JSON API 响应建议在 nginx 层开启压缩；**不要**将 `text/event-stream` 加入压缩类型，也不要改动上方终端 WebSocket 的 `Upgrade` / `proxy_buffering off` 规则。
+
+```nginx
+# 放在 server {} 或 http {} 中（仅压缩 >= 1KB 的静态资源与 JSON/文本）
+gzip on;
+gzip_vary on;
+gzip_proxied any;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_types
+    application/json
+    application/javascript
+    text/css
+    text/plain
+    text/xml
+    application/xml
+    image/svg+xml
+    application/wasm;
+
+# 可选：若 nginx 已编译加载 ngx_brotli 模块，取消注释启用 Brotli
+# brotli on;
+# brotli_comp_level 5;
+# brotli_min_length 1024;
+# brotli_types
+#     application/json
+#     application/javascript
+#     text/css
+#     text/plain
+#     text/xml
+#     application/xml
+#     image/svg+xml
+#     application/wasm;
+```
+
+对 SSE 流式接口（推理 `/v1/`、面板实时流等）显式关闭缓冲与压缩，避免事件攒批延迟；同时保留独立匹配的终端 WebSocket `location`（避免被 `Connection ""` 剥掉 `Upgrade`）：
+
+```nginx
+location ~ ^/(v1/|api/panel/.*/stream$) {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    # brotli off;  # 启用 ngx_brotli 时一并关闭
+    proxy_read_timeout 600s;
+}
+```
+
+改完执行 `nginx -t && systemctl reload nginx`。

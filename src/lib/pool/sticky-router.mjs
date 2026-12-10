@@ -34,26 +34,29 @@ function rowToStickyEntry(row) {
   }
 }
 import {
+  CALLER_SESSION_BODY_KEYS,
+  CALLER_SESSION_HEADER_KEYS,
+  EPHEMERAL_SESSION_HEADER_KEYS,
+  SHORT_PROBE_MAX_CHARS,
   claudeCodeAgentRootSession,
   extractCallerSession,
   extractFirstUserAnchor,
+  extractSystemText,
   firstUserIdentityText,
+  isShortProbeRequest,
   isSystemReminderOnly,
   parseUserId,
+  unwrapWsResponseEnvelope,
 } from '../identity/identity-rewrite.mjs'
 
-export const DEFAULT_STICKY_HEADER_KEYS = [
-  'x-session-id',
-  'x-conversation-id',
-  'x-claude-code-session-id',
-  'session-id',
-  'thread-id',
-]
+export { SHORT_PROBE_MAX_CHARS, isShortProbeRequest }
 
-export const DEFAULT_STICKY_BODY_KEYS = ['conversation_id', 'session_id', 'thread_id', 'prompt_cache_key']
+export const DEFAULT_STICKY_HEADER_KEYS = [...CALLER_SESSION_HEADER_KEYS]
+
+export const DEFAULT_STICKY_BODY_KEYS = [...CALLER_SESSION_BODY_KEYS]
 
 /** Per-request ids — never use as a conversation key. */
-export const EPHEMERAL_STICKY_KEYS = new Set(['x-client-request-id', 'x-request-id'])
+export const EPHEMERAL_STICKY_KEYS = new Set(EPHEMERAL_SESSION_HEADER_KEYS)
 
 export function normalizeStickyPlatform(platform) {
   const value = String(platform || '')
@@ -89,7 +92,7 @@ export function mergeStickyConfig(config) {
   return {
     enabled: sticky.enabled !== false,
     mode: sticky.mode || 'conversation',
-    ttl_seconds: sticky.ttl_seconds || 86400,
+    ttl_seconds: (sticky.session_ttl_seconds ?? sticky.ttl_seconds) || 86400,
     header_keys: headerKeys,
     body_keys: Array.isArray(sticky.body_keys) && sticky.body_keys.length ? sticky.body_keys : DEFAULT_STICKY_BODY_KEYS,
     outbound_session: outboundSession,
@@ -209,8 +212,6 @@ export function isParentSessionCompanion(body = {}) {
   return /x-anthropic-billing-header/i.test(system) && /you are claude code/i.test(system)
 }
 
-export const SHORT_PROBE_MAX_CHARS = 64
-
 /**
  * Independent side-calls a CLI fires on the main thread while its previous turn
  * is still generating (title generation, compaction triggers, heartbeats). They
@@ -290,9 +291,21 @@ function isRecognizedSessionTitleSideCall(body, userParts) {
   return false
 }
 
-export function isSessionSideCall(body = {}) {
+export function isSessionSideCall(rawBody = {}) {
+  const { effective: body } = unwrapWsResponseEnvelope(rawBody)
   const tools = body?.tools
-  if (Array.isArray(tools) ? tools.length > 0 : !!tools) return false
+  const funcs = body?.functions
+  if ((Array.isArray(tools) ? tools.length > 0 : !!tools) || (Array.isArray(funcs) ? funcs.length > 0 : !!funcs)) {
+    return false
+  }
+  if (Array.isArray(body?.contents) && body.contents.length === 1) {
+    const role = String(body.contents[0]?.role || 'user')
+      .trim()
+      .toLowerCase()
+    if (role === 'user' && extractSystemText(body).trim().toLowerCase().startsWith('you are a title generator')) {
+      return true
+    }
+  }
   const msgs = Array.isArray(body?.messages)
     ? body.messages
     : Array.isArray(body?.input)
@@ -321,6 +334,8 @@ export function isSessionSideCall(body = {}) {
   text = text.trim()
   if (!text) return false
   if (isRecognizedSessionTitleSideCall(body, userParts)) return true
+  const fullSystemLower = extractSystemText(body).trim().toLowerCase()
+  if (fullSystemLower.startsWith('you are a title generator')) return true
   if (text.length > SIDE_CALL_MAX_CHARS) return false
   // Require the Claude Code CLI banner (same discriminator as the companion
   // probe above): a plain short user turn on the main thread may be a real
@@ -330,75 +345,6 @@ export function isSessionSideCall(body = {}) {
   const system = systemText(body?.system)
   if (!system) return false
   return /x-anthropic-billing-header/i.test(system) && /you are claude code/i.test(system)
-}
-
-/**
- * One-shot account tests, channel tests, and verification scripts use one short
- * user text turn and no tools, regardless of max_tokens. Because they carry no
- * conversation, they must not hold a session seat or move a sticky pin.
- */
-export function isShortProbeRequest(body = {}) {
-  const tools = body?.tools
-  if (Array.isArray(tools) ? tools.length > 0 : !!tools) return false
-  if (Array.isArray(body?.messages)) {
-    const msgs = body.messages
-    if (msgs.length !== 1 || String(msgs[0]?.role || '').toLowerCase() !== 'user') return false
-    const content = msgs[0].content
-    let text = ''
-    if (typeof content === 'string') text = content
-    else if (Array.isArray(content)) {
-      for (const part of content) {
-        if (typeof part === 'string') text += part
-        else if (part?.type === 'text' && typeof part.text === 'string') text += part.text
-        else return false
-      }
-    } else return false
-    text = text.trim()
-    return text.length > 0 && text.length <= SHORT_PROBE_MAX_CHARS
-  }
-  if (Array.isArray(body?.contents)) {
-    const contents = body.contents
-    if (contents.length !== 1) return false
-    const first = contents[0]
-    if (!first || typeof first !== 'object') {
-      if (typeof first === 'string') {
-        const t = first.trim()
-        return t.length > 0 && t.length <= SHORT_PROBE_MAX_CHARS
-      }
-      return false
-    }
-    const role = String(first.role || 'user')
-      .trim()
-      .toLowerCase()
-    if (role !== 'user') return false
-    const parts = first.parts
-    if (!Array.isArray(parts) || parts.length === 0) return false
-    let text = ''
-    for (const part of parts) {
-      if (typeof part === 'string') {
-        text += part
-      } else if (
-        part &&
-        typeof part === 'object' &&
-        typeof part.text === 'string' &&
-        !part.functionCall &&
-        !part.function_call &&
-        !part.functionResponse &&
-        !part.function_response &&
-        !part.inlineData &&
-        !part.inline_data &&
-        !part.fileData &&
-        !part.file_data
-      ) {
-        text += part.text
-      } else {
-        return false
-      }
-    }
-    text = text.trim()
-    return text.length > 0 && text.length <= SHORT_PROBE_MAX_CHARS
-  }
-  return false
 }
 
 export function explicitParentSessionId(body = {}, headers = {}) {
@@ -703,11 +649,14 @@ export class StickyRouter {
     for (const k of this.config.header_keys || []) {
       const key = String(k).toLowerCase()
       if (EPHEMERAL_STICKY_KEYS.has(key)) continue
-      const v = req?.headers?.[key] || req?.headers?.[k]
-      if (v) return this.isolateKey(String(v), req)
+      const raw = req?.headers?.[key] || req?.headers?.[k]
+      const v = typeof raw === 'string' ? raw.trim() : ''
+      if (v && !/[\x00-\x1f\x7f]/.test(v) && [...v].length <= 255) return this.isolateKey(v, req)
     }
     for (const k of this.config.body_keys || []) {
-      if (body?.[k]) return this.isolateKey(String(body[k]), req)
+      const raw = k === 'conversation' && body?.[k] && typeof body[k] === 'object' ? body[k].id : body?.[k]
+      const v = typeof raw === 'string' ? raw.trim() : ''
+      if (v && !/[\x00-\x1f\x7f]/.test(v) && [...v].length <= 255) return this.isolateKey(v, req)
     }
     const fp = firstUserFingerprint(body)
     if (fp) return this.isolateKey(`ch:${fp}`, req)

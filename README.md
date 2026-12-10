@@ -429,6 +429,7 @@ CI 配置以 [`.github/workflows/test.yml`](.github/workflows/test.yml) 为准�
 | 指定后端测试文件            | `npm run test:unit -- api-keys`（也接受 `api-keys.test.mjs`） |
 | 指定前端测试文件            | `pnpm -C web exec vitest run src/lib/session.test.ts`         |
 | 后端全量单测                | `npm run test:unit`                                           |
+| Rust 调度器 / 网关单测      | `npm run test:rust`（推荐 `mise` + `mr-boxington` 共享缓存，见 [docs/BUILD.md](docs/BUILD.md#本机构建)） |
 | 前端全量单测                | `pnpm -C web test`                                            |
 | 前端类型检查与生产构建      | `pnpm -C web build`                                           |
 

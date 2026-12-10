@@ -202,7 +202,7 @@ test('supplier transport bounds, gateway pairing and response projection', async
   const valid = await supplier.create(row, PROOF)
   assert.deepEqual(valid.form, { url: ACTION, data: fields(id) })
   assert.equal('redemption_code' in valid.order, false)
-  const kpay = 'https://api.kpay.cc/epay/submit.php'
+  const kpay = 'https://api.kaipay.cn/epay/submit.php'
   reply = { ...order(id), url: kpay, data: fields(id) }
   assert.deepEqual((await supplier.create(row, PROOF)).form, { url: kpay, data: fields(id) })
   reply = {
@@ -235,8 +235,8 @@ test('supplier transport bounds, gateway pairing and response projection', async
     'https://0x7f000001/submit.php',
     'https://localhost/submit.php',
     'https://gateway.example.test/a/../submit.php',
-    'https://api.kpay.cc/epay%2Fredirect/submit.php',
-    'https://api.kpay.cc//epay/submit.php',
+    'https://api.kaipay.cn/epay%2Fredirect/submit.php',
+    'https://api.kaipay.cn//epay/submit.php',
   ]) {
     reply = { ...order(id), url, data: fields(id) }
     await assert.rejects(supplier.create(row, PROOF), { code: 'shop_invalid_reply' })
@@ -409,7 +409,14 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-'))
   let { db, reopen } = await openShopTestDb(t, 'crag_shop_res')
+  const receiptDir = fs.mkdtempSync(path.join(root, 'receipts-'))
+  const dataDir = fs.mkdtempSync(path.join(root, 'data-'))
+  fs.chmodSync(dataDir, 0o777)
+  const previousReceiptDir = process.env.VM2API_CRAG_SHOP_RECEIPT_DIR
+  process.env.VM2API_CRAG_SHOP_RECEIPT_DIR = receiptDir
   t.after(() => {
+    if (previousReceiptDir === undefined) delete process.env.VM2API_CRAG_SHOP_RECEIPT_DIR
+    else process.env.VM2API_CRAG_SHOP_RECEIPT_DIR = previousReceiptDir
     fs.rmSync(root, { recursive: true, force: true })
   })
   const saved = new Map()
@@ -438,7 +445,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
       assert.equal(
         receipt,
         deriveOrderReceipt(
-          loadOrderReceiptKey(root, () => true),
+          loadOrderReceiptKey(receiptDir, () => true),
           id,
         ),
       )
@@ -460,7 +467,7 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   }
   const handler = () =>
     createCragShopHandler({
-      dataDir: root,
+      dataDir,
       publicBaseUrl: PANEL,
       getDb: () => db,
       json: (_, http, body) => ({ http, ...body }),
@@ -539,7 +546,8 @@ test('SQLite reservation survives restart; owners isolate retries, list, status 
   assert.equal((await call(PERSON, 'GET', `/orders/${id}`)).data.status, 'fulfilled')
   assert.equal((await call(PERSON, 'POST', '/orders', INPUT)).data.url, undefined)
   assert.equal(JSON.stringify(db.prepare('SELECT * FROM crag_shop_orders').all()).includes(CODE), false)
-  const keyPath = path.join(root, 'crag-shop-private', 'receipt.key')
+  assert.equal(fs.existsSync(path.join(dataDir, 'crag-shop-private')), false)
+  const keyPath = path.join(receiptDir, 'crag-shop-private', 'receipt.key')
   assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)
   assert.equal(fs.statSync(path.dirname(keyPath)).mode & 0o777, 0o700)
   const key = fs.readFileSync(keyPath)
@@ -2549,4 +2557,306 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
   })
   assert.equal(comboOrderUnavailable.http, 503)
   assert.equal(comboOrderUnavailable.error.code, 'shop_device_unavailable')
+})
+
+test('crag-shop hot GET routes (list, batched device reconcile, status) run on async pgPool with zero sync db.prepare', async (t) => {
+  const { db, pgPool } = await openShopTestDb(t, 'crag_shop_pg_async')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-pg-async-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const hostId = 'b'.repeat(64)
+  const deviceToken = Buffer.alloc(32, 7).toString('base64url')
+  const deviceOwner = `device:${createHash('sha256').update(`${hostId}:${deviceToken}`).digest('hex')}`
+  const closedOrderId = randomUUID()
+  const pendingOrderId = randomUUID()
+  const devOrder1 = randomUUID()
+  const devOrder2 = randomUUID()
+  const devOrderErr = randomUUID()
+  const digest1 = '1'.repeat(64)
+  const digest2 = '2'.repeat(64)
+  const digestErr = '3'.repeat(64)
+
+  // Seed receipt.key and orders before arming the sync-prepare trap.
+  loadOrderReceiptKey(root, () => false)
+  db.prepare(
+    `INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at, status, dispatch_state, closed_at)
+     VALUES (?, ?, 'req-closed', 'quarter', 'alipay', 100, 'reserved', 'submitted', 120)`,
+  ).run(closedOrderId, PERSON.panelBuyerOwner)
+  db.prepare(
+    `INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit, expected_amount_minor, dispatch_state)
+     VALUES (?, ?, 'req-pending', 'quarter', 'alipay', 200, 'pending', 1800000100, '3m', 59900, '10', 59900, 'submitted')`,
+  ).run(pendingOrderId, PERSON.panelBuyerOwner)
+  for (const [oid, reqId, ts, digest] of [
+    [devOrder1, 'dev-1', 301, digest1],
+    [devOrder2, 'dev-2', 302, digest2],
+    [devOrderErr, 'dev-3', 303, digestErr],
+  ]) {
+    db.prepare(
+      `INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit, dispatch_state, redemption_sha256, activation_phase)
+       VALUES (?, ?, ?, 'quarter', 'alipay', ?, 'fulfilled', 1800000200, '3m', 59900, '10', 'submitted', ?, 'waiting')`,
+    ).run(oid, deviceOwner, reqId, ts, digest)
+  }
+
+  const queries = []
+  const trackedPool = {
+    async query(sql, params) {
+      queries.push({ sql: String(sql), params })
+      return pgPool.query(sql, params)
+    },
+  }
+  const forbidSyncDb = {
+    engine: 'postgres',
+    prepare() {
+      throw new Error('unexpected sync db.prepare on hot GET path')
+    },
+  }
+
+  let subscriptionSynced = 0
+  const handler = createCragShopHandler({
+    getDb: () => forbidSyncDb,
+    getPgPool: () => trackedPool,
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    subscription: {
+      purchaseDeviceId: () => hostId,
+      isRedemptionApplied: (_h, digest) => {
+        if (digest === digestErr) {
+          throw Object.assign(new Error('bad receipt'), { code: 'crag_subscription_invalid_redemption_receipt' })
+        }
+        return digest === digest1 || digest === digest2
+      },
+      async status(opts) {
+        if (opts?.sync) subscriptionSynced += 1
+        return { state: 'active' }
+      },
+    },
+    supplier: createShopSupplier(async (url) => {
+      if (url === `${SHOP}/shop/orders/${pendingOrderId}`) {
+        return Response.json({
+          order_id: pendingOrderId,
+          sku: 'quarter',
+          term: '3m',
+          months: 3,
+          subtotal_minor: 59900,
+          discount_minor: 0,
+          amount_minor: 59900,
+          slot_limit: 10,
+          payment_method: 'alipay',
+          status: 'fulfilled',
+          created_at: 1800000100,
+          host_id: hostId,
+          direct_credit: true,
+        })
+      }
+      throw new Error(`unexpected supplier url ${url}`)
+    }),
+  })
+
+  const callPanel = (endpoint) => {
+    const url = new URL(`${PANEL}${BASE}${endpoint}`)
+    return handler(
+      { ...PERSON, method: 'GET', raw: Buffer.alloc(0), headers: { host: 'panel.example.test' } },
+      {},
+      url,
+      cragShopRoute('GET', url.pathname),
+    )
+  }
+
+  // 1. Panel GET /orders uses async pgPool only.
+  const listed = await callPanel('/orders')
+  assert.equal(listed.http, 200)
+  assert.deepEqual(
+    listed.data.orders.map((o) => o.order_id),
+    [pendingOrderId, closedOrderId],
+  )
+  assert.equal(listed.data.next_offset, null)
+
+  // 2. Device GET /device/orders reconciles both applied orders in 1 batched UNNEST UPDATE (no N+1) and tolerates bad receipt.
+  queries.length = 0
+  const devUrl = new URL(`${PANEL}${BASE}/device/orders`)
+  const devList = await handler(
+    {
+      method: 'GET',
+      raw: Buffer.alloc(0),
+      headers: { host: 'panel.example.test', cookie: `kin_crag_device_checkout=${deviceToken}` },
+    },
+    {},
+    devUrl,
+    cragShopRoute('GET', devUrl.pathname),
+  )
+  assert.equal(devList.http, 200)
+  const devById = new Map(devList.data.orders.map((o) => [o.order_id, o]))
+  assert.equal(devById.get(devOrder1)?.activation?.state, 'active')
+  assert.equal(devById.get(devOrder2)?.activation?.state, 'active')
+  assert.equal(devById.get(devOrderErr)?.activation?.state, 'ready_to_apply')
+  const updateQueries = queries.filter((q) => /UPDATE crag_shop_orders/i.test(q.sql))
+  assert.equal(updateQueries.length, 1, 'expected 1 batched UNNEST UPDATE instead of N+1')
+  assert.match(updateQueries[0].sql, /UNNEST/i)
+
+  // 3. Closed order GET /orders/:id short-circuits in 1 async SELECT.
+  queries.length = 0
+  const closedRes = await callPanel(`/orders/${closedOrderId}`)
+  assert.equal(closedRes.http, 200)
+  assert.equal(closedRes.data.status, 'cancelled')
+  assert.equal(queries.length, 1)
+
+  // 4. Live pending order GET /orders/:id reflects snapshot + syncs direct credit via async pgPool (0 sync prepare, no 42P18).
+  const liveRes = await callPanel(`/orders/${pendingOrderId}`)
+  assert.equal(liveRes.http, 200)
+  assert.equal(liveRes.data.status, 'fulfilled')
+  assert.equal(liveRes.data.months, 3)
+  assert.equal(liveRes.data.activation.state, 'active')
+  assert.equal(subscriptionSynced, 1)
+})
+
+test('crag-shop GET /access-pass coalesces singleflight, applies 30s SWR, bypasses on refresh=1, and invalidates on fulfillment', async (t) => {
+  const { db, pgPool } = await openShopTestDb(t, 'crag_shop_ap_swr')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-ap-swr-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const hostId = 'c'.repeat(64)
+  const orderId = randomUUID()
+  const GEMINI_BASE = '/api/panel/gemini/crag-shop'
+  loadOrderReceiptKey(root, () => false)
+  db.prepare(
+    `INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit, expected_amount_minor, dispatch_state)
+     VALUES (?, ?, 'ap-order-1', 'access_pass', 'alipay', 500, 'pending', 1800000500, '1m', 10000, '2', 10000, 'submitted')`,
+  ).run(orderId, `${GEMINI_SHOP_OWNER_PREFIX}${PERSON.panelBuyerOwner}`)
+
+  let now = 1_700_000_000_000
+  let owned = false
+  let apCalls = 0
+  let apGate = null
+  let releaseGate = null
+  let hostAvailable = true
+
+  const handler = createGeminiCragShopHandler({
+    getDb: () => ({
+      engine: 'postgres',
+      prepare() {
+        throw new Error('unexpected sync db.prepare')
+      },
+    }),
+    getPgPool: () => pgPool,
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    accessPassCacheTtlMs: 30_000,
+    nowMs: () => now,
+    subscription: {
+      purchaseDeviceId: () => {
+        if (!hostAvailable) {
+          throw Object.assign(new Error('unreadable'), { code: 'crag_subscription_host_identity_unavailable' })
+        }
+        return hostId
+      },
+      async status() {
+        return { state: 'active' }
+      },
+    },
+    supplier: createShopSupplier(
+      async (url) => {
+        if (url === `${SHOP}/gemini/shop/access-pass`) {
+          apCalls += 1
+          const snapOwned = owned
+          if (apGate) await apGate
+          return Response.json({
+            host_id: hostId,
+            required: !snapOwned,
+            owned: snapOwned,
+            bonus_slots: snapOwned ? 2 : 0,
+          })
+        }
+        if (url === `${SHOP}/gemini/shop/orders/${orderId}`) {
+          owned = true
+          return Response.json({
+            order_id: orderId,
+            sku: 'access_pass',
+            term: '1m',
+            amount_minor: 10000,
+            slot_limit: 2,
+            payment_method: 'alipay',
+            status: 'fulfilled',
+            created_at: 1800000500,
+            host_id: hostId,
+            direct_credit: true,
+          })
+        }
+        throw new Error(`unexpected url ${url}`)
+      },
+      { pathPrefix: '/gemini' },
+    ),
+  })
+
+  const call = (endpoint) => {
+    const url = new URL(`${PANEL}${GEMINI_BASE}${endpoint}`)
+    return handler(
+      { ...PERSON, method: 'GET', raw: Buffer.alloc(0), headers: { host: 'panel.example.test' } },
+      {},
+      url,
+      geminiCragShopRoute('GET', url.pathname),
+    )
+  }
+
+  // 1. Concurrent cold requests coalesce into 1 upstream call (singleflight).
+  apGate = new Promise((resolve) => {
+    releaseGate = resolve
+  })
+  const burst = [call('/access-pass'), call('/access-pass'), call('/access-pass')]
+  releaseGate()
+  apGate = null
+  const burstResults = await Promise.all(burst)
+  assert.equal(apCalls, 1)
+  for (const r of burstResults) {
+    assert.equal(r.http, 200)
+    assert.equal(r.data.owned, false)
+  }
+
+  // 2. Within 30s TTL, serves from cache with 0 upstream calls.
+  now += 15_000
+  const hit = await call('/access-pass')
+  assert.equal(hit.data.owned, false)
+  assert.equal(apCalls, 1)
+
+  // 3. Between 30s and 90s, serves stale immediately and triggers 1 background refresh.
+  //    While refresh is still in-flight (having read owned=false), order fulfillment invalidates
+  //    the cache so the stale in-flight response MUST NOT poison the cache.
+  now += 20_000
+  apGate = new Promise((resolve) => {
+    releaseGate = resolve
+  })
+  const stale = await call('/access-pass')
+  assert.equal(stale.data.owned, false)
+  assert.equal(apCalls, 2)
+
+  // Fulfill the order while the stale background refresh is suspended.
+  const fulfilled = await call(`/orders/${orderId}`)
+  assert.equal(fulfilled.http, 200)
+  assert.equal(fulfilled.data.status, 'fulfilled')
+
+  // Release the stale in-flight refresh (which captured owned=false).
+  releaseGate()
+  apGate = null
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  // Next GET /access-pass MUST refetch and observe owned=true (not poisoned by stale in-flight refresh).
+  const afterFulfill = await call('/access-pass')
+  assert.equal(afterFulfill.http, 200)
+  assert.equal(afterFulfill.data.owned, true)
+  assert.equal(afterFulfill.data.bonus_slots, 2)
+  assert.equal(apCalls, 3)
+
+  // 4. ?refresh=1 forces a synchronous upstream check even inside TTL.
+  const forced = await call('/access-pass?refresh=1')
+  assert.equal(forced.http, 200)
+  assert.equal(apCalls, 4)
+
+  // 5. Unreadable host identity still fails closed with 503 instead of returning cached value.
+  hostAvailable = false
+  const unavailable = await call('/access-pass')
+  assert.equal(unavailable.http, 503)
+  assert.equal(unavailable.error.code, 'shop_device_unavailable')
 })

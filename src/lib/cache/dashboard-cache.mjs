@@ -54,8 +54,12 @@ function expandSnapshotPrefixes(ns) {
 }
 
 export class DashboardCache {
-  constructor(cacheClient, { ttlMs = 15_000, snapshotMaxEntries = 512, snapshotTtlMs = 30_000 } = {}) {
+  constructor(
+    cacheClient,
+    { stateClient = null, ttlMs = 15_000, snapshotMaxEntries = 512, snapshotTtlMs = 30_000 } = {},
+  ) {
     this.cache = cacheClient
+    this.stateCache = stateClient || cacheClient
     this.ttlMs = Math.max(1_000, Number(ttlMs) || 15_000)
     this.snapshotCache = createSnapshotCache({
       maxEntries: snapshotMaxEntries,
@@ -148,15 +152,15 @@ export class DashboardCache {
     if (existing && existing.expiresAt > now) {
       return { acquired: false, token: null }
     }
-    const token = `${this.cache?.instanceId || 'local'}:${crypto.randomBytes(8).toString('hex')}`
+    const token = `${this.stateCache?.instanceId || this.cache?.instanceId || 'local'}:${crypto.randomBytes(8).toString('hex')}`
     this._localLocks.set(name, { token, expiresAt: now + ttlMs })
     return { acquired: true, token }
   }
 
   /**
    * Acquire a distributed leader lock (`SET NX PX`).
-   * Delegates to `MultiTierCacheClient.acquireDistributedLock` (SSOT) when attached,
-   * degrading cleanly to single-node acquisition without Redis.
+   * Delegates to `MultiTierCacheClient.acquireDistributedLock` (SSOT, routed to `stateCache`
+   * in dual-Redis mode) when attached, degrading cleanly to single-node acquisition without Redis.
    * @returns {Promise<{ acquired: boolean, token: string | null }>}
    */
   async acquireLeaderLock(name, ttlMs = 300_000) {
@@ -164,8 +168,8 @@ export class DashboardCache {
     if (!cleanName) return { acquired: false, token: null }
     const ttl = Math.max(1_000, Number(ttlMs) || 300_000)
 
-    if (typeof this.cache?.acquireDistributedLock === 'function') {
-      const res = await this.cache.acquireDistributedLock(cleanName, { ttlMs: ttl, keyPrefix: LOCK_PREFIX })
+    if (typeof this.stateCache?.acquireDistributedLock === 'function') {
+      const res = await this.stateCache.acquireDistributedLock(cleanName, { ttlMs: ttl, keyPrefix: LOCK_PREFIX })
       if (res.acquired && res.token) {
         this._localLocks.set(cleanName, { token: res.token, expiresAt: Date.now() + ttl })
       }
@@ -191,8 +195,8 @@ export class DashboardCache {
       localReleased = true
     }
 
-    if (typeof this.cache?.releaseDistributedLock === 'function') {
-      return await this.cache.releaseDistributedLock(cleanName, token, { keyPrefix: LOCK_PREFIX })
+    if (typeof this.stateCache?.releaseDistributedLock === 'function') {
+      return await this.stateCache.releaseDistributedLock(cleanName, token, { keyPrefix: LOCK_PREFIX })
     }
 
     return localReleased
@@ -205,8 +209,8 @@ export class DashboardCache {
     if (!cleanName || !token) return false
     const ttl = Math.max(1_000, Number(ttlMs) || 300_000)
 
-    if (typeof this.cache?.renewDistributedLock === 'function') {
-      const ok = await this.cache.renewDistributedLock(cleanName, token, ttl, { keyPrefix: LOCK_PREFIX })
+    if (typeof this.stateCache?.renewDistributedLock === 'function') {
+      const ok = await this.stateCache.renewDistributedLock(cleanName, token, ttl, { keyPrefix: LOCK_PREFIX })
       if (ok) this._localLocks.set(cleanName, { token, expiresAt: Date.now() + ttl })
       return ok
     }

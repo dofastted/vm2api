@@ -124,6 +124,19 @@
         "extended-cache-ttl-2025-04-11",
         "cache-diagnosis-2026-04-07"
       ],
+      "haiku_4_5": [
+        "oauth-2025-04-20",
+        "interleaved-thinking-2025-05-14",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "claude-code-20250219",
+        "tool-provenance-2026-10-26",
+        "thinking-token-count-2026-05-13",
+        "advanced-tool-use-2025-11-20",
+        "thinking-binding-controls-2026-08-01",
+        "extended-cache-ttl-2025-04-11",
+        "cache-diagnosis-2026-04-07"
+      ],
       "haiku_legacy": [
         "oauth-2025-04-20",
         "interleaved-thinking-2025-05-14"

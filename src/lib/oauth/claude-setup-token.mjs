@@ -40,11 +40,15 @@ export function setupTokenSessionDir(projectRoot, vmId) {
 
 export function extractSetupTokenAuthUrl(raw = '') {
   const text = String(raw || '')
-  const osc = text.match(/\x1b\]8;[^;]*;(https:\/\/claude\.com\/cai\/oauth\/authorize\?[^\x07]+)\x07/)
+  const osc = text.match(
+    /\x1b\]8;[^;\x07\x1b]*;(https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[^\x07\x1b]+)(?:\x07|\x1b\\)/,
+  )
   if (osc?.[1]) return osc[1].trim()
-  const stripped = text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '')
+  const stripped = text.replace(/\x1b(?:\[[0-9;]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, '').replace(/\r/g, '')
   const compact = stripped.replace(/\s+/g, '')
-  const m = compact.match(/https:\/\/claude\.com\/cai\/oauth\/authorize\?[A-Za-z0-9_\-.=&%+]+/)
+  const m = compact.match(
+    /https:\/\/(?:claude\.com\/cai|claude\.ai|platform\.claude\.com)\/oauth\/authorize\?[A-Za-z0-9_\-.=&%+]+/,
+  )
   return m ? m[0] : ''
 }
 
@@ -262,6 +266,7 @@ export function buildClaudeSetupTokenLaunch(vm, { vmId = vm?.id } = {}) {
       `CLAUDE_CODE_VERSION=${OFFICIAL_CLI_VERSION}`,
       'USER_TYPE=external',
       'KIN_SETUP_TOKEN=1',
+      'CLAUDE_CODE_FULL_SIGN_IN_LINK=1',
       'CLAUDE_CODE_USE_BEDROCK=0',
       'CLAUDE_CODE_USE_VERTEX=0',
       'DISABLE_TELEMETRY=1',

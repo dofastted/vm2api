@@ -47,7 +47,8 @@ pub async fn drain_and_persist_scheduler_state(
             + drained.sticky_deletes.len()
             + drained.penalty_upserts.len()
             + drained.penalty_deletes.len()
-            + drained.sticky_reset_watermarks.len();
+            + drained.sticky_reset_watermarks.len()
+            + drained.daily_session_creations.len();
         if batch_items == 0 {
             break;
         }
@@ -153,6 +154,7 @@ pub struct HandoverCoordinator {
     in_flight: AtomicUsize,
     drain_notify: Notify,
     lock_fd: AtomicI32,
+    owns_lock_fd: AtomicBool,
     data_dir: PathBuf,
     bluegreen_enabled: bool,
     shutdown_drain_timeout_ms: u64,
@@ -193,6 +195,7 @@ impl HandoverCoordinator {
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
             lock_fd: AtomicI32::new(fd),
+            owns_lock_fd: AtomicBool::new(false),
             data_dir,
             bluegreen_enabled,
             shutdown_drain_timeout_ms,
@@ -269,10 +272,11 @@ impl HandoverCoordinator {
 
     /// Format exact stdout JSON lines watched by `deploy/bluegreen/bg-deploy.sh`.
     pub fn format_event(event: &str, include_ok: bool) -> String {
+        let encoded = serde_json::to_string(event).unwrap_or_else(|_| "\"\"".to_owned());
         if include_ok {
-            format!(r#"{{"event":"{event}","ok":true}}"#)
+            format!(r#"{{"event":{encoded},"ok":true}}"#)
         } else {
-            format!(r#"{{"event":"{event}"}}"#)
+            format!(r#"{{"event":{encoded}}}"#)
         }
     }
 
@@ -283,14 +287,19 @@ impl HandoverCoordinator {
     pub async fn wait_inflight_drain(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            // Enable waiter registration BEFORE loading `in_flight` so `InflightGuard::drop`'s
+            // `notify_waiters()` cannot be lost between the atomic load and `.await`.
+            notified.as_mut().enable();
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return false;
+                return self.in_flight.load(Ordering::Acquire) == 0;
             }
-            let _ = tokio::time::timeout(remaining, self.drain_notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 
@@ -315,19 +324,56 @@ impl HandoverCoordinator {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        self.lock_fd.store(fd, Ordering::Release);
-        Ok(fd)
+        match self
+            .lock_fd
+            .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                self.owns_lock_fd.store(true, Ordering::Release);
+                Ok(fd)
+            }
+            Err(winner) => {
+                // Close duplicate OFD so `flock(2)` always targets one canonical descriptor.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+                Ok(winner)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn flock_retry_eintr(fd: i32, op: i32) -> std::io::Result<()> {
+        loop {
+            // SAFETY: `fd` is an open directory/lock descriptor owned by the coordinator or dup'd from it.
+            let rc = unsafe { libc::flock(fd, op) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    #[cfg(unix)]
+    fn dup_lock_fd_cloexec(fd: i32) -> std::io::Result<i32> {
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open fd onto the same open file description (OFD)
+        // so `flock(2)` in `spawn_blocking` locks the coordinator's OFD without risking fd reuse on cancel.
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(dup_fd)
     }
 
     #[cfg(unix)]
     pub fn unlock_bootstrap_fd(&self) -> std::io::Result<()> {
         let fd = self.lock_fd.load(Ordering::Acquire);
         if fd >= 0 {
-            // SAFETY: `fd` is owned by PID 1 (`VM2API_BOOTSTRAP_LOCK_FD` or opened `data_dir`).
-            let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            Self::flock_retry_eintr(fd, libc::LOCK_UN)?;
         }
         Ok(())
     }
@@ -335,12 +381,7 @@ impl HandoverCoordinator {
     #[cfg(unix)]
     pub fn lock_bootstrap_fd_exclusive(&self) -> std::io::Result<()> {
         let fd = self.ensure_lock_fd()?;
-        // SAFETY: `fd` is an open directory fd on `data_dir`.
-        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        Self::flock_retry_eintr(fd, libc::LOCK_EX)
     }
 
     /// Blue-green Step 2 (`SIGUSR1`):
@@ -455,9 +496,33 @@ impl HandoverCoordinator {
         }
         #[cfg(unix)]
         {
-            if let Err(e) = self.lock_bootstrap_fd_exclusive() {
-                warn!(error = %e, "failed to acquire exclusive data_dir flock on SIGUSR2");
-                return false;
+            let fd = match self.ensure_lock_fd().and_then(Self::dup_lock_fd_cloexec) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    warn!(error = %e, "failed to prepare data_dir lock fd on SIGUSR2");
+                    return false;
+                }
+            };
+            let lock_res = tokio::task::spawn_blocking(move || {
+                let res = Self::flock_retry_eintr(fd, libc::LOCK_EX);
+                // SAFETY: `fd` was created by `dup_lock_fd_cloEXEC` above and shares the coordinator's OFD,
+                // so closing `fd` keeps the `flock` held on `self.lock_fd` until `unlock_bootstrap_fd`/Drop.
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+                res
+            })
+            .await;
+            match lock_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(error = %e, "failed to acquire exclusive data_dir flock on SIGUSR2");
+                    return false;
+                }
+                Err(e) => {
+                    warn!(error = %e, "join error acquiring exclusive data_dir flock on SIGUSR2");
+                    return false;
+                }
             }
         }
         if let Some(sup) = node {
@@ -572,5 +637,233 @@ impl HandoverCoordinator {
         );
         self.finalize_sigterm(node, log_sink, billing_auth, None)
             .await;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HandoverCoordinator {
+    fn drop(&mut self) {
+        if self.owns_lock_fd.load(Ordering::Acquire) {
+            let fd = self.lock_fd.swap(-1, Ordering::AcqRel);
+            if fd >= 0 {
+                unsafe {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn wait_inflight_drain_never_loses_wakeup_and_respects_timeout() {
+        let coord = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+
+        // 1. Active guard blocks until timeout when never dropped.
+        let held = coord.track_request();
+        assert!(!coord.wait_inflight_drain(Duration::from_millis(20)).await);
+
+        // 2. Pin & poll `wait_inflight_drain` once while `in_flight == 1`, drop the last guard
+        //    immediately, and confirm wakeup arrives in milliseconds instead of stalling 10s.
+        let wait_fut = coord.wait_inflight_drain(Duration::from_secs(10));
+        tokio::pin!(wait_fut);
+        let noop_waker = Waker::noop();
+        let mut cx = Context::from_waker(noop_waker);
+        assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        drop(held);
+        let drained = tokio::time::timeout(Duration::from_millis(500), wait_fut)
+            .await
+            .expect("wait_inflight_drain missed notify_waiters() wakeup");
+        assert!(drained);
+        assert_eq!(coord.in_flight_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_opened_lock_fd_locks_unlocks_and_closes_on_drop_without_touching_external_fd() {
+        use std::os::unix::ffi::OsStrExt;
+
+        fn fd_dev_ino(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+            // SAFETY: zeroed `libc::stat` passed to `fstat` on a candidate fd.
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) == 0 {
+                    Some((st.st_dev, st.st_ino))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-fd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let c_path = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        let probe_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(probe_fd >= 0);
+        let target_id = fd_dev_ino(probe_fd).expect("fstat probe_fd");
+
+        let opened_fd = {
+            let coord = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                tmp.clone(),
+                true,
+                1_000,
+            );
+            coord.lock_bootstrap_fd_exclusive().unwrap();
+            let fd1 = coord.bootstrap_lock_fd().expect("self-opened lock_fd");
+            let fd2 = coord.ensure_lock_fd().unwrap();
+            assert_eq!(fd1, fd2);
+            assert_eq!(fd_dev_ino(fd1), Some(target_id));
+
+            // Exclusive flock is held by `coord`'s open file description.
+            let contended = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(contended, -1);
+
+            coord.unlock_bootstrap_fd().unwrap();
+            // Re-lock before Drop (without calling unlock_bootstrap_fd) so only
+            // `close(fd)` in `Drop` can release the kernel open-file-description flock.
+            coord.lock_bootstrap_fd_exclusive().unwrap();
+            fd1
+        };
+
+        // Even if another test thread immediately recycles integer `opened_fd`, it can
+        // no longer point to `tmp`, and the exclusive flock on `tmp` is released.
+        assert_ne!(fd_dev_ino(opened_fd), Some(target_id));
+        let acquired = unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(acquired, 0);
+        unsafe {
+            let _ = libc::flock(probe_fd, libc::LOCK_UN);
+            let _ = libc::close(probe_fd);
+        }
+
+        // Externally supplied `bootstrap_lock_fd` is NOT closed on Drop.
+        let ext_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(ext_fd >= 0);
+        {
+            let coord = HandoverCoordinator::with_options(
+                GatewayRole::Leader,
+                Some(ext_fd),
+                tmp.clone(),
+                true,
+                1_000,
+            );
+            assert_eq!(coord.bootstrap_lock_fd(), Some(ext_fd));
+        }
+        assert_eq!(fd_dev_ino(ext_fd), Some(target_id));
+        unsafe {
+            let _ = libc::close(ext_fd);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_event_escapes_special_chars_while_preserving_exact_wire_format() {
+        assert_eq!(
+            HandoverCoordinator::format_event("handover-released", true),
+            r#"{"event":"handover-released","ok":true}"#
+        );
+        assert_eq!(
+            HandoverCoordinator::format_event("standby-activated", false),
+            r#"{"event":"standby-activated"}"#
+        );
+        let escaped = HandoverCoordinator::format_event("ev\"quote\nline", true);
+        let parsed: serde_json::Value = serde_json::from_str(&escaped).expect("must be valid JSON");
+        assert_eq!(parsed["event"], "ev\"quote\nline");
+        assert_eq!(parsed["ok"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_sigusr2_acquires_contended_flock_without_blocking_tokio_runtime() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-handover-sigusr2-flock-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let c_path = CString::new(tmp.as_os_str().as_bytes()).unwrap();
+
+        let holder_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(holder_fd >= 0);
+        assert_eq!(
+            unsafe { libc::flock(holder_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let unlocker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            unsafe {
+                let _ = libc::flock(holder_fd, libc::LOCK_UN);
+                let _ = libc::close(holder_fd);
+            }
+        });
+
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 1_000);
+        let activated = tokio::time::timeout(Duration::from_secs(2), coord.handle_sigusr2(None))
+            .await
+            .expect("handle_sigusr2 must not block current-thread Tokio timer/unlocker");
+        unlocker.await.unwrap();
+        assert!(activated);
+        assert_eq!(coord.role(), GatewayRole::Leader);
+
+        // Verify exclusive lock remains held on coordinator's OFD after `dup_fd` closed.
+        let probe_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(probe_fd >= 0);
+        assert_ne!(
+            unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        coord.unlock_bootstrap_fd().unwrap();
+        assert_eq!(
+            unsafe { libc::flock(probe_fd, libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        unsafe {
+            let _ = libc::flock(probe_fd, libc::LOCK_UN);
+            let _ = libc::close(probe_fd);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

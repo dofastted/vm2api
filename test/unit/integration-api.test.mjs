@@ -12,6 +12,7 @@ import {
   createIntegrationHandler,
   handleIntegrationAdminRoute,
   INTEGRATION_DELEGATED,
+  INTEGRATION_TOKEN_ID,
   matchIntegrationRoute,
 } from '../../src/lib/admin/integration-routes.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
@@ -455,4 +456,168 @@ test('panel ACL restricts /api/panel/integration/* strictly to admin role and ad
   )
   assert.equal(last.status, 200)
   assert.equal(last.body.data.deleted, id)
+})
+
+test('integration package import enforces allowlist, multi-scope, proxies:write for inline proxy, and strips secrets', async () => {
+  // Import routes matched; plaintext export routes strictly stay unexposed (null -> 404)
+  assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/vms/package')?.panelPath, '/api/panel/vms/package')
+  assert.equal(
+    matchIntegrationRoute('POST', '/api/integration/v1/gemini/package')?.panelPath,
+    '/api/panel/gemini/package',
+  )
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/vms/vm-01/package'), null)
+  assert.equal(matchIntegrationRoute('PUT', '/api/integration/v1/vms/vm-01/package'), null)
+  assert.equal(matchIntegrationRoute('GET', '/api/integration/v1/gemini/environments/g-1/package'), null)
+
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'pkg-secret', env: {} })
+  const onlyVms = store.createToken({ name: 'only-vms', scopes: ['vms:write'] })
+  const onlyCreds = store.createToken({ name: 'only-creds', scopes: ['credentials:write'] })
+  const noProxy = store.createToken({ name: 'no-proxy', scopes: ['vms:write', 'credentials:write'] })
+  const full = store.createToken({ name: 'full', scopes: ['vms:write', 'credentials:write', 'proxies:write'] })
+
+  const delegated = []
+  const handlePanel = async (req, res, url) => {
+    const body = await (req._integrationReadBody || readBody)(req)
+    delegated.push({ path: url.pathname, body, tokenId: req[INTEGRATION_TOKEN_ID] })
+    res._integrationJson(res, 201, {
+      ok: true,
+      data: {
+        vm: { id: 'vm-01', password: 'should-be-stripped', access_token: 'secret-at' },
+        fingerprint_preserved: true,
+      },
+    })
+    return true
+  }
+
+  let last = null
+  const handler = createIntegrationHandler({
+    tokenStore: store,
+    handlePanel,
+    json: (_res, status, body) => {
+      last = { status, body }
+    },
+    readBody,
+  })
+
+  const inlineProxyPkg = {
+    type: 'vm2api-vm-package',
+    version: 2,
+    stateless: true,
+    vm: { platform: 'anthropic' },
+    proxy: { kind: 'socks5', host: '198.51.100.55', port: 1080 },
+    credential: null,
+  }
+  const localProxyPkg = { ...inlineProxyPkg, proxy: { kind: 'local' } }
+
+  // Missing credentials:write -> 403
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/vms/package',
+      headers: { authorization: `Bearer ${onlyVms.token}` },
+      body: localProxyPkg,
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+  )
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'credentials:write')
+
+  // Missing vms:write -> 403
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/gemini/package',
+      headers: { authorization: `Bearer ${onlyCreds.token}` },
+      body: { ...inlineProxyPkg, proxy: null },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/gemini/package'),
+  )
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'vms:write')
+
+  // Inline proxy without proxies:write -> 403
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/vms/package',
+      headers: { authorization: `Bearer ${noProxy.token}` },
+      body: inlineProxyPkg,
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+  )
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'proxies:write')
+
+  // Local proxy without proxies:write -> 201 and secrets stripped
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/vms/package',
+      headers: { authorization: `Bearer ${noProxy.token}` },
+      body: localProxyPkg,
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+  )
+  assert.equal(last.status, 201)
+  assert.equal(last.body.data.vm.password, undefined)
+  assert.equal(last.body.data.vm.access_token, undefined)
+  assert.equal(last.body.data.fingerprint_preserved, true)
+
+  // Inline proxy WITH proxies:write -> 201
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/gemini/package',
+      headers: { authorization: `Bearer ${full.token}` },
+      body: { package: inlineProxyPkg },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/gemini/package'),
+  )
+  assert.equal(last.status, 201)
+  assert.equal(delegated.at(-1).path, '/api/panel/gemini/package')
+  assert.equal(delegated.at(-1).tokenId, full.item.id)
+
+  // Envelope proxy_id override or auto_allocate_proxy bypasses inline proxy -> no proxies:write needed
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/vms/package',
+      headers: { authorization: `Bearer ${noProxy.token}` },
+      body: { package: inlineProxyPkg, proxy_id: 'px-existing' },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+  )
+  assert.equal(last.status, 201)
+
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/gemini/package',
+      headers: { authorization: `Bearer ${noProxy.token}` },
+      body: { package: inlineProxyPkg, auto_allocate_proxy: true },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/gemini/package'),
+  )
+  assert.equal(last.status, 201)
+
+  // Bare package (non-envelope) with stray proxy_id still demands proxies:write
+  await handler(
+    makeReq({
+      method: 'POST',
+      path: '/api/integration/v1/vms/package',
+      headers: { authorization: `Bearer ${noProxy.token}` },
+      body: { ...inlineProxyPkg, proxy_id: 'px-existing' },
+    }),
+    makeRes(),
+    new URL('http://127.0.0.1/api/integration/v1/vms/package'),
+  )
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'proxies:write')
 })

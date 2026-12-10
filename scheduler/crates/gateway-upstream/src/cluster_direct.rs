@@ -28,6 +28,7 @@ use rustls::{
 use rustls_pki_types::{CertificateDer, IpAddr as PkiIpAddr, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -256,9 +257,10 @@ impl GateDialError {
         }
     }
 
-    /// `gate_no_socket` means the slot kernel is restarting, not that the direct link is broken.
+    /// `gate_no_socket` means the slot kernel is restarting, and `gate_bad_request`
+    /// is a per-request parameter validation error rather than a broken node link.
     pub const fn triggers_backoff(&self) -> bool {
-        !matches!(self, Self::NoSocket)
+        !matches!(self, Self::NoSocket | Self::BadRequest)
     }
 }
 
@@ -403,12 +405,13 @@ impl ClusterDirectDialer {
     }
 
     pub fn replace_links(&self, items: impl IntoIterator<Item = ClusterDirectLinkConfig>) {
-        let mut keep = Vec::new();
+        let mut keep = HashSet::new();
         for cfg in items {
-            keep.push(cfg.node_id.clone());
+            keep.insert(cfg.node_id.clone());
             self.upsert_link(cfg);
         }
-        self.links.retain(|k, _| keep.iter().any(|id| id == k));
+        self.links.retain(|k, _| keep.contains(k));
+        self.backoff_until_ms.retain(|k, _| keep.contains(k));
     }
 
     pub fn get_link(&self, node_id: &str) -> Option<Arc<ClusterDirectLinkConfig>> {
@@ -436,10 +439,16 @@ impl ClusterDirectDialer {
     }
 
     pub fn is_in_backoff(&self, node_id: &str, now_ms: u64) -> bool {
-        self.backoff_until_ms
-            .get(node_id)
-            .map(|until| *until > now_ms)
-            .unwrap_or(false)
+        let expired = match self.backoff_until_ms.get(node_id) {
+            Some(until) if *until > now_ms => return true,
+            Some(_) => true,
+            None => false,
+        };
+        if expired {
+            self.backoff_until_ms
+                .remove_if(node_id, |_, until| *until <= now_ms);
+        }
+        false
     }
 
     pub fn record_failure(&self, node_id: &str, err: &GateDialError, now_ms: u64) {
@@ -465,7 +474,7 @@ impl ClusterDirectDialer {
         vm: &VmRuntimeRecord,
     ) -> Option<CompactString> {
         let vm_id = vm.vm_id.as_str().trim();
-        if vm_id.is_empty() {
+        if !is_valid_vm_id(vm_id) {
             return None;
         }
         if let Some(explicit) = self.vm_nodes.get(vm_id) {
@@ -480,6 +489,9 @@ impl ClusterDirectDialer {
     }
 
     fn read_vm_json_node_id(&self, project_root: &Path, vm_id: &str) -> Option<CompactString> {
+        if !is_valid_vm_id(vm_id) {
+            return None;
+        }
         let json_path = project_root.join("vms").join(format!("{vm_id}.json"));
         let Ok(meta) = std::fs::metadata(&json_path) else {
             self.vm_file_cache.remove(&json_path);
@@ -529,11 +541,21 @@ impl ClusterDirectDialer {
             return Some(cfg);
         }
         if let Some(ref resolver) = self.resolver {
-            if let Some(cfg) = resolver.resolve_direct_link(node_id).await {
-                let arc = Arc::new(cfg);
-                self.links
-                    .insert(CompactString::from(node_id), Arc::clone(&arc));
-                return Some(arc);
+            if let Some(mut cfg) = resolver.resolve_direct_link(node_id).await {
+                if cfg.node_id.trim().is_empty() {
+                    cfg.node_id = CompactString::from(node_id);
+                }
+                let resolved_id = cfg.node_id.clone();
+                self.upsert_link(cfg);
+                if resolved_id.as_str() != node_id {
+                    if let Some(arc) = self.get_link(resolved_id.as_str()) {
+                        self.links
+                            .insert(CompactString::from(node_id), Arc::clone(&arc));
+                        self.backoff_until_ms.remove(node_id);
+                        return Some(arc);
+                    }
+                }
+                return self.get_link(node_id);
             }
         }
         None
@@ -573,7 +595,10 @@ impl ClusterDirectDialer {
         }
 
         match self.dial_gate(&cfg, vm.vm_id.as_str(), kind, timeout).await {
-            Ok(stream) => DirectSlotDialOutcome::Connected { node_id, stream },
+            Ok(stream) => {
+                self.clear_backoff(node_id.as_str());
+                DirectSlotDialOutcome::Connected { node_id, stream }
+            }
             Err(err) => {
                 self.record_failure(node_id.as_str(), &err, current_unix_ms());
                 tracing::warn!(
@@ -754,8 +779,9 @@ async fn dial_gate_inner(
             if nl_idx > GATE_REPLY_MAX_BYTES {
                 return Err(GateDialError::BadReply("gate reply too long".to_owned()));
             }
-            let reply_line = std::str::from_utf8(&buf[..nl_idx])
+            let raw_line = std::str::from_utf8(&buf[..nl_idx])
                 .map_err(|_| GateDialError::BadReply("non-utf8 gate reply".to_owned()))?;
+            let reply_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if reply_line == "OK" {
                 let leftover = Bytes::copy_from_slice(&buf[nl_idx + 1..]);
                 return Ok(GateStream::new(tls_stream, leftover));
@@ -1508,6 +1534,158 @@ pub(crate) mod tests {
         assert!(rtt < Duration::from_secs(3));
         assert!(!dialer.is_in_backoff("node-alpha", current_unix_ms()));
 
+        srv.abort();
+    }
+
+    struct StaticLinkResolver(Option<ClusterDirectLinkConfig>);
+
+    #[async_trait]
+    impl DirectLinkResolver for StaticLinkResolver {
+        async fn resolve_direct_link(&self, _node_id: &str) -> Option<ClusterDirectLinkConfig> {
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_links_prunes_stale_backoff_and_resolver_clears_backoff_on_fresh_upsert() {
+        let cfg_a = ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-a"),
+            address: "10.0.0.1".to_owned(),
+            port: 9443,
+            token: "a".repeat(64),
+            cert_sha256: "b".repeat(64),
+        };
+        let cfg_b = ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-b"),
+            address: "10.0.0.2".to_owned(),
+            port: 9443,
+            token: "c".repeat(64),
+            cert_sha256: "d".repeat(64),
+        };
+
+        let dialer = ClusterDirectDialer::new();
+        dialer.replace_links(vec![cfg_a.clone(), cfg_b]);
+        dialer.record_failure("node-a", &GateDialError::Timeout, 1_000);
+        dialer.record_failure("node-b", &GateDialError::AuthFailed, 1_000);
+        assert!(dialer.is_in_backoff("node-a", 2_000));
+        assert!(dialer.is_in_backoff("node-b", 2_000));
+
+        // Removing `node-b` via `replace_links` must evict its stale backoff entry as well.
+        dialer.replace_links(vec![cfg_a.clone()]);
+        assert!(!dialer.backoff_until_ms.contains_key("node-b"));
+        assert!(dialer.is_in_backoff("node-a", 2_000));
+
+        // Expired backoff entry is evicted on check.
+        assert!(!dialer.is_in_backoff("node-a", 1_000 + DIRECT_LINK_BACKOFF_MS + 1));
+        assert!(!dialer.backoff_until_ms.contains_key("node-a"));
+
+        // On-demand `DirectLinkResolver` routes through `upsert_link` and clears stale backoff.
+        let resolver_dialer =
+            ClusterDirectDialer::new().with_resolver(Arc::new(StaticLinkResolver(Some(cfg_a))));
+        resolver_dialer.record_failure("node-a", &GateDialError::Timeout, 5_000);
+        assert!(resolver_dialer.is_in_backoff("node-a", 5_500));
+        let resolved = resolver_dialer.resolve_link_config("node-a").await;
+        assert!(resolved.is_some());
+        assert!(!resolver_dialer.is_in_backoff("node-a", 5_500));
+    }
+
+    #[tokio::test]
+    async fn bad_request_skips_backoff_traversal_vm_id_is_rejected_and_crlf_replies_parse() {
+        assert!(!GateDialError::BadRequest.triggers_backoff());
+        assert!(!GateDialError::NoSocket.triggers_backoff());
+        assert!(GateDialError::AuthFailed.triggers_backoff());
+
+        let dialer = ClusterDirectDialer::new();
+        dialer.record_failure("node-a", &GateDialError::BadRequest, 1_000);
+        assert!(
+            !dialer.is_in_backoff("node-a", 1_500),
+            "per-request BadRequest must not poison node direct-link backoff"
+        );
+
+        // Path traversal vm_id (`../secret`) must never escape `<project_root>/vms/` or populate `vm_file_cache`.
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("kcd-r18-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        std::fs::write(root.join("secret.json"), br#"{"node_id":"escaped-node"}"#).unwrap();
+        let traversal_vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("../secret"),
+            ..Default::default()
+        };
+        assert_eq!(dialer.resolve_vm_node_id(&root, &traversal_vm), None);
+        assert!(dialer.vm_file_cache.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // CRLF gate replies (`OK\r\n` and `ERR no_socket\r\n`) must parse identically to LF replies.
+        let (cert, key, pin) = make_mock_gate_tls_identity(4004);
+        let acceptor = build_mock_gate_acceptor(cert, key);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tok = "r".repeat(64);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    while tls.read(&mut b).await.unwrap_or(0) == 1 {
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&line);
+                    if text.contains(" vm-crlf-ok ") {
+                        let _ = tls.write_all(b"OK\r\ncrlf-payload").await;
+                        let _ = tls.shutdown().await;
+                    } else {
+                        let _ = tls.write_all(b"ERR no_socket\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let cfg = ClusterDirectLinkConfig {
+            node_id: CompactString::const_new("node-crlf"),
+            address: addr.ip().to_string(),
+            port: addr.port(),
+            token: tok,
+            cert_sha256: pin,
+        };
+        let mut ok_stream = dialer
+            .dial_gate(
+                &cfg,
+                "vm-crlf-ok",
+                GateSocketKind::Kernel,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("CRLF OK reply should succeed");
+        let mut body = Vec::new();
+        ok_stream.read_to_end(&mut body).await.unwrap();
+        assert_eq!(body, b"crlf-payload");
+
+        let Err(err) = dialer
+            .dial_gate(
+                &cfg,
+                "vm-crlf-missing",
+                GateSocketKind::Kernel,
+                Duration::from_secs(3),
+            )
+            .await
+        else {
+            panic!("CRLF ERR no_socket should fail with NoSocket");
+        };
+        assert_eq!(err, GateDialError::NoSocket);
         srv.abort();
     }
 }

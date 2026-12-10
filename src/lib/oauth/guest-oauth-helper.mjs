@@ -8,7 +8,7 @@ import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { syncCustomKvmSlotFiles } from '../vm/kvm-slot-agent-client.mjs'
 import { resolveSlotOAuthProxy } from '../vm/proxy-resolve.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
-import { resolveSlotClaude } from '../vm/slot-engine.mjs'
+import { CRAG_CLAUDE_VERSION, resolveSlotClaude } from '../vm/slot-engine.mjs'
 import { slotExec, startSlotReady } from '../vm/slot-runtime.mjs'
 import { getVm, patchVmRecord } from '../vm/vm-registry.mjs'
 import { hasBoundExit } from '../vm/egress.mjs'
@@ -207,7 +207,7 @@ export async function runGuestOAuthAuthService(
     // that exact build, so the UA version comes from the entrypoint itself. Asking
     // the CLI for it cost an exec per exchange and refused valid exchanges whenever
     // that exec failed, for a value that was already known.
-    const claudeVersion = selected.native ? selected.version : payload.claude_version
+    const claudeVersion = selected.native ? selected.version : payload.claude_version || CRAG_CLAUDE_VERSION
     // Linux slots join a kin-eg-* transparent network: the network picks the exit,
     // so the helper gets no proxy at all. This '' is not a resolved exit and must
     // not be replaced by one — a resolved URL may be a controller-local forwarder,

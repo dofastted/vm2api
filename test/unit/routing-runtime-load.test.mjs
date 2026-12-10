@@ -715,6 +715,60 @@ test('persistRoutingPatch stores captcha solver secrets privately and preserves 
   }
 })
 
+test('persistRoutingPatch keeps sticky.ttl_seconds and sticky.session_ttl_seconds in sync in both directions (#2793)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-sticky-sync-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = {
+    concurrency: {},
+    tiers: {},
+    sticky: { enabled: true, ttl_seconds: 86_400, machine_ttl_seconds: 172_800 },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    const saved = () => JSON.parse(fs.readFileSync(routingFile, 'utf8')).sticky
+
+    // 只写 session_ttl_seconds：旧键 ttl_seconds 跟随。
+    await runtime.persistRoutingPatch({ sticky: { session_ttl_seconds: 1_800 } })
+    assert.equal(saved().session_ttl_seconds, 1_800)
+    assert.equal(saved().ttl_seconds, 1_800)
+    assert.equal(saved().machine_ttl_seconds, 172_800)
+
+    // 只写 ttl_seconds，且存量里已有 session_ttl_seconds：新键跟随。
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 3_600 } })
+    assert.equal(saved().ttl_seconds, 3_600)
+    assert.equal(saved().session_ttl_seconds, 3_600)
+
+    // 两个键同时写：各取各的，不互相覆盖（UI 保存两键相等，API 调用方可以让它们分叉）。
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 7_200, session_ttl_seconds: 900 } })
+    assert.equal(saved().ttl_seconds, 7_200)
+    assert.equal(saved().session_ttl_seconds, 900)
+
+    // 与 TTL 无关的补丁不碰这两个键。
+    await runtime.persistRoutingPatch({ sticky: { enabled: false } })
+    assert.equal(saved().ttl_seconds, 7_200)
+    assert.equal(saved().session_ttl_seconds, 900)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persistRoutingPatch only mirrors ttl_seconds into session_ttl_seconds when the new key already exists', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-sticky-legacy-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, sticky: { enabled: true } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({ sticky: { ttl_seconds: 3_600 } })
+    const sticky = JSON.parse(fs.readFileSync(routingFile, 'utf8')).sticky
+    assert.equal(sticky.ttl_seconds, 3_600)
+    assert.equal(Object.hasOwn(sticky, 'session_ttl_seconds'), false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-vm-load-'))
   const file = path.join(root, 'routing.json')

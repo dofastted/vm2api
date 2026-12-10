@@ -17,6 +17,15 @@ import {
 
 const LS_OPEN = 'kin_logs_errors_open'
 
+function readInitialOpen(defaultOpen?: boolean): boolean {
+  if (defaultOpen !== undefined) return defaultOpen
+  try {
+    return localStorage.getItem(LS_OPEN) === '1'
+  } catch {
+    return false
+  }
+}
+
 /** 走 :root 的 --status-* 设计 token，不自造颜色（quality-guidelines）。 */
 function toneStyle(id: string): React.CSSProperties {
   const tone = ERROR_CLASS_TONE[id] || 'bad'
@@ -216,6 +225,7 @@ export function ErrorCollectionPanel({
   collection,
   muted,
   activeClass,
+  defaultOpen,
   onToggleMute,
   onSelectClass,
   onSelectVm,
@@ -223,12 +233,13 @@ export function ErrorCollectionPanel({
   collection: ErrorCollection
   muted: string[]
   activeClass: string
+  defaultOpen?: boolean
   onToggleMute: (id: string) => void
   onSelectClass: (id: string) => void
   onSelectVm?: (vmId: string) => void
 }) {
-  // 值班时的展开偏好跨会话保留；默认展开（异常信号不能默认藏起来）。
-  const [open, setOpen] = useState(() => localStorage.getItem(LS_OPEN) !== '0')
+  // 默认收起（标题行保留分类摘要）；用户的展开偏好跨会话保留。
+  const [open, setOpen] = useState(() => readInitialOpen(defaultOpen))
   const byClass = collection.by_class || []
   const hits = collection.ingress_hits || []
   if (!byClass.length && !hits.length) return null
@@ -246,7 +257,11 @@ export function ErrorCollectionPanel({
 
   function handleOpenChange(next: boolean) {
     setOpen(next)
-    localStorage.setItem(LS_OPEN, next ? '1' : '0')
+    try {
+      localStorage.setItem(LS_OPEN, next ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
   }
 
   return (

@@ -37,6 +37,7 @@ const KEEP = [
   'x-stainless-timeout',
   'x-stainless-helper-method',
   'x-claude-code-session-id',
+  'x-claude-code-parent-session-id',
   'x-claude-code-request-class',
   'x-claude-1p-request-class',
   'x-claude-code-sandy-plover',
@@ -66,6 +67,7 @@ const DEVICE_HEADER_KEYS = [
   'x-stainless-timeout',
   'x-stainless-helper-method',
   'x-claude-code-session-id',
+  'x-claude-code-parent-session-id',
   'x-claude-code-request-class',
   'x-claude-1p-request-class',
   'x-claude-code-sandy-plover',
@@ -79,6 +81,7 @@ const DEVICE_HEADER_KEYS = [
   'sec-fetch-mode',
 ]
 const CONDITIONAL_HEADERS = [
+  'x-claude-code-parent-session-id',
   'x-claude-code-request-class',
   'x-claude-1p-request-class',
   'x-claude-code-agent-id',
@@ -147,6 +150,29 @@ function conditionalHeaders(headers = {}) {
   const out = {}
   for (const key of CONDITIONAL_HEADERS) {
     if (src[key] != null) out[key] = src[key]
+  }
+  return out
+}
+
+function sanitizeSubagentHeaderValue(raw, maxLen = 256) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\x7f]/.test(trimmed)) return ''
+  return trimmed
+}
+
+/**
+ * Propagate subagent parent correlation headers on non-verified fallback paths
+ * without admitting arbitrary spoofed request-class or protocol headers.
+ */
+function fallbackSubagentHeaders(headers = {}) {
+  const src = lowerHeaders(headers)
+  const parentSessionId = sanitizeSubagentHeaderValue(src['x-claude-code-parent-session-id'], 256)
+  if (!parentSessionId) return {}
+  const out = { 'x-claude-code-parent-session-id': parentSessionId }
+  for (const classKey of ['x-claude-code-request-class', 'x-claude-1p-request-class']) {
+    const val = sanitizeSubagentHeaderValue(src[classKey], 64).toLowerCase()
+    if (val === 'subagent') out[classKey] = 'subagent'
   }
   return out
 }
@@ -308,11 +334,13 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
     }
     return applyReplayBetaPolicy(base, model, true, want1m)
   }
-  // Unofficial (including bare spoofed claude-cli UA): ignore inbound protocol / UA / conditional headers.
+  // Unofficial (including bare spoofed claude-cli UA): ignore inbound protocol / UA / conditional headers,
+  // but preserve sanitized subagent parent correlation headers when present.
   const base = {
     ...DEFAULTS,
     ...stored,
     ...device,
+    ...fallbackSubagentHeaders(incoming),
     'anthropic-dangerous-direct-browser-access': 'true',
   }
   return applyReplayBetaPolicy(base, model, false, want1m)
@@ -338,9 +366,14 @@ export function resolveCrsHeaders(reqHeaders = {}, homeDir = '', identity = null
     if (isOfficialClaudeUa(incoming['user-agent'] || '')) {
       storeAccountHeaders(homeDir, reqHeaders, { officialTraffic: true })
     }
-    return applyReplayBetaPolicy({ ...DEFAULTS, ...protocolHeadersOnly(incoming) }, model, true, want1m)
+    return applyReplayBetaPolicy(
+      { ...DEFAULTS, ...protocolHeadersOnly(incoming), ...conditionalHeaders(incoming) },
+      model,
+      true,
+      want1m,
+    )
   }
   const stored = loadStoredHeaders(homeDir) || {}
-  const merged = { ...DEFAULTS, ...stored }
+  const merged = { ...DEFAULTS, ...stored, ...fallbackSubagentHeaders(incoming) }
   return applyReplayBetaPolicy(merged, model, false, want1m)
 }

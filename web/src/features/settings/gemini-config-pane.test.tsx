@@ -4,7 +4,7 @@ import type {
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   GEMINI_DEFAULTS,
   GeminiConfigPane,
@@ -16,7 +16,11 @@ import {
 } from './gemini-config-pane'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
-const slotFixture = vi.hoisted(() => ({ unknown: false }))
+const slotFixture = vi.hoisted(() => ({
+  unknown: false,
+  inventoryQueryFn: null as
+    ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+}))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
   default_platform: 'windows',
@@ -49,9 +53,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
-  useQuery: (options?: { queryKey?: readonly unknown[] }) => {
+  useQuery: (options?: {
+    queryKey?: readonly unknown[]
+    queryFn?: (ctx: { signal: AbortSignal }) => Promise<unknown>
+  }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
     if (key.includes('gemini-environments')) {
+      slotFixture.inventoryQueryFn = options?.queryFn ?? null
       return {
         data: {
           available: true,
@@ -433,4 +441,36 @@ it('renders agy /usage probe interval (default 60s), custom input, and specified
   ).toEqual(['gem-oauth-1', 'gem-2'])
   expect(toggleUsageProbeAccountId([], 'gem-oauth-1')).toEqual(['gem-oauth-1'])
   expect(toggleUsageProbeAccountId(['gem-oauth-1'], 'gem-oauth-1')).toEqual([])
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+it('wires GEMINI_INVENTORY_KEY to GET /api/panel/gemini instead of 404 /api/panel/gemini/environments', async () => {
+  slotFixture.inventoryQueryFn = null
+  renderToStaticMarkup(<GeminiConfigPane value={{}} onChange={vi.fn()} />)
+  expect(slotFixture.inventoryQueryFn).toBeTypeOf('function')
+
+  vi.stubGlobal('location', { hostname: 'localhost' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) =>
+      key.includes('token') ? 'test-panel-token' : null,
+    setItem: () => {},
+    removeItem: () => {},
+  })
+  const requestedUrls: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation((async (
+    input: RequestInfo | URL
+  ) => {
+    requestedUrls.push(String(input))
+    return new Response(JSON.stringify({ available: true, environments: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch)
+
+  await slotFixture.inventoryQueryFn!({ signal: new AbortController().signal })
+  expect(requestedUrls).toEqual(['/api/panel/gemini'])
 })

@@ -15,10 +15,15 @@ import {
 import { kvmAvailabilityFromLocal } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import { readPackageFacts } from '@/features/vm/vm-package-view'
+import { GEMINI_INVENTORY_KEY } from './gemini-operations'
 
 type ImportResult = {
-  vm?: { id?: string; status?: string }
+  platform?: string
+  vm?: { id?: string; slot_code?: string | null; status?: string }
+  environment?: { id?: string; slot_code?: string | null; name?: string }
   renamed_from?: string | null
+  fingerprint_preserved?: boolean
+  proxy_created?: boolean
   start_error?: string | null
   official_cc_bootstrap?: { scheduled?: boolean; reason?: string } | null
   probe?: { ok?: boolean; error?: string } | null
@@ -35,6 +40,11 @@ export function progressOf(
       label: '正在创建槽位',
       detail: '',
     }
+  }
+  if (result?.environment?.id) {
+    const labelId = result.environment.slot_code || result.environment.id
+    const detail = result.fingerprint_preserved ? '已保留原环境指纹' : ''
+    return { value: 100, label: `${labelId} 已创建`, detail }
   }
   if (!result?.vm?.id) return null
   const started = !result.start_error
@@ -59,16 +69,15 @@ export function progressOf(
     result.probe?.error ||
     (gptSlot ? '' : result.official_cc_bootstrap?.reason) ||
     ''
-  const detail = [renamed, failure].filter(Boolean).join('；')
+  const fpNote = result.fingerprint_preserved ? '已保留原环境指纹' : ''
+  const detail = [renamed, fpNote, failure].filter(Boolean).join('；')
   return { value, label, detail }
 }
 
-export function applyPackageRuntimeOverride(
-  doc: unknown,
+function applyRuntimeToDoc(
+  root: Record<string, unknown>,
   runtimeType: RuntimeType
-): unknown {
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return doc
-  const root = doc as Record<string, unknown>
+): Record<string, unknown> {
   const vm =
     root.vm && typeof root.vm === 'object' && !Array.isArray(root.vm)
       ? (root.vm as Record<string, unknown>)
@@ -78,6 +87,28 @@ export function applyPackageRuntimeOverride(
     runtime_type: runtimeType,
     ...(vm ? { vm: { ...vm, runtime_type: runtimeType } } : {}),
   }
+}
+
+export function applyPackageRuntimeOverride(
+  doc: unknown,
+  runtimeType: RuntimeType
+): unknown {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return doc
+  const root = doc as Record<string, unknown>
+  if (
+    root.package &&
+    typeof root.package === 'object' &&
+    !Array.isArray(root.package)
+  ) {
+    return {
+      ...root,
+      package: applyRuntimeToDoc(
+        root.package as Record<string, unknown>,
+        runtimeType
+      ),
+    }
+  }
+  return applyRuntimeToDoc(root, runtimeType)
 }
 
 export function VmPackageImportCard() {
@@ -98,6 +129,16 @@ export function VmPackageImportCard() {
       }),
     onSuccess: async (data) => {
       setResult(data)
+      if (data?.platform === 'gemini' || data?.environment?.id) {
+        const labelId =
+          data.environment?.slot_code || data.environment?.id || 'Gemini 环境'
+        toast.success(`已创建 ${labelId}`)
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+          qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+        ])
+        return
+      }
       const id = data?.vm?.id
       toast.success(
         data?.renamed_from
@@ -117,6 +158,7 @@ export function VmPackageImportCard() {
   }, [busy])
 
   const facts = parseError ? null : readPackageFacts(text)
+  const geminiPackage = !!(facts && facts.ok && facts.isGemini)
   const codexPackage = !!(facts && facts.ok && facts.isCodex)
   const kvmAvail = kvmAvailabilityFromLocal({
     fetching: createOptions.isFetching,
@@ -158,16 +200,19 @@ export function VmPackageImportCard() {
     facts &&
     facts.ok &&
     !facts.isCodex &&
+    !facts.isGemini &&
     isCragDebian13Kernel(facts.kernel)
   )
   const progress = progressOf(result, busy, tick)
   const summary =
     facts && facts.ok
       ? [
-          facts.id,
+          facts.stateless ? `v${facts.version} 无状态` : facts.id,
           facts.platform,
+          facts.email !== '—' ? facts.email : null,
           codexPackage ? codexRuntimeLabel : facts.runtime,
           cragOsPackage ? 'CRAG Debian 13' : null,
+          facts.fingerprint,
           facts.proxy,
           facts.credential,
         ]
@@ -178,9 +223,9 @@ export function VmPackageImportCard() {
   return (
     <div className='space-y-4'>
       <p className='max-w-[62ch] text-sm leading-relaxed text-muted-foreground'>
-        用一份 JSON 创建槽位。GPT 包默认走宿主机服务（不使用容器 /
-        KVM），也可按需切回 Docker / KVM；带了 SOCKS5 就建代理并绑定，id
-        被占用时顺延到下一个空号。
+        用一份无状态 JSON 包导入 Anthropic（Docker / KVM）、Gemini 或 Codex
+        的整套凭证、邮箱、代理与环境指纹；导入时自动按顺序分配新槽位（兼容旧版
+        v1 包）。
       </p>
       <Textarea
         className='h-56 font-mono text-[13px] leading-relaxed'
@@ -297,9 +342,11 @@ export function VmPackageImportCard() {
         <Button size='sm' disabled={!text.trim() || busy} onClick={submit}>
           {busy
             ? '创建中…'
-            : codexPackage && codexRuntime === 'host'
-              ? '导入并创建宿主机槽'
-              : '创建槽位'}
+            : geminiPackage
+              ? '导入并创建 Gemini 环境'
+              : codexPackage && codexRuntime === 'host'
+                ? '导入并创建宿主机槽'
+                : '创建槽位'}
         </Button>
       </div>
     </div>

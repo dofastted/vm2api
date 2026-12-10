@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import tls from 'node:tls'
-import { DatabaseSync } from 'node:sqlite'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ClusterManager, DIRECT_LINK_BACKOFF_MS } from '../../src/lib/cluster/cluster-manager.mjs'
 import {
   certSha256,
@@ -230,13 +230,9 @@ test('SocketRelay waits for the gate before forwarding bytes and can fall back t
   assert.deepEqual(sshAsked, ['m.sock', 'f.sock'])
 })
 
-function managerWithRepo(t, options = {}) {
-  const db = new DatabaseSync(':memory:')
-  for (const name of ['026_cluster_nodes.sql', '039_cluster_node_direct_links.sql']) {
-    db.exec(fs.readFileSync(new URL(`../../src/lib/db/migrations/${name}`, import.meta.url), 'utf8'))
-  }
-  db.exec('PRAGMA foreign_keys = ON')
-  t.after(() => db.close())
+async function managerWithRepo(t, options = {}) {
+  const { db, close } = await openTestDatabase()
+  t.after(async () => await close())
   const repo = new ClusterNodesRepo(db)
   repo.insert({
     id: 'node-a',
@@ -262,7 +258,7 @@ function managerWithRepo(t, options = {}) {
 test('an authenticated gate is still probed without SSH and keeps the original live stream', async (t) => {
   const gate = await fakeGate(t, { extra: 'connected:' })
   const socketDir = shortDir(t)
-  const { repo, manager } = managerWithRepo(t, { socketDir })
+  const { repo, manager } = await managerWithRepo(t, { socketDir })
   repo.setDirectLink('node-a', { address: gate.address, port: gate.port, token: TOKEN })
   repo.setDirectLinkCert('node-a', gate.certSha256)
   const link = { state: 'ready', stop() {} }
@@ -298,7 +294,7 @@ test('an authenticated gate is still probed without SSH and keeps the original l
 })
 
 test('direct link: token and pin survive edits and never leave; failures fall back to SSH with backoff', async (t) => {
-  const { db, repo, manager, warnings } = managerWithRepo(t)
+  const { db, repo, manager, warnings } = await managerWithRepo(t)
   const gate = await fakeGate(t)
 
   await manager.setDirectLink('node-a', { address: '127.0.0.1', port: 1025 })
@@ -347,4 +343,60 @@ test('direct link: token and pin survive edits and never leave; failures fall ba
   repo.setDirectLink('node-a', { address: gate.address, port: gate.port, token: TOKEN })
   db.prepare('DELETE FROM cluster_nodes WHERE id = ?').run('node-a')
   assert.equal(repo.getDirectLink('node-a'), null, 'removing the node drops its link')
+})
+
+test('dialGate rejects control-char prefaces locally, normalizes colon/uppercase pins, and accepts CRLF replies', async (t) => {
+  await assert.rejects(
+    dialGate({
+      address: '127.0.0.1',
+      port: 1,
+      token: `${'a'.repeat(32)}\nKSG1`,
+      certSha256: 'a'.repeat(64),
+      vmId: 'vm-1',
+      kind: 'kernel',
+    }),
+    { code: 'gate_bad_request' },
+  )
+  await assert.rejects(
+    dialGate({
+      address: '127.0.0.1',
+      port: 1,
+      token: 'a'.repeat(32),
+      certSha256: 'not-a-sha256',
+      vmId: 'vm-1',
+      kind: 'kernel',
+    }),
+    { code: 'gate_cert_mismatch' },
+  )
+
+  const { key, cert } = selfSigned(t)
+  const rawHex = certSha256(cert)
+  const formattedPin = `  ${rawHex.toUpperCase().match(/.{2}/g).join(':')}  `
+  const sockets = new Set()
+  const server = tls.createServer({ key, cert, minVersion: 'TLSv1.3' }, (sock) => {
+    sockets.add(sock)
+    sock.once('close', () => sockets.delete(sock))
+    sock.once('data', () => {
+      sock.write('OK\r\npong')
+      sock.end()
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const { sock, ready } = await dialGate({
+    address: '127.0.0.1',
+    port: server.address().port,
+    token: TOKEN,
+    certSha256: formattedPin,
+    vmId: 'vm-1',
+    kind: 'worker',
+  })
+  await ready
+  const chunks = []
+  for await (const c of sock) chunks.push(c)
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'pong')
 })

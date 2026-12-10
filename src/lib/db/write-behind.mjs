@@ -137,11 +137,14 @@ export function flushWrites() {
   }
   draining = true
   try {
-    while (queue.length) {
+    while (queue.length && db) {
       if (!drainBatch()) break
     }
   } finally {
     draining = false
+    if (db && queue.length) {
+      scheduleDrain()
+    }
   }
 }
 
@@ -182,10 +185,55 @@ function drain() {
   }
 }
 
+function runBatchItems(batch) {
+  let succeeded = 0
+  for (let i = 0; i < batch.length; i += 1) {
+    const fn = batch[i]
+    try {
+      withSavepoint(db, `wb_${i}`, fn)
+      succeeded += 1
+    } catch (err) {
+      metrics.errors += 1
+      metrics.dropped += 1
+      console.warn('[write-behind]', err?.message || err)
+    }
+  }
+  return succeeded
+}
+
 function drainBatch() {
   if (!db || !queue.length) return false
   const started = performance.now()
   const batch = queue.splice(0, batchSize)
+
+  // If the sync DB adapter is already inside an outer caller transaction (e.g. PgSyncDb),
+  // issuing raw BEGIN/COMMIT/ROLLBACK would prematurely commit or abort the caller's outer tx.
+  if (db.isTransaction || db.inTransaction) {
+    let enteredBatch = false
+    let succeeded = 0
+    try {
+      withSavepoint(db, 'wb_outer_batch', () => {
+        enteredBatch = true
+        succeeded = runBatchItems(batch)
+      })
+      metrics.flushed += succeeded
+      metrics.batches += 1
+      metrics.lastFlushMs = Math.round(Math.max(0, performance.now() - started) * 1000) / 1000
+      return true
+    } catch (err) {
+      if (!enteredBatch) {
+        queue.unshift(...batch)
+        metrics.errors += 1
+        console.warn('[write-behind]', err?.message || err)
+        return false
+      }
+      metrics.errors += 1
+      metrics.dropped += succeeded
+      console.warn('[write-behind]', err?.message || err)
+      return true
+    }
+  }
+
   const beginSql = db.engine === 'postgres' ? 'BEGIN' : 'BEGIN IMMEDIATE'
   try {
     db.exec(beginSql)
@@ -198,17 +246,7 @@ function drainBatch() {
 
   let succeeded = 0
   try {
-    for (let i = 0; i < batch.length; i += 1) {
-      const fn = batch[i]
-      try {
-        withSavepoint(db, `wb_${i}`, fn)
-        succeeded += 1
-      } catch (err) {
-        metrics.errors += 1
-        metrics.dropped += 1
-        console.warn('[write-behind]', err?.message || err)
-      }
-    }
+    succeeded = runBatchItems(batch)
     db.exec('COMMIT')
     metrics.flushed += succeeded
     metrics.batches += 1

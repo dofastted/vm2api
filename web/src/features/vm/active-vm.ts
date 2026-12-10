@@ -1,5 +1,9 @@
 import type { Vm } from '@/types/panel-vm'
-import { accountUsable } from '@/lib/vm-status'
+import {
+  accountUsable,
+  availabilityStateOf,
+  isRestrictedSchedule,
+} from '@/lib/vm-status'
 
 /** `vms/active.json` 指向的槽位；与进程是否在跑、调度是否开启无关。 */
 export function isActiveVmPointer(vm: Vm | undefined): boolean {
@@ -34,7 +38,12 @@ export function pickActiveVmReplacement(
     const score = (vm: Vm) => {
       let s = 0
       if (slotProcessUp(vm)) s += 4
-      if (vm.schedule_state === 'on') s += 2
+      if (
+        availabilityStateOf(vm) === 'available' &&
+        !isRestrictedSchedule(vm)
+      ) {
+        s += 2
+      }
       return s
     }
     const d = score(b) - score(a)

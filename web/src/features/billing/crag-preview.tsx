@@ -185,6 +185,17 @@ export function PreviewCanvas({
     ? commerce.access_pass
     : undefined
   const isNewViewer = viewerMode !== 'grandfathered'
+  const availablePlanSku = plans.find((plan) => plan.remaining !== 0)?.sku
+  // Default just as the buyer page does. Switching to an existing buyer hides
+  // the pass card and must also change the active selection and the quote.
+  const effectiveSku = !accessPass
+    ? selected
+    : selected === 'access_pass' && !isNewViewer
+      ? customEnabled
+        ? 'custom'
+        : availablePlanSku
+      : (selected ?? availablePlanSku ?? (customEnabled ? 'custom' : undefined))
+  const quotedPlan = plans.find((plan) => plan.sku === effectiveSku)
   const empty = !plans.length && !customEnabled && !accessPass
   const activeProduct: CragProduct =
     product ??
@@ -195,9 +206,41 @@ export function PreviewCanvas({
   const minSlots = commerce?.min_slots ?? 1
   const minMonths = commerce?.min_months ?? 1
   const extensionEstimate =
-    commerce && customEnabled
-      ? minSlots * minMonths * commerce.unit_amount_minor
-      : 0
+    effectiveSku === 'custom'
+      ? commerce && customEnabled
+        ? minSlots * minMonths * commerce.unit_amount_minor
+        : undefined
+      : effectiveSku === 'access_pass'
+        ? 0
+        : quotedPlan?.remaining !== 0 &&
+            quotedPlan?.amount_minor != null &&
+            quotedPlan.amount_minor > 0
+          ? quotedPlan.amount_minor
+          : undefined
+  const validAmount = (amount: number | undefined): amount is number =>
+    amount != null &&
+    Number.isSafeInteger(amount) &&
+    amount > 0 &&
+    !!commerce &&
+    amount <= commerce.max_amount_minor
+  const newTotal =
+    extensionEstimate != null && accessPass
+      ? accessPass.amount_minor + extensionEstimate
+      : undefined
+  const newTotalValid = validAmount(newTotal)
+  const oldTotalValid = validAmount(extensionEstimate)
+  const currentTotalValid = isNewViewer ? newTotalValid : oldTotalValid
+  const extensionLabel =
+    effectiveSku === 'custom'
+      ? `月度扩展槽位（${minSlots} 槽 × ${minMonths} 个月）`
+      : quotedPlan
+        ? `固定套餐（${quotedPlan.name || termLabel(quotedPlan.term, quotedPlan.sku, quotedPlan.months)}）`
+        : ''
+  const extensionKind = effectiveSku === 'custom' ? '扩展槽位' : '套餐'
+  const renewable =
+    effectiveSku === 'custom'
+      ? commerce?.custom_renewable === true
+      : quotedPlan?.renewable === true
 
   // 纯函数，不包 useMemo：本文件的测试用手搓的 react mock 按调用顺序分配
   // useState/useRef/useEffect 游标，这里新增任何 hook 都会让既有断言错位。
@@ -354,11 +397,11 @@ export function PreviewCanvas({
       <div
         key={plan.sku}
         data-sku={plan.sku}
-        data-active={selected === plan.sku || undefined}
+        data-active={effectiveSku === plan.sku || undefined}
         onClick={() => {
           if (edit || plan.remaining !== 0) onPick(plan.sku)
         }}
-        className={`${commerce ? 'flex items-start gap-3 text-sm' : join('grid', space.minHeight, 'min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3')} cursor-pointer rounded-xl border bg-card ${space.card} text-card-foreground shadow-xs transition-colors hover:border-primary/50 ${selected === plan.sku ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
+        className={`${commerce ? 'flex items-start gap-3 text-sm' : join('grid', space.minHeight, 'min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3')} cursor-pointer rounded-xl border bg-card ${space.card} text-card-foreground shadow-xs transition-colors hover:border-primary/50 ${effectiveSku === plan.sku ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
         data-density={density}
         data-featured={plan.sku === featuredSku || undefined}
       >
@@ -366,7 +409,7 @@ export function PreviewCanvas({
           type='radio'
           name='preview-plan'
           aria-label={`选择${plan.name || option.term}`}
-          checked={selected === plan.sku}
+          checked={effectiveSku === plan.sku}
           disabled={!edit && plan.remaining === 0}
           onChange={() => onPick(plan.sku)}
           onClick={(event) => event.stopPropagation()}
@@ -400,7 +443,7 @@ export function PreviewCanvas({
     )
   }
 
-  const selectedPlan = plans.find((plan) => plan.sku === selected) ?? plans[0]
+  const selectedPlan = quotedPlan ?? plans[0]
   const unitLabel = isGemini ? '席位' : '槽位'
   const summaryFields: Array<[string, string]> = isGemini
     ? accessPass && commerce
@@ -678,10 +721,10 @@ export function PreviewCanvas({
               ) : (
                 <fieldset
                   data-sku='access_pass'
-                  data-active={selected === 'access_pass' || undefined}
+                  data-active={effectiveSku === 'access_pass' || undefined}
                   onClick={() => onPick('access_pass')}
                   className={`cursor-pointer space-y-4 rounded-xl border-2 px-4 py-4 transition-colors sm:px-5 sm:py-5 ${
-                    selected === 'access_pass'
+                    effectiveSku === 'access_pass'
                       ? 'border-primary bg-primary/[0.08] ring-2 ring-primary/20'
                       : 'border-primary/45 bg-primary/[0.03] hover:border-primary/75'
                   }`}
@@ -696,7 +739,7 @@ export function PreviewCanvas({
                         type='radio'
                         name='preview-plan'
                         aria-label='选择一次性永久授权'
-                        checked={selected === 'access_pass'}
+                        checked={effectiveSku === 'access_pass'}
                         onChange={() => onPick('access_pass')}
                         onClick={(event) => event.stopPropagation()}
                         className='mt-1 size-4 shrink-0 accent-primary'
@@ -825,13 +868,13 @@ export function PreviewCanvas({
                     </span>
                     <span
                       className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold tabular-nums ${
-                        selected === 'access_pass'
+                        effectiveSku === 'access_pass'
                           ? 'bg-primary text-primary-foreground'
                           : 'border border-primary/35 bg-background text-primary'
                       }`}
                     >
                       <KeyRound className='size-3.5' aria-hidden />
-                      {selected === 'access_pass'
+                      {effectiveSku === 'access_pass'
                         ? `已选：单独开通一次性授权（${yuan(accessPass.amount_minor)}）`
                         : `选择仅开通一次性授权（${yuan(accessPass.amount_minor)}）`}
                     </span>
@@ -848,8 +891,8 @@ export function PreviewCanvas({
           {customEnabled ? (
             <fieldset
               data-sku='custom'
-              data-active={selected === 'custom' || undefined}
-              className={`space-y-3 rounded-xl border bg-card px-4 py-3.5 shadow-xs ${selected === 'custom' ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
+              data-active={effectiveSku === 'custom' || undefined}
+              className={`space-y-3 rounded-xl border bg-card px-4 py-3.5 shadow-xs ${effectiveSku === 'custom' ? 'border-primary bg-primary/5 ring-2 ring-primary/20' : ''}`}
             >
               <legend className='px-1 text-sm font-medium'>
                 {accessPass && isNewViewer
@@ -861,11 +904,13 @@ export function PreviewCanvas({
                   type='radio'
                   name='preview-plan'
                   aria-label={
-                    accessPass
+                    accessPass && isNewViewer
                       ? '选择一次性授权与月度扩展槽位'
-                      : '选择自定义套餐'
+                      : accessPass
+                        ? '选择月度扩展槽位'
+                        : '选择自定义套餐'
                   }
-                  checked={selected === 'custom'}
+                  checked={effectiveSku === 'custom'}
                   onChange={() => onPick('custom')}
                   className='mt-0.5 size-4 accent-primary'
                 />
@@ -919,24 +964,6 @@ export function PreviewCanvas({
                     <dd className='font-medium text-emerald-700 dark:text-emerald-300'>
                       老用户豁免（¥0）
                     </dd>
-                    {customEnabled ? (
-                      <>
-                        <dt className='text-muted-foreground'>
-                          月度扩展槽位（{minSlots} 槽 × {minMonths} 个月）
-                        </dt>
-                        <dd>{yuan(extensionEstimate)}</dd>
-                      </>
-                    ) : null}
-                    <dt className='text-muted-foreground'>优惠码</dt>
-                    <dd className='text-xs text-muted-foreground'>
-                      支持整单抵扣
-                    </dd>
-                    <dt className='border-t pt-2 font-semibold'>
-                      老用户仅买扩展应付（预览）
-                    </dt>
-                    <dd className='border-t pt-2 text-lg font-bold text-primary'>
-                      {customEnabled ? yuan(extensionEstimate) : '—'}
-                    </dd>
                   </>
                 ) : (
                   <>
@@ -947,52 +974,76 @@ export function PreviewCanvas({
                     <dd className='font-medium'>
                       {yuan(accessPass.amount_minor)}
                     </dd>
-                    {customEnabled && selected !== 'access_pass' ? (
+                  </>
+                )}
+                {extensionEstimate != null &&
+                Number.isSafeInteger(extensionEstimate) &&
+                extensionEstimate > 0 ? (
+                  <>
+                    <dt className='text-muted-foreground'>{extensionLabel}</dt>
+                    <dd>{yuan(extensionEstimate)}</dd>
+                    <dt className='text-muted-foreground'>优惠码</dt>
+                    <dd className='text-xs text-muted-foreground'>
+                      支持整单抵扣
+                    </dd>
+                    {isNewViewer && newTotalValid ? (
                       <>
-                        <dt className='text-muted-foreground'>
-                          月度扩展槽位（{minSlots} 槽 × {minMonths} 个月）
-                        </dt>
-                        <dd>{yuan(extensionEstimate)}</dd>
-                        <dt className='text-muted-foreground'>优惠码</dt>
-                        <dd className='text-xs text-muted-foreground'>
-                          支持整单抵扣
-                        </dd>
                         <dt className='border-t pt-2 font-semibold'>
                           新用户首次合并结账应付（预览）
                         </dt>
                         <dd className='border-t pt-2 text-lg font-bold text-primary'>
-                          {yuan(accessPass.amount_minor + extensionEstimate)}
+                          {yuan(newTotal)}
                         </dd>
-                        <dt className='text-xs text-muted-foreground'>
-                          老用户仅买扩展应付（预览）
+                      </>
+                    ) : null}
+                    {oldTotalValid ? (
+                      <>
+                        <dt
+                          className={
+                            isNewViewer
+                              ? 'text-xs text-muted-foreground'
+                              : 'border-t pt-2 font-semibold'
+                          }
+                        >
+                          老用户仅买
+                          {effectiveSku === 'custom' ? '扩展' : '套餐'}
+                          应付（预览）
                         </dt>
-                        <dd className='text-xs font-medium text-muted-foreground'>
+                        <dd
+                          className={
+                            isNewViewer
+                              ? 'text-xs font-medium text-muted-foreground'
+                              : 'border-t pt-2 text-lg font-bold text-primary'
+                          }
+                        >
                           {yuan(extensionEstimate)}
                         </dd>
                       </>
-                    ) : (
-                      <>
-                        <dt className='text-muted-foreground'>优惠码</dt>
-                        <dd className='text-xs text-muted-foreground'>
-                          支持整单抵扣
-                        </dd>
-                        <dt className='border-t pt-2 font-semibold'>
-                          新用户首次开通应付（预览）
-                        </dt>
-                        <dd className='border-t pt-2 text-lg font-bold text-primary'>
-                          {yuan(accessPass.amount_minor)}
-                        </dd>
-                      </>
-                    )}
+                    ) : null}
                   </>
-                )}
+                ) : extensionEstimate === 0 && isNewViewer && newTotalValid ? (
+                  <>
+                    <dt className='text-muted-foreground'>优惠码</dt>
+                    <dd className='text-xs text-muted-foreground'>
+                      支持整单抵扣
+                    </dd>
+                    <dt className='border-t pt-2 font-semibold'>
+                      新用户首次开通应付（预览）
+                    </dt>
+                    <dd className='border-t pt-2 text-lg font-bold text-primary'>
+                      {yuan(accessPass.amount_minor)}
+                    </dd>
+                  </>
+                ) : null}
               </dl>
               <p className='text-xs leading-5 text-muted-foreground'>
-                {!isNewViewer
-                  ? '老用户豁免一次性永久授权费；历史订单继续按锁定原价续费，支持一键切机带走全部权益。'
-                  : customEnabled && selected !== 'access_pass'
-                    ? `赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费；后续续费仅按扩展槽位锁定原价（${yuan(extensionEstimate)}）计算，不再收取授权费，支持一键切机带走全部权益。`
-                    : `一次付费永久有效；赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(commerce.unit_amount_minor)}/槽/月）。`}
+                {extensionEstimate == null
+                  ? '请选择可购买且已定价的套餐或使用权。'
+                  : !currentTotalValid
+                    ? '未使用优惠码时金额超过订单上限，请调整配置或使用符合条件的优惠码。'
+                    : extensionEstimate > 0
+                      ? `${isNewViewer ? `赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费（老用户豁免授权费）` : '老用户豁免一次性永久授权费'}；${renewable ? `后续续费仅按${extensionKind}锁定原价（${yuan(extensionEstimate)}）计算，不再收取授权费` : '所选购买选项不支持续费'}，支持一键切机带走全部权益。`
+                      : `一次付费永久有效；赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费。${customEnabled ? `后续可按需单独购买月度扩展槽位（${yuan(commerce.unit_amount_minor)}/槽/月）。` : ''}`}
               </p>
             </div>
           ) : null}
@@ -1153,7 +1204,7 @@ export function PreviewCanvas({
                           aria-label='下载版本预览'
                           className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm text-foreground'
                         >
-                          v0.6.14（最新）
+                          v0.6.18（最新）
                         </div>
                       </div>
                       <div className='flex flex-wrap items-center gap-2'>

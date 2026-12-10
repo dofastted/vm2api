@@ -197,25 +197,20 @@ export function redactConnectionString(raw) {
   }
 }
 
-/**
- * Resolve optional Redis L2 cache configuration.
- * Returns null when Redis is disabled or not configured (graceful L1-only mode).
- */
-export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } = {}) {
-  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
-  const url = redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || ''
-  const host = redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || ''
-  if (!url && !host) return null
+function buildRedisConfig({ url, host, port, password, db, tls, keyPrefix, env = process.env }) {
+  const cleanUrl = String(url || '').trim()
+  const cleanHost = String(host || '').trim()
+  if (!cleanUrl && !cleanHost) return null
 
-  const keyPrefix = String(redisConfig?.keyPrefix || env.VM2API_REDIS_KEY_PREFIX || 'vm2api:').trim()
+  const resolvedPrefix = String(keyPrefix || env.VM2API_REDIS_KEY_PREFIX || 'vm2api:').trim()
   const connectTimeout = parseIntClamped(env.VM2API_REDIS_CONNECT_TIMEOUT_MS, 3_000, 500, 30_000)
   const commandTimeout = parseIntClamped(env.VM2API_REDIS_COMMAND_TIMEOUT_MS, 2_000, 200, 30_000)
   const maxRetriesPerRequest = parseIntClamped(env.VM2API_REDIS_MAX_RETRIES, 1, 0, 5)
 
-  if (url) {
+  if (cleanUrl) {
     return {
-      url,
-      keyPrefix,
+      url: cleanUrl,
+      keyPrefix: resolvedPrefix,
       connectTimeout,
       commandTimeout,
       maxRetriesPerRequest,
@@ -225,18 +220,157 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
   }
 
   return {
-    host,
-    port: parseIntClamped(redisConfig?.port ?? env.VM2API_REDIS_PORT ?? env.REDIS_PORT, DEFAULT_REDIS_PORT, 1, 65535),
-    password: String(redisConfig?.password ?? env.VM2API_REDIS_PASSWORD ?? env.REDIS_PASSWORD ?? '') || undefined,
-    db: parseIntClamped(redisConfig?.db ?? env.VM2API_REDIS_DB ?? env.REDIS_DB, 0, 0, 15),
-    tls: parseBool(redisConfig?.tls ?? env.REDIS_ENABLE_TLS, false) ? {} : undefined,
-    keyPrefix,
+    host: cleanHost,
+    port: parseIntClamped(port, DEFAULT_REDIS_PORT, 1, 65535),
+    password: String(password ?? '') || undefined,
+    db: parseIntClamped(db, 0, 0, 15),
+    tls: parseBool(tls, false) ? {} : undefined,
+    keyPrefix: resolvedPrefix,
     connectTimeout,
     commandTimeout,
     maxRetriesPerRequest,
     enableOfflineQueue: false,
     lazyConnect: true,
   }
+}
+
+function normalizeRedisEndpoint(cfg) {
+  if (!cfg || typeof cfg !== 'object') return null
+  const keyPrefix = String(cfg.keyPrefix || 'vm2api:').trim()
+  if (cfg.url) {
+    const raw = String(cfg.url).trim()
+    try {
+      const u = new URL(raw)
+      const rawDb = u.pathname.replace(/^\/+/, '')
+      return {
+        raw: null,
+        tls: u.protocol.toLowerCase() === 'rediss:' || Boolean(cfg.tls),
+        host: u.hostname.toLowerCase().replace(/^\[|\]$/g, ''),
+        port: u.port ? Number.parseInt(u.port, 10) : DEFAULT_REDIS_PORT,
+        username: decodeURIComponent(u.username || ''),
+        password: decodeURIComponent(u.password || ''),
+        db: rawDb === '' ? '0' : rawDb,
+        search: u.search || '',
+        keyPrefix,
+      }
+    } catch {
+      return { raw, keyPrefix }
+    }
+  }
+  if (!cfg.host) return null
+  return {
+    raw: null,
+    tls: Boolean(cfg.tls),
+    host: String(cfg.host)
+      .trim()
+      .toLowerCase()
+      .replace(/^\[|\]$/g, ''),
+    port: Number.isFinite(Number(cfg.port)) ? Number(cfg.port) : DEFAULT_REDIS_PORT,
+    username: String(cfg.username || ''),
+    password: String(cfg.password || ''),
+    db: String(Number.isFinite(Number(cfg.db)) ? Number(cfg.db) : 0),
+    search: '',
+    keyPrefix,
+  }
+}
+
+/**
+ * Return true when two resolved Redis config objects target the exact same endpoint,
+ * database index, credentials, TLS mode, and key prefix.
+ */
+export function isSameRedisConfig(a, b) {
+  const na = normalizeRedisEndpoint(a)
+  const nb = normalizeRedisEndpoint(b)
+  if (!na || !nb) return na === nb
+  if (na.raw !== null || nb.raw !== null) {
+    return na.raw === nb.raw && na.keyPrefix === nb.keyPrefix
+  }
+  return (
+    na.tls === nb.tls &&
+    na.host === nb.host &&
+    na.port === nb.port &&
+    na.username === nb.username &&
+    na.password === nb.password &&
+    na.db === nb.db &&
+    na.search === nb.search &&
+    na.keyPrefix === nb.keyPrefix
+  )
+}
+
+/**
+ * Resolve optional Redis L2 cache configuration (`redis-cache`, volatile-lru).
+ * Returns null when Redis is disabled or not configured (graceful L1-only mode).
+ */
+export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } = {}) {
+  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
+  return buildRedisConfig({
+    url: redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || '',
+    host: redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || '',
+    port: redisConfig?.port ?? env.VM2API_REDIS_PORT ?? env.REDIS_PORT,
+    password: redisConfig?.password ?? env.VM2API_REDIS_PASSWORD ?? env.REDIS_PASSWORD ?? '',
+    db: redisConfig?.db ?? env.VM2API_REDIS_DB ?? env.REDIS_DB,
+    tls: redisConfig?.tls ?? env.REDIS_ENABLE_TLS,
+    keyPrefix: redisConfig?.keyPrefix,
+    env,
+  })
+}
+
+function isLoopbackHost(host) {
+  const normalized = String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1'
+}
+
+function extractRedisHostFromRawUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return ''
+  try {
+    return new URL(clean).hostname || ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Resolve optional dedicated stateful Redis configuration (`redis-state`, noeviction + AOF).
+ * Returns null when unset, explicitly disabled (`VM2API_REDIS_STATE_DISABLED=1`),
+ * or when Compose injects a loopback `REDIS_STATE_HOST` fallback while primary `REDIS_URL` targets an external host.
+ */
+export function resolveRedisStateConfig({
+  redisStateUrl,
+  redisStateConfig,
+  redisUrl,
+  redisConfig,
+  env = process.env,
+} = {}) {
+  if (parseBool(env.VM2API_REDIS_DISABLED, false)) return null
+  if (parseBool(env.VM2API_REDIS_STATE_DISABLED, false)) return null
+
+  const explicitStateUrl =
+    redisStateUrl || redisStateConfig?.url || env.VM2API_REDIS_STATE_URL || env.REDIS_STATE_URL || ''
+  const explicitStateHost = redisStateConfig?.host || env.VM2API_REDIS_STATE_HOST || ''
+  const composeFallbackHost = !explicitStateUrl && !explicitStateHost ? env.REDIS_STATE_HOST || '' : ''
+  if (composeFallbackHost && isLoopbackHost(composeFallbackHost)) {
+    const primaryUrl = redisUrl || redisConfig?.url || env.VM2API_REDIS_URL || env.REDIS_URL || ''
+    const primaryHost =
+      extractRedisHostFromRawUrl(primaryUrl) || redisConfig?.host || env.VM2API_REDIS_HOST || env.REDIS_HOST || ''
+    if (primaryHost && !isLoopbackHost(primaryHost)) {
+      return null
+    }
+  }
+
+  return buildRedisConfig({
+    url: explicitStateUrl,
+    host: explicitStateHost || env.REDIS_STATE_HOST || '',
+    port: redisStateConfig?.port ?? env.VM2API_REDIS_STATE_PORT ?? env.REDIS_STATE_PORT,
+    password: redisStateConfig?.password ?? env.VM2API_REDIS_STATE_PASSWORD ?? env.REDIS_STATE_PASSWORD ?? '',
+    db: redisStateConfig?.db ?? env.VM2API_REDIS_STATE_DB ?? env.REDIS_STATE_DB,
+    tls: redisStateConfig?.tls ?? env.VM2API_REDIS_STATE_ENABLE_TLS ?? env.REDIS_STATE_ENABLE_TLS,
+    keyPrefix: redisStateConfig?.keyPrefix,
+    env,
+  })
 }
 
 export function resolveCacheConfig(env = process.env) {

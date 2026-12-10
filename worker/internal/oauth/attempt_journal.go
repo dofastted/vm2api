@@ -61,20 +61,43 @@ func writeAttemptJournal(store *credential.Store, refreshToken, attemptID string
 		return err
 	}
 	path := attemptJournalPath(store)
-	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err = file.Write(data); err == nil {
-		err = file.Sync() // must be on disk before the request can leave
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err = tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	if closeErr := file.Close(); err == nil {
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync() // must be on disk before the request can leave
+	}
+	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	if dirFile, dirErr := os.Open(dir); dirErr == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
+	committed = true
+	return nil
 }
 
 func clearAttemptJournal(store *credential.Store) error {

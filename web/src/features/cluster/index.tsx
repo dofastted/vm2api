@@ -19,6 +19,11 @@ import {
   localDetailRows,
   localDetailSummary,
 } from '@/features/cluster/connection-rows'
+import {
+  filterMachinesByCreator,
+  vpsCreatorKey,
+  vpsCreatorOptions,
+} from '@/features/cluster/creator-filter'
 import { JoinVpsDialog } from '@/features/cluster/join-dialog'
 import { MachineDetail } from '@/features/cluster/machine-detail'
 import { MachineTable } from '@/features/cluster/machine-table'
@@ -36,6 +41,7 @@ import {
 } from '@/features/cluster/queries'
 import { SshPanel, type SshPanelTab } from '@/features/cluster/ssh-panel'
 import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
+import { FilterCombobox } from '@/features/logs/filters/filter-combobox'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 
@@ -97,15 +103,13 @@ function checkedTime(iso: string | null | undefined): string | null {
 
 export function ClusterPage() {
   const qc = useQueryClient()
-  const dash = useQuery({
-    ...dashboardQueryOptions(5000),
-    refetchIntervalInBackground: false,
-  })
+  const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
-  const cluster = useQuery(clusterNodesQueryOptions(5000))
+  const canManage = me.data?.role === 'admin'
+  const creatorAccount = canManage ? me.data?.user : undefined
+  const cluster = useQuery(clusterNodesQueryOptions(5000, creatorAccount))
   const localLink = useQuery(clusterLocalQueryOptions())
   const pools = useQuery(vmPoolsQueryOptions())
-  const canManage = me.data?.role === 'admin'
   const apiNodes = useMemo(() => cluster.data || [], [cluster.data])
   const dashVms = useMemo(() => (dash.data?.vms || []) as Vm[], [dash.data])
   const dashReady = !!dash.data && !dash.data.error && !dash.error
@@ -125,6 +129,20 @@ export function ClusterPage() {
     [apiNodes, dash.data?.host, dashReady, dashVms, hostName, localLink.data]
   )
   const summary = clusterSummary(machines)
+  const [creatorFilter, setCreatorFilter] = useState<{
+    account: string
+    key: string
+  }>()
+  const creatorKey =
+    creatorFilter?.account === creatorAccount ? creatorFilter?.key : undefined
+  const visibleMachines = useMemo(
+    () => filterMachinesByCreator(machines, creatorKey),
+    [machines, creatorKey]
+  )
+  const creatorOptions = useMemo(
+    () => (creatorAccount ? vpsCreatorOptions(machines) : []),
+    [creatorAccount, machines]
+  )
   const poolOf = useMemo(() => {
     const map = new Map<string, string>()
     for (const p of pools.data?.pools || []) {
@@ -135,7 +153,7 @@ export function ClusterPage() {
 
   const [selected, setSelected] = useState(readSelected)
   const current: ClusterMachine | undefined =
-    machines.find((m) => m.id === selected) || machines[0]
+    visibleMachines.find((m) => m.id === selected) || visibleMachines[0]
   const select = (id: string) => {
     setSelected(id)
     try {
@@ -286,37 +304,67 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
           </div>
 
           <Card className='gap-0 overflow-hidden py-0 shadow-none'>
-            <div className='flex min-h-11 items-center gap-2 border-b px-4 py-2'>
+            <div className='flex min-h-11 flex-wrap items-center gap-2 border-b px-4 py-2'>
               <h3 className='text-[13px] font-semibold'>机器</h3>
               <span className='text-[11px] text-muted-foreground'>
                 每 30 秒体检一次 · 点一行看这台的槽
               </span>
+              {creatorAccount ? (
+                <div className='w-full sm:ml-auto sm:w-48'>
+                  <FilterCombobox
+                    ariaLabel='按添加人筛选'
+                    allLabel='全部添加人'
+                    searchPlaceholder='搜索添加人…'
+                    emptyLabel='没有匹配的添加人'
+                    loading={cluster.isPending}
+                    options={creatorOptions}
+                    value={creatorKey}
+                    onChange={(key) =>
+                      setCreatorFilter(
+                        key ? { account: creatorAccount, key } : undefined
+                      )
+                    }
+                  />
+                </div>
+              ) : null}
             </div>
-            <MachineTable
-              machines={machines}
-              selectedId={current?.id || 'local'}
-              onSelect={select}
-            />
+            {current ? (
+              <MachineTable
+                machines={visibleMachines}
+                selectedId={current.id}
+                onSelect={select}
+                showCreator={!!creatorAccount}
+              />
+            ) : (
+              <div
+                role='status'
+                className='px-4 py-6 text-sm text-muted-foreground'
+              >
+                没有匹配的 VPS
+              </div>
+            )}
           </Card>
 
-          <Card className='gap-0 overflow-hidden py-0 shadow-none'>
-            <MachineDetail
-              machines={machines}
-              selectedId={current?.id || 'local'}
-              onSelect={select}
-              poolNameOf={(id) => poolOf.get(id) || null}
-              canManage={canManage}
-              localDetails={localDetails}
-              localRefresh={{
-                pending: refreshLocal.isPending,
-                run: () => refreshLocal.mutate(),
-              }}
-              onOpenNode={(id, tab) => setPanel({ id, tab })}
-              onRemove={setDropTarget}
-              onCreate={setCreateOn}
-              onMigrate={setMoveVm}
-            />
-          </Card>
+          {current ? (
+            <Card className='gap-0 overflow-hidden py-0 shadow-none'>
+              <MachineDetail
+                machines={visibleMachines}
+                selectedId={current.id}
+                onSelect={select}
+                poolNameOf={(id) => poolOf.get(id) || null}
+                canManage={canManage}
+                localDetails={localDetails}
+                localRefresh={{
+                  pending: refreshLocal.isPending,
+                  run: () => refreshLocal.mutate(),
+                }}
+                onOpenNode={(id, tab) => setPanel({ id, tab })}
+                onRemove={setDropTarget}
+                onCreate={setCreateOn}
+                onMigrate={setMoveVm}
+              />
+            </Card>
+          ) : null}
         </div>
       </QueryGate>
 
@@ -326,6 +374,9 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
         nodes={apiNodes}
         onJoined={(node) => {
           qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
+          if (creatorKey && creatorKey !== vpsCreatorKey(node)) {
+            setCreatorFilter(undefined)
+          }
           select(node.id)
           setPanel({ id: node.id, tab: 'link' })
         }}

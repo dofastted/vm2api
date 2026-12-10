@@ -2,7 +2,7 @@ use crate::config::{
     DEFAULT_REDIS_COMMAND_TIMEOUT_MS, DEFAULT_REDIS_CONNECT_TIMEOUT_MS, DEFAULT_REDIS_KEY_PREFIX,
 };
 use crate::crypto::sha1_hex;
-use crate::db::{PgPoolOptions, StoreDatabase, configure_pg_client_config};
+use crate::db::{PgMakeTlsConnect, PgPoolOptions, StoreDatabase, parse_pg_connection};
 use crate::error::StoreError;
 use crate::traits::CacheInvalidator;
 use dashmap::DashMap;
@@ -150,12 +150,223 @@ struct RemoteInvalidationPayload {
     epochs: BTreeMap<String, u64>,
 }
 
+fn redis_urls_equivalent(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    let (Ok(ia), Ok(ib)) = (ta.into_connection_info(), tb.into_connection_info()) else {
+        return false;
+    };
+    let addr_eq = match (&ia.addr, &ib.addr) {
+        (redis::ConnectionAddr::Tcp(ha, pa), redis::ConnectionAddr::Tcp(hb, pb)) => {
+            ha.eq_ignore_ascii_case(hb) && pa == pb
+        }
+        (redis::ConnectionAddr::Unix(pa), redis::ConnectionAddr::Unix(pb)) => pa == pb,
+        (
+            redis::ConnectionAddr::TcpTls {
+                host: ha,
+                port: pa,
+                insecure: ina,
+                ..
+            },
+            redis::ConnectionAddr::TcpTls {
+                host: hb,
+                port: pb,
+                insecure: inb,
+                ..
+            },
+        ) => ha.eq_ignore_ascii_case(hb) && pa == pb && ina == inb,
+        _ => false,
+    };
+    addr_eq
+        && ia.redis.db == ib.redis.db
+        && ia.redis.username == ib.redis.username
+        && ia.redis.password == ib.redis.password
+}
+
+fn distinct_state_url(cache_url: Option<&str>, state_url: Option<&str>) -> Option<String> {
+    let state = state_url.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(cache) = cache_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if redis_urls_equivalent(cache, state) {
+            return None;
+        }
+    }
+    Some(state.to_string())
+}
+
+struct RedisSlot {
+    label: &'static str,
+    url: RwLock<Option<String>>,
+    conn: RwLock<Option<ConnectionManager>>,
+    circuit_open_flag: AtomicBool,
+    circuit: Mutex<RedisCircuitState>,
+    errors: AtomicU64,
+}
+
+impl RedisSlot {
+    fn new(
+        label: &'static str,
+        url: Option<String>,
+        failure_threshold: u32,
+        cooldowns_ms: &[u64],
+    ) -> Self {
+        Self {
+            label,
+            url: RwLock::new(url),
+            conn: RwLock::new(None),
+            circuit_open_flag: AtomicBool::new(false),
+            circuit: Mutex::new(RedisCircuitState::new(failure_threshold, cooldowns_ms)),
+            errors: AtomicU64::new(0),
+        }
+    }
+
+    fn configured_url(&self) -> Option<String> {
+        self.url.read().clone()
+    }
+
+    fn is_configured(&self) -> bool {
+        self.url.read().is_some()
+    }
+
+    fn is_raw_connected(&self) -> bool {
+        self.conn.read().is_some()
+    }
+
+    fn is_circuit_open(&self) -> bool {
+        if !self.circuit_open_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut cb = self.circuit.lock();
+        let open = cb.is_open_now(Instant::now());
+        if !open {
+            self.circuit_open_flag.store(false, Ordering::Release);
+        }
+        open
+    }
+
+    fn remaining_cooldown(&self) -> Option<Duration> {
+        let cb = self.circuit.lock();
+        cb.remaining_cooldown(Instant::now())
+    }
+
+    fn connection(&self) -> Option<ConnectionManager> {
+        if self.is_circuit_open() {
+            return None;
+        }
+        self.conn.read().clone()
+    }
+
+    fn raw_connection(&self) -> Option<ConnectionManager> {
+        self.conn.read().clone()
+    }
+
+    fn has_connection(&self) -> bool {
+        !self.is_circuit_open() && self.conn.read().is_some()
+    }
+
+    fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn record_success(&self) -> bool {
+        let recovered = {
+            let mut cb = self.circuit.lock();
+            if cb.consecutive_failures == 0 && cb.open_until.is_none() && !cb.had_disconnect {
+                return false;
+            }
+            cb.record_success()
+        };
+        self.circuit_open_flag.store(false, Ordering::Release);
+        recovered
+    }
+
+    fn record_error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        let tripped = {
+            let mut cb = self.circuit.lock();
+            cb.record_failure(Instant::now())
+        };
+        if let Some(cooldown) = tripped {
+            self.circuit_open_flag.store(true, Ordering::Release);
+            tracing::warn!(
+                redis_role = self.label,
+                cooldown_ms = cooldown.as_millis() as u64,
+                "gateway-store redis circuit breaker opened; failing open to L1 + DB"
+            );
+        }
+    }
+
+    async fn connect(
+        &self,
+        redis_url: &str,
+        connect_timeout: Duration,
+        command_timeout: Duration,
+    ) -> Result<bool, StoreError> {
+        let trimmed = redis_url.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(StoreError::Config("empty redis_url".to_string()));
+        }
+        *self.url.write() = Some(trimmed.clone());
+
+        let client =
+            redis::Client::open(trimmed.as_str()).map_err(|e| StoreError::Redis(e.to_string()))?;
+        let cm_cfg = ConnectionManagerConfig::new()
+            .set_connection_timeout(connect_timeout)
+            .set_response_timeout(command_timeout)
+            .set_number_of_retries(1);
+
+        let mgr_res = tokio::time::timeout(
+            connect_timeout,
+            ConnectionManager::new_with_config(client, cm_cfg),
+        )
+        .await;
+
+        match mgr_res {
+            Ok(Ok(mgr)) => {
+                *self.conn.write() = Some(mgr);
+                let recovered = {
+                    let mut cb = self.circuit.lock();
+                    cb.record_success()
+                };
+                self.circuit_open_flag.store(false, Ordering::Release);
+                Ok(recovered)
+            }
+            Ok(Err(e)) => {
+                {
+                    let mut cb = self.circuit.lock();
+                    cb.had_disconnect = true;
+                }
+                self.record_error();
+                Err(StoreError::Redis(e.to_string()))
+            }
+            Err(_) => {
+                {
+                    let mut cb = self.circuit.lock();
+                    cb.had_disconnect = true;
+                }
+                self.record_error();
+                Err(StoreError::Timeout(format!(
+                    "redis ({}) connect timed out after {}ms",
+                    self.label,
+                    connect_timeout.as_millis()
+                )))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GatewayCacheConfig {
     pub key_prefix: String,
     pub l1_max_items: usize,
     pub neg_max_items: usize,
     pub redis_url: Option<String>,
+    /// Optional dedicated stateful Redis (`redis-state`, `noeviction` + AOF) URL.
+    /// When `None`, empty, or equivalent to `redis_url`, stateful keys reuse the primary
+    /// `redis_url` connection with zero extra connections.
+    pub redis_state_url: Option<String>,
     pub command_timeout: Duration,
     pub connect_timeout: Duration,
     pub circuit_failure_threshold: u32,
@@ -169,6 +380,7 @@ impl Default for GatewayCacheConfig {
             l1_max_items: DEFAULT_L1_MAX_ITEMS,
             neg_max_items: DEFAULT_NEG_MAX_ITEMS,
             redis_url: None,
+            redis_state_url: None,
             command_timeout: Duration::from_millis(DEFAULT_REDIS_COMMAND_TIMEOUT_MS),
             connect_timeout: Duration::from_millis(DEFAULT_REDIS_CONNECT_TIMEOUT_MS),
             circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
@@ -178,7 +390,8 @@ impl Default for GatewayCacheConfig {
 }
 
 /// Multi-tier L1 (`DashMap`) + optional L2 Redis (`ConnectionManager`) cache runtime
-/// with O(1) prefix-epoch versioning, fail-open circuit breaker, and cross-instance
+/// with O(1) prefix-epoch versioning, optional dual-Redis (`redis-cache` vs `redis-state`)
+/// isolation with independent fail-open circuit breakers, and cross-instance
 /// PG `LISTEN`/`NOTIFY` + Redis Pub/Sub invalidation byte-compatible with Node's
 /// `MultiTierCacheClient`.
 pub struct GatewayCache {
@@ -188,16 +401,17 @@ pub struct GatewayCache {
     neg_max_items: usize,
     command_timeout: Duration,
     connect_timeout: Duration,
-    redis_url: RwLock<Option<String>>,
+    circuit_failure_threshold: u32,
+    circuit_cooldowns_ms: Vec<u64>,
     l1: DashMap<String, L1Entry>,
     neg_l1: DashMap<String, NegEntry>,
     epochs: DashMap<String, EpochEntry>,
-    redis: RwLock<Option<ConnectionManager>>,
-    circuit_open_flag: AtomicBool,
-    circuit: Mutex<RedisCircuitState>,
+    cache_slot: Arc<RedisSlot>,
+    /// `Some` only when a dedicated `redis_state_url` distinct from `redis_url` is configured.
+    /// `None` aliases `cache_slot` (zero extra connections in single-Redis mode).
+    state_slot: RwLock<Option<Arc<RedisSlot>>>,
     listeners: RwLock<Vec<InvalidationListener>>,
     invalidations: AtomicU64,
-    l2_errors: AtomicU64,
 }
 
 impl GatewayCache {
@@ -211,6 +425,22 @@ impl GatewayCache {
             .redis_url
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty());
+        let configured_state_url =
+            distinct_state_url(configured_url.as_deref(), config.redis_state_url.as_deref());
+        let cache_slot = Arc::new(RedisSlot::new(
+            "cache",
+            configured_url,
+            config.circuit_failure_threshold,
+            &config.circuit_cooldowns_ms,
+        ));
+        let state_slot = configured_state_url.map(|u| {
+            Arc::new(RedisSlot::new(
+                "state",
+                Some(u),
+                config.circuit_failure_threshold,
+                &config.circuit_cooldowns_ms,
+            ))
+        });
         Self {
             instance_id: generate_instance_id(),
             key_prefix,
@@ -218,89 +448,106 @@ impl GatewayCache {
             neg_max_items: config.neg_max_items.max(64),
             command_timeout: config.command_timeout.max(Duration::from_millis(50)),
             connect_timeout: config.connect_timeout.max(Duration::from_millis(100)),
-            redis_url: RwLock::new(configured_url),
+            circuit_failure_threshold: config.circuit_failure_threshold,
+            circuit_cooldowns_ms: config.circuit_cooldowns_ms,
             l1: DashMap::new(),
             neg_l1: DashMap::new(),
             epochs: DashMap::new(),
-            redis: RwLock::new(None),
-            circuit_open_flag: AtomicBool::new(false),
-            circuit: Mutex::new(RedisCircuitState::new(
-                config.circuit_failure_threshold,
-                &config.circuit_cooldowns_ms,
-            )),
+            cache_slot,
+            state_slot: RwLock::new(state_slot),
             listeners: RwLock::new(Vec::new()),
             invalidations: AtomicU64::new(0),
-            l2_errors: AtomicU64::new(0),
         }
     }
 
-    /// Build a cache instance and attempt a best-effort Redis connection if `redis_url` is configured.
+    /// Build a cache instance and attempt best-effort Redis connections if `redis_url`
+    /// and/or a distinct `redis_state_url` are configured.
     /// Redis is fail-open: connection errors trip the disconnect marker and L1 continues operating
     /// cleanly while the background reconnect supervisor brings Redis online once available.
     pub async fn connect(config: GatewayCacheConfig) -> Self {
-        let redis_url = config.redis_url.clone();
         let cache = Self::new(config);
-        if let Some(url) = redis_url.filter(|u| !u.trim().is_empty()) {
+        let cache_url = cache.configured_redis_url();
+        let sep_state_url = cache
+            .state_slot
+            .read()
+            .as_ref()
+            .and_then(|s| s.configured_url());
+        if let Some(url) = cache_url {
             if let Err(err) = cache.connect_redis(&url).await {
-                tracing::warn!(error = %err, "gateway-store redis unavailable, continuing in L1-only mode");
+                tracing::warn!(error = %err, "gateway-store redis (cache) unavailable, continuing in L1-only mode");
+            }
+        }
+        if let Some(state_url) = sep_state_url {
+            if let Err(err) = cache.connect_state_redis(&state_url).await {
+                tracing::warn!(error = %err, "gateway-store redis (state) unavailable, failing open to local buffers");
             }
         }
         cache
     }
 
     pub async fn connect_redis(&self, redis_url: &str) -> Result<(), StoreError> {
-        let trimmed = redis_url.trim().to_string();
+        let recovered = self
+            .cache_slot
+            .connect(redis_url, self.connect_timeout, self.command_timeout)
+            .await?;
+        // If a separate state slot had been configured with an equivalent URL, collapse to alias.
+        let should_collapse = self
+            .state_slot
+            .read()
+            .as_ref()
+            .and_then(|s| s.configured_url())
+            .is_some_and(|su| redis_urls_equivalent(&su, redis_url));
+        if should_collapse {
+            *self.state_slot.write() = None;
+        }
+        if recovered {
+            self.invalidate_all_after_reconnect("redis_reconnect");
+        }
+        Ok(())
+    }
+
+    /// Connect (or reconnect) the dedicated stateful Redis (`redis-state`).
+    /// When `redis_url` is equivalent to the primary cache Redis URL, aliases the primary
+    /// connection with zero extra sockets.
+    pub async fn connect_state_redis(&self, redis_url: &str) -> Result<(), StoreError> {
+        let trimmed = redis_url.trim();
         if trimmed.is_empty() {
-            return Err(StoreError::Config("empty redis_url".to_string()));
+            return Err(StoreError::Config("empty redis_state_url".to_string()));
         }
-        *self.redis_url.write() = Some(trimmed.clone());
-
-        let client =
-            redis::Client::open(trimmed.as_str()).map_err(|e| StoreError::Redis(e.to_string()))?;
-        let cm_cfg = ConnectionManagerConfig::new()
-            .set_connection_timeout(self.connect_timeout)
-            .set_response_timeout(self.command_timeout)
-            .set_number_of_retries(1);
-
-        let mgr_res = tokio::time::timeout(
-            self.connect_timeout,
-            ConnectionManager::new_with_config(client, cm_cfg),
-        )
-        .await;
-
-        match mgr_res {
-            Ok(Ok(mgr)) => {
-                *self.redis.write() = Some(mgr);
-                let recovered = {
-                    let mut cb = self.circuit.lock();
-                    cb.record_success()
-                };
-                self.circuit_open_flag.store(false, Ordering::Release);
-                if recovered {
-                    self.invalidate_all_after_reconnect("redis_reconnect");
-                }
-                Ok(())
+        if self
+            .cache_slot
+            .configured_url()
+            .is_some_and(|cu| redis_urls_equivalent(&cu, trimmed))
+        {
+            *self.state_slot.write() = None;
+            if !self.cache_slot.is_raw_connected() {
+                return self.connect_redis(trimmed).await;
             }
-            Ok(Err(e)) => {
-                {
-                    let mut cb = self.circuit.lock();
-                    cb.had_disconnect = true;
-                }
-                self.record_l2_error();
-                Err(StoreError::Redis(e.to_string()))
-            }
-            Err(_) => {
-                {
-                    let mut cb = self.circuit.lock();
-                    cb.had_disconnect = true;
-                }
-                self.record_l2_error();
-                Err(StoreError::Timeout(format!(
-                    "redis connect timed out after {}ms",
-                    self.connect_timeout.as_millis()
-                )))
-            }
+            return Ok(());
         }
+        let slot = {
+            let mut guard = self.state_slot.write();
+            match guard.as_ref() {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let created = Arc::new(RedisSlot::new(
+                        "state",
+                        Some(trimmed.to_string()),
+                        self.circuit_failure_threshold,
+                        &self.circuit_cooldowns_ms,
+                    ));
+                    *guard = Some(Arc::clone(&created));
+                    created
+                }
+            }
+        };
+        let recovered = slot
+            .connect(trimmed, self.connect_timeout, self.command_timeout)
+            .await?;
+        if recovered {
+            tracing::info!("gateway-store redis (state) recovered");
+        }
+        Ok(())
     }
 
     pub fn instance_id(&self) -> &str {
@@ -323,53 +570,121 @@ impl GatewayCache {
         self.connect_timeout
     }
 
+    fn separate_state_slot(&self) -> Option<Arc<RedisSlot>> {
+        self.state_slot.read().clone()
+    }
+
+    /// Returns `true` when `redis_state_url` is configured to a distinct Redis instance/db
+    /// separate from the primary cache `redis_url`.
+    pub fn has_separate_state_redis(&self) -> bool {
+        self.state_slot.read().is_some()
+    }
+
     pub fn configured_redis_url(&self) -> Option<String> {
-        self.redis_url.read().clone()
+        self.cache_slot.configured_url()
+    }
+
+    pub fn configured_state_redis_url(&self) -> Option<String> {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.configured_url()
+        } else {
+            self.cache_slot.configured_url()
+        }
     }
 
     pub fn is_redis_configured(&self) -> bool {
-        self.redis_url.read().is_some()
+        self.cache_slot.is_configured()
+    }
+
+    pub fn is_state_redis_configured(&self) -> bool {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.is_configured()
+        } else {
+            self.cache_slot.is_configured()
+        }
     }
 
     pub fn is_redis_raw_connected(&self) -> bool {
-        self.redis.read().is_some()
+        self.cache_slot.is_raw_connected()
     }
 
-    /// Returns `true` while the Redis fail-open circuit breaker is open.
+    pub fn is_state_redis_raw_connected(&self) -> bool {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.is_raw_connected()
+        } else {
+            self.cache_slot.is_raw_connected()
+        }
+    }
+
+    /// Returns `true` while the primary cache Redis fail-open circuit breaker is open.
     /// Fast path is a single atomic load (~1ns) when healthy.
     pub fn is_redis_circuit_open(&self) -> bool {
-        if !self.circuit_open_flag.load(Ordering::Acquire) {
-            return false;
+        self.cache_slot.is_circuit_open()
+    }
+
+    /// Returns `true` while the stateful Redis fail-open circuit breaker is open.
+    /// Aliases `is_redis_circuit_open()` when running in single-Redis mode.
+    pub fn is_state_redis_circuit_open(&self) -> bool {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.is_circuit_open()
+        } else {
+            self.cache_slot.is_circuit_open()
         }
-        let mut cb = self.circuit.lock();
-        let open = cb.is_open_now(Instant::now());
-        if !open {
-            self.circuit_open_flag.store(false, Ordering::Release);
-        }
-        open
     }
 
     pub fn circuit_remaining_cooldown(&self) -> Option<Duration> {
-        let cb = self.circuit.lock();
-        cb.remaining_cooldown(Instant::now())
+        self.cache_slot.remaining_cooldown()
     }
 
-    /// Return a Redis `ConnectionManager` for hot-path operations, or `None` immediately (0µs)
-    /// when Redis is unconfigured or the fail-open circuit breaker is currently open.
-    pub fn redis_connection(&self) -> Option<ConnectionManager> {
-        if self.is_redis_circuit_open() {
-            return None;
+    pub fn state_circuit_remaining_cooldown(&self) -> Option<Duration> {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.remaining_cooldown()
+        } else {
+            self.cache_slot.remaining_cooldown()
         }
-        self.redis.read().clone()
     }
 
-    /// Return the underlying `ConnectionManager` bypassing circuit-open gating (for health probes).
+    /// Return the primary cache Redis `ConnectionManager` for hot-path operations, or `None`
+    /// immediately (0µs) when Redis is unconfigured or the fail-open circuit breaker is open.
+    pub fn redis_connection(&self) -> Option<ConnectionManager> {
+        self.cache_slot.connection()
+    }
+
+    /// Return the stateful Redis (`redis-state`) `ConnectionManager` for durable/stateful keys
+    /// (`billing:keyusage:*`, `conc:*`, `live:sess:conc:*`). Automatically aliases the primary
+    /// `redis_connection()` in single-Redis mode (zero extra connections).
+    pub fn state_redis_connection(&self) -> Option<ConnectionManager> {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.connection()
+        } else {
+            self.cache_slot.connection()
+        }
+    }
+
+    /// Return the underlying cache `ConnectionManager` bypassing circuit-open gating (for health probes).
     pub fn raw_redis_connection(&self) -> Option<ConnectionManager> {
-        self.redis.read().clone()
+        self.cache_slot.raw_connection()
+    }
+
+    /// Return the underlying state `ConnectionManager` bypassing circuit-open gating (for health probes).
+    pub fn raw_state_redis_connection(&self) -> Option<ConnectionManager> {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.raw_connection()
+        } else {
+            self.cache_slot.raw_connection()
+        }
     }
 
     pub fn has_redis(&self) -> bool {
-        !self.is_redis_circuit_open() && self.redis.read().is_some()
+        self.cache_slot.has_connection()
+    }
+
+    pub fn has_state_redis(&self) -> bool {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.has_connection()
+        } else {
+            self.cache_slot.has_connection()
+        }
     }
 
     pub fn redis_key(&self, key: &str) -> String {
@@ -400,40 +715,47 @@ impl GatewayCache {
     }
 
     pub fn l2_error_count(&self) -> u64 {
-        self.l2_errors.load(Ordering::Relaxed)
+        self.cache_slot.error_count()
+    }
+
+    pub fn state_l2_error_count(&self) -> u64 {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.error_count()
+        } else {
+            self.cache_slot.error_count()
+        }
     }
 
     pub fn record_l2_success(&self) {
-        let recovered = {
-            let mut cb = self.circuit.lock();
-            if cb.consecutive_failures == 0 && cb.open_until.is_none() && !cb.had_disconnect {
-                return;
-            }
-            cb.record_success()
-        };
-        self.circuit_open_flag.store(false, Ordering::Release);
-        if recovered {
-            tracing::info!("gateway-store redis recovered, closing circuit breaker");
+        if self.cache_slot.record_success() {
+            tracing::info!("gateway-store redis (cache) recovered, closing circuit breaker");
             self.invalidate_all_after_reconnect("redis_recovered");
         }
     }
 
     pub fn record_l2_error(&self) {
-        self.l2_errors.fetch_add(1, Ordering::Relaxed);
-        let tripped = {
-            let mut cb = self.circuit.lock();
-            cb.record_failure(Instant::now())
-        };
-        if let Some(cooldown) = tripped {
-            self.circuit_open_flag.store(true, Ordering::Release);
-            tracing::warn!(
-                cooldown_ms = cooldown.as_millis() as u64,
-                "gateway-store redis circuit breaker opened; failing open to L1 + DB"
-            );
+        self.cache_slot.record_error();
+    }
+
+    pub fn record_state_l2_success(&self) {
+        if let Some(slot) = self.separate_state_slot() {
+            if slot.record_success() {
+                tracing::info!("gateway-store redis (state) recovered, closing circuit breaker");
+            }
+        } else {
+            self.record_l2_success();
         }
     }
 
-    /// Execute any Redis async command under `self.command_timeout` with automatic
+    pub fn record_state_l2_error(&self) {
+        if let Some(slot) = self.separate_state_slot() {
+            slot.record_error();
+        } else {
+            self.record_l2_error();
+        }
+    }
+
+    /// Execute any cache Redis async command under `self.command_timeout` with automatic
     /// circuit-breaker accounting. Returns `None` on timeout or Redis error (fail-open).
     pub async fn redis_op<T, Fut>(&self, fut: Fut) -> Option<T>
     where
@@ -446,6 +768,24 @@ impl GatewayCache {
             }
             Ok(Err(_)) | Err(_) => {
                 self.record_l2_error();
+                None
+            }
+        }
+    }
+
+    /// Execute any stateful Redis (`redis-state`) async command under `self.command_timeout`
+    /// with independent circuit-breaker accounting (or primary cache circuit when aliased).
+    pub async fn state_redis_op<T, Fut>(&self, fut: Fut) -> Option<T>
+    where
+        Fut: Future<Output = Result<T, redis::RedisError>>,
+    {
+        match tokio::time::timeout(self.command_timeout, fut).await {
+            Ok(Ok(val)) => {
+                self.record_state_l2_success();
+                Some(val)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.record_state_l2_error();
                 None
             }
         }
@@ -1115,17 +1455,23 @@ pub fn spawn_pg_notify_listener(
                 application_name: "vm2api-gateway-listen".to_string(),
                 ..PgPoolOptions::default()
             };
-            let pg_cfg = match configure_pg_client_config(&database_url, &opts) {
-                Ok(c) => c,
+            let parsed_pg = match parse_pg_connection(&database_url, &opts) {
+                Ok(p) => p,
                 Err(err) => {
                     tracing::warn!(error = %err, "pg notify listener invalid database_url");
                     break;
                 }
             };
+            let tls = match PgMakeTlsConnect::from_parsed(&parsed_pg) {
+                Ok(t) => t,
+                Err(err) => {
+                    tracing::warn!(error = %err, "pg notify listener invalid TLS config");
+                    break;
+                }
+            };
 
             let connect_res =
-                tokio::time::timeout(opts.connect_timeout, pg_cfg.connect(tokio_postgres::NoTls))
-                    .await;
+                tokio::time::timeout(opts.connect_timeout, parsed_pg.pg_config.connect(tls)).await;
 
             let (client, mut connection) = match connect_res {
                 Ok(Ok(pair)) => pair,
@@ -1401,77 +1747,118 @@ pub fn spawn_redis_invalidation_subscriber(
     })
 }
 
-/// Spawn a background Redis reconnect & circuit-breaker recovery supervisor.
-///
-/// - If initial startup failed to connect to Redis, periodically reconnects with backoff (`500ms..=30s`).
-/// - If the fail-open circuit breaker tripped, waits for its cooldown, probes `PING` (or rebuilds
-///   `ConnectionManager`), closes the circuit on recovery, and invalidates local L1 caches.
-pub fn spawn_redis_reconnect_supervisor(
+async fn supervise_redis_role(
     cache: Arc<GatewayCache>,
+    is_state: bool,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut backoff_ms = 500u64;
-        loop {
+) {
+    let role = if is_state { "state" } else { "cache" };
+    let mut backoff_ms = 500u64;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let url_opt = if is_state {
+            if !cache.has_separate_state_redis() {
+                break;
+            }
+            cache.configured_state_redis_url()
+        } else {
+            cache.configured_redis_url()
+        };
+        let Some(url) = url_opt else {
+            break;
+        };
+
+        let healthy = if is_state {
+            cache.is_state_redis_raw_connected() && !cache.is_state_redis_circuit_open()
+        } else {
+            cache.is_redis_raw_connected() && !cache.is_redis_circuit_open()
+        };
+        if healthy {
+            backoff_ms = 500;
+            if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                break;
+            }
+            continue;
+        }
+
+        let cooldown = if is_state {
+            cache.state_circuit_remaining_cooldown()
+        } else {
+            cache.circuit_remaining_cooldown()
+        };
+        if let Some(wait) = cooldown {
+            if sleep_or_shutdown(wait + Duration::from_millis(50), &mut shutdown).await {
+                break;
+            }
             if *shutdown.borrow() {
                 break;
             }
+        }
 
-            let Some(url) = cache.configured_redis_url() else {
-                break;
-            };
-
-            if cache.is_redis_raw_connected() && !cache.is_redis_circuit_open() {
-                backoff_ms = 500;
-                if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
-                    break;
-                }
-                continue;
-            }
-
-            // Wait for any active circuit cooldown before probing.
-            if let Some(wait) = cache.circuit_remaining_cooldown() {
-                if sleep_or_shutdown(wait + Duration::from_millis(50), &mut shutdown).await {
-                    break;
-                }
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
-
-            // Probe existing connection first; rebuild if unavailable or probe fails.
-            let mut recovered = false;
-            if let Some(mut conn) = cache.raw_redis_connection() {
-                let ping: Result<Result<String, redis::RedisError>, _> = tokio::time::timeout(
-                    cache.command_timeout(),
-                    redis::cmd("PING").query_async(&mut conn),
-                )
-                .await;
-                if matches!(ping, Ok(Ok(_))) {
+        let mut recovered = false;
+        let raw_conn = if is_state {
+            cache.raw_state_redis_connection()
+        } else {
+            cache.raw_redis_connection()
+        };
+        if let Some(mut conn) = raw_conn {
+            let ping: Result<Result<String, redis::RedisError>, _> = tokio::time::timeout(
+                cache.command_timeout(),
+                redis::cmd("PING").query_async(&mut conn),
+            )
+            .await;
+            if matches!(ping, Ok(Ok(_))) {
+                if is_state {
+                    cache.record_state_l2_success();
+                } else {
                     cache.record_l2_success();
-                    recovered = true;
                 }
-            }
-
-            if !recovered {
-                match cache.connect_redis(&url).await {
-                    Ok(()) => {
-                        backoff_ms = 500;
-                        tracing::info!("gateway-store redis reconnected");
-                        continue;
-                    }
-                    Err(_) => {
-                        if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await
-                        {
-                            break;
-                        }
-                        backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
-                    }
-                }
-            } else {
-                backoff_ms = 500;
+                recovered = true;
             }
         }
+
+        if !recovered {
+            let conn_res = if is_state {
+                cache.connect_state_redis(&url).await
+            } else {
+                cache.connect_redis(&url).await
+            };
+            match conn_res {
+                Ok(()) => {
+                    backoff_ms = 500;
+                    tracing::info!(redis_role = role, "gateway-store redis reconnected");
+                    continue;
+                }
+                Err(_) => {
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                }
+            }
+        } else {
+            backoff_ms = 500;
+        }
+    }
+}
+
+/// Spawn a background Redis reconnect & circuit-breaker recovery supervisor covering both
+/// the primary cache Redis and (when configured separately) the stateful `redis-state` instance.
+///
+/// - If initial startup failed to connect to Redis, periodically reconnects with backoff (`500ms..=30s`).
+/// - If the fail-open circuit breaker tripped, waits for its cooldown, probes `PING` (or rebuilds
+///   `ConnectionManager`), closes the circuit on recovery, and invalidates local L1 caches (for cache Redis).
+pub fn spawn_redis_reconnect_supervisor(
+    cache: Arc<GatewayCache>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let cache_fut = supervise_redis_role(Arc::clone(&cache), false, shutdown.clone());
+        let state_fut = supervise_redis_role(cache, true, shutdown);
+        tokio::join!(cache_fut, state_fut);
     })
 }
 
@@ -1557,5 +1944,123 @@ mod tests {
 
         cache.record_l2_success();
         assert!(!cache.is_redis_circuit_open());
+    }
+
+    #[test]
+    fn dual_redis_aliases_when_state_unset_or_equivalent_and_isolates_circuits_when_distinct() {
+        // 1. Unset / empty / equivalent state URL -> zero separate slot, shared circuit breaker.
+        let unset = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://127.0.0.1:6379/0".to_string()),
+            redis_state_url: None,
+            circuit_failure_threshold: 2,
+            ..GatewayCacheConfig::default()
+        });
+        assert!(!unset.has_separate_state_redis());
+        assert_eq!(
+            unset.configured_state_redis_url().as_deref(),
+            Some("redis://127.0.0.1:6379/0")
+        );
+        unset.record_l2_error();
+        unset.record_l2_error();
+        assert!(unset.is_redis_circuit_open());
+        assert!(unset.is_state_redis_circuit_open());
+
+        let equiv = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://127.0.0.1:6379".to_string()),
+            redis_state_url: Some("redis://127.0.0.1:6379/0".to_string()),
+            ..GatewayCacheConfig::default()
+        });
+        assert!(!equiv.has_separate_state_redis());
+
+        let empty_state = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://127.0.0.1:6379".to_string()),
+            redis_state_url: Some("   ".to_string()),
+            ..GatewayCacheConfig::default()
+        });
+        assert!(!empty_state.has_separate_state_redis());
+
+        // 2. Distinct port or DB index -> separate state slot with independent circuit breaker.
+        let split_db = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://127.0.0.1:6379/0".to_string()),
+            redis_state_url: Some("redis://127.0.0.1:6379/1".to_string()),
+            ..GatewayCacheConfig::default()
+        });
+        assert!(split_db.has_separate_state_redis());
+
+        let split = GatewayCache::new(GatewayCacheConfig {
+            redis_url: Some("redis://127.0.0.1:6379/0".to_string()),
+            redis_state_url: Some("redis://127.0.0.1:6380/0".to_string()),
+            circuit_failure_threshold: 2,
+            circuit_cooldowns_ms: vec![1_000],
+            ..GatewayCacheConfig::default()
+        });
+        assert!(split.has_separate_state_redis());
+        split.record_l2_error();
+        split.record_l2_error();
+        assert!(split.is_redis_circuit_open());
+        assert!(
+            !split.is_state_redis_circuit_open(),
+            "cache circuit trip must not open dedicated state circuit"
+        );
+        assert_eq!(split.l2_error_count(), 2);
+        assert_eq!(split.state_l2_error_count(), 0);
+
+        split.record_l2_success();
+        split.record_state_l2_error();
+        split.record_state_l2_error();
+        assert!(!split.is_redis_circuit_open());
+        assert!(split.is_state_redis_circuit_open());
+        assert_eq!(split.state_l2_error_count(), 2);
+        split.record_state_l2_success();
+        assert!(!split.is_state_redis_circuit_open());
+
+        // 3. State-only URL without primary cache URL -> cache unconfigured, state configured.
+        let state_only = GatewayCache::new(GatewayCacheConfig {
+            redis_url: None,
+            redis_state_url: Some("redis://127.0.0.1:6380/0".to_string()),
+            ..GatewayCacheConfig::default()
+        });
+        assert!(!state_only.is_redis_configured());
+        assert!(state_only.is_state_redis_configured());
+        assert!(state_only.has_separate_state_redis());
+    }
+
+    #[tokio::test]
+    async fn rediss_url_equivalence_and_rustls_client_hello_handshake() {
+        assert!(redis_urls_equivalent(
+            "rediss://:s3cr3t@Redis.Example.COM:6380/0",
+            "rediss://:s3cr3t@redis.example.com:6380/0"
+        ));
+        assert!(!redis_urls_equivalent(
+            "rediss://:s3cr3t@redis.example.com:6380/0",
+            "rediss://:s3cr3t@redis.example.com:6380/0#insecure"
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut prefix = [0u8; 3];
+            sock.read_exact(&mut prefix).await.unwrap();
+            prefix
+        });
+
+        let client = redis::Client::open(format!("rediss://127.0.0.1:{port}/0"))
+            .expect("build rediss rustls client");
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get_multiplexed_async_connection(),
+        )
+        .await;
+        // Peer closes after reading ClientHello so connection must fail, NOT silently downgrade to plaintext
+        assert!(!matches!(conn_res, Ok(Ok(_))));
+        let prefix = server_task.await.unwrap();
+        // TLS record layer: ContentType=Handshake(0x16), LegacyVersion=TLS1.0+(0x03)
+        assert_eq!(prefix[0], 0x16, "rediss:// must initiate TLS ClientHello");
+        assert_eq!(
+            prefix[1], 0x03,
+            "rediss:// TLS record major version must be 0x03"
+        );
     }
 }

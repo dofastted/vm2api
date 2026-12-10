@@ -303,3 +303,111 @@ func TestDNSCacheQuerySeparatesEDNSAndCheckingDisabled(t *testing.T) {
 		t.Fatal("request-specific EDNS options must bypass the cache")
 	}
 }
+
+func TestDNSCacheCNAMENoDataUsesNegativeTTLWithoutStale(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var q dnsmessage.Message
+		if err := q.Unpack(body); err != nil {
+			t.Error(err)
+			return
+		}
+		reply := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: q.ID, Response: true, RecursionAvailable: true},
+			Questions: q.Questions,
+			Answers: []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  q.Questions[0].Name,
+					Type:  dnsmessage.TypeCNAME,
+					Class: dnsmessage.ClassINET,
+					TTL:   3600,
+				},
+				Body: &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("target.example.com.")},
+			}},
+		}
+		if q.Questions[0].Type == dnsmessage.TypeA {
+			reply.Answers = append(reply.Answers, dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("target.example.com."),
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   120,
+				},
+				Body: &dnsmessage.AResource{A: [4]byte{10, 0, 0, 9}},
+			})
+		} else {
+			// RFC 2308 §2.2.1 Type 1 CNAME-only NODATA (e.g. AAAA query on IPv4-only CNAME target).
+			reply.Authorities = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("example.com."),
+					Type:  dnsmessage.TypeSOA,
+					Class: dnsmessage.ClassINET,
+					TTL:   300,
+				},
+				Body: &dnsmessage.SOAResource{
+					NS: dnsmessage.MustNewName("ns.example.com."), MBox: dnsmessage.MustNewName("h.example.com."),
+					Serial: 1, Refresh: 1, Retry: 1, Expire: 1, MinTTL: 20,
+				},
+			}}
+		}
+		packed, _ := reply.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(packed)
+	}))
+	defer up.Close()
+
+	s := testCacheServer(up.URL, up.Client())
+
+	// 1. Positive CNAME + A answer keeps positive fresh TTL and 1h stale window.
+	aQuery := cacheQuery(t, 0x10, "alias.example.com.", dnsmessage.TypeA)
+	if _, err := s.ResolveDNS(context.Background(), aQuery); err != nil {
+		t.Fatal(err)
+	}
+	_, aKey, _ := dnsQueryKey(aQuery)
+	cache := &s.rt().def.cache
+	cache.mu.Lock()
+	aEntry := cache.entries[aKey]
+	if aEntry == nil || !aEntry.staleUntil.After(aEntry.expires) {
+		cache.mu.Unlock()
+		t.Fatalf("positive CNAME+A entry must retain stale window: %+v", aEntry)
+	}
+	cache.mu.Unlock()
+
+	// 2. CNAME-only AAAA NODATA must obey SOA negative TTL (<= 20s) and never serve stale.
+	aaaaQuery := cacheQuery(t, 0x20, "alias.example.com.", dnsmessage.TypeAAAA)
+	for range 2 {
+		if _, err := s.ResolveDNS(context.Background(), aaaaQuery); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (1 A + 1 cached AAAA NODATA)", got)
+	}
+	_, aaaaKey, _ := dnsQueryKey(aaaaQuery)
+	cache.mu.Lock()
+	aaaaEntry := cache.entries[aaaaKey]
+	if aaaaEntry == nil {
+		cache.mu.Unlock()
+		t.Fatal("expected CNAME NODATA entry to be cached under negative TTL")
+	}
+	if d := time.Until(aaaaEntry.expires); d > 20*time.Second {
+		cache.mu.Unlock()
+		t.Fatalf("CNAME NODATA lifetime = %v, want <= SOA MinTTL 20s", d)
+	}
+	if !aaaaEntry.staleUntil.Equal(aaaaEntry.expires) {
+		cache.mu.Unlock()
+		t.Fatalf("CNAME NODATA must not have a stale window: expires=%v staleUntil=%v", aaaaEntry.expires, aaaaEntry.staleUntil)
+	}
+	aaaaEntry.expires = time.Now().Add(-time.Second)
+	aaaaEntry.staleUntil = aaaaEntry.expires
+	cache.mu.Unlock()
+
+	if _, err := s.ResolveDNS(context.Background(), aaaaQuery); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("expired CNAME NODATA must re-query upstream immediately; calls = %d, want 3", got)
+	}
+}

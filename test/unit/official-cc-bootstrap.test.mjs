@@ -165,7 +165,7 @@ test('docker args always run packaged native Claude Code', () => {
   assert.equal(args.includes('CI=1'), false)
   const cmdStart = args.indexOf('kin-30') + 1
   assert.deepEqual(args.slice(cmdStart, cmdStart + 4), ['sh', '-c', 'ulimit -c 0 2>/dev/null; exec "$@"', '_'])
-  assert.equal(args[cmdStart + 4], '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude')
+  assert.equal(args[cmdStart + 4], '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude')
   assert.equal(args.includes('--append-system-prompt'), false)
   const usageArgs = buildOfficialCcDockerArgs({
     vmId: 'vm-30',
@@ -193,8 +193,8 @@ test('native bootstrap uses the same packaged CLI on local and cluster slots', (
     assert.equal(
       args[cmdStart + 4],
       vm.node_id
-        ? '/opt/kin-live/crag-v2/claude-code-2.1.321/claude'
-        : '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude',
+        ? '/opt/kin-live/crag-v2/claude-code-2.1.337/claude'
+        : '/home/kincli/.kin/crag-v2/claude-code-2.1.337/claude',
     )
     assert.equal(
       args.some((arg) => arg.startsWith('CLAUDE_CODE_VERSION=')),
@@ -444,6 +444,63 @@ test('schedule skips when auto init is disabled', () => {
   })
   assert.equal(r.scheduled, false)
   assert.equal(r.reason, 'disabled')
+})
+
+test('scheduleOfficialCcBootstrap calls onSettled with the real result, also when the bootstrap fails, and swallows its errors (#2801)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-settled-'))
+  try {
+    const vmId = 'vm-settled'
+    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+    // A setup-token slot cannot run the official init, so the real runOfficialCcBootstrap settles at once with ok:false.
+    fs.writeFileSync(
+      path.join(root, 'vms', `${vmId}.json`),
+      JSON.stringify({ id: vmId, claude: { mode: 'setup-token', has_access: true } }),
+    )
+    let timer
+    const settled = await Promise.race([
+      new Promise((resolve) => {
+        scheduleOfficialCcBootstrap({
+          vmId,
+          projectRoot: root,
+          force: true,
+          credentialMode: 'oauth',
+          config: { enabled: true },
+          onSettled: (res) => resolve({ res }),
+        })
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('onSettled was never called')), 3000)
+      }),
+    ]).finally(() => clearTimeout(timer))
+    assert.equal(settled.res.ok, false)
+    assert.match(settled.res.error, /requires full OAuth/)
+
+    // A throwing onSettled must not break the job or leave the vm marked as running.
+    let called = 0
+    scheduleOfficialCcBootstrap({
+      vmId,
+      projectRoot: root,
+      force: true,
+      credentialMode: 'oauth',
+      config: { enabled: true },
+      onSettled: () => {
+        called += 1
+        throw new Error('boom')
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(called, 1)
+    const again = scheduleOfficialCcBootstrap({
+      vmId,
+      projectRoot: root,
+      force: true,
+      credentialMode: 'oauth',
+      config: { enabled: true },
+    })
+    assert.equal(again.scheduled, true, 'the vm is released after a throwing onSettled')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 function writeCompletedOfficialHome(root, vmId, { accountUuid = 'acc-1', email = 'same@example.com' } = {}) {

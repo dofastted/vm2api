@@ -1698,3 +1698,36 @@ test('evaluateRawSseFastPathParity enforces all 10 raw-SSE blockers and capabili
     blockers: ['non_streaming_request'],
   })
 })
+
+test('SSE assembler accumulates citations_delta and preserves context_management and container', () => {
+  const state = createClaudeMessageAssembler()
+  const lines = [
+    'event: message_start',
+    'data: {"type":"message_start","message":{"id":"msg_cite","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"container":null,"usage":{"input_tokens":100,"output_tokens":1}}}',
+    '',
+    'event: content_block_start',
+    'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"","citations":[]}}',
+    '',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"page_location","cited_text":"Token-XYZ-991","document_title":"test.pdf"}}}',
+    '',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Cited answer."}}',
+    '',
+    'event: content_block_stop',
+    'data: {"type":"content_block_stop","index":0}',
+    '',
+    'event: message_delta',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"container":null},"usage":{"output_tokens":12},"context_management":{"applied_edits":[]}}',
+    '',
+    'event: message_stop',
+    'data: {"type":"message_stop"}',
+    '',
+  ]
+  for (const line of lines) applyClaudeSSELineToMessage(line, state)
+  assert.equal(state.message.content[0].text, 'Cited answer.')
+  assert.equal(state.message.content[0].citations.length, 1)
+  assert.equal(state.message.content[0].citations[0].cited_text, 'Token-XYZ-991')
+  assert.deepEqual(state.message.context_management, { applied_edits: [] })
+  assert.equal(state.message.container, null)
+})

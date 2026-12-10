@@ -26,6 +26,7 @@ const POOL_ACCESS_PREFIX = 'entity:pool:access:'
 const VM_PREFIX = 'entity:vm:'
 const VM_OWNER_PREFIX = 'entity:vm:owner:'
 const NAMES_PREFIX = 'entity:names:'
+export const OWNER_KEYS_PREFIX = 'entity:ownerkeys:'
 
 const DEFAULT_SHORT_TTL_MS = 30_000
 const DEFAULT_LONG_TTL_MS = 60_000
@@ -523,10 +524,19 @@ export class EntityCache {
     return result
   }
 
+  async invalidateOwnerKeys(ownerUserId = null) {
+    if (!this.cache) return
+    if (ownerUserId) {
+      await this.cache.invalidate({ keys: [`${OWNER_KEYS_PREFIX}${String(ownerUserId)}`] })
+    } else {
+      await this.cache.invalidate({ prefixes: [OWNER_KEYS_PREFIX] })
+    }
+  }
+
   async invalidateNames(table = null, ids = null) {
     if (!this.cache) return
     if (!table) {
-      await this.cache.invalidate({ prefixes: [NAMES_PREFIX] })
+      await this.cache.invalidate({ prefixes: [NAMES_PREFIX, OWNER_KEYS_PREFIX] })
       return
     }
     const cleanTable = String(table).trim().toLowerCase()
@@ -534,6 +544,8 @@ export class EntityCache {
     const list = uniqueCleanIds(ids)
     if (list.length) {
       await this.cache.invalidate({ keys: list.map((id) => `${tablePrefix}${id}`) })
+    } else if (cleanTable === 'api_keys') {
+      await this.cache.invalidate({ prefixes: [tablePrefix, OWNER_KEYS_PREFIX] })
     } else {
       await this.cache.invalidate({ prefixes: [tablePrefix] })
     }

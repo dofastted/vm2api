@@ -294,6 +294,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             retry_after_sec: Some(15),
             quota_headers: None,
             cooldown_scope: None,
+            exit_id: None,
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -308,6 +309,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("550e8400-e29b-41d4-a716-446655440000"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,
@@ -343,6 +345,30 @@ fn kernel_busy_failure_report_roundtrip() {
     assert_eq!(wire["error_class"], "kernel_busy");
     assert!(
         serde_json::from_str::<FailureReport>(r#"{"error_class":"future_error_class"}"#).is_err()
+    );
+    assert_eq!(report.exit_id, None);
+    assert!(
+        wire.get("exit_id").is_none(),
+        "None exit_id must be omitted on wire"
+    );
+
+    let with_exit: FailureReport = serde_json::from_str(
+        r#"{"http_status":403,"error_class":"transport","exit_id":"px-shared-1"}"#,
+    )
+    .unwrap();
+    assert_eq!(with_exit.exit_id.as_deref(), Some("px-shared-1"));
+    assert_eq!(
+        serde_json::to_value(&with_exit).unwrap()["exit_id"],
+        "px-shared-1"
+    );
+
+    let legacy_rel: ReleaseRequest = serde_json::from_str(r#"{"lease_id":"ls_legacy"}"#).unwrap();
+    assert_eq!(legacy_rel.exit_id, None);
+    assert!(
+        serde_json::to_value(&legacy_rel)
+            .unwrap()
+            .get("exit_id")
+            .is_none()
     );
 }
 
@@ -461,11 +487,13 @@ fn sticky_ssot_fields_backward_compat_and_defaults() {
 
     let dr: DrainResponse = serde_json::from_str(r#"{"ok":true,"remaining":0}"#).unwrap();
     assert!(dr.sticky_reset_watermarks.is_empty());
+    assert!(dr.daily_session_creations.is_empty());
 
     let boot: BootstrapRequest =
         serde_json::from_str(r#"{"controller_epoch":"ep","config_snapshot":{"config_version":1}}"#)
             .unwrap();
     assert!(boot.sticky_reset_watermarks.is_empty());
+    assert!(boot.daily_session_creations.is_empty());
 }
 
 #[test]
@@ -907,4 +935,43 @@ fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
     let resp_parsed: CacheInvalidateResponse = serde_json::from_str(&resp_raw).unwrap();
     assert!(resp_parsed.ok);
     assert_eq!(resp_parsed.invalidated, 2);
+}
+
+#[test]
+fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
+    let dto = DailySessionCreationDto {
+        platform: CompactString::const_new("anthropic"),
+        account_key: CompactString::const_new("acc-1"),
+        day_key: CompactString::const_new("2026-12-08"),
+        session_id: CompactString::const_new("sess-1"),
+        vm_id: CompactString::const_new("vm1"),
+        created_at_ms: 1_765_152_000_000,
+    };
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        daily_session_creations: vec![dto.clone()],
+        ..BootstrapRequest::default()
+    };
+    let raw = serde_json::to_string(&boot).unwrap();
+    let decoded: BootstrapRequest = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decoded.daily_session_creations, vec![dto.clone()]);
+
+    let dr = DrainResponse {
+        ok: true,
+        daily_session_creations: vec![dto.clone()],
+        ..DrainResponse::default()
+    };
+    let dr_raw = serde_json::to_string(&dr).unwrap();
+    let dr_decoded: DrainResponse = serde_json::from_str(&dr_raw).unwrap();
+    assert_eq!(dr_decoded.daily_session_creations, vec![dto]);
+
+    let cont = ContinuingNodesResponse {
+        ok: true,
+        session_id: CompactString::const_new("sess-1"),
+        continuing_node_keys: vec![CompactString::const_new("claude_vm:vm1")],
+    };
+    let cont_raw = serde_json::to_string(&cont).unwrap();
+    let cont_decoded: ContinuingNodesResponse = serde_json::from_str(&cont_raw).unwrap();
+    assert!(cont_decoded.ok);
+    assert_eq!(cont_decoded.continuing_node_keys, vec!["claude_vm:vm1"]);
 }

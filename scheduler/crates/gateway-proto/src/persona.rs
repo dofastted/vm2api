@@ -18,6 +18,7 @@ pub struct PersonaHideConfig {
     pub tools: u64,
     pub wipe_cache: bool,
     pub input_hide: u64,
+    pub min_input_tokens: u64,
     /// `"5m"` or `"1h"` (default `"1h"`).
     pub cache_ttl: String,
 }
@@ -175,17 +176,31 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
     } else {
         "input_tokens"
     };
+    let read_cache_sum = |m: &serde_json::Map<String, Value>| -> u64 {
+        value_u64(
+            m.get("cache_read_input_tokens")
+                .or_else(|| m.get("cache_read_tokens")),
+        )
+        .saturating_add(value_u64(
+            m.get("cache_creation_input_tokens")
+                .or_else(|| m.get("cache_creation_tokens")),
+        ))
+    };
+    let prev_cache = read_cache_sum(obj);
+    let prev_inp = obj
+        .get("input_tokens")
+        .or_else(|| obj.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let prev_out = obj
+        .get("output_tokens")
+        .or_else(|| obj.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    let prev_total = obj.get("total_tokens").and_then(Value::as_u64);
+
     if cfg.wipe_cache {
         wipe_official_cache(obj);
     }
-    let has_upstream_cache = value_u64(
-        obj.get("cache_read_input_tokens")
-            .or_else(|| obj.get("cache_read_tokens")),
-    ) > 0
-        || value_u64(
-            obj.get("cache_creation_input_tokens")
-                .or_else(|| obj.get("cache_creation_tokens")),
-        ) > 0;
+    let has_upstream_cache = read_cache_sum(obj) > 0;
     let mut total_input_hide = cfg.input_hide;
     if cfg.cache_hide > 0 && !cfg.wipe_cache {
         if has_upstream_cache {
@@ -194,27 +209,37 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
             } else {
                 cfg.cache_ttl.as_str()
             };
-            total_input_hide += deduct_cache_tokens(obj, cfg.cache_hide, ttl);
+            // Cached injected blocks were accounted in cache buckets; never overflow
+            // estimation overshoot remainder into caller's uncached `input_tokens`.
+            let _ = deduct_cache_tokens(obj, cfg.cache_hide, ttl);
         } else {
             total_input_hide += cfg.cache_hide;
         }
     }
+    let mut input_taken = 0u64;
     if total_input_hide > 0 {
         let cur = value_u64(obj.get(input_key));
-        let take = cur.min(total_input_hide);
+        let floor = if cfg.min_input_tokens > 0 {
+            cur.min(cfg.min_input_tokens)
+        } else {
+            0
+        };
+        let take = cur.saturating_sub(floor).min(total_input_hide);
         if take > 0 {
+            input_taken = take;
             obj.insert(input_key.to_owned(), Value::from(cur - take));
             if input_key == "input_tokens" && obj.get("prompt_tokens").is_some_and(|v| !v.is_null())
             {
                 let p = value_u64(obj.get("prompt_tokens"));
                 obj.insert(
                     "prompt_tokens".to_owned(),
-                    Value::from(p.saturating_sub(take)),
+                    Value::from(p.saturating_sub(take).max(floor)),
                 );
             }
         }
     }
-    if obj.get("total_tokens").is_some_and(|v| !v.is_null()) {
+    let cache_removed = prev_cache.saturating_sub(read_cache_sum(obj));
+    if let Some(prev_tot) = prev_total {
         let inp = obj
             .get("input_tokens")
             .or_else(|| obj.get("prompt_tokens"))
@@ -223,8 +248,23 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
             .get("output_tokens")
             .or_else(|| obj.get("completion_tokens"))
             .and_then(Value::as_u64);
-        if let (Some(i), Some(o)) = (inp, outp) {
-            obj.insert("total_tokens".to_owned(), Value::from(i + o));
+        if let (Some(i), Some(o), Some(pi), Some(po)) = (inp, outp, prev_inp, prev_out) {
+            let extra = prev_tot.saturating_sub(pi.saturating_add(po));
+            let new_tot = if extra > 0 {
+                i.saturating_add(o)
+                    .saturating_add(extra.saturating_sub(cache_removed))
+            } else {
+                i.saturating_add(o)
+            };
+            obj.insert("total_tokens".to_owned(), Value::from(new_tot));
+        } else {
+            let removed = input_taken.saturating_add(cache_removed);
+            if removed > 0 {
+                obj.insert(
+                    "total_tokens".to_owned(),
+                    Value::from(prev_tot.saturating_sub(removed)),
+                );
+            }
         }
     }
     true
@@ -270,27 +310,151 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
+fn match_reminder_open_tag(s: &str) -> Option<(usize, Option<&str>)> {
+    const PREFIX: &str = "<system-reminder";
+    if s.len() <= PREFIX.len()
+        || !s.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let after = &s[PREFIX.len()..];
+    let ws_trimmed = after.trim_start_matches([' ', '\t', '\n', '\r']);
+    if let Some(rest) = ws_trimmed.strip_prefix('>') {
+        return Some((s.len() - rest.len(), None));
+    }
+    if ws_trimmed.len() == after.len() {
+        return None;
+    }
+    if ws_trimmed.len() < 4 || !ws_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+        return None;
+    }
+    let after_id = &ws_trimmed[4..];
+    let hex_len = after_id
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if !(4..=64).contains(&hex_len) {
+        return None;
+    }
+    let hex_id = &after_id[..hex_len];
+    let after_quote = after_id[hex_len..]
+        .strip_prefix('"')?
+        .trim_start_matches([' ', '\t', '\n', '\r']);
+    let rest = after_quote.strip_prefix('>')?;
+    Some((s.len() - rest.len(), Some(hex_id)))
+}
+
+fn match_reminder_close_tag(s: &str) -> Option<(usize, Option<&str>)> {
+    const PREFIX: &str = "</system-reminder";
+    if s.len() <= PREFIX.len()
+        || !s.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let after = &s[PREFIX.len()..];
+    let ws_trimmed = after.trim_start_matches([' ', '\t', '\n', '\r']);
+    if let Some(rest) = ws_trimmed.strip_prefix('>') {
+        return Some((s.len() - rest.len(), None));
+    }
+    if ws_trimmed.len() == after.len() {
+        return None;
+    }
+    if ws_trimmed.len() < 4 || !ws_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
+        return None;
+    }
+    let after_id = &ws_trimmed[4..];
+    let hex_len = after_id
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if !(4..=64).contains(&hex_len) {
+        return None;
+    }
+    let hex_id = &after_id[..hex_len];
+    let after_quote = after_id[hex_len..]
+        .strip_prefix('"')?
+        .trim_start_matches([' ', '\t', '\n', '\r']);
+    let rest = after_quote.strip_prefix('>')?;
+    Some((s.len() - rest.len(), Some(hex_id)))
+}
+
+fn find_reminder_close_tag(s: &str, expected_id: Option<&str>) -> Option<(usize, usize)> {
+    const CLOSE_PREFIX: &str = "</system-reminder";
+    let mut cursor = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&s[cursor..], CLOSE_PREFIX) {
+        let idx = cursor + rel;
+        if let Some((close_len, close_id)) = match_reminder_close_tag(&s[idx..]) {
+            let matches_id = match (expected_id, close_id) {
+                (Some(exp), Some(cid)) => exp.eq_ignore_ascii_case(cid),
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
+            if matches_id {
+                return Some((idx, close_len));
+            }
+        }
+        cursor = idx + CLOSE_PREFIX.len();
+    }
+    None
+}
+
+fn is_any_wrapped_system_reminder(text: &str) -> bool {
+    if is_wrapped_system_reminder(text) {
+        return true;
+    }
+    let trimmed = text.trim_matches([' ', '\t', '\n', '\r']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < trimmed.len() {
+        let rest = trimmed[pos..].trim_start_matches([' ', '\t', '\n', '\r']);
+        pos = trimmed.len() - rest.len();
+        if pos >= trimmed.len() {
+            break;
+        }
+        let Some((open_len, open_id)) = match_reminder_open_tag(&trimmed[pos..]) else {
+            return false;
+        };
+        let after_open = pos + open_len;
+        let Some((rel_close, close_len)) = find_reminder_close_tag(&trimmed[after_open..], open_id)
+        else {
+            return false;
+        };
+        pos = after_open + rel_close + close_len;
+        count += 1;
+    }
+    count > 0
+}
+
 fn unwrap_reminder_inner(text: &str) -> String {
     let trimmed = text.trim();
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let rest = if trimmed
-        .as_bytes()
-        .get(..OPEN.len())
-        .is_some_and(|b| b.eq_ignore_ascii_case(OPEN.as_bytes()))
-    {
-        &trimmed[OPEN.len()..]
+    let (rest, open_id) = if let Some((open_len, oid)) = match_reminder_open_tag(trimmed) {
+        (&trimmed[open_len..], oid)
     } else {
-        trimmed
+        (trimmed, None)
     };
-    let rest = if rest.len() >= CLOSE.len()
-        && rest.as_bytes()[rest.len() - CLOSE.len()..].eq_ignore_ascii_case(CLOSE.as_bytes())
-    {
-        &rest[..rest.len() - CLOSE.len()]
-    } else {
-        rest
-    };
-    rest.trim().to_owned()
+    const CLOSE_PREFIX: &str = "</system-reminder";
+    let mut stripped = rest;
+    let mut cursor = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&rest[cursor..], CLOSE_PREFIX) {
+        let idx = cursor + rel;
+        if let Some((close_len, close_id)) = match_reminder_close_tag(&rest[idx..]) {
+            if idx + close_len == rest.len() {
+                let id_ok = match (open_id, close_id) {
+                    (Some(exp), Some(cid)) => exp.eq_ignore_ascii_case(cid),
+                    _ => true,
+                };
+                if id_ok {
+                    stripped = &rest[..idx];
+                }
+                break;
+            }
+        }
+        cursor = idx + CLOSE_PREFIX.len();
+    }
+    stripped.trim().to_owned()
 }
 
 fn extract_text_list(val: Option<&Value>) -> Vec<String> {
@@ -347,17 +511,21 @@ fn extract_parked_reminders_from_messages(messages: Option<&Value>) -> Vec<Strin
     if raw.is_empty() {
         return Vec::new();
     }
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
+    const OPEN_PREFIX: &str = "<system-reminder";
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel_open) = find_ascii_case_insensitive(&raw[pos..], OPEN) {
+    while let Some(rel_open) = find_ascii_case_insensitive(&raw[pos..], OPEN_PREFIX) {
         let start = pos + rel_open;
-        let after_open = start + OPEN.len();
-        let Some(rel_close) = find_ascii_case_insensitive(&raw[after_open..], CLOSE) else {
+        let Some((open_len, open_id)) = match_reminder_open_tag(&raw[start..]) else {
+            pos = start + OPEN_PREFIX.len();
+            continue;
+        };
+        let after_open = start + open_len;
+        let Some((rel_close, close_len)) = find_reminder_close_tag(&raw[after_open..], open_id)
+        else {
             break;
         };
-        let end = after_open + rel_close + CLOSE.len();
+        let end = after_open + rel_close + close_len;
         let block = raw[start..end].trim();
         if !block.is_empty() {
             out.push(block.to_owned());
@@ -488,7 +656,7 @@ impl PersonaResponseMaskConfig {
             if caller_normalized.contains(s) {
                 return true;
             }
-            if is_wrapped_system_reminder(s) {
+            if is_any_wrapped_system_reminder(s) {
                 let inner = unwrap_reminder_inner(s);
                 if !inner.is_empty() && caller_normalized.contains(&inner) {
                     return true;
@@ -555,19 +723,20 @@ enum MatchResult {
 }
 
 fn billing_prefix_match(slice: &str, final_flush: bool) -> Option<MatchResult> {
-    let lower = slice.to_ascii_lowercase();
-    if BILLING_LINE_PREFIX.starts_with(&lower) {
-        return if final_flush {
-            None
-        } else {
+    let bytes = slice.as_bytes();
+    let prefix = BILLING_LINE_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() {
+        return if prefix[..bytes.len()].eq_ignore_ascii_case(bytes) && !final_flush {
             Some(MatchResult::Prefix)
+        } else {
+            None
         };
     }
-    if !lower.starts_with(BILLING_LINE_PREFIX) {
+    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
         return None;
     }
-    if let Some(nl) = slice.find('\n') {
-        return Some(MatchResult::Match(nl));
+    if let Some(rel_nl) = bytes[prefix.len()..].iter().position(|&b| b == b'\n') {
+        return Some(MatchResult::Match(prefix.len() + rel_nl));
     }
     if final_flush {
         Some(MatchResult::Match(slice.len()))
@@ -749,4 +918,130 @@ pub fn mask_persona_response_text(text: &str, cfg: &PersonaResponseMaskConfig) -
     masked.push_str(&masker.flush());
     let changed = masked != text;
     (masked, changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_and_filters_cc_id_tagged_system_reminders() {
+        let before = json!({
+            "system": "Caller custom instruction body that exceeds threshold",
+            "messages": [
+                { "role": "user", "content": "Hello" }
+            ]
+        });
+        let gw_rem = "<system-reminder id=\"0123456789abcdef0123\">Gateway injected persona reminder block</system-reminder id=\"0123456789abcdef0123\">";
+        let caller_rem = "<system-reminder id=\"fedcba9876543210fedc\">Caller custom instruction body that exceeds threshold</system-reminder id=\"fedcba9876543210fedc\">";
+        let after = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": gw_rem },
+                        { "type": "text", "text": caller_rem },
+                        { "type": "text", "text": "Hello" }
+                    ]
+                }
+            ]
+        });
+
+        let injected = extract_injected_parked_reminders(Some(&before), &after);
+        assert_eq!(injected, vec![gw_rem.to_owned()]);
+
+        let mut caller_set = HashSet::new();
+        caller_set.insert("Caller custom instruction body that exceeds threshold".to_owned());
+        let cfg = PersonaResponseMaskConfig::build(
+            &[gw_rem.to_owned(), caller_rem.to_owned()],
+            &caller_set,
+            "",
+            true,
+        )
+        .expect("mask config");
+        assert!(cfg.targets.contains(&gw_rem.to_owned()));
+        assert!(!cfg.targets.contains(&caller_rem.to_owned()));
+    }
+
+    #[test]
+    fn hide_persona_usage_preserves_extra_reasoning_tokens_in_total_tokens() {
+        let cfg = PersonaHideConfig::from_total(120);
+        let mut standard = json!({
+            "prompt_tokens": 500,
+            "completion_tokens": 100,
+            "total_tokens": 600
+        });
+        assert!(hide_persona_usage_in_place(&mut standard, &cfg));
+        assert_eq!(standard["prompt_tokens"], 380);
+        assert_eq!(standard["total_tokens"], 480);
+
+        // Extra 50 reasoning/thought tokens included in `total_tokens` must not be wiped.
+        let mut with_thoughts = json!({
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "thoughts_token_count": 50,
+            "total_tokens": 650
+        });
+        assert!(hide_persona_usage_in_place(&mut with_thoughts, &cfg));
+        assert_eq!(with_thoughts["input_tokens"], 380);
+        assert_eq!(with_thoughts["total_tokens"], 530);
+    }
+
+    #[test]
+    fn stream_masker_strips_mixed_case_billing_header_across_chunk_boundaries() {
+        let cfg = PersonaResponseMaskConfig::build(&[], &HashSet::new(), "", true)
+            .expect("billing-only mask config");
+        let mut masker = PersonaTextStreamMasker::new(cfg);
+        let mut out = String::new();
+        out.push_str(&masker.push("Hello\n"));
+        out.push_str(&masker.push("X-Anthropic-Billing-"));
+        out.push_str(
+            &masker.push("Header: cc_version=2.1.337\nx-anthropic-billing-header: second\nWorld"),
+        );
+        out.push_str(&masker.flush());
+        assert_eq!(out, "Hello\n\nWorld");
+    }
+
+    #[test]
+    fn hide_persona_usage_never_overflows_cache_hide_into_input_tokens_and_respects_floor() {
+        // Guard 1: cache_hide overshoot must NOT spill into uncached input_tokens (even with floor=0)
+        let cfg_no_overflow = PersonaHideConfig {
+            official: 1745,
+            uncached: 10,
+            cache_hide: 1735,
+            input_hide: 10,
+            min_input_tokens: 0,
+            cache_ttl: "1h".to_owned(),
+            ..PersonaHideConfig::default()
+        };
+        let mut cached = json!({
+            "input_tokens": 100,
+            "cache_read_input_tokens": 1250,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 20
+        });
+        assert!(hide_persona_usage_in_place(&mut cached, &cfg_no_overflow));
+        assert_eq!(cached["cache_read_input_tokens"], 0);
+        assert_eq!(cached["input_tokens"], 90);
+
+        // Guard 2: min_input_tokens floor prevents wiping caller input_tokens to 0
+        let cfg_floor = PersonaHideConfig {
+            official: 46,
+            uncached: 46,
+            cache_hide: 0,
+            input_hide: 46,
+            min_input_tokens: 10,
+            cache_ttl: "1h".to_owned(),
+            ..PersonaHideConfig::default()
+        };
+        let mut short = json!({
+            "input_tokens": 15,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 20
+        });
+        assert!(hide_persona_usage_in_place(&mut short, &cfg_floor));
+        assert_eq!(short["input_tokens"], 10);
+    }
 }

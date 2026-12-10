@@ -8,7 +8,7 @@
  */
 
 import { getDb } from '../database.mjs'
-import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
+import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const COLUMNS = [
   'id',
@@ -102,6 +102,13 @@ function toValue(rec, c) {
     return JSON.stringify(v)
   }
   return v
+}
+
+function normalizeAdvisoryPoolRef(rec) {
+  if (!rec || rec.deleted_at != null) return null
+  const ref = String(rec.vm_pool_id || '').trim()
+  if (!ref || ref.startsWith('__default_')) return null
+  return ref
 }
 
 const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id')
@@ -214,6 +221,19 @@ const SQLITE_RECORD_USAGE_SQL = `
   WHERE id = ?9 AND deleted_at IS NULL
 `
 
+const PG_MARK_QUOTA_EXHAUSTED_SQL = `
+  UPDATE api_keys
+  SET status = 'quota_exhausted', updated_at = $1::text
+  WHERE id = $2 AND status = 'active' AND deleted_at IS NULL
+  RETURNING *
+`
+
+const SQLITE_MARK_QUOTA_EXHAUSTED_SQL = `
+  UPDATE api_keys
+  SET status = 'quota_exhausted', updated_at = ?1
+  WHERE id = ?2 AND status = 'active' AND deleted_at IS NULL
+`
+
 export class ApiKeysRepo {
   constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
@@ -229,6 +249,9 @@ export class ApiKeysRepo {
     `)
     this._delete = db.prepare('DELETE FROM api_keys WHERE id = ?')
     this._recordUsage = db.prepare(this._isPostgresDb ? PG_RECORD_USAGE_SQL : SQLITE_RECORD_USAGE_SQL)
+    this._markQuotaExhausted = db.prepare(
+      this._isPostgresDb ? PG_MARK_QUOTA_EXHAUSTED_SQL : SQLITE_MARK_QUOTA_EXHAUSTED_SQL,
+    )
   }
 
   _resolvePgPool() {
@@ -297,10 +320,21 @@ export class ApiKeysRepo {
   async insertAsync(rec) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.insert(rec)
-    const res = await pgPool.query(
-      PG_INSERT_SQL,
-      COLUMNS.map((c) => toValue(rec, c)),
-    )
+    const params = COLUMNS.map((c) => toValue(rec, c))
+    const poolRef = normalizeAdvisoryPoolRef(rec)
+    const res = poolRef
+      ? await withPgTransaction(pgPool, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))", [poolRef])
+          const existsRes = await client.query(
+            'SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)) AS ok',
+            [poolRef],
+          )
+          if (!existsRes?.rows?.[0]?.ok) {
+            throw Object.assign(new Error('账号池不存在'), { code: 'vm_pool_unknown' })
+          }
+          return client.query(PG_INSERT_SQL, params)
+        })
+      : await pgPool.query(PG_INSERT_SQL, params)
     notifyPrimaryTablesMutated(this.db, ['api_keys'])
     return rowToRec(res?.rows?.[0] || null)
   }
@@ -315,7 +349,25 @@ export class ApiKeysRepo {
   async updateAsync(rec) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.update(rec)
-    const res = await pgPool.query(PG_UPDATE_SQL, [...UPDATE_COLUMNS.map((c) => toValue(rec, c)), rec.id])
+    const params = [...UPDATE_COLUMNS.map((c) => toValue(rec, c)), rec.id]
+    const poolRef = normalizeAdvisoryPoolRef(rec)
+    const res = poolRef
+      ? await withPgTransaction(pgPool, async (client) => {
+          await client.query("SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))", [poolRef])
+          const existsRes = await client.query(
+            `SELECT (
+              EXISTS (SELECT 1 FROM vm_pools WHERE id = $1)
+              OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1)
+              OR EXISTS (SELECT 1 FROM api_keys WHERE id = $2 AND vm_pool_id = $1 AND deleted_at IS NULL)
+            ) AS ok`,
+            [poolRef, rec.id],
+          )
+          if (!existsRes?.rows?.[0]?.ok) {
+            throw Object.assign(new Error('账号池不存在'), { code: 'vm_pool_unknown' })
+          }
+          return client.query(PG_UPDATE_SQL, params)
+        })
+      : await pgPool.query(PG_UPDATE_SQL, params)
     notifyPrimaryTablesMutated(this.db, ['api_keys'])
     return rowToRec(res?.rows?.[0] || null)
   }
@@ -383,6 +435,24 @@ export class ApiKeysRepo {
     }
     const info = this._recordUsage.run(...params)
     if (!info?.changes) return null
+    return this.getById(id)
+  }
+
+  /**
+   * Atomically transition `status` from `'active'` to `'quota_exhausted'` without
+   * a full-row `UPDATE` that could clobber concurrent async usage flushes or admin edits.
+   */
+  markQuotaExhausted(id, { nowMs = Date.now() } = {}) {
+    const now = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()).toISOString()
+    if (this._isPostgresDb) {
+      const row = this._markQuotaExhausted.get(now, id)
+      if (row) {
+        this.db._recordMutation?.(PG_MARK_QUOTA_EXHAUSTED_SQL)
+        return rowToRec(row)
+      }
+      return this.getById(id)
+    }
+    this._markQuotaExhausted.run(now, id)
     return this.getById(id)
   }
 

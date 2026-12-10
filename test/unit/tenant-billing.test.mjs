@@ -4,8 +4,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { EventEmitter } from 'node:events'
 import { getCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
+import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
+import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 
 async function tmpRepo(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-'))
@@ -14,7 +18,7 @@ async function tmpRepo(t) {
     await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
-  return { dir, db: testDb.db, logs: new UsageLogsRepo(testDb.db) }
+  return { dir, db: testDb.db, testDb, logs: new UsageLogsRepo(testDb.db, { pgPool: testDb.pgPool }) }
 }
 
 function row(partial) {
@@ -243,4 +247,353 @@ test('billingStatsAsync isolates cache from routine panel mutations and coalesce
   assert.equal(b1.total.requests, 1)
   assert.equal(b2.total.requests, 1)
   assert.equal(b3.total.requests, 1)
+})
+
+test('billingRollupQuery avoids PG18 JIT explosion at 120 aligned windows and preserves exact-match null fable priority', async (t) => {
+  const { logs, testDb } = await tmpRepo(t)
+  const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+  const HOUR = 3_600_000
+  const DAY = 86_400_000
+  const nowIso = new Date(now).toISOString()
+
+  // Seed 10,000 rows across 120 accounts + 1 exact-match row whose reset_7d_oi is NULL
+  // while another window for the same account_id has reset_7d_oi set (must NOT leak across priority levels).
+  await testDb.pgPool.query(
+    `
+    INSERT INTO usage_logs (
+      id, created_at, vm_id, account_id, final_account_id, usage_account_id,
+      model, upstream_model, pricing_model, status,
+      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+      input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost
+    )
+    SELECT
+      'jit-' || g,
+      to_char((($1::timestamptz) - ((g % 10080) || ' minutes')::interval) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'vm-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      'acct-' || (g % 120),
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      CASE WHEN g % 7 = 0 THEN 'claude-fable-4' ELSE 'claude-sonnet-4-6' END,
+      'claude-sonnet-4-6',
+      200,
+      100, 50, 200, 10,
+      0.01, 0.01, 0.005, 0.005, 0.03
+    FROM generate_series(1, 10000) AS g
+    `,
+    [nowIso],
+  )
+  await testDb.pgPool.query('ANALYZE usage_logs')
+
+  const accountWindows = [
+    // Exact match for (acct-0, vm-0) with reset_7d_oi = null must win over the second entry for acct-0.
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-0',
+      reset_5h: new Date(now + 2 * HOUR).toISOString(),
+      reset_7d: new Date(now + 3 * DAY).toISOString(),
+      reset_7d_oi: null,
+    },
+    {
+      account_id: 'acct-0',
+      vm_id: 'vm-other',
+      reset_5h: new Date(now + 4 * HOUR).toISOString(),
+      reset_7d: new Date(now + 6 * DAY).toISOString(),
+      reset_7d_oi: new Date(now + 2 * DAY).toISOString(),
+    },
+    ...Array.from({ length: 119 }, (_, idx) => {
+      const i = idx + 1
+      return {
+        account_id: `acct-${i}`,
+        vm_id: `vm-${i}`,
+        reset_5h: new Date(now + ((i % 4) + 1) * HOUR).toISOString(),
+        reset_7d: new Date(now + ((i % 6) + 1) * DAY).toISOString(),
+        reset_7d_oi: i % 3 === 0 ? new Date(now + 2 * DAY).toISOString() : null,
+      }
+    }),
+  ]
+
+  const todayStart = new Date(now - 12 * HOUR).toISOString()
+  const fiveHStart = new Date(now - 5 * HOUR).toISOString()
+  const sevenDStart = new Date(now - 7 * DAY).toISOString()
+  const rollup = logs._billingRollupQuery({ accountWindows, todayStart, fiveHStart, sevenDStart, now })
+
+  assert.match(rollup.sql, /\bwin_exact\b[\s\S]*\bAS MATERIALIZED\b/)
+  assert.match(rollup.sql, /\bscoped AS MATERIALIZED\b/)
+  assert.doesNotMatch(rollup.sql, /WHEN account_id = \?/, 'must not emit per-account CASE WHEN chains')
+
+  let pIdx = 0
+  const pgSql = rollup.sql.replace(/\?/g, () => `$${++pIdx}`)
+  const client = await testDb.pgPool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SET LOCAL jit = on')
+    const t0 = performance.now()
+    const exp = await client.query(`EXPLAIN (ANALYZE) ${pgSql}`, rollup.params)
+    const elapsedMs = performance.now() - t0
+    await client.query('COMMIT')
+    const planText = exp.rows.map((r) => r['QUERY PLAN']).join('\n')
+    assert.ok(elapsedMs < 3000, `expected <3000ms under PG18 jit=on with 120 windows, got ${elapsedMs.toFixed(1)}ms`)
+    assert.doesNotMatch(
+      planText,
+      /Optimization [1-9]\d{3,}\./,
+      `unexpected multi-second JIT optimization:\n${planText}`,
+    )
+  } finally {
+    client.release()
+  }
+
+  const stats = await logs.billingStatsAsync({ accountWindows, now, bypass: true })
+  const syncStats = logs.billingStats({ accountWindows, now })
+  assert.deepEqual(stats.total, syncStats.total)
+  assert.deepEqual(stats.today, syncStats.today)
+  const acct0 = stats.accounts.find((a) => a.account_id === 'acct-0' && a.vm_id === 'vm-0')
+  assert.ok(acct0, 'acct-0/vm-0 must be present')
+  assert.equal(acct0.window_fable, null, 'exact window with reset_7d_oi=null must not inherit fallback reset_7d_oi')
+
+  const acct3 = stats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')
+  assert.ok(
+    acct3?.window_fable && acct3.window_fable.requests > 0,
+    'acct-3 custom reset_7d_oi fable bucket must populate',
+  )
+  assert.deepEqual(
+    acct3.window_fable,
+    syncStats.accounts.find((a) => a.account_id === 'acct-3' && a.vm_id === 'vm-3')?.window_fable,
+  )
+})
+
+test('Gemini bare and canonical vm_id rows merge on PG18 across billing, stats, view, statistics, and panel routes', async (t) => {
+  const { logs, db, testDb } = await tmpRepo(t)
+  const nowIso = new Date().toISOString()
+  db.prepare(
+    "INSERT INTO users (id, email, username, password_hash) VALUES ('u-gem', 'gem@example.com', 'gemuser', 'x') ON CONFLICT (id) DO NOTHING",
+  ).run()
+  db.prepare(
+    "INSERT INTO api_keys (id, name, key, user_id) VALUES ('k-gem', 'gem-key', 'sk-gem', 'u-gem') ON CONFLICT (id) DO NOTHING",
+  ).run()
+  db.prepare('INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES (?, ?, ?)').run(
+    'celly131417',
+    'u-gem',
+    nowIso,
+  )
+  db.prepare(
+    'INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(
+    'gemini:celly131417',
+    'celly131417',
+    'gemini',
+    7,
+    'g-07',
+    'celly131417@gmail.com',
+    'celly131417',
+    1,
+    nowIso,
+    nowIso,
+  )
+
+  // Legacy Rust rows (bare vm_id without `gemini:` prefix) + canonical prefixed row with email account_id.
+  // gemini-2.5-pro official price: $1.25/M input + $10/M output -> row1=$0.0125, row2=$0.00625, sum=$0.01875.
+  const expectedCost = 0.01875
+  const assertClose = (actual, expected, msg) =>
+    assert.ok(Math.abs(Number(actual) - expected) < 1e-9, `${msg}: expected ${expected}, got ${actual}`)
+  logs.insertSummary({
+    id: 'gem-1',
+    request_id: 'req-gem-1',
+    created_at: nowIso,
+    status: 200,
+    vm_id: 'celly131417',
+    account_id: 'celly131417',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 2000,
+    output_tokens: 1000,
+    total_cost: 0.0125,
+    actual_cost: 0.0125,
+  })
+  logs.insertSummary({
+    id: 'gem-2',
+    request_id: 'req-gem-2',
+    created_at: nowIso,
+    status: 200,
+    vm_id: 'gemini:celly131417',
+    account_id: 'gemini:email:celly131417@gmail.com',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 1000,
+    output_tokens: 500,
+    total_cost: 0.00625,
+    actual_cost: 0.00625,
+  })
+  logs.insertSummary({
+    id: 'gem-3',
+    request_id: 'req-gem-3',
+    created_at: nowIso,
+    status: 502,
+    error_code: 'gemini_inference_failed',
+    vm_id: 'celly131417',
+    account_id: 'celly131417',
+    via: 'craggemini',
+    model: 'gemini-2.5-pro',
+    user_id: 'u-gem',
+    api_key_id: 'k-gem',
+    input_tokens: 0,
+    output_tokens: 0,
+    total_cost: 0,
+    actual_cost: 0,
+  })
+
+  // 1. ownerBilling merges bare + prefixed into one canonical `gemini:celly131417` row.
+  const billed = logs.ownerBilling({ groupBy: 'vm' })
+  assert.equal(billed.items.length, 1)
+  assert.equal(billed.items[0].vm_id, 'gemini:celly131417')
+  assert.equal(billed.items[0].requests, 3)
+  assert.equal(billed.items[0].ok, 2)
+  assert.equal(billed.items[0].fail, 1)
+  assertClose(billed.items[0].cost_usd, expectedCost, 'ownerBilling cost_usd')
+
+  // Tenant-scoped ownerBilling must also see custom Gemini env IDs without `gemini-` prefix.
+  const tenantBilled = logs.ownerBilling({ ownerUserId: 'u-gem', groupBy: 'vm' })
+  assert.equal(tenantBilled.items.length, 1)
+  assert.equal(tenantBilled.items[0].requests, 3)
+
+  // 2. billingStatsAsync & billingStats canonicalize vm_id to `gemini:celly131417`.
+  const bsAsync = await logs.billingStatsAsync({ bypass: true })
+  assert.ok(bsAsync.accounts.length >= 1)
+  assert.ok(bsAsync.accounts.every((a) => a.vm_id === 'gemini:celly131417'))
+  assert.equal(
+    bsAsync.accounts.reduce((s, a) => s + Number(a.requests || 0), 0),
+    3,
+  )
+  assertClose(
+    bsAsync.accounts.reduce((s, a) => s + Number(a.total_cost || 0), 0),
+    expectedCost,
+    'billingStatsAsync total_cost',
+  )
+
+  // 3. vmUsageStats, costByModel, topErrors, healthBuckets, list all include bare historical rows.
+  const vmStats = logs.vmUsageStats({ vmId: 'gemini:celly131417' })
+  assert.equal(
+    vmStats.history.reduce((s, d) => s + d.requests, 0),
+    3,
+  )
+  assert.equal(
+    vmStats.history.reduce((s, d) => s + d.errors, 0),
+    1,
+  )
+  assertClose(
+    vmStats.history.reduce((s, d) => s + Number(d.total_cost || 0), 0),
+    expectedCost,
+    'vmUsageStats cost',
+  )
+  const byModel = logs.costByModel({ vmId: 'gemini:celly131417' })
+  assert.equal(byModel.length, 1)
+  assert.equal(byModel[0].requests, 3)
+  assertClose(byModel[0].total_cost, expectedCost, 'costByModel cost')
+  const errs = logs.topErrors({ vmId: 'gemini:celly131417', since: new Date(Date.now() - 86_400_000).toISOString() })
+  assert.equal(errs[0]?.code, 'gemini_inference_failed')
+  assert.equal(errs[0]?.count, 1)
+  const health = logs.healthBuckets({ vmId: 'gemini:celly131417', slots: 48, slotMin: 30 }).get('gemini:celly131417')
+  assert.ok(Array.isArray(health))
+  assert.equal(
+    health.reduce((s, [ok]) => s + ok, 0),
+    2,
+  )
+  assert.equal(
+    health.reduce((s, [, er]) => s + er, 0),
+    1,
+  )
+  const listed = logs.query({ vm_id: 'gemini:celly131417', limit: 20 })
+  assert.equal(listed.items.length, 3)
+
+  // 4. UsageLogsView resolves slot identity (`g-07`) for bare custom Gemini vm_id.
+  const view = new UsageLogsView(db, { pgPool: testDb.pgPool })
+  const batch = view.listBatch({ limit: 10 })
+  const bareRow = batch.logs.find((r) => r.requestId === 'req-gem-1')
+  assert.equal(bareRow?.vmCode, 'g-07')
+
+  // 5. StatisticsRepo merges bare + prefixed Gemini rows under `gemini:celly131417`.
+  const statsRepo = new StatisticsRepo(db, { pgPool: testDb.pgPool })
+  const chart = statsRepo.statistics({ range: 'today', dimension: 'vm', owner_user_id: 'u-gem' })
+  assert.deepEqual(
+    chart.series.map((s) => s.id),
+    ['gemini:celly131417'],
+  )
+  assert.equal(chart.totals.requests, 3)
+  assertClose(chart.totals.cost, expectedCost, 'statistics totals.cost')
+
+  // 6. Gemini panel endpoints (/api/panel/gemini, /health, /stats) return merged counts & cost.
+  const envFixture = {
+    id: 'celly131417',
+    name: 'celly131417',
+    proxy_id: 'px-01',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    models_discovered: true,
+    models: ['gemini-2.5-pro'],
+    account: { state: 'ok', email: 'celly131417@gmail.com', quotas: [], quota_groups: [], credits: [] },
+  }
+  const requestLogFacade = {
+    repo: logs,
+    billingStatsAsync: (opts) => logs.billingStatsAsync(opts),
+    billingStats: (opts) => logs.billingStats(opts),
+    healthBuckets: (opts) => logs.healthBuckets(opts),
+    topErrors: (opts) => logs.topErrors(opts),
+    vmUsageStats: (opts) => logs.vmUsageStats(opts),
+    costByModel: (opts) => logs.costByModel(opts),
+  }
+  const handler = createGeminiPanelHandler({
+    json: (res, status, payload) => {
+      res.status = status
+      res.body = payload
+    },
+    readBody: async () => ({}),
+    proxyPool: () => ({
+      snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
+      getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
+    }),
+    requestLog: requestLogFacade,
+    billingReady: true,
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: [envFixture] }
+      if (op === 'get') return envFixture
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+  const callPanel = async (url) => {
+    const req = new EventEmitter()
+    req.method = 'GET'
+    req.url = url
+    req.headers = {}
+    const res = { status: 0, body: null, setHeader() {} }
+    await handler(req, res, new URL(url, 'http://127.0.0.1').pathname)
+    return res
+  }
+
+  const listRes = await callPanel('/api/panel/gemini')
+  assert.equal(listRes.status, 200)
+  const env = listRes.body.data.environments[0]
+  assert.equal(env.usage.requests, 3)
+  assert.equal(env.usage.today_requests, 3)
+  assert.equal(env.usage.window_7d_requests, 3)
+  assert.equal(env.usage.window_7d_success, 2)
+  assert.equal(env.usage.window_7d_errors, 1)
+  assertClose(env.usage.total_cost, expectedCost, 'env.usage.total_cost')
+  assert.equal(env.lifetime_usage.requests, 3)
+  assertClose(env.lifetime_usage.cost, expectedCost, 'env.lifetime_usage.cost')
+
+  const statsRes = await callPanel('/api/panel/gemini/environments/celly131417/stats')
+  assert.equal(statsRes.status, 200)
+  assert.equal(statsRes.body.data.billing.by_model[0].requests, 3)
+  assertClose(statsRes.body.data.billing.by_model[0].total_cost, expectedCost, 'stats by_model cost')
+  assert.equal(statsRes.body.data.billing.window_7d.requests, 3)
+
+  const healthRes = await callPanel('/api/panel/gemini/environments/celly131417/health?range=24h')
+  assert.equal(healthRes.status, 200)
+  assert.equal(healthRes.body.data.top_errors[0]?.code, 'gemini_inference_failed')
+  assert.equal(healthRes.body.data.top_errors[0]?.count, 1)
 })

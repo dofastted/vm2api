@@ -171,3 +171,41 @@ func TestCancelledAfterSendIsUnknown(t *testing.T) {
 		t.Fatalf("a request the server already received has no known result, got %v without a pending attempt", err)
 	}
 }
+
+func TestWriteAttemptJournalAtomicAndCleansTempOnRenameFailure(t *testing.T) {
+	store := expiredStore(t, "fixture-refresh")
+	if err := writeAttemptJournal(store, "fixture-refresh", "attempt-1"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(attemptJournalPath(store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected journal mode 0600, got %04o", perm)
+	}
+	matches, err := filepath.Glob(attemptJournalPath(store) + ".tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("leftover temp journal files: %v", matches)
+	}
+
+	// Simulate rename failure by placing a non-empty directory at the journal path.
+	blockedStore := expiredStore(t, "fixture-refresh-2")
+	blockedJournalPath := attemptJournalPath(blockedStore)
+	if err := os.MkdirAll(filepath.Join(blockedJournalPath, "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAttemptJournal(blockedStore, "fixture-refresh-2", "attempt-2"); err == nil {
+		t.Fatal("expected writeAttemptJournal to fail when destination is a non-empty directory")
+	}
+	leftovers, err := filepath.Glob(blockedJournalPath + ".tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("failed atomic write leaked temp files: %v", leftovers)
+	}
+}

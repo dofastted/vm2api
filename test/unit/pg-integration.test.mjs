@@ -20,6 +20,13 @@ import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
+import { DailySessionGateRepo } from '../../src/lib/db/repos/daily-session-gate-repo.mjs'
+import { JevUsageRepo } from '../../src/lib/db/repos/jev-usage-repo.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
+import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { StatisticsRepo } from '../../src/lib/db/repos/statistics-repo.mjs'
@@ -28,8 +35,12 @@ import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { snapshotDatabaseMetricsAsync } from '../../src/lib/db/database-metrics.mjs'
 import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
 import {
+  DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
+  DASHBOARD_ROLLUP_SCHEMA_VERSION,
+  DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
   _resetAggregatorIdleState,
   markDashboardUsageDirty,
+  readDashboardRollupStateAsync,
   resetWatermarkBefore,
   runDashboardAggregation,
 } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
@@ -1471,4 +1482,794 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
       await closeDatabaseAsync()
     }
   })
+})
+
+test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStatsAsync parity, pruning, negative clamp, async cost backfill, F02 rollback safety, and PG18 JIT safety', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    await closeDatabaseAsync().catch(() => {})
+    await openDatabaseAsync({ connectionString: schemaUrl, enableAggregator: false })
+    try {
+      const db = getDb()
+      const pool = getPgPool()
+      const logs = new UsageLogsRepo(db, { pgPool: pool })
+      const reqLog = new RequestLogStore({ db, dataDir: os.tmpdir(), pgPool: pool })
+
+      // 1. Verify migration 026 columns, table, lookup index, and idempotent re-run
+      assert.deepEqual(await applyPgMigrations(pool), [])
+      const colRows = (
+        await pool.query(
+          `SELECT table_name, column_name
+           FROM information_schema.columns
+           WHERE table_schema = current_schema()
+             AND table_name IN ('usage_dashboard_hourly', 'usage_dashboard_daily')
+             AND column_name IN ('input_cost', 'output_cost', 'cache_read_cost', 'cache_creation_cost')`,
+        )
+      ).rows
+      assert.equal(colRows.length, 8, 'hourly & daily must both have all 4 cost breakdown columns')
+      const idxRow = (
+        await pool.query(
+          `SELECT i.indisvalid
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+           WHERE n.nspname = current_schema() AND c.relname = 'idx_usage_dash_hr_acct_lookup'`,
+        )
+      ).rows[0]
+      assert.equal(idxRow?.indisvalid, true)
+
+      const now = Date.UTC(2026, 6, 10, 14, 37, 20, 500)
+      const insertRow = (id, partial) =>
+        logs.insertSummary({
+          id,
+          request_id: `p5-req-${id}`,
+          created_at: partial.created_at,
+          status: partial.status ?? 200,
+          error_code: partial.error_code ?? null,
+          vm_id: partial.vm_id !== undefined ? partial.vm_id : 'vm-1',
+          account_id: partial.account_id ?? 'acct-1',
+          final_account_id: partial.final_account_id ?? partial.account_id ?? 'acct-1',
+          usage_account_id: partial.usage_account_id ?? null,
+          model: partial.model ?? 'claude-sonnet-4-6',
+          upstream_model: partial.upstream_model ?? null,
+          pricing_model: partial.pricing_model !== undefined ? partial.pricing_model : 'claude-sonnet-4-6',
+          input_tokens: partial.input_tokens ?? 100,
+          output_tokens: partial.output_tokens ?? 50,
+          cache_read_tokens: partial.cache_read_tokens ?? 200,
+          cache_creation_tokens: partial.cache_creation_tokens ?? 40,
+          input_cost: partial.input_cost ?? 0.1,
+          output_cost: partial.output_cost ?? 0.2,
+          cache_read_cost: partial.cache_read_cost ?? 0.02,
+          cache_creation_cost: partial.cache_creation_cost ?? 0.04,
+          total_cost: partial.total_cost ?? 0.36,
+          actual_cost: partial.actual_cost ?? partial.total_cost ?? 0.36,
+          rate_multiplier: partial.rate_multiplier ?? 1,
+          user_id: partial.user_id ?? 'u-1',
+        })
+
+      // Multi-day dataset with empty day gap (July 1 -> July 4 -> July 9 -> July 10),
+      // arbitrary minute/ms boundaries, fable, unpriced (with/without tokens), negative cost row
+      // mixed with a positive row in the SAME sealed UTC hour, 429 SLA-success, 500 SLA-error,
+      // custom lifetime_account_id, and tail row after sealed hour (14:00Z).
+      insertRow('d1_old', {
+        created_at: '2026-07-01T08:15:00.000Z',
+        total_cost: 1.5,
+        input_cost: 0.5,
+        output_cost: 0.6,
+        cache_read_cost: 0.2,
+        cache_creation_cost: 0.2,
+        usage_account_id: 'life-shared',
+      })
+      insertRow('d1_prune_keep', {
+        created_at: '2026-07-01T08:45:00.000Z',
+        total_cost: 0.75,
+        input_cost: 0.25,
+        output_cost: 0.25,
+        cache_read_cost: 0.15,
+        cache_creation_cost: 0.1,
+        usage_account_id: 'life-shared',
+      })
+      // 7d boundary for acct-1: 2026-07-04T11:23:45.500Z (split hour 11:00Z)
+      insertRow('d4_before_7d', {
+        created_at: '2026-07-04T11:23:45.499Z',
+        total_cost: 2.0,
+        input_cost: 1.0,
+        output_cost: 1.0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d4_at_7d', {
+        created_at: '2026-07-04T11:23:45.500Z',
+        total_cost: 0.5,
+        input_cost: 0.2,
+        output_cost: 0.3,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      // Fable boundary for acct-1: 2026-07-06T03:05:10.250Z (split hour 03:00Z)
+      insertRow('d6_fable_out', {
+        created_at: '2026-07-06T03:05:10.249Z',
+        upstream_model: 'claude-fable-5',
+        total_cost: 4.0,
+        input_cost: 2.0,
+        output_cost: 2.0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d6_fable_in', {
+        created_at: '2026-07-06T03:05:10.250Z',
+        upstream_model: 'claude-fable-5',
+        total_cost: 0.8,
+        input_cost: 0.3,
+        output_cost: 0.5,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d6_fable_full_hr', {
+        created_at: '2026-07-06T05:12:00.000Z',
+        upstream_model: 'claude-fable-5',
+        total_cost: 0.9,
+        input_cost: 0.4,
+        output_cost: 0.5,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      // Same sealed UTC hour (2026-07-10T10:00Z): positive + negative cost row
+      insertRow('d10_pos', {
+        created_at: '2026-07-10T10:10:00.000Z',
+        input_tokens: 12,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        input_cost: 0.05,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+        total_cost: 0.05,
+      })
+      insertRow('d10_neg', {
+        created_at: '2026-07-10T10:20:00.000Z',
+        input_tokens: 7,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        input_cost: -3.0,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+        total_cost: -3.0,
+      })
+      // Unpriced rows (with tokens > 0 vs 0 tokens) + 5h boundary at 2026-07-10T09:42:30.000Z
+      insertRow('d10_before_5h', {
+        created_at: '2026-07-10T09:42:29.999Z',
+        total_cost: 0.4,
+        input_cost: 0.2,
+        output_cost: 0.2,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d10_at_5h_unp', {
+        created_at: '2026-07-10T09:42:30.000Z',
+        pricing_model: 'unpriced',
+        input_tokens: 15,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        input_cost: 0,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+        total_cost: 0,
+      })
+      insertRow('d10_zero_unp', {
+        created_at: '2026-07-10T11:05:00.000Z',
+        pricing_model: 'unpriced',
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        input_cost: 0,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+        total_cost: 0,
+      })
+      // SLA success (429) vs SLA error (500) + acct-2 exact-match reset_7d_oi = null priority check
+      insertRow('d10_429', {
+        created_at: '2026-07-10T12:15:00.000Z',
+        status: 429,
+        error_code: 'rate_limit',
+        total_cost: 0,
+        input_cost: 0,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d10_500', {
+        created_at: '2026-07-10T13:10:00.000Z',
+        status: 500,
+        error_code: 'upstream_500',
+        total_cost: 0,
+        input_cost: 0,
+        output_cost: 0,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      insertRow('d10_acct2_fable', {
+        created_at: '2026-07-10T11:30:00.000Z',
+        account_id: 'acct-2',
+        vm_id: 'vm-2',
+        upstream_model: 'claude-fable-5',
+        total_cost: 1.1,
+        input_cost: 0.5,
+        output_cost: 0.6,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      // Null vm_id row
+      insertRow('d10_null_vm', {
+        created_at: '2026-07-10T11:45:00.000Z',
+        account_id: 'acct-null',
+        vm_id: null,
+        total_cost: 0.3,
+        input_cost: 0.1,
+        output_cost: 0.2,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+      // Pre-watermark inside partial current hour (14:00Z..14:20Z)
+      insertRow('d10_wm_hr', {
+        created_at: '2026-07-10T14:15:00.000Z',
+        total_cost: 0.6,
+        input_cost: 0.3,
+        output_cost: 0.3,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+
+      const accountWindows = [
+        {
+          account_id: 'acct-1',
+          vm_id: 'vm-1',
+          reset_5h: new Date(Date.parse('2026-07-10T09:42:30.000Z') + 5 * 3600_000).toISOString(),
+          reset_7d: new Date(Date.parse('2026-07-04T11:23:45.500Z') + 7 * 86400_000).toISOString(),
+          reset_7d_oi: new Date(Date.parse('2026-07-06T03:05:10.250Z') + 7 * 86400_000).toISOString(),
+        },
+        // Exact match with reset_7d_oi = null must NOT inherit fallback reset_7d_oi from next entry
+        {
+          account_id: 'acct-2',
+          vm_id: 'vm-2',
+          reset_5h: new Date(now + 2 * 3600_000).toISOString(),
+          reset_7d_oi: null,
+        },
+        { account_id: 'acct-2', vm_id: 'vm-other', reset_7d_oi: new Date(now + 2 * 86400_000).toISOString() },
+      ]
+
+      const assertClose = (actual, expected, label) => {
+        assert.ok(
+          Math.abs(Number(actual || 0) - Number(expected || 0)) < 1e-9,
+          `${label}: expected ${expected}, got ${actual}`,
+        )
+      }
+      const assertTotalsParity = (actual, expected, label) => {
+        for (const k of [
+          'requests',
+          'errors',
+          'input_tokens',
+          'output_tokens',
+          'cache_read_tokens',
+          'cache_creation_tokens',
+          'prompt_tokens',
+        ]) {
+          assert.equal(Number(actual[k] || 0), Number(expected[k] || 0), `${label}.${k}`)
+        }
+        for (const k of [
+          'input_cost',
+          'output_cost',
+          'cache_read_cost',
+          'cache_creation_cost',
+          'total_cost',
+          'cache_hit_rate',
+        ]) {
+          assertClose(actual[k], expected[k], `${label}.${k}`)
+        }
+      }
+      const assertBillingParity = (actual, expected, label) => {
+        for (const k of [
+          'requests',
+          'success',
+          'errors',
+          'input_tokens',
+          'output_tokens',
+          'cache_read_tokens',
+          'cache_creation_tokens',
+          'prompt_tokens',
+        ]) {
+          assert.equal(actual.total[k], expected.total[k], `${label}.total.${k}`)
+          assert.equal(actual.today[k], expected.today[k], `${label}.today.${k}`)
+          assert.equal(actual.window_5h[k], expected.window_5h[k], `${label}.w5.${k}`)
+          assert.equal(actual.window_7d[k], expected.window_7d[k], `${label}.w7.${k}`)
+        }
+        for (const k of ['input_cost', 'output_cost', 'cache_read_cost', 'cache_creation_cost', 'total_cost']) {
+          assertClose(actual.total[k], expected.total[k], `${label}.total.${k}`)
+          assertClose(actual.today[k], expected.today[k], `${label}.today.${k}`)
+          assertClose(actual.window_5h[k], expected.window_5h[k], `${label}.w5.${k}`)
+          assertClose(actual.window_7d[k], expected.window_7d[k], `${label}.w7.${k}`)
+        }
+        assert.equal(actual.accounts.length, expected.accounts.length, `${label}.accounts.length`)
+        for (const expAcc of expected.accounts) {
+          const gotAcc = actual.accounts.find((a) => a.account_id === expAcc.account_id && a.vm_id === expAcc.vm_id)
+          assert.ok(gotAcc, `${label}: missing account ${expAcc.account_id}/${expAcc.vm_id}`)
+          assert.equal(gotAcc.requests, expAcc.requests, `${label}.${expAcc.account_id}.requests`)
+          assert.equal(gotAcc.success, expAcc.success, `${label}.${expAcc.account_id}.success`)
+          assert.equal(gotAcc.errors, expAcc.errors, `${label}.${expAcc.account_id}.errors`)
+          assert.equal(gotAcc.unpriced, expAcc.unpriced, `${label}.${expAcc.account_id}.unpriced`)
+          assertClose(gotAcc.total_cost, expAcc.total_cost, `${label}.${expAcc.account_id}.total_cost`)
+          assert.equal(gotAcc.window_5h.requests, expAcc.window_5h.requests, `${label}.${expAcc.account_id}.w5.req`)
+          assert.equal(gotAcc.window_5h.unpriced, expAcc.window_5h.unpriced, `${label}.${expAcc.account_id}.w5.unp`)
+          assertClose(gotAcc.window_5h.total_cost, expAcc.window_5h.total_cost, `${label}.${expAcc.account_id}.w5.cost`)
+          assert.equal(gotAcc.window_7d.requests, expAcc.window_7d.requests, `${label}.${expAcc.account_id}.w7.req`)
+          assertClose(gotAcc.window_7d.total_cost, expAcc.window_7d.total_cost, `${label}.${expAcc.account_id}.w7.cost`)
+          assert.deepEqual(gotAcc.window_fable, expAcc.window_fable, `${label}.${expAcc.account_id}.window_fable`)
+        }
+        const sortLife = (arr) => [...arr].sort((a, b) => a.account_id.localeCompare(b.account_id))
+        const gotLife = sortLife(actual.lifetime_accounts)
+        const expLife = sortLife(expected.lifetime_accounts)
+        assert.equal(gotLife.length, expLife.length, `${label}.lifetime.length`)
+        for (let i = 0; i < expLife.length; i += 1) {
+          assert.equal(gotLife[i].account_id, expLife[i].account_id)
+          assert.equal(gotLife[i].total_tokens, expLife[i].total_tokens)
+          assertClose(gotLife[i].total_cost, expLife[i].total_cost, `${label}.lifetime.${expLife[i].account_id}`)
+        }
+      }
+
+      // 2. Simulate pre-026 v1 state: watermark populated, schema version absent (< 2), empty hourly_accounts
+      await pool.query(
+        "UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = '2026-07-10T14:15:00.000Z', last_aggregated_id = 'd10_wm_hr' WHERE id = 1",
+      )
+      await pool.query('DELETE FROM settings WHERE key IN ($1, $2)', [
+        DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
+        DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
+      ])
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'pre-backfill totals')
+      assertBillingParity(
+        await logs.billingStatsAsync({ now, accountWindows }),
+        logs.billingStats({ now, accountWindows }),
+        'pre-backfill aligned billing',
+      )
+
+      // 3. Multi-tick chunked app-layer backfill (1 UTC day per tick across July 1, 4, 6, 10)
+      const invalidated = []
+      const fakeCacheRt = {
+        dashboard: {
+          async invalidateNamespaces(ns) {
+            invalidated.push([...ns])
+          },
+        },
+      }
+      _resetAggregatorIdleState({ dirty: false, lastReconciledMs: Date.now() })
+      const t1 = await runDashboardAggregation(pool, {
+        allowIdleSkip: true,
+        reconcileIntervalMs: 300_000,
+        backfillDaysPerTick: 1,
+        cacheRuntime: fakeCacheRt,
+      })
+      assert.equal(t1.skipped, false, 'allowIdleSkip must NOT skip while v2 backfill is incomplete')
+      assert.equal(t1.backfillComplete, false)
+      assert.equal(t1.backfillChunks, 1)
+      assert.deepEqual(invalidated[0], ['stats', 'stats-filtered', 'overview', 'panel-totals', 'logs-summary'])
+      const cursor1 = (
+        await pool.query('SELECT value FROM settings WHERE key = $1', [DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY])
+      ).rows[0]?.value
+      assert.equal(JSON.parse(cursor1), '2026-07-02T00:00:00.000Z')
+      // Mid-backfill reads MUST still fall back to raw SQL and stay 100% accurate
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'mid-backfill totals')
+      assertBillingParity(
+        await logs.billingStatsAsync({ now, accountWindows }),
+        logs.billingStats({ now, accountWindows }),
+        'mid-backfill aligned billing',
+      )
+
+      // Drain remaining days (July 4, 6, 10) skipping empty July 2, 3, 5, 7, 8, 9
+      let ticks = 1
+      let lastRes = t1
+      while (!lastRes.backfillComplete && ticks < 6) {
+        lastRes = await runDashboardAggregation(pool, {
+          allowIdleSkip: true,
+          reconcileIntervalMs: 300_000,
+          backfillDaysPerTick: 1,
+          cacheRuntime: fakeCacheRt,
+        })
+        ticks += 1
+      }
+      assert.equal(lastRes.backfillComplete, true)
+      assert.equal(lastRes.schemaVersion, DASHBOARD_ROLLUP_SCHEMA_VERSION)
+      assert.equal(ticks, 4, 'empty UTC days must be skipped via index seek (4 active days = 4 ticks)')
+      const cursorDone = (
+        await pool.query('SELECT value FROM settings WHERE key = $1', [DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY])
+      ).rows
+      assert.equal(cursorDone.length, 0, 'backfill cursor must be removed once version=2')
+      const idleAfter = await runDashboardAggregation(pool, {
+        allowIdleSkip: true,
+        reconcileIntervalMs: 300_000,
+        cacheRuntime: fakeCacheRt,
+      })
+      assert.equal(idleAfter.skipped, true)
+      assert.equal(idleAfter.reason, 'idle_clean')
+
+      // Insert a post-watermark tail row in 14:00Z after aggregation
+      insertRow('d10_tail', {
+        created_at: '2026-07-10T14:30:00.000Z',
+        total_cost: 0.45,
+        input_cost: 0.2,
+        output_cost: 0.25,
+        cache_read_cost: 0,
+        cache_creation_cost: 0,
+      })
+
+      // 4. Verify rollup SQL paths are used AND match sync totals()/billingStats() identically
+      const seenSql = []
+      const origQ = pool.query.bind(pool)
+      pool.query = (...args) => {
+        seenSql.push(typeof args[0] === 'string' ? args[0] : args[0]?.text || '')
+        return origQ(...args)
+      }
+      let rollupTotals
+      let rollupRolling
+      let rollupAligned
+      try {
+        rollupTotals = await reqLog.totalsAsync({ useCache: false })
+        rollupRolling = await logs.billingStatsAsync({ now })
+        rollupAligned = await logs.billingStatsAsync({ now, accountWindows })
+      } finally {
+        pool.query = origQ
+      }
+      assert.ok(
+        seenSql.some((s) => /FROM usage_dashboard_daily/i.test(s)),
+        'totalsAsync must read usage_dashboard_daily',
+      )
+      assert.ok(
+        seenSql.some((s) => /FROM usage_dashboard_hourly_accounts/i.test(s)),
+        'billingStatsAsync must read usage_dashboard_hourly_accounts',
+      )
+      for (const sql of seenSql) {
+        for (const m of sql.matchAll(/\bFROM\s+usage_logs\b(?:\s+u)?\s*(WHERE\b)?/gi)) {
+          assert.ok(m[1], `unbounded usage_logs scan found after v2 backfill:\n${sql}`)
+        }
+      }
+      assertTotalsParity(rollupTotals, reqLog.totals(), 'post-backfill totals')
+      assertBillingParity(rollupRolling, logs.billingStats({ now }), 'post-backfill rolling billing')
+      assertBillingParity(rollupAligned, logs.billingStats({ now, accountWindows }), 'post-backfill aligned billing')
+      assert.equal(
+        rollupAligned.accounts.find((a) => a.account_id === 'acct-2' && a.vm_id === 'vm-2')?.window_fable,
+        null,
+        'exact-match reset_7d_oi=null must not inherit fallback on rollup path',
+      )
+      // Negative cost row inside sealed hour 10:00Z must stay unclamped in total and clamped to 0 in aligned 5h
+      const acct1Aligned = rollupAligned.accounts.find((a) => a.account_id === 'acct-1')
+      assertClose(
+        acct1Aligned.window_5h.total_cost,
+        0.05 + 0.6 + 0.45,
+        'clamped positive w5 cost in mixed negative hour',
+      )
+
+      // 5. Retention pruning mid-hour (2026-07-01T08:30Z): zero double-counting with account_lifetime_usage_archive
+      const pruned = logs._pruneUsage('2026-07-01T08:30:00.000Z')
+      assert.equal(pruned, 1)
+      logs.invalidateBillingCache()
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-prune totals')
+      assertBillingParity(
+        await logs.billingStatsAsync({ now, accountWindows }),
+        logs.billingStats({ now, accountWindows }),
+        'post-prune aligned billing (no double-count with archive)',
+      )
+
+      // 6. Reprice + resetWatermarkBefore reflects immediately before next agg tick, and ghost delete clears hourly_accounts
+      await pool.query("UPDATE usage_logs SET input_cost = 5.0, total_cost = 5.5 WHERE id = 'd10_null_vm'")
+      await resetWatermarkBefore(pool, '2026-07-10T11:45:00.000Z')
+      logs.invalidateBillingCache()
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-rewind totals')
+      assertBillingParity(
+        await logs.billingStatsAsync({ now, accountWindows }),
+        logs.billingStats({ now, accountWindows }),
+        'post-rewind aligned billing',
+      )
+      await pool.query("DELETE FROM usage_logs WHERE id = 'd10_null_vm'")
+      await runDashboardAggregation(pool, { fullBackfill: false })
+      const ghostRows = (
+        await pool.query("SELECT 1 FROM usage_dashboard_hourly_accounts WHERE account_id = 'acct-null'")
+      ).rows
+      assert.equal(ghostRows.length, 0, 're-aggregation must remove ghost account tuples after delete')
+
+      // 7. Detached singleflight backfillMissingCostsAsync on PG GET (0 Atomics.wait / sync prepare)
+      logs.insertSummary({
+        id: 'd10_null_price',
+        request_id: 'p5-req-null-price',
+        created_at: '2026-07-10T12:20:00.000Z',
+        status: 200,
+        vm_id: 'vm-1',
+        account_id: 'acct-1',
+        model: 'claude-sonnet-4-6',
+        pricing_model: null,
+        input_tokens: 1000,
+        output_tokens: 500,
+        input_cost: null,
+        output_cost: null,
+        total_cost: null,
+        actual_cost: null,
+        rate_multiplier: 1.5,
+      })
+      logs._billingBackfillAt = 0
+      const origPrepare = db.prepare.bind(db)
+      const origSyncBackfill = logs.backfillMissingCosts.bind(logs)
+      const origAsyncBackfill = logs.backfillMissingCostsAsync.bind(logs)
+      let detachedStarts = 0
+      let detachedPromise = null
+      db.prepare = () => {
+        throw new Error('sync db.prepare must not be invoked during PG billingStatsAsync GET')
+      }
+      logs.backfillMissingCosts = () => {
+        throw new Error('sync backfillMissingCosts must not be invoked during PG billingStatsAsync GET')
+      }
+      logs.backfillMissingCostsAsync = (opts) => {
+        detachedStarts += 1
+        detachedPromise = origAsyncBackfill(opts)
+        return detachedPromise
+      }
+      try {
+        await logs.billingStatsAsync({ now, accountWindows })
+        assert.equal(detachedStarts, 1, 'billingStatsAsync must launch detached backfillMissingCostsAsync')
+        assert.equal(await detachedPromise, 1)
+        assert.equal(logs._billingBackfillInflight, null)
+        // Concurrent calls must coalesce to the exact same singleflight promise
+        const sf1 = origAsyncBackfill()
+        const sf2 = origAsyncBackfill()
+        assert.equal(sf1, sf2, 'concurrent backfillMissingCostsAsync calls must coalesce via singleflight')
+        assert.equal(await sf1, 0)
+      } finally {
+        db.prepare = origPrepare
+        logs.backfillMissingCosts = origSyncBackfill
+        logs.backfillMissingCostsAsync = origAsyncBackfill
+      }
+      const backfilledRow = (
+        await pool.query("SELECT pricing_model, total_cost, actual_cost FROM usage_logs WHERE id = 'd10_null_price'")
+      ).rows[0]
+      assert.ok(backfilledRow.pricing_model, 'detached backfill must populate pricing_model')
+      assert.ok(Number(backfilledRow.total_cost) > 0, 'detached backfill must compute total_cost')
+      assertClose(
+        backfilledRow.actual_cost,
+        Number(backfilledRow.total_cost) * 1.5,
+        'detached backfill must apply rate_multiplier to actual_cost',
+      )
+      await runDashboardAggregation(pool, { fullBackfill: false })
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-async-backfill totals')
+
+      // 8. PG18 EXPLAIN (ANALYZE) JIT safety check on rollup billing query with 120 aligned windows (minute boundaries)
+      const windows120 = Array.from({ length: 120 }, (_, i) => ({
+        account_id: `acct-${i}`,
+        vm_id: `vm-${i}`,
+        reset_5h: new Date(now + ((i % 4) + 1) * 3600_000 + (i % 5) * 60_000).toISOString(),
+        reset_7d: new Date(now + ((i % 6) + 1) * 86400_000 + (i % 3) * 60_000).toISOString(),
+        reset_7d_oi: i % 3 === 0 ? new Date(now + 2 * 86400_000 + 17 * 60_000).toISOString() : null,
+      }))
+      const aggQ = logs._billingRollupFromAccountAggQuery({
+        accountWindows: windows120,
+        todayStart: '2026-07-09T16:00:00.000Z',
+        fiveHStart: new Date(now - 5 * 3600_000).toISOString(),
+        sevenDStart: new Date(now - 7 * 86400_000).toISOString(),
+        now,
+        sealedHourMs: Date.UTC(2026, 6, 10, 14, 0, 0),
+        prunedThroughMs: null,
+      })
+      assert.match(aggQ.sql, /\bwin_exact\b[\s\S]*\bAS MATERIALIZED\b/)
+      assert.match(aggQ.sql, /\bscoped AS MATERIALIZED\b/)
+      assert.match(aggQ.sql, /\bsplit_hours\b[\s\S]*\bAS MATERIALIZED\b/)
+      const expClient = await pool.connect()
+      try {
+        await expClient.query('BEGIN')
+        await expClient.query('SET LOCAL jit = on')
+        const t0 = performance.now()
+        const exp = await expClient.query(`EXPLAIN (ANALYZE) ${aggQ.sql}`, aggQ.params)
+        const elapsedMs = performance.now() - t0
+        await expClient.query('COMMIT')
+        const plan = exp.rows.map((r) => r['QUERY PLAN']).join('\n')
+        assert.ok(elapsedMs < 3000, `rollup billing query with 120 windows took ${elapsedMs.toFixed(1)}ms`)
+        assert.doesNotMatch(plan, /Optimization [1-9]\d{3,}\./, `unexpected JIT optimization:\n${plan}`)
+      } finally {
+        expClient.release()
+      }
+      // 9. F02 blue-green rollback+re-upgrade safety: simulating an older v1 binary advancing the
+      //    shared watermark past `dashboard_rollup_v2_watermark` MUST immediately flip `ready=false`
+      //    (forcing safe raw fallback) and trigger automatic catch-up on the next v2 tick.
+      const futureIso = '2026-07-10T16:30:00.000Z'
+      await pool.query(
+        "UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = $1, last_aggregated_id = 'v1_rollback_row' WHERE id = 1",
+        [futureIso],
+      )
+      const driftedState = await readDashboardRollupStateAsync(pool)
+      assert.equal(
+        driftedState.ready,
+        false,
+        'v2 rollup reads MUST fail closed when shared watermark exceeds v2_watermark',
+      )
+      // Insert a real row at futureIso and run v2 aggregator -> must re-aggregate & catch up v2_watermark
+      await pool.query(
+        `INSERT INTO usage_logs (id, created_at, user_id, model, status, input_tokens, output_tokens, total_cost, actual_cost, final_account_id, vm_id)
+         VALUES ('d10_after_v1_rollback', $1, 'u_p5_a', 'claude-sonnet-4-6', 200, 100, 50, 0.5, 0.5, 'acct-a', 'vm-a')`,
+        [futureIso],
+      )
+      _resetAggregatorIdleState({ dirty: false, lastReconciledMs: Date.now() })
+      const catchupRes = await runDashboardAggregation(pool, { allowIdleSkip: true, reconcileIntervalMs: 300_000 })
+      assert.equal(catchupRes.skipped, false, 'drifted v2_watermark MUST NOT be skipped by allowIdleSkip')
+      const recoveredState = await readDashboardRollupStateAsync(pool)
+      assert.equal(recoveredState.ready, true, 'v2 rollup reads resume once v2_watermark catches up')
+      assert.equal(recoveredState.v2WatermarkIso, futureIso)
+      assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-rollback-catchup totals')
+    } finally {
+      await closeDatabaseAsync()
+    }
+  })
+})
+
+test('non-primary PG repositories isolate async reads and writes across two live PostgreSQL schemas without leaking into primary getPgPool()', {
+  skip: !PG_URL && 'VM2API_TEST_PG_URL not set',
+}, async () => {
+  const primary = await openTestDatabase({ prefix: 'vm2api_iso_primary', global: true })
+  const secondary = await openTestDatabase({ prefix: 'vm2api_iso_secondary', global: false })
+  try {
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const futureIso = new Date(nowMs + 3_600_000).toISOString()
+
+    // Seed primary schema A with distinct baseline records.
+    new AccountsRepo(primary.db).insert({ account_id: 'acct-only-a', email: 'a@example.com', status: 'active' })
+    const dsgA = new DailySessionGateRepo(primary.db)
+    await dsgA.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-a',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-a',
+      vmId: 'vm-a',
+      createdAt: nowMs,
+    })
+    const jevA = new JevUsageRepo(primary.db, { batchSize: 1 })
+    jevA.record({
+      id: 'jev-a-1',
+      created_at: nowIso,
+      request_id: 'req-a-1',
+      provider: 'hajimi',
+      model: 'jev-m',
+      key_fingerprint: 'fp-key-a',
+      http_status: 200,
+      outcome: 'success',
+      duration_ms: 10,
+      input_tokens: 5,
+      output_tokens: 5,
+      estimated_cost_nano_usd: 100,
+      input_nano_usd_per_token: 10,
+      output_nano_usd_per_token: 10,
+      pricing_basis: 'exact',
+    })
+    await jevA.close()
+    new RefusalDeviceBlocksRepo(primary.db).blockSession(
+      { sessionId: 'ban-sess-a' },
+      { reason: 'upstream_400', now: nowMs },
+    )
+    new RefusalGuardsRepo(primary.db).remember({
+      fingerprint: 'fp-guard-a',
+      model: 'claude-sonnet-4-6',
+      expiresAt: futureIso,
+    })
+    new RefusalSessionBlocksRepo(primary.db).block({ sessionId: 'perm-sess-a' })
+
+    // 1. Bare secondary PgSyncDb (no explicit pgPool and no db.pgPool): must NOT touch primary getPgPool().
+    new AccountsRepo(secondary.db).insert({ account_id: 'acct-only-b', email: 'b@example.com', status: 'active' })
+    const rtB = new AccountRuntimeRepo(secondary.db)
+    const snapsB1 = await rtB.listAllSnapshotsAsync()
+    assert.deepEqual([...snapsB1.keys()], ['acct-only-b'])
+
+    const dsgB1 = new DailySessionGateRepo(secondary.db)
+    assert.equal(dsgB1.isPgAsyncMode, false, 'unattached secondary PgSyncDb must not bind primary getPgPool()')
+    assert.equal(dsgB1.hasPersistentStore, true, 'unattached secondary PgSyncDb must retain sync PgSyncDb store')
+    await dsgB1.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-b',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-b1',
+      vmId: 'vm-b',
+      createdAt: nowMs,
+    })
+    assert.deepEqual(
+      (await dsgB1.listSinceAsync('anthropic', 0)).map((r) => r.session_id),
+      ['sess-b1'],
+    )
+    assert.equal(await dsgA.hasCommittedSessionAsync('anthropic', 'acct-b', 'sess-b1'), false)
+
+    const jevB1 = new JevUsageRepo(secondary.db, { batchSize: 1 })
+    jevB1.record({
+      id: 'jev-b-1',
+      created_at: nowIso,
+      request_id: 'req-b-1',
+      provider: 'hajimi',
+      model: 'jev-m',
+      key_fingerprint: 'fp-key-b1',
+      http_status: 200,
+      outcome: 'success',
+      duration_ms: 12,
+      input_tokens: 8,
+      output_tokens: 4,
+      estimated_cost_nano_usd: 120,
+      input_nano_usd_per_token: 10,
+      output_nano_usd_per_token: 10,
+      pricing_basis: 'exact',
+    })
+    await jevB1.close()
+    assert.equal(
+      Number(
+        (await primary.pgPool.query("SELECT COUNT(*)::int AS c FROM jev_usage_events WHERE id = 'jev-b-1'")).rows[0].c,
+      ),
+      0,
+    )
+
+    const devBlocksB1 = new RefusalDeviceBlocksRepo(secondary.db)
+    devBlocksB1.blockSession({ sessionId: 'ban-sess-b' }, { reason: 'upstream_400', now: nowMs })
+    assert.equal(await devBlocksB1.countAsync(nowIso), 1)
+    assert.deepEqual(
+      (await devBlocksB1.listAsync(10, nowIso)).map((r) => r.identity_value),
+      ['ban-sess-b'],
+    )
+
+    const guardsB1 = new RefusalGuardsRepo(secondary.db)
+    guardsB1.remember({ fingerprint: 'fp-guard-b', model: 'claude-sonnet-4-6', expiresAt: futureIso })
+    assert.equal(await guardsB1.countAsync(nowIso), 1)
+    assert.deepEqual(
+      (await guardsB1.listAsync(10, nowIso)).map((r) => r.fingerprint),
+      ['fp-guard-b'],
+    )
+
+    const sessBlocksB1 = new RefusalSessionBlocksRepo(secondary.db)
+    sessBlocksB1.block({ sessionId: 'perm-sess-b' })
+    assert.equal(await sessBlocksB1.countAsync(), 1)
+    assert.deepEqual(
+      (await sessBlocksB1.listAsync(10)).map((r) => r.session_id),
+      ['perm-sess-b'],
+    )
+
+    // 2. Attaching `secondary.db.pgPool = secondary.pgPool` routes async methods to schema B's pool (never schema A).
+    secondary.db.pgPool = secondary.pgPool
+    const dsgB2 = new DailySessionGateRepo(secondary.db)
+    assert.equal(dsgB2.isPgAsyncMode, true)
+    await dsgB2.recordCreationAsync({
+      platform: 'anthropic',
+      accountKey: 'acct-b',
+      dayKey: '2026-12-09',
+      sessionId: 'sess-b2',
+      vmId: 'vm-b',
+      createdAt: nowMs + 1,
+    })
+    assert.deepEqual((await dsgB2.listSinceAsync('anthropic', 0)).map((r) => r.session_id).sort(), [
+      'sess-b1',
+      'sess-b2',
+    ])
+    assert.deepEqual(
+      (await dsgA.listSinceAsync('anthropic', 0)).map((r) => r.session_id),
+      ['sess-a'],
+    )
+    assert.deepEqual([...(await rtB.listAllSnapshotsAsync()).keys()], ['acct-only-b'])
+    const jevB2 = new JevUsageRepo(secondary.db)
+    const keysB2 = await jevB2.configuredKeysAsync([{ key_fingerprint: 'fp-key-b1', label: 'B1' }])
+    assert.equal(Number(keysB2[0].requests), 1)
+    await jevB2.close()
+
+    const devBlocksB2 = new RefusalDeviceBlocksRepo(secondary.db)
+    const guardsB2 = new RefusalGuardsRepo(secondary.db)
+    const sessBlocksB2 = new RefusalSessionBlocksRepo(secondary.db)
+    assert.equal((await devBlocksB2.listAsync(10, nowIso))[0].identity_value, 'ban-sess-b')
+    assert.equal((await guardsB2.listAsync(10, nowIso))[0].fingerprint, 'fp-guard-b')
+    assert.equal((await sessBlocksB2.listAsync(10))[0].session_id, 'perm-sess-b')
+  } finally {
+    await secondary.close()
+    await primary.close()
+  }
 })

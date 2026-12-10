@@ -37,8 +37,8 @@ import {
   type CragOrderActivationRecovery,
 } from '@/features/vm/crag-subscription-errors'
 import {
-  cragHostOrdersQueryOptions,
   cragHostStatusQueryOptions,
+  geminiCragOrdersQueryOptions,
   geminiCragSubscriptionQueryOptions,
   type CragHostStatus,
   type GeminiHostStatus,
@@ -272,6 +272,8 @@ function hostRedemptionError(error: unknown) {
   switch (isApiError(error) ? error.code : undefined) {
     case 'crag_subscription_invalid_request':
       return '请输入有效的订阅使用券'
+    case 'crag_subscription_origin_denied':
+      return '当前页面来源校验未通过，请刷新面板或检查反向代理 Host 头配置后重试。'
     case 'redeem_unavailable':
       return '此码不可用于本机订阅或已失效'
     case 'host_redeem_conflict':
@@ -442,26 +444,31 @@ function HostSummary({
       aria-label='CRAG 订阅与运行概况'
       className='overflow-hidden rounded-xl border bg-card'
     >
-      <dl className='grid grid-cols-2 gap-px bg-border sm:grid-cols-3 lg:grid-cols-5'>
+      <dl className='grid grid-cols-2 gap-px bg-border/70 sm:grid-cols-3 lg:grid-cols-5'>
         {fields.map(([label, value]) => (
-          <div key={label} className='min-w-0 bg-card px-4 py-3'>
-            <dt className='text-xs text-muted-foreground'>{label}</dt>
-            <dd className='mt-1 font-semibold wrap-anywhere tabular-nums'>
+          <div key={label} className='min-w-0 bg-card px-3.5 py-2.5'>
+            <dt className='text-[11px] font-medium text-muted-foreground'>
+              {label}
+            </dt>
+            <dd className='mt-0.5 text-sm font-semibold wrap-anywhere tabular-nums'>
               {value}
             </dd>
           </div>
         ))}
       </dl>
       {runtime?.host_over_limit === true ? (
-        <p role='alert' className='border-t px-4 py-2 text-sm text-destructive'>
+        <p
+          role='alert'
+          className='border-t border-destructive/20 bg-destructive/5 px-3.5 py-1.5 text-xs font-medium text-destructive'
+        >
           宿主订阅超额，仅超额槽暂停调度
         </p>
       ) : null}
-      <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t px-4 py-2 text-sm'>
+      <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t bg-muted/20 px-3.5 py-1.5 text-xs'>
         <p className='min-w-0 text-muted-foreground'>
           本机与集群的 Docker、KVM 槽共享同一份订阅额度
         </p>
-        <Button size='sm' variant='link' className='px-0' asChild>
+        <Button size='sm' variant='link' className='h-6 px-0 text-xs' asChild>
           <Link to='/wrap'>前往内核页切换 VM 内核</Link>
         </Button>
       </div>
@@ -734,26 +741,68 @@ function HostOverview({
   return (
     <section
       aria-labelledby='crag-host-overview'
-      className='space-y-3 rounded-lg border bg-card p-4'
+      className='space-y-2.5 rounded-xl border bg-card p-3.5 sm:px-4'
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-2'>
-          <h2 id='crag-host-overview' className='font-semibold'>
+          <h2 id='crag-host-overview' className='text-sm font-semibold'>
             本机订阅
           </h2>
+          <span className='text-xs text-muted-foreground'>
+            快捷兑换使用券与同步本机权益
+          </span>
         </div>
-        <Button
-          size='sm'
-          variant='ghost'
-          disabled={host.isFetching || !!action}
-          onClick={() => void host.refetch()}
-        >
-          刷新本机订阅
-        </Button>
+        <div className='flex flex-wrap items-center gap-1.5'>
+          {canRecover ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              disabled={!!action}
+              onClick={() => void updateHost('recover')}
+            >
+              {action === 'recover' ? '正在同步…' : '继续同步'}
+            </Button>
+          ) : null}
+          {syncPending && packageChanged ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              disabled={!!action}
+              onClick={() => setConfirmRecovery(true)}
+            >
+              使用当前发行包恢复原兑换
+            </Button>
+          ) : null}
+          {status?.upgrade_available && !status.reclaim_supported ? (
+            <Button
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              disabled={!!action}
+              onClick={() => setConfirmUpgrade(true)}
+            >
+              启用槽位回收
+            </Button>
+          ) : null}
+          <Button
+            size='sm'
+            variant='ghost'
+            className='h-7 text-xs'
+            disabled={host.isFetching || !!action}
+            onClick={() => void host.refetch()}
+          >
+            刷新本机订阅
+          </Button>
+        </div>
       </div>
+
       {status?.credential_recovery ? (
-        <div className='space-y-2'>
-          <p role='alert' className='text-sm text-destructive'>
+        <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2'>
+          <p role='alert' className='text-xs text-destructive'>
             {cragCredentialRecoveryFaults[status.credential_recovery] ??
               cragSubscriptionErrors.auth_forbidden}
           </p>
@@ -763,6 +812,7 @@ function HostOverview({
               type='button'
               variant='outline'
               size='sm'
+              className='h-7 shrink-0 text-xs'
               disabled={host.isFetching || !!action}
               onClick={() => void rebuildIdentity()}
             >
@@ -771,72 +821,153 @@ function HostOverview({
           ) : null}
         </div>
       ) : null}
-      {status ? (
-        <>
-          <dl className='grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm tabular-nums [&_dd]:wrap-anywhere [&_dt]:text-muted-foreground'>
-            <dt>套餐编号 / 每期时长</dt>
-            <dd>
-              {status.sku ?? '—'} /{' '}
-              {status.months != null ? `${status.months} 个月` : '—'}
-            </dd>
-            <dt>下次额度到期</dt>
-            <dd>
-              {status.expires_at == null ? (
-                '—'
-              ) : (
-                <SubscriptionTime seconds={status.expires_at} />
-              )}
-            </dd>
-            <dt>订阅总额度 / 已占用</dt>
-            <dd>
-              {quotaLabel(status.slot_limit)} / {quotaLabel(status.used_slots)}
-            </dd>
-            <dt>适用 VM / 已启用</dt>
-            <dd>
-              {quotaLabel(status.total_slots)} /{' '}
-              {quotaLabel(status.enabled_slots)}
-            </dd>
-            <dt>订阅槽运行 / 还可运行</dt>
-            <dd>
-              {quotaLabel(status.runtime?.host_running_vms)} /{' '}
-              {quotaLabel(status.runtime?.host_runtime_available)}
-            </dd>
-            <dt>权益修订号</dt>
-            <dd>{status.revision ?? '—'}</dd>
-          </dl>
-          <details className='rounded-md border px-3 text-sm'>
-            <summary className='cursor-pointer py-2 font-medium'>
-              原始状态数据（JSON）
-            </summary>
-            <p className='text-xs text-muted-foreground'>
-              仅显示面板状态响应，不含签名权益、兑换码或密钥。可能包含 VM ID。
-            </p>
-            <pre className='my-3 max-h-72 overflow-auto rounded bg-muted p-3 text-xs wrap-anywhere whitespace-pre-wrap'>
-              {JSON.stringify(status, null, 2)}
-            </pre>
-          </details>
-        </>
-      ) : null}
-      {reclaimPending && !status?.reclaim_supported ? (
-        <p className='text-sm text-muted-foreground'>
-          旧订阅的已删除绑定待启用槽位回收。
-        </p>
-      ) : null}
-      {status?.upgrade_available && !status.reclaim_supported ? (
-        <Button
-          size='sm'
-          variant='outline'
-          disabled={!!action}
-          onClick={() => setConfirmUpgrade(true)}
+
+      {!syncPending ? (
+        <form
+          autoComplete='off'
+          aria-label='兑换订阅使用券'
+          className='space-y-1.5 rounded-lg border border-border/70 bg-muted/25 p-2.5'
+          onSubmit={(event) => {
+            event.preventDefault()
+            void updateHost('redeem')
+          }}
         >
-          启用槽位回收
-        </Button>
+          <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
+            <label className='grid min-w-0 flex-1 gap-1 text-xs font-medium'>
+              <span>订阅使用券</span>
+              <Input
+                type='password'
+                autoComplete='off'
+                className='h-9 bg-background font-mono text-xs'
+                placeholder='粘贴 CRAGR1.… 或 CGG1-…（自动识别 Claude CRAG / CRAGGemini）'
+                value={code}
+                disabled={!!action}
+                aria-describedby='crag-host-redeem-help'
+                onChange={(event) => {
+                  setCode(event.target.value)
+                  setNotice(undefined)
+                }}
+              />
+            </label>
+            <Button
+              type='submit'
+              size='sm'
+              className='h-9 shrink-0 px-4'
+              disabled={!code.trim() || !!action}
+            >
+              {action === 'redeem' ? '正在兑换…' : '兑换到本机'}
+            </Button>
+          </div>
+          <p
+            id='crag-host-redeem-help'
+            className='text-[11px] leading-relaxed text-muted-foreground'
+          >
+            每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。Claude
+            订阅码增加本机槽位；CRAGGemini 兑换码（CRAGR1.… 或旧版
+            CGG1-，支持多码叠加）也可直接在此自动识别兑换，不占用 Claude 槽位。
+          </p>
+        </form>
       ) : null}
-      {status?.reclaim_supported ? (
-        <p className='text-sm text-muted-foreground'>
-          删除槽位或切回 cli-node 后，经回收确认释放绑定额度。仅停止不立即回收。
+
+      {notice ? (
+        <p
+          role={notice.error ? 'alert' : 'status'}
+          className={
+            notice.error
+              ? 'rounded-md border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs text-destructive'
+              : 'rounded-md border border-emerald-500/25 bg-emerald-500/5 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300'
+          }
+        >
+          {notice.text}
         </p>
       ) : null}
+
+      {probeFailed ? (
+        <p role='status' className='text-xs text-muted-foreground'>
+          槽位探测失败。请点击「刷新本机订阅」重试探测。
+        </p>
+      ) : null}
+      <p className='text-xs text-muted-foreground empty:sr-only'>
+        {syncPending
+          ? '继续同步会核对原码；新码请等原兑换确认后再提交。'
+          : host.isError || status?.state === 'unavailable'
+            ? '无法确认本机权益，请刷新后重试。'
+            : probeFailed
+              ? ''
+              : status && !status.ready
+                ? '切换 VM 内核到 CRAG 不受额度限制；只有真正调度运行时才占用槽位。本机与集群的 VM 共享同一份槽位。'
+                : '充值只增加可用槽位，不会自动把 VM 切到 CRAG。切换内核随时可做，到内核页为目标 VM 操作即可。'}
+      </p>
+
+      {status ? (
+        <div className='space-y-2 border-t pt-2.5'>
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums sm:grid-cols-3 lg:grid-cols-6 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground'>
+            <div>
+              <dt>套餐编号 / 每期时长</dt>
+              <dd>
+                {status.sku ?? '—'} /{' '}
+                {status.months != null ? `${status.months} 个月` : '—'}
+              </dd>
+            </div>
+            <div>
+              <dt>下次额度到期</dt>
+              <dd>
+                {status.expires_at == null ? (
+                  '—'
+                ) : (
+                  <SubscriptionTime seconds={status.expires_at} />
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>订阅总额度 / 已占用</dt>
+              <dd>
+                {quotaLabel(status.slot_limit)} /{' '}
+                {quotaLabel(status.used_slots)}
+              </dd>
+            </div>
+            <div>
+              <dt>适用 VM / 已启用</dt>
+              <dd>
+                {quotaLabel(status.total_slots)} /{' '}
+                {quotaLabel(status.enabled_slots)}
+              </dd>
+            </div>
+            <div>
+              <dt>订阅槽运行 / 还可运行</dt>
+              <dd>
+                {quotaLabel(status.runtime?.host_running_vms)} /{' '}
+                {quotaLabel(status.runtime?.host_runtime_available)}
+              </dd>
+            </div>
+            <div>
+              <dt>权益修订号</dt>
+              <dd>{status.revision ?? '—'}</dd>
+            </div>
+          </dl>
+          <div className='flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground'>
+            <span>
+              {reclaimPending && !status.reclaim_supported
+                ? '旧订阅的已删除绑定待启用槽位回收。'
+                : status.reclaim_supported
+                  ? '删除槽位或切回 cli-node 后，经回收确认释放绑定额度。仅停止不立即回收。'
+                  : ''}
+            </span>
+            <details className='w-full rounded-md border border-border/70 px-2.5 text-xs'>
+              <summary className='cursor-pointer py-1.5 font-medium text-muted-foreground hover:text-foreground'>
+                原始状态数据（JSON）
+              </summary>
+              <p className='text-[11px] text-muted-foreground'>
+                仅显示面板状态响应，不含签名权益、兑换码或密钥。可能包含 VM ID。
+              </p>
+              <pre className='my-2 max-h-60 overflow-auto rounded bg-muted p-2.5 text-[11px] wrap-anywhere whitespace-pre-wrap'>
+                {JSON.stringify(status, null, 2)}
+              </pre>
+            </details>
+          </div>
+        </div>
+      ) : null}
+
       <ConfirmDialog
         open={confirmUpgrade}
         onOpenChange={(open) => {
@@ -856,44 +987,6 @@ function HostOverview({
         isLoading={upgrading}
         handleConfirm={() => void upgrade()}
       />
-      {probeFailed ? (
-        <p role='status' className='text-sm text-muted-foreground'>
-          槽位探测失败。请点击「刷新本机订阅」重试探测。
-        </p>
-      ) : null}
-      <p className='text-sm text-muted-foreground empty:sr-only'>
-        {syncPending
-          ? '继续同步会核对原码；新码请等原兑换确认后再提交。'
-          : host.isError || status?.state === 'unavailable'
-            ? '无法确认本机权益，请刷新后重试。'
-            : probeFailed
-              ? ''
-              : status && !status.ready
-                ? '切换 VM 内核到 CRAG 不受额度限制；只有真正调度运行时才占用槽位。本机与集群的 VM 共享同一份槽位。'
-                : '充值只增加可用槽位，不会自动把 VM 切到 CRAG。切换内核随时可做，到内核页为目标 VM 操作即可。'}
-      </p>
-      {canRecover ? (
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          disabled={!!action}
-          onClick={() => void updateHost('recover')}
-        >
-          {action === 'recover' ? '正在同步…' : '继续同步'}
-        </Button>
-      ) : null}
-      {syncPending && packageChanged ? (
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          disabled={!!action}
-          onClick={() => setConfirmRecovery(true)}
-        >
-          使用当前发行包恢复原兑换
-        </Button>
-      ) : null}
       <ConfirmDialog
         open={confirmRecovery}
         onOpenChange={(open) => {
@@ -906,61 +999,6 @@ function HostOverview({
         isLoading={action === 'recover'}
         handleConfirm={() => void updateHost('recover', true)}
       />
-      {!syncPending ? (
-        <form
-          autoComplete='off'
-          aria-label='兑换订阅使用券'
-          className='max-w-xl space-y-2 border-t pt-3'
-          onSubmit={(event) => {
-            event.preventDefault()
-            void updateHost('redeem')
-          }}
-        >
-          <label className='grid gap-1 text-sm'>
-            订阅使用券
-            <Input
-              type='password'
-              autoComplete='off'
-              value={code}
-              disabled={!!action}
-              aria-describedby='crag-host-redeem-help'
-              onChange={(event) => {
-                setCode(event.target.value)
-                setNotice(undefined)
-              }}
-            />
-          </label>
-          <p
-            id='crag-host-redeem-help'
-            className='text-sm text-muted-foreground'
-          >
-            每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。 Claude
-            订阅码增加本机槽位；CRAGGemini 兑换码（CRAGR1.… 或旧版
-            CGG1-）也可直接在此自动识别兑换（或点右上角「兑换
-            CRAGGemini」），不占用 Claude 槽位。
-          </p>
-          <Button type='submit' size='sm' disabled={!code.trim() || !!action}>
-            {action === 'redeem' ? '正在兑换…' : '兑换到本机'}
-          </Button>
-          <div className='rounded-md border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs leading-5 text-muted-foreground'>
-            <strong className='font-medium text-foreground'>
-              CRAGGemini 兑换码说明：
-            </strong>
-            1 个月 / 10 槽兑换码（¥100，¥10/槽，支持多码叠加）；首批测试支持 7
-            天 / 10 槽测试兑换码（单码可用 100 次，不同宿主机各 1
-            次、同机幂等）。可直接在此输入兑换，或点右上角「兑换
-            CRAGGemini」完成兑换。
-          </div>
-        </form>
-      ) : null}
-      {notice ? (
-        <p
-          role={notice.error ? 'alert' : 'status'}
-          className={notice.error ? 'text-sm text-destructive' : 'text-sm'}
-        >
-          {notice.text}
-        </p>
-      ) : null}
     </section>
   )
 }
@@ -1132,22 +1170,24 @@ function GeminiHostSummary({ status }: { status?: GeminiHostStatus }) {
       aria-label='CRAGGemini 订阅与席位概况'
       className='overflow-hidden rounded-xl border bg-card'
     >
-      <dl className='grid grid-cols-2 gap-px bg-border sm:grid-cols-3 lg:grid-cols-5'>
+      <dl className='grid grid-cols-2 gap-px bg-border/70 sm:grid-cols-3 lg:grid-cols-5'>
         {fields.map(([label, value]) => (
-          <div key={label} className='min-w-0 bg-card px-4 py-3'>
-            <dt className='text-xs text-muted-foreground'>{label}</dt>
-            <dd className='mt-1 font-semibold wrap-anywhere tabular-nums'>
+          <div key={label} className='min-w-0 bg-card px-3.5 py-2.5'>
+            <dt className='text-[11px] font-medium text-muted-foreground'>
+              {label}
+            </dt>
+            <dd className='mt-0.5 text-sm font-semibold wrap-anywhere tabular-nums'>
               {value}
             </dd>
           </div>
         ))}
       </dl>
-      <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t px-4 py-2 text-sm'>
+      <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t bg-muted/20 px-3.5 py-1.5 text-xs'>
         <p className='min-w-0 text-muted-foreground'>
           CRAGGemini 订阅与 Claude CRAG 互相独立，仅用于本机 Google OAuth Gemini
           环境席位，不占用 Claude 槽位。
         </p>
-        <Button size='sm' variant='link' className='px-0' asChild>
+        <Button size='sm' variant='link' className='h-6 px-0 text-xs' asChild>
           <Link to='/import' search={{ tab: 'gemini' }}>
             前往 Gemini 宿主环境管理席位
           </Link>
@@ -1192,6 +1232,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
       setNotice({ text: 'CRAGGemini 宿主机订阅状态已同步。' })
     } catch (error) {
@@ -1223,6 +1266,9 @@ function GeminiHostOverview({
       qc.setQueryData(geminiCragSubscriptionQueryOptions().queryKey, next)
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
+      })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
       })
       onUpdated()
       setNotice({
@@ -1278,6 +1324,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       onUpdated()
     } catch (error) {
       const details = isApiError(error)
@@ -1325,6 +1374,9 @@ function GeminiHostOverview({
       await qc.invalidateQueries({
         queryKey: geminiInventoryOptions().queryKey,
       })
+      await qc.invalidateQueries({
+        queryKey: geminiCragOrdersQueryOptions().queryKey,
+      })
       setClaimOrderId('')
       onUpdated()
       setNotice({ text: '已通过订单号将 CRAGGemini 订阅取回到当前宿主机。' })
@@ -1344,15 +1396,21 @@ function GeminiHostOverview({
   return (
     <section
       aria-labelledby='crag-gemini-host-overview'
-      className='space-y-3 rounded-lg border bg-card p-4'
+      className='space-y-2.5 rounded-xl border bg-card p-3.5 sm:px-4'
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
-        <h2 id='crag-gemini-host-overview' className='font-semibold'>
-          本机 CRAGGemini 订阅
-        </h2>
+        <div className='flex flex-wrap items-center gap-2'>
+          <h2 id='crag-gemini-host-overview' className='text-sm font-semibold'>
+            本机 CRAGGemini 订阅
+          </h2>
+          <span className='text-xs text-muted-foreground'>
+            快捷兑换使用券与换机取回
+          </span>
+        </div>
         <Button
           size='sm'
           variant='ghost'
+          className='h-7 text-xs'
           disabled={host.isFetching || !!action}
           onClick={() => void syncHost()}
         >
@@ -1361,8 +1419,8 @@ function GeminiHostOverview({
       </div>
       {status?.credential_recovery === 'host_id_collision' ||
       notice?.collision ? (
-        <div className='space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3'>
-          <p role='alert' className='text-sm text-destructive'>
+        <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2'>
+          <p role='alert' className='text-xs text-destructive'>
             CRAGGemini
             授权中心检测到本机设备标识与其他宿主机冲突（常见于克隆镜像未重置
             /etc/machine-id）。重建本机标识后即可重新兑换或凭订单号取回权益。
@@ -1371,6 +1429,7 @@ function GeminiHostOverview({
             type='button'
             variant='outline'
             size='sm'
+            className='h-7 shrink-0 text-xs'
             disabled={host.isFetching || !!action}
             onClick={() => void rebuildIdentity()}
           >
@@ -1378,102 +1437,130 @@ function GeminiHostOverview({
           </Button>
         </div>
       ) : null}
-      {status ? (
-        <dl className='grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm tabular-nums [&_dd]:wrap-anywhere [&_dt]:text-muted-foreground'>
-          <dt>加密载荷状态</dt>
-          <dd>{status.configured ? '已就绪' : '未安装或校验失败'}</dd>
-          <dt>下次额度到期</dt>
-          <dd>
-            {status.expires_at == null ? (
-              '—'
-            ) : (
-              <SubscriptionTime seconds={status.expires_at} />
-            )}
-          </dd>
-          <dt>席位总额度 / 已占用 / 可用</dt>
-          <dd>
-            {quotaLabel(status.slot_limit)} / {quotaLabel(status.used_slots)} /{' '}
-            {quotaLabel(status.available_slots)}
-          </dd>
-          <dt>权益修订号</dt>
-          <dd>{status.revision ?? '—'}</dd>
-        </dl>
-      ) : null}
-      <form
-        autoComplete='off'
-        aria-label='兑换 CRAGGemini 订阅码'
-        className='max-w-xl space-y-2 border-t pt-3'
-        onSubmit={(event) => {
-          event.preventDefault()
-          void redeemVoucher()
-        }}
-      >
-        <label className='grid gap-1 text-sm'>
-          CRAGGemini 兑换码
-          <Input
-            type='password'
-            autoComplete='off'
-            value={code}
-            disabled={!!action}
-            placeholder='输入 CRAGR1.… 兑换码'
-            onChange={(event) => {
-              setCode(event.target.value)
-              setNotice(undefined)
-            }}
-          />
-        </label>
-        <p className='text-xs text-muted-foreground'>
-          支持 CRAGGemini
-          宿主机兑换码（CRAGR1.…，可多码叠加）与旧版内核授权码（CGG1-…）；独立于
-          Claude CRAG 状态，即使 Claude 待同步也可直接兑换。
-        </p>
-        <Button type='submit' size='sm' disabled={!code.trim() || !!action}>
-          {action === 'redeem' ? '正在兑换…' : '兑换 CRAGGemini'}
-        </Button>
-      </form>
-      <form
-        autoComplete='off'
-        aria-label='用订单号取回 CRAGGemini 订阅'
-        className='max-w-xl space-y-2 border-t pt-3'
-        onSubmit={(event) => {
-          event.preventDefault()
-          void claimOrder()
-        }}
-      >
-        <label className='grid gap-1 text-sm'>
-          换机凭订单号取回订阅
-          <Input
-            autoComplete='off'
-            spellCheck={false}
-            value={claimOrderId}
-            disabled={!!action}
-            placeholder='输入原购买订单号（UUID）'
-            onChange={(event) => {
-              setClaimOrderId(event.target.value)
-              setNotice(undefined)
-            }}
-          />
-        </label>
-        <p className='text-xs text-muted-foreground'>
-          旧服务器重装或损毁时，输入购买记录中的订单号即可将对应 CRAGGemini
-          订阅剩余时长与席位取回至当前宿主机。
-        </p>
-        <Button
-          type='submit'
-          size='sm'
-          variant='outline'
-          disabled={!claimOrderId.trim() || !!action}
+
+      <div className='grid gap-2.5 lg:grid-cols-2'>
+        <form
+          autoComplete='off'
+          aria-label='兑换 CRAGGemini 订阅码'
+          className='space-y-1.5 rounded-lg border border-border/70 bg-muted/25 p-2.5'
+          onSubmit={(event) => {
+            event.preventDefault()
+            void redeemVoucher()
+          }}
         >
-          {action === 'claim' ? '正在取回…' : '按订单号取回订阅'}
-        </Button>
-      </form>
+          <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
+            <label className='grid min-w-0 flex-1 gap-1 text-xs font-medium'>
+              <span>CRAGGemini 兑换码</span>
+              <Input
+                type='password'
+                autoComplete='off'
+                className='h-9 bg-background font-mono text-xs'
+                value={code}
+                disabled={!!action}
+                placeholder='输入 CRAGR1.… 或 CGG1-… 兑换码'
+                onChange={(event) => {
+                  setCode(event.target.value)
+                  setNotice(undefined)
+                }}
+              />
+            </label>
+            <Button
+              type='submit'
+              size='sm'
+              className='h-9 shrink-0 px-3.5'
+              disabled={!code.trim() || !!action}
+            >
+              {action === 'redeem' ? '正在兑换…' : '兑换 CRAGGemini'}
+            </Button>
+          </div>
+          <p className='text-[11px] text-muted-foreground'>
+            支持一次性使用权券、月度席位券（CRAGR1.…，可多码叠加）与旧版内核授权码（CGG1-…）。
+          </p>
+        </form>
+
+        <form
+          autoComplete='off'
+          aria-label='用订单号取回 CRAGGemini 订阅'
+          className='space-y-1.5 rounded-lg border border-border/70 bg-muted/25 p-2.5'
+          onSubmit={(event) => {
+            event.preventDefault()
+            void claimOrder()
+          }}
+        >
+          <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
+            <label className='grid min-w-0 flex-1 gap-1 text-xs font-medium'>
+              <span>换机凭订单号取回订阅</span>
+              <Input
+                autoComplete='off'
+                spellCheck={false}
+                className='h-9 bg-background font-mono text-xs'
+                value={claimOrderId}
+                disabled={!!action}
+                placeholder='输入原购买订单号（UUID）'
+                onChange={(event) => {
+                  setClaimOrderId(event.target.value)
+                  setNotice(undefined)
+                }}
+              />
+            </label>
+            <Button
+              type='submit'
+              size='sm'
+              variant='outline'
+              className='h-9 shrink-0 px-3'
+              disabled={!claimOrderId.trim() || !!action}
+            >
+              {action === 'claim' ? '正在取回…' : '按订单号取回订阅'}
+            </Button>
+          </div>
+          <p className='text-[11px] text-muted-foreground'>
+            旧服务器重装或损毁时，凭原订单号即可取回对应 CRAGGemini
+            剩余时长与席位。
+          </p>
+        </form>
+      </div>
+
       {notice ? (
         <p
           role={notice.error ? 'alert' : 'status'}
-          className={notice.error ? 'text-sm text-destructive' : 'text-sm'}
+          className={
+            notice.error
+              ? 'rounded-md border border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs text-destructive'
+              : 'rounded-md border border-emerald-500/25 bg-emerald-500/5 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300'
+          }
         >
           {notice.text}
         </p>
+      ) : null}
+
+      {status ? (
+        <dl className='grid grid-cols-2 gap-x-4 gap-y-2 border-t pt-2.5 text-xs tabular-nums sm:grid-cols-4 [&_dd]:font-medium [&_dd]:wrap-anywhere [&_dt]:text-[11px] [&_dt]:text-muted-foreground'>
+          <div>
+            <dt>加密载荷状态</dt>
+            <dd>{status.configured ? '已就绪' : '未安装或校验失败'}</dd>
+          </div>
+          <div>
+            <dt>下次额度到期</dt>
+            <dd>
+              {status.expires_at == null ? (
+                '—'
+              ) : (
+                <SubscriptionTime seconds={status.expires_at} />
+              )}
+            </dd>
+          </div>
+          <div>
+            <dt>席位总额度 / 已占用 / 可用</dt>
+            <dd>
+              {quotaLabel(status.slot_limit)} / {quotaLabel(status.used_slots)}{' '}
+              / {quotaLabel(status.available_slots)}
+            </dd>
+          </div>
+          <div>
+            <dt>权益修订号</dt>
+            <dd>{status.revision ?? '—'}</dd>
+          </div>
+        </dl>
       ) : null}
     </section>
   )
@@ -1510,6 +1597,22 @@ function GeminiSubscriptionView({
           />
         ) : null
       }
+      hostDeck={
+        isAdmin
+          ? (onUpdated) => {
+              const handleUpdated = () => {
+                onUpdated()
+                refreshArtifacts()
+              }
+              return (
+                <GeminiHostOverview
+                  host={geminiHost}
+                  onUpdated={handleUpdated}
+                />
+              )
+            }
+          : null
+      }
       overview={
         isAdmin
           ? (onUpdated, ctx) => {
@@ -1518,18 +1621,7 @@ function GeminiSubscriptionView({
                 refreshArtifacts()
               }
               return (
-                <div className='space-y-6'>
-                  <ArtifactDownload
-                    product='craggemini'
-                    variant='card'
-                    showVersionPicker
-                    hideSubscribeLink
-                    refreshSignal={
-                      geminiHost.isError
-                        ? null
-                        : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
-                    }
-                  />
+                <div className='space-y-4'>
                   <CragCloudOrdersPanel
                     product='craggemini'
                     hostIdOverride={
@@ -1540,9 +1632,16 @@ function GeminiSubscriptionView({
                     onRenewOrder={ctx.onRenewOrder}
                     onHostChanged={handleUpdated}
                   />
-                  <GeminiHostOverview
-                    host={geminiHost}
-                    onUpdated={handleUpdated}
+                  <ArtifactDownload
+                    product='craggemini'
+                    variant='card'
+                    showVersionPicker
+                    hideSubscribeLink
+                    refreshSignal={
+                      geminiHost.isError
+                        ? null
+                        : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
+                    }
                   />
                 </div>
               )
@@ -1614,10 +1713,22 @@ export function CragSubscriptionPage() {
       isAdmin={isAdmin}
       host={host.isError ? undefined : host.data}
       productSwitcher={productSwitcher}
+      hostDeck={
+        isAdmin
+          ? (onUpdated) => <HostOverview host={host} onUpdated={onUpdated} />
+          : null
+      }
       overview={
         isAdmin
           ? (onUpdated, ctx) => (
-              <div className='space-y-6'>
+              <div className='space-y-4'>
+                <CragCloudOrdersPanel
+                  host={host.isError ? undefined : host.data}
+                  channels={ctx.channels}
+                  busy={ctx.busy}
+                  onRenewOrder={ctx.onRenewOrder}
+                  onHostChanged={onUpdated}
+                />
                 <ArtifactDownload
                   product='crag'
                   variant='card'
@@ -1629,14 +1740,6 @@ export function CragSubscriptionPage() {
                       : `${host.data?.state ?? ''}:${host.data?.revision ?? ''}`
                   }
                 />
-                <CragCloudOrdersPanel
-                  host={host.isError ? undefined : host.data}
-                  channels={ctx.channels}
-                  busy={ctx.busy}
-                  onRenewOrder={ctx.onRenewOrder}
-                  onHostChanged={onUpdated}
-                />
-                <HostOverview host={host} onUpdated={onUpdated} />
               </div>
             )
           : null
@@ -1659,6 +1762,7 @@ function ShopOrders({
   shopApiRoot,
   productSwitcher,
   summary,
+  hostDeck,
   isAdmin,
   host,
   owner,
@@ -1669,6 +1773,7 @@ function ShopOrders({
   shopApiRoot?: string
   productSwitcher?: ReactNode
   summary?: ReactNode
+  hostDeck?: ((onUpdated: () => void) => ReactNode) | null
   isAdmin: boolean
   host?: CragHostStatus
   owner: string
@@ -1931,6 +2036,12 @@ function ShopOrders({
               void qc.invalidateQueries({
                 queryKey: geminiInventoryOptions().queryKey,
               })
+              void qc.invalidateQueries({
+                queryKey: geminiCragSubscriptionQueryOptions().queryKey,
+              })
+              void qc.invalidateQueries({
+                queryKey: geminiCragOrdersQueryOptions().queryKey,
+              })
               void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
               void qc.invalidateQueries({
                 queryKey: artifactCatalogQueryKey('craggemini'),
@@ -1938,9 +2049,6 @@ function ShopOrders({
             } else {
               void qc.invalidateQueries({
                 queryKey: cragHostStatusQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: cragHostOrdersQueryOptions().queryKey,
               })
             }
           }
@@ -2457,6 +2565,15 @@ function ShopOrders({
           >
             查看订单
           </Button>
+          {isAdmin && !device ? (
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => showSection('crag-atomic-orders')}
+            >
+              原子订单与续费
+            </Button>
+          ) : null}
           {!isGemini ? (
             <Button size='sm' variant='outline' asChild>
               {device ? (
@@ -2478,20 +2595,36 @@ function ShopOrders({
         </div>
       }
     >
-      <div className='grid min-w-0 gap-6'>
-        {!device ? productSwitcher : null}
+      <div className='grid min-w-0 gap-4'>
+        {!device && productSwitcher ? (
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            {productSwitcher}
+            <p className='text-xs text-muted-foreground'>
+              {isGemini
+                ? 'CRAGGemini 独立订阅 · Google OAuth 席位计费'
+                : 'Claude CRAG 宿主订阅 · Docker / KVM 槽位共享额度'}
+            </p>
+          </div>
+        ) : null}
         {summary !== undefined ? (
           summary
         ) : isAdmin ? (
           <HostSummary status={host} plans={allPlans} />
         ) : null}
+        {hostDeck?.(() => refresh((n) => n + 1))}
         {problem ? (
-          <p role='alert' className='text-sm text-destructive'>
+          <p
+            role='alert'
+            className='rounded-lg border border-destructive/30 bg-destructive/5 px-3.5 py-2 text-xs text-destructive'
+          >
             {problem}
           </p>
         ) : null}
         {notice ? (
-          <p role='status' className='text-sm text-muted-foreground'>
+          <p
+            role='status'
+            className='rounded-lg border border-border/70 bg-muted/30 px-3.5 py-2 text-xs text-muted-foreground'
+          >
             {notice}
           </p>
         ) : null}
@@ -2602,24 +2735,25 @@ function ShopOrders({
             )
           }
         />
-        <div className='grid min-w-0 gap-6'>
+        <div className='grid min-w-0 gap-4'>
           <section
             aria-label={presentation?.plans_title ?? '订阅套餐'}
-            className='min-w-0 space-y-5 rounded-xl border bg-card p-4 sm:p-5'
+            className='min-w-0 space-y-3.5 rounded-xl border bg-card p-3.5 sm:p-4'
           >
-            <header className='flex flex-wrap items-start justify-between gap-2'>
-              <div className='space-y-1'>
-                <h2 className='text-lg font-semibold'>
+            <header className='flex flex-wrap items-center justify-between gap-2 border-b pb-2.5'>
+              <div className='min-w-0'>
+                <h2 className='text-sm font-semibold'>
                   {presentation?.plans_title ?? '购买订阅'}
                 </h2>
-                <p className='text-sm text-muted-foreground'>
-                  选择套餐后，点击付款方式并在确认弹窗中核对信息后进入收银台。
+                <p className='mt-0.5 text-xs text-muted-foreground'>
+                  选择套餐后点击付款方式，核对确认弹窗即可前往收银台。
                 </p>
               </div>
               <Button
                 type='button'
                 size='sm'
                 variant='ghost'
+                className='h-7 text-xs'
                 onClick={() => refreshCatalog.current?.(true)}
               >
                 刷新套餐
@@ -2704,23 +2838,34 @@ function ShopOrders({
             ) : null}
           </section>
           <div
-            className={`grid min-w-0 items-start gap-6 ${ordersSide ? ordersSideClass : ''}`}
+            className={`grid min-w-0 items-start gap-4 ${ordersSide ? ordersSideClass : ''}`}
           >
             <section
               aria-label={presentation?.orders_title ?? '历史订单'}
               id='crag-order-history'
               tabIndex={-1}
-              className='min-w-0 scroll-mt-20 space-y-3 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring'
+              className='min-w-0 scroll-mt-20 space-y-3 rounded-xl border bg-card p-3.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring sm:p-4'
             >
-              <div className='flex items-center justify-between gap-2'>
-                <h2 className='font-medium'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <h2 className='text-sm font-semibold'>
                   {presentation?.orders_title ?? '历史订单'}
                 </h2>
-                <div className='flex items-center gap-1'>
+                <div className='flex flex-wrap items-center gap-1'>
+                  {isAdmin && !device ? (
+                    <Button
+                      size='sm'
+                      variant='ghost'
+                      className='h-7 text-xs'
+                      onClick={() => showSection('crag-atomic-orders')}
+                    >
+                      查看 30 天原子订单与续费
+                    </Button>
+                  ) : null}
                   {device ? (
                     <Button
                       size='sm'
                       variant='ghost'
+                      className='h-7 text-xs'
                       disabled={busy}
                       onClick={() => {
                         setRecoverId('')
@@ -2733,6 +2878,7 @@ function ShopOrders({
                   <Button
                     size='sm'
                     variant='ghost'
+                    className='h-7 text-xs'
                     disabled={loading || busy}
                     onClick={() => refresh((n) => n + 1)}
                   >
@@ -3123,6 +3269,11 @@ function ShopOrders({
                                         await qc.invalidateQueries({
                                           queryKey:
                                             geminiInventoryOptions().queryKey,
+                                        })
+                                        await qc.invalidateQueries({
+                                          queryKey:
+                                            geminiCragOrdersQueryOptions()
+                                              .queryKey,
                                         })
                                       } else {
                                         const status =

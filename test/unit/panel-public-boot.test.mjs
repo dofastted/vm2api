@@ -273,7 +273,9 @@ test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits 
     assert.equal(features.stainless_os, mp.stainless_os)
     assert.equal(features.os_version, mp.os_version)
     assert.equal(features.machine_home, mp.machine_home)
-    assert.ok(features.cpu_cores >= 8)
+    // The hardware model comes from a per-process random pepper in tests, and the catalog includes 6-core machines,
+    // so a fixed minimum fails now and then; the public feature must carry the profile's own core count.
+    assert.equal(features.cpu_cores, mp.hardware.cpu_cores)
     const rawFeatures = JSON.stringify(features)
     assert.ok(!rawFeatures.includes(mp.device_id))
     assert.ok(!rawFeatures.includes(mp.machine_id))
@@ -300,7 +302,9 @@ test('pool-seat-stream hub shares singleflight snapshot fetch, tears down timers
       'vm-mine': { inflight: 1 },
       'vm-other': { inflight: 2 },
     },
+    main_pools: { anthropic: { total: 2, node_ids: ['vm-mine', 'vm-other'] } },
     global_queue_depth: 1,
+    claude_queue_depth: 3,
     queue_max: 16,
   })
 
@@ -381,8 +385,12 @@ test('pool-seat-stream hub shares singleflight snapshot fetch, tears down timers
   assert.ok(adminFrames.length >= 2)
   assert.ok(tenantFrames.length >= 2)
   assert.deepEqual(Object.keys(adminFrames[0].seats).sort(), ['vm-mine', 'vm-other'])
+  assert.deepEqual(adminFrames[0].main_pools, { anthropic: { total: 2, node_ids: ['vm-mine', 'vm-other'] } })
+  assert.equal(adminFrames[0].claude_queue_depth, 3)
   assert.deepEqual(Object.keys(tenantFrames[0].seats), ['vm-mine'])
   assert.deepEqual(Object.keys(tenantFrames[0].codex_seats), ['vm-mine'])
+  assert.equal(Object.hasOwn(tenantFrames[0], 'main_pools'), false)
+  assert.equal(Object.hasOwn(tenantFrames[0], 'claude_queue_depth'), false)
 
   // Closing the last subscriber tears down the hub and stops polling completely.
   c1.req.emit('close')
@@ -413,7 +421,9 @@ test('/api/panel/pool/stream isolates tenants strictly and shares hub per handle
   scheduler.seatSnapshot = () => ({
     seats: { 'vm-u1': { inflight: 1 }, 'vm-u2': { inflight: 2 } },
     codex_seats: {},
+    main_pools: { anthropic: { total: 2, node_ids: ['vm-u1', 'vm-u2'], queue_depth: 4 } },
     global_queue_depth: 0,
+    claude_queue_depth: 4,
     queue_max: 8,
   })
   let liveFetches = 0
@@ -452,13 +462,24 @@ test('/api/panel/pool/stream isolates tenants strictly and shares hub per handle
     return { req, res }
   }
 
+  const sAdmin = openStream({ panelUser: 'root', panelRole: 'admin', panelUserId: null })
   const s1 = openStream({ panelUser: 't1', panelRole: 'user', panelUserId: 'u-1' })
   const s2 = openStream({ panelUser: 't2', panelRole: 'user', panelUserId: 'u-2' })
   await new Promise((resolve) => setTimeout(resolve, 35))
 
-  assert.equal(liveFetches, 1, 'concurrent tenant streams share one singleflight snapshot fetch')
+  assert.equal(liveFetches, 1, 'concurrent admin + tenant streams share one singleflight snapshot fetch')
+  const fAdmin = JSON.parse(
+    sAdmin.res.chunks.find((c) => c.startsWith('event: seats\n')).replace(/^event: seats\ndata: /, ''),
+  )
   const f1 = JSON.parse(s1.res.chunks.find((c) => c.startsWith('event: seats\n')).replace(/^event: seats\ndata: /, ''))
   const f2 = JSON.parse(s2.res.chunks.find((c) => c.startsWith('event: seats\n')).replace(/^event: seats\ndata: /, ''))
+  assert.deepEqual(Object.keys(fAdmin.seats).sort(), ['vm-u1', 'vm-u2'])
+  assert.deepEqual(fAdmin.main_pools, { anthropic: { total: 2, node_ids: ['vm-u1', 'vm-u2'], queue_depth: 4 } })
+  assert.equal(fAdmin.claude_queue_depth, 4)
   assert.deepEqual(Object.keys(f1.seats), ['vm-u1'])
+  assert.equal(Object.hasOwn(f1, 'main_pools'), false)
+  assert.equal(Object.hasOwn(f1, 'claude_queue_depth'), false)
   assert.deepEqual(Object.keys(f2.seats), ['vm-u2'])
+  assert.equal(Object.hasOwn(f2, 'main_pools'), false)
+  assert.equal(Object.hasOwn(f2, 'claude_queue_depth'), false)
 })

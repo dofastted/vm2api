@@ -95,6 +95,7 @@ ensure_bin() {
 
 sync_shared() {
   ensure_bin kin-kernel
+  ensure_bin kin-proxy
   ensure_bin kin-egress
   ensure_bin kin-slot-gate
   ensure_bin kin-worker

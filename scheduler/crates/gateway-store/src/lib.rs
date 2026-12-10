@@ -41,7 +41,17 @@ pub struct StoreHealthStats {
     pub redis_configured: bool,
     pub redis_connected: bool,
     pub redis_circuit_open: bool,
+    #[serde(default)]
+    pub redis_state_configured: bool,
+    #[serde(default)]
+    pub redis_state_connected: bool,
+    #[serde(default)]
+    pub redis_state_circuit_open: bool,
+    #[serde(default)]
+    pub redis_state_separate: bool,
     pub l2_errors: u64,
+    #[serde(default)]
+    pub state_l2_errors: u64,
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
@@ -68,6 +78,7 @@ impl GatewayStore {
             GatewayCache::connect(GatewayCacheConfig {
                 key_prefix: config.redis_key_prefix.clone(),
                 redis_url: config.redis_url.clone(),
+                redis_state_url: config.redis_state_url.clone(),
                 command_timeout: Duration::from_millis(
                     config.redis_command_timeout_ms.clamp(200, 30_000),
                 ),
@@ -87,11 +98,11 @@ impl GatewayStore {
                 ..AuthStoreConfig::default()
             },
         );
-        let log_cfg = match config.db_driver {
-            DbBackend::Sqlite => LogSinkConfig::for_sqlite(),
-            DbBackend::Postgres => LogSinkConfig::default(),
-        };
-        let logs = GatewayLogSink::new_with_cache(db.clone(), Some(Arc::clone(&cache)), log_cfg);
+        let logs = GatewayLogSink::new_with_cache(
+            db.clone(),
+            Some(Arc::clone(&cache)),
+            LogSinkConfig::default(),
+        );
         let runtime_view = RuntimeViewStore::new(
             RuntimeViewConfig::from_store_config(config),
             Some(db.clone()),
@@ -108,6 +119,7 @@ impl GatewayStore {
 
         // Best-effort initial async warmups (empty DBs in tests succeed cleanly).
         let _ = runtime_view.refresh_api_endpoints_from_db().await;
+        let _ = runtime_view.refresh_vm_runtime_states_from_db().await;
         let _ = risk.refresh_all().await;
 
         Ok(Self {
@@ -135,7 +147,12 @@ impl GatewayStore {
             redis_configured: self.cache.is_redis_configured(),
             redis_connected: self.cache.has_redis(),
             redis_circuit_open: self.cache.is_redis_circuit_open(),
+            redis_state_configured: self.cache.is_state_redis_configured(),
+            redis_state_connected: self.cache.has_state_redis(),
+            redis_state_circuit_open: self.cache.is_state_redis_circuit_open(),
+            redis_state_separate: self.cache.has_separate_state_redis(),
             l2_errors: self.cache.l2_error_count(),
+            state_l2_errors: self.cache.state_l2_error_count(),
             log_queue_depth,
             log_inflight: log_stats.inflight,
             billing_pending: self.auth.pending_billing_count(),

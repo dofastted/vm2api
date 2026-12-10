@@ -17,6 +17,7 @@ import {
 } from '../../src/lib/identity/crs-persona.mjs'
 import {
   estimateClaudeInputTokens,
+  estimatePersonaHideTokens,
   hidePersonaUsage,
   personaHideForUnofficial,
 } from '../../src/lib/identity/crs-persona-usage.mjs'
@@ -259,7 +260,7 @@ for (const usagePassthrough of [false, true]) {
               ? [{ type: 'text', text: fixture.expectedSystem || fixture.system }]
               : fixture.expectedSystem || fixture.system,
           )
-          const billingHideTokens = estimateClaudeInputTokens(sent.system[0].text)
+          const billingHideTokens = estimatePersonaHideTokens(sent.system[0].text)
           const expectedDeducted = usagePassthrough
             ? hidePersonaUsage(fixture.usage, { uncached: billingHideTokens, wipeCache: false }, fixture.setting)
             : fixture.usage

@@ -156,4 +156,65 @@ describe('vm cost ledger labels', () => {
     })
     expect(ledger[2].note).toContain('凭证全生命周期统计')
   })
+
+  it('falls back to lifetime_usage when credential_lifecycle has zero usage and merges Gemini account rows', () => {
+    const geminiVm = {
+      id: 'celly131417',
+      gemini: { id: 'celly131417' },
+      requests: 1600,
+      total_cost: 24.5,
+      total_tokens: 900_000,
+      lifetime_usage: { cost: 24.5, tokens: 900_000, requests: 1600 },
+      credential_lifecycle: {
+        lifecycle_id: 'lc-g-empty',
+        credential_key: 'gemini:email:celly131417@gmail.com',
+        provider: 'gemini',
+        status: 'active',
+        loaded_at: '2026-11-20T08:00:00Z',
+        requests: 0,
+        success_requests: 0,
+        error_requests: 0,
+        total_tokens: 0,
+        total_cost: 0,
+      },
+    } as Vm
+
+    expect(vmTotalRequests(geminiVm)).toBe(1600)
+    expect(vmTotalCost(geminiVm)).toBe(24.5)
+    expect(vmTotalTokens(geminiVm)).toBe(900_000)
+    expect(vmCostLedger(geminiVm)[2].label).toBe('账号总计')
+
+    // Newly swapped credential with both zero stays zero.
+    const swapped = {
+      ...geminiVm,
+      lifetime_usage: { cost: 0, tokens: 0, requests: 0 },
+    } as Vm
+    expect(vmTotalRequests(swapped)).toBe(0)
+    expect(vmTotalCost(swapped)).toBe(0)
+
+    const merged = usageAccountForVm(geminiVm, [
+      {
+        account_id: 'celly131417',
+        vm_id: 'celly131417',
+        requests: 1200,
+        total_cost: 18,
+        total_tokens: 700_000,
+        window_7d_requests: 1200,
+        window_7d_cost: 18,
+      },
+      {
+        account_id: 'gemini:email:celly131417@gmail.com',
+        vm_id: 'gemini:celly131417',
+        requests: 400,
+        total_cost: 6.5,
+        total_tokens: 200_000,
+        window_7d_requests: 400,
+        window_7d_cost: 6.5,
+      },
+    ])
+    expect(merged?.requests).toBe(1600)
+    expect(merged?.total_cost).toBe(24.5)
+    expect(merged?.window_7d_requests).toBe(1600)
+    expect(merged?.window_7d_cost).toBe(24.5)
+  })
 })
