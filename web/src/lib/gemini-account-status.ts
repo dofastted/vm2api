@@ -314,17 +314,16 @@ const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:ag-)?claude-[a-z0-9]/i
 const ANTIGRAVITY_CLAUDE_DOTTED_RE =
   /^(claude-(?:opus|sonnet|haiku)-)(\d+)\.(\d+)(?=$|[-()])/i
 const GOOGLE_GEMINI_PAREN_TIER_RE =
-  /\((minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)\)$/i
+  /\((minimal|low|medium|high|xhigh|extra-high|max)\)$/i
 const GOOGLE_GEMINI_DASH_TIER_RE =
-  /-(minimal|low|medium|high|xhigh|extra-high|extra_high|max|ultra)$/i
+  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
 
 function normalizeGeminiEffortToken(raw: string | undefined | null): string {
   const s = String(raw || '')
     .trim()
     .toLowerCase()
     .replace(/^thinking_level_/, '')
-  if (s === 'max' || s === 'extra-high' || s === 'extra_high' || s === 'ultra')
-    return 'xhigh'
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
   return GEMINI_EFFORT_RANK.has(s) ? s : ''
 }
 

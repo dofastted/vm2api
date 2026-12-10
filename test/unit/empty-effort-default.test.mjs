@@ -224,16 +224,21 @@ test('OpenAI Responses and Chat treat empty effort as omitted and fall through t
       assert.equal(chatFilled.output_config.effort, 'high')
     }
 
-    assert.deepEqual(openaiReasoningToClaudeThinking({ reasoning_effort: 'ultra' }), {
-      type: 'enabled',
-      budget_tokens: 32768,
-    })
-    const ultraClaude = toClaudeMessages('openai.chat', {
-      model: 'claude-sonnet-5',
-      messages: [{ role: 'user', content: 'hello' }],
-      reasoning_effort: 'ultra',
-    })
-    assert.equal(ultraClaude.claude.output_config.effort, 'xhigh')
+    // Logging must not change the existing Chat-to-Claude request shape or budget.
+    for (const model of ['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-opus-4-5', 'claude-haiku-4-5']) {
+      for (const [effort, budget] of [
+        ['high', 16384],
+        ['ultra', 8192],
+      ]) {
+        const converted = toClaudeMessages('openai.chat', {
+          model,
+          messages: [{ role: 'user', content: 'hello' }],
+          reasoning_effort: effort,
+        })
+        assert.equal(converted.claude.output_config, undefined)
+        assert.deepEqual(converted.claude.thinking, { type: 'enabled', budget_tokens: budget })
+      }
+    }
 
     // Empty primary field falls back to non-empty secondary field; invalid non-empty still rejects.
     const fallback = toClaudeMessages('openai.responses', {

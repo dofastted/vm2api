@@ -461,19 +461,6 @@ function openaiToClaude(body, opts) {
   if (tc) out.tool_choice = tc
   const thinking = openaiReasoningToClaudeThinking(body)
   if (thinking) out.thinking = thinking
-  const requestedEffort = firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort)
-  const normalizedEffort = typeof requestedEffort === 'string' ? requestedEffort.trim().toLowerCase() : ''
-  const claudeEffort =
-    normalizedEffort === 'minimal' ? 'low' : normalizedEffort === 'ultra' ? 'xhigh' : normalizedEffort
-  const caps = getCapabilities(out.model)
-  if (claudeEffort && caps.supports_adaptive && caps.supports_effort && !hasForcedToolChoice(out)) {
-    if (claudeEffort === 'none' || claudeEffort === 'off') {
-      out.thinking = { type: 'disabled' }
-    } else if (['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeEffort)) {
-      out.thinking = { type: 'adaptive' }
-      out.output_config = { ...out.output_config, effort: claudeEffort }
-    }
-  }
   applyStructuredOutput(out, body)
   if (body.stream) out.stream = true
   return canonicalizeClaudeMessagesShape(out)
@@ -890,8 +877,7 @@ function responsesToClaude(body, opts) {
   }
   const caps = getCapabilities(out.model)
   const normalizedEffort = typeof requestedEffort === 'string' ? requestedEffort.trim() : requestedEffort
-  let effort = normalizedEffort === 'minimal' ? 'low' : normalizedEffort
-  if (effort === 'ultra') effort = 'xhigh'
+  const effort = normalizedEffort === 'minimal' ? 'low' : normalizedEffort
   if (effort != null && !['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
     invalidResponses('reasoning.effort', 'unsupported reasoning effort')
   }

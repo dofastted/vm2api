@@ -5,7 +5,6 @@ import {
   responsesToolChoice,
   createChatSseState,
   normalizeCodexResponsesInput,
-  normalizeCodexReasoningEffortForModel,
   responsesSseToChatChunk,
   responsesSseToAnthropicEvents,
   createAnthropicSseState,
@@ -15,26 +14,6 @@ import {
   stripCodexIdentity,
   toCodexResponses,
 } from '../../src/lib/protocol/codex-convert.mjs'
-
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import {
-  loadGptModelPolicy,
-  resetGptModelPolicy,
-  syncGptIdsIntoPolicy,
-} from '../../src/lib/protocol/gpt-model-policy.mjs'
-
-test('normalizes Codex effort against the upstream model catalog', async (t) => {
-  const fixture = await openTestDatabase({ global: true, prefix: 'codex_convert' })
-  loadGptModelPolicy({ force: true })
-  syncGptIdsIntoPolicy([{ id: 'gpt-6.2-astra', catalog: { supported_reasoning_levels: ['low', 'high'] } }])
-  assert.equal(normalizeCodexReasoningEffortForModel('ultra', 'gpt-6.2-astra'), 'high')
-  assert.equal(normalizeCodexReasoningEffortForModel('low', 'gpt-6.2-astra'), 'low')
-  t.after(async () => {
-    resetGptModelPolicy()
-    await fixture.close()
-    loadGptModelPolicy({ force: true })
-  })
-})
 
 test('strips client identity fields', () => {
   const out = stripCodexIdentity({

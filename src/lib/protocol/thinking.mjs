@@ -49,7 +49,6 @@ const EFFORT_TO_BUDGET = {
   high: 16384,
   xhigh: 32768,
   max: 32768,
-  ultra: 65536,
 }
 
 const DEFAULT_FALLBACK_BUDGET = 4096
@@ -61,10 +60,7 @@ export function openaiReasoningToClaudeThinking(body) {
   )
   if (effort === undefined) return null
 
-  let e = String(effort).trim().toLowerCase()
-  // Claude's public effort scale ends at xhigh; accept OpenAI's ultra alias
-  // and preserve its intent at the highest Claude-compatible tier.
-  if (e === 'ultra') e = 'xhigh'
+  const e = String(effort).trim().toLowerCase()
   if (e === 'none' || e === 'off') {
     return { type: 'disabled' }
   }

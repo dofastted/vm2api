@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  catalogFacts,
-  fastAliasState,
-  geminiDefaultEffort,
-  geminiSupportedEfforts,
-  sortGeminiEfforts,
-} from './policy'
+import { catalogFacts, fastAliasState } from './policy'
 
 describe('catalogFacts', () => {
   it('reports 未同步 instead of seed constants', () => {
@@ -88,33 +82,5 @@ describe('fastAliasState', () => {
       available: true,
       reason: '',
     })
-  })
-})
-
-describe('Gemini ultra effort normalization', () => {
-  it('maps ultra effort tokens to xhigh in sorting, supported efforts, and default effort', () => {
-    expect(sortGeminiEfforts(['medium', 'ultra', 'low'])).toEqual([
-      'low',
-      'medium',
-      'xhigh',
-    ])
-    expect(
-      geminiSupportedEfforts({
-        id: 'gemini-4-neon',
-        capabilities: {
-          effort: {
-            supported: true,
-            low: { supported: true },
-            ultra: { supported: true },
-          },
-        },
-      })
-    ).toEqual(['low', 'xhigh'])
-    expect(
-      geminiDefaultEffort({
-        id: 'gemini-4-neon',
-        params: { default_effort: 'ultra' as never },
-      })
-    ).toBe('xhigh')
   })
 })

@@ -8,9 +8,6 @@ import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.
 
 const SETTINGS_KEY = 'gpt_model_policy'
 
-export const GPT_REASONING_EFFORT_ORDER = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
-const GPT_REASONING_EFFORT_RANK = new Map(GPT_REASONING_EFFORT_ORDER.map((value, index) => [value, index]))
-
 /** Generation of the static fallback catalog below. Stored policies without the field are gen 1. */
 export const GPT_SEED_VERSION = 2
 
@@ -52,65 +49,6 @@ function bareModelId(model) {
   const raw = String(model || '').trim()
   if (!raw) return ''
   return raw.split('/').filter(Boolean).pop() || raw
-}
-
-function exactPolicyRow(model) {
-  if (!loaded) loadGptModelPolicy()
-  const id = bareModelId(model).toLowerCase()
-  if (!id) return null
-  const entry = Object.entries(policy.models || {}).find(([candidate]) => candidate.toLowerCase() === id)
-  return entry ? entry[1] : null
-}
-
-/** Return upstream-declared GPT effort levels, or null when the catalog has no facts. */
-export function gptReasoningLevels(model) {
-  const levels = exactPolicyRow(model)?.catalog?.supported_reasoning_levels
-  if (!Array.isArray(levels)) return null
-  const out = []
-  for (const raw of levels) {
-    const value = String(raw || '')
-      .trim()
-      .toLowerCase()
-    if (GPT_REASONING_EFFORT_RANK.has(value) && !out.includes(value)) out.push(value)
-  }
-  return out.length ? out.sort((a, b) => GPT_REASONING_EFFORT_RANK.get(a) - GPT_REASONING_EFFORT_RANK.get(b)) : null
-}
-
-/**
- * Map a requested GPT effort to the closest level declared by the upstream
- * catalog. Unknown catalogs keep the caller's value for compatibility.
- */
-export function resolveGptReasoningEffort(model, raw, { useDefault = false } = {}) {
-  const requested = String(raw || '')
-    .trim()
-    .toLowerCase()
-  const row = exactPolicyRow(model)
-  const catalog = row?.catalog
-  const levels = gptReasoningLevels(model)
-  const fallback = String(catalog?.default_reasoning_level || '')
-    .trim()
-    .toLowerCase()
-  const input = requested || (useDefault ? fallback : '')
-  if (!input || input === 'off')
-    return { requested: input || null, actual: input === 'off' ? 'none' : null, mapped: false }
-  if (!GPT_REASONING_EFFORT_RANK.has(input) || !levels) {
-    return { requested: input, actual: input, mapped: false }
-  }
-  if (levels.includes(input)) return { requested: input, actual: input, mapped: false }
-  const rank = GPT_REASONING_EFFORT_RANK.get(input)
-  let actual = levels[0]
-  let bestDistance = Infinity
-  for (const level of levels) {
-    const distance = Math.abs(GPT_REASONING_EFFORT_RANK.get(level) - rank)
-    if (
-      distance < bestDistance ||
-      (distance === bestDistance && GPT_REASONING_EFFORT_RANK.get(level) > GPT_REASONING_EFFORT_RANK.get(actual))
-    ) {
-      actual = level
-      bestDistance = distance
-    }
-  }
-  return { requested: input, actual, mapped: true }
 }
 
 function exactPolicyModelId(id) {

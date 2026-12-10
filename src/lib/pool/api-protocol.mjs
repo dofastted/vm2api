@@ -40,7 +40,6 @@ import {
   isToolArgumentsError,
   responsesSseToChatChunk,
   chatToCodexResponses,
-  normalizeCodexReasoningEffortForModel,
 } from '../protocol/codex-convert.mjs'
 import { usageFromSseLine } from '../protocol/handle-codex.mjs'
 import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
@@ -500,11 +499,7 @@ export async function runApiInference({
     const effort = firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort)
     delete body.reasoning_effort
     if (effort !== undefined) {
-      const actual = normalizeCodexReasoningEffortForModel(effort, picked.upstream_model)
-      body.reasoning = {
-        ...(body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {}),
-        effort: actual || effort,
-      }
+      body.reasoning = { ...(body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {}), effort }
     } else if (
       body.reasoning &&
       typeof body.reasoning === 'object' &&
