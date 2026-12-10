@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.165 — 2026-12-11 · 蓝绿切换时调度引擎角色跟随 handover、被提升的网关从 PG 重新载入调度状态，嵌入模式下 Node 不再直写 PG（#3898，接管 #3897）
+
+- **蓝绿切换时调度引擎角色与网关 handover 角色同步**（#3898，接管 #3897；作者提交保留为祖先，我只多一个只加测试的提交；**调度 / 蓝绿切换的行为变化，所以单独发版**）：
+  - 改前：Rust 内嵌的 `SchedulerEngine` 一律以 Leader 启动，与网关的 handover 角色是两套互不同步的状态。网关以 Standby 启动时引擎仍当自己是 Leader（没有 Node `/bootstrap` 覆盖时，Standby 实例也会跑 1 秒的持久化刷盘和每日会话清理）；`SIGUSR1`（让位）没有把引擎降为 Standby；`SIGUSR2`（接任）拿到数据目录 flock 之后没有从 PG 重新载入，沿用内存里的旧状态；管理员清除（`unrest`、`delete_sticky`）要等下一次 1 秒刷盘才落库；嵌入模式下 Node 的 `unrestNode()` / `deleteSticky()` 在调用 Rust 之后仍直接 `DELETE` PG，与 Rust 的持久化排空事务竞态。
+  - 改后：引擎初始角色取自 `standby_start`；`SIGUSR1` 排空后降为 Standby；`SIGUSR2` 拿到 flock 之后从 PG 重新载入粘性绑定 / 节点惩罚 / 重置水位线 / 每日会话账本 / 凭据健康，再升 Leader；刷盘协程要求引擎角色和 handover 角色**都是** Leader；管理员清除立即唤醒刷盘；嵌入模式下持久化只有 Rust 一个写入方，Node 仍清自己的本地惩罚缓存和活跃粘性视图。非嵌入的独立 sidecar 行为不变。
+  - **行为变化**：蓝绿切换时被提升的网关会从 PG 重新载入调度状态（重复载入是幂等的，不会重复计数）；Standby 启动的网关在被提升之前不再写 PG；嵌入模式下 Node 不再直写 `scheduler_node_penalties` / 粘性绑定 / `settings['scheduler_sticky_reset_watermarks']`。
+  - **我的评审结论**：读 diff 加实测没发现缺陷；引擎的 `Standby` 只挡 `drain_persistence`，请求拒绝走 handover 角色，所以降级不会误拒流量；`/bootstrap` 会按请求覆盖引擎角色，所以刷盘必须同时看两个角色。**已知限制（不是回归、没改）**：`hydrate_scheduler_state_from_store` 对 PG 读取失败用 `unwrap_or_default()`，提升时 PG 抖动会静默当成“没有状态”继续升 Leader。
+- **我补的测试**（只加测试，不新增文件）：作者的 SIGUSR2 用例把 `scheduler_store` 传成 `None`，“提升时从 PG 重新载入”这条核心行为没有被走到（去掉水化调用、水化时丢粘性绑定，原有测试全部存活），嵌入模式下 `unrestNode()` 丢 Node 本地惩罚缓存那一行也没有用例。补了一条真实 PG 的提升用例（没有 `TEST_PG_URL` 时跳过）和一段缓存命中 / 失效断言；补后 Node 4/4、Rust 3/3 变异被拦下。
+- **验证**（接管 PR 的合并树，`origin/dev` 上）：`cargo fmt --check`、`clippy -p gateway-bin -p scheduler-core --all-targets -- -D warnings` 通过；`scheduler-core` + `gateway-bin` 测试 241 通过 0 失败，新增 PG 用例在真实 PG18 上通过；`npm run test:ci` 302/302。作者自述 `cargo test --workspace` 895 通过，我没有复跑全量。
+  - **没有验证**：真实蓝绿切换（两个网关实例、真实信号、真实流量）、`ph24`；Node 22 容器复跑。**一个等价变异存活**：“先升引擎 Leader 再水化”，因为 handover 角色要到提升函数最后才置为 Leader，刷盘需要两个角色都是 Leader。
+
 ## 2.0.164 — 2026-12-11 · 删除 / 解绑代理前先检查仍附着在出口网络上的槽位容器，409 里报真实槽位 id（#3893，接管 #3612）
 
 - **删除代理遇到仍附着的槽位容器时返回 `409 proxy_still_in_use`，解绑时不再拆掉仍有容器在用的出口**（#3893，接管 Niutopia 的 #3612；作者提交保留，`Co-authored-by` 已带；只影响管理员，租户用户被 `userProxyPathAllowed()` 挡在代理路由之外）：
