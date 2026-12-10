@@ -227,6 +227,7 @@ fn build_runner_with_log_sink(
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -241,6 +242,7 @@ fn build_runner_with_log_sink(
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -988,6 +990,7 @@ mod pre_first_frame_failure_exits {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: order,
         }
     }

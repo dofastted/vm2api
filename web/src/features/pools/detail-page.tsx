@@ -35,6 +35,7 @@ import { PoolExplainTab } from './explain-tab'
 import { PoolKeysTab } from './keys-tab'
 import { PoolMembersTab } from './members-tab'
 import {
+  PoolModelsBadge,
   PoolRoleBadge,
   PromptModeBadge,
   ProviderScopeBadge,
@@ -155,6 +156,7 @@ export function PoolDetailPage() {
                 providerScope={pool.provider_scope}
                 mode={pool.system_prompt_mode}
               />
+              <PoolModelsBadge allowedModels={pool.allowed_models} />
               {pool.exclusive_members ? (
                 <Badge variant='outline' className='gap-1 text-xs'>
                   <Lock className='size-3' />
@@ -221,7 +223,7 @@ export function PoolDetailPage() {
                 </TabsTrigger>
                 <TabsTrigger value='prompt' className='flex-none gap-1.5 px-3'>
                   <MessageSquareText className='size-3.5' />
-                  System Prompt 策略
+                  模型与提示词策略
                 </TabsTrigger>
                 <TabsTrigger value='keys' className='flex-none gap-1.5 px-3'>
                   <KeyRound className='size-3.5' />

@@ -65,3 +65,47 @@ export function slotPersonaPatchValue(value: SlotPersonaPreset) {
 export function slotPersonaLabel(value: SlotPersonaPreset | null | undefined) {
   return (value && SLOT_LABELS[value]) || SLOT_LABELS.inherit
 }
+
+export type SlotPromptMaskOverride = 'inherit' | 'on' | 'off'
+
+const SLOT_PROMPT_MASK_LABELS: Record<SlotPromptMaskOverride, string> = {
+  inherit: '跟随全局 (/system)',
+  on: '开启遮蔽（不计系统提示词）',
+  off: '关闭遮蔽（计入真实消耗）',
+}
+
+export const SLOT_PROMPT_MASK_OPTIONS: {
+  value: SlotPromptMaskOverride
+  label: string
+}[] = (Object.keys(SLOT_PROMPT_MASK_LABELS) as SlotPromptMaskOverride[]).map(
+  (value) => ({
+    value,
+    label: SLOT_PROMPT_MASK_LABELS[value],
+  })
+)
+
+export function normalizeSlotPromptMaskOverride(
+  value: unknown,
+  fallback: SlotPromptMaskOverride = 'inherit'
+): SlotPromptMaskOverride {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
+    return 'inherit'
+  }
+  if (raw === 'on' || raw === 'true' || raw === '1') return 'on'
+  if (raw === 'off' || raw === 'false' || raw === '0') return 'off'
+  return fallback
+}
+
+export function slotPromptMaskLabel(
+  value: SlotPromptMaskOverride | string | null | undefined
+) {
+  const norm = normalizeSlotPromptMaskOverride(value)
+  return SLOT_PROMPT_MASK_LABELS[norm]
+}
+
+export function slotPromptMaskPatchValue(value: SlotPromptMaskOverride) {
+  return value
+}

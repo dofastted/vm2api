@@ -17,6 +17,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Trash2,
@@ -52,10 +53,13 @@ import { routingQueryOptions } from '@/features/settings/queries'
 import {
   createSchedulerPool,
   deleteSchedulerPool,
+  resetDefaultPromptPools,
   updateSchedulerPool,
 } from './api'
 import {
+  PoolModelsBadge,
   PoolRoleBadge,
+  PromptMaskBadge,
   PromptModeBadge,
   ProviderScopeBadge,
 } from './pool-badges'
@@ -108,6 +112,7 @@ export function PoolsListPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [editing, setEditing] = useState<SchedulerPool | null>(null)
   const [deleting, setDeleting] = useState<SchedulerPool | null>(null)
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
 
   const refresh = () => qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY })
 
@@ -157,6 +162,18 @@ export function PoolsListPage() {
     onSuccess: async () => {
       toast.success(`已删除分组池「${deleting?.name || ''}」`)
       setDeleting(null)
+      await refresh()
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+
+  const resetPresetsMut = useMutation({
+    mutationFn: () => resetDefaultPromptPools(),
+    onSuccess: async (res) => {
+      toast.success(
+        `默认提示词池已恢复（新增 ${res?.created_count ?? 0}，重置 ${res?.reset_count ?? 0}）`
+      )
+      setResetConfirmOpen(false)
       await refresh()
     },
     onError: (err: Error) => toast.error(err.message),
@@ -270,6 +287,15 @@ export function PoolsListPage() {
               className={cn('size-3.5', poolsQ.isFetching && 'animate-spin')}
             />
             刷新
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => setResetConfirmOpen(true)}
+            disabled={resetPresetsMut.isPending}
+          >
+            <RotateCcw className='size-3.5' />
+            恢复默认提示词池
           </Button>
           <Button size='sm' onClick={() => setCreateOpen(true)}>
             <Plus className='size-4' />
@@ -586,6 +612,11 @@ export function PoolsListPage() {
                         providerScope={pool.provider_scope}
                         mode={pool.system_prompt_mode}
                       />
+                      <PromptMaskBadge mode={pool.prompt_mask_mode} />
+                      <PoolModelsBadge
+                        allowedModels={pool.allowed_models}
+                        hideWhenAll
+                      />
                     </div>
                     {(pool.plan_tags || []).length > 0 ? (
                       <div className='flex flex-wrap gap-1'>
@@ -820,6 +851,17 @@ export function PoolsListPage() {
         handleConfirm={() => {
           if (deleting) deleteMut.mutate(deleting.id)
         }}
+      />
+
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={setResetConfirmOpen}
+        title='恢复默认提示词池'
+        desc='将按默认模板恢复官方最简提示词池、完整官方提示词池与零注入池；已有成员、模型白名单、遮蔽开关与密钥绑定均保留。'
+        confirmText='确认恢复'
+        cancelBtnText='取消'
+        isLoading={resetPresetsMut.isPending}
+        handleConfirm={() => resetPresetsMut.mutate()}
       />
     </PageHeader>
   )
