@@ -556,6 +556,7 @@ function runFile(file) {
         ms,
         cpuMs: cpuS === null ? null : Math.round(cpuS * 1000),
         peakMb: Math.round(run.peakMb),
+        killed: run.reason,
         ok: !run.reason && code === 0 && !left.length && !stray.length,
       })
     })
@@ -600,7 +601,11 @@ clearInterval(sampler)
 const containers = strayContainers()
 removeTree(runRoot)
 
-for (const { file, ms, cpuMs, peakMb } of results) timings[timingKey(file)] = { ms, cpuMs, peakMb }
+// A killed file's figures say where it was stopped, not what it needs: marked, so
+// scripts/test-budgets.mjs never derives a budget from them.
+for (const { file, ms, cpuMs, peakMb, killed } of results) {
+  timings[timingKey(file)] = killed ? { ms, cpuMs, peakMb, killed } : { ms, cpuMs, peakMb }
+}
 saveTimings(timings)
 
 const wallS = ((Date.now() - started) / 1000).toFixed(1)
