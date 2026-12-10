@@ -1076,10 +1076,16 @@ export async function importCodexAccountCredential(target, ref, payload = {}, { 
       )
     }
     const health = await getSharedCodexAccountHealth(target, accountRef, { timeoutMs, signal })
-    if (!health?.ok) {
+    // `health.ok` is the kernel's own account-health flag (the JSON body is spread over the transport
+    // result): it is false for an account with no credential yet or one that needs re-auth, which is
+    // exactly when a credential gets imported. Only the HTTP status says whether the kernel answered.
+    if (!(health?.status >= 200 && health.status < 300)) {
       return health
     }
-    const currentGen = normalizeExpectedCredentialGeneration(health.credential_generation)
+    // No credential file yet: the kernel sends `credential_generation: null` (the key is present) and compares
+    // an import against generation 0. A response without the key at all is not that, and stays an error.
+    const currentGen =
+      health.credential_generation === null ? 0 : normalizeExpectedCredentialGeneration(health.credential_generation)
     if (currentGen === null) {
       return {
         ok: false,

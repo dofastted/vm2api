@@ -1166,6 +1166,30 @@ test('importCodexAccountCredential reads current credential_generation when omit
   assert.equal(putCalls, putBeforeHealthFail)
   forceHealthResponse = null
 
+  // 6c. The kernel's health body carries its own `ok` flag, spread over the transport result: it is false for
+  // an account with no credential file yet (`credential_generation: null`, compared as generation 0) and for one
+  // that needs re-auth. Neither may stop the import: those are the accounts that get a credential imported.
+  const putsBeforeNoCredential = putCalls
+  generation = 0
+  forceHealthResponse = {
+    status: 200,
+    body: { ok: false, ref: 'acc-cas', credential: 'missing', credential_generation: null },
+  }
+  const noCredential = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(noCredential.ok, true)
+  assert.equal(putCalls, putsBeforeNoCredential + 1)
+  assert.equal(seenExpected.at(-1), 0)
+  generation = 3
+  forceHealthResponse = {
+    status: 200,
+    body: { ok: false, ref: 'acc-cas', credential: 'reauth_required', credential_generation: 3 },
+  }
+  const needsReauth = await importCodexAccountCredential(target, 'acc-cas', basePayload)
+  assert.equal(needsReauth.ok, true)
+  assert.equal(seenExpected.at(-1), 3)
+  assert.equal(needsReauth.credential_generation, 4)
+  forceHealthResponse = null
+
   // 7. Pre-aborted signal returns immediately without hitting the socket
   const ac = new AbortController()
   ac.abort()
