@@ -66,18 +66,24 @@ export function slotEgressFollowsProxy(
 const EGRESS_HELPER_CONTAINER_RE = /^(?:kin-cp-egress-|kin-egress|kin-eg-|kin-proxy-|kin-.+-egress$)/
 
 /**
- * Return local slot IDs whose `kin-<vmId>` container is still attached to `proxyId`'s per-proxy
- * Docker egress network (`kin-eg-<proxyId>`). Egress sidecar helpers (`kin-cp-egress-*`,
- * `kin-egress*`, `kin-eg-*`, `kin-*-egress`) and shared-mode networks (`kin-eg-shared*`) are ignored.
+ * Return local slot IDs whose container is still attached to `proxyId`'s per-proxy Docker egress
+ * network (`kin-eg-<proxyId>`). Egress sidecar helpers (`kin-cp-egress-*`, `kin-egress*`, `kin-eg-*`,
+ * `kin-*-egress`) and shared-mode networks (`kin-eg-shared*`) are ignored.
+ *
+ * A slot's container name is `containerName(vmId)`, which drops the `vm-` prefix (`vm-06` -> `kin-06`),
+ * so the name alone does not give back the slot id the panel shows. Pass `vmIds` (the registry's slot
+ * ids) to map each container back to its real id; a container that matches none of them is reported
+ * under its name without the `kin-` prefix.
  */
-export async function slotsStillOnEgress(proxyId, { run = dockerExecCaptureAsync } = {}) {
+export async function slotsStillOnEgress(proxyId, { run = dockerExecCaptureAsync, vmIds = [] } = {}) {
   const netName = egressNetworkName(proxyId)
   if (!netName || isSharedNetwork(netName)) return []
   const r = await run(['docker', 'network', 'inspect', '--format', '{{range .Containers}}{{.Name}} {{end}}', netName])
   if (!r?.ok) return []
+  const idByContainer = new Map((Array.isArray(vmIds) ? vmIds : []).map((id) => [slotContainerName(id), String(id)]))
   return String(r.stdout || '')
     .split(/\s+/)
     .map((n) => n.trim())
     .filter((n) => n.startsWith('kin-') && !EGRESS_HELPER_CONTAINER_RE.test(n))
-    .map((n) => n.slice(4))
+    .map((n) => idByContainer.get(n) ?? n.slice(4))
 }

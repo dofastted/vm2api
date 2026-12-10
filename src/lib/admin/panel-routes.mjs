@@ -12183,7 +12183,10 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
-        const stillAttached = egressEnabled() && process.env.KIN_CRS_MOCK !== '1' ? await listSlotsOnEgress(id) : []
+        const stillAttached =
+          egressEnabled() && process.env.KIN_CRS_MOCK !== '1'
+            ? await listSlotsOnEgress(id, { vmIds: listVms(cfg.paths.project).map((v) => v.id) })
+            : []
         if (stillAttached.length) {
           return json(res, 409, {
             ok: false,

@@ -13,6 +13,7 @@ import {
 } from '../../src/lib/vm/egress-maintenance.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { slotEgressFollowsProxy, slotsStillOnEgress } from '../../src/lib/vm/proxy-egress-guard.mjs'
+import { containerName } from '../../src/lib/vm/vm-runtime.mjs'
 
 const F = '\u0001'
 
@@ -405,9 +406,22 @@ test('slotsStillOnEgress lists slot containers still attached to per-proxy egres
   const run = async (args) => {
     assert.deepEqual(args.slice(0, 3), ['docker', 'network', 'inspect'])
     assert.equal(args.at(-1), 'kin-eg-px-42db2212')
-    return { ok: true, stdout: 'kin-slot-alpha kin-83-beta \n' }
+    // The real container names: containerName() drops the `vm-` prefix, so vm-06 is `kin-06`.
+    return { ok: true, stdout: `${['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'].map(containerName).join(' ')} \n` }
   }
-  assert.deepEqual(await slotsStillOnEgress('px-42db2212', { run }), ['slot-alpha', '83-beta'])
+  // Without the registry's ids only the name is known.
+  assert.deepEqual(await slotsStillOnEgress('px-42db2212', { run }), ['06', '31', '100', 'codex-1'])
+  // With them each container maps back to the slot id the panel shows; a container no slot owns keeps its name.
+  assert.deepEqual(
+    await slotsStillOnEgress('px-42db2212', { run, vmIds: ['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'] }),
+    ['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'],
+  )
+  assert.deepEqual(await slotsStillOnEgress('px-42db2212', { run, vmIds: ['vm-06'] }), [
+    'vm-06',
+    '31',
+    '100',
+    'codex-1',
+  ])
 })
 
 test('slotsStillOnEgress ignores egress sidecars, shared networks, and absent networks', async () => {
@@ -511,7 +525,12 @@ test('slotEgressFollowsProxy handles moved, shared-egress, remote-node, host-Cod
 
 test('panel DELETE /api/panel/proxies/:id returns 409 proxy_still_in_use while a slot container remains attached', async (t) => {
   const root = tmpRoot(t)
-  let attached = ['slot-alpha']
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', 'vm-06.json'), JSON.stringify({ id: 'vm-06', name: 'slot six' }))
+  // The real guard over a fake docker: the 409 must name the slot id the panel shows (`vm-06`), not the
+  // container name (`kin-06`), so the route has to pass the registry's ids through.
+  let attached = [containerName('vm-06')]
+  const fakeDocker = async () => ({ ok: true, stdout: `${attached.join(' ')} ` })
   let removed = 0
   const tornDown = []
   const response = {}
@@ -529,7 +548,7 @@ test('panel DELETE /api/panel/proxies/:id returns 409 proxy_still_in_use while a
       return true
     },
     readBody: async () => ({ vm_id: 'slot-alpha' }),
-    slotsStillOnEgress: async () => attached,
+    slotsStillOnEgress: (id, opts) => slotsStillOnEgress(id, { ...opts, run: fakeDocker }),
     stopProxyEgress: (_project, id) => {
       tornDown.push(id)
       return { ok: true }
@@ -548,7 +567,8 @@ test('panel DELETE /api/panel/proxies/:id returns 409 proxy_still_in_use while a
   await handlePanel({ method: 'DELETE', headers: {} }, {}, new URL('http://localhost/api/panel/proxies/px-old'))
   assert.equal(response.status, 409)
   assert.equal(response.body.error.code, 'proxy_still_in_use')
-  assert.deepEqual(response.body.error.details.vm_ids, ['slot-alpha'])
+  assert.deepEqual(response.body.error.details.vm_ids, ['vm-06'])
+  assert.match(response.body.error.message, /vm-06/)
   assert.equal(removed, 0)
   assert.deepEqual(tornDown, [])
 
