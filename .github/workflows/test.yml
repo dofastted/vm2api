@@ -4,9 +4,9 @@ name: ci
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, feat/node-rust-split]
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, feat/node-rust-split]
   workflow_dispatch:
     inputs:
       full:
