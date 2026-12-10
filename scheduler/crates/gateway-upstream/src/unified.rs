@@ -17106,7 +17106,7 @@ mod tests {
             assert!(env["stream"].as_bool() == Some(true));
             assert_eq!(env["body"]["stream"], true);
             assert_eq!(env["body"]["max_tokens"], 128_000);
-            assert_eq!(env["body"]["tools"][0]["name"], "mcp__ext__bash");
+            assert_eq!(env["body"]["tools"][0]["name"], "bash");
             assert!(env["body"].get("system").is_none());
             let msg0_text = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
             assert!(msg0_text.contains("Summarize this web page content accurately."));
