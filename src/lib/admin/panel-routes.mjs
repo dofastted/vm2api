@@ -3,7 +3,7 @@
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
-import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
+import { formatNodeKey, validateCredentialHealthRoutingPatch } from '../scheduler/scheduler-runtime.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
   previewAnthropicBrandSanitizer,
@@ -417,6 +417,7 @@ import {
   dnsUpstreamChain,
 } from '../vm/egress.mjs'
 import { sharedEgressId } from '../vm/shared-egress.mjs'
+import { slotEgressFollowsProxy, slotsStillOnEgress } from '../vm/proxy-egress-guard.mjs'
 import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
@@ -1359,6 +1360,9 @@ export function createPanelHandler(ctx) {
   const panelUsers = ctx.panelUsers
   const requestLog = ctx.requestLog
   const vmTestSchedule = ctx.vmTestSchedule
+  const checkSlotEgress = ctx.slotEgressFollowsProxy || slotEgressFollowsProxy
+  const listSlotsOnEgress = ctx.slotsStillOnEgress || slotsStillOnEgress
+  const teardownProxyEgress = ctx.stopProxyEgress || stopProxyEgress
   const backupService = ctx.backupService
   const stats = ctx.stats
   const persistRoutingPatch = (...args) => ctx.persistRoutingPatch(...args)
@@ -2616,6 +2620,7 @@ export function createPanelHandler(ctx) {
       validateAnthropicRoutingPatch(body)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
+      validateCredentialHealthRoutingPatch(body)
       validateRedactionPatch(body)
     } catch (error) {
       if (error instanceof TypeError || error instanceof RangeError || error?.status === 400) {
@@ -2712,6 +2717,9 @@ export function createPanelHandler(ctx) {
           },
         },
       }
+    }
+    if (body?.credential_health !== undefined) {
+      notifySchedulerConfigChanged('credential_health_changed')
     }
     notifySchedulerTelemetry()
     return { ok: true, applied, publicEngineRuntime }
@@ -11945,13 +11953,22 @@ export function createPanelHandler(ctx) {
               ops: ctx.codexKernelOps,
             })
             const vm = getVm(cfg.paths.project, bindVmId)
+            let egress = null
             if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
               setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_worker_reload' })
               worker = await reloadSlotReady(getVm(cfg.paths.project, bindVmId), cfg.paths.project, {
                 routing: ctx.routingConfig,
               })
-              if (worker.ok) restoreSchedulableIfReady(bindVmId, { by: 'proxy_rebind' })
+              egress = checkSlotEgress(bindVmId, result.items[0].id, {
+                vm: getVm(cfg.paths.project, bindVmId),
+              })
+              if (egress.ok === false) {
+                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+              } else if (worker.ok) {
+                restoreSchedulableIfReady(bindVmId, { by: 'proxy_rebind' })
+              }
             }
+            return json(res, 200, panel.ok({ ...result, bound, worker, timezone, ...(egress ? { egress } : {}) }))
           }
         }
         return json(res, 200, panel.ok({ ...result, bound, worker, timezone }))
@@ -12278,14 +12295,22 @@ export function createPanelHandler(ctx) {
           ops: ctx.codexKernelOps,
         })
         const vm = getVm(cfg.paths.project, vmId)
+        let egress = null
         if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
           setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_worker_reload' })
           worker = await reloadSlotReady(getVm(cfg.paths.project, vmId), cfg.paths.project, {
             routing: ctx.routingConfig,
           })
-          if (worker.ok) restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
+          egress = checkSlotEgress(vmId, id, { vm: getVm(cfg.paths.project, vmId) })
+          if (egress.ok === false) {
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+          } else if (worker.ok) {
+            restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
+          }
+        } else {
+          egress = checkSlotEgress(vmId, id, { vm })
         }
-        return json(res, 200, panel.ok({ proxy: result.proxy, worker, timezone }))
+        return json(res, 200, panel.ok({ proxy: result.proxy, worker, timezone, egress }))
       }
       if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/unbind$/.test(p)) {
         const id = p.split('/')[4]
@@ -12312,13 +12337,32 @@ export function createPanelHandler(ctx) {
           bindVmProxy(cfg.paths.project, unboundId, null)
           markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
         }
-        if (egressEnabled() && !(result.proxy?.bound_vm_ids || []).length) {
-          stopProxyEgress(cfg.paths.project, id)
+        if (
+          egressEnabled() &&
+          !(result.proxy?.bound_vm_ids || []).length &&
+          (process.env.KIN_CRS_MOCK === '1' || !(await listSlotsOnEgress(id)).length)
+        ) {
+          teardownProxyEgress(cfg.paths.project, id)
         }
         return json(res, 200, panel.ok(result.proxy))
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
+        const stillAttached =
+          egressEnabled() && process.env.KIN_CRS_MOCK !== '1'
+            ? await listSlotsOnEgress(id, { vmIds: listVms(cfg.paths.project).map((v) => v.id) })
+            : []
+        if (stillAttached.length) {
+          return json(res, 409, {
+            ok: false,
+            error: {
+              type: 'invalid_request_error',
+              code: 'proxy_still_in_use',
+              message: `仍有运行中的槽位容器附着在该出口网络：${stillAttached.join('、')}。请先恢复或重启对应槽位切换到新出口后再删除。`,
+              details: { vm_ids: stillAttached },
+            },
+          })
+        }
         const snap =
           typeof proxyPool.getById === 'function'
             ? proxyPool.getById(id)
@@ -12334,7 +12378,7 @@ export function createPanelHandler(ctx) {
           bindVmProxy(cfg.paths.project, unboundId, null)
           markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
         }
-        if (egressEnabled()) stopProxyEgress(cfg.paths.project, id)
+        if (egressEnabled()) teardownProxyEgress(cfg.paths.project, id)
         return json(res, 200, panel.ok(result.removed))
       }
       // Auto-allocate proxy for a VM
@@ -12363,14 +12407,22 @@ export function createPanelHandler(ctx) {
           ops: ctx.codexKernelOps,
         })
         const vm = getVm(cfg.paths.project, vmId)
+        let egress = null
         if (vm?.status === 'running' && process.env.KIN_CRS_MOCK !== '1') {
           setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_worker_reload' })
           worker = await reloadSlotReady(getVm(cfg.paths.project, vmId), cfg.paths.project, {
             routing: ctx.routingConfig,
           })
-          if (worker.ok) restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
+          egress = checkSlotEgress(vmId, allocated?.id || '', { vm: getVm(cfg.paths.project, vmId) })
+          if (egress.ok === false) {
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+          } else if (worker.ok) {
+            restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
+          }
+        } else {
+          egress = checkSlotEgress(vmId, allocated?.id || '', { vm })
         }
-        return json(res, 200, panel.ok({ proxy: allocated, worker, timezone }))
+        return json(res, 200, panel.ok({ proxy: allocated, worker, timezone, egress }))
       }
 
       return json(res, 404, {

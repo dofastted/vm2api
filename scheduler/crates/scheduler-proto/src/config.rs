@@ -492,9 +492,9 @@ pub struct ActiveHoursWindow {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialHealthMode {
-    #[default]
     Off,
     Shadow,
+    #[default]
     Enforce,
 }
 

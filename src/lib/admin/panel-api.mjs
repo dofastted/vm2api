@@ -15,6 +15,7 @@ import { redactionStatus } from '../redaction/runtime.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { getGeminiWafCatalog } from '../gemini/waf-prompt-sanitizer.mjs'
 import { getAnthropicBrandCatalog, normalizeAnthropicRouting } from '../protocol/anthropic-brand-sanitizer.mjs'
+import { normalizeCredentialHealthPolicy } from '../scheduler/scheduler-runtime.mjs'
 import {
   CRAGGEMINI_PERSONA_PRESETS,
   CRAGGEMINI_SYSTEM_PROMPT_MAX,
@@ -2341,6 +2342,7 @@ export async function buildRouting({ routingConfig, schedulerRuntime = null, poo
     usage_probe: normalizeUsageProbeConfig(routingConfig?.usage_probe),
     warmup: normalizeWarmupConfig(routingConfig?.warmup),
     dead_slot_reap: normalizeDeadSlotReapConfig(routingConfig?.dead_slot_reap),
+    credential_health: normalizeCredentialHealthPolicy(routingConfig),
     notify: publicNotifyConfig(routingConfig?.notify),
     vm: normalizeVmConfig(routingConfig?.vm),
     telemetry: {
