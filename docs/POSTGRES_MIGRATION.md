@@ -97,7 +97,7 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 3. 停服后先对 `kin.db` 做 `WAL checkpoint(TRUNCATE)`；若检测到旧版 SQLite（低于最低基线 `084` / 80 迁移），自动先备份原始库至 `pre-catchup/` 并使用最终 SQLite 兼容版镜像离线追平至 `084` 后再将原 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 与当前镜像标签快照备份至 `data/backups/pre-pg-migration-<时间戳>/`（ARM64 源码安装位于 `.local/arm64/data/backups/`），原 SQLite 永不删除。
 4. 流式分批迁移全部 48 张静态活跃业务表 + `thinking_signature_owners`（共 **49 张表**；历史废弃表 `*_legacy` 自动跳过；若发现未映射新表或缺失列立即中止防止静默丢数据），清理 PostgreSQL 禁止的 UTF-8 NUL 字节，协调 `groups`/`jev_usage_meta` 预置种子行，保留原 SQLite 建库时间至 `settings.usage_logs_db_created_at` 以保持 `logCoverageStart()` 连续，重置全部 `BIGSERIAL` 序列并运行 `ANALYZE`。
 5. 自动执行 `--verify`（全表行数 + `BIGSERIAL` 序列水位 + `usage_logs` Token/费用总额 + `users.balance` + `api_keys` + `crag_shop_orders` + `vms` 精确核对）与 `--rollup`（预热仪表盘聚合表并清理过期 Outbox）。
-6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；任意环节失败均自动触发 `ERR` 全量回滚至 SQLite。
+6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；停服后的失败通过 `EXIT` 触发恢复检查，仅在备份、原 SQLite 和 Git 状态核实通过后恢复 SQLite，不能核实时保留现场并报错。
 
 ### 3.3 仅执行纯数据迁移工具（开发/测试）
 
@@ -119,7 +119,7 @@ node scripts/migrate-sqlite-to-pg.mjs \
 
 ## 4. 一键回滚至 SQLite
 
-若切换后需要回退，执行以下命令即可瞬间还原切换前 `.env` / systemd drop-in 并使用 `--no-deps` 切回原 SQLite（PostgreSQL 数据保留不删）：
+若切换后需要回退，以下命令会先核实最新迁移备份和原 SQLite，再还原切换前 `.env` / systemd 配置并使用 `--no-deps` 重启控制面。PostgreSQL 数据保留不删；切换后写入 PostgreSQL 的新数据不会同步回 SQLite。
 
 ```bash
 sudo bash /opt/vm2api/deploy/install-pg.sh --rollback
@@ -128,6 +128,21 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
 # 或
 sudo bash /opt/vm2api/deploy/install.sh db-rollback
 ```
+
+回滚检查要求：
+
+- 最新一次迁移目录中的 SQLite、配置和元数据备份完整。存在 `snapshot-incomplete` 时中止，不自动改用更早的备份。
+- 原 SQLite 文件仍在记录的路径，设备号/inode 未变，数据库与 WAL 内容均与快照一致。缺失、被替换或发生新写入时中止，不创建空库，也不覆盖现有数据库。数据库和 `.env` 路径经过软链时也中止，避免 Git 检出改变其指向。SHM 是可重建索引，不比较其内容。
+- 旧版本生成的备份没有原库路径/身份记录，必须先核实服务使用的实际宿主机数据库路径，再显式指定 `--sqlite /actual/path/kin.db`；脚本仍会比较数据库和 WAL。该参数只用于核实原文件，不会修改容器挂载或 systemd 配置。
+- Git 安装仅使用保留本地改动的检出；覆盖已暂存/未暂存修改、未跟踪文件或数据库/环境文件的检出将中止。
+
+例如，回滚旧备份时：
+
+```bash
+sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback --sqlite /actual/path/kin.db
+```
+
+停服前检查不通过时，当前控制面与配置保持不变。停服失败时不切换配置；停服后再次检查失败时，控制面保持停止，需人工核实备份和当前状态后恢复。迁移曾执行离线 schema 追平（存在 `pre-catchup/`）时，追平后的数据库不一定兼容原运行时，脚本拒绝自动回退；应由管理员核实 `pre-catchup/` 原始快照和对应运行时后恢复。不要删除完整性标记或移走最新备份来绕过检查。
 
 ---
 
