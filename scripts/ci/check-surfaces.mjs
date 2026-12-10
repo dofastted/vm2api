@@ -6,14 +6,22 @@
  *   node scripts/ci/check-surfaces.mjs --changed-files a.mjs,b.mjs --labels dual-landing
  *   node scripts/ci/check-surfaces.mjs --diff origin/dev...HEAD
  *
- * 1. Registry completeness: every route group in contracts/routes.json, every table in
- *    contracts/data-ownership.json, and every top-level directory under src/lib/ (for non-retired
- *    surfaces) must be accounted for in contracts/surfaces.json, with valid states and unique IDs.
+ * 1. Registry completeness (file-level):
+ *    - Every file under src/ (except local-only gitignored secrets like src/lib/oauth/auth.js)
+ *      must resolve unambiguously to one business surface or shared_runtime bucket.
+ *    - Every file under scripts/ must resolve unambiguously to one script lifecycle bucket in
+ *      shared_runtime.
+ *    - Every Rust crate under scheduler/crates/ must appear in a surface or rust_infra_crates.
+ *    - Every retained Go module (worker/, api-kernel/, redact/) must exist and not be in node_paths.
+ *    - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
+ *      and every feature dir in web/src/features/ must be accounted for.
+ *    - Exact file rules override parent directory prefixes; duplicate rules are forbidden.
  * 2. Freeze guard (when --changed-files or --diff is passed):
- *    - state == "node":        Node changes allowed freely.
- *    - state == "porting":     Changes under node_paths require label `dual-landing` or `p0-fix`.
- *    - state == "rust-canary" / "rust": Changes under node_paths require label `p0-fix`.
- *    - state == "retired":     Changes under node_paths are forbidden.
+ *    - Resolves each changed file to its most-specific owner surface.
+ *    - state == "node":                 Node changes allowed freely.
+ *    - state == "porting":              Changes require label `dual-landing` or `p0-fix`.
+ *    - state == "rust-canary" / "rust": Changes require label `p0-fix`.
+ *    - state == "retired":              Changes are forbidden.
  */
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -22,6 +30,15 @@ import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const VALID_STATES = new Set(['node', 'porting', 'rust-canary', 'rust', 'retired'])
+
+const LOCAL_ONLY_SRC_FILES = new Set(['src/lib/oauth/auth.js'])
+const SRC_SHARED_BUCKETS = ['node_shared_core', 'shared_schema_and_config']
+const SCRIPT_BUCKETS = [
+  'retained_python_runtime',
+  'retained_shell_and_ops',
+  'repo_tooling_and_ci',
+  'legacy_node_scripts',
+]
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'))
@@ -34,6 +51,83 @@ function listDirs(dirPath) {
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
     .sort()
+}
+
+function walkFiles(root, relDir, skipFn = null) {
+  const start = path.join(root, relDir)
+  if (!fs.existsSync(start)) return []
+  const out = []
+  function visit(absDir, relPrefix) {
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const rel = `${relPrefix}/${entry.name}`
+      if (skipFn?.(rel, entry)) continue
+      const abs = path.join(absDir, entry.name)
+      if (entry.isDirectory()) visit(abs, rel)
+      else if (entry.isFile()) out.push(rel)
+    }
+  }
+  visit(start, relDir)
+  return out.sort()
+}
+
+function normalizePath(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+}
+
+function ruleMatches(file, rule) {
+  if (rule.endsWith('/')) return file.startsWith(rule)
+  return file === rule
+}
+
+function specificityScore(rule) {
+  // Exact file match always beats any directory prefix; longer prefix beats shorter prefix.
+  return rule.endsWith('/') ? rule.length : 1_000_000 + rule.length
+}
+
+/**
+ * Resolve a repo-relative file path to its most-specific owner rule across surfaces and
+ * shared_runtime src buckets. Returns `{ ownerType, ownerId, rule, surface? }` or `null`.
+ */
+export function resolveSrcOwner(rawFile, doc) {
+  const file = normalizePath(rawFile)
+  let best = null
+
+  const consider = (ownerType, ownerId, rule, surface = null) => {
+    if (!ruleMatches(file, rule)) return
+    const score = specificityScore(rule)
+    if (!best || score > best.score) {
+      best = { ownerType, ownerId, rule, surface, score }
+    }
+  }
+
+  for (const surface of doc.surfaces || []) {
+    for (const rule of surface.node_paths || []) {
+      consider('surface', surface.id, rule, surface)
+    }
+  }
+  const shared = doc.shared_runtime || {}
+  for (const bucket of SRC_SHARED_BUCKETS) {
+    for (const rule of shared[bucket] || []) {
+      consider('shared', bucket, rule, null)
+    }
+  }
+  return best
+}
+
+function resolveScriptOwner(rawFile, doc) {
+  const file = normalizePath(rawFile)
+  const shared = doc.shared_runtime || {}
+  let best = null
+  for (const bucket of SCRIPT_BUCKETS) {
+    for (const rule of shared[bucket] || []) {
+      if (!ruleMatches(file, rule)) continue
+      const score = specificityScore(rule)
+      if (!best || score > best.score) best = { bucket, rule, score }
+    }
+  }
+  return best
 }
 
 export function validateRegistry(root = REPO_ROOT) {
@@ -49,12 +143,29 @@ export function validateRegistry(root = REPO_ROOT) {
   const seenIds = new Set()
   const declaredGroups = new Set()
   const declaredTables = new Set()
-  const seenNodePaths = new Map()
+  const declaredWebFeatures = new Set()
+  const declaredRustCrates = new Set()
+  const seenRules = new Map()
 
   const actualGroups = new Set(routes.routes.map((r) => r.group))
   const actualTables = new Set(Object.keys(ownership.tables || {}))
   const actualWebFeatures = new Set(listDirs(path.join(root, 'web', 'src', 'features')))
-  const actualNodeLibDirs = new Set(listDirs(path.join(root, 'src', 'lib')).map((d) => `src/lib/${d}/`))
+  const actualRustCrates = new Set(listDirs(path.join(root, 'scheduler', 'crates')))
+
+  const registerRule = (rule, ownerLabel, requireExists = true) => {
+    if (!rule || typeof rule !== 'string') {
+      errors.push(`${ownerLabel}: invalid path rule`)
+      return
+    }
+    if (seenRules.has(rule)) {
+      errors.push(`${ownerLabel}: path rule "${rule}" already owned by ${seenRules.get(rule)}`)
+    } else {
+      seenRules.set(rule, ownerLabel)
+    }
+    if (requireExists && !fs.existsSync(path.join(root, rule))) {
+      errors.push(`${ownerLabel}: path "${rule}" does not exist`)
+    }
+  }
 
   for (const surface of doc.surfaces) {
     if (!surface.id || typeof surface.id !== 'string') {
@@ -79,65 +190,98 @@ export function validateRegistry(root = REPO_ROOT) {
     }
 
     for (const np of surface.node_paths || []) {
-      if (!np.endsWith('/')) {
-        errors.push(`${surface.id}: node_paths entry "${np}" must end with "/"`)
-      }
-      if (seenNodePaths.has(np)) {
-        errors.push(`${surface.id}: node_paths "${np}" already owned by ${seenNodePaths.get(np)}`)
-      } else {
-        seenNodePaths.set(np, surface.id)
-      }
-      if (surface.state !== 'retired' && !fs.existsSync(path.join(root, np))) {
-        errors.push(`${surface.id}: node_paths "${np}" does not exist`)
-      }
+      registerRule(np, surface.id, surface.state !== 'retired')
+    }
+
+    for (const rc of surface.rust_crates || []) {
+      declaredRustCrates.add(rc)
     }
 
     for (const wf of surface.web_features || []) {
       if (actualWebFeatures.size > 0 && !actualWebFeatures.has(wf)) {
         errors.push(`${surface.id}: unknown web feature "${wf}"`)
       }
+      declaredWebFeatures.add(wf)
     }
   }
 
+  const shared = doc.shared_runtime || {}
+  for (const bucket of [...SRC_SHARED_BUCKETS, ...SCRIPT_BUCKETS, 'retained_go']) {
+    for (const rule of shared[bucket] || []) {
+      registerRule(rule, `shared_runtime.${bucket}`, true)
+    }
+  }
+  for (const rc of shared.rust_infra_crates || []) {
+    declaredRustCrates.add(rc)
+  }
+
+  // 1. Route groups & tables completeness
   for (const g of [...actualGroups].sort()) {
     if (!declaredGroups.has(g)) errors.push(`route group "${g}" from routes.json is not assigned to any surface`)
   }
   for (const t of [...actualTables].sort()) {
     if (!declaredTables.has(t)) errors.push(`table "${t}" from data-ownership.json is not assigned to any surface`)
   }
-  for (const dir of [...actualNodeLibDirs].sort()) {
-    if (!seenNodePaths.has(dir)) errors.push(`Node directory "${dir}" is not assigned to any surface`)
+
+  // 2. Web features completeness
+  for (const wf of [...actualWebFeatures].sort()) {
+    if (!declaredWebFeatures.has(wf)) {
+      errors.push(`web feature "web/src/features/${wf}" is not assigned to any surface`)
+    }
+  }
+
+  // 3. Rust crates completeness
+  for (const crate of [...actualRustCrates].sort()) {
+    if (!declaredRustCrates.has(crate)) {
+      errors.push(`Rust crate "scheduler/crates/${crate}" is not assigned to any surface or rust_infra_crates`)
+    }
+  }
+
+  // 4. Every file under src/ must resolve unambiguously
+  const srcFiles = walkFiles(root, 'src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel))
+  for (const f of srcFiles) {
+    if (!resolveSrcOwner(f, doc)) {
+      errors.push(`unclassified src file: ${f}`)
+    }
+  }
+
+  // 5. Every file under scripts/ must resolve unambiguously (when scripts/ exists)
+  const scriptFiles = walkFiles(root, 'scripts', (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc'))
+  for (const f of scriptFiles) {
+    if (!resolveScriptOwner(f, doc)) {
+      errors.push(`unclassified scripts file: ${f}`)
+    }
   }
 
   return errors
 }
 
-export function checkFreeze({ surfaces, changedFiles, labels = [] }) {
+export function checkFreeze({ surfaces, shared_runtime = {}, changedFiles, labels = [] }) {
+  const doc = { surfaces, shared_runtime }
   const labelSet = new Set(labels.map((l) => String(l).trim().toLowerCase()).filter(Boolean))
   const violations = []
 
   for (const rawFile of changedFiles) {
-    const file = String(rawFile).replace(/\\/g, '/').replace(/^\.\//, '')
+    const file = normalizePath(rawFile)
     if (!file) continue
-    for (const surface of surfaces) {
-      if (surface.state === 'node') continue
-      const matched = (surface.node_paths || []).find((prefix) => file.startsWith(prefix))
-      if (!matched) continue
+    const resolved = resolveSrcOwner(file, doc)
+    if (!resolved || resolved.ownerType !== 'surface') continue
+    const surface = resolved.surface
+    if (surface.state === 'node') continue
 
-      if (surface.state === 'retired') {
-        violations.push(`${file} hits retired surface ${surface.id} (${matched}): Node path is retired`)
-      } else if (surface.state === 'porting') {
-        if (!labelSet.has('dual-landing') && !labelSet.has('p0-fix')) {
-          violations.push(
-            `${file} hits porting surface ${surface.id} (${matched}): add PR label "dual-landing" (with matching Rust work) or "p0-fix"`,
-          )
-        }
-      } else if (surface.state === 'rust-canary' || surface.state === 'rust') {
-        if (!labelSet.has('p0-fix')) {
-          violations.push(
-            `${file} hits ${surface.state} surface ${surface.id} (${matched}): only "p0-fix" changes are allowed on Node paths`,
-          )
-        }
+    if (surface.state === 'retired') {
+      violations.push(`${file} hits retired surface ${surface.id} (${resolved.rule}): Node path is retired`)
+    } else if (surface.state === 'porting') {
+      if (!labelSet.has('dual-landing') && !labelSet.has('p0-fix')) {
+        violations.push(
+          `${file} hits porting surface ${surface.id} (${resolved.rule}): add PR label "dual-landing" (with matching Rust work) or "p0-fix"`,
+        )
+      }
+    } else if (surface.state === 'rust-canary' || surface.state === 'rust') {
+      if (!labelSet.has('p0-fix')) {
+        violations.push(
+          `${file} hits ${surface.state} surface ${surface.id} (${resolved.rule}): only "p0-fix" changes are allowed on Node paths`,
+        )
       }
     }
   }
@@ -193,19 +337,32 @@ function main() {
   }
 
   if (changedFiles !== null) {
-    const violations = checkFreeze({ surfaces: doc.surfaces, changedFiles, labels: opts.labels })
+    const violations = checkFreeze({
+      surfaces: doc.surfaces,
+      shared_runtime: doc.shared_runtime,
+      changedFiles,
+      labels: opts.labels,
+    })
     if (violations.length > 0) {
       for (const v of violations) console.error(`[surfaces:freeze] ${v}`)
       process.exit(1)
     }
   }
 
+  const srcCount = walkFiles(REPO_ROOT, 'src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel)).length
+  const scriptCount = walkFiles(
+    REPO_ROOT,
+    'scripts',
+    (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc'),
+  ).length
   const counts = {}
   for (const s of doc.surfaces) counts[s.state] = (counts[s.state] || 0) + 1
   const summary = Object.entries(counts)
     .map(([k, v]) => `${k}=${v}`)
     .join(' ')
-  console.log(`[surfaces] OK ${doc.surfaces.length} surfaces (${summary})`)
+  console.log(
+    `[surfaces] OK ${doc.surfaces.length} surfaces (${summary}), ${srcCount} src files, ${scriptCount} scripts classified`,
+  )
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
