@@ -443,15 +443,17 @@ export class ClusterManager {
     }
   }
 
-  list() {
+  list({ includeCreatedBy = false } = {}) {
     const directLinks = this.repo.directLinks()
-    return this.repo.list().map((node) => this._view(node, directLinks))
+    return this.repo.list({ includeCreatedBy }).map((node) => this._view(node, directLinks))
   }
 
-  async listAsync() {
+  async listAsync({ includeCreatedBy = false } = {}) {
     const [directLinks, nodes] = await Promise.all([
       typeof this.repo.directLinksAsync === 'function' ? this.repo.directLinksAsync() : this.repo.directLinks(),
-      typeof this.repo.listAsync === 'function' ? this.repo.listAsync({ includePlatform: true }) : this.repo.list(),
+      typeof this.repo.listAsync === 'function'
+        ? this.repo.listAsync({ includePlatform: true, includeCreatedBy })
+        : this.repo.list({ includeCreatedBy }),
     ])
     return Promise.all(
       nodes.map(async (node) => {
@@ -687,7 +689,7 @@ export class ClusterManager {
     }
   }
 
-  add(input) {
+  add(input, createdBy = null) {
     const spec = parseNodeInput(input, { requireHostKey: true })
     if (spec.jump_node_id && !this.repo.get(spec.jump_node_id)) {
       throw new ClusterError(400, 'invalid_jump', '跳板节点不存在')
@@ -699,10 +701,11 @@ export class ClusterManager {
       ...spec,
       id: `node-${crypto.randomBytes(4).toString('hex')}`,
       host_key_alg: spec.host_key_alg || 'unknown',
+      created_by: createdBy,
     })
     this._attach(node)
     this._nodesChanged()
-    return this._view(node)
+    return { ...this._view(node), created_by: createdBy }
   }
 
   _prepareEdit(id, input) {

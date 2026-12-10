@@ -69,6 +69,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     cpu_pct: 90,
     mem_pct: 90,
     disk_pct: 85,
+    subscription_expiry_warn_days: 7,
+    api_key_expiry_warn_days: 7,
+    crag_license_expiry_warn_days: 14,
   }),
   reports: Object.freeze({
     daily: Object.freeze({ enabled: true, cron: '0 9 * * *', skip_if_unchanged: false }),
@@ -99,6 +102,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     anthropic_400_burst: true,
     platform_error_spike: true,
     server_resource_high: true,
+    subscription_expiring: true,
+    api_key_expiring: true,
+    crag_license_expiring: true,
   }),
   email: Object.freeze({
     enabled: false,
@@ -347,6 +353,24 @@ export function normalizeNotifyConfig(raw = {}) {
       cpu_pct: clampInt(thSrc.cpu_pct, 10, 100, DEFAULT_NOTIFY.thresholds.cpu_pct),
       mem_pct: clampInt(thSrc.mem_pct, 10, 100, DEFAULT_NOTIFY.thresholds.mem_pct),
       disk_pct: clampInt(thSrc.disk_pct, 10, 100, DEFAULT_NOTIFY.thresholds.disk_pct),
+      subscription_expiry_warn_days: clampInt(
+        thSrc.subscription_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.subscription_expiry_warn_days,
+      ),
+      api_key_expiry_warn_days: clampInt(
+        thSrc.api_key_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.api_key_expiry_warn_days,
+      ),
+      crag_license_expiry_warn_days: clampInt(
+        thSrc.crag_license_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.crag_license_expiry_warn_days,
+      ),
     },
     reports: {
       daily: normalizeReportSpec(repSrc.daily, DEFAULT_NOTIFY.reports.daily),
@@ -377,6 +401,9 @@ export function normalizeNotifyConfig(raw = {}) {
       anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
       platform_error_spike: asBool(evSrc.platform_error_spike, true),
       server_resource_high: asBool(evSrc.server_resource_high, true),
+      subscription_expiring: asBool(evSrc.subscription_expiring, true),
+      api_key_expiring: asBool(evSrc.api_key_expiring, true),
+      crag_license_expiring: asBool(evSrc.crag_license_expiring, true),
     },
     email: {
       enabled: asBool(emailSrc.enabled, false),
@@ -2508,7 +2535,14 @@ export function createNotifyMonitor(opts = {}) {
 
         // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK, confirmed credentials)
         if (operationalActive) {
-          const opSignals = detectOperationalSignals(next, config, started)
+          // An item that expired days ago and was never alerted is not announced when this check first
+          // sees it (an upgrade would otherwise dump every long-dead key and account in one card). One
+          // already being tracked stays in the list so renewing it still sends the recovery.
+          const opSignals = detectOperationalSignals(next, config, started).filter((signal) => {
+            if (!signal.stale_expired) return true
+            const state = noiseEngine.getState(signal.fingerprint)?.state
+            return state === 'firing' || state === 'pending_debounce'
+          })
           if (moveCredToNoise) {
             for (const ev of events) {
               if (ev.type !== 'revoked' && ev.type !== 'invalid' && ev.type !== 'account_down') continue

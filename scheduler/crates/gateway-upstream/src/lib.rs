@@ -909,6 +909,12 @@ mod tests {
             stream_idle_timeout_ms: 5_000,
             native_handoff_v1: false,
             provider_result_v2: true,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -1002,6 +1008,12 @@ mod tests {
             stream_idle_timeout_ms: 2_000,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -2035,6 +2047,12 @@ mod tests {
             stream_idle_timeout_ms: 60,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -3029,10 +3047,10 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten tool name (`mcp__custom_calc`) & anonymized Feistel ID.
+        // Upstream received rewritten 3-segment tool name (`mcp__ext__custom_calc`) & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
@@ -4394,8 +4412,8 @@ mod tests {
         assert_eq!(genv_a_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
             genv_b_hits.load(Ordering::SeqCst),
-            0,
-            "Google 429 MUST NOT failover to genv-b!"
+            1,
+            "first Google 429 cools genv-a and switches to genv-b; second consecutive account 429 triggers poison stop-loss"
         );
         {
             let bans = risk_store.persisted_session_bans.lock().unwrap();
@@ -4441,10 +4459,21 @@ mod tests {
             1,
             "Stage 3 ban must block before dialing upstream"
         );
-        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 1);
 
-        // 3) Explicit session `sess_shared_cross` hits Google 429 -> banned on Google,
+        // 3) Clear node cooldowns from step 1 so the new session can probe both accounts:
+        //    explicit session `sess_shared_cross` hits Google 429 across both accounts -> banned on Google,
         //    while the EXACT SAME session calling Claude (`claude-sonnet-4-6`) returns 200 OK!
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:genv-a"),
+            model_scope: None,
+            permanent_only: false,
+        });
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:genv-b"),
+            model_scope: None,
+            permanent_only: false,
+        });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
             "x-session-id",
@@ -4514,7 +4543,7 @@ mod tests {
             assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
             assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
             assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
-            assert_eq!(r1.attempt_count, Some(1));
+            assert_eq!(r1.attempt_count, Some(2));
             assert_eq!(r1.via.as_deref(), Some("craggemini"));
             assert_eq!(r1.group_id, Some(9));
             assert_eq!(r1.vm_owner_user_id.as_deref(), Some("owner-w3"));
@@ -4556,8 +4585,8 @@ mod tests {
                     .iter()
                     .filter(|a| a.request_id == "req_gem_429_1")
                     .count(),
-                1,
-                "upstream Gemini 429 stop-loss must record RequestAttemptRow"
+                2,
+                "upstream Gemini 429 switch + stop-loss must record both RequestAttemptRows"
             );
             assert_eq!(
                 attempt_rows
@@ -5404,30 +5433,46 @@ mod tests {
 
             let b_hits = Arc::new(AtomicUsize::new(0));
             let b_hits_srv = Arc::clone(&b_hits);
+            let b_status = if expect_failover_ok {
+                StatusCode::OK
+            } else {
+                a_status
+            };
+            let b_ct = if expect_failover_ok {
+                "text/event-stream"
+            } else {
+                a_ct
+            };
+            let b_body = if expect_failover_ok {
+                Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
+                )
+            } else {
+                Bytes::from_static(a_body)
+            };
             let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let b_addr = b_listener.local_addr().unwrap();
             let b_srv = tokio::spawn(async move {
                 while let Ok((stream, _)) = b_listener.accept().await {
                     let hits = Arc::clone(&b_hits_srv);
+                    let b_body = b_body.clone();
                     tokio::spawn(async move {
                         let _ = hyper_http1::Builder::new()
                             .serve_connection(
                                 TokioIo::new(stream),
                                 service_fn(move |req: Request<Incoming>| {
                                     let hits = Arc::clone(&hits);
+                                    let b_body = b_body.clone();
                                     async move {
                                         let _ = req.into_body().collect().await;
                                         hits.fetch_add(1, Ordering::SeqCst);
-                                        let ok_sse = Bytes::from_static(
-                                            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
-                                        );
                                         Ok::<_, Infallible>(
                                             Response::builder()
-                                                .status(StatusCode::OK)
-                                                .header("content-type", "text/event-stream")
+                                                .status(b_status)
+                                                .header("content-type", b_ct)
                                                 .body(StreamBody::new(futures_util::stream::once(
                                                     async move {
-                                                        Ok::<_, Infallible>(Frame::data(ok_sse))
+                                                        Ok::<_, Infallible>(Frame::data(b_body))
                                                     },
                                                 )))
                                                 .unwrap(),
@@ -5621,18 +5666,17 @@ mod tests {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
                     b_hits.load(Ordering::SeqCst),
-                    0,
-                    "{name}: real Google 429 must not fail over"
+                    1,
+                    "{name}: first Google 429 switches to genv-b; second consecutive account 429 triggers stop-loss"
                 );
                 assert_eq!(
                     risk_store.bans.lock().unwrap().len(),
                     1,
-                    "{name}: real Google 429 must write 10m ban"
+                    "{name}: repeated Google 429 across 2 distinct accounts must write 10m ban"
                 );
                 if a_status == StatusCode::TOO_MANY_REQUESTS {
-                    assert_eq!(
-                        obs_sink.attempt_errors.lock().unwrap().len(),
-                        1,
+                    assert!(
+                        !obs_sink.attempt_errors.lock().unwrap().is_empty(),
                         "{name}: real HTTP 429 must record lifecycle attempt_error"
                     );
                 }
@@ -5669,8 +5713,8 @@ mod tests {
                 );
                 assert_eq!(
                     log_sink.attempts.lock().unwrap().len(),
-                    1,
-                    "{name}: Gemini 429 stop-loss must enqueue RequestAttemptRow"
+                    2,
+                    "{name}: Gemini 429 switch + stop-loss must enqueue both RequestAttemptRows"
                 );
             }
             a_srv.abort();

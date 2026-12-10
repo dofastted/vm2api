@@ -345,12 +345,14 @@ impl FailoverConfig {
         (fb, idle)
     }
 
-    /// Resolve `routing.gemini.failover.max_account_switches`, falling back to `self.max_account_switches`.
+    /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
+    /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
     pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
         routing
             .get("gemini")
             .and_then(|g| g.get("failover"))
             .and_then(|f| f.get("max_account_switches"))
+            .filter(|v| !v.is_null())
             .and_then(json_nonneg_u64)
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .unwrap_or(self.max_account_switches)
@@ -2600,6 +2602,12 @@ impl FailoverRunner {
                     stream_idle_timeout_ms: idle_ms,
                     native_handoff_v1: effective_native_handoff,
                     provider_result_v2: self.config.provider_result_v2,
+                    cache_ttl: None,
+                    preserve_cache_breakpoints: None,
+                    virtual_cwd: vm.virtual_cwd.clone(),
+                    first_user_prefix: None,
+                    slot_switched: Some(sticky_switched),
+                    is_tool_continuation: None,
                     now_sec: Some((self.engine.now_ms() / 1000) as i64),
                 };
 

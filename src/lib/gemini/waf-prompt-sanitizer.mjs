@@ -2243,7 +2243,8 @@ const RE_LEADING_KNOWN_PERSONA_PREFIX = new RegExp(
     'Claude[ \\t]+Code|a[ \\t]+Claude[ \\t]+agent|Anthropic[ \\t]+Claude[ \\t]+Agent[ \\t]+SDK|OpenCode' +
     '|(?:OpenAI[ \\t]+)?Codex|a[ \\t]+coding[ \\t]+agent[ \\t]+running[ \\t]+in[ \\t]+the[ \\t]+Codex[ \\t]+CLI' +
     '|an?[ \\t]+(?:expert[ \\t]+)?coding[ \\t]+assistant[ \\t]+(?:operating|running)[ \\t]+inside[ \\t]+(?:pi|pi-coding-agent)' +
-    '|a[ \\t]+personal[ \\t]+assistant[ \\t]+running[ \\t]+inside[ \\t]+OpenClaw' +
+    '|pi-coding-agent|oh-my-pi|OpenClaw|Cursor(?:[ \\t]+(?:AI|Agent))?' +
+    '|(?:a[ \\t]+personal[ \\t]+assistant[ \\t]+)?running[ \\t]+(?:inside|in|within)[ \\t]+OpenClaw' +
     "|omp(?:'s|’s)[ \\t]+trusted[ \\t]+coding[ \\t]+assistant|Pi[ \\t]*\\(|Pi(?=[.,!?;:\\r\\n]|$)" +
     '|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})[ \\t]*,' +
     '|' +
@@ -2371,7 +2372,11 @@ export function normalizeStructuralClientPersona(text, { preserveLegacyAppositiv
  */
 export function hasLeadingClientPersona(text) {
   if (typeof text !== 'string' || !text) return false
-  const trimmed = text.trimStart()
+  let trimmed = text.trimStart()
+  const markerMatch = trimmed.match(/^\[[^\]\r\n]{1,80}\][ \t]*\r?\n/)
+  if (markerMatch) {
+    trimmed = trimmed.slice(markerMatch[0].length).trimStart()
+  }
   if (!trimmed || trimmed.startsWith('`') || trimmed.startsWith('~')) return false
   if (!/^(?:You[ \t]+are\b|You're\b|Act[ \t]+as\b|你是|我是)/i.test(trimmed)) return false
   const { text: protectedPrefix, placeholders } = protectCodeBlocks(trimmed.slice(0, 500), { includeInline: true })

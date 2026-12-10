@@ -2,9 +2,12 @@
  * CRS-aligned account status probe.
  * All Anthropic I/O runs as the VM UID (SOCKS egress). Host never calls Anthropic.
  */
+import fs from 'node:fs'
 import { isCrsMock } from '../transport/crs-mock.mjs'
-import { callGoWorker, callWorkerGet } from '../transport/go-worker-client.mjs'
+import { callWorkerGet } from '../transport/go-worker-client.mjs'
+import { callRustKernel, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
 import { runSlotOauth } from '../transport/slot-oauth.mjs'
+import { cragV2KernelActive, readSlotKernelConfig } from '../protocol/crag-print-prompt.mjs'
 import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import {
   compareUsageInterpretations,
@@ -294,22 +297,41 @@ export function tierFromFableAttempts(attempts = []) {
   return { tier: null, fable: limited || denied || attempts.filter(Boolean).at(-1) || null }
 }
 
-/** Messages hop that Setup Token can run. Official /usage is not required. */
+/** Messages hop that Setup Token can run via rebuilt CRAG kernel. Never sends raw max_tokens=1 via kin-worker. */
 export async function probeFableEntitlement({
   exec,
   timeoutMs = 20000,
   identity = null,
   models = FABLE_TIER_MODELS,
+  callRebuiltMessages = null,
 } = {}) {
+  const sendProbe =
+    typeof callRebuiltMessages === 'function'
+      ? callRebuiltMessages
+      : (() => {
+          const { socketPath } = rustKernelPaths(exec || {})
+          if (!socketPath || !fs.existsSync(socketPath)) return null
+          const kernelConfig = exec?.homeDir ? readSlotKernelConfig(exec.homeDir) : null
+          const isCrag =
+            cragV2KernelActive({
+              vm: exec?.vm,
+              health: exec?.workerStatus,
+              kernelConfig,
+            }) || Boolean(exec?.vm?.runtime?.kernel_socket)
+          return isCrag ? callRustKernel : null
+        })()
+  if (!sendProbe) {
+    return { tier: null, fable: null }
+  }
   const attempts = []
   for (const model of models) {
-    const fableRes = await callGoWorker({
+    const fableRes = await sendProbe({
       exec,
       timeoutMs,
       identity,
       body: {
         model,
-        max_tokens: 1,
+        max_tokens: 128000,
         messages: [{ role: 'user', content: 'hi' }],
       },
     })

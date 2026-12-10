@@ -46,6 +46,10 @@ type Config struct {
 	// Routes is empty for a per-VM helper, which keeps serving ProxyURL alone.
 	// An older config therefore behaves exactly as before.
 	Routes []Route `json:"routes,omitempty"`
+	// Optional size-bounded rotating log file path (falls back to stderr when unset).
+	LogFile       string `json:"log_file,omitempty"`
+	LogMaxBytes   int64  `json:"log_max_bytes,omitempty"`
+	LogMaxBackups int    `json:"log_max_backups,omitempty"`
 }
 
 // IdleClose is how long a splice may sit with no bytes before both sides
@@ -448,14 +452,11 @@ func (s *Server) ForwardTCP(ctx context.Context, client net.Conn, dest string) e
 		return err
 	}
 	rt := s.rt()
-	dialDest, err := s.dialDestFor(rt, dest)
-	if err != nil {
-		return err
-	}
 	ex, err := rt.exitForConn(client)
 	if err != nil {
-		return &spliceError{class: classNoRoute, dest: dialDest, err: err}
+		return &spliceError{class: classNoRoute, dest: dest, err: err}
 	}
+	client, dialDest := s.resolveDialDest(rt, client, dest)
 	up, err := ex.dialer.DialContext(ctx, "tcp", dialDest)
 	if err != nil {
 		return &spliceError{class: classSocksDial, dest: dialDest, err: err}

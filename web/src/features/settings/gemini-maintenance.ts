@@ -144,7 +144,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_repair_release_unknown:
     '无法识别当前已安装载荷对应的发行版本',
   gemini_maintenance_fetch_failed:
-    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络与 GitHub 连通性后重试',
+    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络、分发服务连通性与维护组件完整性后重试',
   gemini_maintenance_payload_invalid:
     'CRAGGemini 签名载荷校验失败，原版本未改动',
   gemini_maintenance_payload_incomplete: 'CRAGGemini 签名载荷文件不完整',

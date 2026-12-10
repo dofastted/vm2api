@@ -341,6 +341,13 @@ pub struct Config {
     /// Allow starting with neither `proxy_url` nor `routes` (fail-closed until
     /// control-plane pushes routes via reload/delta).
     pub allow_empty_routes: bool,
+    /// Optional size-bounded rotating log file path (falls back to stderr when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_max_backups: Option<u32>,
     pub fsm: FsmConfig,
     pub probe: ProbeConfig,
 }
@@ -387,6 +394,9 @@ impl Default for Config {
             allow_loopback_targets: false,
             offline_renew_only: true,
             allow_empty_routes: false,
+            log_file: None,
+            log_max_bytes: None,
+            log_max_backups: None,
             fsm: FsmConfig::default(),
             probe: ProbeConfig::default(),
         }

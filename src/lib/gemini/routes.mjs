@@ -1759,6 +1759,16 @@ function proxyEgressOptionsFor(proxyPool, proxyId, { ownerUserId = null } = {}) 
   if (dnsUpstream) {
     opts.dns_upstream = dnsUpstream
   }
+  // A DNS override is only usable together with domain_forward: the host refuses
+  // to start the egress for an authorize when dns_empty_types/dns_upstream arrive
+  // without it, which surfaces as gemini_authorization_unavailable. Every row with
+  // dns_disable_svcb_https=true contributes dns_empty_types, so without this the
+  // authorize can never start (create/warm accept the payload, only the egress
+  // launch behind authorize fails). domain_forward is also the safer direction for
+  // these proxies: it sends the hostname instead of an IP literal.
+  if ((opts.dns_empty_types || opts.dns_upstream) && opts.domain_forward !== true) {
+    opts.domain_forward = true
+  }
   return Object.keys(opts).length ? opts : null
 }
 
@@ -1807,6 +1817,18 @@ function proxyFor(proxyPool, proxyId, { allowUnhealthy = false, forBinding = fal
 }
 
 // An unavailable bound proxy affects this row, not the host inventory.
+// The inventory stamp digests every environment's proxy URL on each panel read; URLs rarely change.
+const inventoryProxyDigests = new Map()
+function inventoryProxyDigest(proxyUrl) {
+  let digest = inventoryProxyDigests.get(proxyUrl)
+  if (!digest) {
+    digest = crypto.createHash('sha256').update(proxyUrl).digest('hex')
+    if (inventoryProxyDigests.size >= 4096) inventoryProxyDigests.clear()
+    inventoryProxyDigests.set(proxyUrl, digest)
+  }
+  return digest
+}
+
 function inventoryProxyUrl(proxyPool, proxyId, ownerUserId) {
   try {
     const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
@@ -4162,10 +4184,13 @@ export function createGeminiPanelHandler({
         const filterSupplierRaw = reqUrl.searchParams.get('supplier_id')
         const filterSupplier =
           filterSupplierRaw != null && filterSupplierRaw !== '' ? String(filterSupplierRaw).trim() : null
+        // Returns the whole-list stamp plus each environment's own row, so a change to one environment's
+        // overlay (live inflight moves on every request) re-renders that environment only.
         const computeInventoryOverlayStamp = (rawEnvs) => {
           const pool = typeof proxyPool === 'function' ? proxyPool() : proxyPool
           const globalCfg = slotPrefs.getConfig()
           const items = [Boolean(globalCfg?.telemetry_enabled)]
+          const rows = new Map()
           for (const rawEnv of Array.isArray(rawEnvs) ? rawEnvs : []) {
             const id = rawEnv?.id
             if (!id) continue
@@ -4176,8 +4201,8 @@ export function createGeminiPanelHandler({
             const runtimeState = restrictionFor(id)
             const proxyUrl = pool ? inventoryProxyUrl(pool, rawEnv.proxy_id, owner) : undefined
             // A credential or endpoint change invalidates inference evidence even if both proxies are ready.
-            const proxyDigest = proxyUrl ? crypto.createHash('sha256').update(proxyUrl).digest('hex') : null
-            items.push([
+            const proxyDigest = proxyUrl ? inventoryProxyDigest(proxyUrl) : null
+            const row = [
               id,
               owner,
               supplier,
@@ -4189,18 +4214,38 @@ export function createGeminiPanelHandler({
               runtimeState?.circuit ?? null,
               runtimeState?.liveUnschedulable ?? null,
               runtimeState?.liveNode ?? null,
-            ])
+            ]
+            items.push(row)
+            rows.set(id, JSON.stringify(row))
           }
-          return JSON.stringify(items)
+          return { stamp: JSON.stringify(items), global: JSON.stringify(items[0]), rows }
         }
-        const projectInventoryEntry = ({ at, rawView, subscription, billingByEnvId, overlayStamp }) => {
+        const projectInventoryEntry = ({ at, rawView, subscription, billingByEnvId, overlay, previous = null }) => {
           syncEnvsForRead(rawView.environments, { fullList: true })
-          const envViews = rawView.environments.map((value) =>
-            toEnvView(value, {
+          // Reprojecting a cached entry: environments whose overlay row did not change keep the view built
+          // for this same entry, exactly as the whole body was kept while the stamp did not change.
+          const reuse =
+            previous &&
+            previous.rawView === rawView &&
+            previous.billingByEnvId === billingByEnvId &&
+            previous.overlayGlobal === overlay.global
+              ? previous
+              : null
+          const viewsById = new Map()
+          const envViews = rawView.environments.map((value) => {
+            const id = value?.id
+            const kept = reuse && id ? reuse.viewsById?.get(id) : undefined
+            if (kept && reuse.overlayRows?.get(id) === overlay.rows.get(id)) {
+              viewsById.set(id, kept)
+              return kept
+            }
+            const view = toEnvView(value, {
               withProxyReady: true,
               usage: geminiUsageView(billingByEnvId.get(value?.id)),
-            }),
-          )
+            })
+            if (id) viewsById.set(id, view)
+            return view
+          })
           const fullInventory = {
             available: true,
             payload_state: PAYLOAD_STATES.has(rawView.payload_state) ? rawView.payload_state : 'unknown',
@@ -4217,7 +4262,10 @@ export function createGeminiPanelHandler({
             rawView,
             subscription,
             billingByEnvId,
-            overlayStamp,
+            overlayStamp: overlay.stamp,
+            overlayGlobal: overlay.global,
+            overlayRows: overlay.rows,
+            viewsById,
             body,
             etag: computeEtag(body),
           }
@@ -4250,7 +4298,7 @@ export function createGeminiPanelHandler({
             rawView: view,
             subscription,
             billingByEnvId,
-            overlayStamp: computeInventoryOverlayStamp(view.environments),
+            overlay: computeInventoryOverlayStamp(view.environments),
           })
           if (resolvedInventorySwrMs > 0 && loadEpoch === inventoryEpoch) inventoryCache = entry
           return entry
@@ -4294,14 +4342,15 @@ export function createGeminiPanelHandler({
           cacheStatus = bypass ? 'bypass' : 'miss'
         }
         if (baseEntry?.rawView?.environments && (cacheStatus === 'hit' || cacheStatus === 'stale')) {
-          const currentStamp = computeInventoryOverlayStamp(baseEntry.rawView.environments)
-          if (currentStamp !== baseEntry.overlayStamp) {
+          const current = computeInventoryOverlayStamp(baseEntry.rawView.environments)
+          if (current.stamp !== baseEntry.overlayStamp) {
             const reprojected = projectInventoryEntry({
               at: baseEntry.at,
               rawView: baseEntry.rawView,
               subscription: baseEntry.subscription,
               billingByEnvId: baseEntry.billingByEnvId,
-              overlayStamp: currentStamp,
+              overlay: current,
+              previous: baseEntry,
             })
             if (inventoryCache === baseEntry) inventoryCache = reprojected
             baseEntry = reprojected

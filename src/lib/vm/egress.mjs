@@ -2196,9 +2196,65 @@ async function waitForListenerPid(host, port, timeoutMs = 8000) {
   return 0
 }
 
+const EGRESS_LOG_MAX_BYTES = 10 * 1024 * 1024
+const EGRESS_LOG_MAX_BACKUPS = 2
+
+export function rotateEgressLogIfOversized(
+  logPath,
+  { maxBytes = EGRESS_LOG_MAX_BYTES, maxBackups = EGRESS_LOG_MAX_BACKUPS } = {},
+) {
+  try {
+    const st = fs.lstatSync(logPath)
+    if (st.isSymbolicLink() || st.size < maxBytes) return false
+  } catch {
+    return false
+  }
+  try {
+    fs.rmSync(`${logPath}.${maxBackups}`, { force: true })
+  } catch {}
+  for (let i = maxBackups - 1; i >= 1; i--) {
+    const src = `${logPath}.${i}`
+    const dst = `${logPath}.${i + 1}`
+    try {
+      if (fs.existsSync(src) && !fs.lstatSync(src).isSymbolicLink()) fs.renameSync(src, dst)
+    } catch {}
+  }
+  try {
+    fs.renameSync(logPath, `${logPath}.1`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function openEgressLogFd(logPath) {
+  rotateEgressLogIfOversized(logPath)
+  try {
+    if (fs.lstatSync(logPath).isSymbolicLink()) return null
+  } catch {}
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0)
+  return fs.openSync(logPath, flags, 0o600)
+}
+
 function spawnDetachedEgress(bin, cfgPath) {
   return new Promise((resolve) => {
-    const child = spawn(bin, ['-config', cfgPath], { detached: true, stdio: 'ignore' })
+    const logPath = path.join(path.dirname(cfgPath), 'egress.log')
+    let logFd = null
+    try {
+      logFd = openEgressLogFd(logPath)
+    } catch {}
+    const stdio = logFd != null ? ['ignore', logFd, logFd] : 'ignore'
+    const env = { ...process.env, KIN_EGRESS_LOG_FILE: logPath }
+    let child
+    try {
+      child = spawn(bin, ['-config', cfgPath], { detached: true, stdio, env })
+    } finally {
+      if (logFd != null) {
+        try {
+          fs.closeSync(logFd)
+        } catch {}
+      }
+    }
     let settled = false
     const finish = (result) => {
       if (settled) return

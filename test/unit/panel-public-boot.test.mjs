@@ -273,7 +273,9 @@ test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits 
     assert.equal(features.stainless_os, mp.stainless_os)
     assert.equal(features.os_version, mp.os_version)
     assert.equal(features.machine_home, mp.machine_home)
-    assert.ok(features.cpu_cores >= 8)
+    // The hardware model comes from a per-process random pepper in tests, and the catalog includes 6-core machines,
+    // so a fixed minimum fails now and then; the public feature must carry the profile's own core count.
+    assert.equal(features.cpu_cores, mp.hardware.cpu_cores)
     const rawFeatures = JSON.stringify(features)
     assert.ok(!rawFeatures.includes(mp.device_id))
     assert.ok(!rawFeatures.includes(mp.machine_id))

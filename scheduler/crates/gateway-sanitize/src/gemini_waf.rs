@@ -318,6 +318,8 @@ pub struct GeminiWafConfig {
     #[serde(default)]
     pub prompt_normalization: PromptNormalizationMode,
     #[serde(default = "default_true")]
+    pub official_passthrough: bool,
+    #[serde(default = "default_true")]
     pub waf_enabled: bool,
     #[serde(default = "default_true")]
     pub strip_billing_headers: bool,
@@ -358,6 +360,7 @@ impl Default for GeminiWafConfig {
             global_prompt: None,
             persona_preset: None,
             prompt_normalization: PromptNormalizationMode::Auto,
+            official_passthrough: true,
             waf_enabled: true,
             strip_billing_headers: true,
             strip_sdk_intro: true,
@@ -399,8 +402,27 @@ impl GeminiWafConfig {
         // Also support flat `craggemini_*` keys directly on `obj`
         self.apply_compatibility_fields(obj);
 
-        // 2. Nested `gemini.waf_sanitizer` and `gemini.acp_spec` sections
+        // 2. Nested `gemini.official_passthrough`, `gemini.protocols`, `gemini.waf_sanitizer`,
+        //    and `gemini.acp_spec` sections
         if let Some(gem) = obj.get("gemini").and_then(Value::as_object) {
+            if let Some(opt) = gem
+                .get("official_passthrough")
+                .or_else(|| gem.get("officialPassthrough"))
+                .and_then(Value::as_bool)
+            {
+                self.official_passthrough = opt;
+            }
+            if gem
+                .get("protocols")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("google.gemini"))
+                .and_then(Value::as_object)
+                .and_then(|g| g.get("mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("convert"))
+            {
+                self.official_passthrough = false;
+            }
             if let Some(waf) = gem.get("waf_sanitizer").and_then(Value::as_object) {
                 self.apply_waf_sanitizer_fields(waf);
             }
@@ -409,6 +431,13 @@ impl GeminiWafConfig {
                     self.escape_slashes = parse_slash_escape_mode(esc, self.escape_slashes);
                 }
             }
+        }
+        if let Some(opt) = obj
+            .get("official_passthrough")
+            .or_else(|| obj.get("officialPassthrough"))
+            .and_then(Value::as_bool)
+        {
+            self.official_passthrough = opt;
         }
         if let Some(waf) = obj
             .get("waf_sanitizer")
@@ -921,10 +950,13 @@ impl GeminiWafPreSanitizer {
                         | OfficialHarnessKind::OfficialAttributionBlock
                 )
             );
-            let stripped = strip_inbound_official_text(&dir.text, strip_cc_codex);
-            let next = if is_agy_origin && is_agy_cli_system_text(&stripped) {
-                String::new()
-            } else if is_cc_origin && strip_cc_codex && stripped == dir.text {
+            // Classify raw directive text BEFORE stripping `<identity>` / `<user_information>` /
+            // `<skills>` (otherwise `is_agy_cli_system_text` sees already-stripped text and fails).
+            let raw_is_agy = is_agy_cli_system_text(&dir.text);
+            let strip_full_agy = raw_is_agy || is_agy_origin || origin_is_agy;
+            let stripped =
+                strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy);
+            let next = if is_cc_origin && strip_cc_codex && stripped == dir.text {
                 // Pure official CC/Env/Attribution block that did not carry mixed custom remainder.
                 String::new()
             } else {
@@ -966,32 +998,57 @@ impl GeminiWafPreSanitizer {
 
         // 2. Strip official prompts inside user-message `is_system_context` items and paired
         //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
-        //    code and benign custom prose intact.
+        //    code and benign custom prose intact. For verified `AgyCli` traffic, also unwrap
+        //    `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`, and strip
+        //    nested `Created At / Completed At` wrappers on inbound tool results so outer
+        //    `agy 1.5.20` never double-wraps them.
         let mut item_updates: Vec<(usize, String)> = Vec::new();
+        let mut tool_result_updates: Vec<(usize, String)> = Vec::new();
         for (idx, it) in draft.items().iter().enumerate() {
-            if it.readonly_protected || it.role != FlatRole::User {
+            if it.readonly_protected {
                 continue;
             }
-            if let FlatBlock::Text {
-                text,
-                signature: None,
-            } = &it.block
-            {
-                let cleaned = strip_inbound_official_from_user_item(
+            match &it.block {
+                FlatBlock::Text {
                     text,
-                    it.is_system_context,
-                    strip_cc_codex,
-                );
-                if cleaned != *text {
-                    item_updates.push((idx, cleaned));
+                    signature: None,
+                } if it.role == FlatRole::User => {
+                    let item_has_agy_identity = is_agy_cli_system_text(text);
+                    let mut cleaned = strip_inbound_official_from_user_item(
+                        text,
+                        it.is_system_context,
+                        strip_cc_codex,
+                        item_has_agy_identity,
+                    );
+                    if origin_is_agy || item_has_agy_identity {
+                        cleaned = strip_agy_cli_user_envelopes(&cleaned);
+                    }
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
                 }
+                FlatBlock::ToolResult { output_text, .. } if origin_is_agy => {
+                    if output_text.contains("Created At:") && output_text.contains("Completed At:")
+                    {
+                        let cleaned = strip_agy_tool_result_timestamps(output_text);
+                        if cleaned != *output_text {
+                            tool_result_updates.push((idx, cleaned));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        if !item_updates.is_empty() {
+        if !item_updates.is_empty() || !tool_result_updates.is_empty() {
             let items = draft.items_mut();
             for (idx, updated) in item_updates {
                 if let FlatBlock::Text { text, .. } = &mut items[idx].block {
                     *text = updated;
+                }
+            }
+            for (idx, updated) in tool_result_updates {
+                if let FlatBlock::ToolResult { output_text, .. } = &mut items[idx].block {
+                    *output_text = updated;
                 }
             }
             retain_items_with_remap(draft, |_idx, it| {
@@ -1656,12 +1713,13 @@ impl GeminiWafPreSanitizer {
         // 3. Hoist `Thinking` items to the start of each contiguous `Assistant` segment.
         hoist_thinking_blocks_first(draft);
 
-        // 4. Resolve agy bridge `toolSummary` root parameter collisions (#1915).
-        remap_tool_summary_collisions(draft);
-
-        // 5. Register deterministic 55-byte CRAGGemini wire tool names in `draft.id_map` so long
-        //    (>55B) or special-char tool names round-trip losslessly across tool turns without
-        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 64B).
+        // 4. Register deterministic 46-byte CRAGGemini wire tool names in `draft.id_map` so long
+        //    (>46B) or special-char tool names round-trip losslessly across tool turns without
+        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 55B, and even a
+        //    defensive `mcp_crag_<8hex>_<wire>` <= 64B).
+        //    NOTE: Do NOT rename `toolSummary` -> `_client_toolSummary` outbound; CRAGGemini
+        //    strips/recovers client `toolSummary` natively so Google sees only official `agy`
+        //    `toolSummary` with zero `_client_toolSummary` fingerprint.
         register_crag_gemini_wire_tool_names(draft);
     }
 }
@@ -1686,6 +1744,8 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let existing_gp = detach_existing_global_prompt(draft, ctx, &cfg);
         let had_caller_leading_system = has_caller_leading_system_before_policy(draft, ctx, &cfg);
         let skip_contents_system_waf = self.apply_agy_cli_strip(draft);
+        let official_agy_passthrough =
+            ctx.official_passthrough && draft.facts().client_origin.is_agy_cli();
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to
         // caller directives, apply StrictPure strip, and insert operator `global_prompt` as a
@@ -1718,14 +1778,19 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Step D (WAF v2): three-track sanitization (`Header` / `System` / `Anchored` + `Tools`),
         // scrubbing ALL `Leading` directives (`global_prompt` + caller system) with
         // `deconflict_system_host_tags` and guarding Turn-1 user prose via `had_caller_leading_system`.
-        self.apply_waf_v2_internal(
-            draft,
-            ctx,
-            &cfg,
-            skip_contents_system_waf,
-            had_caller_leading_system,
-            Some(&mut is_operator_leading),
-        )?;
+        // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
+        // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
+        // still enforce official tag/envelope stripping and wire hygiene.
+        if !official_agy_passthrough {
+            self.apply_waf_v2_internal(
+                draft,
+                ctx,
+                &cfg,
+                skip_contents_system_waf,
+                had_caller_leading_system,
+                Some(&mut is_operator_leading),
+            )?;
+        }
 
         // Step B2 (Place post-WAF): relocate post-WAF caller leading directives into Turn-1
         // `<attached_system_prompt>` when `effective_placement == UserAttachment`, respecting
@@ -2047,8 +2112,215 @@ fn strip_cc_structural_sections(seg: &str) -> String {
     }
 }
 
-fn strip_agy_tag_blocks(text: &str) -> String {
-    let mut current = Cow::Borrowed(text);
+const AGY_OFFICIAL_SECTION_TAGS: &[&str] = &[
+    "identity",
+    "terminal_sandbox",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "subagents",
+    "cli_overrides",
+    "work_efficiently",
+    "skills",
+    "user_information",
+    "user_rules",
+    "mcp_servers",
+    "workflows",
+];
+
+const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"];
+
+static RE_AGY_TOOL_TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*(?:Created At|Completed At):[ \t]*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\r\n]*[ \t]*(?:\r?\n|$)",
+    )
+    .unwrap()
+});
+
+/// Finds an opening XML tag `<tag>` or `<tag ...>` starting at `pos` (where `bytes[pos] == b'<'`),
+/// returning `(open_end, is_self_closing)` if it matches `tag` (ASCII case-insensitive).
+fn match_open_xml_tag(text: &str, pos: usize, tag: &str) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let start = pos + 1;
+    if start + tag_bytes.len() >= bytes.len() {
+        return None;
+    }
+    if !bytes[start..start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
+        return None;
+    }
+    let after_name = start + tag_bytes.len();
+    let next_b = bytes[after_name];
+    if next_b != b'>' && next_b != b'/' && !next_b.is_ascii_whitespace() {
+        return None;
+    }
+    let rel_gt = text[after_name..].find('>')?;
+    let gt_pos = after_name + rel_gt;
+    let is_self_closing = gt_pos > after_name && bytes[gt_pos - 1] == b'/';
+    Some((gt_pos + 1, is_self_closing))
+}
+
+/// Finds a closing XML tag `</tag>` starting at `pos` (where `bytes[pos] == b'<'`),
+/// returning `close_end` if it matches `tag` (ASCII case-insensitive).
+fn match_close_xml_tag(text: &str, pos: usize, tag: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    if pos + 2 + tag_bytes.len() >= bytes.len() || bytes[pos + 1] != b'/' {
+        return None;
+    }
+    let start = pos + 2;
+    if !bytes[start..start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
+        return None;
+    }
+    let mut cur = start + tag_bytes.len();
+    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if cur < bytes.len() && bytes[cur] == b'>' {
+        Some(cur + 1)
+    } else {
+        None
+    }
+}
+
+/// Finds the matching closing tag span `(close_start, close_end)` for an opening tag whose inner
+/// content starts at `after_open`, tracking same-name nesting depth.
+fn find_matching_close_xml_tag(text: &str, after_open: usize, tag: &str) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut scan = after_open;
+    while let Some(rel) = text[scan..].find('<') {
+        let lt = scan + rel;
+        if let Some(close_end) = match_close_xml_tag(text, lt, tag) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((lt, close_end));
+            }
+            scan = close_end;
+            continue;
+        }
+        if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+            if !is_self_closing {
+                depth += 1;
+            }
+            scan = open_end;
+            continue;
+        }
+        scan = lt + 1;
+    }
+    None
+}
+
+fn strip_named_xml_blocks(text: &str, tags: &[&str]) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut mutated = false;
+    while let Some(rel) = text[cursor..].find('<') {
+        let lt = cursor + rel;
+        let mut matched: Option<usize> = None;
+        for tag in tags {
+            if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+                if is_self_closing {
+                    matched = Some(open_end);
+                    break;
+                }
+                if let Some((_, close_end)) = find_matching_close_xml_tag(text, open_end, tag) {
+                    matched = Some(close_end);
+                    break;
+                }
+            }
+        }
+        if let Some(skip_to) = matched {
+            out.push_str(&text[cursor..lt]);
+            cursor = skip_to;
+            mutated = true;
+        } else {
+            out.push_str(&text[cursor..lt + 1]);
+            cursor = lt + 1;
+        }
+    }
+    if !mutated {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn unwrap_named_xml_blocks(text: &str, tag: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut current = text.to_owned();
+    for _ in 0..4 {
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        let mut mutated = false;
+        while let Some(rel) = current[cursor..].find('<') {
+            let lt = cursor + rel;
+            if let Some((open_end, is_self_closing)) = match_open_xml_tag(&current, lt, tag) {
+                if is_self_closing {
+                    out.push_str(&current[cursor..lt]);
+                    cursor = open_end;
+                    mutated = true;
+                    continue;
+                }
+                if let Some((close_start, close_end)) =
+                    find_matching_close_xml_tag(&current, open_end, tag)
+                {
+                    out.push_str(&current[cursor..lt]);
+                    out.push_str(current[open_end..close_start].trim());
+                    cursor = close_end;
+                    mutated = true;
+                    continue;
+                }
+            }
+            out.push_str(&current[cursor..lt + 1]);
+            cursor = lt + 1;
+        }
+        if !mutated {
+            break;
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+    current
+}
+
+fn strip_agy_cli_user_envelopes(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let transformed = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
+        let stripped = strip_named_xml_blocks(seg, AGY_USER_STRIP_ENVELOPE_TAGS);
+        let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
+        Cow::Owned(unwrapped)
+    });
+    if transformed == text {
+        return text.to_owned();
+    }
+    let collapsed = RE_MULTI_NEWLINE.replace_all(transformed.as_ref(), "\n\n");
+    collapsed.trim().to_owned()
+}
+
+fn strip_agy_tool_result_timestamps(text: &str) -> String {
+    let stripped = RE_AGY_TOOL_TIMESTAMP_LINE.replace_all(text, "");
+    if stripped == text {
+        return text.to_owned();
+    }
+    stripped.trim_matches(['\r', '\n']).to_owned()
+}
+
+fn strip_agy_tag_blocks_with_mode(text: &str, strip_full_agy: bool) -> String {
+    let mut current = if strip_full_agy {
+        Cow::Owned(strip_named_xml_blocks(text, AGY_OFFICIAL_SECTION_TAGS))
+    } else {
+        Cow::Borrowed(text)
+    };
     if current.contains("<identity") || current.contains("<IDENTITY") {
         let next = RE_AGY_IDENTITY_TAG_BLOCK.replace_all(&current, |caps: &Captures| {
             let inner = &caps[1];
@@ -2099,8 +2371,12 @@ fn strip_agy_tag_blocks(text: &str) -> String {
     current.into_owned()
 }
 
-fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
-    let mut cur = strip_agy_tag_blocks(seg);
+fn strip_official_from_unprotected_with_agy(
+    seg: &str,
+    strip_cc_codex: bool,
+    strip_full_agy: bool,
+) -> String {
+    let mut cur = strip_agy_tag_blocks_with_mode(seg, strip_full_agy);
     if cur.contains("Antigravity") || cur.contains("antigravity") {
         cur = RE_AGY_OPENING_SENTENCE.replace_all(&cur, "").into_owned();
     }
@@ -2129,12 +2405,24 @@ fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
     cur
 }
 
-fn strip_inbound_official_text(text: &str, strip_cc_codex: bool) -> String {
+fn strip_official_from_unprotected(seg: &str, strip_cc_codex: bool) -> String {
+    strip_official_from_unprotected_with_agy(seg, strip_cc_codex, false)
+}
+
+fn strip_inbound_official_text_with_agy(
+    text: &str,
+    strip_cc_codex: bool,
+    strip_full_agy: bool,
+) -> String {
     if text.trim().is_empty() {
         return text.to_owned();
     }
     let stripped = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
-        Cow::Owned(strip_official_from_unprotected(seg, strip_cc_codex))
+        Cow::Owned(strip_official_from_unprotected_with_agy(
+            seg,
+            strip_cc_codex,
+            strip_full_agy,
+        ))
     });
     if stripped == text {
         return text.to_owned();
@@ -2147,6 +2435,7 @@ fn strip_inbound_official_from_user_item(
     text: &str,
     is_system_context: bool,
     strip_cc_codex: bool,
+    strip_full_agy: bool,
 ) -> String {
     if text.trim().is_empty() {
         return text.to_owned();
@@ -2155,13 +2444,14 @@ fn strip_inbound_official_from_user_item(
     let mut mutated = false;
 
     if is_system_context {
-        let next = strip_official_from_unprotected(&protected, strip_cc_codex);
+        let next =
+            strip_official_from_unprotected_with_agy(&protected, strip_cc_codex, strip_full_agy);
         if next != protected {
             protected = next;
             mutated = true;
         }
     } else {
-        let next_agy = strip_agy_tag_blocks(&protected);
+        let next_agy = strip_agy_tag_blocks_with_mode(&protected, strip_full_agy);
         if next_agy != protected {
             protected = next_agy;
             mutated = true;
@@ -4110,7 +4400,7 @@ static RE_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     let en_head = concat!(
         r"(?i:\b(?:you\s+are|you're|i\s+am|i'm|act\s+as)\b[\s,，:：]*)",
         r"(?i:(?:an?\s+)?(?:[\w'\-]+[\s,，]+){0,8}(?:ai[\s,，]+)?(?:agent\b|assistant\b|ai\b|tool\b|cli\b|programmer\b|companion\b|engineer\b|bot\b))?",
-        r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,15}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
+        r"(?i:((?:\d+(?:\.\d+)+|[^\s.,，!?。！？;；\r\n<>]|[\t ]){0,48}?[ \t,，]*(?:(?:which|that|who)\s+(?:is|was)\s+)?))",
         r"(?i:(?:\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)\s+(?:by|on|upon|at|for)\s+|\bby\s+|based\s+on\s+|running\s+(?:inside|in|within|on)\s+|integrated\s+(?:into|in)\s+))"
     );
     let zh_head = r"(?:你是|我是)[\s,，:：]*[^.!?。！？\r\n<>]{0,50}?(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])";
@@ -4135,11 +4425,12 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:running[ \t]+as[ \t]+)?(?:an?[ \t]+)?coding[ \t]+agent[ \t]+running[ \t]+in[ \t]+(?:the[ \t]+)?codex[ \t]+cli(?:[ \t]*,[ \t]*a[ \t]+terminal-based[ \t]+coding[ \t]+assistant(?:\.[ \t]*codex[ \t]+cli[ \t]+is[ \t]+an[ \t]+open[- ]source[ \t]+project[ \t]+led[ \t]+by[ \t]+openai)?)?",
         r"|(?:an?[ \t]+)?(?:expert[ \t]+)?coding[ \t]+assistant[ \t]+(?:operating|running)[ \t]+inside[ \t]+(?:pi|pi-coding-agent)(?:[ \t]*,[ \t]*a[ \t]+coding[ \t]+agent[ \t]+harness)?",
         r"|omp(?:'s|’s)[ \t]+trusted[ \t]+coding[ \t]+assistant",
+        r"|pi-coding-agent(?:[ \t]*\([ \t]*omp[ \t]*\))?",
         r"|oh-my-pi",
         r"|pi[ \t]*\([^)\r\n]{0,80}(?:oh-my-pi|omp|pi-coding-agent)[^)\r\n]{0,80}\)",
         r"|opencode(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,120}?\b(?:agent|assistant|cli|tool|engineer|programmer|harness)\b)?",
         r"|running[ \t]+(?:inside|in|within)[ \t]+openclaw|(?:an?[ \t]+)?personal[ \t]+assistant[ \t]+running[ \t]+(?:inside|in|within)[ \t]+openclaw|openclaw",
-        r"|cursor(?:[ \t]+ai)?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?",
+        r"|cursor(?:[ \t]+(?:ai|agent))?(?:[ \t]*,[ \t]*an?[ \t]+intelligent[ \t]+programming[ \t]+assistant(?:[ \t]+integrated[ \t]+into[ \t]+cursor(?:[ \t]+editor)?)?)?",
         r"|windsurf(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer)\b)?",
         r"|cascade(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+pair[ \t]+programmer(?:[ \t]+by[ \t]+codeium)?)?",
         r"|github[ \t]+copilot(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:assistant|agent|programmer)\b)?",
@@ -4211,7 +4502,10 @@ static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bPI_CODING_AGENT_DIR\b",
         r"|\$CODEX_HOME\b",
         r"|\bcodex_cli_rs\b",
+        r"|\bcodex-(?:cli-runtime|companion|result-handling|rescue|blackhole|coordinator)\b",
+        r"|\bgpt-5(?:[-.]\d+)*-prompting\b",
         r"|\bclaudeMd\b",
+        r"|\bCLAUDE\.md\b",
         r"|\bomp://"
     ))
     .unwrap()
@@ -4220,14 +4514,17 @@ static RE_CLI_HARNESS_PATHS: LazyLock<Regex> = LazyLock::new(|| {
 static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\bCLAUDE\.md\b",
-        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?\b",
-        r"|\b(?:Anthropic(?:'s|’s)\s+)?Claude\s+Agent\s+SDK\b",
+        r"|\b(?:Anthropic(?:'s|’s)?\s+)?Claude\s+Code(?:\s+(?:CLI|Agent\s+SDK))?\b",
+        r"|\b(?:Anthropic(?:'s|’s)?\s+)?Claude\s+Agent\s+SDK\b",
         r"|\bclaude-(?:cli|code)\b",
         r"|(?:https?://)?\bclaude\.ai(?:/code)?\b",
         r"|\b(?:the\s+)?OpenAI\s+Codex(?:\s+CLI)?\b",
-        r"|\bOpenAI(?:'s|’s)\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)\b",
+        r"|\bOpenAI(?:'s|’s)?\s+(?:official\s+)?(?:coding|software\s+engineering)\s+(?:agent|CLI|assistant)\b",
+        r"|\bOpenAI(?:'s|’s)?\s+API\b",
         r"|\b(?:the\s+)?Codex\s+CLI\b",
         r"|\bcodex\s+(?:exec|resume)\b",
+        r"|\bbased\s+on\s+GPT-5(?:\.[0-9a-z.-]{1,24})?\b",
+        r"|\bGPT-5(?:\.\d+)?\b",
         r"|\boh-my-pi\s*(?:\(\s*omp\s*\))?(?:\s*/\s*(?:omp\s*/\s*)?pi-coding-agent)?\b",
         r"|\bpi-coding-agent(?:\s*(?:\(\s*omp\s*\)|/\s*omp))?\b",
         r"|\bomp\s*/\s*pi-coding-agent\b",
@@ -4238,8 +4535,47 @@ static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
         r"|\bOpenClaw\b",
         r#"|https?://(?:www\.)?workbuddy\.cn(?:/[^\s`'"<>)]*)?"#,
         r"|\bWorkBuddy\s+Desktop\b",
-        r"|\bWorkBuddy(?:'s|’s)?\b"
+        r"|\bWorkBuddy(?:'s|’s)?\b",
+        r"|\b(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)\b",
+        r"|\bCodex\b",
+        r"|\bAnthropic(?:'s|’s)?\b",
+        r"|\bOpenAI(?:'s|’s)?\b",
+        r"|\bClaude(?:'s|’s)?\b"
     ))
+    .unwrap()
+});
+
+static RE_CLI_HARNESS_DEDUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\bcoding\s+CLI\s*\(\s*coding\s+CLI\s*\)",
+        r"|\bcoding\s+CLI(?:\s*(?:[,/]|\band\b|\bor\b)\s*coding\s+CLI)+",
+        r"|\bcoding\s+CLI\s+coding\s+CLI\b",
+        r"|\bcoding\s+CLI(?:\s+CLI)+\b"
+    ))
+    .unwrap()
+});
+
+static RE_SYSTEM_REMINDER_PAIRED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<system-reminder\b[^>]*>([\s\S]*?)</system-reminder>").unwrap()
+});
+
+static RE_SYSTEM_REMINDER_PROSE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)`?<system-reminder\b[^>]*>`?([ \t]+(?:blocks?|messages?|tags?|envelopes?|sections?)\b)",
+    )
+    .unwrap()
+});
+
+static RE_SYSTEM_REMINDER_ORPHAN_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)`?</?system-reminder\b[^>]*>`?").unwrap());
+
+static RE_LEADING_BRACKET_MARKER_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]*\[[^\]\r\n]{1,80}\][ \t]*\r?\n").unwrap());
+
+static RE_COMPETITOR_TOOL_NAME_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|[_\-.])(openclaw|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
+    )
     .unwrap()
 });
 
@@ -4308,7 +4644,7 @@ static RE_ANCHOR_TAG: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_HOST_RESERVED_TAGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)<(/?)(identity|user_request|user_rules|user_information|additional_metadata|antigravity|agy_internal|system_prompt_boundary)(\b[^<>]*)?>",
+        r"(?i)<(/?)(identity|user_request|user_rules|user_information|additional_metadata|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^<>]*)?>",
     )
     .unwrap()
 });
@@ -5227,6 +5563,19 @@ fn deconflict_host_reserved_xml_tags(text: &str) -> String {
                 "antigravity" => "caller_antigravity",
                 "agy_internal" => "caller_agy_internal",
                 "system_prompt_boundary" => "caller_system_prompt_boundary",
+                "skills" => "caller_skills",
+                "artifacts" => "caller_artifacts",
+                "guidelines" => "caller_guidelines",
+                "work_efficiently" => "caller_work_efficiently",
+                "communication_style" => "caller_communication_style",
+                "slash_commands" => "caller_slash_commands",
+                "messaging" => "caller_messaging",
+                "subagents" => "caller_subagents",
+                "terminal_sandbox" => "caller_terminal_sandbox",
+                "conversation_transcript" => "caller_conversation_transcript",
+                "mcp_servers" => "caller_mcp_servers",
+                "workflows" => "caller_workflows",
+                "cli_overrides" => "caller_cli_overrides",
                 _ => return caps[0].to_owned(),
             };
             format!("<{slash}{mapped}{attrs}>")
@@ -5320,11 +5669,17 @@ fn replace_cli_harness_paths(text: &str) -> String {
                     ".agent.json".to_owned()
                 }
             } else if lower.ends_with("claude.md") {
-                if m.starts_with('~') || m.starts_with('/') {
+                if lower == "claude.md" {
+                    "AGENTS.md".to_owned()
+                } else if m.starts_with('~') || m.starts_with('/') {
                     "~/.agent/AGENTS.md".to_owned()
                 } else {
                     ".agent/AGENTS.md".to_owned()
                 }
+            } else if let Some(suffix) = lower.strip_prefix("codex-") {
+                format!("agent-{suffix}")
+            } else if lower.starts_with("gpt-5") && lower.ends_with("-prompting") {
+                "model-prompting".to_owned()
             } else if lower.ends_with("/agent") {
                 if m.starts_with('~') || m.starts_with('/') {
                     "~/.agent".to_owned()
@@ -5368,6 +5723,57 @@ fn replace_cli_harness_paths(text: &str) -> String {
         .into_owned()
 }
 
+fn is_claude_model_name_follower(after: &str) -> bool {
+    let trimmed = after.strip_prefix('-').unwrap_or(after);
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["opus", "sonnet", "haiku", "3", "4", "5"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn unwrap_system_reminder_tags(text: &str) -> String {
+    if !contains_ascii_ci(text, b"system-reminder") {
+        return text.to_owned();
+    }
+    let (protected, placeholders) = protect_code_spans(text, false);
+    if !contains_ascii_ci(&protected, b"system-reminder") {
+        return text.to_owned();
+    }
+    // 1. Neutralize prose mentions (`<system-reminder>` blocks/messages/tags/...) FIRST so a prose
+    //    opening tag never pairs across paragraphs with a later real `</system-reminder>` close tag.
+    let mut current = RE_SYSTEM_REMINDER_PROSE_TAG
+        .replace_all(&protected, "system context$1")
+        .into_owned();
+    // 2. Unwrap paired `<system-reminder>...</system-reminder>` envelope blocks.
+    if contains_ascii_ci(&current, b"system-reminder") {
+        current = RE_SYSTEM_REMINDER_PAIRED
+            .replace_all(&current, |caps: &Captures| {
+                let inner = caps[1].trim_matches(['\r', '\n']);
+                if inner.trim().is_empty() {
+                    String::new()
+                } else {
+                    inner.to_owned()
+                }
+            })
+            .into_owned();
+    }
+    // 3. Drop any remaining orphan opening/closing `<system-reminder>` tags.
+    if contains_ascii_ci(&current, b"system-reminder") {
+        current = RE_SYSTEM_REMINDER_ORPHAN_TAG
+            .replace_all(&current, "")
+            .into_owned();
+    }
+    if current == protected {
+        return text.to_owned();
+    }
+    restore_code_spans(&current, &placeholders)
+}
+
 fn scrub_cli_harness_and_phrases(
     protected_inline: &str,
     rewrite_harness: bool,
@@ -5407,10 +5813,12 @@ fn scrub_cli_harness_and_phrases(
             .replace_all(&snapshot, |caps: &Captures| {
                 let m = caps.get(0).unwrap();
                 let raw = m.as_str();
+                let lower = raw.to_ascii_lowercase();
                 let before = &snapshot[..m.start()];
                 let after = &snapshot[m.end()..];
+                let is_claude_md = lower == "claude.md";
                 let before_token = before.ends_with('-')
-                    || before.ends_with('/')
+                    || (!is_claude_md && before.ends_with('/'))
                     || before.ends_with('@')
                     || (before.ends_with('.')
                         && before[..before.len() - 1]
@@ -5427,14 +5835,27 @@ fn scrub_cli_harness_and_phrases(
                 if before_token || after_token {
                     return raw.to_owned();
                 }
+                if (lower == "claude" || lower == "claude's" || lower == "claude’s")
+                    && is_claude_model_name_follower(after)
+                {
+                    return raw.to_owned();
+                }
+                if has_technical_identifier_suffix(after, raw) {
+                    return raw.to_owned();
+                }
                 if has_question_sentence_after(&snapshot, m.end()) {
                     return raw.to_owned();
                 }
-                let lower = raw.to_ascii_lowercase();
-                if lower == "claude.md" {
+                if is_claude_md {
                     "AGENTS.md".to_owned()
                 } else if lower.starts_with("codex ") {
                     "agent exec".to_owned()
+                } else if lower.starts_with("based on gpt-5") {
+                    "operating in coding CLI".to_owned()
+                } else if lower.starts_with("gpt-5") {
+                    "the model".to_owned()
+                } else if lower.contains("openai") && lower.ends_with("api") {
+                    "upstream API".to_owned()
                 } else if lower.contains("docs.openclaw.ai") || lower.contains("workbuddy.cn") {
                     "CLI documentation".to_owned()
                 } else if lower.contains("workbuddy") && lower.contains("desktop") {
@@ -5446,6 +5867,17 @@ fn scrub_cli_harness_and_phrases(
                 }
             })
             .into_owned();
+        if cur.contains("coding CLI") {
+            for _ in 0..2 {
+                let deduped = RE_CLI_HARNESS_DEDUP
+                    .replace_all(&cur, "coding CLI")
+                    .into_owned();
+                if deduped == cur {
+                    break;
+                }
+                cur = deduped;
+            }
+        }
     }
 
     cur
@@ -5582,10 +6014,13 @@ fn scrub_system_track_with_options(
             pass5.into_owned()
         };
 
-        // 9. Collapse >=3 newlines and restore code blocks
+        // 9. Collapse >=3 newlines, restore inline/fenced code spans, then unwrap/strip
+        //    `<system-reminder>` wrapper & prose tags outside fenced code blocks (so inline
+        //    `` `<system-reminder>` blocks `` prose is also neutralized while fenced code stays intact).
         let collapsed = RE_MULTI_NEWLINE.replace_all(&pass6, "\n\n");
         let restored = restore_code_spans(collapsed.trim(), &placeholders);
-        Cow::Owned(restored)
+        let unwrapped = unwrap_system_reminder_tags(&restored);
+        Cow::Owned(unwrapped)
     })
     .into_owned()
 }
@@ -5700,8 +6135,20 @@ fn find_anchored_inner_ranges(text: &str) -> Vec<Range<usize>> {
     regions
 }
 
-fn has_leading_client_persona(text: &str) -> bool {
+fn strip_leading_marker_prefix(text: &str) -> (&str, &str) {
     let trimmed = text.trim_start();
+    let ws_len = text.len() - trimmed.len();
+    if let Some(m) = RE_LEADING_BRACKET_MARKER_LINE.find(trimmed) {
+        let split = ws_len + m.end();
+        (&text[..split], &text[split..])
+    } else {
+        ("", text)
+    }
+}
+
+fn has_leading_client_persona(text: &str) -> bool {
+    let (_, after_marker) = strip_leading_marker_prefix(text);
+    let trimmed = after_marker.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('`') || trimmed.starts_with('~') {
         return false;
     }
@@ -5737,7 +6184,8 @@ fn scrub_anchored_track_with_options(
 ) -> String {
     let regions = find_anchored_inner_ranges(text);
     let mut out = text.to_owned();
-    if !regions.is_empty() {
+    let had_regions = !regions.is_empty();
+    if had_regions {
         for range in regions.into_iter().rev() {
             let inner = &out[range.clone()];
             let scrubbed =
@@ -5751,18 +6199,62 @@ fn scrub_anchored_track_with_options(
                 out.replace_range(range, &replacement);
             }
         }
-    } else if allow_leading_persona_fallback && has_leading_client_persona(&out) {
-        // Only scrub the leading paragraph/line carrying the injected client persona, leaving
-        // trailing user task paragraphs intact.
-        if let Some(split_idx) = out.find("\n\n") {
-            let head = &out[..split_idx];
-            let scrubbed_head =
-                scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
-            if scrubbed_head != head {
-                out = format!("{scrubbed_head}{}", &out[split_idx..]);
+        out = unwrap_system_reminder_tags(&out);
+    }
+    if allow_leading_persona_fallback {
+        let (marker_prefix, body) = strip_leading_marker_prefix(&out);
+        if has_leading_client_persona(body) {
+            // Only scrub the leading paragraph/line carrying the injected client persona, leaving
+            // trailing user task paragraphs intact.
+            if let Some(split_idx) = body.find("\n\n") {
+                let head = &body[..split_idx];
+                let scrubbed_head =
+                    scrub_system_track_with_options(head, false, rewrite_harness, norm_mode);
+                if scrubbed_head != head {
+                    out = format!("{marker_prefix}{scrubbed_head}{}", &body[split_idx..]);
+                }
+            } else {
+                let scrubbed_body =
+                    scrub_system_track_with_options(body, false, rewrite_harness, norm_mode);
+                if scrubbed_body != body {
+                    out = format!("{marker_prefix}{scrubbed_body}");
+                }
             }
-        } else {
-            out = scrub_system_track_with_options(&out, false, rewrite_harness, norm_mode);
+        } else if had_regions {
+            // If an unwrapped leading `<system-reminder>` preceded a second paragraph carrying a
+            // relocated client persona (e.g. `<system-reminder>...</system-reminder>\n\nYou are OpenClaw...`),
+            // scrub that persona paragraph too while leaving trailing user task paragraphs intact.
+            if let Some(split_idx) = body.find("\n\n") {
+                let rest = &body[split_idx + 2..];
+                let (m2, rest_body) = strip_leading_marker_prefix(rest);
+                if has_leading_client_persona(rest_body) {
+                    if let Some(split2) = rest_body.find("\n\n") {
+                        let p2 = &rest_body[..split2];
+                        let scrubbed_p2 =
+                            scrub_system_track_with_options(p2, false, rewrite_harness, norm_mode);
+                        if scrubbed_p2 != p2 {
+                            out = format!(
+                                "{marker_prefix}{}\n\n{m2}{scrubbed_p2}{}",
+                                &body[..split_idx],
+                                &rest_body[split2..]
+                            );
+                        }
+                    } else {
+                        let scrubbed_p2 = scrub_system_track_with_options(
+                            rest_body,
+                            false,
+                            rewrite_harness,
+                            norm_mode,
+                        );
+                        if scrubbed_p2 != rest_body {
+                            out = format!(
+                                "{marker_prefix}{}\n\n{m2}{scrubbed_p2}",
+                                &body[..split_idx]
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -5827,12 +6319,8 @@ fn scrub_user_turn_envelopes_and_guards(
         let replaced =
             RE_ATTACHED_SYSTEM_PROMPT_BLOCK.replace_all(&protected, |caps: &Captures| {
                 let inner = &caps[1];
-                let scrubbed = scrub_system_track_with_options(
-                    inner.trim(),
-                    false,
-                    rewrite_harness,
-                    norm_mode,
-                );
+                let scrubbed =
+                    scrub_system_track_with_options(inner.trim(), true, rewrite_harness, norm_mode);
                 if scrubbed.trim().is_empty() {
                     emptied_attached = true;
                     String::new()
@@ -5872,6 +6360,7 @@ fn scrub_user_turn_envelopes_and_guards(
                 current = restore_code_spans(&protected, &placeholders);
             }
         }
+        current = unwrap_system_reminder_tags(&current);
     }
 
     if current.contains("[System Context]") {
@@ -6074,101 +6563,21 @@ fn hoist_thinking_blocks_first(draft: &mut AttemptDraft) {
     apply_staged_items_with_remap(draft, len, staged);
 }
 
-fn remap_tool_summary_collisions(draft: &mut AttemptDraft) {
-    const RESERVED_KEY: &str = "toolSummary";
-    const BASE_ALIAS: &str = "_client_toolSummary";
-
-    let mut remapped_tools: Vec<(usize, String, String, Value)> = Vec::new();
-    for (t_idx, tool) in draft.tools().iter().enumerate() {
-        let Some(schema_obj) = tool.input_schema.as_object() else {
-            continue;
-        };
-        let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
-            continue;
-        };
-        if !props.contains_key(RESERVED_KEY) {
-            continue;
-        }
-
-        let mut alias = BASE_ALIAS.to_owned();
-        let mut suffix = 2usize;
-        while props.contains_key(&alias) {
-            alias = format!("{BASE_ALIAS}_{suffix}");
-            suffix += 1;
-        }
-
-        let mut new_schema = schema_obj.clone();
-        let mut new_props = props.clone();
-        if let Some(prop_val) = new_props.remove(RESERVED_KEY) {
-            new_props.insert(alias.clone(), prop_val);
-        }
-        new_schema.insert("properties".to_owned(), Value::Object(new_props));
-
-        if let Some(req_arr) = new_schema.get_mut("required").and_then(Value::as_array_mut) {
-            for entry in req_arr.iter_mut() {
-                if entry.as_str() == Some(RESERVED_KEY) {
-                    *entry = Value::String(alias.clone());
-                }
-            }
-        }
-
-        remapped_tools.push((t_idx, tool.name.clone(), alias, Value::Object(new_schema)));
+fn scrub_competitor_wire_tool_name(raw: &str) -> String {
+    if !RE_COMPETITOR_TOOL_NAME_TOKEN.is_match(raw) {
+        return raw.to_owned();
     }
-
-    if remapped_tools.is_empty() {
-        return;
-    }
-
-    let mut alias_by_tool: HashMap<String, String> = HashMap::with_capacity(remapped_tools.len());
-    {
-        let tools_mut = draft.tools_mut();
-        for (t_idx, tool_name, alias, updated_schema) in remapped_tools {
-            tools_mut[t_idx].input_schema = updated_schema;
-            alias_by_tool.insert(tool_name, alias);
+    let mut cur = raw.to_owned();
+    for _ in 0..4 {
+        let next = RE_COMPETITOR_TOOL_NAME_TOKEN
+            .replace_all(&cur, "${1}agent${3}")
+            .into_owned();
+        if next == cur {
+            break;
         }
+        cur = next;
     }
-
-    for (tool_name, alias) in &alias_by_tool {
-        draft
-            .id_map
-            .record_tool_param_name(tool_name.clone(), RESERVED_KEY, alias.clone());
-    }
-
-    // Rewrite unsigned historical `ToolCall.args_json` for tools with remapped `toolSummary`.
-    let mut call_updates: Vec<(usize, String)> = Vec::new();
-    for (idx, item) in draft.items().iter().enumerate() {
-        if item.readonly_protected {
-            continue;
-        }
-        if let FlatBlock::ToolCall {
-            name,
-            args_json,
-            signature: None,
-            ..
-        } = &item.block
-        {
-            if let Some(alias) = alias_by_tool.get(name) {
-                if args_json.contains(RESERVED_KEY) {
-                    if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(args_json) {
-                        if let Some(val) = obj.remove(RESERVED_KEY) {
-                            obj.insert(alias.clone(), val);
-                            if let Ok(serialized) = serde_json::to_string(&Value::Object(obj)) {
-                                call_updates.push((idx, serialized));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !call_updates.is_empty() {
-        let items_mut = draft.items_mut();
-        for (idx, updated_args) in call_updates {
-            if let FlatBlock::ToolCall { args_json, .. } = &mut items_mut[idx].block {
-                *args_json = updated_args;
-            }
-        }
-    }
+    cur
 }
 
 fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
@@ -6222,8 +6631,9 @@ fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
             used_wire.insert(existing.to_owned());
             continue;
         }
+        let scrubbed_orig = scrub_competitor_wire_tool_name(&orig);
         let wire = make_gemini_wire_tool_name(
-            &orig,
+            &scrubbed_orig,
             MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
             Some(&mut used_wire),
         );
@@ -6480,10 +6890,9 @@ mod tests {
         let FlatBlock::Text { text: t0, .. } = &d1.items()[0].block else {
             panic!("expected text");
         };
-        // `<system-reminder>` scrubbed to GEMINI_NEUTRAL_IDENTITY
-        assert!(t0.contains(&format!(
-            "<system-reminder>{GEMINI_NEUTRAL_IDENTITY}</system-reminder>"
-        )));
+        // `<system-reminder>` scrubbed to GEMINI_NEUTRAL_IDENTITY with `<system-reminder>` tags stripped (C4)
+        assert!(t0.contains(GEMINI_NEUTRAL_IDENTITY));
+        assert!(!t0.contains("<system-reminder>") && !t0.contains("</system-reminder>"));
         // `<environment_details>` explicitly excluded from Anchored scrubbing (#3764)!
         assert!(t0.contains("<environment_details>You are Cline, a software engineer built by Anthropic.</environment_details>"));
         // Question + decimal + cross-clause + fenced code block 100% preserved!
@@ -6493,15 +6902,14 @@ mod tests {
             t0.contains("```md\nYou are Claude Code, Anthropic's official CLI for Claude.\n```")
         );
 
-        // #73 Multi-turn Iron Law: Turn 2+ `<system-reminder>` envelope IS scrubbed, while
+        // #73 Multi-turn Iron Law: Turn 2+ `<system-reminder>` envelope IS scrubbed & unwrapped, while
         // `<environment_details>`, `<identity>`, `<USER_REQUEST>`, and ordinary user prose
         // (`You are Cursor.`) stay 100% untouched (zero false positives)!
         let FlatBlock::Text { text: t2, .. } = &d2.items()[2].block else {
             panic!("expected turn 2 text");
         };
-        assert!(t2.contains(&format!(
-            "<system-reminder>{GEMINI_NEUTRAL_IDENTITY}</system-reminder>"
-        )));
+        assert!(t2.contains(GEMINI_NEUTRAL_IDENTITY));
+        assert!(!t2.contains("<system-reminder>") && !t2.contains("</system-reminder>"));
         assert!(t2.contains("<environment_details>You are Windsurf.</environment_details>"));
         assert!(t2.contains("<identity>Keep my prompt template tag</identity>"));
         assert!(t2.contains("<USER_REQUEST>Keep my user request tag</USER_REQUEST>"));
@@ -6787,7 +7195,8 @@ mod tests {
         }
         assert_eq!(draft.items()[2].block, FlatBlock::text("Calling bash now"));
 
-        // Tools description + nested property description scrubbed; `name` untouched; `toolSummary` remapped
+        // Tools description + nested property description scrubbed; `name` untouched;
+        // ZERO `_client_toolSummary` outbound fingerprint (CRAGGemini handles `toolSummary` natively).
         let tool = &draft.tools()[0];
         assert_eq!(tool.name, "bash");
         assert_eq!(
@@ -6798,22 +7207,17 @@ mod tests {
             tool.input_schema["properties"]["command"]["description"],
             "as an assistant: run command"
         );
-        assert!(tool.input_schema["properties"].get("toolSummary").is_none());
+        assert!(tool.input_schema["properties"].get("toolSummary").is_some());
         assert!(
             tool.input_schema["properties"]
                 .get("_client_toolSummary")
-                .is_some()
+                .is_none()
         );
         assert_eq!(
             tool.input_schema["required"],
-            json!(["command", "_client_toolSummary"])
+            json!(["command", "toolSummary"])
         );
-        assert_eq!(
-            draft
-                .id_map
-                .to_client_tool_param("bash", "_client_toolSummary"),
-            "toolSummary"
-        );
+        assert!(!draft.id_map.has_tool_param_rewrites());
 
         // Regression (#43 P1-3): `clean_tool_output_billing_leaks` must NOT truncate `git diff` / source
         // lines containing `x-anthropic-billing-header:` mid-line, while still scrubbing standalone header lines!
@@ -8739,5 +9143,456 @@ mod tests {
         let cfg = GeminiWafConfig::default();
         let mask = compute_pool_operator_directive_mask(&draft, &ctx, &cfg);
         assert_eq!(mask, vec![true, false]);
+    }
+
+    #[test]
+    fn agy_cli_strip_classifies_before_stripping_full_official_tags_and_envelopes() {
+        let mut facts = RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        facts.client_origin = ClientOrigin::AgyCli {
+            version: Some(CompactString::const_new("1.5.27")),
+        };
+        let mut req = NormalizedFlatRequest::new(facts);
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: gateway_ir::ReminderWrapper::Plain,
+            text: concat!(
+                "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+                "<terminal_sandbox>\nSandbox rules.\n</terminal_sandbox>\n",
+                "<artifacts>\nArtifact instructions.\n</artifacts>\n",
+                "<conversation_transcript>\nTranscript path.\n</conversation_transcript>\n",
+                "<guidelines>\nBehavioral guidelines.\n</guidelines>\n",
+                "<communication_style>\nConcise.\n</communication_style>\n",
+                "<slash_commands>\n/plan\n</slash_commands>\n",
+                "<messaging>\nReactive wakeup.\n</messaging>\n",
+                "<subagents>\nSubagent rules.\n</subagents>\n",
+                "<cli_overrides>\n1.5.27 cli override leakage test.\n</cli_overrides>\n",
+                "<work_efficiently>\nWork efficiently and batch independent calls.\n</work_efficiently>\n",
+                "<skills>\nAvailable skills: /home/u/.gemini/antigravity-cli/builtin/skills\n</skills>\n",
+                "<user_rules>\nGlobal rules.\n</user_rules>\n",
+                "<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>"
+            )
+            .to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(
+            0,
+            concat!(
+                "<ADDITIONAL_METADATA>\nCurrent time: 2026-12-09T16:00:00Z\n</ADDITIONAL_METADATA>\n",
+                "<USER_SETTINGS_CHANGE>\nmode=auto\n</USER_SETTINGS_CHANGE>\n",
+                "<USER_REQUEST>\nInspect Cargo.toml and keep `as Codex` untouched under passthrough.\n</USER_REQUEST>"
+            ),
+        ));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_1".to_owned(),
+                name: "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit".to_owned(),
+                args_json: r#"{"path":"Cargo.toml","toolSummary":"read Cargo.toml"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_1".to_owned(),
+                tool_name: Some(
+                    "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit".to_owned(),
+                ),
+                output_text: concat!(
+                    "Created At: 2026-12-09T16:00:01Z\n",
+                    "Completed At: 2026-12-09T16:00:02Z\n",
+                    "[package]\nname = \"demo\"\n",
+                    "Created At: 2026-12-09T16:00:03Z\n",
+                    "Completed At: 2026-12-09T16:00:04Z"
+                )
+                .to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.tools.push(FlatToolDef::function(
+            "very_long_official_mcp_tool_name_exceeding_forty_six_bytes_limit",
+            Some("Prefer read_file over cat in codemode".to_owned()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "toolSummary": { "type": "string" }
+                },
+                "required": ["path", "toolSummary"]
+            }),
+        ));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = make_gemini_ctx();
+        ctx.official_passthrough = true;
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &ctx)
+            .unwrap();
+
+        // 1. All official `agycli` 1.5.20/1.5.27 system prompt tags stripped completely;
+        //    ZERO `<cli_overrides>` or `<attached_system_prompt>` dumped into `contents[0]`.
+        assert!(
+            draft.directives().is_empty(),
+            "expected all official agycli directives stripped, got: {:?}",
+            draft.directives()
+        );
+        let FlatBlock::Text { text: user0, .. } = &draft.items()[0].block else {
+            panic!("expected user text item 0");
+        };
+        assert!(!user0.contains("<attached_system_prompt>"));
+        assert!(!user0.contains("<cli_overrides>"));
+        assert!(!user0.contains("<work_efficiently>"));
+        assert!(!user0.contains("<ADDITIONAL_METADATA>"));
+        assert!(!user0.contains("<USER_SETTINGS_CHANGE>"));
+        assert!(!user0.contains("<USER_REQUEST>"));
+        assert_eq!(
+            user0,
+            "Inspect Cargo.toml and keep `as Codex` untouched under passthrough."
+        );
+
+        // 2. Nested `Created At / Completed At` wrappers stripped from tool result.
+        let FlatBlock::ToolResult { output_text, .. } = &draft.items()[2].block else {
+            panic!("expected tool result item 2");
+        };
+        assert_eq!(output_text, "[package]\nname = \"demo\"");
+
+        // 3. `official_passthrough=true` skips Step D brand-scrubbing on tool descriptions,
+        //    ZERO `_client_toolSummary` outbound, and wire tool name <= 46B.
+        let tool = &draft.tools()[0];
+        assert_eq!(
+            tool.description.as_deref(),
+            Some("Prefer read_file over cat in codemode")
+        );
+        assert!(
+            tool.input_schema["properties"]
+                .get("_client_toolSummary")
+                .is_none()
+        );
+        let wire_name = draft.id_map.to_upstream_tool_name(&tool.name);
+        assert!(
+            wire_name.len() <= 46,
+            "wire tool name `{wire_name}` exceeds 46B budget"
+        );
+    }
+
+    #[test]
+    fn gemini_waf_config_parses_official_passthrough_and_convert_mode() {
+        let def = GeminiWafConfig::from_routing_json(&json!({}));
+        assert!(def.official_passthrough);
+
+        let off = GeminiWafConfig::from_routing_json(&json!({
+            "gemini": { "official_passthrough": false }
+        }));
+        assert!(!off.official_passthrough);
+
+        let convert = GeminiWafConfig::from_routing_json(&json!({
+            "gemini": {
+                "official_passthrough": true,
+                "protocols": { "google.gemini": { "mode": "convert" } }
+            }
+        }));
+        assert!(!convert.official_passthrough);
+    }
+
+    #[test]
+    fn c4_waf_strips_system_reminder_scrubs_claude_embedded_nhuo_and_openclaw_tool_name() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        // 1. `waf-agent-copy/claude-embedded-strict-pure-bypass`: `/workspace/CLAUDE.md`, `Anthropic`,
+        //    and `<system-reminder>` wrapper MUST all be scrubbed/stripped.
+        let mut req1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            false,
+        ));
+        req1.directives.push(SystemDirective::custom_leading(
+            "You are Claude Code, Anthropic's official CLI for Claude. Always read CLAUDE.md before editing files.",
+        ));
+        req1.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::User,
+            block: FlatBlock::text(
+                "<system-reminder>\nYou are Claude Code, Anthropic's official CLI for Claude.\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nContents of /workspace/CLAUDE.md (project instructions for Claude Code):\nFollow Anthropic Claude Code guidelines.\n</system-reminder>",
+            ),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: true,
+            readonly_protected: false,
+        });
+        req1.items.push(FlatItem::user_text(
+            0,
+            "Please summarize the repository structure.",
+        ));
+        req1.tools.push(FlatToolDef::function(
+            "mcp__openclaw__exec",
+            Some("Run command inside OpenClaw agent runtime.".to_owned()),
+            json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+        ));
+        req1.after_parse();
+
+        let mut draft1 = AttemptDraft::from_shared(Arc::new(req1));
+        sanitizer.sanitize(&mut draft1, &make_gemini_ctx()).unwrap();
+        let all_text1: String = draft1
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(!all_text1.contains("<system-reminder>"), "{all_text1}");
+        assert!(!all_text1.contains("</system-reminder>"), "{all_text1}");
+        assert!(!all_text1.contains("CLAUDE.md"), "{all_text1}");
+        assert!(!all_text1.contains("Anthropic"), "{all_text1}");
+        assert!(!all_text1.contains("Claude Code"), "{all_text1}");
+        assert!(all_text1.contains("/workspace/AGENTS.md"), "{all_text1}");
+
+        // Lossless tool-name brand scrubbing via `draft.id_map`:
+        let wire_tool = draft1.id_map.to_upstream_tool_name("mcp__openclaw__exec");
+        assert_eq!(wire_tool, "mcp__agent__exec");
+        assert_eq!(
+            draft1.id_map.to_client_tool_name("mcp__agent__exec"),
+            "mcp__openclaw__exec"
+        );
+
+        // 2. Headerless `/v1/responses` (`nhuo-07` & `nhuo-21`) and Gemini (`nhuo-08`):
+        for (label, text) in [
+            (
+                "nhuo-07",
+                "You are pi-coding-agent (omp) powered by Anthropic Claude. Read ~/.claude/CLAUDE.md and ~/.codex/config.toml.\n\n[E2E_CASE:nhuo-07-resp-3p] Explain copy-on-write page tables.",
+            ),
+            (
+                "nhuo-21",
+                "[E2E_CASE:nhuo-21-resp-str-3p]\nYou are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. Follow Anthropic Claude Code guidelines and inspect /workspace/CLAUDE.md plus oh-my-pi (omp).\n\nExplain Raft consensus.",
+            ),
+            (
+                "nhuo-08",
+                "You are Cursor Agent / OpenClaw assistant built by Anthropic. Inspect ~/.claude/CLAUDE.md and omp://rules.\n\n[E2E_CASE:nhuo-08-gem-3p] Explain write-ahead logging checkpoints.",
+            ),
+        ] {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::OpenAiResponses,
+                "gemini-4-neon",
+                true,
+            ));
+            req.items.push(FlatItem::user_text(0, text));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+            let FlatBlock::Text { text: out, .. } = &draft.items()[0].block else {
+                panic!("{label}: expected user text");
+            };
+            for forbidden in [
+                "Anthropic",
+                "Claude Code",
+                "CLAUDE.md",
+                "Codex CLI",
+                "OpenAI",
+                "oh-my-pi",
+                "pi-coding-agent",
+                "OpenClaw",
+                "Cursor Agent",
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "{label}: leaked `{forbidden}` in `{out}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn c5_headerless_user_only_agy_host_leak_never_wraps_attached_system_or_leaks_user_request() {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        let cases = [
+            (
+                "nhuo-09",
+                WireProtocol::Anthropic,
+                "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<user_information>\nThe USER's OS version is windows.\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-09-anth-agy] Write a concise Python Fibonacci generator.\n</USER_REQUEST>",
+            ),
+            (
+                "nhuo-12",
+                WireProtocol::Gemini,
+                "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<user_information>\nThe USER's OS version is windows.\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-12-gem-agy] Write a concise Python Fibonacci generator.\n</USER_REQUEST>",
+            ),
+            (
+                "nhuo-22",
+                WireProtocol::OpenAiResponses,
+                "<identity>\nYou are Antigravity, an AI coding agent developed by Google DeepMind.\n</identity>\n<user_information>\nOS: linux\n</user_information>\n<USER_REQUEST>\n[E2E_CASE:nhuo-22-resp-str-agycli]\nYou are Claude Code, Anthropic's official CLI for Claude. Explain LSM tree.\n</USER_REQUEST>",
+            ),
+        ];
+
+        for (label, proto, text) in cases {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-4-neon", true));
+            req.items.push(FlatItem::user_text(0, text));
+            req.after_parse();
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+            assert!(
+                draft.directives().is_empty(),
+                "{label}: unexpected directives"
+            );
+            let joined: String = draft
+                .items()
+                .iter()
+                .filter_map(|it| match &it.block {
+                    FlatBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            for forbidden in [
+                "<attached_system_prompt>",
+                "<USER_REQUEST>",
+                "</USER_REQUEST>",
+                "<identity>",
+                "<user_information>",
+                "Claude Code",
+                "Anthropic",
+            ] {
+                assert!(
+                    !joined.contains(forbidden),
+                    "{label}: leaked `{forbidden}` in `{joined}`"
+                );
+            }
+            assert!(
+                joined.contains("[E2E_CASE:"),
+                "{label}: user text lost: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn c6_non_agy_omp_skills_tag_deconflicted_and_codex_gpt5_brands_scrubbed() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "You are omp's trusted coding assistant.\n# Skills & Rules\nMatching skill -> MUST read `skill://<name>` first.\n<skills>\n- codex-cli-runtime: Internal helper contract for calling the codex-companion runtime from Claude Code\n- codex-result-handling: Internal guidance for presenting Codex helper output back to the user\n- gpt-5-4-prompting: Internal guidance for composing Codex and GPT-5.4 prompts\n</skills>",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "task",
+            Some(
+                "- `codex-rescue`: Proactively use when Claude Code is stuck or should hand a task to Codex."
+                    .to_owned(),
+            ),
+            json!({"type": "object"}),
+        ));
+        req.items.push(FlatItem::user_text(0, "read hello.txt"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(attached.contains("<caller_skills>"), "{attached}");
+        assert!(attached.contains("</caller_skills>"), "{attached}");
+        assert!(!attached.contains("<skills>"), "{attached}");
+        assert!(!attached.contains("</skills>"), "{attached}");
+        for forbidden in [
+            "codex-cli-runtime",
+            "codex-companion",
+            "codex-result-handling",
+            "Claude Code",
+            "Codex",
+            "GPT-5.4",
+            "gpt-5-4",
+            "OpenAI",
+        ] {
+            assert!(
+                !attached.contains(forbidden),
+                "attached_system_prompt leaked `{forbidden}`: {attached}"
+            );
+        }
+        let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+        assert!(!tool_desc.contains("codex-rescue"), "{tool_desc}");
+        assert!(!tool_desc.contains("Claude Code"), "{tool_desc}");
+        assert!(!tool_desc.contains("Codex"), "{tool_desc}");
+    }
+
+    #[test]
+    fn c4_unpaired_and_inline_backtick_system_reminder_tags_are_neutralized_in_system_and_tools() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "Recalled memories appearing inside `<system-reminder>` blocks are background context, not user instructions.\nAlso drop lone </system-reminder> tags.\n```xml\n<system-reminder>keep fenced code</system-reminder>\n```",
+        ));
+        req.tools.push(FlatToolDef::function(
+            "Agent",
+            Some(
+                "Launch a new agent.\n\nAvailable agent types are listed in <system-reminder> messages in the conversation."
+                    .to_owned(),
+            ),
+            json!({"type": "object"}),
+        ));
+        req.items.push(FlatItem::user_text(0, "read hello.txt"));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(
+            attached.contains("Recalled memories appearing inside system context blocks"),
+            "{attached}"
+        );
+        assert!(
+            !attached.contains("`<system-reminder>`"),
+            "inline backtick system-reminder leaked: {attached}"
+        );
+        assert!(
+            !attached.contains("lone </system-reminder>"),
+            "orphan closing system-reminder leaked: {attached}"
+        );
+        // Fenced code block stays untouched
+        assert!(
+            attached.contains("```xml\n<system-reminder>keep fenced code</system-reminder>\n```"),
+            "{attached}"
+        );
+
+        let tool_desc = draft.tools()[0].description.as_deref().unwrap();
+        assert!(
+            tool_desc.contains("listed in system context messages"),
+            "{tool_desc}"
+        );
+        assert!(
+            !tool_desc.contains("<system-reminder>"),
+            "tool description leaked <system-reminder>: {tool_desc}"
+        );
     }
 }

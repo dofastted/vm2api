@@ -51,6 +51,11 @@ impl TunnelStream {
         &self.read_prefix
     }
 
+    /// Take and clear any unread buffered bytes currently held in `read_prefix`.
+    pub fn take_prefix(&mut self) -> Bytes {
+        std::mem::take(&mut self.read_prefix)
+    }
+
     /// Prepend `head` ahead of any unread buffered bytes in `read_prefix`.
     pub fn prepend_prefix(&mut self, head: Bytes) {
         if head.is_empty() {

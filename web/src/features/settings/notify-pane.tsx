@@ -78,6 +78,9 @@ const DEFAULT_EVENTS: NotifyEvents = {
   anthropic_400_burst: true,
   platform_error_spike: true,
   server_resource_high: true,
+  subscription_expiring: true,
+  api_key_expiring: true,
+  crag_license_expiring: true,
 }
 
 const DEFAULT_ANTI_NOISE: NotifyAntiNoiseConfig = {
@@ -101,6 +104,9 @@ const DEFAULT_THRESHOLDS: NotifyThresholdsConfig = {
   cpu_pct: 90,
   mem_pct: 90,
   disk_pct: 85,
+  subscription_expiry_warn_days: 7,
+  api_key_expiry_warn_days: 7,
+  crag_license_expiry_warn_days: 14,
 }
 
 const DEFAULT_REPORTS: NotifyReportsConfig = {
@@ -144,6 +150,24 @@ const EVENT_FIELDS: {
     key: 'server_resource_high',
     label: '服务器资源高水位',
     desc: '本机或集群节点 CPU / 内存 / 磁盘持续超过阈值',
+    level: 'P1',
+  },
+  {
+    key: 'crag_license_expiring',
+    label: 'CRAG 授权临期 / 到期',
+    desc: 'CRAG 授权进入提前预警天数（≤3 天升 P1，已到期升 P0，每日提醒，续期后自动发恢复通知）',
+    level: 'P1',
+  },
+  {
+    key: 'subscription_expiring',
+    label: '账号订阅临期 / 到期',
+    desc: 'GPT / Claude / Gemini 槽位已配置的订阅到期时间进入预警窗口（≤3 天或已到期升 P1；已过期超过 1 天且此前未提醒过的不补发）',
+    level: 'P1',
+  },
+  {
+    key: 'api_key_expiring',
+    label: 'API Key 临期 / 到期',
+    desc: '已启用的托管 API Key 接近或超过到期时间（≤3 天或已到期升 P1；已过期超过 1 天且此前未提醒过的不补发）',
     level: 'P1',
   },
   {
@@ -1223,6 +1247,46 @@ export function NotifyPane({
                   max={100}
                   fallback={85}
                   onChange={(disk_pct) => patchThresholds({ disk_pct })}
+                />
+              </div>
+            </SettingRow>
+            <SettingRow
+              label='到期提前预警阈值（天）'
+              desc='进入预警窗口后每日最多提醒一次，已到期的不再重复；≤3 天自动升 P1，CRAG 授权到期升 P0；续期后自动发送恢复通知'
+            >
+              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                <span>账号订阅</span>
+                <NumberField
+                  ariaLabel='账号订阅提前预警天数'
+                  value={thresholds.subscription_expiry_warn_days ?? 7}
+                  min={1}
+                  max={365}
+                  fallback={7}
+                  onChange={(subscription_expiry_warn_days) =>
+                    patchThresholds({ subscription_expiry_warn_days })
+                  }
+                />
+                <span>API Key</span>
+                <NumberField
+                  ariaLabel='API Key 提前预警天数'
+                  value={thresholds.api_key_expiry_warn_days ?? 7}
+                  min={1}
+                  max={365}
+                  fallback={7}
+                  onChange={(api_key_expiry_warn_days) =>
+                    patchThresholds({ api_key_expiry_warn_days })
+                  }
+                />
+                <span>CRAG 授权</span>
+                <NumberField
+                  ariaLabel='CRAG 授权提前预警天数'
+                  value={thresholds.crag_license_expiry_warn_days ?? 14}
+                  min={1}
+                  max={365}
+                  fallback={14}
+                  onChange={(crag_license_expiry_warn_days) =>
+                    patchThresholds({ crag_license_expiry_warn_days })
+                  }
                 />
               </div>
             </SettingRow>

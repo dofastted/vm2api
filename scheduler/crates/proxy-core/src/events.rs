@@ -21,6 +21,8 @@ pub struct ProxyMetrics {
     pub tcp_self_destined_rejected: AtomicU64,
     pub tcp_oauth_blocked: AtomicU64,
     pub tcp_ambiguous_domain_rejected: AtomicU64,
+    pub tcp_ambiguous_domain_sni_recovered: AtomicU64,
+    pub tcp_ambiguous_domain_literal_fallback: AtomicU64,
     pub tcp_idle_closed: AtomicU64,
     pub explicit_socks_accepted: AtomicU64,
     pub explicit_http_accepted: AtomicU64,
@@ -64,6 +66,10 @@ pub struct MetricsSnapshot {
     pub tcp_self_destined_rejected: u64,
     pub tcp_oauth_blocked: u64,
     pub tcp_ambiguous_domain_rejected: u64,
+    #[serde(default)]
+    pub tcp_ambiguous_domain_sni_recovered: u64,
+    #[serde(default)]
+    pub tcp_ambiguous_domain_literal_fallback: u64,
     pub tcp_idle_closed: u64,
     pub explicit_socks_accepted: u64,
     pub explicit_http_accepted: u64,
@@ -109,6 +115,12 @@ impl ProxyMetrics {
             tcp_oauth_blocked: self.tcp_oauth_blocked.load(Ordering::Relaxed),
             tcp_ambiguous_domain_rejected: self
                 .tcp_ambiguous_domain_rejected
+                .load(Ordering::Relaxed),
+            tcp_ambiguous_domain_sni_recovered: self
+                .tcp_ambiguous_domain_sni_recovered
+                .load(Ordering::Relaxed),
+            tcp_ambiguous_domain_literal_fallback: self
+                .tcp_ambiguous_domain_literal_fallback
                 .load(Ordering::Relaxed),
             tcp_idle_closed: self.tcp_idle_closed.load(Ordering::Relaxed),
             explicit_socks_accepted: self.explicit_socks_accepted.load(Ordering::Relaxed),

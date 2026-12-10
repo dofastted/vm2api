@@ -1137,61 +1137,226 @@ export function enrichApiKeyViewsWithPools(db, keys, rawById = null) {
   })
 }
 
+function mapSchedulerSyncConstraint(error, { op = '' } = {}) {
+  const code = String(error?.code || error?.pgCode || '')
+  if (code && !/^[0-9A-Z]{5}$/.test(code) && code !== 'SQLITE_CONSTRAINT' && !code.startsWith('SQLITE_CONSTRAINT_')) {
+    return error
+  }
+  const message = String(error?.message || error)
+  const detail = `${message} ${String(error?.constraint || '')}`
+  if (code === '23505' || /UNIQUE|duplicate key/i.test(message)) {
+    if (/idx_sched_pools_slug|slug/i.test(detail)) {
+      return Object.assign(new Error('分组池标识 slug 已存在'), { code: 'scheduler_pool_slug_taken' })
+    }
+    if (/idx_sched_pools_name|name/i.test(detail)) {
+      return Object.assign(new Error('分组池名称已存在'), { code: 'scheduler_pool_name_taken' })
+    }
+  }
+  if (code === '23503' || /FOREIGN KEY|foreign key/i.test(message)) {
+    if (op === 'remove' || /api_key_pool_bindings|pool_id/i.test(detail)) {
+      return Object.assign(new Error('分组池仍有绑定的 API 密钥，无法删除'), { code: 'scheduler_pool_in_use' })
+    }
+  }
+  return error
+}
+
+function buildSyncedVmPoolMembers(existingMembers, vmIds, vms = null) {
+  const vmById = Array.isArray(vms) ? new Map(vms.map((v) => [v.id, v])) : null
+  const nonVm = existingMembers.filter((m) => m.node_type !== 'claude_vm' && m.node_type !== 'codex_vm')
+  const prevByVm = new Map(
+    existingMembers.filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm').map((m) => [m.node_id, m]),
+  )
+  const nextVms = vmIds.map((vmId, idx) => {
+    const prev = prevByVm.get(vmId)
+    const vm = vmById?.get(vmId)
+    const node_type = vm ? (isCodexVm(vm) ? 'codex_vm' : 'claude_vm') : prev?.node_type || 'claude_vm'
+    return {
+      node_type,
+      node_id: vmId,
+      enabled: prev ? Boolean(Number(prev.enabled ?? 1)) : true,
+      member_role: prev ? prev.member_role : 'active',
+      weight_tier_override: prev ? (prev.weight_tier_override ?? null) : null,
+      sub_weight_override: prev ? (prev.sub_weight_override ?? null) : null,
+      member_order: prev ? Number(prev.member_order ?? idx) : idx,
+      created_at: prev?.created_at || null,
+    }
+  })
+  return [...nextVms, ...nonVm]
+}
+
+function disambiguateLegacyPoolSlug(baseSlug, poolId, isTaken) {
+  if (!isTaken(baseSlug)) return baseSlug
+  const suffix = String(poolId || '')
+    .toLowerCase()
+    .replace(/^pool_/, '')
+    .replace(/[^a-z0-9_-]+/g, '')
+    .slice(-12)
+  if (suffix) {
+    const withId = `${baseSlug}-${suffix}`
+    if (!isTaken(withId)) return withId
+  }
+  for (let i = 2; ; i += 1) {
+    const candidate = `${baseSlug}-${i}`
+    if (!isTaken(candidate)) return candidate
+  }
+}
+
 /**
  * Sync writes performed through legacy `/api/panel/vm-pools` into `scheduler_pools`
  * and `scheduler_pool_members` so both surfaces stay consistent.
+ * Propagates constraint/write failures so callers running inside a DB transaction roll back atomically.
  */
 export function syncVmPoolToSchedulerPool(db, action, pool, vms = null) {
   if (!db || !pool?.id) return
-  try {
-    const repo = new SchedulerPoolsRepo(db)
-    if (action === 'delete') {
-      if (repo.get(pool.id)) repo.forceRemove(pool.id)
-      return
-    }
-    const existing = repo.get(pool.id)
-    if (!existing) {
-      repo.insert({
-        id: pool.id,
-        slug: slugifyPoolName(pool.name, pool.id),
-        name: pool.name,
-        enabled: pool.enabled !== false,
-        provider_scope: 'anthropic',
-        system_prompt_mode: defaultSystemPromptModeForProvider('anthropic'),
-      })
-    } else {
-      repo.update(pool.id, {
-        name: pool.name,
-        enabled: pool.enabled !== false,
-      })
-    }
-    if (Array.isArray(pool.vm_ids)) {
-      const vmById = Array.isArray(vms) ? new Map(vms.map((v) => [v.id, v])) : null
-      const existingMembers = repo.listMembers(pool.id)
-      const nonVm = existingMembers.filter((m) => m.node_type !== 'claude_vm' && m.node_type !== 'codex_vm')
-      const prevByVm = new Map(
-        existingMembers
-          .filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm')
-          .map((m) => [m.node_id, m]),
+  const repo = new SchedulerPoolsRepo(db)
+  if (action === 'delete') {
+    if (repo.get(pool.id)) repo.forceRemove(pool.id)
+    return
+  }
+  const existing = repo.get(pool.id)
+  if (!existing) {
+    const baseSlug = slugifyPoolName(pool.name, pool.id)
+    const slug = disambiguateLegacyPoolSlug(baseSlug, pool.id, (candidate) => {
+      const hit = repo.getBySlug(candidate)
+      return Boolean(hit && hit.id !== pool.id)
+    })
+    repo.insert({
+      id: pool.id,
+      slug,
+      name: pool.name,
+      enabled: pool.enabled !== false,
+      provider_scope: 'anthropic',
+      system_prompt_mode: defaultSystemPromptModeForProvider('anthropic'),
+    })
+  } else {
+    repo.update(pool.id, {
+      name: pool.name,
+      enabled: pool.enabled !== false,
+    })
+  }
+  if (Array.isArray(pool.vm_ids)) {
+    const merged = buildSyncedVmPoolMembers(repo.listMembers(pool.id), pool.vm_ids, vms)
+    repo.setMembers(pool.id, merged)
+  }
+}
+
+/**
+ * Execute the unified `scheduler_pools` + `scheduler_pool_members` sync on an active
+ * `pg.PoolClient` transaction so legacy `/api/panel/vm-pools` writes commit or roll back as one unit.
+ */
+export async function syncVmPoolToSchedulerPoolPgTx(client, action, pool, vms = null) {
+  if (!client || !pool?.id) return []
+  const now = new Date().toISOString()
+  if (action === 'delete') {
+    try {
+      const existingRes = await client.query('SELECT id FROM scheduler_pools WHERE id = $1 FOR UPDATE', [pool.id])
+      if (!existingRes?.rows?.[0]) return []
+      const boundRes = await client.query(
+        'SELECT api_key_id, is_default FROM api_key_pool_bindings WHERE pool_id = $1 ORDER BY is_default DESC, api_key_id',
+        [pool.id],
       )
-      const nextVms = pool.vm_ids.map((vmId, idx) => {
-        const prev = prevByVm.get(vmId)
-        const vm = vmById?.get(vmId)
-        const node_type = vm ? (isCodexVm(vm) ? 'codex_vm' : 'claude_vm') : prev?.node_type || 'claude_vm'
-        return {
-          node_type,
-          node_id: vmId,
-          enabled: prev ? prev.enabled : true,
-          member_role: prev ? prev.member_role : 'active',
-          weight_tier_override: prev ? prev.weight_tier_override : null,
-          sub_weight_override: prev ? prev.sub_weight_override : null,
-          member_order: prev ? prev.member_order : idx,
+      await client.query('DELETE FROM api_key_pool_bindings WHERE pool_id = $1', [pool.id])
+      for (const row of boundRes?.rows || []) {
+        if (Number(row.is_default)) {
+          const remRes = await client.query(
+            'SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id LIMIT 1',
+            [row.api_key_id],
+          )
+          const nextDefault = remRes?.rows?.[0]?.pool_id ?? null
+          if (nextDefault) {
+            await client.query(
+              'UPDATE api_key_pool_bindings SET is_default = 1 WHERE api_key_id = $1 AND pool_id = $2',
+              [row.api_key_id, nextDefault],
+            )
+          }
+          const nextLegacy = nextDefault && /^pool_[a-f0-9]{8}$/.test(nextDefault) ? nextDefault : null
+          await client.query(
+            "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3",
+            [nextDefault, nextLegacy, row.api_key_id],
+          )
         }
-      })
-      repo.setMembers(pool.id, [...nextVms, ...nonVm])
+      }
+      await client.query('UPDATE scheduler_pools SET fallback_pool_id = NULL WHERE fallback_pool_id = $1', [pool.id])
+      await client.query('DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1', [pool.id])
+      await client.query('DELETE FROM scheduler_pools WHERE id = $1', [pool.id])
+      return [
+        'scheduler_pools',
+        'scheduler_pool_members',
+        'api_key_pool_bindings',
+        'api_keys',
+        'scheduler_sticky_bindings',
+      ]
+    } catch (error) {
+      throw mapSchedulerSyncConstraint(error, { op: 'remove' })
     }
-  } catch {
-    // Best-effort sync; primary legacy vm_pools write already succeeded.
+  }
+
+  try {
+    const existingRes = await client.query('SELECT id FROM scheduler_pools WHERE id = $1 FOR UPDATE', [pool.id])
+    const trimmedName = String(pool.name || '').trim()
+    const enabledInt = pool.enabled !== false ? 1 : 0
+    if (!existingRes?.rows?.[0]) {
+      const baseSlug = slugifyPoolName(trimmedName, pool.id)
+      const takenRes = await client.query(
+        'SELECT LOWER(slug) AS slug FROM scheduler_pools WHERE LOWER(slug) = LOWER($1) OR LOWER(slug) LIKE LOWER($2)',
+        [baseSlug, `${baseSlug}-%`],
+      )
+      const takenSlugs = new Set((takenRes?.rows || []).map((r) => String(r.slug || '').toLowerCase()))
+      const slug = disambiguateLegacyPoolSlug(baseSlug, pool.id, (c) => takenSlugs.has(c.toLowerCase()))
+      await client.query(
+        `INSERT INTO scheduler_pools (
+           id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'anthropic', $5, $6, $7)`,
+        [
+          pool.id,
+          slug,
+          trimmedName,
+          enabledInt,
+          defaultSystemPromptModeForProvider('anthropic'),
+          pool.created_at || now,
+          pool.updated_at || now,
+        ],
+      )
+    } else {
+      await client.query(
+        'UPDATE scheduler_pools SET name = $1, enabled = $2, config_version = config_version + 1, updated_at = $3 WHERE id = $4',
+        [trimmedName, enabledInt, now, pool.id],
+      )
+    }
+
+    if (Array.isArray(pool.vm_ids)) {
+      const existingMembersRes = await client.query(
+        'SELECT * FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id',
+        [pool.id],
+      )
+      const merged = buildSyncedVmPoolMembers(existingMembersRes?.rows || [], pool.vm_ids, vms)
+      await client.query('DELETE FROM scheduler_pool_members WHERE pool_id = $1', [pool.id])
+      for (let i = 0; i < merged.length; i += 1) {
+        const m = merged[i]
+        await client.query(
+          `INSERT INTO scheduler_pool_members (
+             pool_id, node_type, node_id, enabled, member_role,
+             weight_tier_override, sub_weight_override, member_order, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            pool.id,
+            String(m.node_type),
+            String(m.node_id),
+            (m.enabled ?? true) ? 1 : 0,
+            m.member_role || 'active',
+            m.weight_tier_override ?? null,
+            m.sub_weight_override ?? null,
+            Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : i,
+            m.created_at || now,
+            now,
+          ],
+        )
+      }
+      return ['scheduler_pools', 'scheduler_pool_members']
+    }
+    return ['scheduler_pools']
+  } catch (error) {
+    throw mapSchedulerSyncConstraint(error)
   }
 }
 

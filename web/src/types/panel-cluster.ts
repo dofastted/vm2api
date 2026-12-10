@@ -6,6 +6,12 @@ export type ClusterLinkState =
 /** linux：槽位是 Docker 容器；darwin：Apple Silicon Mac，槽位是 launchd 服务、不用 Docker。 */
 export type ClusterNodePlatform = 'linux' | 'darwin'
 
+export type ClusterNodeCreator = {
+  source: 'session' | 'master_key'
+  user_id: string | null
+  username: string | null
+}
+
 export type ClusterApiNode = {
   id: string
   label: string
@@ -18,6 +24,7 @@ export type ClusterApiNode = {
   jump_node_id: string | null
   created_at: string
   updated_at: string
+  created_by?: ClusterNodeCreator | null
   /** 连上后按 `uname -s` 识别；老服务端没有该字段时按 linux。 */
   platform?: ClusterNodePlatform
   link: {

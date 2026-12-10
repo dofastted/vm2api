@@ -302,10 +302,25 @@ export async function forwardDirectHttp({
     if (payload !== undefined) init.body = payload
     if (agent) init.agent = agent
     const res = await fetchFn(url, init)
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (buf.length > MAX_BODY) {
-      throw Object.assign(new Error('upstream response body too large'), { code: 'api_body_too_large' })
+    const rejectOversize = () => {
+      const err = Object.assign(new Error('upstream response body too large'), { code: 'api_body_too_large' })
+      ac.abort(err)
+      throw err
     }
+    const declaredLength = Number(res.headers?.get?.('content-length'))
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY) rejectOversize()
+
+    const chunks = []
+    let size = 0
+    if (res.body) {
+      for await (const chunk of res.body) {
+        const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        size += part.length
+        if (size > MAX_BODY) rejectOversize()
+        chunks.push(part)
+      }
+    }
+    const buf = Buffer.concat(chunks, size)
     return Object.assign(Readable.from([buf]), {
       statusCode: Number(res.status) || 502,
     })

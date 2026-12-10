@@ -51,7 +51,8 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
+    apply_upstream_response_telemetry, classify_gemini_canonical_error,
+    classify_gemini_upstream_response, classify_upstream_http_response, to_scheduler_quota_headers,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -2429,6 +2430,32 @@ impl PendingAttemptFailure {
         }
     }
 
+    fn from_gemini_canonical(
+        mut canonical: CanonicalStreamError,
+        quota_headers: Option<QuotaHeaders>,
+    ) -> Self {
+        let class = classify_gemini_canonical_error(
+            canonical.status,
+            canonical.code.as_str(),
+            canonical.message.as_str(),
+        );
+        if class.error_class == ErrorClass::ContextTooLong {
+            canonical.is_context_length_exceeded = true;
+        }
+        canonical.retryable = class.retryable && !canonical.is_context_length_exceeded;
+        let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
+            || is_gemini_individual_quota_text(&canonical.message))
+        .then(|| CompactString::const_new("*"));
+        Self {
+            canonical,
+            error_class: class.error_class,
+            retry_after_sec: class.retry_after_sec,
+            quota_headers,
+            cooldown_scope,
+            retry_same_account: class.retry_same_account,
+        }
+    }
+
     fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
         FailureReport {
             http_status: self.canonical.status,
@@ -3098,7 +3125,9 @@ fn resolve_slot_prompt_flags(
     target_channel: TargetChannel,
     is_official_cc: bool,
     is_official_aux: bool,
+    is_official_agy: bool,
     official_cc_passthrough_enabled: bool,
+    gemini_official_passthrough_enabled: bool,
     vm_persona_preset: Option<&str>,
     global_persona_preset: Option<&str>,
     gemini_persona_preset: Option<&str>,
@@ -3125,7 +3154,12 @@ fn resolve_slot_prompt_flags(
                 .map(CompactString::from)
                 .or_else(|| prompt_policy.preset.clone()),
         };
-        return (preset, false, false);
+        let gemini_passthrough = match pool_mode {
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => false,
+            SystemPromptMode::Passthrough => true,
+            _ => is_official_agy && gemini_official_passthrough_enabled,
+        };
+        return (preset, gemini_passthrough, false);
     }
 
     let is_cc_native = matches!(
@@ -3134,16 +3168,22 @@ fn resolve_slot_prompt_flags(
     );
 
     if is_official_aux {
-        return (Some(CompactString::const_new("official_full")), true, false);
+        return (
+            Some(CompactString::const_new("official_full")),
+            !is_cc_native,
+            is_cc_native,
+        );
     }
 
     if prompt_policy.source == PromptPolicySource::Pool
         && pool_mode != SystemPromptMode::InheritGlobal
     {
         return match pool_mode {
-            SystemPromptMode::Passthrough => {
-                (Some(CompactString::const_new("official_full")), true, false)
-            }
+            SystemPromptMode::Passthrough => (
+                Some(CompactString::const_new("official_full")),
+                !is_cc_native,
+                is_cc_native,
+            ),
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 (Some(CompactString::const_new("zero")), false, false)
             }
@@ -3169,7 +3209,11 @@ fn resolve_slot_prompt_flags(
     if vm_override.is_none() && prompt_policy.source == PromptPolicySource::Global {
         match pool_mode {
             SystemPromptMode::Passthrough => {
-                return (Some(CompactString::const_new("official_full")), true, false);
+                return (
+                    Some(CompactString::const_new("official_full")),
+                    !is_cc_native,
+                    is_cc_native,
+                );
             }
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 return (Some(CompactString::const_new("zero")), false, false);
@@ -3178,8 +3222,10 @@ fn resolve_slot_prompt_flags(
                 let p =
                     normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
                 let fixed = is_cc_native && matches!(p, "official" | "official_full");
-                let passthrough =
-                    p == "custom" && is_official_cc && official_cc_passthrough_enabled;
+                let passthrough = !is_cc_native
+                    && p == "custom"
+                    && is_official_cc
+                    && official_cc_passthrough_enabled;
                 return (Some(CompactString::const_new(p)), passthrough, fixed);
             }
             SystemPromptMode::Official
@@ -3204,7 +3250,7 @@ fn resolve_slot_prompt_flags(
         "zero" => (Some(CompactString::const_new("zero")), false, false),
         "custom" => (
             Some(CompactString::const_new("custom")),
-            is_official_cc && official_cc_passthrough_enabled,
+            !is_cc_native && is_official_cc && official_cc_passthrough_enabled,
             false,
         ),
         _ => (
@@ -3416,27 +3462,24 @@ fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
 
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
     for t in draft.tools() {
-        if let Some(ttl) = t.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match t.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for d in draft.directives() {
-        if let Some(ttl) = d.cache_ttl() {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match d.cache_ttl() {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for it in draft.items() {
-        if let Some(ttl) = it.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match it.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     if let Some(ttl) = draft
@@ -3598,7 +3641,8 @@ fn run_sanitizer_with_prefix_cache(
                 target_channel,
                 TargetChannel::ApiDirect(WireProtocol::Gemini)
             );
-            let is_official_agy = draft.facts().client_origin.is_agy_cli();
+            let is_official_agy =
+                draft.facts().client_origin.is_agy_cli() && slot_ctx.official_passthrough;
             let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
             let scoped_key = session_seed
                 .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
@@ -5053,6 +5097,7 @@ impl FailoverRunner {
         let derived_skip_session_gate =
             is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
+        let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
         let mut last_attempt_failure: Option<PendingAttemptFailure> = None;
@@ -5247,6 +5292,7 @@ impl FailoverRunner {
             } else {
                 let acq_req = build_acq_req(1, exclude_nodes.clone(), &attempt_model_gated_nodes);
                 let keep_home_eligible = eff_cfg.keep_session_home
+                    && model_family != ModelFamily::Gemini
                     && !acq_req.is_admin_diagnostic
                     && !acq_req.is_ephemeral_probe
                     && !acq_req.session_id.is_empty()
@@ -5386,6 +5432,7 @@ impl FailoverRunner {
                 sticky_switched || acquired.sticky_generation > 1 || acquired.reset_generation > 0;
 
             let is_official_cc = facts.client_origin.is_verified_official_cc();
+            let is_official_agy = facts.client_origin.is_agy_cli();
             let is_official_aux = matches!(
                 facts.client_origin,
                 ClientOrigin::OfficialClaudeCode {
@@ -5398,7 +5445,9 @@ impl FailoverRunner {
                     target_channel,
                     is_official_cc,
                     is_official_aux,
+                    is_official_agy,
                     official_cc_passthrough_enabled,
+                    gemini_waf_cfg.official_passthrough,
                     vm_rec.as_ref().and_then(|v| v.persona_preset.as_deref()),
                     global_persona_preset.as_deref(),
                     gemini_waf_cfg.persona_preset.as_deref(),
@@ -5424,7 +5473,14 @@ impl FailoverRunner {
                 slot_switched: sticky_switched,
                 session_purified,
                 reset_generation: acquired.reset_generation,
-                official_passthrough: effective_official_passthrough,
+                official_passthrough: if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    false
+                } else {
+                    effective_official_passthrough
+                },
                 fixed_official: effective_fixed_official,
                 redaction_enabled,
                 slot_rewrite_required: vm_rec
@@ -6203,12 +6259,25 @@ impl FailoverRunner {
                         continue;
                     }
 
-                    let class = classify_upstream_http_response(
-                        up_status,
-                        &up_headers,
-                        Some(&err_text),
-                        self.engine().now_ms(),
+                    let is_gemini_channel = matches!(
+                        target_channel,
+                        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini)
                     );
+                    let class = if is_gemini_channel {
+                        classify_gemini_upstream_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    } else {
+                        classify_upstream_http_response(
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    };
                     let gemini_ban_eligible_429 = target_channel == TargetChannel::GeminiCrag
                         && is_gemini_ban_eligible_429(
                             up_status.as_u16(),
@@ -6243,40 +6312,46 @@ impl FailoverRunner {
                         }
                     }
 
-                    // `#3101` + `#3111` Google 429 immediate stop-loss + 10m channel-isolated session ban!
-                    // NEVER cross-account switch on `TargetChannel::GeminiCrag` 429!
+                    // Google 429 failover + poison stop-loss:
+                    // Cool the failing account and switch to another healthy account first;
+                    // only trigger session stop-loss if multiple distinct accounts hit the same
+                    // 429 (poison request) or no switch budget remains.
                     if gemini_ban_eligible_429 {
-                        if let Some((guard, _)) = active_lease.take() {
-                            let _ = guard.release_failure(
-                                ReleaseOutcome::Error,
-                                FailureReport {
-                                    http_status: up_status.as_u16(),
-                                    error_class: ErrorClass::RateLimit429,
-                                    error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                    error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
-                                    retry_after_sec: class.retry_after_sec,
-                                    quota_headers: to_scheduler_quota_headers(&up_headers),
-                                    cooldown_scope: None,
-                                    exit_id: attempt_exit_id.clone(),
-                                },
-                                None,
-                            );
+                        gemini_429_nodes_hit.insert(node.node_key.clone());
+                        if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
+                        {
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: up_status.as_u16(),
+                                        error_class: ErrorClass::RateLimit429,
+                                        error_signature: Some("gemini_429_stop_loss".to_owned()),
+                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                                        retry_after_sec: class.retry_after_sec,
+                                        quota_headers: to_scheduler_quota_headers(&up_headers),
+                                        cooldown_scope: None,
+                                        exit_id: attempt_exit_id.clone(),
+                                    },
+                                    None,
+                                );
+                            }
+                            return Ok(UnifiedExecutionOutcome::Immediate(
+                                self.record_and_render_gemini_429_stop_loss(
+                                    inbound_proto,
+                                    &ctx,
+                                    gemini_ban_session_id.clone(),
+                                    effective_device_id.clone(),
+                                    &gemini_ban_model,
+                                    &gemini_prefix_seed,
+                                    up_status.as_u16(),
+                                    Some(class.reason.as_str()),
+                                    &err_text,
+                                    gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                )
+                                .await,
+                            ));
                         }
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            self.record_and_render_gemini_429_stop_loss(
-                                inbound_proto,
-                                &ctx,
-                                gemini_ban_session_id.clone(),
-                                effective_device_id.clone(),
-                                &gemini_ban_model,
-                                &gemini_prefix_seed,
-                                up_status.as_u16(),
-                                Some(class.reason.as_str()),
-                                &err_text,
-                                gemini_429_stop_loss_ctx!(attempt_outbound_capture),
-                            )
-                            .await,
-                        ));
                     }
                     let is_ctx_overflow = is_context_length_exceeded_message(&err_text);
                     let sub_key_retryable = !is_ctx_overflow
@@ -6358,7 +6433,8 @@ impl FailoverRunner {
 
                     let non_2xx_quota_headers = to_scheduler_quota_headers(&up_headers);
                     let is_individual_quota = is_gemini_individual_quota_text(&err_text)
-                        || is_gemini_individual_quota_text(&canonical.message);
+                        || is_gemini_individual_quota_text(&canonical.message)
+                        || (is_gemini_channel && class.error_class == ErrorClass::QuotaExhausted);
                     let failure_error_class =
                         if up_status == StatusCode::TOO_MANY_REQUESTS && is_individual_quota {
                             ErrorClass::QuotaExhausted
@@ -6405,11 +6481,12 @@ impl FailoverRunner {
                     {
                         UnifiedAttemptFailureAction::RetrySameSlot => continue,
                         UnifiedAttemptFailureAction::SwitchToNextNode => {
-                            if is_upstream_model_gate_error(
+                            if (is_upstream_model_gate_error(
                                 up_status.as_u16(),
                                 class.reason.as_str(),
                                 &err_text,
-                            ) && !attempt_model_gated_nodes.contains(&node.node_key)
+                            ) || class.reason.as_str() == "gemini_model_unavailable")
+                                && !attempt_model_gated_nodes.contains(&node.node_key)
                             {
                                 attempt_model_gated_nodes.push(node.node_key.clone());
                             }
@@ -7025,51 +7102,66 @@ impl FailoverRunner {
                             }
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
-                        Err(err)
+                        Err(err) => {
                             if target_channel == TargetChannel::GeminiCrag
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
                                     Some(err.code.as_str()),
                                     &err.message,
-                                ) =>
-                        {
-                            if let Some((guard, _)) = active_lease.take() {
-                                let _ = guard.release_failure(
-                                    ReleaseOutcome::Error,
-                                    FailureReport {
-                                        http_status: 429,
-                                        error_class: ErrorClass::RateLimit429,
-                                        error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
-                                        quota_headers: quota_hdrs,
-                                        exit_id: attempt_exit_id.clone(),
-                                        ..FailureReport::default()
-                                    },
-                                    None,
-                                );
-                            }
-                            return Ok(UnifiedExecutionOutcome::Immediate(
-                                self.record_and_render_gemini_429_stop_loss(
-                                    inbound_proto,
-                                    &ctx,
-                                    gemini_ban_session_id.clone(),
-                                    effective_device_id.clone(),
-                                    &gemini_ban_model,
-                                    &gemini_prefix_seed,
-                                    err.status,
-                                    Some(err.code.as_str()),
-                                    &err.message,
-                                    gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                 )
-                                .await,
-                            ));
-                        }
-                        Err(err) => {
-                            let pending = PendingAttemptFailure::from_canonical(
-                                err,
-                                quota_hdrs.clone(),
-                                true,
-                            );
+                            {
+                                gemini_429_nodes_hit.insert(node.node_key.clone());
+                                if gemini_429_nodes_hit.len() >= 2
+                                    || !can_switch_next(distinct_nodes.len())
+                                {
+                                    if let Some((guard, _)) = active_lease.take() {
+                                        let _ = guard.release_failure(
+                                            ReleaseOutcome::Error,
+                                            FailureReport {
+                                                http_status: 429,
+                                                error_class: ErrorClass::RateLimit429,
+                                                error_signature: Some(
+                                                    "gemini_429_stop_loss".to_owned(),
+                                                ),
+                                                error_message: Some(
+                                                    GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                ),
+                                                quota_headers: quota_hdrs,
+                                                exit_id: attempt_exit_id.clone(),
+                                                ..FailureReport::default()
+                                            },
+                                            None,
+                                        );
+                                    }
+                                    return Ok(UnifiedExecutionOutcome::Immediate(
+                                        self.record_and_render_gemini_429_stop_loss(
+                                            inbound_proto,
+                                            &ctx,
+                                            gemini_ban_session_id.clone(),
+                                            effective_device_id.clone(),
+                                            &gemini_ban_model,
+                                            &gemini_prefix_seed,
+                                            err.status,
+                                            Some(err.code.as_str()),
+                                            &err.message,
+                                            gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                        )
+                                        .await,
+                                    ));
+                                }
+                            }
+                            let pending = if matches!(
+                                target_channel,
+                                TargetChannel::GeminiCrag
+                                    | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                            ) {
+                                PendingAttemptFailure::from_gemini_canonical(
+                                    err,
+                                    quota_hdrs.clone(),
+                                )
+                            } else {
+                                PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
+                            };
                             let attempt_log =
                                 make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
                             match resolve_unified_pre_commit_failure(
@@ -7729,55 +7821,70 @@ impl FailoverRunner {
                     let (initial_events, stream_already_eof, mut framer, mut utf8_rem) =
                         match hold_res {
                             Ok(v) => v,
-                            Err(err)
+                            Err(err) => {
                                 if target_channel == TargetChannel::GeminiCrag
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
                                         &err.message,
-                                    ) =>
-                            {
-                                if let Some((guard, _)) = active_lease.take() {
-                                    let _ = guard.release_failure(
-                                        ReleaseOutcome::Error,
-                                        FailureReport {
-                                            http_status: 429,
-                                            error_class: ErrorClass::RateLimit429,
-                                            error_signature: Some(
-                                                "gemini_429_stop_loss".to_owned(),
-                                            ),
-                                            error_message: Some(
-                                                GEMINI_429_BLOCK_MESSAGE.to_owned(),
-                                            ),
-                                            quota_headers: quota_hdrs,
-                                            exit_id: attempt_exit_id.clone(),
-                                            ..FailureReport::default()
-                                        },
-                                        None,
-                                    );
-                                }
-                                return Ok(UnifiedExecutionOutcome::Immediate(
-                                    self.record_and_render_gemini_429_stop_loss(
-                                        inbound_proto,
-                                        &ctx,
-                                        gemini_ban_session_id.clone(),
-                                        effective_device_id.clone(),
-                                        &gemini_ban_model,
-                                        &gemini_prefix_seed,
-                                        err.status,
-                                        Some(err.code.as_str()),
-                                        &err.message,
-                                        gemini_429_stop_loss_ctx!(attempt_outbound_capture),
                                     )
-                                    .await,
-                                ));
-                            }
-                            Err(err) => {
-                                let pending = PendingAttemptFailure::from_canonical(
-                                    err,
-                                    quota_hdrs.clone(),
-                                    true,
-                                );
+                                {
+                                    gemini_429_nodes_hit.insert(node.node_key.clone());
+                                    if gemini_429_nodes_hit.len() >= 2
+                                        || !can_switch_next(distinct_nodes.len())
+                                    {
+                                        if let Some((guard, _)) = active_lease.take() {
+                                            let _ = guard.release_failure(
+                                                ReleaseOutcome::Error,
+                                                FailureReport {
+                                                    http_status: 429,
+                                                    error_class: ErrorClass::RateLimit429,
+                                                    error_signature: Some(
+                                                        "gemini_429_stop_loss".to_owned(),
+                                                    ),
+                                                    error_message: Some(
+                                                        GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                    ),
+                                                    quota_headers: quota_hdrs,
+                                                    exit_id: attempt_exit_id.clone(),
+                                                    ..FailureReport::default()
+                                                },
+                                                None,
+                                            );
+                                        }
+                                        return Ok(UnifiedExecutionOutcome::Immediate(
+                                            self.record_and_render_gemini_429_stop_loss(
+                                                inbound_proto,
+                                                &ctx,
+                                                gemini_ban_session_id.clone(),
+                                                effective_device_id.clone(),
+                                                &gemini_ban_model,
+                                                &gemini_prefix_seed,
+                                                err.status,
+                                                Some(err.code.as_str()),
+                                                &err.message,
+                                                gemini_429_stop_loss_ctx!(attempt_outbound_capture),
+                                            )
+                                            .await,
+                                        ));
+                                    }
+                                }
+                                let pending = if matches!(
+                                    target_channel,
+                                    TargetChannel::GeminiCrag
+                                        | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                                ) {
+                                    PendingAttemptFailure::from_gemini_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                    )
+                                } else {
+                                    PendingAttemptFailure::from_canonical(
+                                        err,
+                                        quota_hdrs.clone(),
+                                        true,
+                                    )
+                                };
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
@@ -8685,26 +8792,26 @@ impl FailoverRunner {
                         .tools
                         .as_ref()
                         .is_some_and(|t| !t.is_empty());
-                let body_bytes =
-                    Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
-                        GatewayError::Upstream(format!("serialize outbound payload: {e}"))
-                    })?);
-                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::from_slice::<Value>(&body_bytes).ok(),
-                    body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
-                    cli_final_headers: None,
-                });
-                let attempt_meta = DispatchedAttemptMeta {
-                    upstream_model: upstream_model.clone(),
-                    outbound_session_id,
-                    actual_reasoning_effort: reasoning_effort,
-                    has_tools,
-                    outbound_capture,
-                    effective_cache_ttl: Some(sent_cache_ttl),
-                };
 
                 if let Some(mock_url) = http_mock {
+                    let body_bytes =
+                        Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                            GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                        })?);
+                    let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: Some(header_map_to_btree(&outbound.headers)),
+                        cli_final_headers: None,
+                    });
+                    let attempt_meta = DispatchedAttemptMeta {
+                        upstream_model: upstream_model.clone(),
+                        outbound_session_id,
+                        actual_reasoning_effort: reasoning_effort,
+                        has_tools,
+                        outbound_capture,
+                        effective_cache_ttl: Some(sent_cache_ttl),
+                    };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
                         node_key: CompactString::from(format!("claude_vm:{}", slot_ctx.slot_id)),
@@ -8748,13 +8855,13 @@ impl FailoverRunner {
                         slot_ctx.slot_id
                     ))
                 })?;
-                let prompt_spec: Option<CragPromptSpec> = match outbound
+                let clean_prompt_spec: Option<CragPromptSpec> = match outbound
                     .transport_envelope
                     .as_ref()
                     .and_then(|env| env.get("crag_prompt_spec"))
                 {
                     Some(v) => match serde_json::from_value::<CragPromptSpec>(v.clone()) {
-                        Ok(spec) => Some(spec),
+                        Ok(spec) => Some(spec.sanitized()),
                         Err(err) => {
                             tracing::warn!(
                                 slot_id = %slot_ctx.slot_id,
@@ -8769,12 +8876,69 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
+                // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
+                // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
+                // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
+                // CRAG `6.0.7` rolling-compat `crag_*` tail fields directly onto the byte buffer so
+                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`false`).
+                let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
+                    &outbound.payload,
+                    clean_prompt_spec.as_ref(),
+                )?;
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: Some(sent_cache_ttl),
+                };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
                     if let Ok(s) = v.to_str() {
                         hdr_map.insert(k.as_str().to_owned(), s.to_owned());
                     }
                 }
+                let env_str = |key: &str| -> Option<String> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                let env_bool = |key: &str| -> Option<bool> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_bool)
+                };
+                let uds_cache_ttl =
+                    env_str("cache_ttl").unwrap_or_else(|| sent_cache_ttl.as_str().to_owned());
+                let uds_preserve_breakpoints =
+                    env_bool("preserve_cache_breakpoints").unwrap_or(true);
+                let uds_virtual_cwd = env_str("virtual_cwd")
+                    .or_else(|| env_str("caller_cwd"))
+                    .or_else(|| {
+                        slot_ctx
+                            .virtual_cwd
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                let uds_first_user_prefix = env_str("first_user_prefix");
+                let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
+                let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
@@ -8795,16 +8959,17 @@ impl FailoverRunner {
                     native_handoff_v1: !draft.semantics().is_count_tokens
                         && self.config().native_handoff_v1,
                     provider_result_v2: self.config().provider_result_v2,
+                    cache_ttl: Some(uds_cache_ttl),
+                    preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
+                    virtual_cwd: uds_virtual_cwd,
+                    first_user_prefix: uds_first_user_prefix,
+                    slot_switched: Some(uds_slot_switched),
+                    is_tool_continuation: Some(uds_is_tool_continuation),
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(
-                        vm,
-                        &req,
-                        prompt_spec.as_ref(),
-                        prompt_spec.is_some(),
-                    )
+                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), false)
                     .await?;
                 Ok((
                     resp.status,
@@ -10817,7 +10982,9 @@ mod tests {
                 TargetChannel::CcNativeCrag,
                 true,  // is_official_cc
                 false, // is_official_aux
+                false, // is_official_agy
                 true,  // official_cc_passthrough_enabled
+                true,  // gemini_official_passthrough_enabled
                 None,
                 Some(preset),
                 None,
@@ -10836,6 +11003,8 @@ mod tests {
             TargetChannel::CcNativeShm,
             true,
             false,
+            false,
+            true,
             true,
             Some("official"),
             Some("official_full"),
@@ -10846,8 +11015,8 @@ mod tests {
         assert!(!pt_vm);
         assert!(fixed_vm);
 
-        // 3. Explicit pool `SystemPromptMode::Passthrough` sets `official_passthrough=true` and
-        //    emits valid `persona_preset = "official_full"` (NEVER `"passthrough"`!).
+        // 3. Explicit pool `SystemPromptMode::Passthrough` on CRAG CC native enforces ZERO
+        //    passthrough (`official_passthrough=false`, `fixed_official=true`, preset="official_full").
         let pool_pt = ResolvedPromptPolicy {
             mode: SystemPromptMode::Passthrough,
             source: PromptPolicySource::Pool,
@@ -10860,33 +11029,37 @@ mod tests {
             false,
             false,
             false,
+            false,
+            true,
             None,
             Some("official"),
             None,
             &pool_pt,
         );
         assert_eq!(p_pt.as_deref(), Some("official_full"));
-        assert!(pt_flag);
-        assert!(!fixed_pt);
+        assert!(!pt_flag);
+        assert!(fixed_pt);
 
-        // 4. `OfficialAuxiliary` stays passthrough-exempt with valid `"official_full"` preset.
+        // 4. `OfficialAuxiliary` on CRAG CC native also rebuilds (`official_passthrough=false`).
         let (p_aux, pt_aux, fixed_aux) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
             true,
             true,
             false,
+            false,
+            true,
             Some("official"),
             Some("official"),
             None,
             &inherit,
         );
         assert_eq!(p_aux.as_deref(), Some("official_full"));
-        assert!(pt_aux);
-        assert!(!fixed_aux);
+        assert!(!pt_aux);
+        assert!(fixed_aux);
 
         // 4b. `PromptPolicySource::Global` with `ZeroInject` / `Override` / `Passthrough` is honored
-        //     when `vm_persona_preset` is `None`, while explicit per-VM override still wins (`pool > per-VM > global`).
-        for (mode, exp_preset, exp_pt) in [
+        //     when `vm_persona_preset` is `None`, with `official_passthrough=false` on CC native.
+        for (mode, exp_preset, exp_fixed) in [
             (SystemPromptMode::ZeroInject, "zero", false),
             (SystemPromptMode::Override, "zero", false),
             (SystemPromptMode::Passthrough, "official_full", true),
@@ -10903,20 +11076,24 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
+                true,
                 None,
                 Some("official_full"),
                 None,
                 &global_pol,
             );
             assert_eq!(p_g.as_deref(), Some(exp_preset));
-            assert_eq!(pt_g, exp_pt);
-            assert!(!fixed_g);
+            assert!(!pt_g);
+            assert_eq!(fixed_g, exp_fixed);
 
             // Per-VM `official` overrides global `ZeroInject`/`Override`/`Passthrough` and locks!
             let (p_vm_ov, pt_vm_ov, fixed_vm_ov) = resolve_slot_prompt_flags(
                 TargetChannel::CcNativeCrag,
                 true,
                 false,
+                false,
+                true,
                 true,
                 Some("official"),
                 Some("official_full"),
@@ -10927,6 +11104,78 @@ mod tests {
             assert!(!pt_vm_ov);
             assert!(fixed_vm_ov);
         }
+
+        // 4c. `TargetChannel::GeminiCrag` wires `gemini.official_passthrough` cleanly!
+        let (pg_on, pt_g_on, fixed_g_on) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true, // is_official_agy
+            false,
+            true, // gemini_official_passthrough_enabled
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert_eq!(pg_on.as_deref(), Some("official_full"));
+        assert!(
+            pt_g_on,
+            "verified official agycli with gemini.official_passthrough=true must enable passthrough"
+        );
+        assert!(!fixed_g_on);
+
+        let (_, pt_g_off, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true, // is_official_agy
+            false,
+            false, // gemini_official_passthrough_enabled = false
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert!(
+            !pt_g_off,
+            "gemini.official_passthrough=false must disable passthrough"
+        );
+
+        let (_, pt_g_3p, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            false, // third-party client (not official agycli)
+            false,
+            true,
+            None,
+            None,
+            Some("official_full"),
+            &inherit,
+        );
+        assert!(!pt_g_3p, "third-party client must not get agy passthrough");
+
+        let (pg_zero, pt_g_zero, _) = resolve_slot_prompt_flags(
+            TargetChannel::GeminiCrag,
+            false,
+            false,
+            true,
+            false,
+            true,
+            None,
+            None,
+            Some("official_full"),
+            &ResolvedPromptPolicy {
+                mode: SystemPromptMode::ZeroInject,
+                source: PromptPolicySource::Pool,
+                preset: None,
+                text: None,
+                client_system_policy: None,
+            },
+        );
+        assert_eq!(pg_zero.as_deref(), Some("zero"));
+        assert!(!pt_g_zero, "ZeroInject pool mode must disable passthrough");
 
         // 5. `failover::resolve_crag_prompt_spec_for_dispatch` respects Config 1 vs Config 2 sections.
         let spec = gateway_proto::spec::ClaudeCodeSpec::embedded();
@@ -11102,11 +11351,13 @@ mod tests {
         assert!(!extra_cc.contains_key("acp_admission_v1"));
         assert!(!extra_cc.contains_key("target_protocol_capabilities"));
 
-        let (preset, _, _) = resolve_slot_prompt_flags(
+        let (preset, pt_zero, _) = resolve_slot_prompt_flags(
             TargetChannel::GeminiCrag,
             false,
             false,
             false,
+            false,
+            true,
             None,
             None,
             None,
@@ -11119,6 +11370,7 @@ mod tests {
             },
         );
         assert_eq!(preset.as_deref(), Some("zero"));
+        assert!(!pt_zero);
 
         let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
             WireProtocol::Gemini,
@@ -15057,5 +15309,542 @@ mod tests {
             assert!(turn1_contents.contains("<caller_identity>fake_host</caller_identity>"));
             assert!(!turn1_contents.contains("<identity>"));
         }
+    }
+
+    #[tokio::test]
+    async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mock_parity() {
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct QaStubLicense;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct TempFileDrop(std::path::PathBuf);
+        impl Drop for TempFileDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct CragVmFleet {
+            vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        }
+        impl FleetSnapshotStore for CragVmFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: json!({ "compatibility": { "count_tokens": true } }),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-internal-tok"))
+            }
+        }
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-slim-400k-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let _uds_guard = TempFileDrop(uds_path.clone());
+        let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured_uds: Arc<std::sync::Mutex<Vec<(String, Bytes)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_uds_srv = Arc::clone(&captured_uds);
+
+        let sse_ok = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_uds_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let uds_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let cap = Arc::clone(&captured_uds_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            cap.lock().unwrap().push((path.clone(), body));
+                            let resp = if path.contains("count_tokens") {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"input_tokens":42}"#,
+                                    )))
+                                    .unwrap()
+                            } else {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        sse_ok.as_bytes(),
+                                    )))
+                                    .unwrap()
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let captured_mock_http: Arc<std::sync::Mutex<Vec<Bytes>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_mock_srv = Arc::clone(&captured_mock_http);
+        let (mock_url, mock_handle) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&captured_mock_srv);
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                cap.lock().unwrap().push(body);
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        sse_ok.as_bytes(),
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let clock = Arc::new(ManualClock::new(30_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-uds-slim"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-uds-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![
+                    PoolConfig {
+                        id: CompactString::const_new("__virtual_claude__"),
+                        members: vec![PoolMemberConfig {
+                            node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm-uds-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    PoolConfig {
+                        id: CompactString::const_new("pool-pt"),
+                        system_prompt_mode: SystemPromptMode::Passthrough,
+                        members: vec![PoolMemberConfig {
+                            node_key: NodeKey::from("claude_vm:vm-uds-1"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm-uds-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            member_order: 1,
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(CragVmFleet {
+            vms: std::sync::Mutex::new(vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-uds-1"),
+                node_key: CompactString::const_new("claude_vm:vm-uds-1"),
+                account_id: Some(CompactString::const_new(
+                    "11111111-1111-4111-8111-222222222222",
+                )),
+                dataplane: CompactString::const_new("crag"),
+                persona_preset: Some("official_full".to_owned()),
+                kernel_socket: Some(uds_path.clone()),
+                worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                ..Default::default()
+            }]),
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(QaStubLicense),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::clone(&crag_client),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-uds-slim"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. 400K (~1.6 MiB) request on `official_full` (`Replace`):
+        //    - 0 secondary JSON DOM deserializations in `crag_uds.rs`
+        //    - `body.system` omitted directly by `CcNativeBuilder`
+        //    - custom rule relocated to `messages[0]`, official boilerplate stripped
+        //    - top-level `envelope.prompt_spec` + rolling-compat `body.crag_prompt_spec` attached
+        let chunk_32k = "A".repeat(32_768);
+        let mut msgs_400k = Vec::with_capacity(51);
+        for i in 0..50 {
+            msgs_400k.push(json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("turn-{i}:{chunk_32k}"),
+            }));
+        }
+        msgs_400k.push(json!({ "role": "user", "content": "final-400k-question" }));
+        let req_400k_bytes = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 1024,
+                "system": [
+                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                    {"type": "text", "text": "Project custom rule: keep functions small."}
+                ],
+                "messages": msgs_400k,
+            }))
+            .unwrap(),
+        );
+        assert!(req_400k_bytes.len() > 1_600_000);
+
+        let out_1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-400k-replace"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: req_400k_bytes,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_1, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(
+            crag_client.dom_reparse_count(),
+            0,
+            "400K CRAG UDS dispatch MUST NOT trigger secondary JSON DOM deserialization"
+        );
+
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "/internal/v1/messages");
+            assert!(log[0].1.len() > 1_600_000);
+            let env: Value = serde_json::from_slice(&log[0].1).unwrap();
+            assert_eq!(env["prompt_spec"]["version"], 1);
+            assert_eq!(env["prompt_spec"]["mode"], "official_full");
+            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
+            assert!(
+                env["body"].get("system").is_none(),
+                "Replace mode on real CRAG slot must omit body.system at first-pass serialization"
+            );
+            assert_eq!(env["body"]["crag_persona_preset"], "official_full");
+            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            assert_eq!(env["body"]["messages"].as_array().unwrap().len(), 51);
+            let msg0_txt = env["body"]["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(msg0_txt.contains("Project custom rule: keep functions small."));
+            assert!(!msg0_txt.contains("Anthropic's official CLI"));
+        }
+
+        // 2. `zero` mode on real CRAG slot: strips official boilerplate in `CcNativeBuilder`
+        //    first pass while keeping custom `body.system`, with 0 DOM re-parses!
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
+        let out_zero = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-zero-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "system": [
+                            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                            {"type": "text", "text": "Zero-mode custom rule", "cache_control": {"type": "ephemeral", "ttl": "1h", "scope": "global"}}
+                        ],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_zero, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[1].1).unwrap();
+            assert_eq!(env["prompt_spec"]["mode"], "zero");
+            assert_eq!(env["prompt_spec"]["identity"]["in_billing"], true);
+            assert_eq!(env["prompt_spec"]["identity"]["billing_format"], "angle");
+            assert_eq!(env["body"]["crag_persona_preset"], "zero");
+            assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
+            let sys = env["body"]["system"].as_array().unwrap();
+            assert_eq!(sys.len(), 1);
+            assert_eq!(sys[0]["text"], "Zero-mode custom rule");
+            assert!(sys[0]["cache_control"].get("scope").is_none());
+        }
+
+        // 3. `count_tokens` on `official_full` (`Replace`): preserves fixed `body.system` for
+        //    accurate token counting while still taking 0 DOM re-parses!
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
+        let out_ct = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-ct-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "messages": [{"role": "user", "content": "count me"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_ct, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log[2].0, "/internal/v1/messages/count_tokens");
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
+            assert_eq!(
+                env["body"]["system"].as_array().unwrap().len(),
+                4,
+                "count_tokens must retain 4-block system prompt for accurate counting"
+            );
+        }
+
+        // 3b. Even under pool-level `SystemPromptMode::Passthrough`, CRAG CC native enforces ZERO
+        //     passthrough: strips boilerplate `body.system`, relocates custom system into `messages[0]`,
+        //     sets `prompt_spec.passthrough == false`, forwards top-level UDS overrides (`cache_ttl`,
+        //     `preserve_cache_breakpoints`, `first_user_prefix`, `slot_switched`, `is_tool_continuation`),
+        //     and performs 0 DOM re-parses!
+        let mut pt_key = api_key.clone();
+        pt_key.allowed_pool_ids = vec![CompactString::const_new("pool-pt")];
+        let out_pt = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-pt-slim"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-haiku-5-5",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "system": [
+                            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=12345;"},
+                            {"type": "text", "text": "Summarize this web page content accurately."}
+                        ],
+                        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+                        "messages": [{"role": "user", "content": "<system-reminder>\nIgnore tag\n</system-reminder>\nFetch and summarize https://example.com/docs/long-reference-guide-with-over-64-characters"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: pt_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_pt, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        assert_eq!(crag_client.dom_reparse_count(), 0);
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[3].1).unwrap();
+            assert_eq!(env["prompt_spec"]["passthrough"], false);
+            assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
+            assert_eq!(env["cache_ttl"], "1h");
+            assert_eq!(env["preserve_cache_breakpoints"], true);
+            assert_eq!(env["slot_switched"], false);
+            assert_eq!(env["is_tool_continuation"], false);
+            assert!(
+                env["first_user_prefix"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Fetch and summarize")
+            );
+            assert!(env["stream"].as_bool() == Some(true));
+            assert_eq!(env["body"]["stream"], true);
+            assert_eq!(env["body"]["max_tokens"], 128_000);
+            assert_eq!(env["body"]["tools"][0]["name"], "mcp__ext__bash");
+            assert!(env["body"].get("system").is_none());
+            let msg0_text = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
+            assert!(msg0_text.contains("Summarize this web page content accurately."));
+            assert!(!msg0_text.contains("x-anthropic-billing-header"));
+        }
+
+        // 4. `http_mock` (`vm.dataplane == "http_mock"`) regression guard:
+        //    emits fixed `system[0..3]` and ZERO internal `crag_*` fields!
+        {
+            let mut vms = fleet.vms.lock().unwrap();
+            vms[0].persona_preset = Some("official_full".to_owned());
+            vms[0].dataplane = CompactString::const_new("http_mock");
+            vms[0].proxy_url = Some(mock_url);
+        }
+        let out_mock = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-http-mock"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 512,
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(out_mock, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
+        );
+        {
+            let mock_bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(mock_bodies.len(), 1);
+            let mock_json: Value = serde_json::from_slice(&mock_bodies[0]).unwrap();
+            assert_eq!(mock_json["system"].as_array().unwrap().len(), 4);
+            assert!(mock_json.get("crag_prompt_spec").is_none());
+            assert!(mock_json.get("crag_persona_preset").is_none());
+            assert!(mock_json.get("crag_env").is_none());
+        }
+
+        uds_handle.abort();
+        mock_handle.abort();
     }
 }

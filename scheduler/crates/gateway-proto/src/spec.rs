@@ -40,6 +40,7 @@ pub const FORBIDDEN_INBOUND_FORWARD_HEADERS: &[&str] = &[
     "proxy-connection",
     "upgrade",
     "cookie",
+    "x-claude-code-upload-ahead",
     "x-kin-internal-token",
     "x-internal-token",
 ];

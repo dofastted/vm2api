@@ -84,7 +84,7 @@ CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal:"
 CODE_ASSIST_DAILY = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
 CODE_ASSIST_SANDBOX = "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:"
 ANTIGRAVITY_IDE_VERSION = "4.3.0"
-NATIVE_OAUTH_USER_AGENT = f"vscode/1.X.X (Antigravity/{ANTIGRAVITY_IDE_VERSION})"
+NATIVE_OAUTH_USER_AGENT = "Go-http-client/1.1"
 ANTIGRAVITY_VERSION = "2.34.0"
 ANTIGRAVITY_HUB_CL = "1026637980"
 ANTIGRAVITY_API_CLIENT = "gl-node/22.21.1"
@@ -293,6 +293,7 @@ def get_json(proxy_url, url, header=None, body=None, *, timeout=10):
     args = [
         "curl",
         "--disable",
+        "--http1.1",
         "--silent",
         "--show-error",
         "--config",
@@ -501,6 +502,7 @@ def post_form_json(proxy_url, url, form_fields, *, timeout=10):
     args = [
         "curl",
         "--disable",
+        "--http1.1",
         "--silent",
         "--show-error",
         "--config",
@@ -2113,6 +2115,7 @@ def api_key_stream(request):
         args = [
             "curl",
             "--disable",
+            "--http1.1",
             "--silent",
             "--show-error",
             "--no-buffer",

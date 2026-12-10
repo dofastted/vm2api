@@ -42,6 +42,7 @@ import {
   resolveEgressEngine,
   resolveEgressBin,
   resetEgressEngineFallbackWarnings,
+  rotateEgressLogIfOversized,
   translatePanelPoolConfig,
   translateProxyRowMetadata,
   enrichSharedRoutesForEngine,
@@ -1330,4 +1331,29 @@ test('process mode restarts instead of reusing when binary fingerprint changes u
   })
   assert.equal(warns.length, 1)
   assert.match(warns[0], /unknown KIN_EGRESS_ENGINE/)
+})
+
+test('process mode persists kin-egress logs to egress.log and rotates oversized files', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'egress-log-rot-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const logPath = path.join(dir, 'egress.log')
+  fs.writeFileSync(logPath, 'a'.repeat(128))
+  assert.equal(rotateEgressLogIfOversized(logPath, { maxBytes: 64, maxBackups: 2 }), true)
+  assert.equal(fs.readFileSync(`${logPath}.1`, 'utf8'), 'a'.repeat(128))
+  assert.equal(fs.existsSync(logPath), false)
+
+  fs.writeFileSync(logPath, 'b'.repeat(128))
+  assert.equal(rotateEgressLogIfOversized(logPath, { maxBytes: 64, maxBackups: 2 }), true)
+  assert.equal(fs.readFileSync(`${logPath}.1`, 'utf8'), 'b'.repeat(128))
+  assert.equal(fs.readFileSync(`${logPath}.2`, 'utf8'), 'a'.repeat(128))
+  assert.equal(fs.existsSync(`${logPath}.3`), false)
+
+  if (process.platform === 'linux' && fs.existsSync(egressBin)) {
+    const fx = egressFixture(t, 'px-log-persist')
+    const started = await fx.start()
+    assert.equal(started.ok, true)
+    const runtimeLog = path.join(fx.dir, 'egress.log')
+    await waitForProcess(() => fs.existsSync(runtimeLog) && fs.readFileSync(runtimeLog, 'utf8').includes('ready'))
+    assert.match(fs.readFileSync(runtimeLog, 'utf8'), /ready/)
+  }
 })

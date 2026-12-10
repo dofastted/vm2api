@@ -1,6 +1,7 @@
-use crate::config::unmap_ip;
+use crate::client_host::{AMBIGUOUS_PEEK_TIMEOUT, peek_client_host, validate_forward_host};
+use crate::config::{format_host_port, unmap_ip};
 use crate::dialer::TunnelStream;
-use crate::dns::{build_servfail, truncate_dns_udp, udp_max_payload_size};
+use crate::dns::{DomainRewrite, build_servfail, truncate_dns_udp, udp_max_payload_size};
 use crate::error::ProxyError;
 use crate::explicit::{ExplicitAck, handle_explicit_http_connect, handle_explicit_socks5};
 use crate::oauth_block::{OAUTH_BLOCK_BANNER, is_oauth_block_dest, sniff_oauth_block};
@@ -142,7 +143,7 @@ pub async fn start_data_plane(engine: Arc<ProxyEngine>) -> Result<RunningDataPla
                                         let reply = match e.resolve_dns(&query, Some(peer.ip())).await {
                                             Ok(r) => r,
                                             Err(err) => {
-                                                debug!(peer = %peer, error = %err, "dns udp resolve failed");
+                                                warn!(peer = %peer, error = %err, "kin-egress dns udp resolve failed");
                                                 e.metrics.dns_servfail.fetch_add(1, Ordering::Relaxed);
                                                 match build_servfail(&query) {
                                                     Some(sf) => sf,
@@ -345,12 +346,16 @@ async fn handle_transparent_tcp(engine: Arc<ProxyEngine>, stream: TcpStream, pee
             return;
         }
         Err(e) => {
-            debug!(peer = %peer, error = %e, "failed to query original destination");
+            warn!(peer = %peer, error = %e, "kin-egress failed to query original destination");
             return;
         }
     };
     if let Err(e) = forward_tcp_direct(&engine, stream, peer.ip(), &dest).await {
-        debug!(peer = %peer, dest = %dest, class = e.class(), error = %e, "transparent forward ended");
+        if matches!(e, ProxyError::IdleClose { .. }) {
+            debug!(peer = %peer, dest = %dest, class = e.class(), error = %e, "transparent forward ended");
+        } else {
+            warn!(peer = %peer, dest = %dest, class = e.class(), error = %e, "kin-egress transparent forward failed");
+        }
     }
 }
 
@@ -492,22 +497,93 @@ pub async fn forward_resolved_target(
     };
     let mut half_open_guard = HalfOpenGuard::new(&resolved.exit, admission.acquired_half_open);
 
-    // Per-route (falling back to top-level) `domain_forward` rewrite
-    // (fail-closed on ambiguous multi-domain IP; disabled routes never rewrite even on shared exit).
+    // Per-route (falling back to top-level) `domain_forward` rewrite:
+    // - Unique DNS mapping rewrites directly on the fast path.
+    // - Ambiguous shared IP peeks initial client TLS SNI / HTTP Host (without consuming bytes)
+    //   and forwards the matched observed hostname, falling back cleanly to the literal IP
+    //   instead of failing closed with TCP RST.
     let dial_dest = if resolved.domain_forward {
-        match resolved.exit.domain_table.rewrite(dest, now_ms) {
-            Ok(rewritten) => rewritten,
-            Err(err @ ProxyError::AmbiguousDomain { .. }) => {
-                engine
-                    .metrics
-                    .tcp_ambiguous_domain_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Some(ack) = explicit_ack {
-                    ack.send_err(&mut client, &err).await;
+        match resolved.exit.domain_table.resolve(dest, now_ms) {
+            DomainRewrite::Literal(d) => d,
+            DomainRewrite::Unique(rewritten) => rewritten,
+            DomainRewrite::Ambiguous {
+                dest: lit,
+                port,
+                candidates,
+                ..
+            } => {
+                let (probed, fallback_reason) =
+                    peek_client_host(&mut client, AMBIGUOUS_PEEK_TIMEOUT, explicit_ack.is_none())
+                        .await;
+                match probed {
+                    Some((raw_host, source)) => match validate_forward_host(&raw_host) {
+                        Some(norm_host)
+                            if candidates.iter().any(|c| c.as_str() == norm_host.as_str()) =>
+                        {
+                            let rewritten = format_host_port(&norm_host, port);
+                            engine
+                                .metrics
+                                .tcp_ambiguous_domain_sni_recovered
+                                .fetch_add(1, Ordering::Relaxed);
+                            info!(
+                                exit_id = %resolved.exit.exit_id,
+                                dest = %lit,
+                                dial = %rewritten,
+                                source = source,
+                                "kin-egress domain_forward ambiguous_recovered"
+                            );
+                            rewritten
+                        }
+                        Some(norm_host) => {
+                            engine
+                                .metrics
+                                .tcp_ambiguous_domain_literal_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                exit_id = %resolved.exit.exit_id,
+                                dest = %lit,
+                                host = %norm_host,
+                                source = source,
+                                reason = "host_not_observed",
+                                "kin-egress domain_forward ambiguous_literal_fallback"
+                            );
+                            lit
+                        }
+                        None => {
+                            engine
+                                .metrics
+                                .tcp_ambiguous_domain_literal_fallback
+                                .fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                exit_id = %resolved.exit.exit_id,
+                                dest = %lit,
+                                source = source,
+                                reason = "invalid_host",
+                                "kin-egress domain_forward ambiguous_literal_fallback"
+                            );
+                            lit
+                        }
+                    },
+                    None => {
+                        let reason = if fallback_reason.is_empty() {
+                            "no_sni_or_host"
+                        } else {
+                            fallback_reason
+                        };
+                        engine
+                            .metrics
+                            .tcp_ambiguous_domain_literal_fallback
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            exit_id = %resolved.exit.exit_id,
+                            dest = %lit,
+                            reason = reason,
+                            "kin-egress domain_forward ambiguous_literal_fallback"
+                        );
+                        lit
+                    }
                 }
-                return Err(err);
             }
-            Err(err) => return Err(err),
         }
     } else {
         dest.to_owned()
@@ -542,6 +618,13 @@ pub async fn forward_resolved_target(
         }
         Err(err) => {
             engine.metrics.tcp_failed.fetch_add(1, Ordering::Relaxed);
+            warn!(
+                exit_id = %resolved.exit.exit_id,
+                dest = %dial_dest,
+                class = err.class(),
+                error = %err,
+                "kin-egress upstream dial failed"
+            );
             if let Some(kind) = failure_kind_from_error(&err) {
                 half_open_guard.disarm();
                 engine.record_exit_failure(&resolved.exit, kind, &err.to_string());
@@ -668,7 +751,7 @@ async fn handle_dns_tcp_conn(
             Ok(_permit) => match engine.resolve_dns(&query, Some(peer.ip())).await {
                 Ok(r) => r,
                 Err(e) => {
-                    debug!(peer = %peer, error = %e, "dns tcp resolve failed");
+                    warn!(peer = %peer, error = %e, "kin-egress dns tcp resolve failed");
                     engine.metrics.dns_servfail.fetch_add(1, Ordering::Relaxed);
                     match build_servfail(&query) {
                         Some(sf) => sf,
