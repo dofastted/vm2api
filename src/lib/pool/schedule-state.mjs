@@ -235,8 +235,27 @@ export function applyUnschedulable(vm, reason, detail = null, { now = Date.now()
   return deriveScheduleFields(vm)
 }
 
+/**
+ * A fresh credential imported by an operator ends a quarantine (docs/slot-lifecycle.md §2), whatever the import
+ * path (Claude, Codex) and whether or not the slot still carries an unschedulable reason.
+ */
+function endQuarantineOnImport(vm, now) {
+  if (vm?.lifecycle?.state !== 'quarantined') return false
+  vm.lifecycle = {
+    state: 'active',
+    since: new Date(now).toISOString(),
+    reason: 'reimported',
+    evidence: vm.lifecycle.evidence || [],
+  }
+  return true
+}
+
 export function applyClearUnschedulable(vm, { by, now = Date.now() } = {}) {
   if (!CLEAR_BY.includes(by)) throw new Error(`clearUnschedulable not allowed by: ${by}`)
+  if (by === 'credential_import' && endQuarantineOnImport(vm, now) && !vm.unschedulable) {
+    stamp(vm, now)
+    return deriveScheduleFields(vm)
+  }
   if (!vm.unschedulable) return vm
   if (lifecycleLocked(vm, by)) return vm
   if (by === 'credential_present' && !NO_TICKET_REASONS.has(vm.unschedulable.reason)) return vm

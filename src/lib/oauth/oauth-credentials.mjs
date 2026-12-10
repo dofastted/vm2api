@@ -1260,17 +1260,10 @@ export function mirrorWorkerCredentialsToVm(vmPath, homeDir, opts = {}) {
 export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false } = {}) {
   if (!vm || !hasCredentialPresence(vm.claude)) return vm
   migrateScheduleRecord(vm)
-  if (!vm.unschedulable) return vm
+  // An operator import also ends a quarantine whose unschedulable reason is already gone (schedule-state).
+  if (!vm.unschedulable && !(operatorImport && vm.lifecycle?.state === 'quarantined')) return vm
   applyClearUnschedulable(vm, { by: operatorImport ? 'credential_import' : 'credential_present' })
   if (vm.unschedulable) return vm
-  // A fresh credential imported by an operator ends a quarantine (docs/slot-lifecycle.md §2).
-  if (operatorImport && vm.lifecycle?.state === 'quarantined')
-    vm.lifecycle = {
-      state: 'active',
-      since: new Date().toISOString(),
-      reason: 'reimported',
-      evidence: vm.lifecycle.evidence || [],
-    }
   const status = String(vm.status || '').toLowerCase()
   if (status === 'stopped' || status === 'paused' || status === 'disabled') vm.status = 'running'
   return vm

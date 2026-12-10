@@ -45,18 +45,30 @@ const MAX_EVENTS_PER_SCAN = 50
 const isGeminiId = (id) => /^gemini[-:]/.test(String(id || ''))
 
 export function itemKey(it) {
+  // A1 is counted per slot id: a slot that is being created (proxy bound before vm.json is written)
+  // must not inherit the confirmation of an older orphan binding on the same proxy.
+  if (it.check === 'A1') return ['A1', it.id ?? '', it.vm_id ?? ''].join('|')
   return [it.check, it.id ?? '', it.table || it.kind || it.host || it.scope || ''].join('|')
+}
+
+/** One A1 item per (proxy, missing slot id), so each binding is confirmed and fixed on its own. */
+export function splitA1(items = []) {
+  return items.flatMap((it) =>
+    it.check === 'A1' && !it.vm_id && Array.isArray(it.missing_vm_ids)
+      ? it.missing_vm_ids.map((vmId) => ({ ...it, vm_id: vmId, missing_vm_ids: [vmId] }))
+      : [it],
+  )
 }
 
 /** Ids of slots an item points at, for events and fixes. */
 function slotIdsOf(it) {
-  if (it.check === 'A1') return it.missing_vm_ids || []
+  if (it.check === 'A1') return it.vm_id ? [it.vm_id] : it.missing_vm_ids || []
   return ['B1', 'B3', 'B4', 'C1', 'C2', 'D1', 'D3', 'E1'].includes(it.check) && it.id ? [it.id] : []
 }
 
 /** Whether the item is of a kind the reconciler can fix (switch aside). */
 export function fixableItem(it, { dbRowIds = new Set() } = {}) {
-  if (it.check === 'A1') return Boolean(it.missing_vm_ids?.length)
+  if (it.check === 'A1') return Boolean(it.vm_id || it.missing_vm_ids?.length)
   // Only exits this host runs; a node's egress is its own.
   if (it.check === 'A2') return Boolean(it.id) && it.host === 'local'
   if (it.check === 'A2_full') return Boolean(it.id && it.kind)
@@ -116,6 +128,11 @@ export function createSlotReconciler(deps) {
     listVmIds,
     watchdog = null,
     unbindProxy,
+    /** The account a missing slot belonged to ({ provider, email, account_uuid } or null), from the tables kept after it. */
+    accountOfSlot = async () => null,
+    /** Reserve the exit for that account before the binding goes (§10-8: an exit is never handed out again). */
+    markRetired = null,
+    flushProxies = async () => ({ ok: true }),
     removeVmRows,
     proxyBoundIds = () => [],
     stopEgress = null,
@@ -154,6 +171,9 @@ export function createSlotReconciler(deps) {
     const r = getSettings()?.reconcile
     return { enabled: r?.enabled !== false, autofix: r?.autofix && typeof r.autofix === 'object' ? r.autofix : {} }
   }
+  // getVm takes the slot id only; a (projectRoot, id) registry function would read vms/undefined.json.
+  if (typeof getVm !== 'function' || getVm.length > 1)
+    throw new TypeError('createSlotReconciler: getVm must be (id) => vm')
   const slotGone = (id) => !getVm(id)
 
   /**
@@ -197,9 +217,27 @@ export function createSlotReconciler(deps) {
   /** One fix per class: returns what was done (truthy) or false when the orphan is gone or came back. */
   const fixers = {
     A1: async (it) => {
-      const ids = it.missing_vm_ids.filter(slotGone)
-      for (const vmId of ids) unbindProxy(it.id, vmId)
-      return ids.length ? { unbound_vm_ids: ids } : false
+      const vmId = it.vm_id || it.missing_vm_ids?.[0]
+      if (!vmId || !slotGone(vmId)) return false
+      // The slot left without the retire pipeline: keep its exit for its account, as a retirement would.
+      const account = await accountOfSlot(vmId)
+      let reserved = false
+      if (account?.email || account?.account_uuid) {
+        if (typeof markRetired !== 'function') throw new Error('markRetired not wired')
+        const r = markRetired(it.id, {
+          provider: account.provider || null,
+          email: account.email ? String(account.email).toLowerCase() : null,
+          account_uuid: account.account_uuid || null,
+          slot_id: vmId,
+          at: new Date(now()).toISOString(),
+        })
+        if (r && r.ok === false) throw new Error(r.error || 'mark retired failed')
+        reserved = true
+      }
+      unbindProxy(it.id, vmId)
+      const flushed = await flushProxies()
+      if (flushed && flushed.ok === false) throw new Error(flushed.error || 'proxy pool not persisted')
+      return { unbound_vm_id: vmId, reserved }
     },
     A2: async (it) => {
       const bound = proxyBoundIds(it.id)
@@ -229,7 +267,8 @@ export function createSlotReconciler(deps) {
     D3: async (it) => {
       if (!slotGone(it.id)) return false
       if (it.kind === 'test_schedule') clearTestSchedule(it.id)
-      else clearActiveVm(it.kind.slice('active_vm:'.length), it.id)
+      // clearActiveVm checks the pointer still names this slot and returns false when it moved on.
+      else return clearActiveVm(it.kind.slice('active_vm:'.length), it.id) !== false
       return true
     },
     H1: async () => pruneArchives(),
@@ -253,6 +292,11 @@ export function createSlotReconciler(deps) {
     for (const it of report.items) {
       it.fixable = fixableItem(it, { dbRowIds }) && (wired[it.check]?.() ?? true)
       if (!it.fixable || autofix[it.check] !== true || !it.confirmed || paused()) continue
+      // A blue/green handover mid-scan: the new leader owns the fixes from here.
+      if (!isLeader()) {
+        it.fix_deferred = 'not_leader'
+        continue
+      }
       // D1 counts slots, not rows: one delete takes every row of the slot.
       const used =
         it.check === 'D1' ? ctx.removedRows.size : done[it.check] + (it.check === 'A2_full' ? residue.length : 0)
@@ -330,6 +374,7 @@ export function createSlotReconciler(deps) {
     if (!report) return null
     // A standby (or a process after handover) only refreshes the read-only report.
     if (!isLeader()) return report
+    report.items = splitA1(report.items || [])
     addInProcessChecks(report)
     const prev = readState()
     const { state, fresh } = trackSightings(report, prev, startedAt)
@@ -350,6 +395,8 @@ export function createSlotReconciler(deps) {
       fixed,
       new_orphans: fresh.length,
     }
+    // After a handover the new leader keeps the counts: a scan that lost leadership writes nothing.
+    if (!isLeader()) return report
     writeState(state)
     runner.save(report)
     lastTick = { at: report.reconcile.at, fixed, new_orphans: fresh.length }

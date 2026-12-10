@@ -950,7 +950,9 @@ export function clearUnschedulable(projectRoot, id, { by, only = null, lifecycle
   const summary = writeSchedule(projectRoot, id, (vm) => {
     const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
     if (!vm.unschedulable) {
-      if (by === 'credential_import' && vm.auto_stop) {
+      if (by === 'credential_import' && (vm.auto_stop || vm.lifecycle?.state === 'quarantined')) {
+        applyClearUnschedulable(vm, { by })
+        if (!vm.auto_stop) return
         delete vm.auto_stop
         if (prevAutoStop?.state === 'pending') {
           cancelledStop = prevAutoStop

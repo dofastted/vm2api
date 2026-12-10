@@ -76,6 +76,7 @@ import {
 } from '../vm/slot-archive.mjs'
 import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
 import { classifySlot, createSlotJudge, probeOutcome } from '../vm/slot-judge.mjs'
+import { getSlotIdentityPgAsync } from '../db/repos/slot-identities-repo.mjs'
 import { backfillRetiredFor } from '../vm/retired-for-backfill.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
@@ -1602,10 +1603,13 @@ export function createPanelHandler(ctx) {
       stateFile: path.join(dataDir, 'slot-inventory', 'reconcile-state.json'),
       isLeader: () => (typeof ctx.isLeader === 'function' ? ctx.isLeader() !== false : true),
       getSettings: () => new SettingsRepo().get('slot_lifecycle', {}) || {},
-      getVm,
+      getVm: (id) => getVm(project, id),
       listVmIds: () => listVms(project).map((v) => v.id),
       watchdog: ctx.kernelWatchdog || null,
       unbindProxy: (proxyId, vmId) => proxyPool.unbind(proxyId, vmId),
+      accountOfSlot: (vmId) => accountOfMissingSlot(vmId),
+      markRetired: (proxyId, entry) => proxyPool.markRetired(proxyId, entry),
+      flushProxies: async () => (await proxyPool.flushConfirmed?.()) ?? { ok: true },
       removeVmRows: (id) => removeVmFromDbConfirmed(id),
       paused: () => getSlotJudge().breakerTripped(),
       proxyBoundIds: (id) => proxyPool.getById(id)?.bound_vm_ids ?? null,
@@ -1647,10 +1651,29 @@ export function createPanelHandler(ctx) {
         return r.removed.length ? { removed: r.removed.length } : false
       },
       clearTestSchedule: (id) => vmTestSchedule?.remove?.(id),
-      clearActiveVm: () => clearPanelActiveVm(project),
+      clearActiveVm: (where, id) => {
+        const current = where === 'file' ? getActiveVmId(project) : new SettingsRepo().get('active_vm', null)
+        if (current !== id) return false
+        clearPanelActiveVm(project)
+        return true
+      },
       syncScheduler: async (reason) => resolveSchedulerRuntime()?.syncConfigNow?.(reason),
       recordEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
     })
+  }
+  /** The account a slot without a file belonged to: slot_identities and accounts outlive the slot. */
+  async function accountOfMissingSlot(vmId) {
+    const pg = getPgPool()
+    if (!pg) return null
+    try {
+      const ident = await getSlotIdentityPgAsync(pg, vmId)
+      const acc = await pg.query('SELECT email FROM accounts WHERE vm_id = $1 OR id = $1 LIMIT 1', [vmId])
+      const email = ident?.email || acc?.rows?.[0]?.email || null
+      if (!email) return null
+      return { provider: ident?.provider || null, email, account_uuid: null }
+    } catch {
+      return null
+    }
   }
   function clearPanelActiveVm(project) {
     clearActiveVm(project)

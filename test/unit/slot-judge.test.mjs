@@ -386,3 +386,45 @@ test('a death the refresh itself returned is confirmed without another refresh',
   assert.equal(h.vm('a').lifecycle.recheck.result, 'dead')
   assert.equal(h.vm('a').lifecycle.recheck.death_level, 'token')
 })
+
+test('a credential import ends a quarantine on every path: Codex, and Claude with no unschedulable reason left', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-judge-import-'))
+  fs.mkdirSync(path.join(project, 'vms'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { clearUnschedulable, getVm } = await import('../../src/lib/vm/vm-registry.mjs')
+  const { restoreScheduleAfterLiveCredential } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const quarantined = { state: 'quarantined', since: new Date(T0).toISOString(), reason: 'oauth_revoked' }
+  const codex = {
+    id: 'cx-1',
+    platform: 'openai',
+    unschedulable: { reason: 'oauth_revoked', at: new Date(T0).toISOString() },
+    lifecycle: quarantined,
+  }
+  const codexBare = { id: 'cx-2', platform: 'openai', lifecycle: quarantined }
+  for (const v of [codex, codexBare]) fs.writeFileSync(path.join(project, 'vms', `${v.id}.json`), JSON.stringify(v))
+  // The Codex import path (panel-routes) clears with by: credential_import.
+  clearUnschedulable(project, 'cx-1', { by: 'credential_import' })
+  clearUnschedulable(project, 'cx-2', { by: 'credential_import' })
+  for (const id of ['cx-1', 'cx-2']) {
+    const vm = getVm(project, id, { mergeRuntime: false })
+    assert.equal(vm.lifecycle.state, 'active', id)
+    assert.equal(vm.lifecycle.reason, 'reimported', id)
+    assert.equal(vm.unschedulable, undefined, id)
+  }
+  // A background clear (no import) keeps it.
+  const kept = { ...structuredClone(codex), id: 'cx-3' }
+  fs.writeFileSync(path.join(project, 'vms', 'cx-3.json'), JSON.stringify(kept))
+  clearUnschedulable(project, 'cx-3', { by: 'operator' })
+  assert.equal(getVm(project, 'cx-3', { mergeRuntime: false }).lifecycle.state, 'quarantined')
+  // Claude: quarantined, the unschedulable reason already gone, then an operator import.
+  const claudeVm = {
+    id: 'cf-1',
+    claude: { access_token: 'a', refresh_token: 'r', expires_at: T0 + 3600_000 },
+    lifecycle: structuredClone(quarantined),
+  }
+  restoreScheduleAfterLiveCredential(claudeVm, { operatorImport: true })
+  assert.equal(claudeVm.lifecycle.state, 'active')
+  const bg = { ...structuredClone(claudeVm), lifecycle: structuredClone(quarantined) }
+  restoreScheduleAfterLiveCredential(bg)
+  assert.equal(bg.lifecycle.state, 'quarantined', 'a background refresh does not end it')
+})

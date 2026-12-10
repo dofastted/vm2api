@@ -418,3 +418,184 @@ test('a class whose fixer is not wired in is reported as not fixable', async (t)
   await h.reconciler.runNow()
   assert.equal(h.last().items[0].fixable, false)
 })
+
+test('getVm must take the slot id only: a (projectRoot, id) registry function is refused', () => {
+  assert.throws(
+    () => createSlotReconciler({ runner: {}, stateFile: '/dev/null', getVm: (root, id) => ({ root, id }) }),
+    /getVm must be/,
+  )
+})
+
+test('A1 with the real registry: an old orphan binding is fixed, a slot being created on the same proxy is not', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'reconcile-a1-'))
+  fs.mkdirSync(path.join(project, 'vms'))
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+  const { getVm } = await import('../../src/lib/vm/vm-registry.mjs')
+  const writeVm = (id) => fs.writeFileSync(path.join(project, 'vms', `${id}.json`), JSON.stringify({ id }))
+  writeVm('cf-live')
+  let missing = ['cf-old', 'cf-live'] // cf-live: a stale listing, its file is there
+  const h = harness({
+    items: () => [{ check: 'A1', id: 'px-1', missing_vm_ids: [...missing] }],
+    autofix: { A1: true },
+    extra: { getVm: (id) => getVm(project, id), listVmIds: () => [] },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  // A provisioning integration binds px-1 to cf-new before it writes the slot file.
+  missing = ['cf-old', 'cf-live', 'cf-new']
+  await h.reconciler.runNow()
+  assert.deepEqual(h.calls.unbind, [['px-1', 'cf-old']], 'only the confirmed, really missing binding')
+  const items = h.last().items.filter((i) => i.check === 'A1')
+  assert.deepEqual(
+    items.map((i) => [i.vm_id, i.confirmed]),
+    [
+      ['cf-old', true],
+      ['cf-live', true],
+      ['cf-new', false],
+    ],
+  )
+  writeVm('cf-new')
+  missing = ['cf-live', 'cf-new'] // cf-old is unbound now
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.deepEqual(h.calls.unbind, [['px-1', 'cf-old']], 'cf-new has its file by the time it is confirmed')
+})
+
+test('A1 reserves the exit for the account of the missing slot before unbinding it', async (t) => {
+  const order = []
+  const h = harness({
+    items: () => [{ check: 'A1', id: 'px-1', missing_vm_ids: ['cf-old', 'cf-never'] }],
+    autofix: { A1: true },
+    extra: {
+      accountOfSlot: async (id) => (id === 'cf-old' ? { provider: 'anthropic', email: 'Old@X.io' } : null),
+      markRetired: (p, e) => {
+        order.push(['retired', p, e.slot_id, e.email])
+        return { ok: true }
+      },
+      unbindProxy: (p, v) => order.push(['unbind', p, v]),
+      flushProxies: async () => {
+        order.push(['flush'])
+        return { ok: true }
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.deepEqual(order, [
+    ['retired', 'px-1', 'cf-old', 'old@x.io'],
+    ['unbind', 'px-1', 'cf-old'],
+    ['flush'],
+    ['unbind', 'px-1', 'cf-never'], // never logged in: nothing to reserve
+    ['flush'],
+  ])
+  assert.deepEqual(
+    h.last().items.map((i) => i.fixed),
+    [
+      { unbound_vm_id: 'cf-old', reserved: true },
+      { unbound_vm_id: 'cf-never', reserved: false },
+    ],
+  )
+})
+
+test('A1 fixed against the real proxy pool: the exit is never allocated again', async (t) => {
+  const { getTestPgUrl, openTestDatabase } = await import('../lib/pg-test-db.mjs')
+  if (!getTestPgUrl()) return t.skip('VM2API_TEST_PG_URL not set')
+  const { ProxyPool } = await import('../../src/lib/vm/proxy-pool.mjs')
+  const testDb = await openTestDatabase({ prefix: 'reconcile_a1', global: true })
+  const pool = new ProxyPool({ db: testDb.db, pgPool: testDb.pgPool })
+  pool.stopScheduler()
+  t.after(async () => {
+    pool.stopScheduler()
+    await testDb.close()
+  })
+  const [a, b] = pool.importLines('10.9.1.1:1080\n10.9.1.2:1080').items.map((p) => p.id)
+  assert.equal(pool.bind(a, 'cf-old').ok, true)
+  const h = harness({
+    items: () => [{ check: 'A1', id: a, missing_vm_ids: ['cf-old'] }],
+    autofix: { A1: true },
+    extra: {
+      accountOfSlot: async () => ({ provider: 'anthropic', email: 'old@x.io' }),
+      markRetired: (p, e) => pool.markRetired(p, e),
+      unbindProxy: (p, v) => pool.unbind(p, v),
+      flushProxies: () => pool.flushConfirmed(),
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.deepEqual(pool.getById(a).bound_vm_ids || [], [])
+  assert.equal(pool.getById(a).retired_for?.[0]?.email, 'old@x.io')
+  assert.equal(pool.allocateForVm('cf-new')?.id, b)
+  for (let i = 0; i < 10; i++) assert.notEqual(pool.allocateForVm(`cf-more-${i}`)?.id, a)
+})
+
+test('D3 leaves the active pointer alone once it names another slot', async (t) => {
+  let active = 'cf-gone'
+  const cleared = []
+  const h = harness({
+    items: () => [{ check: 'D3', id: 'cf-gone', kind: 'active_vm:file' }],
+    autofix: { D3: true },
+    extra: {
+      clearTestSchedule: () => {},
+      clearActiveVm: (where, id) => {
+        if (active !== id) return false
+        cleared.push(id)
+        active = null
+        return true
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  active = 'cf-other' // switched between the scan and the fix
+  await h.reconciler.runNow()
+  assert.deepEqual(cleared, [])
+  assert.equal(h.last().items[0].fixed, false)
+})
+
+test('a scan that loses leadership midway fixes nothing more and leaves the counts to the new leader', async (t) => {
+  let leader = true
+  let clock = 0
+  const h = harness({
+    items: () => [
+      { check: 'C2', id: 'cf-a' },
+      { check: 'C2', id: 'cf-b' },
+    ],
+    autofix: { C2: true },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  const reconciler = createSlotReconciler({
+    ...{
+      runner: h.reconciler.runner,
+      stateFile: path.join(os.tmpdir(), `reconcile-handover-${process.pid}.json`),
+    },
+    isLeader: () => leader,
+    getVm: () => null,
+    listVmIds: () => [],
+    watchdog: {
+      trackedIds: () => [],
+      forget: (id) => {
+        h.calls.forget.push(id)
+        leader = false // handover right after the first fix
+      },
+    },
+    getSettings: () => ({ reconcile: { autofix: { C2: true } } }),
+    now: () => clock,
+    log: { info() {}, warn() {} },
+  })
+  t.after(() => fs.rmSync(path.join(os.tmpdir(), `reconcile-handover-${process.pid}.json`), { force: true }))
+  const stateFile = path.join(os.tmpdir(), `reconcile-handover-${process.pid}.json`)
+  await reconciler.runNow()
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).scan, 1)
+  clock += CONFIRM_SPAN_MS
+  await reconciler.runNow()
+  assert.deepEqual(h.calls.forget, ['cf-a'], 'no fix after leadership went')
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8')).scan, 1, 'the scan that lost leadership wrote nothing')
+})
