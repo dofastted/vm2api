@@ -1,5 +1,18 @@
 # Changelog
 
+
+## 2.0.143 — 2026-12-10 · 修复后端 `ws` / `ip-address` 与 Web `zod` / `vite` / `seroval` / `decode-uri-component` 的已知安全公告（#3478）
+
+- **依赖安全补丁**（#3478，外部作者 DNAlec；作者原头合入，我未改动）：
+  - 改前：`npm audit` 在后端锁上报 `ws`（high，8.0.0–8.22.2）与 `ip-address`（moderate，<=10.7.3）；`pnpm audit` 在 Web 锁上共 27 条，其中 `vite` / `zod` / `seroval` / `decode-uri-component` 各有 high。
+  - 改后：后端只升 2 个包（`ws` 8.22.0 -> 8.23.1、`ip-address` 10.5.0 -> 10.7.7），`npm audit` 为 none；Web 升 `zod`（^4.6.6，锁 4.6.7）、`vite`（~8.2.4，锁 8.2.6，随之 `rolldown` 1.2.5 -> 1.2.19）并用 `pnpm.overrides` 钉 `seroval` 1.6.11 与 `decode-uri-component` 0.5.1，这四个包的公告消失（Web 公告 27 -> 14）。
+  - **没有解决的**：剩下的 14 条 Web 公告（`cross-spawn` critical/high、`brace-expansion`、`minimatch`、`@vitest/mocker`、`katex`）都是开发期工具链（`eslint` 等）的传递依赖，不在这个 PR 范围；需要另开 PR。
+  - 锁文件逐项核对：后端锁只有两个包的 `version` / `resolved` / `integrity`；Web 锁新增的都是上面的包，`resolution` 都带 `integrity`，没有非注册表来源。
+- **验证**：
+  - 验证树为 `origin/dev`（`b95229ed31788342b0cf1a7ea9556067357ba84f`）合入 #3478：后端 `npm run test:ci` 295/295；用到 `ws` / `ip-address` 的测试文件与换回 dev 旧依赖的基线逐个一致（`responses-ws` 33/37、`slot-shell-kvm` 0/2 在基线上本来就这样）；Web `tsc -b`、`vite build` 通过，`vitest run`（9 个文件）143/143。
+  - GitHub 上该 PR 头的 `web` 作业（pnpm 10、`--frozen-lockfile`、`test:ci`、`typecheck`、`build`）在 12-08 通过（当时的 dev），本地结果是对现在 dev 的补充。
+  - 未验证：在现在的 dev 上用项目指定的 pnpm 10 做 `--frozen-lockfile`（本机 pnpm 12.26 连 dev 基线也报 overrides 不一致，我用 `--no-frozen-lockfile --ignore-scripts` 装出了与锁一致的版本）；真实终端 / 桌面 WebSocket 会话在新 `ws` 下的端到端使用；Node 22 容器复跑；`ph24`。
+
 ## 2.0.142 — 2026-12-10 · 修复裸 `ephemeral` 缓存 5m 降级与 Bun 遥测 `node_version` 漂移、钉选 CRAG 6.0.13 及修复 Gemini 维护包授权模块路径（#3793、#3796、#3797）
 
 - **修复裸 `{"type":"ephemeral"}` 触发 `5m` 缓存降级、对齐 Bun 遥测 `node_version` 并钉选 CRAG 6.0.13**（#3797，配套闭源内核 `dofastted/crag#84` / `payload-2026.12.10-crag-6.0.13`）：
