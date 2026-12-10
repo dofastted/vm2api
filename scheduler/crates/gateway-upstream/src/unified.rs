@@ -5616,6 +5616,11 @@ impl FailoverRunner {
             .clone()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
+        let pinned_node_key = if panel_diagnostics {
+            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
+        } else {
+            None
+        };
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {
@@ -5623,11 +5628,21 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let effective_node_cap = account_cap.min(max_switches.saturating_add(1));
-        let max_attempts = eff_cfg.max_total_attempts.max(1);
+        let effective_node_cap = if pinned_node_key.is_some() {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
+        };
+        let max_attempts = if pinned_node_key.is_some() {
+            1
+        } else {
+            eff_cfg.max_total_attempts.max(1)
+        };
         let deadline = started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         let can_switch_next = |distinct_count: usize| -> bool {
-            distinct_count < effective_node_cap && Instant::now() < deadline
+            pinned_node_key.is_none()
+                && distinct_count < effective_node_cap
+                && Instant::now() < deadline
         };
         let has_previous_response_id = inbound_body_json
             .get("previous_response_id")
@@ -5680,11 +5695,6 @@ impl FailoverRunner {
         let mut total_hops: usize = 0;
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
-        let pinned_node_key = if panel_diagnostics {
-            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
-        } else {
-            None
-        };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
             if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
@@ -7114,7 +7124,10 @@ impl FailoverRunner {
                     // only trigger session stop-loss when `refusal_gemini_429_block_enabled` is
                     // explicitly enabled and multiple distinct accounts hit the same 429 or no
                     // switch budget remains.
-                    if gemini_ban_eligible_429 && self.pre_dispatch().gemini_429_block_enabled() {
+                    if !panel_diagnostics
+                        && gemini_ban_eligible_429
+                        && self.pre_dispatch().gemini_429_block_enabled()
+                    {
                         gemini_429_nodes_hit.insert(node.node_key.clone());
                         if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
                         {
@@ -8018,7 +8031,8 @@ impl FailoverRunner {
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
                             }
-                            if target_channel == TargetChannel::GeminiCrag
+                            if !panel_diagnostics
+                                && target_channel == TargetChannel::GeminiCrag
                                 && self.pre_dispatch().gemini_429_block_enabled()
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
@@ -8768,7 +8782,8 @@ impl FailoverRunner {
                                     target_channel = TargetChannel::GeminiCrag;
                                     continue;
                                 }
-                                if target_channel == TargetChannel::GeminiCrag
+                                if !panel_diagnostics
+                                    && target_channel == TargetChannel::GeminiCrag
                                     && self.pre_dispatch().gemini_429_block_enabled()
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
