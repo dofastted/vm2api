@@ -1,0 +1,302 @@
+{
+ "schema": 1,
+ "doc": "Which runtime writes each PostgreSQL table. Both write the same database, so the writer set is declared here and scripts/ci/check-data-ownership.mjs compares it with the code (INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE with a literal table name, non-test code only). Dual-write tables (node+rust) are tracked explicitly to converge to a single writer as each business surface moves to Rust.",
+ "tables": {
+  "account_allocations": {
+   "writers": [
+    "node"
+   ]
+  },
+  "account_lifetime_usage_archive": {
+   "writers": [
+    "node"
+   ]
+  },
+  "account_runtime": {
+   "writers": [
+    "node"
+   ]
+  },
+  "accounts": {
+   "writers": [
+    "node"
+   ]
+  },
+  "api_endpoint_keys": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "api_endpoint_models": {
+   "writers": [
+    "node"
+   ]
+  },
+  "api_endpoints": {
+   "writers": [
+    "node"
+   ]
+  },
+  "api_key_pool_bindings": {
+   "writers": [
+    "node"
+   ]
+  },
+  "api_keys": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "auth_cache_invalidation_outbox": {
+   "writers": [
+    "node"
+   ]
+  },
+  "backup_records": {
+   "writers": [
+    "node"
+   ]
+  },
+  "cluster_node_direct_links": {
+   "writers": [
+    "node"
+   ]
+  },
+  "cluster_nodes": {
+   "writers": [
+    "node"
+   ]
+  },
+  "codex_slot_runtime": {
+   "writers": [
+    "node"
+   ]
+  },
+  "crag_shop_orders": {
+   "writers": [
+    "node"
+   ]
+  },
+  "credential_lifecycle_events": {
+   "writers": [
+    "node"
+   ]
+  },
+  "credential_lifecycles": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "evidence_files": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "gemini_environment_owners": {
+   "writers": [
+    "node"
+   ]
+  },
+  "groups": {
+   "writers": [
+    "node"
+   ]
+  },
+  "jev_usage_events": {
+   "writers": [
+    "node"
+   ]
+  },
+  "jev_usage_totals": {
+   "writers": [
+    "node"
+   ]
+  },
+  "notify_deliveries": {
+   "writers": [
+    "node"
+   ]
+  },
+  "notify_incident_state": {
+   "writers": [
+    "node"
+   ]
+  },
+  "panel_sessions": {
+   "writers": [
+    "node"
+   ]
+  },
+  "proxies": {
+   "writers": [
+    "node"
+   ]
+  },
+  "redeem_codes": {
+   "writers": [
+    "node"
+   ]
+  },
+  "refusal_device_blocks": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "refusal_evidence_logs": {
+   "writers": [
+    "node"
+   ]
+  },
+  "refusal_guards": {
+   "writers": [
+    "node"
+   ]
+  },
+  "refusal_session_blocks": {
+   "writers": [
+    "node"
+   ]
+  },
+  "request_attempts": {
+   "writers": [
+    "node"
+   ]
+  },
+  "request_log_debug": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "risk_device_aliases": {
+   "writers": [
+    "node"
+   ]
+  },
+  "scheduler_node_penalties": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "scheduler_outbox": {
+   "writers": [
+    "node"
+   ]
+  },
+  "scheduler_pool_members": {
+   "writers": [
+    "node"
+   ]
+  },
+  "scheduler_pools": {
+   "writers": [
+    "node"
+   ]
+  },
+  "scheduler_sticky_bindings": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "settings": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "slot_identities": {
+   "writers": [
+    "node"
+   ]
+  },
+  "sticky_sessions": {
+   "writers": [
+    "node"
+   ]
+  },
+  "thinking_signature_owners": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_aggregation_watermark": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_daily": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_daily_users": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_hourly": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_hourly_accounts": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_hourly_models": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_dashboard_hourly_users": {
+   "writers": [
+    "node"
+   ]
+  },
+  "usage_logs": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "users": {
+   "writers": [
+    "node"
+   ]
+  },
+  "vm_daily_session_creations": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
+  "vm_daily_session_reservations": {
+   "writers": [
+    "node"
+   ]
+  },
+  "vm_pool_members": {
+   "writers": [
+    "node"
+   ]
+  },
+  "vm_pools": {
+   "writers": [
+    "node"
+   ]
+  },
+  "vms": {
+   "writers": [
+    "node"
+   ]
+  }
+ }
+}
