@@ -44,7 +44,7 @@ use scheduler_proto::{
     UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -103,6 +103,215 @@ impl Default for EngineOptions {
     }
 }
 
+/// Version-neutral augmentation applied to an existing node in `base_snapshot` (e.g. a shared
+/// CRAGGemini account with ready Google AI Plan OAuth credentials).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExistingNodeAugment {
+    pub node_key: NodeKey,
+    /// Models appended to `node.supported_models` ONLY when `node.supported_models` is already
+    /// non-empty (preserving empty `supported_models` wildcard semantics).
+    pub extra_supported_models: Vec<CompactString>,
+    /// When `true`, re-enables a CRAG-side disabled `BackendNodeConfig` (and its members inside
+    /// the overlay's `pool_ids`) while still honoring explicit manual `NodeRuntimeState.schedulable == false`.
+    pub force_enable_if_disabled: bool,
+    /// When `true`, bypasses `NodeMutable.crag_license_ok == false` so an explicitly
+    /// `google_ai_plan`-routed account can serve Google AI Plan without an active CRAG seat.
+    pub bypass_crag_license_gate: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExternalNodeOverlay {
+    nodes: Vec<BackendNodeConfig>,
+    augments: Vec<ExistingNodeAugment>,
+    pool_ids: Vec<CompactString>,
+}
+
+#[derive(Default)]
+struct TopologyOverlayState {
+    base_snapshot: ConfigSnapshot,
+    overlays: BTreeMap<String, ExternalNodeOverlay>,
+}
+
+struct MergedTopology {
+    snapshot: ConfigSnapshot,
+    overlay_reenabled_nodes: HashSet<NodeKey>,
+    overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+    bypass_crag_license_nodes: HashSet<NodeKey>,
+}
+
+impl TopologyOverlayState {
+    fn build_merged(&self) -> MergedTopology {
+        let mut snap = self.base_snapshot.clone();
+        let mut overlay_reenabled_nodes: HashSet<NodeKey> = HashSet::new();
+        let mut overlay_added_models: HashMap<NodeKey, Vec<CompactString>> = HashMap::new();
+        let mut bypass_crag_license_nodes: HashSet<NodeKey> = HashSet::new();
+
+        for overlay in self.overlays.values() {
+            if overlay.nodes.is_empty() && overlay.augments.is_empty() {
+                continue;
+            }
+            if !overlay.nodes.is_empty() {
+                for pool_id in &overlay.pool_ids {
+                    if !snap.pools.iter().any(|p| p.id == *pool_id) {
+                        snap.pools.push(PoolConfig {
+                            id: pool_id.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            for aug in &overlay.augments {
+                let Some(existing) = snap.nodes.iter_mut().find(|n| n.node_key == aug.node_key)
+                else {
+                    continue;
+                };
+                if !existing.supported_models.is_empty() && !aug.extra_supported_models.is_empty() {
+                    let added_entry = overlay_added_models
+                        .entry(existing.node_key.clone())
+                        .or_default();
+                    for model in &aug.extra_supported_models {
+                        if !existing
+                            .supported_models
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(model.as_str()))
+                        {
+                            existing.supported_models.push(model.clone());
+                            if !added_entry
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(model.as_str()))
+                            {
+                                added_entry.push(model.clone());
+                            }
+                        }
+                    }
+                }
+                let node_type = existing.node_type;
+                let node_id = existing.node_id.clone();
+                if aug.force_enable_if_disabled {
+                    if !existing.enabled {
+                        existing.enabled = true;
+                        overlay_reenabled_nodes.insert(aug.node_key.clone());
+                    }
+                    for pool_id in &overlay.pool_ids {
+                        if let Some(pool) = snap.pools.iter_mut().find(|p| p.id == *pool_id) {
+                            if let Some(member) =
+                                pool.members.iter_mut().find(|m| m.node_key == aug.node_key)
+                            {
+                                if !member.enabled {
+                                    member.enabled = true;
+                                    overlay_reenabled_nodes.insert(aug.node_key.clone());
+                                }
+                            } else {
+                                let next_order = (pool.members.len() as i32) + 1;
+                                pool.members.push(PoolMemberConfig {
+                                    node_key: aug.node_key.clone(),
+                                    node_type,
+                                    node_id: node_id.clone(),
+                                    enabled: true,
+                                    member_role: MemberRole::Active,
+                                    weight_tier_override: None,
+                                    sub_weight_override: None,
+                                    member_order: next_order,
+                                });
+                                overlay_reenabled_nodes.insert(aug.node_key.clone());
+                            }
+                        }
+                    }
+                }
+                if aug.bypass_crag_license_gate {
+                    bypass_crag_license_nodes.insert(aug.node_key.clone());
+                }
+            }
+            for node in &overlay.nodes {
+                if snap.nodes.iter().any(|n| n.node_key == node.node_key) {
+                    continue;
+                }
+                let node_key = node.node_key.clone();
+                let node_type = node.node_type;
+                let node_id = node.node_id.clone();
+                let node_enabled = node.enabled;
+                snap.nodes.push(node.clone());
+                for pool_id in &overlay.pool_ids {
+                    if let Some(pool) = snap.pools.iter_mut().find(|p| p.id == *pool_id) {
+                        if !pool.members.iter().any(|m| m.node_key == node_key) {
+                            let next_order = (pool.members.len() as i32) + 1;
+                            pool.members.push(PoolMemberConfig {
+                                node_key: node_key.clone(),
+                                node_type,
+                                node_id: node_id.clone(),
+                                enabled: node_enabled,
+                                member_role: MemberRole::Active,
+                                weight_tier_override: None,
+                                sub_weight_override: None,
+                                member_order: next_order,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        MergedTopology {
+            snapshot: snap,
+            overlay_reenabled_nodes,
+            overlay_added_models,
+            bypass_crag_license_nodes,
+        }
+    }
+}
+
+type SnapshotEvictions = (SmallVec<[NodeKey; 8]>, SmallVec<[(PoolId, NodeKey); 8]>);
+
+fn compute_snapshot_evictions(
+    cur: &IndexedSnapshot,
+    indexed: &IndexedSnapshot,
+) -> SnapshotEvictions {
+    let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
+    for old_node in &cur.raw.nodes {
+        let removed_or_disabled = indexed
+            .get_node(&old_node.node_key)
+            .is_none_or(|n| !n.enabled);
+        if removed_or_disabled && !evict_nodes.contains(&old_node.node_key) {
+            evict_nodes.push(old_node.node_key.clone());
+        }
+    }
+    for new_node in &indexed.raw.nodes {
+        if !new_node.enabled
+            && cur
+                .get_node(&new_node.node_key)
+                .is_none_or(|old| old.enabled)
+            && !evict_nodes.contains(&new_node.node_key)
+        {
+            evict_nodes.push(new_node.node_key.clone());
+        }
+    }
+    let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
+    for old_pool in &cur.raw.pools {
+        let new_pool = indexed.get_pool(&old_pool.id);
+        for old_member in &old_pool.members {
+            let removed_or_disabled = new_pool.is_none_or(|np| {
+                np.members
+                    .iter()
+                    .find(|m| m.node_key == old_member.node_key)
+                    .is_none_or(|nm| !nm.enabled)
+            });
+            if removed_or_disabled {
+                evict_pool_nodes.push((old_pool.id.clone(), old_member.node_key.clone()));
+            }
+        }
+    }
+    for new_pool in &indexed.raw.pools {
+        for new_member in &new_pool.members {
+            if !new_member.enabled {
+                let pair = (new_pool.id.clone(), new_member.node_key.clone());
+                if !evict_pool_nodes.contains(&pair) {
+                    evict_pool_nodes.push(pair);
+                }
+            }
+        }
+    }
+    (evict_nodes, evict_pool_nodes)
+}
+
 pub struct SchedulerEngine {
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
@@ -111,6 +320,7 @@ pub struct SchedulerEngine {
     bootstrapped: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
+    topology_overlay: Mutex<TopologyOverlayState>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
@@ -158,6 +368,7 @@ impl SchedulerEngine {
             bootstrapped: AtomicBool::new(false),
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
+            topology_overlay: Mutex::new(TopologyOverlayState::default()),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
@@ -458,13 +669,222 @@ impl SchedulerEngine {
         let now = self.now_ms();
         snapshot.config_version = 0;
         for node in &snapshot.nodes {
-            let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.apply_config_sync(node.capacity.max_concurrency);
-            health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
+            let _ = self.get_or_ensure_node_state(&node.node_key);
         }
-        let indexed = IndexedSnapshot::from_config_with_nodes(snapshot, &self.nodes);
-        self.config.store(Arc::new(indexed));
-        self.bootstrapped.store(true, Ordering::Release);
+        let (merged_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            if self.control_plane_bootstrapped.load(Ordering::Acquire) {
+                return false;
+            }
+            topo.base_snapshot = snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            self.config.store(Arc::new(indexed));
+            self.bootstrapped.store(true, Ordering::Release);
+            (node_meta, bypass_set)
+        };
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
+            health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+        }
+        let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
+        self.config_notify.notify_waiters();
+        self.try_handoff_all_waiting_pools();
+        true
+    }
+
+    /// Returns `true` when `node_key`'s CRAG side is disabled in `base_snapshot` or has
+    /// `crag_license_ok == false` / `schedulable == false` (and was only admitted because an
+    /// external overlay bypassed CRAG gates for non-CRAG transports like `google_ai_plan`).
+    pub fn is_node_crag_unavailable(&self, node_key: &str) -> bool {
+        let snap = self.config.load();
+        if snap.is_overlay_reenabled(node_key) {
+            return true;
+        }
+        if snap.has_overlay_bypass_crag_license(node_key) {
+            return self.nodes.get(node_key).is_some_and(|rt| {
+                let st = rt.inner.lock();
+                !st.crag_license_ok || !st.schedulable
+            });
+        }
+        false
+    }
+
+    /// Returns `false` when `node_key`'s live runtime state is hard-unavailable
+    /// (permanent ban, `!effective_schedulable()`, `!proxy_ready`, or `!effective_crag_license_ok()`).
+    pub fn is_node_effectively_schedulable(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st.effective_schedulable()
+            && st.proxy_ready
+            && st.effective_crag_license_ok()
+    }
+
+    fn sync_overlay_runtime_flags(
+        &self,
+        bypass_crag_license_nodes: &HashSet<NodeKey>,
+    ) -> Vec<NodeKey> {
+        for nk in bypass_crag_license_nodes {
+            let rt = self.get_or_ensure_node_state(nk);
+            rt.set_bypass_crag_license_gate(true);
+        }
+        let mut newly_unavail = Vec::new();
+        for entry in self.nodes.iter() {
+            let should_bypass = bypass_crag_license_nodes.contains(entry.key());
+            entry.value().set_bypass_crag_license_gate(should_bypass);
+            if !should_bypass {
+                let st = entry.value().inner.lock();
+                if !st.effective_crag_license_ok() || !st.effective_schedulable() {
+                    newly_unavail.push(entry.key().clone());
+                }
+            }
+        }
+        newly_unavail
+    }
+
+    /// Overlay standalone Rust-owned nodes (e.g. Google AI Plan standalone accounts) on top of
+    /// the current topology WITHOUT touching `config_version` or `control_plane_bootstrapped`.
+    ///
+    /// - Preserves Node control-plane `config_version` monotonicity (`bootstrap` & `sync_config`
+    ///   automatically re-apply all registered external overlays atomically).
+    /// - Removes deleted standalone nodes immediately and evicts their sticky bindings.
+    /// - Marks `bootstrapped = true` when at least one overlay node exists so standalone-only
+    ///   gateways can serve traffic without CRAGGemini or hosted Node.
+    pub fn sync_external_nodes(
+        &self,
+        namespace: &str,
+        nodes: Vec<BackendNodeConfig>,
+        pool_ids: &[&str],
+    ) -> bool {
+        self.sync_external_nodes_with_augments(namespace, nodes, Vec::new(), pool_ids)
+    }
+
+    /// Version-neutral external topology overlay supporting both standalone nodes (`nodes`) and
+    /// existing-node augmentations (`augments`, e.g. advertising Google AI Plan models and
+    /// bypassing CRAG-side disable/license gates on explicitly `google_ai_plan`-routed shared
+    /// accounts without mutating `config_version` or `control_plane_bootstrapped`).
+    pub fn sync_external_nodes_with_augments(
+        &self,
+        namespace: &str,
+        nodes: Vec<BackendNodeConfig>,
+        augments: Vec<ExistingNodeAugment>,
+        pool_ids: &[&str],
+    ) -> bool {
+        let now = self.now_ms();
+        let overlay_node_keys: HashSet<NodeKey> =
+            nodes.iter().map(|n| n.node_key.clone()).collect();
+        for node in &nodes {
+            let _ = self.get_or_ensure_node_state(&node.node_key);
+        }
+        for aug in &augments {
+            if aug.bypass_crag_license_gate {
+                let _ = self.get_or_ensure_node_state(&aug.node_key);
+            }
+        }
+
+        let (node_meta, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            let prev_overlay = topo.overlays.get(namespace);
+            let empty_incoming = nodes.is_empty() && augments.is_empty();
+            let same_overlay = match prev_overlay {
+                None => empty_incoming,
+                Some(prev) => {
+                    prev.pool_ids.len() == pool_ids.len()
+                        && prev
+                            .pool_ids
+                            .iter()
+                            .zip(pool_ids.iter())
+                            .all(|(a, b)| a.as_str() == *b)
+                        && prev.augments == augments
+                        && prev.nodes.len() == nodes.len()
+                        && prev.nodes.iter().zip(nodes.iter()).all(|(a, b)| {
+                            a.node_key == b.node_key
+                                && a.enabled == b.enabled
+                                && a.weight_tier == b.weight_tier
+                                && a.sub_weight == b.sub_weight
+                                && a.supported_models == b.supported_models
+                                && a.capacity.max_concurrency == b.capacity.max_concurrency
+                        })
+                }
+            };
+            if same_overlay && (nodes.is_empty() || self.bootstrapped.load(Ordering::Acquire)) {
+                return false;
+            }
+
+            if empty_incoming {
+                topo.overlays.remove(namespace);
+            } else {
+                topo.overlays.insert(
+                    namespace.to_owned(),
+                    ExternalNodeOverlay {
+                        nodes,
+                        augments,
+                        pool_ids: pool_ids.iter().map(|&p| CompactString::from(p)).collect(),
+                    },
+                );
+            }
+
+            let cur = self.config.load();
+            let merged = topo.build_merged();
+            let has_nodes = !merged.snapshot.nodes.is_empty();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
+            self.config.store(Arc::new(indexed));
+            if has_nodes {
+                self.bootstrapped.store(true, Ordering::Release);
+            }
+            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in node_meta {
+            if overlay_node_keys.contains(&nk) {
+                let rt = self.get_or_ensure_node_state(&nk);
+                rt.apply_config_sync(max_conc);
+                health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+            }
+        }
+        let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
+        for nk in &evict_nodes {
+            self.unbind_all_sticks_for_node(nk);
+        }
+        for nk in &bypass_evict_nodes {
+            if !evict_nodes.contains(nk) {
+                self.unbind_all_sticks_for_node(nk);
+            }
+        }
+        for (pid, nk) in &evict_pool_nodes {
+            self.unbind_pool_sticks_for_node(pid, nk);
+        }
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
         true
@@ -493,24 +913,48 @@ impl SchedulerEngine {
             }
         }
 
-        // 2. Store role, epoch, node states, and compiled snapshot
+        // 2. Store role, epoch, node states, and compiled snapshot (preserving external overlays)
         *self.role.lock() = req.role;
         self.events.set_epoch(&req.controller_epoch);
 
         for node in &req.config_snapshot.nodes {
-            let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.apply_config_sync(node.capacity.max_concurrency);
-            health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
+            let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let indexed = IndexedSnapshot::from_config_with_nodes(req.config_snapshot, &self.nodes);
-        let daily_tz = indexed
-            .raw
-            .anthropic_quota
-            .as_ref()
-            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
-            .unwrap_or_else(|| CompactString::const_new("UTC"));
-        self.config.store(Arc::new(indexed));
+        let (daily_tz, merged_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            topo.base_snapshot = req.config_snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let daily_tz = indexed
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+                .unwrap_or_else(|| CompactString::const_new("UTC"));
+            self.config.store(Arc::new(indexed));
+            (daily_tz, node_meta, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
+            health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+        }
+        let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
         // 3. Hydrate live sticky bindings (without marking dirty in DirtyDeltaRing!)
         let mut sticky_loaded = 0usize;
@@ -885,78 +1329,63 @@ impl SchedulerEngine {
 
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
-        let cur = self.config.load();
-        let cur_ver = cur.config_version();
-        if req.config_version <= cur_ver {
-            return ConfigSyncResponse {
-                ok: true,
-                applied: false,
-                config_version: cur_ver,
-            };
+        let now = self.now_ms();
+        for node in &req.config_snapshot.nodes {
+            let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let now = self.now_ms();
-        req.config_snapshot.config_version = req.config_version;
-        for node in &req.config_snapshot.nodes {
-            let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.apply_config_sync(node.capacity.max_concurrency);
+        let (merged_nodes, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            let cur = self.config.load();
+            let cur_ver = cur.config_version();
+            if req.config_version <= cur_ver {
+                return ConfigSyncResponse {
+                    ok: true,
+                    applied: false,
+                    config_version: cur_ver,
+                };
+            }
+
+            req.config_snapshot.config_version = req.config_version;
+            topo.base_snapshot = req.config_snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
+            self.config.store(Arc::new(indexed));
+            self.bootstrapped.store(true, Ordering::Release);
+            self.control_plane_bootstrapped
+                .store(true, Ordering::Release);
+            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
             self.provider_last_healthy
-                .entry(node.provider)
+                .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
-
-        let indexed = IndexedSnapshot::from_config_with_nodes(req.config_snapshot, &self.nodes);
-        let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
-        for old_node in &cur.raw.nodes {
-            let removed_or_disabled = indexed
-                .get_node(&old_node.node_key)
-                .is_none_or(|n| !n.enabled);
-            if removed_or_disabled && !evict_nodes.contains(&old_node.node_key) {
-                evict_nodes.push(old_node.node_key.clone());
-            }
-        }
-        for new_node in &indexed.raw.nodes {
-            if !new_node.enabled
-                && cur
-                    .get_node(&new_node.node_key)
-                    .is_none_or(|old| old.enabled)
-                && !evict_nodes.contains(&new_node.node_key)
-            {
-                evict_nodes.push(new_node.node_key.clone());
-            }
-        }
-        let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
-        for old_pool in &cur.raw.pools {
-            let new_pool = indexed.get_pool(&old_pool.id);
-            for old_member in &old_pool.members {
-                let removed_or_disabled = new_pool.is_none_or(|np| {
-                    np.members
-                        .iter()
-                        .find(|m| m.node_key == old_member.node_key)
-                        .is_none_or(|nm| !nm.enabled)
-                });
-                if removed_or_disabled {
-                    evict_pool_nodes.push((old_pool.id.clone(), old_member.node_key.clone()));
-                }
-            }
-        }
-        for new_pool in &indexed.raw.pools {
-            for new_member in &new_pool.members {
-                if !new_member.enabled {
-                    let pair = (new_pool.id.clone(), new_member.node_key.clone());
-                    if !evict_pool_nodes.contains(&pair) {
-                        evict_pool_nodes.push(pair);
-                    }
-                }
-            }
-        }
-
-        self.config.store(Arc::new(indexed));
-        self.bootstrapped.store(true, Ordering::Release);
-        self.control_plane_bootstrapped
-            .store(true, Ordering::Release);
+        let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &evict_nodes {
             self.unbind_all_sticks_for_node(nk);
+        }
+        for nk in &bypass_evict_nodes {
+            if !evict_nodes.contains(nk) {
+                self.unbind_all_sticks_for_node(nk);
+            }
         }
         for (pid, nk) in &evict_pool_nodes {
             self.unbind_pool_sticks_for_node(pid, nk);
@@ -2645,10 +3074,10 @@ impl SchedulerEngine {
                             && now.saturating_sub(st.last_probe_at_ms)
                                 < admission::PROBE_ONE_MIN_INTERVAL_MS)
                         || st.permanent_unschedulable
-                        || !st.schedulable
+                        || !st.effective_schedulable()
                         || !st.active_hours_ok
                         || !st.proxy_ready
-                        || !st.crag_license_ok
+                        || !st.effective_crag_license_ok()
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)
                     {

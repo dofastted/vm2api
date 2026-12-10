@@ -428,6 +428,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
         self.inner.routing.load_full()
     }
 
+    fn routing_file_path(&self) -> Option<PathBuf> {
+        Some(self.inner.routing_file.clone())
+    }
+
+    fn reload_routing_now(&self) {
+        self.inner.reload_routing_forced();
+    }
+
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
         self.inner.vms.get(vm_id).map(|e| Arc::clone(e.value()))
     }
@@ -506,10 +514,18 @@ impl RuntimeViewInner {
     }
 
     fn reload_routing_if_changed(&self) {
+        self.reload_routing_inner(false);
+    }
+
+    fn reload_routing_forced(&self) {
+        self.reload_routing_inner(true);
+    }
+
+    fn reload_routing_inner(&self, force: bool) {
         let Some(sig) = FileStatSig::from_path(&self.routing_file) else {
             return;
         };
-        {
+        if !force {
             let prev = self.routing_sig.lock();
             if *prev == Some(sig) {
                 return;
