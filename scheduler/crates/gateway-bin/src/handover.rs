@@ -9,9 +9,80 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tracing::{info, warn};
+
+/// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
+/// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
+/// dirty. Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
+/// acquiring the exclusive data-dir `flock` (guaranteeing the outgoing leader's `SIGUSR1` flush
+/// has committed).
+pub async fn hydrate_scheduler_state_from_store(
+    engine: &SchedulerEngine,
+    store: &SchedulerPersistenceStore,
+    context: &str,
+) -> (usize, usize, usize) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let stickies = store
+        .load_active_sticky_bindings(now_ms)
+        .await
+        .unwrap_or_default();
+    let penalties = store
+        .load_active_node_penalties(now_ms)
+        .await
+        .unwrap_or_default();
+    let watermarks = store
+        .load_reset_watermarks(now_ms)
+        .await
+        .unwrap_or_default();
+    let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
+    let daily_creations = store
+        .load_daily_session_creations(daily_since_ms)
+        .await
+        .unwrap_or_default();
+    let health_states = store
+        .load_credential_health_states(now_ms)
+        .await
+        .unwrap_or_default();
+    let (s_cnt, p_cnt) = if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty()
+    {
+        let counts = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
+        info!(
+            context,
+            sticky_loaded = counts.0,
+            penalties_loaded = counts.1,
+            watermarks_loaded = watermarks.len(),
+            "hydrated scheduler persisted state from DB"
+        );
+        counts
+    } else {
+        (0, 0)
+    };
+    let d_cnt = if !daily_creations.is_empty() {
+        let count = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
+        info!(
+            context,
+            daily_creations_loaded = count,
+            "hydrated daily session ledger from DB"
+        );
+        count
+    } else {
+        0
+    };
+    if !health_states.is_empty() {
+        let h_cnt = engine.hydrate_credential_health_states(&health_states);
+        info!(
+            context,
+            health_states_loaded = h_cnt,
+            "hydrated credential health states from DB"
+        );
+    }
+    (s_cnt, p_cnt, d_cnt)
+}
 
 /// Drain pending `DirtyDeltaRing` batches from `SchedulerEngine` and persist them durably
 /// into `scheduler_sticky_bindings`, `scheduler_node_penalties`, and
@@ -470,6 +541,7 @@ impl HandoverCoordinator {
             let _ =
                 drain_and_persist_scheduler_state(eng, scheduler_store.map(Arc::as_ref), "SIGUSR1")
                     .await;
+            eng.set_role(Role::Standby);
         }
 
         self.set_role(GatewayRole::Draining);
@@ -489,8 +561,18 @@ impl HandoverCoordinator {
         unlock_ok
     }
 
-    /// Blue-green Step 3 (`SIGUSR2`): acquire `flock` -> forward `SIGUSR2` to Node -> emit `standby-activated`.
+    /// Blue-green Step 3 (`SIGUSR2`): acquire `flock` -> re-hydrate scheduler state & promote
+    /// `SchedulerEngine` -> forward `SIGUSR2` to Node -> emit `standby-activated`.
     pub async fn handle_sigusr2(&self, node: Option<&NodeSupervisor>) -> bool {
+        self.handle_sigusr2_with_persistence(node, None, None).await
+    }
+
+    pub async fn handle_sigusr2_with_persistence(
+        &self,
+        node: Option<&NodeSupervisor>,
+        engine: Option<&Arc<SchedulerEngine>>,
+        scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
+    ) -> bool {
         if self.role() != GatewayRole::Standby {
             return false;
         }
@@ -524,6 +606,12 @@ impl HandoverCoordinator {
                     return false;
                 }
             }
+        }
+        if let Some(eng) = engine {
+            if let Some(store) = scheduler_store {
+                let _ = hydrate_scheduler_state_from_store(eng, store, "SIGUSR2").await;
+            }
+            eng.set_role(Role::Leader);
         }
         if let Some(sup) = node {
             let mut rx = sup.subscribe_events();
@@ -864,6 +952,51 @@ mod tests {
             let _ = libc::flock(probe_fd, libc::LOCK_UN);
             let _ = libc::close(probe_fd);
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sigusr1_demotes_and_sigusr2_promotes_scheduler_engine_role() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-role-sync-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Outgoing Leader: SIGUSR1 drains and demotes SchedulerEngine to Standby.
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        assert_eq!(engine.role(), Role::Leader);
+        let leader_coord =
+            HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), true, 100);
+        let ok = leader_coord
+            .handle_sigusr1_with_persistence(None, None, None, Some(&engine), None, None)
+            .await;
+        assert!(ok);
+        assert_eq!(leader_coord.role(), GatewayRole::Draining);
+        assert_eq!(engine.role(), Role::Standby);
+
+        // 2. Incoming Standby: starts in Standby; SIGUSR2 acquires flock and promotes SchedulerEngine to Leader.
+        let standby_engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        standby_engine.set_role(Role::Standby);
+        assert_eq!(standby_engine.role(), Role::Standby);
+        let standby_coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
+        let promoted = standby_coord
+            .handle_sigusr2_with_persistence(None, Some(&standby_engine), None)
+            .await;
+        assert!(promoted);
+        assert_eq!(standby_coord.role(), GatewayRole::Leader);
+        assert_eq!(standby_engine.role(), Role::Leader);
+
+        let _ = standby_coord.unlock_bootstrap_fd();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

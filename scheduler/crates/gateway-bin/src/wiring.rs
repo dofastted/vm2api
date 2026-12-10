@@ -1,6 +1,9 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, GatewayConfig};
-use crate::handover::{GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state};
+use crate::handover::{
+    GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state,
+    hydrate_scheduler_state_from_store,
+};
 use crate::proxy::GatewayDataPlane;
 use gateway_proto::{
     CLOUD_SPEC_REL_PATH, OVERRIDE_SPEC_REL_PATH, SPEC_OVERRIDE_ENV, SpecRegistry, SpecSourceTier,
@@ -666,6 +669,14 @@ impl WiredGatewayRuntime {
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_handover(cfg, engine, None).await
+    }
+
+    pub async fn open_with_handover(
+        cfg: &GatewayConfig,
+        engine: Arc<SchedulerEngine>,
+        handover: Option<Arc<HandoverCoordinator>>,
+    ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
@@ -679,62 +690,8 @@ impl WiredGatewayRuntime {
         let _ =
             refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
                 .await;
-        {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let stickies = store
-                .scheduler_store
-                .load_active_sticky_bindings(now_ms)
-                .await
-                .unwrap_or_default();
-            let penalties = store
-                .scheduler_store
-                .load_active_node_penalties(now_ms)
-                .await
-                .unwrap_or_default();
-            let watermarks = store
-                .scheduler_store
-                .load_reset_watermarks(now_ms)
-                .await
-                .unwrap_or_default();
-            let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
-            let daily_creations = store
-                .scheduler_store
-                .load_daily_session_creations(daily_since_ms)
-                .await
-                .unwrap_or_default();
-            let health_states = store
-                .scheduler_store
-                .load_credential_health_states(now_ms)
-                .await
-                .unwrap_or_default();
-            if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
-                let (s_cnt, p_cnt) =
-                    engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
-                info!(
-                    sticky_loaded = s_cnt,
-                    penalties_loaded = p_cnt,
-                    watermarks_loaded = watermarks.len(),
-                    "hydrated scheduler persisted state from DB at startup"
-                );
-            }
-            if !daily_creations.is_empty() {
-                let d_cnt = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
-                info!(
-                    daily_creations_loaded = d_cnt,
-                    "hydrated daily session ledger from DB at startup"
-                );
-            }
-            if !health_states.is_empty() {
-                let h_cnt = engine.hydrate_credential_health_states(&health_states);
-                info!(
-                    health_states_loaded = h_cnt,
-                    "hydrated credential health states from DB at startup"
-                );
-            }
-        }
+        let _ =
+            hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await;
         let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
@@ -861,15 +818,24 @@ impl WiredGatewayRuntime {
         bg_tasks.push(("spec_hot_reload_watcher", spec_watcher));
         task_names.push("spec_hot_reload_watcher");
 
-        // 1c. Native 1.4 scheduler persistence flusher (1s interval, leader-only, ACK after DB commit).
+        // 1c. Native 1.4 scheduler persistence flusher (1s interval + immediate admin-mutation wake, leader-only, ACK after DB commit).
         {
             let eng = Arc::clone(&engine);
             let sched_store = Arc::clone(&store.scheduler_store);
+            let flusher_handover = handover.clone();
+            let persistence_wake = eng.persistence_wake();
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut ticks: u64 = 0;
+                let is_active_leader =
+                    |eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinator>>| -> bool {
+                        eng.role() != Role::Standby
+                            && coord
+                                .as_ref()
+                                .is_none_or(|h| h.role() == GatewayRole::Leader)
+                    };
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -877,12 +843,24 @@ impl WiredGatewayRuntime {
                                 break;
                             }
                         }
+                        _ = persistence_wake.notified() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if is_active_leader(&eng, &flusher_handover) {
+                                let _ = drain_and_persist_scheduler_state(
+                                    &eng,
+                                    Some(sched_store.as_ref()),
+                                    "bg_flusher_wake",
+                                ).await;
+                            }
+                        }
                         _ = ticker.tick() => {
                             if *rx.borrow() {
                                 break;
                             }
                             ticks = ticks.wrapping_add(1);
-                            if eng.health().role != Role::Standby {
+                            if is_active_leader(&eng, &flusher_handover) {
                                 let _ = drain_and_persist_scheduler_state(
                                     &eng,
                                     Some(sched_store.as_ref()),
