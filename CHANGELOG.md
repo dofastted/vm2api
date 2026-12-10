@@ -1,6 +1,34 @@
 # Changelog
 
 
+## 2.0.146 — 2026-12-10 · SQLite 回滚前核验备份与原库、停服失败即中止、安全检出（#3807，接管 #3273）
+
+- **`replace-db-to-pg.sh --rollback` 的回滚安全加固**（#3807，接管外部作者 DNAlec 的 #3273；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：回滚把 `stop_control_plane` 的错误吞掉；找不到 `.env.bak` 备份也照样把驱动改成 sqlite 并启动；`git checkout -f` 覆盖操作者的本地修改；不核验原 SQLite 是否存在或被改过。把脚本换回 dev 版本后，本 PR 的 23 条新增用例里 22 条变红，所以这些缺陷在 dev 上确实存在。
+  - 改后：回滚前核验“最新一次迁移备份完整、原 SQLite 与 WAL 与备份一致且文件身份未变、Git 检出安全”；停服失败即中止且配置不变；停服后再核验一次，失败则保留配置、保持停止，不启动未核实的 SQLite；Git 检出保护暂存 / 未暂存 / 未跟踪 / 被忽略文件，拒绝软链与父目录被替换；迁移失败路径由单一 EXIT trap 处理。
+  - **行为变化 / 运维注意**：① 没有可核实的备份时回滚直接失败（此前照样切换）；② 停服前检查失败保留当前服务，停服后检查失败保留配置并**保持停止**，需要人工处理；③ 旧备份（原脚本没有记录 SQLite 路径）必须显式传 `--sqlite PATH`，而 `install.sh db-rollback` 固定不传该参数，这类旧备份要直接运行 `bash deploy/replace-db-to-pg.sh --dir <安装目录> --rollback --sqlite <SQLite 路径>`；④ 执行过离线 schema 追平（备份里有 `pre-catchup/`）的迁移不再自动回滚，需要人工核实。
+- **测试**（我）：在既有 `test/deploy/test_install_pg.py` 补 3 条用例（不新增测试文件）：本地改过的 `VERSION` 拒绝回滚、目标提交改了 `.env.postgres` 拒绝回滚、被忽略的文件不被检出覆盖。
+- **验证**：
+  - 验证树为 `origin/dev` 合入本 PR：`test_install_pg.py` dev 基线 35 例 -> 合并 #3273 后 55 例 -> 加我的 3 条 58 例，全过；`bash -n` 通过；本 PR 不碰 JS / Rust / Web。
+  - 手破 20 处守卫：作者原版 55 例拦下 10 处、存活 10 处；我的 3 条拦下其中 3 处；仍存活 7 处（2 处与核验阶段重复、1 处 `.env` 重复守卫，另 4 处没有用例：符号链接备份目录、空库放行、SQLite 魔数检查、记录输入路径比对），已在 PR 验收评论里逐项写明。
+  - 未验证：真实 Docker / systemd 部署上的迁移与回滚；`scripts/verify-pg-migration-e2e.mjs`；Node 22 容器复跑；shellcheck 本机没有安装；`ph24`。
+
+
+## 2.0.145 — 2026-12-10 · Node 侧 API Key 分层权限准入、远端小文件读取上限与证据路径约束（#3414）
+
+- **Node 侧 Key 准入补回分层权限**（#3414，外部作者 Niutopia；作者原头合入，我未改动；维护者 12-08 已认可修复方向）：
+  - 改前：`keyScopeFromRecord` 不返回 `permission_tier`，`keyAllowsVm` 里 `resource` / `tenant` 两条分层分支在 Node 路径上读到的永远是 `undefined`：没有绑定 VM 的 `resource` Key 被当成全通 Key；`group_type` 为 `anthropic` / `openai`、`allowed_vms` 为空的 `tenant` Key（含带 `owner_id` 的历史租户 Key）被拒绝全部 VM。
+  - 改后：非 `platform` 层级带出 `permission_tier`；有 `owner_id` 却是 `platform` 的收敛为 `tenant`（与 Rust 网关 `gateway-store/src/auth.rs` 一致）；池缓存键加库实例前缀。
+  - **行为变化（权限语义）**：Node 回退路径上，未绑定 VM 的 `resource` Key 现在拒绝全部 VM，空 `allowed_vms` 的 `tenant` Key 现在放行同平台 VM。生产数据面主线是 Rust 网关，这只影响仍走 Node 的请求。
+- **远端文件读取与 SSH 执行**（#3414）：`readRemoteFileNoFollow` 的 `maxBytes < 65536` 时解码出乱码（`execCollect` 丢的是 base64 前部）已修；`execCollect` 用 `StringDecoder` 处理跨 chunk 多字节字符，stdout 保留前缀、stderr 保留尾部；`connectSsh` 在握手超时或同步 connect 抛错时销毁跳板 socket；远端临时文件目录改用 `path.posix.dirname`。**这是潜伏缺陷**：线上只有 `direct-link`（16 KiB）与 `crag-license`（32 KiB）传小上限，读的都是小文件。
+- **证据存储**（#3414）：读取与删除前把数据库里的相对路径限制在证据根目录内，拒绝符号链接与非常规文件，`gunzip` 加输出上限，截断尾部时去掉落单的代理项字符。防御性加固，不是已知被利用的漏洞。
+- **测试**：3 个新用例并入既有文件（`key-scope` 10 -> 11、`remote-fs` 1 -> 4、`evidence-store` 由 dev 上的 0/1（仍用已删除的 SQLite 夹具）迁到 PG18 夹具后 15/15）。
+- **验证**：
+  - 验证树为 `origin/dev`（`f9c95198cbcc46c9604db2144f2106bbc46cc618`）合入 #3414：`npm run test:ci` 296/296；21 个关联测试文件逐个与 dev 基线对照，18 个完全相同（其中 6 个基线上本来就有失败）；把 4 个源文件分别换回 dev 版本，PR 的新用例都变红。
+  - 手破 25 处单点变异：9 处被拦下、15 处存活（冗余防线、等价变异与未覆盖项已在 PR 验收评论里逐项归类）；4 个组合变异全部被拦下。
+  - 未验证：真实 sshd 上的远端读取（BSD / macOS 分支未测）、Node 回退路径下 `resource` / `tenant` Key 的端到端请求、`execCollect` 全部调用点的输出大小、Node 22 容器复跑、`ph24`。
+
+
 ## 2.0.144 — 2026-12-10 · 账号池删除补全引用检查并与 `scheduler_pools` 同事务双写、Key 绑池并发串行化；稳定 `panel-public-boot` 测试（#3342、#3802）
 
 - **账号池（`vm_pools`）一致性加固**（#3342，外部作者 Niutopia；作者原头合入，我未改动）：
