@@ -1,5 +1,11 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
 import {
+  DEFAULT_GEMINI_IMAGE_MODEL,
+  canonicalizeGeminiImageModel,
+  isGeminiDedicatedImageModel,
+  normalizeGeminiImageOutboundBody,
+} from './handle-images.mjs'
+import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
   completedInferenceEvidence,
@@ -7553,22 +7559,31 @@ export function createGeminiScheduler({
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           throw fail(400, 'gemini_invalid_request', 'Images request body must be a JSON object.')
         }
-        const effectiveModel = String(model || body.model || 'gemini-3.1-flash-image').trim()
+        const effectiveModel = String(model || body.model || DEFAULT_GEMINI_IMAGE_MODEL).trim()
         const activeModelPolicy = getGeminiModelPolicy()
         const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
-        if (isBlockedUpstreamGeminiModel(effectiveModel) || !isGeminiModelEnabled(activeModelPolicy, effectiveModel)) {
+        const canonicalImageModel = canonicalizeGeminiImageModel(effectiveModel, { aliasMap: policyAliasMap })
+        const dedicatedImageModel = isGeminiDedicatedImageModel(canonicalImageModel)
+        const policyAllowsImageModel =
+          isGeminiModelEnabled(activeModelPolicy, effectiveModel) ||
+          (dedicatedImageModel && isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL))
+        if (isBlockedUpstreamGeminiModel(effectiveModel) || !policyAllowsImageModel) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
+        }
+        const normalizedImageReq = normalizeGeminiImageOutboundBody(body, effectiveModel, { aliasMap: policyAliasMap })
+        if (!normalizedImageReq.ok) {
+          throw fail(400, 'invalid_image_request', normalizedImageReq.message)
         }
         const rootRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : null
         const allowRemote = resolveMaterializeRemoteImages(rootRouting)
-        let outboundBody = body
+        let outboundBody = normalizedImageReq.body
         if (kind === 'edits') {
           if (allowRemote) {
             const matFn =
               typeof materializeRemoteImages === 'function'
                 ? materializeRemoteImages
                 : materializeGeminiInboundRemoteImages
-            const mat = await matFn('openai-images', body, { signal })
+            const mat = await matFn('openai-images', outboundBody, { signal })
             if (mat?.changed && mat.body) outboundBody = mat.body
           } else {
             const checkNoExternal = (entry) => {
@@ -7625,11 +7640,25 @@ export function createGeminiScheduler({
           if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) continue
           if (Array.isArray(effectiveAllowedEnvIds) && !effectiveAllowedEnvIds.includes(account.id)) continue
           const enabledModels = (account.models || []).filter((mid) => isGeminiModelEnabled(activeModelPolicy, mid))
-          const resolved = resolveUpstreamModel(effectiveModel, enabledModels, {
+          let resolved = resolveUpstreamModel(effectiveModel, enabledModels, {
             allowUnprefixedNonGemini: true,
             catalogIndex: account.catalogIndex,
             aliasMap: policyAliasMap,
           })
+          if (!resolved && dedicatedImageModel && enabledModels.length > 0) {
+            const baseImgResolved = resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
+              allowUnprefixedNonGemini: true,
+              catalogIndex: account.catalogIndex,
+              aliasMap: policyAliasMap,
+            })
+            if (baseImgResolved) {
+              resolved = {
+                ...baseImgResolved,
+                publicId: canonicalImageModel,
+                upstreamModel: canonicalImageModel,
+              }
+            }
+          }
           if (!resolved) continue
           dispatchAccounts.push({ account, resolved })
         }

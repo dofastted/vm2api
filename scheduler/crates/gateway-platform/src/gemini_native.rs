@@ -1535,6 +1535,7 @@ fn build_gemini_generation_config(
     let is_non_thinking_model = lower_model.contains("-image")
         || lower_model.contains("imagen")
         || lower_model == "nano-banana-2"
+        || lower_model.starts_with("nano-banana-")
         || lower_model.starts_with("gemini-1")
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"));
 
@@ -2345,45 +2346,62 @@ impl GeminiUpstreamEventDecoder {
 
         // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
-        if let Some(cand) = chunk
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            self.ensure_message_start(&chunk, out);
+        if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
+            if let Some(cand) = cands.first() {
+                self.ensure_message_start(&chunk, out);
 
-            if let Some(parts) = cand
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    self.decode_candidate_part(part, out);
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        self.decode_candidate_part(part, out);
+                    }
+                }
+
+                if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
+                    let idx = self.alloc_block_index();
+                    let query = gm
+                        .get("webSearchQueries")
+                        .and_then(Value::as_array)
+                        .and_then(|q| q.first())
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    out.push(FlatStreamEvent::SearchResult {
+                        index: idx,
+                        query,
+                        payload: gm.clone(),
+                    });
+                }
+
+                if let Some(fr) = cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+                    })
+                {
+                    frame_finish_reason = Some(fr.to_owned());
                 }
             }
 
-            if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
-                let idx = self.alloc_block_index();
-                let query = gm
-                    .get("webSearchQueries")
+            // Preserve generated `inlineData` images returned across additional candidates (`candidateCount > 1`).
+            for extra_cand in cands.iter().skip(1) {
+                if let Some(parts) = extra_cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
                     .and_then(Value::as_array)
-                    .and_then(|q| q.first())
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                out.push(FlatStreamEvent::SearchResult {
-                    index: idx,
-                    query,
-                    payload: gm.clone(),
-                });
-            }
-
-            if let Some(fr) = cand
-                .get("finishReason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED"))
-            {
-                frame_finish_reason = Some(fr.to_owned());
+                {
+                    for part in parts {
+                        if part.as_object().is_some_and(|o| {
+                            o.contains_key("inlineData") || o.contains_key("inline_data")
+                        }) {
+                            self.decode_candidate_part(part, out);
+                        }
+                    }
+                }
             }
         }
 
@@ -2531,8 +2549,12 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 3: `inlineData` media output
-        if let Some(inline) = obj.get("inlineData").and_then(Value::as_object) {
+        // Case 3: `inlineData` / `inline_data` media output
+        if let Some(inline) = obj
+            .get("inlineData")
+            .or_else(|| obj.get("inline_data"))
+            .and_then(Value::as_object)
+        {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
             let mime = inline
@@ -4458,5 +4480,117 @@ mod tests {
         let tc = gc["thinkingConfig"].as_object().unwrap();
         assert!(!tc.contains_key("include_thoughts"));
         assert!(!tc.contains_key("thinking_level"));
+    }
+
+    #[test]
+    fn gemini_image_response_modalities_and_multi_candidate_inline_data_roundtrip() {
+        // 1. Outbound builder forwards `responseModalities: ["IMAGE"]` & `imageConfig`,
+        //    and strips `thinkingConfig` for `nano-banana-pro-preview` / `gemini-3.1-flash-image`.
+        for model in ["gemini-3.1-flash-image", "nano-banana-pro-preview"] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Gemini, model, true));
+            req.params.thinking = ThinkingMode::Level {
+                level: CompactString::const_new("high"),
+            };
+            req.passthrough.gemini_generation_config = Some(json!({
+                "response_modalities": ["IMAGE"],
+                "image_config": { "aspect_ratio": "4:3" },
+                "candidate_count": 2
+            }));
+            req.items.push(FlatItem::user_text(0, "draw a pine tree"));
+            req.after_parse();
+
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-img");
+            let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+            let gc = out
+                .payload
+                .generation_config
+                .expect("expected generationConfig");
+            assert_eq!(gc["responseModalities"], json!(["IMAGE"]));
+            assert_eq!(gc["imageConfig"], json!({ "aspectRatio": "4:3" }));
+            assert_eq!(gc["candidateCount"], json!(2));
+            assert!(
+                gc.get("thinkingConfig").is_none(),
+                "image model `{model}` must not emit thinkingConfig: {gc}"
+            );
+        }
+
+        // 2. Upstream decoder preserves both `inlineData` and `inline_data` across candidates
+        //    for BOTH streaming (`GeminiStreamEncoder`) and non-streaming (`GeminiResponseRenderer`).
+        let mut dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-img")),
+            "gemini-3.1-flash-image",
+        );
+        let mut events = Vec::new();
+        let sse_frame = json!({
+            "responseId": "resp_img_1527",
+            "modelVersion": "gemini-3.1-flash-image",
+            "candidates": [
+                {
+                    "index": 0,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                },
+                {
+                    "index": 1,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inline_data": { "mime_type": "image/webp", "data": "UklGRg==" } }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        dec.decode_chunk(None, &sse_frame, &mut events).unwrap();
+        dec.finish(&mut events).unwrap();
+
+        // Streaming check
+        let mut stream_enc = gateway_proto::wire::gemini::GeminiStreamEncoder::sse();
+        let mut sse_out = bytes::BytesMut::new();
+        for ev in &events {
+            gateway_proto::wire::ClientStreamEncoder::encode(
+                &mut stream_enc,
+                ev.clone(),
+                &mut sse_out,
+            )
+            .unwrap();
+        }
+        gateway_proto::wire::ClientStreamEncoder::finish(&mut stream_enc, &mut sse_out).unwrap();
+        let sse_text = std::str::from_utf8(&sse_out).unwrap();
+        assert!(sse_text.contains(r#""mimeType":"image/png""#), "{sse_text}");
+        assert!(sse_text.contains(r#""data":"iVBORw0KGgo=""#), "{sse_text}");
+        assert!(
+            sse_text.contains(r#""mimeType":"image/webp""#),
+            "{sse_text}"
+        );
+        assert!(sse_text.contains(r#""data":"UklGRg==""#), "{sse_text}");
+        assert!(sse_text.contains(r#""finishReason":"STOP""#), "{sse_text}");
+
+        // Non-streaming check
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+        let rendered = gateway_proto::wire::ClientResponseRenderer::render(
+            &gateway_proto::wire::gemini::GeminiResponseRenderer,
+            &collected,
+        )
+        .unwrap();
+        let json_resp: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let parts = json_resp["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 2, "{json_resp}");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[0]["inlineData"]["data"], "iVBORw0KGgo=");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/webp");
+        assert_eq!(parts[1]["inlineData"]["data"], "UklGRg==");
     }
 }
