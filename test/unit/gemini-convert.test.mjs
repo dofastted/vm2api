@@ -4699,3 +4699,30 @@ test('a history functionCall without a name is repaired from its functionRespons
   assert.ok(emptied.messages.every((m) => m.parts.length > 0))
   assert.equal(toolCalls(emptied).length, 0)
 })
+
+test('a nameless history functionCall is repaired from a padded id, and malformed contents still fail as a 400', () => {
+  const parse = (contents) =>
+    parseInboundToGemini('gemini', { contents }, { routeModel: 'gemini-4-hydrogen', routeStream: false })
+  const toolCalls = (ir) => ir.messages.flatMap((m) => m.parts).filter((p) => p.kind === 'tool_call')
+
+  // The call and its answer may carry the same id with different surrounding whitespace.
+  const padded = parse([
+    { role: 'user', parts: [{ text: 'read it' }] },
+    { role: 'model', parts: [{ functionCall: { id: ' call_7 ', args: { file_path: 'a.txt' } } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'call_7  ', name: 'read_file', response: { output: 'x' } } }] },
+    { role: 'user', parts: [{ text: 'go on' }] },
+  ])
+  assert.deepEqual(
+    toolCalls(padded).map((p) => [p.id, p.name]),
+    [['call_7', 'read_file']],
+  )
+
+  // The id lookup pass must not turn a malformed contents entry into a TypeError (no status); the later loop owns the 400.
+  for (const contents of [[null], [{ role: 'user' }], [{ role: 'user', parts: [{ text: 'ok' }] }, 'text']]) {
+    assert.throws(
+      () => parse(contents),
+      (error) => error.status === 400 && /parts array/.test(error.message),
+      JSON.stringify(contents),
+    )
+  }
+})
