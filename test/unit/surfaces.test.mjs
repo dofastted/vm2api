@@ -154,6 +154,63 @@ test('unclassified files warn by default and only fail under strict; registry in
   assert.match(broken[0], /path "src\/lib\/missing\/" does not exist/)
 })
 
+test('the registry never claims a Rust crate that is not on disk: each rule has a counterexample that breaks only it', (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  writeFile(root, 'src/lib/alpha/a.mjs')
+  fs.mkdirSync(path.join(root, 'scheduler/crates/real-a'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'scheduler/crates/real-b'), { recursive: true })
+  writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
+  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['node'] } } })
+  const surface = (id, extra = {}) => ({
+    id,
+    state: 'node',
+    route_groups: id === 'S1' ? ['grp_a'] : [],
+    tables: id === 'S1' ? ['tbl_a'] : [],
+    node_paths: id === 'S1' ? ['src/lib/alpha/'] : [],
+    rust_crates: [],
+    web_features: [],
+    ...extra,
+  })
+  const registry = (surfaces, infra = ['real-b']) => ({ shared_runtime: { rust_infra_crates: infra }, surfaces })
+  const check = (doc) => {
+    writeJson(root, 'contracts/surfaces.json', doc)
+    return validateRegistry(root)
+  }
+
+  // Baseline: a real crate claimed by a surface, a real infra crate, a planned crate that does not exist.
+  const base = () => registry([surface('S1', { rust_crates: ['real-a'], rust_planned_crates: ['future-a'] })])
+  assert.deepEqual(check(base()), [])
+
+  // Rule 1: rust_crates may only list crates that exist.
+  const ghost = base()
+  ghost.surfaces[0].rust_crates.push('ghost')
+  const ghostErrors = check(ghost)
+  assert.equal(ghostErrors.length, 1)
+  assert.match(ghostErrors[0], /S1: rust crate "ghost" does not exist/)
+
+  // Rule 2: a planned crate must not exist yet (it has to be moved to rust_crates once it does).
+  const arrived = base()
+  arrived.surfaces[0].rust_planned_crates.push('real-b')
+  const arrivedErrors = check(arrived)
+  assert.equal(arrivedErrors.length, 1)
+  assert.match(arrivedErrors[0], /S1: planned crate "real-b" now exists/)
+
+  // Rule 3: one planned crate has one planning surface.
+  const twice = base()
+  twice.surfaces.push(surface('S2', { rust_planned_crates: ['future-a'] }))
+  const twiceErrors = check(twice)
+  assert.equal(twiceErrors.length, 1)
+  assert.match(twiceErrors[0], /S2: planned crate "future-a" is already planned by S1/)
+
+  // Rule 4: rust_infra_crates may only list crates that exist.
+  const infra = registry(base().surfaces, ['real-b', 'ghost-infra'])
+  const infraErrors = check(infra)
+  assert.equal(infraErrors.length, 1)
+  assert.match(infraErrors[0], /rust_infra_crates: crate "ghost-infra" does not exist/)
+})
+
 test('checkFreeze resolves exact-file overrides before directory prefixes and enforces per-state labels', () => {
   const shared_runtime = { node_shared_core: ['src/server.mjs'] }
   const surfaces = [

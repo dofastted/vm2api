@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
+ "doc": "File-level business surface & runtime classification for the Node-to-Rust migration. Every file under src/ (excluding local-only gitignored secrets like src/lib/oauth/auth.js), every Rust crate under scheduler/crates/, every Go module, every script under scripts/, every web feature under web/src/features/, every route group in contracts/routes.json, and every written table in contracts/data-ownership.json is accounted for here. Exact file paths take precedence over directory prefixes; duplicate rules are forbidden. rust_crates lists only crates that exist under scheduler/crates; rust_planned_crates are target names that do not exist yet (the check fails if a planned crate appears on disk or a listed crate is missing). composition_roots are the only files allowed to import every surface (they wire the process together) and nothing may import them; node_shared_core is the leaf layer and must not import any surface. scripts/ci/check-surfaces.mjs enforces completeness and the per-surface freeze rule.",
  "states": ["node", "porting", "rust-canary", "rust", "retired"],
  "shared_runtime": {
   "composition_roots": [
@@ -212,7 +212,8 @@
     "src/lib/core/totp.mjs",
     "src/lib/http/web-dist.mjs"
    ],
-   "rust_crates": ["cp-common", "cp-core"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-common", "cp-core"],
    "web_features": ["auth", "welcome", "overview", "account"]
   },
   {
@@ -230,7 +231,8 @@
     "src/lib/core/intercept.mjs",
     "src/lib/db/repos/settings-repo.mjs"
    ],
-   "rust_crates": ["cp-config"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-config"],
    "web_features": ["settings", "specs", "models"]
   },
   {
@@ -278,7 +280,8 @@
     "src/lib/db/repos/usage-log-preds.mjs",
     "src/lib/db/repos/usage-logs-view.mjs"
    ],
-   "rust_crates": ["cp-logs", "gateway-store"],
+   "rust_crates": ["gateway-store"],
+   "rust_planned_crates": ["cp-logs"],
    "web_features": ["logs", "statistics", "errors", "risk"]
   },
   {
@@ -306,7 +309,8 @@
     "src/lib/db/repos/groups-repo.mjs",
     "src/lib/db/repos/users-repo.mjs"
    ],
-   "rust_crates": ["cp-access", "gateway-store"],
+   "rust_crates": ["gateway-store"],
+   "rust_planned_crates": ["cp-access"],
    "web_features": ["users", "keys"]
   },
   {
@@ -345,7 +349,8 @@
     "src/lib/db/repos/api-endpoints-repo.mjs",
     "src/lib/db/repos/proxies-repo.mjs"
    ],
-   "rust_crates": ["cp-accounts"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-accounts"],
    "web_features": ["proxies", "api-endpoints", "anthropic"]
   },
   {
@@ -372,7 +377,8 @@
     "src/lib/db/repos/backup-repo.mjs",
     "src/lib/db/repos/notify-audit-repo.mjs"
    ],
-   "rust_crates": ["cp-ops"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-ops"],
    "web_features": ["database", "system", "wrap"]
   },
   {
@@ -395,7 +401,8 @@
     "src/lib/db/repos/codex-runtime-repo.mjs",
     "src/lib/db/repos/credential-lifecycles-repo.mjs"
    ],
-   "rust_crates": ["cp-oauth"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-oauth"],
    "web_features": ["import", "lifecycles"]
   },
   {
@@ -409,7 +416,8 @@
     "src/lib/gemini/",
     "src/lib/db/repos/gemini-owners-repo.mjs"
    ],
-   "rust_crates": ["cp-gemini", "gateway-bin"],
+   "rust_crates": ["gateway-bin"],
+   "rust_planned_crates": ["cp-gemini"],
    "web_features": []
   },
   {
@@ -433,7 +441,8 @@
     "src/lib/admin/pricing.mjs",
     "src/lib/db/repos/redeem-codes-repo.mjs"
    ],
-   "rust_crates": ["cp-billing"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-billing"],
    "web_features": ["billing"]
   },
   {
@@ -469,7 +478,8 @@
     "src/lib/db/repos/vm-pools-repo.mjs",
     "src/lib/db/repos/vms-repo.mjs"
    ],
-   "rust_crates": ["cp-vm", "cp-cluster"],
+   "rust_crates": [],
+   "rust_planned_crates": ["cp-vm", "cp-cluster"],
    "web_features": ["vm", "fleet", "cluster", "afo"]
   }
  ]
