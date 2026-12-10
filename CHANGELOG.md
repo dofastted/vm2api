@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.166 — 2026-12-11 · 默认开启 Rust 三平台凭据健康管理（`enforce`）、补齐面板热切换与 CC 2.1.337 / PG18 单测基线（#3904、#3903、#3901）
+
+- **默认开启 Rust 三平台凭据健康管理（`enforce`）并打通面板配置热更新与回滚**（#3904）：
+  - `scheduler/crates/scheduler-proto/src/config.rs` / `scheduler/crates/gateway-store/src/scheduler_persistence.rs`：将 `CredentialHealthMode` 默认变体从 `Off` 切换为 `Enforce`（`ApiEndpoint` 保持 `Off`），并在 `load_config_snapshot` 中通过 `resolve_credential_health_policy_from_routing` 规整 `routing.json` 的 `credential_health`（显式 `off` / `shadow` 优先，缺省与未知值回落 `Enforce`）。
+  - `src/lib/scheduler/scheduler-runtime.mjs` / `src/lib/admin/routing-runtime.mjs` / `src/lib/admin/panel-routes.mjs` / `src/lib/admin/panel-api.mjs` / `src/config/routing.json`：将 `normalizeCredentialHealthPolicy` 缺省调整为 `'enforce'`，新增 `validateCredentialHealthRoutingPatch`（非法平台/模式返回 `400 invalid_credential_health`），并在 `loadRoutingConfig`、`persistRoutingPatch`、`applyValidatedRoutingPatch`、`buildRouting` 与默认 `src/config/routing.json` 全链路对齐三平台 `enforce` 缺省及 `notifySchedulerConfigChanged('credential_health_changed')` 热同步（支持 `PUT /api/panel/routing` / `PUT /admin/routing` 热切回 `shadow` / `off`）。
+  - **行为变化**：未显式声明 `credential_health` 的存量实例升级后即默认以 `enforce` 运行；`ControlPlane` 上报的恢复信号受 Rust `health_tracker.can_accept_control_plane_enable` 守卫约束。
+- **测试基线恢复与协议奇偶校准**（#3903、#3901）：
+  - #3903：将离线停摆的 `panel-vm-create.test.mjs`（25/25）与 `proxy-pool-bind.test.mjs`（31/31）迁移至 `openTestDatabase({ global: true, prefix })`（PG18），补齐 `await pool.flush()` 与 SOCKS5 版本/方法字节手破反例。
+  - #3901：锁定 Claude Code `2.1.337` + CRAG `6.0.17` + KVM SSOT 黄金基线及 `gateway-proto` / `outbound-parity.test.mjs` 协议奇偶断言。
+- **验证**（#3904 合入基线 `af15c108b`）：
+  - Rust：`cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets -- -D warnings` 与 `cargo +1.86.0 test --workspace --locked`（PG18 + Redis 8）全部通过；Node：`node --check`、`biome`、`npm run test:ci`（13/13）及 `scheduler-m3-runtime`（27/27）、`routing-runtime-load`（38/38）等 6 项关联单测全部通过；Rust `CredentialHealthMode` 与 Node `normalizeCredentialHealthPolicy` 双端手破验证均真实失败后恢复通过。
+
 ## 2.0.165 — 2026-12-11 · 蓝绿切换时调度引擎角色跟随 handover、被提升的网关从 PG 重新载入调度状态，嵌入模式下 Node 不再直写 PG（#3898，接管 #3897）
 
 - **蓝绿切换时调度引擎角色与网关 handover 角色同步**（#3898，接管 #3897；作者提交保留为祖先，我只多一个只加测试的提交；**调度 / 蓝绿切换的行为变化，所以单独发版**）：
