@@ -19,7 +19,7 @@
  *   VM2API_TEST_MEM_RESERVE_MB      default min(4096, 10% of RAM)
  *   VM2API_TEST_TIMINGS_FILE        default node_modules/.cache/vm2api/test-timings.json; 0 disables
  *
- * Auto concurrency is min(cores, half of the memory available right now divided
+ * Auto concurrency is min(half the cores, half of the memory available right now divided
  * by the per-worker budget). Half, because other jobs share the host and its
  * memory: a full run once took a 62G box down. The budget is a typical file's
  * footprint, not the kill limit above -- most files stay under 200MB -- so on
@@ -74,6 +74,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -103,6 +104,65 @@ const files = available
 if (!files.length) {
   console.error(`no *${suffix} files in ${dir}`)
   process.exit(2)
+}
+
+// A full run takes one of the machine-wide check slots shared with other checkouts and
+// repositories (scripts/check-slot.sh), and queues for it when they are all in use. A few
+// named files go straight through. CI owns its machine and never queues.
+const SLOT_MIN_FILES = 50
+if (
+  files.length >= SLOT_MIN_FILES &&
+  !process.env.CI &&
+  !process.env.VM2API_CHECK_SLOT_HELD &&
+  process.platform === 'linux'
+) {
+  // The queue and the run it starts are their own process group, so a signal to this
+  // process reaches all of it. A SIGKILL cannot be passed on: the run also holds the read
+  // end of a pipe from this process (fd 3), and stops when that closes.
+  const status = await new Promise((resolve) => {
+    const gate = spawn(
+      'bash',
+      [
+        path.join(import.meta.dirname, 'check-slot.sh'),
+        `vm2api ${path.basename(dir)}`,
+        process.execPath,
+        ...process.execArgv,
+        ...process.argv.slice(1),
+      ],
+      {
+        stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+        env: { ...process.env, VM2API_CHECK_SLOT_HELD: '1', VM2API_CHECK_SLOT_PARENT_FD: '3' },
+        detached: true,
+      },
+    )
+    const forward = (signal) => {
+      try {
+        process.kill(-gate.pid, signal)
+      } catch {}
+    }
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, forward)
+    // No bash, or it could not start: run without a slot, as check-slot.sh does without flock.
+    gate.on('error', (error) => {
+      console.error(`could not queue for a check slot (${error.message}); running without one`)
+      for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, forward)
+      resolve(null)
+    })
+    gate.on('exit', (code, signal) => resolve(code ?? 128 + (os.constants.signals[signal] ?? 0)))
+  })
+  if (status !== null) process.exit(status)
+}
+
+// Started by the queue above: stop, as on SIGTERM, when the process that queued goes away.
+if (process.env.VM2API_CHECK_SLOT_PARENT_FD) {
+  const fd = Number(process.env.VM2API_CHECK_SLOT_PARENT_FD)
+  delete process.env.VM2API_CHECK_SLOT_PARENT_FD
+  try {
+    const parent = new net.Socket({ fd, readable: true, writable: false })
+    parent.on('error', () => {})
+    parent.on('close', () => process.kill(process.pid, 'SIGTERM'))
+    parent.resume()
+    parent.unref()
+  } catch {}
 }
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
@@ -160,7 +220,10 @@ function resolveConcurrency(raw) {
   if (raw !== undefined && raw !== '' && raw !== 'auto') return Math.max(1, positiveInt(raw, 1))
   if (!raw && process.env.CI) return 1
   const byMemory = Math.floor(memAvailableMb() / 2 / budgetMb)
-  return Math.max(1, Math.min(os.availableParallelism(), byMemory))
+  // Half the cores: past that the full suite barely gets faster (on 64 cores, 4 workers 302s,
+  // 8 212s, 16 208s, 32 157s, bounded by the slowest file), and two runs holding the two
+  // machine-wide check slots then fit in the machine together.
+  return Math.max(1, Math.min(Math.floor(os.availableParallelism() / 2), byMemory))
 }
 
 function resolveTimingsFile(raw) {
