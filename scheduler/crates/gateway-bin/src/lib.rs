@@ -40,6 +40,50 @@ mod tests {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_daemon::router::CacheInvalidationSink;
     use serde_json::{Value, json};
+
+    /// The gateway adds four internal endpoints to the scheduler's (Node reaches two of them over the
+    /// scheduler socket); contracts/scheduler-ipc.json is the shared list. The scheduler's own 18 are
+    /// proven against its real router in scheduler-daemon/tests/ipc_contract.rs.
+    #[test]
+    fn gateway_internal_endpoints_match_the_ipc_manifest() {
+        use std::collections::BTreeSet;
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/scheduler-ipc.json")).unwrap();
+        let declared: BTreeSet<String> = contract["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e["served_on"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "scheduler_uds_embedded" || s == "gateway_http")
+            })
+            .map(|e| e["path"].as_str().unwrap().to_owned())
+            .collect();
+        let mut found = BTreeSet::new();
+        for src in [include_str!("scheduler_host.rs"), include_str!("proxy.rs")] {
+            let production = src.split("\n#[cfg(test)]").next().unwrap();
+            for line in production.lines() {
+                let t = line.trim_start();
+                if t.starts_with("//") {
+                    continue;
+                }
+                let mut rest = t;
+                while let Some(i) = rest.find("\"/internal/v1/") {
+                    let tail = &rest[i + 1..];
+                    let end = tail.find('"').unwrap();
+                    found.insert(tail[..end].to_owned());
+                    rest = &tail[end..];
+                }
+            }
+        }
+        assert_eq!(
+            found, declared,
+            "gateway route literals vs contracts/scheduler-ipc.json"
+        );
+    }
     use std::convert::Infallible;
     use std::path::PathBuf;
     use std::sync::Arc;
