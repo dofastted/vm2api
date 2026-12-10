@@ -992,6 +992,16 @@ function normalizeCredentialExpiresAtMs(raw) {
   return undefined
 }
 
+const CREDENTIAL_IMPORT_MAX_ATTEMPTS = 3
+
+function normalizeExpectedCredentialGeneration(raw) {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'string' && raw.trim() === '') return null
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 0) return null
+  return value
+}
+
 export async function importCodexAccountCredential(target, ref, payload = {}, { timeoutMs = 10_000, signal } = {}) {
   const accountRef = String(ref || '').trim()
   if (!accountRef) {
@@ -1016,26 +1026,95 @@ export async function importCodexAccountCredential(target, ref, payload = {}, { 
       upstreamSent: '0',
     }
   }
+  const explicitRaw = payload.expected_credential_generation ?? payload.expectedCredentialGeneration
+  const hasExplicitGen = explicitRaw !== undefined && explicitRaw !== null
+  let explicitGen = null
+  if (hasExplicitGen) {
+    explicitGen = normalizeExpectedCredentialGeneration(explicitRaw)
+    if (explicitGen === null) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_request',
+        error: 'expected_credential_generation must be a non-negative integer',
+        upstreamSent: '0',
+      }
+    }
+  }
   const credential = { ...payload.credential }
   if ('expires_at' in credential) {
     const normalizedExpMs = normalizeCredentialExpiresAtMs(credential.expires_at)
     if (normalizedExpMs !== undefined) credential.expires_at = normalizedExpMs
     else delete credential.expires_at
   }
-  return codexUdsRequest(target, {
-    method: 'PUT',
-    requestPath: `/internal/v1/accounts/${encodeURIComponent(accountRef)}/credential`,
-    body: {
-      env_generation: envGeneration,
-      credential,
-      expected_credential_generation: Number(
-        payload.expected_credential_generation ?? payload.expectedCredentialGeneration ?? 0,
-      ),
-    },
-    timeoutMs,
-    signal,
-    parseMode: 'json',
-  })
+  const requestPath = `/internal/v1/accounts/${encodeURIComponent(accountRef)}/credential`
+  if (hasExplicitGen) {
+    return codexUdsRequest(target, {
+      method: 'PUT',
+      requestPath,
+      body: {
+        env_generation: envGeneration,
+        credential,
+        expected_credential_generation: explicitGen,
+      },
+      timeoutMs,
+      signal,
+      parseMode: 'json',
+    })
+  }
+  let lastResult = null
+  for (let attempt = 0; attempt < CREDENTIAL_IMPORT_MAX_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) {
+      return (
+        lastResult || {
+          ok: false,
+          status: 0,
+          code: 'ABORT_ERR',
+          error: 'The operation was aborted',
+          upstreamSent: '0',
+        }
+      )
+    }
+    const health = await getSharedCodexAccountHealth(target, accountRef, { timeoutMs, signal })
+    // `health.ok` is the kernel's own account-health flag (the JSON body is spread over the transport
+    // result): it is false for an account with no credential yet or one that needs re-auth, which is
+    // exactly when a credential gets imported. Only the HTTP status says whether the kernel answered.
+    if (!(health?.status >= 200 && health.status < 300)) {
+      return health
+    }
+    // No credential file yet: the kernel sends `credential_generation: null` (the key is present) and compares
+    // an import against generation 0. A response without the key at all is not that, and stays an error.
+    const currentGen =
+      health.credential_generation === null ? 0 : normalizeExpectedCredentialGeneration(health.credential_generation)
+    if (currentGen === null) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'invalid_health_response',
+        error: 'codex kernel health response missing valid credential_generation',
+        upstreamSent: health.upstreamSent || '0',
+      }
+    }
+    const res = await codexUdsRequest(target, {
+      method: 'PUT',
+      requestPath,
+      body: {
+        env_generation: envGeneration,
+        credential,
+        expected_credential_generation: currentGen,
+      },
+      timeoutMs,
+      signal,
+      parseMode: 'json',
+    })
+    if (res?.ok) return res
+    lastResult = res
+    if (res?.status === 409 && res?.code === 'generation_conflict' && !signal?.aborted) {
+      continue
+    }
+    return res
+  }
+  return lastResult
 }
 
 export async function refreshCodexAccountCredential(target, ref, payload = {}, { timeoutMs = 60_000, signal } = {}) {
