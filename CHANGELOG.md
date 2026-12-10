@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.159 — 2026-12-11 · 三平台账号健康状态机 Rust SSOT 收敛、上游错误语义对齐与统一诊断 UI（#3876）
+
+- **Rust `credential-health` SSOT 与调度链路打通**（#3876）：
+  - 在 `scheduler/crates/credential-health` 收敛 Anthropic / OpenAI Codex / Google Gemini 三平台账号凭据、Scoped 容量与通道路径三轴状态机；`Finding` 新增可选 `http_status`（仅 `>= 400` 附加）、240 字符脱敏摘要 `message`、可信 `action_url`（白名单仅限 `https://{accounts,support}.google.com/...`）及滑窗 `strikes` 进度，并在 `clear_recoverable` 支持 `clear_ban` 人工解封。
+  - **三平台上游错误映射对齐**：Anthropic `400` 区分 `organization_disabled` / `credit_balance` / `identity_verification_required`，被动头同步投喂 `5h` / `7d` / `7d_oi`（`group:fable`）及 `QuotaWindow.recovered`；Codex 区分 `401` 令牌吊销与 10m 探测 `auth_rejected`、`402 deactivated_workspace`、180m 滑窗 3 次 403 升级封禁（前两次 10m 冷却并展示 `count/threshold`）及未确认耗尽 `429` 瞬时短冷却（30s–120s），HTML/边缘 403 归 `proxy_egress`；Gemini `503 MODEL_CAPACITY_EXHAUSTED` 不记账号负面惩罚，`403` 提取可信验证/申诉链接。
+  - **调度器与 PG18 持久化**：新增迁移 `034_credential_health_states.sql`（不破坏既有 `PersistedHealthSlot` 兼容）；默认保持 `health_mode: off` 向后兼容，仅在各主池切换至 `enforce` 时由 Rust SSOT 统一接管不可用/封禁/模型级冷却与持久化。
+- **Node 控制面与 Web 统一诊断面板**（#3876）：
+  - Node 节点视图输出 `health_mode`、`health_verdict` 与 `model_cooldowns`，并通过 `POST /api/panel/vms/:id/cooldown/clear` 与 `POST /api/panel/gemini/environments/:id/recover` 透传 `{ clear_ban }` 至 `rt.unrestNode`（同步清理 `src/lib/oauth/import-commit.mjs` 重复声明）。
+  - Web 新增 [health-verdict.ts](web/src/lib/health-verdict.ts) 与 [health-status-badges.tsx](web/src/features/vm/health-status-badges.tsx)；在 `health_mode === 'enforce'` 时，`vm-status.ts` 对三平台（含 Gemini）统一由 `verdictPrimaryView` 投影状态并保留手动关调度/无凭证守卫，表格与详情页提供作用域胶囊与三轴证据弹窗（含「一键恢复」及管理员二次确认「强制解封」）。`off` / `shadow` 保持原有逻辑不变。
+- **验证**（合入树 `d95a5ea0d` 及 #3876 head `edf24c6f5`）：
+  - Rust：`cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets -- -D warnings` 与 `cargo +1.86.0 test --workspace --locked` 全部通过；Node：`node --check`、PG18 + Redis 8 + `kin-scheduler` 下 `npm run test:ci` 13/13（302 项通过）及 `schedule-state` / `scheduler-m3-runtime` / `pg-integration` 等 6 个关联套件（126 项通过，验证迁移 `034`）全部通过；Web：`test:ci` 9/9（144 项）、`vm-status.test.ts` 72/72、关联测试 3/3（32 项）、`tsc -b` 与 `vite build` 全部通过；Rust `codex.rs` 403 strike 与 Web `enforcedVerdictView` 两处手破验证均真实失败后恢复转绿；GitHub PR #3876 全部 CI 通过。
+  - **未验证**：默认配置仍为 `off`，生产机 `ph24` 切换 `enforce` 后的真实线上流量裁决分布、Go `worker/`（本次未改）与 ARM64 镜像留待发布构建及后续灰度观测。
+
 ## 2.0.158 — 2026-12-11 · 测试基础设施：每个测试文件独立 `TMPDIR` 并在留下进程 / 临时文件时判失败（#3822）、测试库从迁移好的模板克隆且迁移锁按 schema（#3823）、RPM 断言避开分钟边界（#3835）；面板内升级重启提示加 5 分钟上限（#3873，接管 #3838）
 
 本版是四个低风险合并：三个测试基础设施 PR 来自 panjinhe，一个面板文案接管 PR 来自 DoyoDia 的 #3838。除下面写明的迁移运行器可选参数外，不改生产路径。
