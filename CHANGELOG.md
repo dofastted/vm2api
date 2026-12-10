@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.155 — 2026-12-10 · 官方 Claude Code 在会话开头先后执行两种本地斜杠命令后不再 `403 fp3_mismatch`（#3849，接管 #3830，Fixes #3764）
+
+- **官方 CC 身份校验：开头连续本地命令段里“带 caveat 的完整命令记录”也算 fp3 候选**（#3849，接管 dofastted 的 #3830；作者提交保留为祖先；我只补夹具，生产代码是作者原样，JS 与 Rust 对称）：
+  - 改前：开启 `routing.compatibility.claude_code_only` 后，官方 CLI 在第一句话之前先执行一条**不带** `<local-command-caveat>` 的本地命令（如 `/model`）、再执行一条**带** caveat 的命令（如 `/effort high`），fp3 候选里没有那条带 caveat 的命令记录，整个会话稳定被本地拒绝 `403 claude_code_only`（原因 `fp3_mismatch`，#3764）。
+  - 改后：`consumeLeadingMetaWrappers` 多返回 `hasCaveat`，`firstUserTextAfterLocalCommands` 改为 `scanLeadingLocalCommandRun`，在开头那一段连续命令块里把带 caveat 的完整命令记录追加为候选（只追加，原候选顺序不变）；Rust `gateway-proto/src/inbound.rs` 对称。遇到普通块、assistant 边界、非法 wrapper、非文本块就停。
+  - **行为变化（身份校验的放行集合变宽）**：上述会话形状从 403 变为放行；其它形状不变，新增的 5 条反例仍判不通过。
+- **我补的测试**：夹具 `test/fixtures/official-cc-compatibility.json`（Node 与 Rust 共用）只加 5 条“每条只违反一条规则”的反例（命令前没有任何 caveat、caveat 不延续到 stdout 块、caveat 命令之后出现非法 wrapper / 非文本块、caveat 之前的非 caveat wrapper），不新增测试文件。对两侧扫描函数手破 9 处，原用例只拦下 4 处，补完后 Node 9/9、Rust 9/9 被拦下（Rust 没有在补用例前单独跑）。
+- **验证**（接管 PR 的合并树，`origin/dev` 上三次，最后一次在含 #3857 的 `dev` 上）：`npm run test:ci` 296/296、298/298；`strict-official-cc-verifier` 174 → 201 全过；`cargo +1.86.0 test -p gateway-proto` 112/112（含共享夹具对齐测试）；其余 7 个关联文件与基线 pass/fail 数完全相同（基线里本来就有的失败，如 `crag-opt2a-upgrade-bridge` 14/17、`persona-outbound-contract` 202/208，我没有逐个查原因）；GitHub `backend` / `ci` / `rust` 通过。
+  - **没有验证**：真实 Claude Code 会话端到端（夹具全是合成文本，#3764 的线上现象我没有复现）；其它 Claude Code 版本的 fp3 采样字符是否与既有候选相撞；Node 22 容器复跑。
+  - **未决**：assistant 边界之后“此前收集的命令保留”（其余非法出口都清空）没有专门用例，我不确定这是有意还是遗漏。
+
 ## 2.0.154 — 2026-12-10 · 分组池模型白名单与新旧 Anthropic 分级、默认提示词预设池、回包提示词遮蔽（池 / 成员 / 单槽三级）与注入 Token 扣减（#3857）、同版带出的测试修复（#3861）
 
 本版的功能只有 #3857 一个 PR（另有 #3861 一个只改测试的修复，见最后一条）：72 个文件、+5401/−175，由另一个会话以维护者身份合入，我没有逐处手破它；下面写的是读它的 diff、对匹配逻辑做新旧对照探针之后的结论，以及它自己的验收文本里写的内容，两者分开写。它含两个迁移、改了调度准入、改了回包流水与计费口径，所以单独发版。
