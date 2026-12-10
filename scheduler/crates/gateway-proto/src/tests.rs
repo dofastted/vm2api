@@ -4226,3 +4226,45 @@ fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
         );
     }
 }
+
+#[test]
+fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_flat_tool_wire_mapping() {
+    let raw_baseline = include_str!(
+        "../../../../scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json"
+    );
+    let baseline: serde_json::Value =
+        serde_json::from_str(raw_baseline).expect("valid baseline json");
+    assert_eq!(baseline["claude_version"], "2.1.337");
+    assert_eq!(baseline["crag_version"], "6.0.17");
+    let tools = &baseline["outbound_messages"]["tools"];
+    assert_eq!(tools["flat_1to1"], true);
+    assert_eq!(tools["forbid_mcp_ext_prefix"], true);
+    assert_eq!(tools["zero_tool_array"], true);
+
+    let cases = tools["cases"]
+        .as_array()
+        .expect("outbound_messages.tools.cases array");
+    assert!(!cases.is_empty());
+    let spec = current_spec();
+    for case in cases {
+        let raw = case["raw"].as_str().expect("case.raw");
+        let expected_wire = case["wire"].as_str().expect("case.wire");
+        let actual_wire = wire_tool_name_with_spec(raw, false, false, true, None, false, &spec);
+        assert_eq!(
+            actual_wire, expected_wire,
+            "wire_tool_name_with_spec mismatch for {raw}"
+        );
+        assert!(
+            !actual_wire.starts_with("mcp__ext__"),
+            "forbidden mcp__ext__ prefix for {raw}: {actual_wire}"
+        );
+        if !(raw.starts_with("mcp__") && raw.split("__").count() == 3) {
+            let sanitized = sanitize_flat_anthropic_tool_name(raw);
+            assert_eq!(
+                sanitized, expected_wire,
+                "sanitize_flat_anthropic_tool_name mismatch for {raw}"
+            );
+            assert!(!sanitized.starts_with("mcp__ext__"));
+        }
+    }
+}
