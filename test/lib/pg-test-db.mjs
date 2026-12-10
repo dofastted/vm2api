@@ -107,6 +107,8 @@ export async function openTestDatabase({
         driver: 'postgres',
         connectionString: schemaUrl,
         enableAggregator,
+        // The schema is this test's alone: no reason to queue behind every other test's migrations.
+        migrationLockScope: 'schema',
       })
       const pgPool = getPgPool()
       let closed = false
@@ -134,7 +136,7 @@ export async function openTestDatabase({
   const pgPool = createPgPool(pgCfg, { maxOverride: 4 })
   let db = null
   try {
-    await applyPgMigrations(pgPool)
+    await applyPgMigrations(pgPool, { lockScope: 'schema' })
     db = await createPgSyncDb(pgCfg)
     db.engine = 'postgres'
     db[DB_INSTANCE_ID] = `postgres:${schema}`

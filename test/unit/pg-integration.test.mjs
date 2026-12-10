@@ -750,6 +750,39 @@ test('applyPgMigrations enforces lock_timeout and retries on 55P03 without block
   })
 })
 
+test('a schema-scoped migration lock ignores the global lock and still serializes its own schema', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl, schema) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-scope-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    fs.writeFileSync(path.join(tmpDir, '001_base.sql'), 'CREATE TABLE scope_tbl (id TEXT PRIMARY KEY);\n')
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 4 })
+    const holder = await pool.connect()
+    try {
+      // Another migrator holds the database-wide lock: a schema-scoped run does not wait for it.
+      await holder.query("SELECT pg_advisory_lock(hashtext('vm2api_schema_migrations_v1'))")
+      assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: tmpDir, lockScope: 'schema' }), ['001_base.sql'])
+      await holder.query("SELECT pg_advisory_unlock(hashtext('vm2api_schema_migrations_v1'))")
+
+      // A second migrator on the same schema does wait.
+      fs.writeFileSync(path.join(tmpDir, '002_col.sql'), 'ALTER TABLE scope_tbl ADD COLUMN note TEXT;\n')
+      await holder.query('SELECT pg_advisory_lock(hashtext($1))', [`vm2api_schema_migrations_v1:${schema}`])
+      let done = false
+      const run = applyPgMigrations(pool, { migrationsDir: tmpDir, lockScope: 'schema' }).finally(() => {
+        done = true
+      })
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      assert.equal(done, false)
+      await holder.query('SELECT pg_advisory_unlock(hashtext($1))', [`vm2api_schema_migrations_v1:${schema}`])
+      assert.deepEqual(await run, ['002_col.sql'])
+    } finally {
+      holder.release()
+      await pool.end()
+    }
+  })
+})
+
 test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
   skip: !PG_URL,
 }, async (t) => {

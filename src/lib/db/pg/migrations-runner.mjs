@@ -82,10 +82,20 @@ async function connectWithRetry(pool, { maxAttempts = 10, baseDelayMs = 300 } = 
   throw lastErr
 }
 
-async function acquireAdvisoryLock(client, { timeoutMs = 30_000 } = {}) {
+// 'global' (the default) is one lock for the whole database, which also keeps two releases
+// of the control plane that disagree on the key from migrating at once during a blue-green
+// switch. 'schema' locks only the schema being migrated: for callers that own a fresh schema,
+// like the unit tests, which otherwise queue every migration in the run behind one lock.
+async function lockKeyFor(client, lockScope) {
+  if (lockScope !== 'schema') return MIGRATION_LOCK_KEY
+  const res = await client.query('SELECT current_schema() AS schema')
+  return `${MIGRATION_LOCK_KEY}:${res.rows?.[0]?.schema ?? ''}`
+}
+
+async function acquireAdvisoryLock(client, key, { timeoutMs = 30_000 } = {}) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [MIGRATION_LOCK_KEY])
+    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [key])
     if (res.rows?.[0]?.locked) return true
     if (Date.now() >= deadline) {
       throw new Error('timed out waiting for PostgreSQL schema migration advisory lock')
@@ -94,9 +104,9 @@ async function acquireAdvisoryLock(client, { timeoutMs = 30_000 } = {}) {
   }
 }
 
-async function releaseAdvisoryLock(client) {
+async function releaseAdvisoryLock(client, key) {
   try {
-    await client.query('SELECT pg_advisory_unlock(hashtext($1))', [MIGRATION_LOCK_KEY])
+    await client.query('SELECT pg_advisory_unlock(hashtext($1))', [key])
   } catch {}
 }
 
@@ -194,6 +204,7 @@ export async function applyPgMigrations(
     lockTimeoutMs,
     maxLockRetries = DEFAULT_MAX_LOCK_RETRIES,
     lockRetryDelayMs = DEFAULT_LOCK_RETRY_DELAY_MS,
+    lockScope = 'global',
   } = {},
 ) {
   const files = listPgMigrationFiles(migrationsDir)
@@ -201,8 +212,10 @@ export async function applyPgMigrations(
   const effectiveMaxLockRetries = Math.max(0, Number.isFinite(maxLockRetries) ? Math.trunc(maxLockRetries) : 0)
   const client = await connectWithRetry(pool, { maxAttempts, baseDelayMs })
   let advisoryLocked = false
+  let lockKey = MIGRATION_LOCK_KEY
   try {
-    advisoryLocked = await acquireAdvisoryLock(client)
+    lockKey = await lockKeyFor(client, lockScope)
+    advisoryLocked = await acquireAdvisoryLock(client, lockKey)
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
@@ -330,7 +343,7 @@ export async function applyPgMigrations(
     return results
   } finally {
     if (advisoryLocked) {
-      await releaseAdvisoryLock(client)
+      await releaseAdvisoryLock(client, lockKey)
     }
     client.release()
   }
