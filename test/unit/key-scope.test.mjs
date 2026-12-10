@@ -335,3 +335,59 @@ test('ApiKeyStore bounds _keySnapshots LRU and deletes empty rpmBuckets after ex
   assert.equal(state.count, 0)
   assert.equal(store.rpmBuckets.has('k3'), false, 'expired empty RPM bucket deleted from Map')
 })
+
+test('keyScopeFromRequest preserves resource and tenant permission_tier without widening unpinned resource keys', () => {
+  assert.deepEqual(keyScopeFromRecord({ group_type: 'all', allowed_vms: '["vm-01"]' }), {
+    group_type: 'all',
+    allowed_vms: [],
+    vm_pool_id: null,
+  })
+  assert.deepEqual(keyScopeFromRequest({ apiKeyKind: 'master', apiKeyRecord: { permission_tier: 'resource' } }), {
+    group_type: 'all',
+    allowed_vms: [],
+    vm_pool_id: null,
+  })
+
+  const unpinnedResourceScope = keyScopeFromRequest({
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'key-res-unpinned',
+      permission_tier: 'resource',
+      owner_id: 'supplier-a',
+      group_type: 'all',
+      allowed_vms: '[]',
+    },
+  })
+  assert.equal(unpinnedResourceScope.permission_tier, 'resource')
+  assert.equal(keyAllowsVm(unpinnedResourceScope, claude), false)
+  assert.equal(keyAllowsVm(unpinnedResourceScope, codex), false)
+
+  const pinnedResourceScope = keyScopeFromRequest({
+    apiKeyKind: 'managed',
+    apiKeyRecord: {
+      id: 'key-res-pinned',
+      permission_tier: 'resource',
+      owner_id: 'supplier-a',
+      group_type: 'all',
+      allowed_vms: '["vm-01"]',
+    },
+  })
+  assert.equal(keyAllowsVm(pinnedResourceScope, claude), true)
+  assert.equal(keyAllowsVm(pinnedResourceScope, codex), false)
+
+  for (const rec of [
+    { id: 'key-ten-1', permission_tier: 'tenant', owner_id: 'supplier-a', group_type: 'anthropic', allowed_vms: '[]' },
+    {
+      id: 'key-ten-legacy',
+      permission_tier: 'platform',
+      owner_id: 'supplier-a',
+      group_type: 'anthropic',
+      allowed_vms: '[]',
+    },
+  ]) {
+    const tenantScope = keyScopeFromRequest({ apiKeyKind: 'managed', apiKeyRecord: rec })
+    assert.equal(tenantScope.permission_tier, 'tenant')
+    assert.equal(keyAllowsVm(tenantScope, claude), true)
+    assert.equal(keyAllowsVm(tenantScope, codex), false)
+  }
+})

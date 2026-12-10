@@ -1,6 +1,34 @@
 # Changelog
 
 
+## 2.0.145 — 2026-12-10 · Node 侧 API Key 分层权限准入、远端小文件读取上限与证据路径约束（#3414）
+
+- **Node 侧 Key 准入补回分层权限**（#3414，外部作者 Niutopia；作者原头合入，我未改动；维护者 12-08 已认可修复方向）：
+  - 改前：`keyScopeFromRecord` 不返回 `permission_tier`，`keyAllowsVm` 里 `resource` / `tenant` 两条分层分支在 Node 路径上读到的永远是 `undefined`：没有绑定 VM 的 `resource` Key 被当成全通 Key；`group_type` 为 `anthropic` / `openai`、`allowed_vms` 为空的 `tenant` Key（含带 `owner_id` 的历史租户 Key）被拒绝全部 VM。
+  - 改后：非 `platform` 层级带出 `permission_tier`；有 `owner_id` 却是 `platform` 的收敛为 `tenant`（与 Rust 网关 `gateway-store/src/auth.rs` 一致）；池缓存键加库实例前缀。
+  - **行为变化（权限语义）**：Node 回退路径上，未绑定 VM 的 `resource` Key 现在拒绝全部 VM，空 `allowed_vms` 的 `tenant` Key 现在放行同平台 VM。生产数据面主线是 Rust 网关，这只影响仍走 Node 的请求。
+- **远端文件读取与 SSH 执行**（#3414）：`readRemoteFileNoFollow` 的 `maxBytes < 65536` 时解码出乱码（`execCollect` 丢的是 base64 前部）已修；`execCollect` 用 `StringDecoder` 处理跨 chunk 多字节字符，stdout 保留前缀、stderr 保留尾部；`connectSsh` 在握手超时或同步 connect 抛错时销毁跳板 socket；远端临时文件目录改用 `path.posix.dirname`。**这是潜伏缺陷**：线上只有 `direct-link`（16 KiB）与 `crag-license`（32 KiB）传小上限，读的都是小文件。
+- **证据存储**（#3414）：读取与删除前把数据库里的相对路径限制在证据根目录内，拒绝符号链接与非常规文件，`gunzip` 加输出上限，截断尾部时去掉落单的代理项字符。防御性加固，不是已知被利用的漏洞。
+- **测试**：3 个新用例并入既有文件（`key-scope` 10 -> 11、`remote-fs` 1 -> 4、`evidence-store` 由 dev 上的 0/1（仍用已删除的 SQLite 夹具）迁到 PG18 夹具后 15/15）。
+- **验证**：
+  - 验证树为 `origin/dev`（`f9c95198cbcc46c9604db2144f2106bbc46cc618`）合入 #3414：`npm run test:ci` 296/296；21 个关联测试文件逐个与 dev 基线对照，18 个完全相同（其中 6 个基线上本来就有失败）；把 4 个源文件分别换回 dev 版本，PR 的新用例都变红。
+  - 手破 25 处单点变异：9 处被拦下、15 处存活（冗余防线、等价变异与未覆盖项已在 PR 验收评论里逐项归类）；4 个组合变异全部被拦下。
+  - 未验证：真实 sshd 上的远端读取（BSD / macOS 分支未测）、Node 回退路径下 `resource` / `tenant` Key 的端到端请求、`execCollect` 全部调用点的输出大小、Node 22 容器复跑、`ph24`。
+
+
+## 2.0.144 — 2026-12-10 · 账号池删除补全引用检查并与 `scheduler_pools` 同事务双写、Key 绑池并发串行化；稳定 `panel-public-boot` 测试（#3342、#3802）
+
+- **账号池（`vm_pools`）一致性加固**（#3342，外部作者 Niutopia；作者原头合入，我未改动）：
+  - 改前：① `deleteVmPoolAsync` 只数 `api_keys.vm_pool_id`。我在 dev 上实测，只被 `api_key_pool_bindings` 引用（`vm_pool_id` 为空）的池可以被删除，绑定被静默带走；面板绑 Key 只把默认池写进 `vm_pool_id`，所以多池 Key 的非默认池会踩到。② `vm_pools` 与 `scheduler_pools` 的镜像写入在池写入之后另行执行，且函数体包在 `try { … } catch {` 里，失败被吞，两边会不一致。③ 删池与 Key 新增 / 更新没有互斥。
+  - 改后：① 删池同时数 `vm_pool_id`、`default_pool_id`、`api_key_pool_bindings`，被引用时 409 `vm_pool_in_use`；② 池创建 / 更新 / 删除与 `scheduler_pools` 镜像在同一个数据库事务里，任一失败整体回滚（`scheduler_pool_name_taken` 等映射为 409），`vm_ids` 去重，成员唯一键冲突映射为 `vm_in_other_pool`；③ 带 `vm_pool_id` 的 Key 新增 / 更新与删池在事务里取按池的 `pg_advisory_xact_lock`，锁内再确认池存在（路由层本来就校验池存在，这是防并发的第二道）。
+  - **行为变化**：删池在“仅被绑定表或 `default_pool_id` 引用”时由成功变为 409；镜像失败不再被吞，会让池写入整体失败；带 `vm_pool_id` 的 Key 新增 / 更新多一次事务和一把按池的锁。没有迁移，没有配置项变化。
+- **稳定 `panel-public-boot` 测试**（#3802，外部作者 Niutopia；作者原头合入）：`3-OS machine_profile` 用例断言 `cpu_cores >= 8`，而画像目录里有 6 核机型，该断言时不时失败（同用例单跑 25 次，dev 失败 7 次、PR 0 次）。改为断言公开特征携带画像自己的 `cpu_cores`。只改测试，无生产变化。
+- **验证**：
+  - 验证树为 `origin/dev` 合入 #3342：`npm run test:ci` 295/295；`vm-pools.test.mjs` dev 基线 0/3（仍用已删除的 SQLite 夹具）-> 8/8；`impact-tests` 选出的 70 个关联文件，在同一个 dev 提交上对照基线与 PR 树，69 个完全相同（其中 19 个基线上本来就有失败，我没有逐个查原因），唯一不同的是 `vm-pools`。#3802 在独立的 dev 合并树上验证（与 #3342 无共同文件，没有在两者合并后的树上整体再跑）。
+  - 手破 #3342 共 15 处：11 处被拦下；存活 4 处：3 处是冗余防线（计数里的 `default_pool_id` / 绑定表两臂互为冗余、`vm-pools.mjs` 的去重与 repo 层重复），**1 处是未覆盖路径**：`isMemberUniqueViolation` 整个改成恒假仍全绿，“并发 23505 映射为 `vm_in_other_pool`”这条映射没有用例。#3802 的断言对 `cpu_cores` 派生的常数 / 加一变异都变红。
+  - 未验证：真实控制面上的建池 / 绑 Key / 删池端到端；多实例（蓝绿）下的锁行为；线上存量数据里“仅绑定表引用的池”的盘点；Node 22 容器复跑；`ph24`。
+
+
 ## 2.0.143 — 2026-12-10 · 修复后端 `ws` / `ip-address` 与 Web `zod` / `vite` / `seroval` / `decode-uri-component` 的已知安全公告（#3478）
 
 - **依赖安全补丁**（#3478，外部作者 DNAlec；作者原头合入，我未改动）：
