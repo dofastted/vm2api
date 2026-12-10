@@ -740,6 +740,7 @@ async function commitImportedCodexVm({
   catalogClientVersion = 'auto',
   routingConfig = {},
   poolScheduler = null,
+  schedulerRuntime = null,
   slotRegistry = null,
   lifecycleTracker = null,
   codexKernelOps = {},
@@ -835,6 +836,10 @@ async function commitImportedCodexVm({
     if (reopened) Object.assign(existing, getVm(cfg.paths.project, existing.id) || {})
     // The Rust scheduler keeps its own penalty for a revoked grant; clear it too (#2086).
     poolScheduler?.unrestCodexNode?.(existing.id)
+    const healthRt = schedulerRuntime || poolScheduler?.schedulerRuntime
+    void healthRt
+      ?.notifyCredentialReplaced?.(formatNodeKey('codex_vm', existing.id), { source: 'refresh' })
+      .catch(() => {})
   }
   try {
     const email = saved.email || existing.codex?.email || null
@@ -7287,7 +7292,11 @@ export function createPanelHandler(ctx) {
           const codex = isCodexVm(currentVm)
           const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
           if (typeof rt?.unrestNode === 'function') {
-            await rt.unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id)).catch(() => {})
+            await rt
+              .unrestNode(formatNodeKey(codex ? 'codex_vm' : 'claude_vm', id), {
+                ...(body.clear_ban ? { clearBan: true } : {}),
+              })
+              .catch(() => {})
           } else if (codex) {
             ctx.poolScheduler?.unrestCodexNode?.(id)
           } else {
@@ -7320,14 +7329,30 @@ export function createPanelHandler(ctx) {
       // POST /api/panel/vms/:id/cooldown/clear — drop 401/quota leftover so the slot re-enters
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/cooldown\/clear$/.test(p)) {
         const id = p.split('/')[4]
+        const body = await readBody(req, 8192).catch(() => ({}))
+        const clearBan = Boolean(body?.clear_ban)
+        const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+        const hasUnrest = typeof rt?.unrestNode === 'function'
         const result = panel.clearVmCooldown({
           cfg,
           accountQuota,
           poolScheduler: ctx.poolScheduler,
           schedulerRuntime: ctx.schedulerRuntime,
           id,
+          clearBan,
+          skipRuntimeUnrest: hasUnrest,
         })
         if (result.status) return json(res, result.status, result.body)
+        if (hasUnrest) {
+          const vm = getVm(cfg.paths.project, id)
+          if (vm) {
+            await rt
+              .unrestNode(formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id), {
+                ...(clearBan ? { clearBan: true } : {}),
+              })
+              .catch(() => {})
+          }
+        }
         return json(res, 200, result)
       }
       // POST /api/panel/vms/:id/circuit/reset — clear Rust node penalty for a Claude slot
@@ -9884,6 +9909,7 @@ export function createPanelHandler(ctx) {
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              schedulerRuntime: ctx.schedulerRuntime,
               slotRegistry,
               lifecycleTracker,
               codexKernelOps: ctx.codexKernelOps,
@@ -10134,6 +10160,7 @@ export function createPanelHandler(ctx) {
               catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
               routingConfig: ctx.routingConfig,
               poolScheduler: ctx.poolScheduler,
+              schedulerRuntime: ctx.schedulerRuntime,
               slotRegistry,
               lifecycleTracker,
               codexKernelOps: ctx.codexKernelOps,
@@ -10545,6 +10572,16 @@ export function createPanelHandler(ctx) {
                   { lifecycleTracker },
                 )
               } catch {}
+              const healthRt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+              void healthRt
+                ?.observeCredentialHealth?.({
+                  node_key: formatNodeKey('codex_vm', id),
+                  source: 'refresh',
+                  http_status: Number(tok.status) || 401,
+                  error_code: 'oauth_revoked',
+                  grant_dead: true,
+                })
+                .catch(() => {})
             }
             const message = revoked ? 'GPT OAuth 凭证已被吊销，需重新授权导入' : 'GPT OAuth 刷新失败，请重新导入'
             return json(res, 502, {
@@ -10554,6 +10591,14 @@ export function createPanelHandler(ctx) {
           }
           // upsert 已在锁内完成（并发轮换时采用对方新票）；成功=活票：清掉陈旧吊销标并解除 Rust 节点惩罚。
           ctx.poolScheduler?.unrestCodexNode?.(id)
+          const healthRtOk = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          void healthRtOk
+            ?.observeCredentialHealth?.({
+              node_key: formatNodeKey('codex_vm', id),
+              source: 'refresh',
+              http_status: 200,
+            })
+            .catch(() => {})
           try {
             persistCodexCredentialState(cfg.paths.project, id, {
               error: null,

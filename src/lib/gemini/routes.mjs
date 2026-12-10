@@ -17,6 +17,7 @@ import { isDbOpen } from '../db/database.mjs'
 import { requestedPoolIdFromHeaders } from '../protocol/pool-prompt-policy.mjs'
 import { PLATFORM_SCOPE, normalizeOwnerId, ownerScopeFromRequest } from '../admin/resource-owner.mjs'
 import { panelIdentity } from '../admin/panel-acl.mjs'
+import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { isConfirmedPermanentBan403 } from './error-policy.mjs'
 import {
   applyAutoStopPending,
@@ -1602,6 +1603,9 @@ function environmentView(
     restrict_reasons: [...restrictReasons],
     unavailable_reasons: availabilityState === 'unavailable' ? [...unavailableReasons] : [],
     schedule_state: scheduleState,
+    health_mode: liveNode?.health_mode ?? null,
+    health_verdict: liveNode?.health_verdict ?? null,
+    model_cooldowns: Array.isArray(liveNode?.model_cooldowns) ? liveNode.model_cooldowns : [],
     ...(effectiveValidationUrl ? { validation_url: effectiveValidationUrl } : {}),
     ...(effectiveAppealUrl ? { appeal_url: effectiveAppealUrl } : {}),
     ...(restricted
@@ -2112,10 +2116,13 @@ export function reconcileGeminiAccountCheck(
     lifecycleTracker = null,
     deadSlotReaper = null,
     getRoutingConfig = null,
+    schedulerRuntime = null,
+    getSchedulerRuntime = null,
     ownerUserId = null,
     manual = false,
   } = {},
 ) {
+  const healthRt = (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
   if (!envId || !refreshed || typeof refreshed !== 'object') return { changed: false }
   const account = refreshed.account && typeof refreshed.account === 'object' ? refreshed.account : null
   const authState = refreshed.auth_state
@@ -2263,6 +2270,15 @@ export function reconcileGeminiAccountCheck(
       })
     } catch {}
     armAutoStop('reauth_required', endDetail)
+    void healthRt
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('gemini_env', envId),
+        source: 'kernel_health',
+        http_status: Number.isSafeInteger(account?.http_status) ? account.http_status : 401,
+        error_code: account?.error_code || 'reauth_required',
+        grant_dead: true,
+      })
+      .catch(() => {})
   } else if (eligibility && BLOCKING_CHECK_ELIGIBILITIES.has(eligibility)) {
     const confirmedBan = eligibility === 'ineligible' ? confirmedGeminiCheckBanReason(account) : null
     if (confirmedBan) {
@@ -2294,6 +2310,15 @@ export function reconcileGeminiAccountCheck(
         })
       } catch {}
       armAutoStop(confirmedBan, endDetail)
+      void healthRt
+        ?.observeCredentialHealth?.({
+          node_key: formatNodeKey('gemini_env', envId),
+          source: 'kernel_health',
+          http_status: Number.isSafeInteger(account?.http_status) ? account.http_status : 403,
+          error_code: account?.error_code || confirmedBan,
+          upstream_reason: upstreamReason,
+        })
+        .catch(() => {})
     } else {
       const validationUrl = safeGoogleValidationUrl(account?.validation_url)
       const upstreamReason =
@@ -2319,6 +2344,15 @@ export function reconcileGeminiAccountCheck(
           state: eligibility,
         })
       } catch {}
+      void healthRt
+        ?.observeCredentialHealth?.({
+          node_key: formatNodeKey('gemini_env', envId),
+          source: 'kernel_health',
+          http_status: Number.isSafeInteger(account?.http_status) ? account.http_status : 403,
+          error_code: account?.error_code || eligibility,
+          ...(upstreamReason ? { upstream_reason: upstreamReason } : {}),
+        })
+        .catch(() => {})
     }
   } else if (authState === 'authorized' && (account?.state === 'ok' || account?.state === 'partial')) {
     const cancelReason = manual ? 'manual_refresh_recovered' : 'refresh_recovered'
@@ -2369,6 +2403,13 @@ export function reconcileGeminiAccountCheck(
           state: isSched ? 'authorized' : 'disabled',
         })
       } catch {}
+      void healthRt
+        ?.observeCredentialHealth?.({
+          node_key: formatNodeKey('gemini_env', envId),
+          source: 'kernel_health',
+          http_status: 200,
+        })
+        .catch(() => {})
     }
   }
   if (changed) geminiScheduler?.invalidateCatalogCache?.()
@@ -2391,6 +2432,7 @@ export async function checkGeminiAccounts({
   deadSlotReaper = null,
   getRoutingConfig = null,
   syncSchedulerConfig = null,
+  getSchedulerRuntime = null,
   tokenRefreshSkewSecs = 600,
   tokenRefreshStaggerMs = 250,
   now = () => Date.now(),
@@ -2510,6 +2552,7 @@ export async function checkGeminiAccounts({
             lifecycleTracker,
             deadSlotReaper,
             getRoutingConfig,
+            getSchedulerRuntime,
             ownerUserId,
             manual: false,
           })
@@ -2555,6 +2598,7 @@ export async function checkGeminiAccounts({
         lifecycleTracker,
         deadSlotReaper,
         getRoutingConfig,
+        getSchedulerRuntime,
         ownerUserId,
         manual: false,
       })
@@ -5922,6 +5966,8 @@ export function createGeminiPanelHandler({
       }
       if (action === 'recover') {
         if (runId !== undefined || req.method !== 'POST') return fail(404, 'not_found')
+        const body = await readBody(req, 4096).catch(() => ({}))
+        const clearBan = Boolean(body?.clear_ban)
         const actor = actorFromReq(req)
         cancelPendingGeminiAutoStop(id, {
           actor,
@@ -5932,7 +5978,7 @@ export function createGeminiPanelHandler({
         try {
           await callHost('clear-eligibility', { id, verified: false })
         } catch {}
-        await geminiScheduler?.clearRestriction?.(id)
+        await geminiScheduler?.clearRestriction?.(id, { clearBan })
         try {
           const slotId = canonicalSlotId(id, 'gemini')
           if (
@@ -6453,6 +6499,7 @@ export function createGeminiPanelHandler({
                 lifecycleTracker,
                 deadSlotReaper,
                 getRoutingConfig,
+                getSchedulerRuntime,
                 ownerUserId,
                 manual: false,
               })
@@ -6517,6 +6564,7 @@ export function createGeminiPanelHandler({
           lifecycleTracker,
           deadSlotReaper,
           getRoutingConfig,
+          getSchedulerRuntime,
           ownerUserId,
           manual: true,
         })
@@ -6812,6 +6860,11 @@ export function createGeminiPanelHandler({
           })
           syncDiscoveredAgySlotModels(completed)
           await geminiScheduler?.clearRestriction?.(id)
+          const healthRtReauth =
+            (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
+          void healthRtReauth
+            ?.notifyCredentialReplaced?.(formatNodeKey('gemini_env', id), { source: 'refresh' })
+            .catch(() => {})
           geminiScheduler?.invalidateCatalogCache?.()
           await triggerSchedulerSync('gemini_reauthorize')
           return ok(toEnvView(completed, { id, ownerUserId }))
@@ -6867,6 +6920,11 @@ export function createGeminiPanelHandler({
         })
         syncDiscoveredAgySlotModels(completed)
         await geminiScheduler?.clearRestriction?.(id)
+        const healthRtAuth =
+          (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
+        void healthRtAuth
+          ?.notifyCredentialReplaced?.(formatNodeKey('gemini_env', id), { source: 'refresh' })
+          .catch(() => {})
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_reauthorize')
         return ok(toEnvView(completed))

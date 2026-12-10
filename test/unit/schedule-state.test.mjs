@@ -548,5 +548,7 @@ test('projectTwoStateStatus projects canonical 2-state availability + restricted
   assert.equal(mapRestrictReasonCode('rest_period'), 'active_hours_rest')
   assert.equal(mapRestrictReasonCode('quota_5h_header'), 'quota_gate_reached')
   assert.equal(mapUnavailableReasonCode('organization_disabled'), 'permanent_ban')
+  assert.equal(mapUnavailableReasonCode('ban_suspected'), 'ban_suspected')
+  assert.equal(mapUnavailableReasonCode('node_cooldown:ban_suspected'), 'ban_suspected')
   assert.equal(mapUnavailableReasonCode('proxy_required'), 'proxy_not_ready')
 })

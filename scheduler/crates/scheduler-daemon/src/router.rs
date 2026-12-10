@@ -13,7 +13,9 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CacheInvalidateRequest,
     CacheInvalidateResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
     ContinuingNodesQuery, ContinuingNodesResponse, DrainRequest, DrainResponse, ExplainResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, LeaseId, LiveSnapshotResponse,
+    HealthBreakerResetRequest, HealthBreakerResetResponse, HealthCredentialReplacedRequest,
+    HealthCredentialReplacedResponse, HealthObserveRequest, HealthObserveResponse, HealthResponse,
+    HealthShadowReportResponse, HeartbeatRequest, HeartbeatResponse, LeaseId, LiveSnapshotResponse,
     ReleaseOutcome, ReleaseRequest, ReleaseResponse, ScheduleError, SchedulerEvent,
     StickyDeleteResponse, StickyListResponse, StickyQuery, SwitchRequest, TelemetryBatchRequest,
     TelemetryBatchResponse, UnrestRequest, UnrestResponse,
@@ -100,6 +102,19 @@ pub fn build_router_with_cache_sink(
             get(handle_get_daily_continuing),
         )
         .route("/internal/v1/admin/unrest", post(handle_unrest))
+        .route("/internal/v1/health/observe", post(handle_health_observe))
+        .route(
+            "/internal/v1/health/credential-replaced",
+            post(handle_health_credential_replaced),
+        )
+        .route(
+            "/internal/v1/health/shadow-report",
+            get(handle_health_shadow_report),
+        )
+        .route(
+            "/internal/v1/health/breaker/reset",
+            post(handle_health_breaker_reset),
+        )
         .route(
             "/internal/v1/cache/invalidate",
             post(handle_cache_invalidate),
@@ -252,6 +267,7 @@ impl Drop for LeaseDeliveryStream {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
         }
     }
@@ -278,6 +294,7 @@ fn lease_guarded_json_response(
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
             return Err(ApiError(ScheduleError::BadRequest(format!(
                 "failed to serialize acquire response: {err}"
@@ -403,6 +420,33 @@ async fn handle_unrest(
     Json(req): Json<UnrestRequest>,
 ) -> Json<UnrestResponse> {
     Json(state.engine.unrest(req))
+}
+
+async fn handle_health_observe(
+    State(state): State<AppState>,
+    Json(req): Json<HealthObserveRequest>,
+) -> Json<HealthObserveResponse> {
+    Json(state.engine.observe_health(req))
+}
+
+async fn handle_health_credential_replaced(
+    State(state): State<AppState>,
+    Json(req): Json<HealthCredentialReplacedRequest>,
+) -> Json<HealthCredentialReplacedResponse> {
+    Json(state.engine.credential_replaced(req))
+}
+
+async fn handle_health_shadow_report(
+    State(state): State<AppState>,
+) -> Json<HealthShadowReportResponse> {
+    Json(state.engine.health_shadow_report())
+}
+
+async fn handle_health_breaker_reset(
+    State(state): State<AppState>,
+    Json(req): Json<HealthBreakerResetRequest>,
+) -> Json<HealthBreakerResetResponse> {
+    Json(state.engine.reset_health_breaker(req))
 }
 
 async fn handle_cache_invalidate(

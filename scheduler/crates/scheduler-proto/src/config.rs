@@ -489,6 +489,36 @@ pub struct ActiveHoursWindow {
     pub utc_offset_minutes: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialHealthMode {
+    #[default]
+    Off,
+    Shadow,
+    Enforce,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CredentialHealthPolicy {
+    #[serde(default)]
+    pub claude: CredentialHealthMode,
+    #[serde(default)]
+    pub codex: CredentialHealthMode,
+    #[serde(default)]
+    pub gemini: CredentialHealthMode,
+}
+
+impl CredentialHealthPolicy {
+    pub const fn mode_for_node_type(self, node_type: NodeType) -> CredentialHealthMode {
+        match node_type {
+            NodeType::ClaudeVm => self.claude,
+            NodeType::CodexVm => self.codex,
+            NodeType::GeminiEnv => self.gemini,
+            NodeType::ApiEndpoint => CredentialHealthMode::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
@@ -505,6 +535,8 @@ pub struct ConfigSnapshot {
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_quota: Option<AnthropicQuotaPolicy>,
+    #[serde(default)]
+    pub credential_health: CredentialHealthPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]

@@ -17,11 +17,12 @@ use crate::runtime_view::persist_api_endpoint_key_cooldown;
 use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
-    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, DailySessionCreationDto, DrainResponse,
-    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
-    NodeCapacityConfig, NodePenaltyDto, NodeType, PoolConfig, PoolId, PoolMemberConfig, PoolRole,
-    PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto,
-    StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
+    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
+    DailySessionCreationDto, DrainResponse, GlobalPromptPolicy, IntraTierStrategy, JevProfile,
+    MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodePenaltyDto, NodeType,
+    PersistedCredentialHealthDto, PoolConfig, PoolId, PoolMemberConfig, PoolRole, PromptMaskMode,
+    Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
+    StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -271,15 +272,96 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Load persisted long-lived credential health states (gracefully empty if table is absent).
+    pub async fn load_credential_health_states(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<PersistedCredentialHealthDto>, StoreError> {
+        let now_i64 = now_ms as i64;
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let has_table = client
+                    .query_one(
+                        "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .map(|r| r.get::<_, bool>(0))
+                    .unwrap_or(false);
+                if !has_table {
+                    return Ok(Vec::new());
+                }
+                let rows = match client
+                    .query(
+                        "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
+                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+                         FROM scheduler_credential_health_states
+                         WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+                         ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
+                        &[&now_i64],
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) if is_pg_missing_table(&e) => return Ok(Vec::new()),
+                    Err(e) => return Err(StoreError::Database(e.to_string())),
+                };
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let nt_raw: String = r.get(0);
+                    let Some(node_type) = parse_node_type(&nt_raw) else {
+                        continue;
+                    };
+                    let node_id: String = r.get(1);
+                    let axis: String = r.get(2);
+                    let scope_kind: String = r.get(3);
+                    let scope_id: String = r.get(4);
+                    let channel: String = r.get(5);
+                    let code: String = r.get(6);
+                    let source: String = r.get(7);
+                    let observed_at_ms: i64 = r.get(8);
+                    let until_ms: i64 = r.get(9);
+                    let confirm_deadline_ms: i64 = r.get(10);
+                    let history_json: String = r.get(11);
+                    let obs_u64 = observed_at_ms.max(0) as u64;
+                    out.push(PersistedCredentialHealthDto {
+                        node_key: CompactString::from(format!("{nt_raw}:{node_id}")),
+                        node_type,
+                        node_id: CompactString::from(node_id),
+                        channel: CompactString::from(channel),
+                        axis: CompactString::from(axis),
+                        scope_kind: CompactString::from(scope_kind),
+                        scope_id: CompactString::from(scope_id),
+                        code: CompactString::from(code),
+                        source: CompactString::from(source),
+                        observed_at_ms: obs_u64,
+                        until_ms: until_ms.max(0) as u64,
+                        confirm_deadline_ms: confirm_deadline_ms.max(0) as u64,
+                        history_json,
+                        updated_at_ms: obs_u64,
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
-    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`) atomically to PostgreSQL 18.
+    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
+    /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
             + batch.penalty_deletes.len()
             + batch.sticky_reset_watermarks.len()
-            + batch.daily_session_creations.len();
+            + batch.daily_session_creations.len()
+            + batch.credential_health_upserts.len()
+            + batch.credential_health_deletes.len();
         if total == 0 {
             return Ok(0);
         }
@@ -345,6 +427,42 @@ impl SchedulerPersistenceStore {
                 .or_insert_with(|| d.clone());
         }
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
+        let mut health_upsert_map: HashMap<
+            (NodeType, String, String, String, String),
+            PersistedCredentialHealthDto,
+        > = HashMap::with_capacity(batch.credential_health_upserts.len());
+        for h in &batch.credential_health_upserts {
+            health_upsert_map.insert(
+                (
+                    h.node_type,
+                    h.node_id.to_string(),
+                    h.axis.to_string(),
+                    h.scope_kind.to_string(),
+                    h.scope_id.to_string(),
+                ),
+                h.clone(),
+            );
+        }
+        let health_upserts: Vec<PersistedCredentialHealthDto> =
+            health_upsert_map.into_values().collect();
+        let mut health_delete_map: HashMap<
+            (String, String, String, String, String),
+            CredentialHealthDeleteKeyDto,
+        > = HashMap::with_capacity(batch.credential_health_deletes.len());
+        for d in &batch.credential_health_deletes {
+            health_delete_map.insert(
+                (
+                    d.node_type.as_str().to_owned(),
+                    d.node_id.to_string(),
+                    d.axis.to_string(),
+                    d.scope_kind.to_string(),
+                    d.scope_id.to_string(),
+                ),
+                d.clone(),
+            );
+        }
+        let health_deletes: Vec<CredentialHealthDeleteKeyDto> =
+            health_delete_map.into_values().collect();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
@@ -649,6 +767,149 @@ impl SchedulerPersistenceStore {
                         )
                         .await
                         .map_err(|e| StoreError::Database(e.to_string()))?;
+                    }
+                }
+
+                if !health_upserts.is_empty() || !health_deletes.is_empty() {
+                    let has_health_table = tx
+                        .query_one(
+                            "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL",
+                            &[],
+                        )
+                        .await
+                        .map(|r| r.get::<_, bool>(0))
+                        .unwrap_or(false);
+                    if has_health_table {
+                        if !health_upserts.is_empty() {
+                            let node_types: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.node_type.as_str().to_owned())
+                                .collect();
+                            let node_ids: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.node_id.to_string())
+                                .collect();
+                            let axes: Vec<String> =
+                                health_upserts.iter().map(|h| h.axis.to_string()).collect();
+                            let scope_kinds: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.scope_kind.to_string())
+                                .collect();
+                            let scope_ids: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.scope_id.to_string())
+                                .collect();
+                            let channels: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.channel.to_string())
+                                .collect();
+                            let codes: Vec<String> =
+                                health_upserts.iter().map(|h| h.code.to_string()).collect();
+                            let sources: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.source.to_string())
+                                .collect();
+                            let observed_ats: Vec<i64> = health_upserts
+                                .iter()
+                                .map(|h| h.observed_at_ms as i64)
+                                .collect();
+                            let untils: Vec<i64> =
+                                health_upserts.iter().map(|h| h.until_ms as i64).collect();
+                            let confirm_deadlines: Vec<i64> = health_upserts
+                                .iter()
+                                .map(|h| h.confirm_deadline_ms as i64)
+                                .collect();
+                            let histories: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    if h.history_json.is_empty() {
+                                        "[]".to_owned()
+                                    } else {
+                                        h.history_json.clone()
+                                    }
+                                })
+                                .collect();
+                            let updated_ats: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    if h.updated_at_ms > 0 {
+                                        ms_to_iso(h.updated_at_ms)
+                                    } else {
+                                        now_iso.clone()
+                                    }
+                                })
+                                .collect();
+                            tx.execute(
+                                "INSERT INTO scheduler_credential_health_states (
+                                    node_type, node_id, axis, scope_kind, scope_id, channel, code,
+                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+                                 )
+                                 SELECT * FROM UNNEST(
+                                    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                                    $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
+                                    $11::bigint[], $12::text[], $13::text[]
+                                 )
+                                 ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
+                                    channel = EXCLUDED.channel,
+                                    code = EXCLUDED.code,
+                                    source = EXCLUDED.source,
+                                    observed_at_ms = EXCLUDED.observed_at_ms,
+                                    until_ms = EXCLUDED.until_ms,
+                                    confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
+                                    history_json = EXCLUDED.history_json,
+                                    updated_at = EXCLUDED.updated_at",
+                                &[
+                                    &node_types,
+                                    &node_ids,
+                                    &axes,
+                                    &scope_kinds,
+                                    &scope_ids,
+                                    &channels,
+                                    &codes,
+                                    &sources,
+                                    &observed_ats,
+                                    &untils,
+                                    &confirm_deadlines,
+                                    &histories,
+                                    &updated_ats,
+                                ],
+                            )
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        }
+                        if !health_deletes.is_empty() {
+                            let node_types: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.node_type.as_str().to_owned())
+                                .collect();
+                            let node_ids: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.node_id.to_string())
+                                .collect();
+                            let axes: Vec<String> =
+                                health_deletes.iter().map(|d| d.axis.to_string()).collect();
+                            let scope_kinds: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.scope_kind.to_string())
+                                .collect();
+                            let scope_ids: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.scope_id.to_string())
+                                .collect();
+                            tx.execute(
+                                "DELETE FROM scheduler_credential_health_states AS t
+                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+                                   AS d(node_type, node_id, axis, scope_kind, scope_id)
+                                 WHERE t.node_type = d.node_type
+                                   AND t.node_id = d.node_id
+                                   AND t.axis = d.axis
+                                   AND t.scope_kind = d.scope_kind
+                                   AND t.scope_id = d.scope_id",
+                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids],
+                            )
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        }
                     }
                 }
 
@@ -1467,6 +1728,7 @@ impl SchedulerPersistenceStore {
             nodes,
             codex_quota: Default::default(),
             anthropic_quota: None,
+            credential_health: Default::default(),
         }))
     }
 }
