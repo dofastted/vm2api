@@ -750,7 +750,7 @@ test('applyPgMigrations enforces lock_timeout and retries on 55P03 without block
   })
 })
 
-test('a schema-scoped migration lock ignores the global lock and still serializes its own schema', {
+test('a schema-scoped migration ignores the global lock, serializes its own schema and builds indexes without waiting', {
   skip: !PG_URL,
 }, async (t) => {
   await withTestSchema(PG_URL, async (schemaUrl, schema) => {
@@ -761,13 +761,20 @@ test('a schema-scoped migration lock ignores the global lock and still serialize
     const holder = await pool.connect()
     try {
       // Another migrator holds the database-wide lock: a schema-scoped run does not wait for it.
-      await holder.query("SELECT pg_advisory_lock(hashtext('vm2api_schema_migrations_v1'))")
+      // Try, never wait: a statement queued on an advisory lock is a transaction that other tests'
+      // CREATE INDEX CONCURRENTLY would wait for in turn.
+      const take = async (key) => {
+        while (!(await holder.query('SELECT pg_try_advisory_lock(hashtext($1)) AS ok', [key])).rows[0].ok) {
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      }
+      await take('vm2api_schema_migrations_v1')
       assert.deepEqual(await applyPgMigrations(pool, { migrationsDir: tmpDir, lockScope: 'schema' }), ['001_base.sql'])
       await holder.query("SELECT pg_advisory_unlock(hashtext('vm2api_schema_migrations_v1'))")
 
       // A second migrator on the same schema does wait.
       fs.writeFileSync(path.join(tmpDir, '002_col.sql'), 'ALTER TABLE scope_tbl ADD COLUMN note TEXT;\n')
-      await holder.query('SELECT pg_advisory_lock(hashtext($1))', [`vm2api_schema_migrations_v1:${schema}`])
+      await take(`vm2api_schema_migrations_v1:${schema}`)
       let done = false
       const run = applyPgMigrations(pool, { migrationsDir: tmpDir, lockScope: 'schema' }).finally(() => {
         done = true
@@ -776,6 +783,26 @@ test('a schema-scoped migration lock ignores the global lock and still serialize
       assert.equal(done, false)
       await holder.query('SELECT pg_advisory_unlock(hashtext($1))', [`vm2api_schema_migrations_v1:${schema}`])
       assert.deepEqual(await run, ['002_col.sql'])
+
+      // An index build does not wait for transactions elsewhere in the database, as
+      // CREATE INDEX CONCURRENTLY would: nobody else can see this schema.
+      fs.writeFileSync(
+        path.join(tmpDir, '003_idx_notx.sql'),
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_scope_tbl_note ON scope_tbl (note);\n',
+      )
+      await holder.query('BEGIN')
+      await holder.query('SELECT txid_current()')
+      try {
+        const applied = await Promise.race([
+          applyPgMigrations(pool, { migrationsDir: tmpDir, lockScope: 'schema' }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('index build waited on another transaction')), 5000),
+          ),
+        ])
+        assert.deepEqual(applied, ['003_idx_notx.sql'])
+      } finally {
+        await holder.query('ROLLBACK')
+      }
     } finally {
       holder.release()
       await pool.end()

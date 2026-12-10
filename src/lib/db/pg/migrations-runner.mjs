@@ -86,6 +86,9 @@ async function connectWithRetry(pool, { maxAttempts = 10, baseDelayMs = 300 } = 
 // of the control plane that disagree on the key from migrating at once during a blue-green
 // switch. 'schema' locks only the schema being migrated: for callers that own a fresh schema,
 // like the unit tests, which otherwise queue every migration in the run behind one lock.
+// Such a schema has no other readers or writers, so its indexes are built without
+// CONCURRENTLY: a concurrent build waits for every older transaction in the database, and
+// two of them in different schemas can wait for each other until PostgreSQL calls it a deadlock.
 async function lockKeyFor(client, lockScope) {
   if (lockScope !== 'schema') return MIGRATION_LOCK_KEY
   const res = await client.query('SELECT current_schema() AS schema')
@@ -276,7 +279,7 @@ export async function applyPgMigrations(
                 }
               }
               try {
-                await client.query(stmt)
+                await client.query(idxTarget && lockScope === 'schema' ? stmt.replace(/\bCONCURRENTLY\s+/i, '') : stmt)
                 break
               } catch (err) {
                 if (effectiveLockTimeoutMs > 0 && isLockTimeoutError(err) && attempt < effectiveMaxLockRetries) {

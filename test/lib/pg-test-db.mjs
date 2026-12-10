@@ -145,7 +145,7 @@ async function buildTemplate(baseUrl) {
       await admin.query(`CREATE DATABASE "${name}"`)
       const pool = new pg.Pool({ connectionString: databaseUrl(baseUrl, name), max: 2 })
       try {
-        await applyPgMigrations(pool)
+        await applyPgMigrations(pool, { lockScope: 'schema' })
       } finally {
         await pool.end().catch(() => {})
       }
