@@ -307,6 +307,72 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         assert "validation_url" not in env1["account"]
         assert host.last_inference[ids[1]][1]["state"] == "completed"
 
+        # The probe also runs when only account.models knows the models (call_models not pulled yet).
+        host._eligibility_probe_next_at.pop(ids[1], None)
+        env1["call_models"] = []
+        env1["account"] = {
+            "state": "ok",
+            "eligibility": "verification_required",
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=3",
+            "models": [{"id": "gemini-4-neon"}],
+            "checked_at": "2030-01-01T00:00:00+00:00",
+        }
+        with (
+            patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")),
+            patch.object(host, "refresh_account"),
+            patch.object(
+                host, "_probe_eligibility_via_inference", return_value=(True, None)
+            ) as models_only_probe,
+        ):
+            assert host._schedule_eligibility_probe_locked(ids[1]) is True
+            deadline = _t.monotonic() + 3.0
+            while ids[1] in getattr(host, "_eligibility_probing", set()) and _t.monotonic() < deadline:
+                _t.sleep(0.02)
+            models_only_probe.assert_called_once()
+        assert "eligibility" not in env1["account"]
+
+        # `clear-eligibility`: the panel's recover (verified=false) and a successful test-chat (verified=true).
+        blocked = {
+            "state": "ok",
+            "eligibility": "verification_required",
+            "error_code": "gemini_account_verification_required",
+            "error_message": "Verify your account to continue.",
+            "http_status": 403,
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=4",
+            "upstream_reason": "VALIDATION_REQUIRED",
+            "models": [{"id": "gemini-4-neon"}],
+        }
+        env1["account"] = dict(blocked)
+        recovered = host._request("clear-eligibility", {"id": ids[1], "verified": False})
+        assert recovered["cleared"] is True
+        for key in ("eligibility", "error_code", "error_message", "http_status", "validation_url", "upstream_reason"):
+            assert key not in env1["account"], key
+        assert env1["account"]["models"] == [{"id": "gemini-4-neon"}]
+        # recover does not claim the account was verified, and on a clean account it does nothing
+        assert "eligibility_verified_at" not in env1["account"]
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": False})["cleared"] is False
+        env1["account"] = dict(blocked)
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
+        assert "eligibility_verified_at" in env1["account"]
+        # A successful test-chat vouches for the account even when nothing was marked blocked.
+        env1["account"] = {"state": "ok", "models": [{"id": "gemini-4-neon"}]}
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
+        assert "eligibility_verified_at" in env1["account"]
+        # An unknown environment is a 404, not a silent success.
+        try:
+            host._request("clear-eligibility", {"id": "gemini-" + "f" * 24, "verified": True})
+            raise AssertionError("expected Failure(404)")
+        except impl.Failure as failure:
+            assert 404 in failure.args or getattr(failure, "status", None) == 404, failure.args
+        # Inference success also clears a residue that is only a 403 status (no eligibility, no known code).
+        env1["account"] = {"state": "ok", "http_status": 403, "models": [{"id": "gemini-4-neon"}]}
+        assert host._clear_eligibility_on_inference_success_locked(ids[1]) is True
+        assert "http_status" not in env1["account"]
+        # The HTTP control surface accepts the operation.
+        host_source = (ROOT / "scripts/gemini-host.py").read_text()
+        allow_list = host_source[host_source.index('if operation not in {\n                "list",\n                "redeem",') :][:1500]
+        assert '"clear-eligibility"' in allow_list
+
 
 # 2. The kernel policy keys #1704 added are withheld from a payload read as older
 # than 0.4.5, which is the combination that broke v1.4.193+ against the pinned

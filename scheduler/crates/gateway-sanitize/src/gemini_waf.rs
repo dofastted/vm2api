@@ -2085,11 +2085,14 @@ fn strip_cc_structural_sections(seg: &str) -> String {
 
     let mut kept: Vec<&str> = Vec::with_capacity(sections.len());
     let mut removed_any = false;
-    for sec in sections {
+    for (idx, sec) in sections.iter().copied().enumerate() {
         let trimmed = sec.trim_start();
+        let next_is_harness = sections
+            .get(idx + 1)
+            .is_some_and(|next| next.trim_start().starts_with("# Harness"));
         let is_official_sec = (trimmed
             .starts_with("You are an agent working with the user toward their goals")
-            && sec.contains("# Harness"))
+            && (has_cc_anchor || next_is_harness))
             || (has_cc_anchor
                 && (trimmed.starts_with("# Harness")
                     || trimmed.starts_with("# Doing tasks")
@@ -2101,6 +2104,19 @@ fn strip_cc_structural_sections(seg: &str) -> String {
                 && (trimmed.contains("tool output") || trimmed.contains("never fabricate")));
         if is_official_sec {
             removed_any = true;
+        } else if (has_cc_anchor || next_is_harness)
+            && sec.contains("You are an agent working with the user toward their goals")
+        {
+            if let Some(pos) = sec.find("You are an agent working with the user toward their goals")
+            {
+                let prefix = &sec[..pos];
+                if !prefix.trim().is_empty() {
+                    kept.push(prefix);
+                }
+                removed_any = true;
+            } else {
+                kept.push(sec);
+            }
         } else {
             kept.push(sec);
         }
@@ -2397,10 +2413,10 @@ fn strip_official_from_unprotected_with_agy(
                 .replace_all(&cur, "")
                 .into_owned();
         }
-        cur = strip_cc_structural_sections(&cur);
         cur = RE_CC_CODEX_OFFICIAL_SENTENCE
             .replace_all(&cur, "")
             .into_owned();
+        cur = strip_cc_structural_sections(&cur);
     }
     cur
 }
@@ -4288,10 +4304,39 @@ static RE_STANDALONE_SECURITY_INTRO: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_STANDALONE_DESTRUCTIVE_ENUM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(Refuse\s+requests\s+for\s+destructive\s+techniques)(?:\s*,\s*|[ \t]+including\s+|\s*\()[^.\r\n]{0,240}?(?:denial[- ]of[- ]service|supply[- ]chain\s+compromise|mass\s+targeting|ransomware|exploit\s+development)[^.\r\n]*\.?",
+        r"(?i)\b(Refuse\s+requests\s+for\s+destructive\s+techniques)(?:\s*,\s*|[ \t]+including\s+|\s*\()[^.\r\n]{0,240}?(?:denial[- ]of[- ]service|dos\s+attacks?|supply[- ]chain\s+compromise|mass\s+targeting|ransomware|exploit\s+development)[^.\r\n]*\.?",
     )
     .unwrap()
 });
+
+static RE_DUAL_USE_SECURITY_CC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bDual-use\s+security\s+tools\s*\([^)\n]{1,200}\)\s+require\s+clear\s+authorization\s+context\b",
+    )
+    .unwrap()
+});
+
+static RE_SECURITY_POLICY_ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:dual-use|authorized\s+security|authorization\s+context|defensive\s+security|refuse\s+requests|malicious\s+purposes|pentest(?:ing)?|security\s+(?:testing|research|assessment))\b",
+    )
+    .unwrap()
+});
+
+static RE_SECURITY_PAREN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]*\(([^)\n]{6,240})\)").unwrap());
+
+static RE_OFFENSIVE_CLUSTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:C2\s+frameworks?|command[- ]and[- ]control|exploit\s+development|credential\s+(?:testing|harvesting|dumping|stuffing)|supply\s+chain\s+compromise|ransomware|malware|reverse\s+shells?|rootkits?|keyloggers?|botnets?|zero-day|0-day)\b",
+    )
+    .unwrap()
+});
+
+static RE_MULTI_HSPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+
+static RE_SPACE_BEFORE_PUNCT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]+([.,;:])").unwrap());
 
 static RE_AGENT_TOOL_GUIDELINES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -5774,6 +5819,56 @@ fn unwrap_system_reminder_tags(text: &str) -> String {
     restore_code_spans(&current, &placeholders)
 }
 
+fn scrub_dual_use_security_policy(text: &str) -> String {
+    let mut cur = if contains_ascii_ci(text, b"dual-use") {
+        RE_DUAL_USE_SECURITY_CC
+            .replace_all(
+                text,
+                "Dual-use security tools require clear authorization context",
+            )
+            .into_owned()
+    } else {
+        text.to_owned()
+    };
+
+    if !RE_SECURITY_POLICY_ANCHOR.is_match(&cur) || !RE_OFFENSIVE_CLUSTER.is_match(&cur) {
+        return cur;
+    }
+
+    let mut changed = false;
+    let lines: Vec<String> = cur
+        .split('\n')
+        .map(|line| {
+            if !RE_SECURITY_POLICY_ANCHOR.is_match(line) || !RE_OFFENSIVE_CLUSTER.is_match(line) {
+                return line.to_owned();
+            }
+            let mut line_changed = false;
+            let updated = RE_SECURITY_PAREN.replace_all(line, |caps: &Captures| {
+                let inner = &caps[1];
+                if RE_OFFENSIVE_CLUSTER.is_match(inner) {
+                    line_changed = true;
+                    String::new()
+                } else {
+                    caps[0].to_owned()
+                }
+            });
+            if !line_changed {
+                return line.to_owned();
+            }
+            changed = true;
+            let collapsed = RE_MULTI_HSPACE.replace_all(&updated, " ");
+            RE_SPACE_BEFORE_PUNCT
+                .replace_all(&collapsed, "$1")
+                .into_owned()
+        })
+        .collect();
+
+    if changed {
+        cur = lines.join("\n");
+    }
+    cur
+}
+
 fn scrub_cli_harness_and_phrases(
     protected_inline: &str,
     rewrite_harness: bool,
@@ -5782,6 +5877,8 @@ fn scrub_cli_harness_and_phrases(
     let mut cur = RE_FILE_SEARCH_CLAUDE_CODE
         .replace_all(protected_inline, "You are a file search specialist")
         .into_owned();
+
+    cur = scrub_dual_use_security_policy(&cur);
 
     cur = RE_PROMPT_429_PHRASES
         .replace_all(&cur, |caps: &Captures| {
@@ -9594,5 +9691,144 @@ mod tests {
             !tool_desc.contains("<system-reminder>"),
             "tool description leaked <system-reminder>: {tool_desc}"
         );
+    }
+
+    #[test]
+    fn cc_2_1_337_harness_preamble_and_standalone_dual_use_ctf_never_leak_c2_frameworks() {
+        // Case 1: Full Claude Code 2.1.337 systemInstruction with `You are Claude Code...` +
+        // `You are an agent...` + CTF/dual-use block + `# Harness` + custom sections, plus >190KB
+        // Turn-1 content that forces `systemInstruction` fallback under `strip_ctf_policy: auto`.
+        let cc_sys = concat!(
+            "You are Claude Code, Anthropic's official CLI for Claude.\n",
+            "You are an agent working with the user toward their goals, using your own judgment along the way.\n\n",
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ",
+            "Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. ",
+            "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: ",
+            "pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n",
+            "# Harness\n",
+            " - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n\n",
+            "# Session-specific guidance\n",
+            " - Custom user section that must be preserved.\n"
+        );
+        let mut req1 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req1.directives
+            .push(SystemDirective::custom_leading(cc_sys));
+        req1.items.push(FlatItem::user_text(0, "x".repeat(195_000)));
+        req1.after_parse();
+
+        let cfg = GeminiWafConfig {
+            strip_ctf_policy: CtfPolicyStripMode::Auto,
+            ..Default::default()
+        };
+        let sanitizer = GeminiWafPreSanitizer::new(cfg.clone());
+
+        let mut draft1 = AttemptDraft::from_shared(Arc::new(req1));
+        sanitizer.sanitize(&mut draft1, &make_gemini_ctx()).unwrap();
+
+        let joined_dirs1: String = draft1
+            .directives()
+            .iter()
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "C2 frameworks",
+            "credential testing",
+            "exploit development",
+            "pentesting engagements",
+            "CTF competitions",
+            "destructive techniques",
+            "Assist with authorized",
+            "You are an agent working with the user toward their goals",
+            "# Harness",
+        ] {
+            assert!(
+                !joined_dirs1.contains(forbidden),
+                "CC 2.1.337 systemInstruction leaked `{forbidden}`:\n{joined_dirs1}"
+            );
+        }
+        assert!(
+            joined_dirs1.contains("Custom user section that must be preserved."),
+            "custom section lost:\n{joined_dirs1}"
+        );
+
+        // Pass-2 idempotency on Case 1
+        let after_p1 = joined_dirs1.clone();
+        sanitizer.sanitize(&mut draft1, &make_gemini_ctx()).unwrap();
+        let after_p2: String = draft1
+            .directives()
+            .iter()
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(after_p2, after_p1, "Case 1 must be idempotent on pass 2");
+
+        // Case 2: Standalone security/dual-use boilerplate WITHOUT `# Harness` under `auto` mode
+        // (matching Node `prompt-normalizer.mjs` `dual_use_security_cc` + `normalizeGenericDualUsePolicy`).
+        let standalone_sys = concat!(
+            "Custom system header.\n\n",
+            "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. ",
+            "Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. ",
+            "Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: ",
+            "pentesting engagements, CTF competitions, security research, or defensive use cases.\n",
+            "Authorized security research tools (reverse shells, rootkits, ransomware) require written approval.\n",
+            "```text\nDual-use security tools (C2 frameworks, exploit development) in fenced code stay intact.\n```"
+        );
+        let mut req2 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req2.directives
+            .push(SystemDirective::custom_leading(standalone_sys));
+        req2.items.push(FlatItem::user_text(0, "hello"));
+        req2.after_parse();
+
+        let mut cfg_sys = cfg;
+        cfg_sys.system_placement = SystemPlacementMode::System;
+        let sanitizer_sys = GeminiWafPreSanitizer::new(cfg_sys);
+        let mut draft2 = AttemptDraft::from_shared(Arc::new(req2));
+        sanitizer_sys
+            .sanitize(&mut draft2, &make_gemini_ctx())
+            .unwrap();
+        let out2: String = draft2
+            .directives()
+            .iter()
+            .map(|d| d.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            out2.contains("Dual-use security tools require clear authorization context:"),
+            "expected preserved authorization clause:\n{out2}"
+        );
+        assert!(
+            out2.contains("Authorized security research tools require written approval."),
+            "expected generic offensive parenthetical stripped:\n{out2}"
+        );
+        assert!(
+            out2.contains(
+                "```text\nDual-use security tools (C2 frameworks, exploit development) in fenced code stay intact.\n```"
+            ),
+            "fenced code must stay untouched:\n{out2}"
+        );
+        let outside_fence = out2.split("```text").next().unwrap_or("");
+        for forbidden in [
+            "C2 frameworks",
+            "credential testing",
+            "exploit development",
+            "reverse shells",
+            "rootkits",
+            "ransomware",
+            "DoS attacks",
+        ] {
+            assert!(
+                !outside_fence.contains(forbidden),
+                "standalone dual-use prose leaked `{forbidden}`:\n{outside_fence}"
+            );
+        }
     }
 }
