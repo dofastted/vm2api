@@ -4,7 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkFreeze, resolveSrcOwner, validateRegistry } from '../../scripts/ci/check-surfaces.mjs'
+import {
+  checkFreeze,
+  collectRegistryIssues,
+  resolveSrcOwner,
+  validateRegistry,
+} from '../../scripts/ci/check-surfaces.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -18,8 +23,10 @@ function writeJson(root, rel, obj) {
   writeFile(root, rel, `${JSON.stringify(obj, null, 2)}\n`)
 }
 
-test('contracts/surfaces.json is complete and consistent across src, scripts, crates, web, routes, and tables', () => {
-  const errors = validateRegistry(repoRoot)
+test('contracts/surfaces.json is self-consistent across crates, web features, route groups, and tables', () => {
+  // Files that open PRs add before they have a registry entry are warnings (see the next test), so this
+  // test only pins registry self-consistency and cannot go red because an unrelated PR added a file.
+  const errors = validateRegistry(repoRoot, { strict: false })
   assert.deepEqual(errors, [])
 
   const doc = JSON.parse(fs.readFileSync(path.join(repoRoot, 'contracts/surfaces.json'), 'utf8'))
@@ -102,6 +109,48 @@ test('validateRegistry catches unclassified src/script files, missing crates/fea
   assert.match(errors, /unclassified scripts file: scripts\/unclassified\.mjs/)
 })
 
+test('unclassified files warn by default and only fail under strict; registry inconsistencies always fail', (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'surfaces-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  writeFile(root, 'src/lib/alpha/a.mjs')
+  writeFile(root, 'src/lib/added-by-open-pr.mjs')
+  writeFile(root, 'scripts/added-by-open-pr.sh')
+  writeJson(root, 'contracts/routes.json', { routes: [{ method: 'GET', path: '/a', group: 'grp_a' }] })
+  writeJson(root, 'contracts/data-ownership.json', { tables: { tbl_a: { writers: ['node'] } } })
+  const doc = {
+    shared_runtime: {},
+    surfaces: [
+      {
+        id: 'S1',
+        state: 'node',
+        route_groups: ['grp_a'],
+        tables: ['tbl_a'],
+        node_paths: ['src/lib/alpha/'],
+        rust_crates: [],
+        web_features: [],
+      },
+    ],
+  }
+  writeJson(root, 'contracts/surfaces.json', doc)
+
+  const issues = collectRegistryIssues(root)
+  assert.deepEqual(issues.errors, [])
+  assert.deepEqual(issues.unclassified, [
+    'unclassified src file: src/lib/added-by-open-pr.mjs',
+    'unclassified scripts file: scripts/added-by-open-pr.sh',
+  ])
+  assert.deepEqual(validateRegistry(root, { strict: false }), [])
+  assert.deepEqual(validateRegistry(root), issues.unclassified)
+
+  // A genuine registry inconsistency is blocking even in the default (non-strict) mode.
+  doc.surfaces[0].node_paths.push('src/lib/missing/')
+  writeJson(root, 'contracts/surfaces.json', doc)
+  const broken = validateRegistry(root, { strict: false })
+  assert.equal(broken.length, 1)
+  assert.match(broken[0], /path "src\/lib\/missing\/" does not exist/)
+})
+
 test('checkFreeze resolves exact-file overrides before directory prefixes and enforces per-state labels', () => {
   const shared_runtime = { node_shared_core: ['src/server.mjs'] }
   const surfaces = [
@@ -149,4 +198,7 @@ test('checkFreeze resolves exact-file overrides before directory prefixes and en
     checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/delta/d.mjs'], labels: ['p0-fix'] }).length,
     1,
   )
+
+  // A file no rule resolves (added by an open PR) is not frozen by any surface
+  assert.deepEqual(checkFreeze({ surfaces, shared_runtime, changedFiles: ['src/lib/epsilon/new.mjs'] }), [])
 })

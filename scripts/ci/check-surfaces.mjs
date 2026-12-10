@@ -11,6 +11,8 @@
  *      must resolve unambiguously to one business surface or shared_runtime bucket.
  *    - Every file under scripts/ must resolve unambiguously to one script lifecycle bucket in
  *      shared_runtime.
+ *    - A file no rule resolves is a warning by default (in-flight PRs add files before they have an
+ *      entry) and an error under `--strict`. Every other registry inconsistency is always an error.
  *    - Every Rust crate under scheduler/crates/ must appear in a surface or rust_infra_crates.
  *    - Every retained Go module (worker/, api-kernel/, redact/) must exist and not be in node_paths.
  *    - Every route group in contracts/routes.json, every table in contracts/data-ownership.json,
@@ -130,14 +132,22 @@ function resolveScriptOwner(rawFile, doc) {
   return best
 }
 
-export function validateRegistry(root = REPO_ROOT) {
+/**
+ * Split registry problems into two classes:
+ *  - `errors`: the registry contradicts itself or the tree (missing paths, duplicate rules, unknown or
+ *    unassigned route groups / tables / crates / web features). Always blocking.
+ *  - `unclassified`: files under src/ or scripts/ that no rule resolves. Files added by in-flight PRs
+ *    land here before they have a registry entry, so PR CI only warns; `--strict` turns them into errors.
+ */
+export function collectRegistryIssues(root = REPO_ROOT) {
   const errors = []
+  const unclassified = []
   const doc = readJson(path.join(root, 'contracts', 'surfaces.json'))
   const routes = readJson(path.join(root, 'contracts', 'routes.json'))
   const ownership = readJson(path.join(root, 'contracts', 'data-ownership.json'))
 
   if (!Array.isArray(doc.surfaces) || doc.surfaces.length === 0) {
-    return ['contracts/surfaces.json must contain a non-empty surfaces array']
+    return { errors: ['contracts/surfaces.json must contain a non-empty surfaces array'], unclassified }
   }
 
   const seenIds = new Set()
@@ -241,7 +251,7 @@ export function validateRegistry(root = REPO_ROOT) {
   const srcFiles = walkFiles(root, 'src', (rel) => LOCAL_ONLY_SRC_FILES.has(rel))
   for (const f of srcFiles) {
     if (!resolveSrcOwner(f, doc)) {
-      errors.push(`unclassified src file: ${f}`)
+      unclassified.push(`unclassified src file: ${f}`)
     }
   }
 
@@ -249,11 +259,16 @@ export function validateRegistry(root = REPO_ROOT) {
   const scriptFiles = walkFiles(root, 'scripts', (rel, entry) => entry.name === '__pycache__' || rel.endsWith('.pyc'))
   for (const f of scriptFiles) {
     if (!resolveScriptOwner(f, doc)) {
-      errors.push(`unclassified scripts file: ${f}`)
+      unclassified.push(`unclassified scripts file: ${f}`)
     }
   }
 
-  return errors
+  return { errors, unclassified }
+}
+
+export function validateRegistry(root = REPO_ROOT, { strict = true } = {}) {
+  const { errors, unclassified } = collectRegistryIssues(root)
+  return strict ? [...errors, ...unclassified] : errors
 }
 
 export function checkFreeze({ surfaces, shared_runtime = {}, changedFiles, labels = [] }) {
@@ -290,10 +305,12 @@ export function checkFreeze({ surfaces, shared_runtime = {}, changedFiles, label
 }
 
 function parseArgs(argv) {
-  const opts = { changedFiles: null, diffRange: null, labels: [] }
+  const opts = { changedFiles: null, diffRange: null, labels: [], strict: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === '--changed-files' && argv[i + 1] !== undefined) {
+    if (arg === '--strict') {
+      opts.strict = true
+    } else if (arg === '--changed-files' && argv[i + 1] !== undefined) {
       opts.changedFiles = argv[++i]
         .split(',')
         .map((s) => s.trim())
@@ -317,10 +334,17 @@ function parseArgs(argv) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2))
-  const errors = validateRegistry(REPO_ROOT)
+  const { errors, unclassified } = collectRegistryIssues(REPO_ROOT)
+  if (opts.strict) errors.push(...unclassified)
   if (errors.length > 0) {
     for (const e of errors) console.error(`[surfaces] ${e}`)
     process.exit(1)
+  }
+  if (unclassified.length > 0) {
+    for (const u of unclassified) {
+      console.warn(`[surfaces] warning: ${u} (add it to contracts/surfaces.json; --strict makes this an error)`)
+      if (process.env.GITHUB_ACTIONS) console.warn(`::warning title=surfaces::${u}`)
+    }
   }
 
   const doc = readJson(path.join(REPO_ROOT, 'contracts', 'surfaces.json'))
@@ -360,8 +384,11 @@ function main() {
   const summary = Object.entries(counts)
     .map(([k, v]) => `${k}=${v}`)
     .join(' ')
+  const unclassifiedSrc = unclassified.filter((u) => u.startsWith('unclassified src file')).length
+  const unclassifiedScripts = unclassified.length - unclassifiedSrc
+  const pending = unclassified.length > 0 ? `, ${unclassified.length} unclassified (warning)` : ''
   console.log(
-    `[surfaces] OK ${doc.surfaces.length} surfaces (${summary}), ${srcCount} src files, ${scriptCount} scripts classified`,
+    `[surfaces] OK ${doc.surfaces.length} surfaces (${summary}), ${srcCount - unclassifiedSrc} src files, ${scriptCount - unclassifiedScripts} scripts classified${pending}`,
   )
 }
 
