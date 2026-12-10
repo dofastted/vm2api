@@ -7,6 +7,7 @@ import { applyClearUnschedulable, applyScheduleOff } from '../../src/lib/pool/sc
 import {
   classifySlot,
   createSlotJudge,
+  probeOutcome,
   HEAL_MAX_PER_DAY,
   RECHECK_AFTER_MS,
   RELOCK_WINDOW_MS,
@@ -184,6 +185,36 @@ test('a refresh that fails with invalid_grant confirms a token-level death; orga
   h.advance(2 * 86_400_000)
   await h.judge.runNow()
   assert.equal(h.calls.refresh.length, 1)
+})
+
+test('an organization_disabled recheck during the probe backoff is inconclusive, never alive; the real wording is dead', async (t) => {
+  // Passive headers (probe backoff) and a rate-limited answer from cached windows report ok: true.
+  assert.deepEqual(probeOutcome({ ok: true, via: 'passive-headers' }), {
+    ok: false,
+    inconclusive: true,
+    code: null,
+    error: null,
+  })
+  assert.equal(probeOutcome({ ok: true, rate_limited: true }).inconclusive, true)
+  assert.equal(probeOutcome({ ok: true, via: 'socks5' }).ok, true)
+  let answer = probeOutcome({ ok: true, via: 'passive-headers' })
+  const h = harness({ vms: [claude('b')], probe: () => answer })
+  t.after(h.cleanup)
+  await h.judge.runNow()
+  h.vm('b').unschedulable = { reason: 'organization_disabled', at: new Date(T0 + 1).toISOString() }
+  h.advance(MIN)
+  await h.judge.runNow()
+  h.advance(RECHECK_AFTER_MS)
+  await h.judge.runNow()
+  assert.equal(h.vm('b').lifecycle.state, 'quarantined')
+  assert.equal(h.vm('b').lifecycle.recheck.result, 'inconclusive')
+  assert.deepEqual(h.calls.cleared, [])
+  // The next check reaches upstream, which answers with its own wording.
+  answer = probeOutcome({ ok: false, error: 'OAuth authentication is currently not allowed for this organization.' })
+  h.advance(86_400_000)
+  await h.judge.runNow()
+  assert.equal(h.vm('b').lifecycle.recheck.result, 'dead')
+  assert.equal(h.vm('b').lifecycle.recheck.death_level, 'account')
 })
 
 test('deaths from before this process started are migrated: quarantined, but not counted for the breaker', async (t) => {

@@ -43,6 +43,8 @@ const RUNTIME_REASONS = new Set([
   'vm_error',
   'maintenance_failed',
   'circuit_escalated',
+  // A ban-looking 401/403 parked until its own short recheck: that path owns it, not the judge.
+  'ban_suspected',
 ])
 /**
  * Rust keeps `auth_dead` after the control plane re-allowed the slot (a reason it took from the control plane
@@ -58,6 +60,24 @@ const QUOTA = /quota|rate_limited|weekly_split|fable_split/i
 /** Reasons whose death a refresh can disprove (request-path text matches). */
 const REFRESH_CHECKED = new Set(['oauth_invalid_grant', 'oauth_revoked'])
 const ACCOUNT_LEVEL = new Set(['organization_disabled'])
+/** What a probe answer has to say to confirm each death (the upstream wording, not only our reason code). */
+const DEATH_TEXT = {
+  organization_disabled:
+    /organization_disabled|not allowed for this organization|organization (has been )?(disabled|suspended)/i,
+  oauth_revoked: /revoked/i,
+  oauth_invalid_grant: /invalid_grant/i,
+  oauth_no_refresh: /no_refresh|refresh[ _]token/i,
+}
+
+/**
+ * A panel probe answer as a recheck result. Passive headers, or a rate-limited answer filled from cached
+ * windows, say nothing about the account now: inconclusive, never alive.
+ */
+export function probeOutcome(data) {
+  const d = data || {}
+  const inconclusive = d.via === 'passive-headers' || d.rate_limited === true
+  return { ok: d.ok !== false && !inconclusive, inconclusive, code: d.error_code || null, error: d.error || null }
+}
 
 const providerOf = (vm) => normalizeVmKind(vm).platform // anthropic | openai
 const isGemini = (vm) => /^gemini[-:]/.test(String(vm?.id || ''))
@@ -247,9 +267,16 @@ export function createSlotJudge(deps) {
     }
     const text = `${r?.code || ''} ${r?.error || ''}`.slice(0, 512)
     let result
-    if (r?.ok) result = 'alive'
+    // Only a real answer from upstream counts: a cached or passive-header result says nothing about now.
+    if (r?.ok && !r.inconclusive) result = 'alive'
+    else if (r?.inconclusive) result = 'inconclusive'
     else if (method === 'refresh' && /invalid_grant|revoked|refresh_token/i.test(text)) result = 'dead'
-    else if (method === 'probe' && reason && new RegExp(reason.replace(/^oauth_/, ''), 'i').test(text)) result = 'dead'
+    else if (
+      method === 'probe' &&
+      reason &&
+      (DEATH_TEXT[reason] || new RegExp(reason.replace(/^oauth_/, ''), 'i')).test(text)
+    )
+      result = 'dead'
     else result = 'inconclusive'
     return {
       method,

@@ -75,7 +75,7 @@ import {
   updateSlotArchiveRecord,
 } from '../vm/slot-archive.mjs'
 import { createSlotReconciler } from '../vm/slot-reconciler.mjs'
-import { classifySlot, createSlotJudge } from '../vm/slot-judge.mjs'
+import { classifySlot, createSlotJudge, probeOutcome } from '../vm/slot-judge.mjs'
 import { backfillRetiredFor } from '../vm/retired-for-backfill.mjs'
 import { createSlotRetirer, DEFAULT_DRAIN_TIMEOUT_SEC, isRetiring, lifecycleView } from '../vm/slot-retire.mjs'
 import {
@@ -1571,6 +1571,8 @@ export function createPanelHandler(ctx) {
           accountQuota,
           id: vm.id,
           hop: true,
+          // A recheck must reach upstream: skip the usage cache and the probe backoff.
+          force: true,
           routingConfig: ctx.routingConfig,
           slotRegistry,
           lifecycleTracker,
@@ -1578,7 +1580,7 @@ export function createPanelHandler(ctx) {
           applyVmRpm,
         })
         if (r?.status) return { ok: false, code: r.body?.error?.code || null, error: r.body?.error?.message || null }
-        return { ok: r?.data?.ok !== false, code: r?.data?.error_code || null, error: r?.data?.error || null }
+        return probeOutcome(r?.data)
       },
       unrest,
       clearUnschedulable: (id) => clearUnschedulable(project, id, { by: 'lifecycle', lifecycleTracker }),
