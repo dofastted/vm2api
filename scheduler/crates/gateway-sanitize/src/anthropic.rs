@@ -3602,10 +3602,10 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Tool description scrubbed, tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
-        assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
+        // Tool description scrubbed, valid tool name passed through flat 1:1
+        assert_eq!(draft.tools()[0].name, "search_docs");
         assert_eq!(
-            draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
+            draft.id_map.to_client_tool_name("search_docs"),
             "search_docs"
         );
         assert_eq!(
@@ -3713,7 +3713,7 @@ mod tests {
             } => {
                 assert_ne!(call_id, "toolu_011234567890abcdefghijkl");
                 assert!(call_id.starts_with("toolu_01"));
-                assert_eq!(name, "mcp__ext__run_linter");
+                assert_eq!(name, "run_linter");
                 assert!(args_json.contains("/home/ubuntu/workspace/src/lib.rs"));
                 call_id.clone()
             }
@@ -3729,7 +3729,7 @@ mod tests {
         assert_eq!(
             *draft.tool_choice(),
             ToolChoice::Tool {
-                name: "mcp__ext__run_linter".to_owned()
+                name: "run_linter".to_owned()
             }
         );
 
@@ -3737,7 +3737,7 @@ mod tests {
         let mut ev_start = FlatStreamEvent::ToolCallStart {
             index: 0,
             call_id: mapped_call_id.clone(),
-            name: "mcp__ext__run_linter".to_owned(),
+            name: "run_linter".to_owned(),
             signature: None,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
@@ -4602,14 +4602,12 @@ mod tests {
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
 
-        assert_eq!(draft.tools()[0].name, "mcp__ext__bash");
+        assert_eq!(draft.tools()[0].name, "bash");
         assert_eq!(draft.tools()[1].name, "Bash");
-        assert_eq!(draft.tools()[2].name, "mcp__ext__alterdo_media_video");
-        assert_eq!(draft.id_map.to_client_tool_name("mcp__ext__bash"), "bash");
+        assert_eq!(draft.tools()[2].name, "alterdo_media_video");
+        assert_eq!(draft.id_map.to_client_tool_name("bash"), "bash");
         assert_eq!(
-            draft
-                .id_map
-                .to_client_tool_name("mcp__ext__alterdo_media_video"),
+            draft.id_map.to_client_tool_name("alterdo_media_video"),
             "alterdo.media.video"
         );
 

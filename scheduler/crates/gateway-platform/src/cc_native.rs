@@ -3004,10 +3004,17 @@ fn build_cc_tools_array(
         if let Some(ref desc) = tool.description {
             obj.insert("description".to_owned(), Value::String(desc.clone()));
         }
-        let schema = if tool.input_schema.is_object() {
-            tool.input_schema.clone()
-        } else {
-            json!({ "type": "object", "properties": {} })
+        let schema = match &tool.input_schema {
+            Value::Object(map) => {
+                if map.contains_key("type") {
+                    tool.input_schema.clone()
+                } else {
+                    let mut m = map.clone();
+                    m.insert("type".to_owned(), Value::String("object".to_owned()));
+                    Value::Object(m)
+                }
+            }
+            _ => json!({ "type": "object", "properties": {} }),
         };
         obj.insert("input_schema".to_owned(), schema);
 
@@ -8332,8 +8339,8 @@ mod tests {
                 ],
                 "diagnostics": {"previous_message_id": "msg_old_slot_123"},
                 "tools": [
-                    {"name": "Read", "input_schema": {"type": "object"}},
-                    {"name": "mcp__ext__bash", "input_schema": {"type": "object"}}
+                    {"name": "Read", "input_schema": {}},
+                    {"name": "bash", "input_schema": {"type": "object"}}
                 ],
                 "messages": [
                     {"role": "user", "content": [{"type": "text", "text": "Inspect cargo"}]},
@@ -8342,7 +8349,7 @@ mod tests {
                         "content": [
                             {"type": "thinking", "thinking": "check", "signature": "sig_acct_b_12345678901234567890"},
                             {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}},
-                            {"type": "tool_use", "id": "toolu_2", "name": "mcp__ext__bash", "input": {}}
+                            {"type": "tool_use", "id": "toolu_2", "name": "bash", "input": {}}
                         ]
                     },
                     {
@@ -8360,7 +8367,7 @@ mod tests {
             AttemptDraft::from_shared(Arc::new(parsed))
         };
 
-        let draft_tr = make_turn2_req(None, Some("Read=216;mcp__ext__bash=298"));
+        let draft_tr = make_turn2_req(None, Some("Read=216;bash=298"));
         let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-1");
         ctx.official_passthrough = true; // must still be rebuilt as interactive `cli`!
         ctx.slot_switched = true;
@@ -8401,17 +8408,21 @@ mod tests {
             out_tr_a.headers.get("x-client-request-id").unwrap(),
             out_tr_b.headers.get("x-client-request-id").unwrap()
         );
+        assert_eq!(
+            out_tr_a.payload.tools.as_ref().unwrap()[0]["input_schema"]["type"],
+            "object"
+        );
         // Semicolon-joined durations preserved cleanly on ToolResult continuation!
         assert_eq!(
             out_tr_a
                 .headers
                 .get("x-claude-code-prev-tool-durations")
                 .unwrap(),
-            "Read=216;mcp__ext__bash=298"
+            "Read=216;bash=298"
         );
         assert_eq!(
             out_tr_a.headers.get("x-claude-code-sandy-plover").unwrap(),
-            r#"[{"name":"Read"},{"name":"mcp__ext__bash","mcp":true}]"#
+            r#"[{"name":"Read"},{"name":"bash"}]"#
         );
         assert_eq!(
             out_tr_a
@@ -8487,7 +8498,7 @@ mod tests {
                 role: FlatRole::Assistant,
                 block: FlatBlock::ToolCall {
                     call_id: "toolu_1".to_owned(),
-                    name: "mcp__ext__bash".to_owned(),
+                    name: "bash".to_owned(),
                     args_json: "{}".to_owned(),
                     signature: None,
                 },
@@ -8502,7 +8513,7 @@ mod tests {
                 role: FlatRole::User,
                 block: FlatBlock::ToolResult {
                     call_id: "toolu_1".to_owned(),
-                    tool_name: Some("mcp__ext__bash".to_owned()),
+                    tool_name: Some("bash".to_owned()),
                     output_text: "ok".to_owned(),
                     attachments: vec![],
                     is_error: false,
@@ -8565,7 +8576,7 @@ mod tests {
         );
         assert_eq!(
             out_p2.headers.get("x-claude-code-sandy-plover").unwrap(),
-            r#"[{"name":"mcp__ext__bash","mcp":true}]"#
+            r#"[{"name":"bash"}]"#
         );
         // Unsigned assistant open loop strips thinking -> `None` AND strips `thinking-*` & `interleaved-thinking-*` betas atomically!
         assert!(out_unsigned.payload.thinking.is_none());
