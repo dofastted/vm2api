@@ -8,6 +8,11 @@
  * and a runaway allocation can exhaust host memory within minutes.
  *   VM2API_TEST_FILE_TIMEOUT_MS     default 300000
  *   VM2API_TEST_FILE_MAX_RSS_MB     default 4096 (Linux only; 0 disables)
+ * A budgets.json next to the test files replaces both defaults file by file, so a file
+ * that turns twice as slow, or starts hanging, fails here instead of quietly stretching
+ * every run: {"default": {"ms", "rssMb"}, "files": {"<name>.test.mjs": {"ms", "rssMb"}}}.
+ * scripts/test-budgets.mjs writes it from the saved timings. Either environment variable,
+ * when set, still overrides every file.
  *   VM2API_TEST_CONCURRENCY         default auto (1 when CI is set); an integer pins it, and it
  *                                   overrides a suite's --concurrency=<n|auto> argument
  *   VM2API_TEST_FILE_RSS_BUDGET_MB  default 512, memory reserved per worker by auto
@@ -105,6 +110,8 @@ const repoRoot = path.resolve(import.meta.dirname, '..')
 const timingKey = (file) => path.relative(repoRoot, path.resolve(file))
 const timeoutMs = positiveInt(process.env.VM2API_TEST_FILE_TIMEOUT_MS, 300_000)
 const maxRssMb = positiveInt(process.env.VM2API_TEST_FILE_MAX_RSS_MB, 4096)
+const budgetsFile = path.join(dir, 'budgets.json')
+const budgets = loadBudgets()
 const budgetMb = Math.max(1, positiveInt(process.env.VM2API_TEST_FILE_RSS_BUDGET_MB, 512))
 const totalMb = Math.min(os.totalmem(), process.constrainedMemory?.() || Number.POSITIVE_INFINITY) / 2 ** 20
 const reserveMb = positiveInt(process.env.VM2API_TEST_MEM_RESERVE_MB, Math.round(Math.min(4096, totalMb / 10)))
@@ -118,6 +125,35 @@ function positiveInt(raw, fallback) {
   if (raw === undefined || raw === '') return fallback
   const value = Number(raw)
   return Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
+function loadBudgets() {
+  let raw
+  try {
+    raw = readFileSync(budgetsFile, 'utf8')
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+  const parsed = JSON.parse(raw)
+  // A budget for a file that no longer exists is a stale entry: say so rather than carry it.
+  const stale = Object.keys(parsed.files ?? {}).filter((name) => !available.includes(name))
+  if (stale.length) {
+    console.error(`${budgetsFile} lists files that do not exist: ${stale.join(', ')}`)
+    process.exit(2)
+  }
+  return parsed
+}
+
+// The wall-clock and memory limits for one file: an environment override, else its own budget,
+// else the budget file's default, else the global defaults.
+function budgetOf(file) {
+  const own = budgets?.files?.[path.basename(file)] ?? {}
+  const fallback = budgets?.default ?? {}
+  return {
+    ms: process.env.VM2API_TEST_FILE_TIMEOUT_MS ? timeoutMs : (own.ms ?? fallback.ms ?? timeoutMs),
+    rssMb: process.env.VM2API_TEST_FILE_MAX_RSS_MB ? maxRssMb : (own.rssMb ?? fallback.rssMb ?? maxRssMb),
+  }
 }
 
 function resolveConcurrency(raw) {
@@ -427,8 +463,10 @@ const sampler = setInterval(() => {
     const mb = rss?.get(pgid) ?? 0
     total += mb
     run.peakMb = Math.max(run.peakMb, mb)
-    if (timeoutMs && now - run.started > timeoutMs) run.stop(`exceeded ${timeoutMs}ms`)
-    else if (maxRssMb && mb > maxRssMb) run.stop(`resident memory ${Math.round(mb)}MB exceeded ${maxRssMb}MB`)
+    const { ms, rssMb } = run.budget
+    const where = budgets ? ` (budget in ${path.relative(repoRoot, budgetsFile)})` : ''
+    if (ms && now - run.started > ms) run.stop(`exceeded ${ms}ms${where}`)
+    else if (rssMb && mb > rssMb) run.stop(`resident memory ${Math.round(mb)}MB exceeded ${rssMb}MB${where}`)
   }
   peakTotalRssMb = Math.max(peakTotalRssMb, total)
 }, pollMs)
@@ -457,7 +495,7 @@ function runFile(file) {
       env: { ...process.env, TMPDIR: tmp, VM2API_TEST_FILE: tag },
       detached: true,
     })
-    const run = { child, tag, started: Date.now(), peakMb: 0, reason: null }
+    const run = { child, tag, budget: budgetOf(file), started: Date.now(), peakMb: 0, reason: null }
     run.stop = (why) => {
       if (run.reason) return
       run.reason = why
@@ -518,6 +556,7 @@ function runFile(file) {
         ms,
         cpuMs: cpuS === null ? null : Math.round(cpuS * 1000),
         peakMb: Math.round(run.peakMb),
+        killed: run.reason,
         ok: !run.reason && code === 0 && !left.length && !stray.length,
       })
     })
@@ -562,7 +601,11 @@ clearInterval(sampler)
 const containers = strayContainers()
 removeTree(runRoot)
 
-for (const { file, ms, cpuMs, peakMb } of results) timings[timingKey(file)] = { ms, cpuMs, peakMb }
+// A killed file's figures say where it was stopped, not what it needs: marked, so
+// scripts/test-budgets.mjs never derives a budget from them.
+for (const { file, ms, cpuMs, peakMb, killed } of results) {
+  timings[timingKey(file)] = killed ? { ms, cpuMs, peakMb, killed } : { ms, cpuMs, peakMb }
+}
 saveTimings(timings)
 
 const wallS = ((Date.now() - started) / 1000).toFixed(1)
