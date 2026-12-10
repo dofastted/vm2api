@@ -778,7 +778,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
   })
   const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async () => ({}), scheduler })
 
-  // 1. HTTP 429 does NOT trip circuit breaker (verifies ReferenceError: code fix too!)
+  // 1. HTTP 429 does NOT trip circuit breaker and passes through 429 by default (gemini_429_block_enabled=false)
   const res429 = makeRes()
   await handler(
     makeReq({
@@ -787,9 +787,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     res429,
   )
-  assert.equal(res429.statusCode, 400)
-  assert.equal(res429.jsonBody().error.code, 'refusal_guard')
-  assert.equal(res429.jsonBody().error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+  assert.equal(res429.statusCode, 429)
   assert.equal(tracker.calls.failure.length, 0)
   assert.equal(tracker.calls.probe.length, 0)
   assert.deepEqual(reportedFailures(scheduler).map(reportShape), [[429, 'rate_limit429']])
@@ -811,7 +809,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     [502, 'server5xx'],
   ])
 
-  // 3. Pre-stream SSE 429 RESOURCE_EXHAUSTED before any text is treated as refusal guard (HTTP 400 non-retryable JSON, not HTTP 200 SSE!)
+  // 3. Pre-stream SSE 429 RESOURCE_EXHAUSTED before any text passes through HTTP 429 JSON by default (not HTTP 200 SSE!)
   mode = 'preStreamSseError'
   const resPre = makeRes()
   await handler(
@@ -821,8 +819,7 @@ test('error handling: failure reporting, pre-stream vs mid-stream errors, and di
     }),
     resPre,
   )
-  assert.equal(resPre.statusCode, 400)
-  assert.equal(resPre.headers['x-should-retry'], 'false')
+  assert.equal(resPre.statusCode, 429)
 
   // 4. Mid-stream SSE error after headers sent emits SSE error frame ONCE (never duplicated)
   mode = 'midStreamSseError'
@@ -2563,7 +2560,7 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
   })
 
   // 1. Streaming /v1beta/...:streamGenerateContent where env-a emits start+meta then SSE 429 RESOURCE_EXHAUSTED
-  //    MUST stop on attempt 1 (no failover to env-b) and treat as refusal guard!
+  //    passes through HTTP 429 by default (gemini_429_block_enabled=false) without emitting 400 refusal_guard!
   const res1 = makeRes()
   await handler(
     makeReq({
@@ -2572,8 +2569,7 @@ test('429 failover: pre-content SSE meta/start error switches accounts, preserve
     }),
     res1,
   )
-  assert.equal(res1.statusCode, 400)
-  assert.equal(res1.headers['x-should-retry'], 'false')
+  assert.equal(res1.statusCode, 429)
   assert.deepEqual(
     calls.map((c) => c.id),
     ['env-a'],
@@ -6842,18 +6838,26 @@ test('WAF sanitizer production entrypoints across all 4 protocols isolate Google
     assert.match(serialized, /tools\.opencode\.session_relocate/, tc.name)
 
     // #27 Bug #2: embedded >=8192-char PNG data URL lifted to native image block on all 3 non-Gemini wire protocols
+    // (default `craggemini_system_placement = 'contents'` prepends `<attached_system_prompt>` as the leading text block)
     if (tc.name === 'anthropic') {
-      assert.equal(sent.messages[0].content[1]?.type, 'image')
-      assert.equal(sent.messages[0].content[1]?.source?.data, largePngB64)
-      assert.match(sent.messages[0].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+      const blocks = sent.messages[0].content
+      const imgBlock = blocks.find((b) => b?.type === 'image')
+      assert.equal(imgBlock?.type, 'image')
+      assert.equal(imgBlock?.source?.data, largePngB64)
+      assert.ok(blocks.some((b) => /\[inline image\/png data attached as media #1\]/.test(b?.text || '')))
     } else if (tc.name === 'openai-chat') {
-      assert.equal(sent.messages[1].content[1]?.type, 'image_url')
-      assert.equal(sent.messages[1].content[1]?.image_url?.url, embeddedPngUrl)
-      assert.match(sent.messages[1].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+      const userMsg = sent.messages.find((m) => m?.role === 'user')
+      const blocks = userMsg?.content || []
+      const imgBlock = blocks.find((b) => b?.type === 'image_url')
+      assert.equal(imgBlock?.type, 'image_url')
+      assert.equal(imgBlock?.image_url?.url, embeddedPngUrl)
+      assert.ok(blocks.some((b) => /\[inline image\/png data attached as media #1\]/.test(b?.text || '')))
     } else if (tc.name === 'openai-responses') {
-      assert.equal(sent.input[0].content[1]?.type, 'input_image')
-      assert.equal(sent.input[0].content[1]?.image_url, embeddedPngUrl)
-      assert.match(sent.input[0].content[0]?.text || '', /\[inline image\/png data attached as media #1\]/)
+      const blocks = sent.input[0].content
+      const imgBlock = blocks.find((b) => b?.type === 'input_image')
+      assert.equal(imgBlock?.type, 'input_image')
+      assert.equal(imgBlock?.image_url, embeddedPngUrl)
+      assert.ok(blocks.some((b) => /\[inline image\/png data attached as media #1\]/.test(b?.text || '')))
     }
 
     if (tc.name === 'gemini-native') {
