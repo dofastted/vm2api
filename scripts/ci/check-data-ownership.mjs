@@ -9,7 +9,8 @@
  *   node scripts/ci/check-data-ownership.mjs --print    print the observed writers as JSON
  *
  * Limits, by design: it reads source text, so it sees INSERT INTO / UPDATE .. SET / DELETE FROM / TRUNCATE
- * with a literal table name that exists in src/lib/db/pg/pg-migrations, and nothing assembled at run time. Scanned:
+ * with a literal table name that exists in src/lib/db/pg/pg-migrations, and nothing assembled at run time, except
+ * the call sites of Rust's build_unnest_insert_sql("<table>", ..) (see SIDE_WRITE_PATTERNS). Scanned:
  * src and scheduler/crates. Not scanned: Node tests and scripts (tooling), Rust test code (tests.rs,
  * tests/, everything after the first #[cfg(test)] line, so SQL placed after a test module is invisible).
  */
@@ -28,6 +29,13 @@ const WRITE_PATTERNS = [
   /\bdelete\s+from\s+(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
   /\btruncate\s+(?:table\s+)?(?:only\s+)?(?:\\?")?([a-z_][a-z0-9_]*)/gi,
 ]
+// Per side. The one write path whose table name is assembled at run time and that we know of: gateway-store's
+// log sink builds `INSERT INTO {table} ... UNNEST(...)` and is called with a literal table name (usage_logs,
+// request_attempts, request_log_debug). The call site is where the table is named. Rust only: the same text
+// in a Node file is not that builder.
+const SIDE_WRITE_PATTERNS = {
+  rust: [/\bbuild_unnest_insert_sql\(\s*"([a-z_][a-z0-9_]*)"/g],
+}
 
 export function tablesFromMigrations(root = REPO_ROOT) {
   const dir = path.join(root, 'src', 'lib', 'db', 'pg', 'pg-migrations')
@@ -79,7 +87,7 @@ export function observedWriters(root = REPO_ROOT, known = tablesFromMigrations(r
       const rel = path.relative(base, file).split(path.sep).join('/')
       if (isTestFile(side, rel)) continue
       const text = productionText(side, fs.readFileSync(file, 'utf8'))
-      for (const pattern of WRITE_PATTERNS) {
+      for (const pattern of [...WRITE_PATTERNS, ...(SIDE_WRITE_PATTERNS[side] || [])]) {
         for (const m of text.matchAll(pattern)) {
           const table = m[1].toLowerCase()
           if (!known.has(table)) continue

@@ -164,7 +164,8 @@
   },
   "request_attempts": {
    "writers": [
-    "node"
+    "node",
+    "rust"
    ]
   },
   "request_log_debug": {
