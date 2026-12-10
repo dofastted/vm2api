@@ -720,8 +720,17 @@ def refresh_oauth_token(
             )
             # Preserve an explicit invalid_grant response across any subsequent fallback
             # OAuth client attempts so a wrong client's unauthorized_client never masks
-            # a genuinely revoked/expired refresh token.
-            if status in (400, 401) and err_code == "invalid_grant" and revoked_grant is None:
+            # a genuinely revoked/expired refresh token. Only the client that minted the
+            # token (the recorded oauth_client_id) is authoritative: a different client
+            # answering invalid_grant is exactly what the cross-client fallback below
+            # treats as "not this client's token", so it must not become sticky.
+            if (
+                status in (400, 401)
+                and err_code == "invalid_grant"
+                and revoked_grant is None
+                and hinted_client_id
+                and client_id == hinted_client_id
+            ):
                 revoked_grant = (status, last_message)
             # Align with Antigravity-Manager: back off on 429 rate-limit before a single retry,
             # and confirm invalid_grant once when no fallback OAuth client remains.

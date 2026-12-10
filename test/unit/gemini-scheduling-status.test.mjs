@@ -3631,6 +3631,26 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
     { slotPrefs, lifecycleTracker, deadSlotReaper, manual: false },
   )
   assert.equal(slotPrefs.resolved('env-mismatch').unschedulable, null)
+
+  // A blocking OAuth error code that is not a mismatch (e.g. a 401 on an authorized slot) reaches the scheduler's quota
+  // projection so routing stops, but it does not arm a slotPrefs restriction of its own.
+  const synced = []
+  reconcileGeminiAccountCheck(
+    'env-oauth-required',
+    {
+      id: 'env-oauth-required',
+      auth_state: 'authorized',
+      account: { state: 'error', error_code: 'gemini_oauth_required', http_status: 401 },
+    },
+    {
+      slotPrefs,
+      lifecycleTracker,
+      deadSlotReaper,
+      geminiScheduler: { syncAccountQuotaState: (id) => synced.push(id) },
+    },
+  )
+  assert.deepEqual(synced, ['env-oauth-required'])
+  assert.equal(slotPrefs.resolved('env-oauth-required').unschedulable, null)
 })
 
 test('proxy/transient faults remain retryable with zero node cooldown while confirmed upstream account faults still gate the account', () => {
@@ -3757,6 +3777,19 @@ test('proxy/transient faults remain retryable with zero node cooldown while conf
     quotas: [],
   })
   assert.equal(telemetry.length, beforeTransientCount, 'transient account check error must not mark node unschedulable')
+
+  // Deterministic OAuth faults reported by the account check do block, each with the reason of its own kind.
+  for (const [code, reason] of [
+    ['gemini_oauth_client_mismatch', 'oauth_client_mismatch'],
+    ['gemini_oauth_required', 'reauth_required'],
+    ['gemini_auth_failed', 'reauth_required'],
+  ]) {
+    const before = telemetry.length
+    sched.syncAccountQuotaState(`env-${code}`, { state: 'error', error_code: code, eligibility: null, quotas: [] })
+    assert.equal(telemetry.length, before + 1, `${code} must push its own telemetry`)
+    assert.equal(telemetry.at(-1)?.schedulable, false, code)
+    assert.equal(telemetry.at(-1)?.unschedulable_reason, reason, code)
+  }
 })
 
 test('Contract B/C regressions: syncAccountQuotaState respects slotPrefs, clearRestriction awaits unrest + legacy reset_circuit, syncConfigNow refreshes Rust, and direct-client unwraps upstream detail + external_scheduler_ssot_v1', async () => {
