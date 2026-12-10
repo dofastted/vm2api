@@ -2666,11 +2666,10 @@ fn make_text_block_no_global_scope(
     obj.insert("text".to_owned(), Value::String(text));
     // #3084: `messages[]` blocks MUST NEVER carry `scope: "global"`.
     if let Some(mark) = cc {
-        let ttl = if default_ttl == CacheTtl::FiveMin {
-            CacheTtl::FiveMin
-        } else {
-            mark.ttl.unwrap_or(default_ttl)
-        };
+        let ttl = mark
+            .ttl
+            .unwrap_or(CacheTtl::Omitted)
+            .resolve_with_default(default_ttl);
         obj.insert(
             "cache_control".to_owned(),
             json!({
@@ -2691,11 +2690,7 @@ fn serialize_flat_item_block(
     let attach_item_cache = |mut obj: Map<String, Value>, allow_cache: bool| -> Value {
         if allow_cache {
             if let Some(item_ttl) = item.cache_ttl {
-                let effective_ttl = if default_ttl == CacheTtl::FiveMin {
-                    CacheTtl::FiveMin
-                } else {
-                    item_ttl
-                };
+                let effective_ttl = item_ttl.resolve_with_default(default_ttl);
                 // Never emit `scope: "global"` inside `messages[]` (#3084).
                 obj.insert(
                     "cache_control".to_owned(),
@@ -3031,11 +3026,7 @@ fn build_cc_tools_array(
         // Deferred tools must never carry `cache_control`.
         if !tool.defer_loading {
             if let Some(t_ttl) = tool.cache_ttl {
-                let eff_ttl = if default_ttl == CacheTtl::FiveMin {
-                    CacheTtl::FiveMin
-                } else {
-                    t_ttl
-                };
+                let eff_ttl = t_ttl.resolve_with_default(default_ttl);
                 obj.insert(
                     "cache_control".to_owned(),
                     json!({
@@ -7841,6 +7832,132 @@ mod tests {
                 .and_then(Value::as_str),
             Some("5m")
         );
+    }
+
+    #[test]
+    fn cc_native_omitted_ttl_ephemeral_inherits_default_ttl_without_5m_cascade() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 128000,
+            "stream": true,
+            "system": [
+                {"type": "text", "text": CC_CLI_IDENTITY},
+                {"type": "text", "text": "Custom team rule.", "cache_control": {"type": "ephemeral"}}
+            ],
+            "tools": [
+                {"name": "Read", "description": "Read", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Please inspect src/main.rs", "cache_control": {"type": "ephemeral"}}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-omitted-ttl");
+        ctx.persona_preset = Some(CompactString::const_new("official"));
+        ctx.fixed_official = true;
+
+        // 1) Default 1h: bare `{"type":"ephemeral"}` on tools/system/messages inherits `1h`
+        //    and does NOT cascade `5m` onto subsequent `messages[1]` breakpoints!
+        let out_1h = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed.clone())),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_1h.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        let msg0_ccs: Vec<&Value> = out_1h.payload.messages[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("cache_control"))
+            .collect();
+        assert!(
+            !msg0_ccs.is_empty() && msg0_ccs.iter().all(|cc| cc["ttl"] == "1h"),
+            "bare ephemeral in messages[0] must inherit 1h, got: {msg0_ccs:?}"
+        );
+        if let Some(m1) = out_1h.payload.messages.get(1) {
+            for b in m1["content"].as_array().into_iter().flatten() {
+                if let Some(cc) = b.get("cache_control") {
+                    assert_eq!(
+                        cc["ttl"], "1h",
+                        "messages[1] must stay 1h without 5m cascade"
+                    );
+                }
+            }
+        }
+
+        // 2) Default 5m: bare `{"type":"ephemeral"}` inherits `5m`.
+        let out_5m = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_5m.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        for b in out_5m.payload.messages[0]["content"].as_array().unwrap() {
+            if let Some(cc) = b.get("cache_control") {
+                assert_eq!(cc["ttl"], "5m");
+            }
+        }
+
+        // 3) Explicit caller `"ttl": "5m"` is still respected as `5m`.
+        let raw_explicit_5m = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 128000,
+            "stream": true,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Explicit 5m", "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed_5m = AnthropicWireParser
+            .parse_normalized(&raw_explicit_5m, &HeaderMap::new())
+            .unwrap();
+        let out_explicit_5m = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_5m)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let explicit_cc =
+            out_explicit_5m.payload.messages[0]["content"][0]["cache_control"].clone();
+        assert_eq!(explicit_cc, json!({ "type": "ephemeral", "ttl": "5m" }));
     }
 
     #[test]
