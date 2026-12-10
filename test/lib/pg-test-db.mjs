@@ -13,10 +13,12 @@
  * `VM2API_TEST_PG_URL` is unset (SQLite runtime was removed in v2.0.0).
  */
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import pg from 'pg'
 import { DB_INSTANCE_ID, closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
-import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import { PG_MIGRATIONS_DIR, applyPgMigrations, listPgMigrationFiles } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
 
@@ -83,10 +85,125 @@ export async function withPgTestSchema(
   }
 }
 
+// ── a database per test, cloned from a migrated template ─────────────────────────────
+// Migrating a fresh schema takes one to two seconds of PostgreSQL work and dropping it
+// another half: suites that open a database per test spent minutes on it. A database
+// cloned from an already-migrated template takes well under 100ms. The template is named
+// after the migrations' contents, so a change to any of them builds a new one, once, under
+// an advisory lock shared by every test process on this server. Databases are named
+// t<pid>_..., and the first clone in a process drops those whose process is gone.
+const TEMPLATE_PREFIX = 'vm2api_tmpl_'
+const templateReady = new Map()
+let sweptStale = false
+
+function migrationsDigest() {
+  const hash = crypto.createHash('sha256')
+  for (const file of listPgMigrationFiles(PG_MIGRATIONS_DIR)) {
+    hash
+      .update(file)
+      .update('\0')
+      .update(fs.readFileSync(path.join(PG_MIGRATIONS_DIR, file)))
+      .update('\0')
+  }
+  return hash.digest('hex').slice(0, 16)
+}
+
+function databaseUrl(baseUrl, database) {
+  const u = new URL(baseUrl)
+  u.pathname = `/${database}`
+  return u.toString()
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+async function withAdmin(baseUrl, fn) {
+  const admin = new pg.Client({ connectionString: baseUrl })
+  await admin.connect()
+  try {
+    return await fn(admin)
+  } finally {
+    await admin.end().catch(() => {})
+  }
+}
+
+async function buildTemplate(baseUrl) {
+  const name = `${TEMPLATE_PREFIX}${migrationsDigest()}`
+  await withAdmin(baseUrl, async (admin) => {
+    await admin.query('SELECT pg_advisory_lock(hashtext($1))', [name])
+    try {
+      const found = await admin.query('SELECT datistemplate FROM pg_database WHERE datname = $1', [name])
+      if (found.rows[0]?.datistemplate) return
+      // Not marked as a template: a build that died half way. Start over.
+      if (found.rows.length) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`)
+      await admin.query(`CREATE DATABASE "${name}"`)
+      const pool = new pg.Pool({ connectionString: databaseUrl(baseUrl, name), max: 2 })
+      try {
+        await applyPgMigrations(pool)
+      } finally {
+        await pool.end().catch(() => {})
+      }
+      // Marked only once complete; no connections, so clones never wait on one.
+      await admin.query(`ALTER DATABASE "${name}" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false`)
+    } finally {
+      await admin.query('SELECT pg_advisory_unlock(hashtext($1))', [name]).catch(() => {})
+    }
+  })
+  return name
+}
+
+async function sweepStaleDatabases(admin) {
+  if (sweptStale) return
+  sweptStale = true
+  const res = await admin.query("SELECT datname FROM pg_database WHERE datname ~ '^t[0-9]+_'")
+  for (const { datname } of res.rows) {
+    const pid = Number(/^t(\d+)_/.exec(datname)[1])
+    if (pid === process.pid || processAlive(pid)) continue
+    await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`).catch(() => {})
+  }
+}
+
 /**
- * Open an isolated PostgreSQL 18 schema for a unit test:
- * creates a dedicated schema, applies all PG migrations, and returns
- * `{ db, pgPool, engine: 'postgres', schema, schemaUrl, close }`.
+ * Create an empty-of-data, fully migrated database for one test. Null when the role
+ * may not create databases; the caller falls back to a schema.
+ */
+export async function createPgTestDatabase({ baseUrl = getTestPgUrl(), prefix = 'vm2api_t' } = {}) {
+  if (!templateReady.has(baseUrl))
+    templateReady.set(
+      baseUrl,
+      buildTemplate(baseUrl).catch(() => null),
+    )
+  const template = await templateReady.get(baseUrl)
+  if (!template) return null
+  const safePrefix = String(prefix || 'vm2api_t')
+    .replace(/[^a-zA-Z0-9_]/g, '_')
+    .slice(0, 32)
+  const database = `t${process.pid}_${safePrefix}_${crypto.randomBytes(4).toString('hex')}`
+  await withAdmin(baseUrl, async (admin) => {
+    await sweepStaleDatabases(admin)
+    await admin.query(`CREATE DATABASE "${database}" TEMPLATE "${template}"`)
+  })
+  return { database, url: databaseUrl(baseUrl, database), baseUrl }
+}
+
+export async function dropPgTestDatabase(database, { baseUrl = getTestPgUrl() } = {}) {
+  if (!baseUrl || !database) return
+  if (!/^t\d+_[a-zA-Z0-9_]+$/.test(database)) throw new Error(`unsafe test database name: ${database}`)
+  await withAdmin(baseUrl, (admin) => admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`))
+}
+
+/**
+ * Open an isolated PostgreSQL 18 store for a unit test: a database cloned from the
+ * migrated template (schema `public`), or, when the role may not create databases, a
+ * dedicated schema with every migration applied. Returns
+ * `{ db, pgPool, engine: 'postgres', schema, schemaUrl, close }`; `schemaUrl` connects
+ * to it either way.
  */
 export async function openTestDatabase({
   prefix = 'vm2api_t',
@@ -99,7 +216,13 @@ export async function openTestDatabase({
       'VM2API_TEST_PG_URL is required (SQLite runtime was removed in v2.0.0); start local PG18 via `npm run test:pg:up`',
     )
   }
-  const { schema, schemaUrl } = await createPgTestSchema({ baseUrl, prefix })
+  const cloned = await createPgTestDatabase({ baseUrl, prefix })
+  const { schema, schemaUrl } = cloned
+    ? { schema: 'public', schemaUrl: cloned.url }
+    : await createPgTestSchema({ baseUrl, prefix })
+  // A cloned database goes with DROP DATABASE; a schema in the shared database with DROP SCHEMA.
+  const dropStore = () =>
+    cloned ? dropPgTestDatabase(cloned.database, { baseUrl }) : dropPgTestSchema(schema, { baseUrl })
   if (global) {
     await closeDatabaseAsync().catch(() => {})
     try {
@@ -107,7 +230,7 @@ export async function openTestDatabase({
         driver: 'postgres',
         connectionString: schemaUrl,
         enableAggregator,
-        // The schema is this test's alone: no reason to queue behind every other test's migrations.
+        // The store is this test's alone: no reason to queue behind every other test's migrations.
         migrationLockScope: 'schema',
       })
       const pgPool = getPgPool()
@@ -122,12 +245,12 @@ export async function openTestDatabase({
           if (closed) return
           closed = true
           await closeDatabaseAsync().catch(() => {})
-          await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+          await dropStore().catch(() => {})
         },
       }
     } catch (err) {
       await closeDatabaseAsync().catch(() => {})
-      await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+      await dropStore().catch(() => {})
       throw err
     }
   }
@@ -139,13 +262,13 @@ export async function openTestDatabase({
     await applyPgMigrations(pgPool, { lockScope: 'schema' })
     db = await createPgSyncDb(pgCfg)
     db.engine = 'postgres'
-    db[DB_INSTANCE_ID] = `postgres:${schema}`
+    db[DB_INSTANCE_ID] = `postgres:${cloned ? cloned.database : schema}`
   } catch (err) {
     try {
       await db?.close?.()
     } catch {}
     await pgPool.end().catch(() => {})
-    await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+    await dropStore().catch(() => {})
     throw err
   }
   let closed = false
@@ -162,7 +285,7 @@ export async function openTestDatabase({
         await db.close()
       } catch {}
       await pgPool.end().catch(() => {})
-      await dropPgTestSchema(schema, { baseUrl }).catch(() => {})
+      await dropStore().catch(() => {})
     },
   }
 }
