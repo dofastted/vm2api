@@ -2799,6 +2799,7 @@ async fn handle_agent_sessions_http_inner(
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: vm_exit_id.clone(),
+                        ..Default::default()
                     },
                     Some(ttft_ms),
                 );
@@ -2919,6 +2920,7 @@ async fn handle_agent_sessions_http_inner(
                                                 quota_headers: None,
                                                 cooldown_scope: None,
                                                 exit_id: st.exit_id.clone(),
+                                                ..Default::default()
                                             },
                                             Some(ttft_ms),
                                         );
@@ -2972,6 +2974,7 @@ async fn handle_agent_sessions_http_inner(
                                             quota_headers: None,
                                             cooldown_scope: None,
                                             exit_id: st.exit_id.clone(),
+                                            ..Default::default()
                                         },
                                         None,
                                     );
@@ -3054,6 +3057,7 @@ async fn handle_agent_sessions_http_inner(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id.clone(),
+                    ..Default::default()
                 },
                 None,
             );
@@ -3097,6 +3101,7 @@ async fn handle_agent_sessions_http_inner(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id,
+                    ..Default::default()
                 },
                 None,
             );

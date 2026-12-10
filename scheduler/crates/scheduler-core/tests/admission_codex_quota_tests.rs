@@ -606,6 +606,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let live = eng.live_snapshot();
@@ -809,6 +810,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let ant_req = |rid: &str, model: &str, sid: &str| {
@@ -879,6 +881,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
 
@@ -901,6 +904,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. Fable Max gate + model_allowlist prefix safety (claude-fable-5 allows dated suffix, rejects claude-fable-5-1!)
@@ -924,6 +928,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut r_fable_51 = ant_req("fab51", "claude-fable-5-1", "s_fab51");
@@ -973,6 +978,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 4. exhaustion_guard (0.85 new_session + continuing exempt) + large_cold + quota_override (0.90 hard stop)
@@ -1011,6 +1017,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut r_large_cold = r_cont_ok.clone();
@@ -1128,6 +1135,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         }],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let gem_req = |rid: &str, model: &str, group: &str, bypass: bool, excl: Vec<&str>| {
@@ -1175,6 +1183,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. Sibling gemini-flash AND 3P bypass_model_group_quota stay on Tier-9 g1!
@@ -1202,6 +1211,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r_3p = eng
@@ -1228,6 +1238,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 3. When only exhausted g1 remains -> PoolExhausted with dynamic retry_after_sec == 30 (NO probeOne!)
@@ -1276,6 +1287,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     // gemini-pro on g1 must NOT probeOne (returns PoolExhausted with 90s), while gemini-flash STILL runs on g1!
     match eng
@@ -1389,6 +1401,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mk_req = |rid: &str, sid: &str, exclude: Vec<&str>| AcquireRequest {
@@ -1445,6 +1458,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     };
 
@@ -1751,6 +1765,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mk_pool_req = |rid: &str, pool_id: &str, model: &str, fam: ModelFamily, sid: &str| {
@@ -1806,6 +1821,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. Codex at 91% 7d with codex_quota=100% stays unrestricted (including lock-free fast path).
@@ -1839,6 +1855,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 3. Crossing configured draining band (95% >= 100%-5%) soft-sinks p_t10 with sub_bucket=1,
@@ -1884,6 +1901,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let live_after_91 = eng.live_snapshot();
     let m_node_91 = live_after_91
@@ -1925,9 +1943,11 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             quota_util_5h_pct: None,
             quota_util_7d_pct: Some(95.0),
             resets_at_ms: None,
+            ..Default::default()
         }),
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let live_after_95 = eng.live_snapshot();
     let m_node_95 = live_after_95
@@ -1979,6 +1999,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let p10_live = eng
         .live_snapshot()
@@ -2099,6 +2120,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mk_req = |rid: &str, sid: &str| AcquireRequest {
@@ -2167,6 +2189,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
 
@@ -2202,6 +2225,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
 }

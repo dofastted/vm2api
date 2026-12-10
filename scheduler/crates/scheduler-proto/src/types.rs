@@ -210,6 +210,7 @@ impl RestrictReason {
 pub enum UnavailableReason {
     Disabled,
     PermanentBan,
+    BanSuspected,
     AuthDead,
     Offline,
     ProxyNotReady,
@@ -222,6 +223,7 @@ impl UnavailableReason {
         match self {
             Self::Disabled => "disabled",
             Self::PermanentBan => "permanent_ban",
+            Self::BanSuspected => "ban_suspected",
             Self::AuthDead => "auth_dead",
             Self::Offline => "offline",
             Self::ProxyNotReady => "proxy_not_ready",

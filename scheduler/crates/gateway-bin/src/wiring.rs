@@ -705,6 +705,11 @@ impl WiredGatewayRuntime {
                 .load_daily_session_creations(daily_since_ms)
                 .await
                 .unwrap_or_default();
+            let health_states = store
+                .scheduler_store
+                .load_credential_health_states(now_ms)
+                .await
+                .unwrap_or_default();
             if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
                 let (s_cnt, p_cnt) =
                     engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -720,6 +725,13 @@ impl WiredGatewayRuntime {
                 info!(
                     daily_creations_loaded = d_cnt,
                     "hydrated daily session ledger from DB at startup"
+                );
+            }
+            if !health_states.is_empty() {
+                let h_cnt = engine.hydrate_credential_health_states(&health_states);
+                info!(
+                    health_states_loaded = h_cnt,
+                    "hydrated credential health states from DB at startup"
                 );
             }
         }
@@ -1654,6 +1666,7 @@ mod tests {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
 
         // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.

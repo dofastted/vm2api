@@ -118,6 +118,7 @@ fn release_ok(engine: &SchedulerEngine, lease_id: &str) {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -174,6 +175,7 @@ async fn min_config_version_barrier_waits_for_sync_then_succeeds() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let eng_sync = Arc::clone(&eng);
@@ -232,6 +234,7 @@ async fn min_config_version_barrier_times_out_when_stale() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let mut req = base_req(
         "r1",
@@ -290,6 +293,7 @@ async fn fail_closed_pool_auth_missing_disabled_empty_and_unauthorized() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Missing pool
@@ -422,6 +426,7 @@ async fn jev_downgrade_pool_exempts_strict_pool_whitelist_and_never_pollutes_ori
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Strict key only authorized for `pool_main`, NOT `pool_jev_down`!
@@ -536,6 +541,7 @@ async fn jev_downgrade_still_enforces_tenant_and_model_boundaries() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut req = base_req(
@@ -601,6 +607,7 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Normal key rejected
@@ -704,6 +711,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Normal traffic must still exclude unschedulable nodes.
@@ -759,6 +767,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut pin_gem_cooled = base_req(
@@ -941,6 +950,7 @@ async fn admission_records_all_exclusion_reasons() {
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let resp = eng
@@ -1019,6 +1029,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // S1 binds machine m1 -> vm1 (highest tier)
@@ -1155,6 +1166,7 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Establish S1 pinned to vm1 and machine m1 homed on vm1
@@ -1325,6 +1337,7 @@ async fn scenario_c_wait_then_spill_and_strict_policies() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. WaitThenSpill: release vm1 after 30ms -> S1 gets SessionHitAfterWait on vm1!
@@ -1485,6 +1498,7 @@ async fn subagent_follows_parent_vm_and_respects_max_subagents_limit() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
@@ -1573,6 +1587,7 @@ async fn fallback_chain_depth_3_cycle_safe_and_turn2_continues_on_fallback_pool(
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -1676,6 +1691,7 @@ async fn anthropic_cross_prompt_fallback_blocked_unless_explicitly_allowed() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -1774,6 +1790,7 @@ async fn mixed_pool_isolates_stickiness_by_model_family_and_locks_prompt_policy_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Same session_id + machine_id across Claude, Gemini, OpenAI in SAME mixed pool!
@@ -1900,6 +1917,7 @@ async fn anthropic_inherit_global_override_append_and_official_prompt_policies()
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_inh = eng
@@ -2012,6 +2030,7 @@ async fn default_pool_inherit_global_never_coerces_to_passthrough() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_anth = eng
@@ -2083,6 +2102,7 @@ async fn ephemeral_probe_never_writes_sticky_or_active_sessions() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut req = base_req("rp", "p1", "m", ModelFamily::Claude, "sp", Some("mp"));
@@ -2143,6 +2163,7 @@ async fn legacy_scope_key_and_allowed_node_keys_filtering() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r = base_req(
@@ -2224,6 +2245,7 @@ async fn openai_and_google_provider_scope_pools_always_lock_passthrough_prompt()
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let ro = eng
@@ -2330,6 +2352,7 @@ async fn fallback_chain_stops_at_max_depth_three() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let scope = ApiKeyScope {
@@ -2428,6 +2451,7 @@ async fn cross_pool_sticky_isolation_for_same_session_and_machine() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let ra = eng
@@ -2513,6 +2537,7 @@ async fn strict_tenant_isolation_blocks_shared_unowned_nodes() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r = base_req("r1", "p1", "m", ModelFamily::Claude, "s1", None);
@@ -2630,6 +2655,7 @@ async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
         ],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Strict KVM pool admits only the node with all required capabilities=true.
@@ -2771,6 +2797,7 @@ fn two_node_engine() -> SchedulerEngine {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng
 }
@@ -3188,6 +3215,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Repeated live_snapshot calls while both nodes are free must never mutate SWRR state.
@@ -3246,6 +3274,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
@@ -3372,6 +3401,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Session "s-home" commits on vm1.
@@ -3466,6 +3496,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r4 = eng
@@ -3488,6 +3519,7 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
 
     let r5 = eng
@@ -3624,6 +3656,7 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let r_anth = eng
@@ -3790,6 +3823,7 @@ async fn sticky_ssot_generations_reset_spill_and_subagent_parent_node() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Turn 1: fresh session -> vm1, gen 1
@@ -4080,6 +4114,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed a committed session pin on vm1
@@ -4289,6 +4324,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed s_home onto claude_vm:vm1
@@ -4496,6 +4532,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let mut hold_vm3_t6_req = base_req(
         "hold_vm3_t6",
@@ -4530,6 +4567,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     release_ok(&eng, &hold_vm3_t6.lease_id);
 
@@ -4630,6 +4668,7 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Seed conversation s_occ on vm1 with machine_id = mach_1, then release so in_flight == 0
@@ -4871,6 +4910,7 @@ async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Seed conversation s_cached on sonnet-only home vm1, then borrow tier-8 vm2 on gated opus
@@ -5111,6 +5151,7 @@ async fn sticky_session_disconnects_when_node_becomes_unschedulable_disabled_or_
         }],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 0. Bootstrap immediately evicts hydrated sticky pointing to an already-unschedulable node.
@@ -5453,6 +5494,7 @@ async fn legacy_session_id_dual_read_migrates_sticky_to_v2_and_derived_skip_gate
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Seed a v1 sticky binding on g2 (order 2, whereas g1 is order 1).
@@ -5610,6 +5652,7 @@ async fn builtin_virtual_pool_empty_members_returns_retryable_503_and_recovers_a
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Authorized request to empty built-in __virtual_gemini__ returns retryable 503 PoolExhausted
@@ -6096,6 +6139,7 @@ async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Legacy model succeeds

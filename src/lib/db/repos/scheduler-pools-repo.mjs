@@ -1089,6 +1089,39 @@ export async function listActiveNodePenaltiesPgAsync(pgPool, nowMs = Date.now())
 }
 
 /**
+ * Async PostgreSQL loader for long-lived credential health slots (`0 Atomics.wait`).
+ */
+export async function listCredentialHealthStatesPgAsync(pgPool, nowMs = Date.now()) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const check = await pgPool.query("SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL AS present")
+  if (!check?.rows?.[0]?.present) return []
+  const res = await pgPool.query(
+    `SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
+            source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+       FROM scheduler_credential_health_states
+      WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+      ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC`,
+    [Number(nowMs)],
+  )
+  return (res?.rows || []).map((row) => ({
+    node_key: `${row.node_type}:${row.node_id}`,
+    node_type: row.node_type,
+    node_id: row.node_id,
+    channel: row.channel,
+    axis: row.axis,
+    scope_kind: row.scope_kind || 'account',
+    scope_id: row.scope_id || '',
+    code: row.code,
+    source: row.source,
+    observed_at_ms: Number(row.observed_at_ms) || 0,
+    until_ms: Number(row.until_ms) || 0,
+    confirm_deadline_ms: Number(row.confirm_deadline_ms) || 0,
+    history_json: typeof row.history_json === 'string' ? row.history_json : '[]',
+    updated_at_ms: Number(row.observed_at_ms) || 0,
+  }))
+}
+
+/**
  * Async PostgreSQL filter-based deletion for `scheduler_sticky_bindings` (`0 Atomics.wait`).
  */
 export async function deleteStickyBindingsPgAsync(

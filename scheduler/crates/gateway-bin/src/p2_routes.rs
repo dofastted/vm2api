@@ -3461,6 +3461,7 @@ fn action_failure_report(
         quota_headers: None,
         cooldown_scope: None,
         exit_id,
+        ..Default::default()
     }
 }
 

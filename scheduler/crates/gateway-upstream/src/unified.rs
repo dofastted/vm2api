@@ -2423,6 +2423,19 @@ fn estimate_flat_request_input_tokens(req: &NormalizedFlatRequest) -> u64 {
     ((total_chars as u64).div_ceil(4)).max(1)
 }
 
+const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 #[derive(Clone, Debug)]
 struct PendingAttemptFailure {
     canonical: CanonicalStreamError,
@@ -2431,6 +2444,11 @@ struct PendingAttemptFailure {
     quota_headers: Option<QuotaHeaders>,
     cooldown_scope: Option<CompactString>,
     retry_same_account: bool,
+    wording_only_ban: bool,
+    upstream_reason: Option<CompactString>,
+    action_url: Option<String>,
+    html_or_edge_403: bool,
+    quota_exhausted_confirmed: Option<bool>,
 }
 
 impl PendingAttemptFailure {
@@ -2440,10 +2458,20 @@ impl PendingAttemptFailure {
         retry_same_account: bool,
     ) -> Self {
         let is_individual_quota = is_gemini_individual_quota_text(&canonical.message);
-        let is_perm_ban = {
-            let combined = format!("{} {}", canonical.code, canonical.message).to_ascii_lowercase();
-            crate::quota_headers::is_permanent_ban_text(&combined)
-        };
+        let combined = format!("{} {}", canonical.code, canonical.message).to_ascii_lowercase();
+        let unauthorized_detail =
+            crate::quota_headers::is_openai_unauthorized_detail(&canonical.message);
+        let deactivated_ws = crate::quota_headers::is_deactivated_workspace(&combined);
+        let is_perm_ban = crate::quota_headers::is_permanent_ban_text(&combined)
+            || deactivated_ws
+            || unauthorized_detail;
+        let wording_only_ban = is_perm_ban
+            && !unauthorized_detail
+            && crate::quota_headers::is_wording_only_ban_text(&combined);
+        let upstream_reason = crate::quota_headers::extract_structured_upstream_reason(&combined);
+        let html_or_edge_403 =
+            canonical.status == 403 && crate::quota_headers::is_proxy_edge_403(&combined);
+        let action_url = crate::quota_headers::extract_google_action_url(&canonical.message);
         // Keep these in step with `classify_upstream_http_response`, which sorts the same upstream
         // failures when they arrive as a plain HTTP error instead of a pre-first-frame SSE error.
         let lower_msg = canonical.message.to_ascii_lowercase();
@@ -2457,12 +2485,20 @@ impl PendingAttemptFailure {
             || lower_msg.contains("runtime queue is full")
         {
             ErrorClass::KernelBusy
+        } else if html_or_edge_403 {
+            ErrorClass::Transport
+        } else if matches!(canonical.status, 400..=403) && is_perm_ban {
+            ErrorClass::PermanentBan
+        } else if canonical.status == 400
+            && (crate::quota_headers::is_credit_balance_error(&combined)
+                || crate::quota_headers::is_identity_verification_required(&combined))
+        {
+            ErrorClass::AuthError
         } else {
             match canonical.status {
                 429 if is_individual_quota => ErrorClass::QuotaExhausted,
                 429 => ErrorClass::RateLimit429,
                 529 => ErrorClass::Overloaded529,
-                401 | 403 if is_perm_ban => ErrorClass::PermanentBan,
                 401 | 403 => ErrorClass::AuthError,
                 400..=499 => ErrorClass::Client4xx,
                 _ => ErrorClass::Server5xx,
@@ -2475,6 +2511,11 @@ impl PendingAttemptFailure {
             quota_headers,
             cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
             retry_same_account,
+            wording_only_ban,
+            upstream_reason,
+            action_url,
+            html_or_edge_403,
+            quota_exhausted_confirmed: None,
         }
     }
 
@@ -2501,6 +2542,11 @@ impl PendingAttemptFailure {
             quota_headers,
             cooldown_scope,
             retry_same_account: class.retry_same_account,
+            wording_only_ban: class.wording_only_ban,
+            upstream_reason: class.upstream_reason,
+            action_url: class.action_url,
+            html_or_edge_403: class.html_or_edge_403,
+            quota_exhausted_confirmed: class.quota_exhausted_confirmed,
         }
     }
 
@@ -2514,6 +2560,11 @@ impl PendingAttemptFailure {
             quota_headers: self.quota_headers.clone(),
             cooldown_scope: self.cooldown_scope.clone(),
             exit_id,
+            wording_only_ban: self.wording_only_ban,
+            upstream_reason: self.upstream_reason.clone(),
+            action_url: self.action_url.clone(),
+            html_or_edge_403: self.html_or_edge_403,
+            quota_exhausted_confirmed: self.quota_exhausted_confirmed,
         }
     }
 }
@@ -2554,6 +2605,7 @@ struct UnifiedAttemptLogCtx<'a> {
     upstream_status: Option<i32>,
     upstream_type: Option<String>,
     error_scope: &'static str,
+    upstream_body: Option<String>,
 }
 
 fn emit_unified_pre_commit_attempt(
@@ -2592,6 +2644,10 @@ fn emit_unified_pre_commit_attempt(
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
         upstream_type: ctx.upstream_type.clone(),
+        error_details_json: ctx
+            .upstream_body
+            .as_ref()
+            .map(|body| serde_json::json!({ "upstream_body": body }).to_string()),
         ..RequestAttemptRow::default()
     });
 }
@@ -6233,7 +6289,8 @@ impl FailoverRunner {
                 }
                 let make_attempt_log = |upstream_status: Option<i32>,
                                         upstream_type: Option<String>,
-                                        error_scope: &'static str|
+                                        error_scope: &'static str,
+                                        upstream_body: Option<String>|
                  -> UnifiedAttemptLogCtx<'_> {
                     UnifiedAttemptLogCtx {
                         log_sink: self.log_sink(),
@@ -6250,6 +6307,7 @@ impl FailoverRunner {
                         upstream_status,
                         upstream_type,
                         error_scope,
+                        upstream_body,
                     }
                 };
                 slot_ctx.sticky_rejected_betas =
@@ -6280,8 +6338,13 @@ impl FailoverRunner {
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 retry_same_account: false,
+                                wording_only_ban: false,
+                                upstream_reason: None,
+                                action_url: None,
+                                html_or_edge_403: false,
+                                quota_exhausted_confirmed: None,
                             };
-                            let attempt_log = make_attempt_log(Some(503), None, "upstream");
+                            let attempt_log = make_attempt_log(Some(503), None, "upstream", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -6793,8 +6856,13 @@ impl FailoverRunner {
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 retry_same_account: true,
+                                wording_only_ban: false,
+                                upstream_reason: None,
+                                action_url: None,
+                                html_or_edge_403: false,
+                                quota_exhausted_confirmed: None,
                             };
-                            let attempt_log = make_attempt_log(None, None, "transport");
+                            let attempt_log = make_attempt_log(None, None, "transport", None);
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -7058,6 +7126,7 @@ impl FailoverRunner {
                                     | GoogleInteractionsErrorKind::PlanIneligible
                             ),
                             refusal: false,
+                            ..Default::default()
                         }
                     } else if is_gemini_channel {
                         classify_gemini_upstream_response(
@@ -7130,6 +7199,7 @@ impl FailoverRunner {
                                         quota_headers: to_scheduler_quota_headers(&up_headers),
                                         cooldown_scope: None,
                                         exit_id: attempt_exit_id.clone(),
+                                        ..Default::default()
                                     },
                                     None,
                                 );
@@ -7255,7 +7325,14 @@ impl FailoverRunner {
                         cooldown_scope: gap_cooldown_scope
                             .or_else(|| is_individual_quota.then(|| CompactString::const_new("*"))),
                         retry_same_account: class.retry_same_account,
+                        wording_only_ban: class.wording_only_ban,
+                        upstream_reason: class.upstream_reason.clone(),
+                        action_url: class.action_url.clone(),
+                        html_or_edge_403: class.html_or_edge_403,
+                        quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                     };
+                    let upstream_body = (!err_text.is_empty())
+                        .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let attempt_log = make_attempt_log(
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
@@ -7264,6 +7341,7 @@ impl FailoverRunner {
                         } else {
                             "request"
                         },
+                        upstream_body,
                     );
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
@@ -7738,6 +7816,7 @@ impl FailoverRunner {
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
+                                    None,
                                 );
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
@@ -8079,8 +8158,12 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                             };
-                            let attempt_log =
-                                make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
+                            let attempt_log = make_attempt_log(
+                                Some(up_status.as_u16() as i32),
+                                None,
+                                "stream",
+                                None,
+                            );
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -8297,9 +8380,18 @@ impl FailoverRunner {
                                 quota_headers: quota_hdrs.clone(),
                                 cooldown_scope: None,
                                 retry_same_account: true,
+                                wording_only_ban: false,
+                                upstream_reason: None,
+                                action_url: None,
+                                html_or_edge_403: false,
+                                quota_exhausted_confirmed: None,
                             };
-                            let attempt_log =
-                                make_attempt_log(Some(up_status.as_u16() as i32), None, "stream");
+                            let attempt_log = make_attempt_log(
+                                Some(up_status.as_u16() as i32),
+                                None,
+                                "stream",
+                                None,
+                            );
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -8837,6 +8929,7 @@ impl FailoverRunner {
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
+                                    None,
                                 );
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
@@ -13329,6 +13422,11 @@ mod tests {
             quota_headers: None,
             cooldown_scope: None,
             retry_same_account: false,
+            wording_only_ban: false,
+            upstream_reason: None,
+            action_url: None,
+            html_or_edge_403: false,
+            quota_exhausted_confirmed: None,
         };
         let fail_ctx = UnifiedAttemptLogCtx {
             log_sink: &log_sink_dyn,
@@ -13345,6 +13443,7 @@ mod tests {
             upstream_status: Some(529),
             upstream_type: Some("overloaded_error".to_owned()),
             error_scope: "upstream",
+            upstream_body: Some("{\"error\":{\"message\":\"overloaded\"}}".to_owned()),
         };
         emit_unified_pre_commit_attempt(
             &fail_ctx,
@@ -13364,6 +13463,16 @@ mod tests {
             Some("Some(SessionHit)")
         );
         assert_eq!(fail_attempts[0].error_code.as_deref(), Some("upstream_529"));
+        assert!(
+            fail_attempts[0]
+                .error_details_json
+                .as_deref()
+                .is_some_and(|s| s.contains("upstream_body"))
+        );
+        let long_utf8 = format!("prefix-{}end", "汉".repeat(900));
+        let clipped = truncate_utf8(&long_utf8, ATTEMPT_ERROR_DETAIL_MAX_BYTES);
+        assert!(clipped.len() <= ATTEMPT_ERROR_DETAIL_MAX_BYTES);
+        assert!(clipped.starts_with("prefix-"));
         // 4. Raw custom Gemini env ID (production `node.node_id` shape without `gemini:` prefix,
         //    e.g. `celly131417`) MUST be canonicalized to `gemini:<id>` and `gemini:slot:<id>` /
         //    `gemini:email:<lower>`, and fallback to `req_model` pricing if `up_model` is unknown.
