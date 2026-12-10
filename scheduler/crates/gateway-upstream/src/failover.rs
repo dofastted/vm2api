@@ -14,6 +14,7 @@ use crate::debug_log::{
     build_request_debug_row, resolve_request_log,
 };
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
+use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
@@ -485,6 +486,7 @@ pub struct FailoverRunner {
     crag_client: Arc<CragUdsClient>,
     codex_client: Arc<CodexUdsClient>,
     gemini_client: Arc<CragGeminiClient>,
+    google_ai_plan_client: Option<Arc<GoogleAiPlanClient>>,
     api_direct_client: Arc<ApiDirectClient>,
     spec_registry: Arc<SpecRegistry>,
     price_catalog: Arc<PriceCatalog>,
@@ -556,6 +558,7 @@ impl FailoverRunner {
             crag_client,
             codex_client,
             gemini_client,
+            google_ai_plan_client: None,
             api_direct_client,
             spec_registry: Arc::clone(global_spec_registry()),
             price_catalog: Arc::new(PriceCatalog::new()),
@@ -584,12 +587,24 @@ impl FailoverRunner {
         self
     }
 
+    pub fn with_google_ai_plan_client(
+        mut self,
+        google_ai_plan_client: Arc<GoogleAiPlanClient>,
+    ) -> Self {
+        self.google_ai_plan_client = Some(google_ai_plan_client);
+        self
+    }
+
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
         &self.codex_client
     }
 
     pub fn gemini_client(&self) -> &Arc<CragGeminiClient> {
         &self.gemini_client
+    }
+
+    pub fn google_ai_plan_client(&self) -> Option<&Arc<GoogleAiPlanClient>> {
+        self.google_ai_plan_client.as_ref()
     }
 
     pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {

@@ -819,10 +819,12 @@ dependencies = [
  "gateway-proto",
  "http",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -922,10 +924,12 @@ dependencies = [
 name = "gateway-upstream"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "compact_str",
  "dashmap",
  "futures-util",
@@ -936,12 +940,14 @@ dependencies = [
  "gateway-sanitize",
  "gateway-store",
  "hex",
+ "hkdf",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "parking_lot",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "scheduler-core",
@@ -954,7 +960,9 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
