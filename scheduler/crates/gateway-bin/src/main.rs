@@ -2,7 +2,7 @@
 use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter, GatewayRole,
-    GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor,
+    GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, NodeSupervisor, RouteOwnership,
     SpecReloadCoordinator, WiredGatewayRuntime, build_gateway_router,
 };
 use gateway_proto::{SpecRegistry, global_spec_registry};
@@ -24,16 +24,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = GatewayConfig::from_env()?;
+    // Refuse to start on an owner request the code cannot honour (e.g. KIN_CONTROL_PLANE=rust while
+    // control-plane routes are still Node-only), before any port is bound or child spawned.
+    let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
         .thread_name("kin-gw-worker")
         .build()?;
 
-    runtime.block_on(run_gateway(cfg))
+    runtime.block_on(run_gateway(cfg, route_ownership))
 }
 
-async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_gateway(
+    cfg: GatewayConfig,
+    route_ownership: Arc<RouteOwnership>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     let owned_node_types = cfg.dataplane_platforms.owned_node_types();
     if !owned_node_types.is_empty() {
@@ -116,7 +122,8 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
 
     // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
     //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
-    let node_supervisor = if cfg.manage_node {
+    let spawn_node = cfg.manage_node && route_ownership.needs_node();
+    let node_supervisor = if spawn_node {
         Some(NodeSupervisor::spawn_with_spec_registry(
             cfg.clone(),
             Some(Arc::clone(&spec_registry)),
@@ -158,7 +165,8 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
     .with_internal_stats(cfg.internal_token.clone(), stats_collector)
     .with_spec_reload(cfg.internal_token.clone(), spec_reload)
     .with_restoring(restoring_flag)
-    .with_runtime_meta(GatewayRuntimeMeta::from_config(&cfg));
+    .with_runtime_meta(GatewayRuntimeMeta::from_config(&cfg))
+    .with_route_ownership(Arc::clone(&route_ownership));
     let router = build_gateway_router(http_state);
 
     let addr: SocketAddr = format!("{}:{}", cfg.listen_host, cfg.listen_port).parse()?;
@@ -180,7 +188,7 @@ async fn run_gateway(cfg: GatewayConfig) -> Result<(), Box<dyn std::error::Error
     );
 
     HandoverCoordinator::emit_event("vm2api-started", false);
-    if cfg.standby_start && !cfg.manage_node {
+    if cfg.standby_start && !spawn_node {
         HandoverCoordinator::emit_event("standby-warm", false);
     }
 

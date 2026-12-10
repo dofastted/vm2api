@@ -1,0 +1,746 @@
+//! Route ownership manifest (`contracts/routes.json`).
+//!
+//! The gateway answers some routes itself and forwards every other path to the hosted Node child.
+//! The manifest says which is which, per route, so the split is explicit instead of "whatever Rust
+//! does not recognise goes to Node". This module only *observes* and *validates*; it never changes
+//! where a request goes:
+//! - [`RouteOwnership::observe_forward`] classifies a forwarded request as registered, covered by
+//!   the static-file catch-all, or unregistered (a path Node answers that nobody wrote down);
+//! - [`OwnerConfig`] reads `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>` and refuses to start when
+//!   a group is switched to `rust` while it still has routes that are not ported;
+//! - [`RouteOwnership::needs_node`] says whether any route still needs the Node child.
+//!
+//! The embedded copy under `assets/` is byte-identical to `contracts/routes.json`
+//! (`scripts/ci/check-contracts.mjs` fails on drift).
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::warn;
+
+const EMBEDDED_MANIFEST: &str = include_str!("../assets/routes.json");
+/// Groups that make up the control plane (everything except inference and the health/static extras).
+pub const CONTROL_PLANE_GROUPS: &[&str] = &[
+    "panel",
+    "oauth",
+    "vm_cluster",
+    "gemini_host",
+    "billing_shop",
+    "integration",
+];
+const MAX_UNREGISTERED_SAMPLES: usize = 64;
+const CATCH_ALL_PATTERN: &str = "/**";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Owner {
+    Rust,
+    Node,
+}
+
+impl Owner {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rust" => Some(Self::Rust),
+            "node" => Some(Self::Node),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Node => "node",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteStatus {
+    Ported,
+    Gated,
+    Partial,
+    Todo,
+}
+
+impl RouteStatus {
+    /// A route Rust can serve (possibly only once the dataplane enables its platform).
+    fn rust_can_serve(self) -> bool {
+        matches!(self, Self::Ported | Self::Gated)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteEntry {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub group: String,
+    pub status: RouteStatus,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    schema: u32,
+    routes: Vec<RouteEntry>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum Seg {
+    Literal(String),
+    /// `:id` — any non-empty segment.
+    Param,
+    /// `models/{model}:generateContent` — a segment with a single `{..}` hole.
+    Template {
+        prefix: String,
+        suffix: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Compiled {
+    entry: usize,
+    segs: Vec<Seg>,
+    /// `/**`: matches any remaining segments.
+    rest: bool,
+    /// `*`: matches every path (only `OPTIONS *`).
+    any_path: bool,
+    literals: usize,
+    templates: usize,
+}
+
+impl Compiled {
+    fn new(entry: usize, pattern: &str) -> Self {
+        if pattern == "*" {
+            return Self {
+                entry,
+                segs: Vec::new(),
+                rest: false,
+                any_path: true,
+                literals: 0,
+                templates: 0,
+            };
+        }
+        let mut segs = Vec::new();
+        let mut rest = false;
+        for raw in pattern.split('/').filter(|s| !s.is_empty()) {
+            if raw == "**" {
+                rest = true;
+                break;
+            }
+            segs.push(if raw.starts_with(':') {
+                Seg::Param
+            } else if let (Some(open), Some(close)) = (raw.find('{'), raw.find('}')) {
+                Seg::Template {
+                    prefix: raw[..open].to_owned(),
+                    suffix: raw[close + 1..].to_owned(),
+                }
+            } else {
+                Seg::Literal(raw.to_owned())
+            });
+        }
+        let literals = segs.iter().filter(|s| matches!(s, Seg::Literal(_))).count();
+        let templates = segs
+            .iter()
+            .filter(|s| matches!(s, Seg::Template { .. }))
+            .count();
+        Self {
+            entry,
+            segs,
+            rest,
+            any_path: false,
+            literals,
+            templates,
+        }
+    }
+
+    fn matches(&self, parts: &[&str]) -> bool {
+        if self.any_path {
+            return true;
+        }
+        if self.rest {
+            if parts.len() < self.segs.len() {
+                return false;
+            }
+        } else if parts.len() != self.segs.len() {
+            return false;
+        }
+        self.segs.iter().zip(parts).all(|(seg, part)| match seg {
+            Seg::Literal(lit) => lit == part,
+            Seg::Param => !part.is_empty(),
+            Seg::Template { prefix, suffix } => {
+                part.len() > prefix.len() + suffix.len()
+                    && part.starts_with(prefix.as_str())
+                    && part.ends_with(suffix.as_str())
+            }
+        })
+    }
+
+    /// More literal segments win; templates beat bare params; the catch-all loses to everything.
+    fn rank(&self) -> (u8, usize, usize) {
+        (
+            u8::from(!self.rest && !self.any_path),
+            self.literals,
+            self.templates,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RouteClass {
+    /// A specific manifest row matched.
+    Registered(usize),
+    /// Only the static-file catch-all (`GET /**`) matched.
+    CatchAll,
+    /// Nothing matched: a path somebody serves but nobody wrote down.
+    Unregistered,
+}
+
+#[derive(Debug)]
+pub struct RouteManifest {
+    entries: Vec<RouteEntry>,
+    /// Compiled patterns by method, best match first.
+    by_method: HashMap<String, Vec<Compiled>>,
+}
+
+impl RouteManifest {
+    pub fn parse(json_text: &str) -> Result<Self, String> {
+        let raw: RawManifest =
+            serde_json::from_str(json_text).map_err(|e| format!("route manifest: {e}"))?;
+        if raw.schema != 1 {
+            return Err(format!("route manifest: unsupported schema {}", raw.schema));
+        }
+        let mut by_method: HashMap<String, Vec<Compiled>> = HashMap::new();
+        for (idx, entry) in raw.routes.iter().enumerate() {
+            for pattern in std::iter::once(&entry.path).chain(entry.aliases.iter()) {
+                by_method
+                    .entry(entry.method.to_ascii_uppercase())
+                    .or_default()
+                    .push(Compiled::new(idx, pattern));
+            }
+        }
+        for list in by_method.values_mut() {
+            list.sort_by_key(|c| std::cmp::Reverse(c.rank()));
+        }
+        Ok(Self {
+            entries: raw.routes,
+            by_method,
+        })
+    }
+
+    pub fn embedded() -> Self {
+        Self::parse(EMBEDDED_MANIFEST).expect("embedded routes.json must parse")
+    }
+
+    pub fn entries(&self) -> &[RouteEntry] {
+        &self.entries
+    }
+
+    pub fn groups(&self) -> BTreeSet<&str> {
+        self.entries.iter().map(|e| e.group.as_str()).collect()
+    }
+
+    /// `method` is the HTTP method, or `"WS"` for a WebSocket upgrade.
+    pub fn classify(&self, method: &str, path: &str) -> RouteClass {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(list) = self.by_method.get(&method.to_ascii_uppercase()) else {
+            return RouteClass::Unregistered;
+        };
+        for compiled in list {
+            if compiled.matches(&parts) {
+                let entry = &self.entries[compiled.entry];
+                return if compiled.rest && entry.path == CATCH_ALL_PATTERN {
+                    RouteClass::CatchAll
+                } else {
+                    RouteClass::Registered(compiled.entry)
+                };
+            }
+        }
+        RouteClass::Unregistered
+    }
+}
+
+/// Who answers each group. Defaults to `node` everywhere: nothing changes unless an operator asks.
+#[derive(Debug, Clone, Default)]
+pub struct OwnerConfig {
+    control_plane: Option<Owner>,
+    groups: BTreeMap<String, Owner>,
+}
+
+impl OwnerConfig {
+    /// `vars` is the process environment (or a test double): only `KIN_CONTROL_PLANE` and
+    /// `KIN_ROUTE_OWNER_<GROUP>` are read.
+    pub fn from_vars<I: IntoIterator<Item = (String, String)>>(
+        manifest: &RouteManifest,
+        vars: I,
+    ) -> Result<Self, String> {
+        let known = manifest.groups();
+        let mut cfg = Self::default();
+        for (key, value) in vars {
+            if key == "KIN_CONTROL_PLANE" {
+                if value.trim().is_empty() {
+                    continue;
+                }
+                cfg.control_plane = Some(Owner::parse(&value).ok_or_else(|| {
+                    format!("KIN_CONTROL_PLANE must be `rust` or `node`, got `{value}`")
+                })?);
+            } else if let Some(suffix) = key.strip_prefix("KIN_ROUTE_OWNER_") {
+                if value.trim().is_empty() {
+                    continue;
+                }
+                let group = suffix.to_ascii_lowercase();
+                if !known.contains(group.as_str()) {
+                    return Err(format!(
+                        "{key}: unknown route group `{group}` (known: {})",
+                        known.iter().copied().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                let owner = Owner::parse(&value)
+                    .ok_or_else(|| format!("{key} must be `rust` or `node`, got `{value}`"))?;
+                cfg.groups.insert(group, owner);
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn from_env(manifest: &RouteManifest) -> Result<Self, String> {
+        Self::from_vars(manifest, std::env::vars())
+    }
+
+    /// The owner an operator asked for, or `None` when the group was left alone.
+    fn requested(&self, group: &str) -> Option<Owner> {
+        self.groups.get(group).copied().or_else(|| {
+            self.control_plane
+                .filter(|_| CONTROL_PLANE_GROUPS.contains(&group))
+        })
+    }
+
+    /// Effective owner: an explicit request, otherwise `node` (today's behaviour).
+    pub fn owner_of(&self, group: &str) -> Owner {
+        self.requested(group).unwrap_or(Owner::Node)
+    }
+}
+
+pub struct RouteOwnership {
+    manifest: RouteManifest,
+    owners: OwnerConfig,
+    registered: AtomicU64,
+    catch_all: AtomicU64,
+    unregistered: AtomicU64,
+    samples: Mutex<Vec<String>>,
+}
+
+impl RouteOwnership {
+    pub fn new(manifest: RouteManifest, owners: OwnerConfig) -> Self {
+        Self {
+            manifest,
+            owners,
+            registered: AtomicU64::new(0),
+            catch_all: AtomicU64::new(0),
+            unregistered: AtomicU64::new(0),
+            samples: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Embedded manifest, every group owned by Node (the behaviour before this existed).
+    pub fn embedded_default() -> Self {
+        Self::new(RouteManifest::embedded(), OwnerConfig::default())
+    }
+
+    /// Embedded manifest plus the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`; fails when a
+    /// group asked to be `rust` still has routes Rust cannot serve.
+    pub fn from_env() -> Result<Self, String> {
+        let manifest = RouteManifest::embedded();
+        let owners = OwnerConfig::from_env(&manifest)?;
+        let me = Self::new(manifest, owners);
+        me.validate()?;
+        Ok(me)
+    }
+
+    /// Refuse an owner request the code cannot honour: a group that is `rust` must have every
+    /// route `ported` (or `gated` behind a dataplane platform).
+    pub fn validate(&self) -> Result<(), String> {
+        let mut problems: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for entry in self.manifest.entries() {
+            if self.owners.requested(&entry.group) == Some(Owner::Rust)
+                && !entry.status.rust_can_serve()
+            {
+                problems
+                    .entry(entry.group.as_str())
+                    .or_default()
+                    .push(format!("{} {}", entry.method, entry.path));
+            }
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let mut msg = String::from("route owner request cannot be honoured:");
+        for (group, routes) in problems {
+            let shown: Vec<&str> = routes.iter().take(5).map(String::as_str).collect();
+            msg.push_str(&format!(
+                " group `{group}` is set to rust but {} route(s) are not ported (e.g. {});",
+                routes.len(),
+                shown.join(", ")
+            ));
+        }
+        Err(msg)
+    }
+
+    /// True while any route that Rust does not itself serve is owned by Node.
+    pub fn needs_node(&self) -> bool {
+        self.manifest.entries().iter().any(|e| {
+            self.owners.owner_of(&e.group) == Owner::Node && e.status != RouteStatus::Ported
+        })
+    }
+
+    pub fn manifest(&self) -> &RouteManifest {
+        &self.manifest
+    }
+
+    /// Called for every request the gateway forwards to Node. Counts it and warns once per
+    /// unregistered `(method, path)` (bounded), never changes where the request goes.
+    pub fn observe_forward(&self, method: &str, path: &str) -> RouteClass {
+        let class = self.manifest.classify(method, path);
+        match class {
+            RouteClass::Registered(_) => {
+                self.registered.fetch_add(1, Ordering::Relaxed);
+            }
+            RouteClass::CatchAll => {
+                self.catch_all.fetch_add(1, Ordering::Relaxed);
+            }
+            RouteClass::Unregistered => {
+                self.unregistered.fetch_add(1, Ordering::Relaxed);
+                let sample = format!("{method} {path}");
+                let mut samples = self.samples.lock();
+                if samples.len() < MAX_UNREGISTERED_SAMPLES && !samples.contains(&sample) {
+                    warn!(route = %sample, "forwarded to Node but not in the route manifest");
+                    samples.push(sample);
+                }
+            }
+        }
+        class
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let groups: BTreeMap<&str, &str> = self
+            .manifest
+            .groups()
+            .into_iter()
+            .map(|g| (g, self.owners.owner_of(g).as_str()))
+            .collect();
+        json!({
+            "manifest_routes": self.manifest.entries().len(),
+            "needs_node": self.needs_node(),
+            "owners": groups,
+            "forwarded": {
+                "registered": self.registered.load(Ordering::Relaxed),
+                "catch_all": self.catch_all.load(Ordering::Relaxed),
+                "unregistered": self.unregistered.load(Ordering::Relaxed),
+            },
+            "unregistered_samples": self.samples.lock().clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(rows: &str) -> RouteManifest {
+        RouteManifest::parse(&format!(r#"{{"schema":1,"routes":[{rows}]}}"#)).unwrap()
+    }
+
+    fn row(method: &str, path: &str, group: &str, status: &str) -> String {
+        format!(
+            r#"{{"method":"{method}","path":"{path}","aliases":[],"group":"{group}","status":"{status}"}}"#
+        )
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn matches_literal_param_template_alias_ws_and_options() {
+        let m = RouteManifest::parse(
+            r#"{"schema":1,"routes":[
+              {"method":"POST","path":"/v1/messages","aliases":["/messages"],"group":"inference","status":"gated"},
+              {"method":"GET","path":"/api/panel/vms/:id","aliases":[],"group":"panel","status":"todo"},
+              {"method":"POST","path":"/v1beta/models/{model}:generateContent","aliases":[],"group":"inference","status":"todo"},
+              {"method":"WS","path":"/api/panel/vms/:id/shell","aliases":[],"group":"vm_cluster","status":"todo"},
+              {"method":"OPTIONS","path":"*","aliases":[],"group":"other","status":"todo"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            m.classify("POST", "/v1/messages"),
+            RouteClass::Registered(0)
+        ));
+        assert!(matches!(
+            m.classify("POST", "/messages"),
+            RouteClass::Registered(0)
+        ));
+        assert!(matches!(
+            m.classify("GET", "/api/panel/vms/vm-1"),
+            RouteClass::Registered(1)
+        ));
+        assert_eq!(
+            m.classify("GET", "/api/panel/vms/"),
+            RouteClass::Unregistered
+        );
+        assert!(matches!(
+            m.classify("POST", "/v1beta/models/gemini-2.5-pro:generateContent"),
+            RouteClass::Registered(2)
+        ));
+        assert_eq!(
+            m.classify("POST", "/v1beta/models/:generateContent"),
+            RouteClass::Unregistered,
+            "an empty {{model}} hole is not a match"
+        );
+        assert!(matches!(
+            m.classify("WS", "/api/panel/vms/vm-1/shell"),
+            RouteClass::Registered(3)
+        ));
+        assert_eq!(
+            m.classify("GET", "/api/panel/vms/vm-1/shell"),
+            RouteClass::Unregistered
+        );
+        assert!(matches!(
+            m.classify("OPTIONS", "/anything/at/all"),
+            RouteClass::Registered(4)
+        ));
+        assert_eq!(
+            m.classify("DELETE", "/v1/messages"),
+            RouteClass::Unregistered
+        );
+    }
+
+    #[test]
+    fn catch_all_only_covers_get_and_loses_to_specific_rows() {
+        let m = manifest(&format!(
+            "{},{},{}",
+            row("GET", "/**", "other", "todo"),
+            row("GET", "/api/panel/x", "panel", "todo"),
+            row("GET", "/api/panel/:id", "panel", "todo"),
+        ));
+        assert!(matches!(
+            m.classify("GET", "/api/panel/x"),
+            RouteClass::Registered(1)
+        ));
+        assert!(matches!(
+            m.classify("GET", "/api/panel/y"),
+            RouteClass::Registered(2)
+        ));
+        assert_eq!(
+            m.classify("GET", "/assets/index-abc.js"),
+            RouteClass::CatchAll
+        );
+        assert_eq!(m.classify("GET", "/"), RouteClass::CatchAll);
+        assert_eq!(
+            m.classify("POST", "/assets/index-abc.js"),
+            RouteClass::Unregistered
+        );
+    }
+
+    #[test]
+    fn embedded_manifest_covers_every_route_it_lists() {
+        let m = RouteManifest::embedded();
+        let mut checked = 0;
+        for entry in m.entries() {
+            for pattern in std::iter::once(&entry.path).chain(entry.aliases.iter()) {
+                if pattern == "*" {
+                    continue;
+                }
+                // The same substitution scripts/ci/route-ownership/probe.py makes.
+                let concrete: String = pattern
+                    .replace("{model}", "gemini-2.5-pro")
+                    .split('/')
+                    .map(|s| if s.starts_with(':') { "probe1" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/")
+                    .replace("**", "probe1");
+                let class = m.classify(&entry.method, &concrete);
+                if entry.path == CATCH_ALL_PATTERN {
+                    assert_eq!(class, RouteClass::CatchAll, "{} {}", entry.method, pattern);
+                } else {
+                    let RouteClass::Registered(got) = class else {
+                        panic!(
+                            "{} {pattern} ({concrete}) classified as {class:?}",
+                            entry.method
+                        );
+                    };
+                    assert_eq!(m.entries()[got].method, entry.method, "{pattern}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 512, "only {checked} patterns checked");
+        assert_eq!(
+            m.classify("POST", "/api/panel/definitely/not/a/route"),
+            RouteClass::Unregistered
+        );
+    }
+
+    #[test]
+    fn owners_default_to_node_and_env_overrides_apply_by_group() {
+        let m = RouteManifest::embedded();
+        let none = OwnerConfig::from_vars(&m, vars(&[("HOME", "/x")])).unwrap();
+        assert!(m.groups().iter().all(|g| none.owner_of(g) == Owner::Node));
+
+        let cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "rust")])).unwrap();
+        assert_eq!(cp.owner_of("panel"), Owner::Rust);
+        assert_eq!(cp.owner_of("vm_cluster"), Owner::Rust);
+        assert_eq!(
+            cp.owner_of("inference"),
+            Owner::Node,
+            "control plane does not own the dataplane"
+        );
+        assert_eq!(cp.owner_of("other"), Owner::Node);
+
+        let mixed = OwnerConfig::from_vars(
+            &m,
+            vars(&[
+                ("KIN_CONTROL_PLANE", "rust"),
+                ("KIN_ROUTE_OWNER_VM_CLUSTER", "node"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(mixed.owner_of("panel"), Owner::Rust);
+        assert_eq!(mixed.owner_of("vm_cluster"), Owner::Node);
+    }
+
+    #[test]
+    fn bad_owner_values_and_unknown_groups_are_rejected() {
+        let m = RouteManifest::embedded();
+        let bad_value =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "both")])).unwrap_err();
+        assert!(bad_value.contains("KIN_CONTROL_PLANE"), "{bad_value}");
+        let bad_group =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANNEL", "rust")])).unwrap_err();
+        assert!(
+            bad_group.contains("unknown route group `pannel`"),
+            "{bad_group}"
+        );
+        let bad_group_value =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "yes")])).unwrap_err();
+        assert!(
+            bad_group_value.contains("KIN_ROUTE_OWNER_PANEL"),
+            "{bad_group_value}"
+        );
+        // Blank values are the same as unset (compose files pass empty strings).
+        assert!(OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", " ")])).is_ok());
+    }
+
+    #[test]
+    fn a_group_cannot_be_flipped_to_rust_while_routes_are_unported() {
+        let m = RouteManifest::embedded();
+        let owners =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "rust")])).unwrap();
+        let err = RouteOwnership::new(RouteManifest::embedded(), owners)
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("group `panel` is set to rust"), "{err}");
+        assert!(err.contains("not ported"), "{err}");
+        assert!(
+            !err.contains("vm_cluster"),
+            "only the requested group is named: {err}"
+        );
+        // The default (nothing requested) validates.
+        assert!(RouteOwnership::embedded_default().validate().is_ok());
+    }
+
+    #[test]
+    fn needs_node_follows_the_owners_of_unported_routes() {
+        let rows = format!(
+            "{},{}",
+            row("GET", "/api/panel/a", "panel", "ported"),
+            row("GET", "/v1/models", "inference", "gated")
+        );
+        let ported_only = manifest(&row("GET", "/api/panel/a", "panel", "ported"));
+        assert!(!RouteOwnership::new(ported_only, OwnerConfig::default()).needs_node());
+
+        let m = manifest(&rows);
+        let rust_panel =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "rust")])).unwrap();
+        // inference is still node-owned and only gated: Node is still needed for it.
+        assert!(RouteOwnership::new(manifest(&rows), rust_panel).needs_node());
+        let all_rust = OwnerConfig::from_vars(
+            &m,
+            vars(&[
+                ("KIN_ROUTE_OWNER_PANEL", "rust"),
+                ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
+            ]),
+        )
+        .unwrap();
+        let ownership = RouteOwnership::new(manifest(&rows), all_rust);
+        ownership.validate().unwrap();
+        assert!(
+            !ownership.needs_node(),
+            "every route is rust-served, no Node child needed"
+        );
+
+        assert!(RouteOwnership::embedded_default().needs_node());
+    }
+
+    #[test]
+    fn observe_forward_counts_each_class_and_samples_unregistered_once() {
+        let o = RouteOwnership::new(
+            manifest(&format!(
+                "{},{}",
+                row("GET", "/**", "other", "todo"),
+                row("POST", "/api/panel/a", "panel", "todo")
+            )),
+            OwnerConfig::default(),
+        );
+        assert!(matches!(
+            o.observe_forward("POST", "/api/panel/a"),
+            RouteClass::Registered(_)
+        ));
+        assert_eq!(
+            o.observe_forward("GET", "/assets/app.js"),
+            RouteClass::CatchAll
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                o.observe_forward("DELETE", "/api/panel/zzz"),
+                RouteClass::Unregistered
+            );
+        }
+        let snap = o.snapshot();
+        assert_eq!(snap["forwarded"]["registered"], 1);
+        assert_eq!(snap["forwarded"]["catch_all"], 1);
+        assert_eq!(snap["forwarded"]["unregistered"], 3);
+        assert_eq!(
+            snap["unregistered_samples"],
+            json!(["DELETE /api/panel/zzz"])
+        );
+        assert_eq!(snap["owners"]["panel"], "node");
+    }
+
+    #[test]
+    fn unregistered_samples_are_bounded() {
+        let o = RouteOwnership::new(
+            manifest(&row("GET", "/x", "panel", "todo")),
+            OwnerConfig::default(),
+        );
+        for i in 0..(MAX_UNREGISTERED_SAMPLES + 20) {
+            o.observe_forward("POST", &format!("/nope/{i}"));
+        }
+        let snap = o.snapshot();
+        assert_eq!(
+            snap["unregistered_samples"].as_array().unwrap().len(),
+            MAX_UNREGISTERED_SAMPLES
+        );
+        assert_eq!(
+            snap["forwarded"]["unregistered"],
+            (MAX_UNREGISTERED_SAMPLES + 20) as u64
+        );
+    }
+}
