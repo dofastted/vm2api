@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -2158,6 +2159,393 @@ def test_strict_proxy_antigravity_ua_daily_first_and_429_backoff():
     assert not any(u.endswith("fetchAvailableModels") or u.endswith("retrieveUserQuotaSummary") for u in onboard_429_calls)
 
 
+def test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync():
+    assert account_mod.DEFAULT_TOKEN_REFRESH_SKEW_SECONDS == 60
+    assert host_mod.TOKEN_REFRESH_SKEW_SECONDS == 60
+
+    fixture_clients = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": "cid-consumer",
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_SECRET": "sec-consumer",
+    }
+
+    with tempfile.TemporaryDirectory(prefix="gemini-1m-window-") as tmp:
+        profile = Path(tmp) / "profile"
+        cli_dir = profile / "home" / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        token_file = cli_dir / "antigravity-oauth-token"
+
+        def write_tok(access_token, offset_secs):
+            doc = {
+                "token": {
+                    "access_token": access_token,
+                    "token_type": "Bearer",
+                    "refresh_token": "1//06OneMinuteWindowRefreshToken",
+                    "expiry": int((time.time() + offset_secs) * 1000),
+                },
+                "auth_method": "consumer",
+                "oauth_client_key": "consumer",
+            }
+            token_file.write_text(json.dumps(doc), encoding="utf-8")
+            os.chmod(token_file, 0o600)
+
+        # 1. Default 60s window: 65s remaining skips, 55s remaining refreshes once, immediate repeat skips
+        token_calls = 0
+
+        def fake_post_once(proxy_url, url, form, *, timeout=10):
+            nonlocal token_calls
+            token_calls += 1
+            return 200, {
+                "access_token": f"ya29.win-{token_calls}",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+
+        write_tok("ya29.fresh-65s", 65)
+        with patch.object(account_mod, "post_form_json", side_effect=fake_post_once):
+            r_skip = account_mod.refresh_profile_oauth_token(
+                PROXY, str(profile), oauth_clients=fixture_clients
+            )
+            assert r_skip["state"] == "ok" and r_skip["refreshed"] is False
+            assert r_skip["skipped"] is True and r_skip["reason"] == "token_fresh"
+            assert token_calls == 0
+
+            write_tok("ya29.expiring-55s", 55)
+            r_ref = account_mod.refresh_profile_oauth_token(
+                PROXY, str(profile), oauth_clients=fixture_clients
+            )
+            assert r_ref["state"] == "ok" and r_ref["refreshed"] is True and r_ref["skipped"] is False
+            assert token_calls == 1
+
+            r_again = account_mod.refresh_profile_oauth_token(
+                PROXY, str(profile), oauth_clients=fixture_clients
+            )
+            assert r_again["state"] == "ok" and r_again["refreshed"] is False and r_again["skipped"] is True
+            assert r_again["reason"] == "token_fresh"
+            assert token_calls == 1
+
+        # 2. Concurrent refresh_profile_oauth_token under profile lock serializes and refreshes once
+        write_tok("ya29.concurrent-45s", 45)
+        concurrent_calls = 0
+        barrier = threading.Barrier(2)
+
+        def fake_post_slow(proxy_url, url, form, *, timeout=10):
+            nonlocal concurrent_calls
+            concurrent_calls += 1
+            time.sleep(0.05)
+            return 200, {
+                "access_token": f"ya29.concurrent-{concurrent_calls}",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(
+                    account_mod.refresh_profile_oauth_token(
+                        PROXY, str(profile), oauth_clients=fixture_clients
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced via assertion below
+                errors.append(exc)
+
+        with patch.object(account_mod, "post_form_json", side_effect=fake_post_slow):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=10)
+
+        assert not errors, f"unexpected worker exceptions: {errors!r}"
+        assert len(results) == 2
+        assert concurrent_calls == 1, f"expected 1 upstream /token call, got {concurrent_calls}"
+        assert sum(1 for r in results if r.get("refreshed") is True) == 1, results
+        assert (
+            sum(1 for r in results if r.get("skipped") is True and r.get("reason") == "token_fresh")
+            == 1
+        ), results
+        lock_file = cli_dir / ".oauth-refresh.lock"
+        assert lock_file.is_file()
+        assert (lock_file.stat().st_mode & 0o777) == 0o600
+
+        # 3. _write_token returning False fails explicitly instead of reporting ok/refreshed
+        write_tok("ya29.write-fail-45s", 45)
+        with (
+            patch.object(
+                account_mod,
+                "post_form_json",
+                return_value=(200, {"access_token": "ya29.unsaved", "expires_in": 3600, "token_type": "Bearer"}),
+            ),
+            patch.object(account_mod, "_write_token", return_value=False),
+        ):
+            r_write_fail = account_mod.refresh_profile_oauth_token(
+                PROXY, str(profile), oauth_clients=fixture_clients
+            )
+            assert r_write_fail["state"] == "error"
+            assert r_write_fail["refreshed"] is False
+            assert r_write_fail["token_refresh_failed"] is True
+            assert r_write_fail["http_status"] == 500
+
+        # 4. probe_oauth boundary & explicit token_refreshed / token_refresh_failed flags
+        probe_post_calls = 0
+
+        def fake_probe_post(proxy_url, url, form, *, timeout=10):
+            nonlocal probe_post_calls
+            probe_post_calls += 1
+            return 200, {"access_token": "ya29.probe-new", "expires_in": 3600, "token_type": "Bearer"}
+
+        write_tok("ya29.probe-fresh-65s", 65)
+        with (
+            patch.object(account_mod, "post_form_json", side_effect=fake_probe_post),
+            patch.object(
+                account_mod,
+                "probe_oauth_token",
+                return_value={"state": "ok", "email": "p@example.test"},
+            ),
+        ):
+            p_fresh = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
+            assert p_fresh["state"] == "ok"
+            assert "token_refreshed" not in p_fresh
+            assert probe_post_calls == 0
+
+            write_tok("ya29.probe-expiring-45s", 45)
+            p_ref = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
+            assert p_ref["state"] == "ok" and p_ref.get("token_refreshed") is True
+            assert probe_post_calls == 1
+
+        write_tok("ya29.probe-expired", -10)
+        with patch.object(
+            account_mod,
+            "post_form_json",
+            return_value=(502, {"_transport_error": "proxy down"}),
+        ):
+            p_err = account_mod.probe_oauth(PROXY, str(profile), oauth_clients=fixture_clients)
+            assert p_err["state"] == "error" and p_err.get("token_refresh_failed") is True
+
+    # 5. Host 60s health boundary, fast-skip, failure backoff, transient flag stripping, and live shard/session sync
+    class WindowFixtureHost(host_mod.Host):
+        def ensure_payload(self, legacy_install=False):
+            return {"state": "installed", "mode": "legacy"}
+
+        def recover_network(self, env_dir, slot):
+            pass
+
+        def oauth_runtime_issue(self):
+            return None
+
+    with tempfile.TemporaryDirectory(prefix="gemini-host-1m-window-") as tmp:
+        directory = Path(tmp)
+        args = SimpleNamespace(
+            state=directory,
+            uid_base=os.getuid(),
+            payload=directory / "payload",
+            payload_source=None,
+            public_key=None,
+            default_public_key=None,
+            default_release_verifier=None,
+            release_verifier=None,
+            egress=directory / "kin-egress",
+        )
+        env_id = "gemini-" + "f" * 24
+        profile_id = "9" * 32
+        prof_dir = directory / env_id / profile_id
+        cli_dir = prof_dir / "home" / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        tok_path = cli_dir / host_mod.TOKEN_NAME
+
+        def write_host_tok(access_token, offset_secs):
+            raw = json.dumps(
+                {
+                    "token": {
+                        "access_token": access_token,
+                        "token_type": "Bearer",
+                        "refresh_token": "1//06HostSyncRefreshToken",
+                        "expiry": int((time.time() + offset_secs) * 1000),
+                    },
+                    "auth_method": "consumer",
+                    "oauth_client_key": "consumer",
+                }
+            ).encode("utf-8")
+            tok_path.write_bytes(raw)
+            os.chmod(tok_path, 0o600)
+            return raw
+
+        write_host_tok("ya29.host-65s", 65)
+        records = {
+            env_id: {
+                "id": env_id,
+                "name": "window-sync-env",
+                "proxy_id": "px-1",
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "profile": profile_id,
+                "call_models": ["gemini-4-neon"],
+                "account": {
+                    "state": "ok",
+                    "checked_at": "2030-01-01T00:00:00+00:00",
+                    "email": "host@example.test",
+                },
+                "updated_at": "2030-01-01T00:00:00+00:00",
+                "slot": 0,
+            }
+        }
+        (directory / "environments.json").write_text(json.dumps(records), encoding="utf-8")
+
+        def fake_host_profile_secrets(prof, uid, include_raw=False):
+            p = Path(prof) / "home" / ".gemini" / "antigravity-cli" / host_mod.TOKEN_NAME
+            if not p.is_file():
+                return None
+            raw = p.read_bytes()
+            tok = json.loads(raw)["token"]
+            secrets_tuple = (tok["access_token"], tok["refresh_token"])
+            return (secrets_tuple, raw) if include_raw else secrets_tuple
+
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "REAUTH_CONFIRM_DELAY_SECS", 0),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_host_profile_secrets),
+            patch.object(host_mod.os, "chown", lambda *a, **kw: None),
+        ):
+            host = WindowFixtureHost(args)
+            env = host.environments[env_id]
+
+            shard = host_mod.CragDaemonShard.__new__(host_mod.CragDaemonShard)
+            shard.host = host
+            shard.shard_id = "shard-0"
+            shard.uid = host.env_uid(env)
+            shard.accounts_root = directory / "_shards" / "shard-0" / "accounts"
+            shard.members = {env_id: {}}
+            shard.process = None
+            shard._pg_relay = None
+            shard._health_failures = 0
+            shard._ever_ready = False
+            shard._last_health = None
+            shard._last_health_at = 0.0
+            shard._lock = threading.RLock()
+            host.daemon_shards = {"shard-0": shard}
+            host._account_shard_map = {env_id: "shard-0"}
+
+            session_dir = directory / "sessions" / env_id
+            session_dir.mkdir(parents=True)
+            session = SimpleNamespace(
+                directory=session_dir,
+                home=session_dir / "home",
+                uid=host.env_uid(env),
+                is_alive=lambda: False,
+                is_severely_unhealthy=lambda: False,
+            )
+            host.native_sessions[env_id] = session
+
+            # 5a. _profile_credential_health 60s boundary
+            h65 = host._profile_credential_health(env)
+            assert h65["present"] is True and h65["state"] == "fresh" and h65["needs_refresh"] is False
+            write_host_tok("ya29.host-45s", 45)
+            h45 = host._profile_credential_health(env)
+            assert h45["present"] is True and h45["state"] == "refresh_window" and h45["needs_refresh"] is True
+
+            # 5b. Fast-skip on fresh authorized env without spawning read_account
+            write_host_tok("ya29.host-120s", 120)
+            with patch.object(
+                host_mod,
+                "read_account",
+                side_effect=AssertionError("fresh authorized env must fast-skip before read_account"),
+            ):
+                skip_res = host.token_refresh_request(
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
+                )
+                assert skip_res["ok"] is True and skip_res["refreshed"] is False
+                assert skip_res["skipped"] is True and skip_res["reason"] == "token_fresh"
+
+            # 5c. Transient error arms backoff; repeat periodic attempt skips without hitting read_account; force=True bypasses backoff & syncs live token
+            write_host_tok("ya29.host-30s", 30)
+            with patch.object(
+                host_mod,
+                "read_account",
+                return_value={"state": "error", "error_code": "gemini_proxy_error", "http_status": 502},
+            ):
+                err_res = host.token_refresh_request(
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
+                )
+                assert err_res["ok"] is False and err_res["state"] == "error"
+                assert env_id in host._token_refresh_backoff
+
+            with patch.object(
+                host_mod,
+                "read_account",
+                side_effect=AssertionError("backed-off periodic refresh must skip read_account"),
+            ):
+                backoff_res = host.token_refresh_request(
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
+                )
+                assert backoff_res["ok"] is True and backoff_res["refreshed"] is False
+                assert backoff_res["skipped"] is True and backoff_res["reason"] == "backoff"
+
+            synced_holder = {"bytes": None}
+
+            def fake_token_refresh_ok(*a, **kw):
+                synced_holder["bytes"] = write_host_tok("ya29.host-synced-force", 3600)
+                return {
+                    "state": "ok",
+                    "refreshed": True,
+                    "skipped": False,
+                    "expires_at": int((time.time() + 3600) * 1000),
+                }
+
+            with patch.object(host_mod, "read_account", side_effect=fake_token_refresh_ok):
+                ok_res = host.token_refresh_request(
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "force": True}
+                )
+                assert ok_res["ok"] is True and ok_res["refreshed"] is True
+                assert env_id not in host._token_refresh_backoff
+                shard_tok = shard.accounts_root / env_id / "home" / ".gemini" / "antigravity-cli" / host_mod.TOKEN_NAME
+                session_tok = session.home / ".gemini" / "antigravity-cli" / host_mod.TOKEN_NAME
+                assert shard_tok.read_bytes() == synced_holder["bytes"]
+                assert session_tok.read_bytes() == synced_holder["bytes"]
+
+            # 5d. In-flight dedup
+            write_host_tok("ya29.host-inflight-30s", 30)
+            host._token_refreshing.add(env_id)
+            try:
+                inflight_res = host.token_refresh_request(
+                    {"id": env_id, "proxy_id": "px-1", "proxy_url": PROXY, "periodic": True}
+                )
+                assert inflight_res["ok"] is True and inflight_res["skipped"] is True and inflight_res["reason"] == "in_flight"
+            finally:
+                host._token_refreshing.discard(env_id)
+
+            # 5e. refresh_account skips pre-pull_models when oauth_clients configured, strips transient flags from storage, and syncs live token
+            write_host_tok("ya29.host-35s", 35)
+            acc_synced = {"bytes": None}
+
+            def fake_account_probe(*a, **kw):
+                acc_synced["bytes"] = write_host_tok("ya29.host-synced-refresh-account", 3600)
+                return {
+                    "state": "ok",
+                    "email": "host@example.test",
+                    "checked_at": "2030-01-01T00:10:00+00:00",
+                    "token_refreshed": True,
+                }
+
+            with (
+                patch.object(host_mod, "_resolve_host_oauth_clients", return_value=fixture_clients),
+                patch.object(
+                    WindowFixtureHost,
+                    "pull_models",
+                    side_effect=AssertionError("must not call pull_models before probe_oauth when oauth_clients configured"),
+                ),
+                patch.object(host_mod, "read_account", side_effect=fake_account_probe),
+            ):
+                ra_view = host.refresh_account(env, PROXY, auto_pull_models=True)
+                assert ra_view.get("token_refreshed") is True
+                assert "token_refreshed" not in host.environments[env_id]["account"]
+                assert "token_refresh_failed" not in host.environments[env_id]["account"]
+                assert shard_tok.read_bytes() == acc_synced["bytes"]
+                assert session_tok.read_bytes() == acc_synced["bytes"]
+
+
 if __name__ == "__main__":
     test_account_antigravity_ua_and_auto_onboard()
     test_account_skips_onboard_when_validation_required()
@@ -2172,4 +2560,5 @@ if __name__ == "__main__":
     test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable()
     test_credential_json_export_and_in_place_rt_reauthorization()
     test_strict_proxy_antigravity_ua_daily_first_and_429_backoff()
+    test_proactive_one_minute_refresh_window_locking_backoff_and_live_sync()
     print("OK")

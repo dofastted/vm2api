@@ -27,6 +27,7 @@ import {
   validateGeminiRoutingPatch,
 } from '../../src/lib/gemini/routing-config.mjs'
 import {
+  GEMINI_TOKEN_REFRESH_SKEW_SECS,
   checkGeminiAccounts,
   createGeminiPanelHandler,
   createGeminiPublicHandler,
@@ -3935,16 +3936,23 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, schedulable: false }), false)
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, unschedulable: { reason: 'account_tos_disabled' } }), false)
 
-  // 3. checkGeminiAccounts: proactive AT pre-refresh + checks oauth_imported (no unconditional skip)
+  // 3. checkGeminiAccounts: proactive AT pre-refresh (60s window) + checks oauth_imported (no unconditional skip)
+  assert.equal(GEMINI_TOKEN_REFRESH_SKEW_SECS, 60)
   const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
   const checkHostOps = []
   const checkSyncs = []
+  const checkLifecycleEvents = []
   const checkPrefs = createGeminiSlotPrefs()
   checkPrefs.patch('gem-manual-off', { schedulable: false })
   const checkReport = await checkGeminiAccounts({
     now: () => nowMs,
     tokenRefreshStaggerMs: 0,
     slotPrefs: checkPrefs,
+    lifecycleTracker: {
+      onCredentialRefresh(ev) {
+        checkLifecycleEvents.push(ev)
+      },
+    },
     syncSchedulerConfig: async (reason) => {
       checkSyncs.push(reason)
     },
@@ -3953,13 +3961,28 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
       getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
     },
     callHost: async (op, payload) => {
-      checkHostOps.push({ op, id: payload?.id })
+      checkHostOps.push({ op, id: payload?.id, skew_seconds: payload?.skew_seconds })
       if (op === 'list') {
         return {
           payload_state: 'installed',
           environments: [
             {
               id: 'gem-preref',
+              proxy_id: 'px-1',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+              credential_state: {
+                present: true,
+                state: 'refresh_window',
+                has_access: true,
+                has_refresh: true,
+                needs_refresh: true,
+                expires_at: nowMs + 45_000,
+              },
+            },
+            {
+              id: 'gem-outside-window',
               proxy_id: 'px-1',
               auth_method: 'oauth',
               auth_state: 'authorized',
@@ -3985,7 +4008,7 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
                 has_access: true,
                 has_refresh: true,
                 needs_refresh: true,
-                expires_at: nowMs + 120_000,
+                expires_at: nowMs + 45_000,
               },
             },
             {
@@ -4014,12 +4037,21 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   })
   assert.equal(checkReport.token_refreshed, 1)
   assert.equal(checkReport.checked, 1)
-  assert.ok(checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-preref'))
+  const preRefreshOp = checkHostOps.find((c) => c.op === 'token-refresh' && c.id === 'gem-preref')
+  assert.equal(preRefreshOp?.skew_seconds, 60)
+  assert.ok(
+    !checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-outside-window'),
+    'token outside 60s window must skip even if state is refresh_window',
+  )
   assert.ok(!checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-manual-off'))
   assert.ok(
     checkHostOps.some((c) => c.op === 'refresh' && c.id === 'gem-imp'),
     'oauth_imported must be checked when due',
   )
+  assert.equal(checkLifecycleEvents.length, 1)
+  assert.equal(checkLifecycleEvents[0].provider, 'gemini')
+  assert.equal(checkLifecycleEvents[0].ok, true)
+  assert.match(checkLifecycleEvents[0].slotId, /gem-preref/)
   assert.deepEqual(checkSyncs, ['gemini_account_check'])
 
   // 4. Panel handler: disable releases seat & syncs; enable restores disabled without unbanning confirmed ban; syncs Rust
@@ -6296,4 +6328,205 @@ test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-L
   await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_7', 'Grep') }), res7)
   assert.ok(res7.statusCode >= 500, `expected an error status, got ${res7.statusCode}`)
   assert.equal(res7.headers['x-vm2api-local-tool-drain'], undefined)
+})
+
+test('Gemini lifecycle onCredentialRefresh counts only genuine OAuth refreshes and failures', async () => {
+  const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
+  const slotPrefs = createGeminiSlotPrefs()
+  const events = []
+  const lifecycleTracker = {
+    onCredentialRefresh(ev) {
+      events.push(ev)
+    },
+  }
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+    getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+  }
+
+  const periodicEnvs = [
+    {
+      id: 'gem-tr-ok',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-skip',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-meta-only',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-ref',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+  ]
+
+  const report = await checkGeminiAccounts({
+    now: () => nowMs,
+    tokenRefreshStaggerMs: 0,
+    slotPrefs,
+    lifecycleTracker,
+    proxyPool,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: periodicEnvs }
+      if (op === 'token-refresh') {
+        if (payload.id === 'gem-tr-ok') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: true, expires_at: nowMs + 3600_000 }
+        }
+        if (payload.id === 'gem-tr-skip') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: false, skipped: true, reason: 'backoff' }
+        }
+        return { ok: false, id: payload.id, state: 'error', http_status: 502 }
+      }
+      if (op === 'refresh') {
+        if (payload.id === 'gem-meta-only') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        if (payload.id === 'gem-full-ref') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            token_refreshed: true,
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        return {
+          id: payload.id,
+          auth_state: 'authorized',
+          token_refresh_failed: true,
+          account: { state: 'error', http_status: 502, checked_at: '2026-12-06T12:00:00.000Z' },
+        }
+      }
+      return {}
+    },
+  })
+
+  assert.equal(report.token_refreshed, 1)
+  assert.equal(report.token_refresh_errors, 1)
+  assert.equal(report.checked, 3)
+  assert.equal(events.length, 4)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-ok') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-skip')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-fail') && e.ok === false).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-meta-only')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-ref') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-fail') && e.ok === false).length, 1)
+
+  // Panel POST /refresh keeps the same accounting even when ensureEnvironmentSeat re-fetches via get
+  events.length = 0
+  let panelMode = 'meta'
+  const panelEnv = {
+    id: 'gem-panel-01',
+    name: 'panel-ref',
+    proxy_id: 'px-1',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    account: { state: 'ok', email: 'panel@example.test', checked_at: '2026-12-06T12:00:00.000Z' },
+  }
+  const panelHandler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+    },
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    lifecycleTracker,
+    cragSubscription: {
+      ensureEnvironmentSeat: async () => ({ bound: panelMode === 'token_ok' }),
+    },
+    callHost: async (op) => {
+      if (op === 'get') return { ...panelEnv }
+      if (op === 'refresh') {
+        if (panelMode === 'meta') return { ...panelEnv }
+        if (panelMode === 'token_ok') return { ...panelEnv, token_refreshed: true }
+        return {
+          ...panelEnv,
+          token_refresh_failed: true,
+          account: { ...panelEnv.account, state: 'error', http_status: 502 },
+        }
+      }
+      return {}
+    },
+  })
+  const invokeRefresh = async () => {
+    const res = { statusCode: 0, body: null, setHeader() {} }
+    await panelHandler(
+      {
+        method: 'POST',
+        url: '/api/panel/gemini/environments/gem-panel-01/refresh',
+        auth: { role: 'admin', username: 'admin' },
+      },
+      res,
+      '/api/panel/gemini/environments/gem-panel-01/refresh',
+    )
+    assert.equal(res.statusCode, 200)
+  }
+
+  panelMode = 'meta'
+  await invokeRefresh()
+  assert.equal(events.length, 0)
+
+  panelMode = 'token_ok'
+  await invokeRefresh()
+  assert.equal(events.length, 1)
+  assert.equal(events[0].ok, true)
+
+  panelMode = 'token_fail'
+  await invokeRefresh()
+  assert.equal(events.length, 2)
+  assert.equal(events[1].ok, false)
 })
