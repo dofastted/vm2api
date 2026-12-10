@@ -678,8 +678,14 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   const fs = await import('node:fs')
   const os = await import('node:os')
   const path = await import('node:path')
-  const { AGY_ACP_SPEC, AGY_ACP_SPEC_SHA256, MIN_AGY_VERSION, agyVersionMeetsMin, loadAgyAcpSpecFromFile } =
-    await import('../../src/lib/gemini/agy-acp-spec.mjs')
+  const {
+    AGY_ACP_SPEC,
+    AGY_ACP_SPEC_SHA256,
+    CALIBRATED_AGY_VERSION,
+    MIN_AGY_VERSION,
+    agyVersionMeetsMin,
+    loadAgyAcpSpecFromFile,
+  } = await import('../../src/lib/gemini/agy-acp-spec.mjs')
   const { canonicalizeInboundForAntigravity, isInlinePlainTextMime, sanitizeJsonControlCharsDeep } = await import(
     '../../src/lib/gemini/prompt-normalizer.mjs'
   )
@@ -687,10 +693,11 @@ test('agy-acp-spec SSOT, dynamic allowlist overrides, expanded text MIMEs, and G
   // 1. Bundled SSOT contract & semver gate
   assert.equal(AGY_ACP_SPEC.schema_version, 1)
   assert.equal(MIN_AGY_VERSION, '1.5.20')
+  assert.equal(CALIBRATED_AGY_VERSION, '1.5.27')
   assert.equal(AGY_ACP_SPEC.limits.prompt_overflow_policy, 'truncate')
   assert.match(AGY_ACP_SPEC_SHA256, /^[a-f0-9]{64}$/)
   assert.equal(agyVersionMeetsMin('1.5.20'), true)
-  assert.equal(agyVersionMeetsMin('1.5.21'), true)
+  assert.equal(agyVersionMeetsMin('1.5.27'), true)
   assert.equal(agyVersionMeetsMin('1.5.9'), false)
   assert.equal(agyVersionMeetsMin('1.5.20-rc.1'), false)
 

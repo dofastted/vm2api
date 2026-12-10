@@ -1148,6 +1148,63 @@ test('IMG-1 / IMG-4 / IMG-6: shipped routing.json SSOT, geminiKeyAllowsPath, and
   assert.equal(noRemoteRes.statusCode, 400)
   assert.equal(noRemoteRes.body.error.details?.reason, 'unsupported_media_type')
 
+  // 7b. agy 1.5.27 image alignment: size -> 7-ratio aspect_ratio, n clamp (1..=4), imagen-*/gemini-*-image routing, >3 refs 400
+  const beforeAlign = received.length
+  const sizeRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-all', group_type: 'all' },
+    rawBuf: Buffer.from(
+      JSON.stringify({
+        model: 'imagen-3.0-generate-002',
+        prompt: 'pine forest',
+        size: '1792x1024',
+        n: 6,
+      }),
+    ),
+  })
+  assert.equal(sizeRes.statusCode, 200)
+  assert.equal(received[beforeAlign].body.model, 'imagen-3.0-generate-002')
+  assert.equal(received[beforeAlign].body.aspect_ratio, '16:9')
+  assert.equal(received[beforeAlign].body.n, 4)
+
+  const liteRes = await sendReq({
+    kind: 'generations',
+    pathName: '/v1/images/generations',
+    keyRecord: { id: 'k-all', group_type: 'all' },
+    rawBuf: Buffer.from(
+      JSON.stringify({
+        model: 'gemini-3.1-flash-lite-image',
+        prompt: 'minimalist icon',
+        aspect_ratio: '21:9',
+      }),
+    ),
+  })
+  assert.equal(liteRes.statusCode, 200)
+  assert.equal(received[beforeAlign + 1].body.model, 'gemini-3.1-flash-lite-image')
+  assert.equal(received[beforeAlign + 1].body.aspect_ratio, '16:9')
+
+  const tooManyRefsRes = await sendReq({
+    kind: 'edits',
+    pathName: '/v1/images/edits',
+    keyRecord: { id: 'k-gem', group_type: 'gemini' },
+    rawBuf: Buffer.from(
+      JSON.stringify({
+        model: 'gemini-3.1-flash-image',
+        prompt: 'merge 4',
+        images: [
+          { image_url: 'data:image/png;base64,iVBORw0KGgo=' },
+          { image_url: 'data:image/png;base64,iVBORw0KGgo=' },
+          { image_url: 'data:image/png;base64,iVBORw0KGgo=' },
+          { image_url: 'data:image/png;base64,iVBORw0KGgo=' },
+        ],
+      }),
+    ),
+  })
+  assert.equal(tooManyRefsRes.statusCode, 400)
+  assert.equal(tooManyRefsRes.body.error.code, 'invalid_image_request')
+  assert.match(tooManyRefsRes.body.error.message, /at most 3/)
+
   // 8. Static pool authorization queries `includeUnschedulable: true` so paused accounts do not falsely 403
   const catalogCalls = []
   const pausedLogs = []
