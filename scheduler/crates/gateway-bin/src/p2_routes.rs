@@ -3573,6 +3573,18 @@ fn prepare_redacted_action_body(
     Ok((enabled, id_map))
 }
 
+const AGY_IMAGE_ASPECT_RATIOS: [(&str, f64); 7] = [
+    ("1:1", 1.0),
+    ("2:3", 2.0 / 3.0),
+    ("3:2", 3.0 / 2.0),
+    ("3:4", 3.0 / 4.0),
+    ("4:3", 4.0 / 3.0),
+    ("9:16", 9.0 / 16.0),
+    ("16:9", 16.0 / 9.0),
+];
+const MAX_GEMINI_IMAGE_REFERENCES: usize = 3;
+const MAX_GEMINI_IMAGE_N: u64 = 4;
+
 fn is_gemini_routed_image_model(model: &str) -> bool {
     let clean = model.trim().to_ascii_lowercase();
     if clean.is_empty() {
@@ -3585,6 +3597,178 @@ fn is_gemini_routed_image_model(model: &str) -> bool {
         classify_model_family_and_virtual_pool(&InboundEndpointKind::OpenAiResponsesHttp, model),
         Some((ModelFamily::Gemini, _))
     )
+}
+
+fn canonicalize_gemini_image_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
+    }
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if bare.eq_ignore_ascii_case("nano-banana-2") {
+        return DEFAULT_GEMINI_IMAGE_MODEL.to_owned();
+    }
+    bare.to_owned()
+}
+
+fn clamp_to_agy_aspect_ratio(w: f64, h: f64) -> &'static str {
+    let target = (w / h).ln();
+    let mut best = AGY_IMAGE_ASPECT_RATIOS[0].0;
+    let mut best_dist = f64::INFINITY;
+    for (label, ratio) in AGY_IMAGE_ASPECT_RATIOS {
+        let dist = (ratio.ln() - target).abs();
+        if dist < best_dist {
+            best = label;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
+fn parse_aspect_or_size_to_agy_ratio(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('x') {
+        'x'
+    } else if trimmed.contains('X') {
+        'X'
+    } else if trimmed.contains('×') {
+        '×'
+    } else {
+        return None;
+    };
+    let (w_raw, h_raw) = trimmed.split_once(sep)?;
+    let w: f64 = w_raw.trim().parse().ok()?;
+    let h: f64 = h_raw.trim().parse().ok()?;
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some(clamp_to_agy_aspect_ratio(w, h))
+}
+
+fn normalize_gemini_image_ref_entry(entry: &Value) -> Option<Value> {
+    if let Some(s) = entry.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(json!({ "image_url": trimmed }));
+        }
+        return None;
+    }
+    if let Some(obj) = entry.as_object() {
+        if let Some(u) = obj
+            .get("image_url")
+            .or_else(|| obj.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut next = obj.clone();
+            next.remove("url");
+            next.insert("image_url".to_owned(), Value::String(u.to_owned()));
+            return Some(Value::Object(next));
+        }
+        if let Some(src) = obj.get("source").and_then(Value::as_object) {
+            if src
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|d| !d.trim().is_empty())
+            {
+                return Some(Value::Object(obj.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_gemini_image_outbound_body(
+    outbound: &mut Value,
+    effective_model: &str,
+) -> Result<(), String> {
+    let Some(map) = outbound.as_object_mut() else {
+        return Err("Images request body must be a JSON object".to_owned());
+    };
+
+    map.insert(
+        "model".to_owned(),
+        Value::String(canonicalize_gemini_image_model(effective_model)),
+    );
+
+    let explicit_ratio = map
+        .get("aspect_ratio")
+        .or_else(|| map.get("aspectRatio"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    map.remove("aspectRatio");
+    if let Some(raw_ratio) = explicit_ratio {
+        if let Some(mapped) = parse_aspect_or_size_to_agy_ratio(&raw_ratio) {
+            map.insert("aspect_ratio".to_owned(), Value::String(mapped.to_owned()));
+        }
+    } else if let Some(raw_size) = map.get("size").and_then(Value::as_str).map(str::to_owned) {
+        if let Some(mapped) = parse_aspect_or_size_to_agy_ratio(&raw_size) {
+            map.insert("aspect_ratio".to_owned(), Value::String(mapped.to_owned()));
+        }
+    }
+
+    if let Some(n_val) = map.get("n").filter(|v| !v.is_null()).cloned() {
+        let parsed = if let Some(u) = n_val.as_u64() {
+            Some(u)
+        } else if let Some(f) = n_val.as_f64() {
+            if f.is_finite() && f >= 1.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+                Some(f as u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(n_int) = parsed.filter(|&n| n >= 1) else {
+            return Err("Image parameter 'n' must be an integer >= 1".to_owned());
+        };
+        map.insert("n".to_owned(), Value::from(n_int.min(MAX_GEMINI_IMAGE_N)));
+    }
+
+    let has_ref_keys = map.contains_key("images")
+        || map.contains_key("image")
+        || map.contains_key("reference_images");
+    if has_ref_keys {
+        let mut refs: Vec<Value> = Vec::new();
+        for key in ["images", "image", "reference_images"] {
+            if let Some(val) = map.remove(key) {
+                match val {
+                    Value::Array(arr) => {
+                        for item in &arr {
+                            if let Some(norm) = normalize_gemini_image_ref_entry(item) {
+                                refs.push(norm);
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(norm) = normalize_gemini_image_ref_entry(&other) {
+                            refs.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        let mask_count = usize::from(
+            map.get("mask")
+                .is_some_and(|m| normalize_gemini_image_ref_entry(m).is_some()),
+        );
+        if refs.len().saturating_add(mask_count) > MAX_GEMINI_IMAGE_REFERENCES {
+            return Err(format!(
+                "Gemini image generation supports at most {MAX_GEMINI_IMAGE_REFERENCES} reference images"
+            ));
+        }
+        if !refs.is_empty() {
+            map.insert("images".to_owned(), Value::Array(refs));
+        }
+    }
+
+    Ok(())
 }
 
 fn body_has_gif_data_url(body: &Value) -> bool {
@@ -4495,11 +4679,7 @@ async fn handle_images_inner(
             );
         }
 
-        let effective_model = if raw_model.is_empty() {
-            DEFAULT_GEMINI_IMAGE_MODEL.to_owned()
-        } else {
-            raw_model.clone()
-        };
+        let effective_model = canonicalize_gemini_image_model(&raw_model);
         let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
             dp,
             &api_key,
@@ -4517,6 +4697,14 @@ async fn handle_images_inner(
         };
 
         let mut outbound = body.clone();
+        if let Err(msg) = normalize_gemini_image_outbound_body(&mut outbound, &effective_model) {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                400,
+                "invalid_image_request",
+                msg,
+            );
+        }
         let (redaction_enabled, id_map) =
             match prepare_redacted_action_body(&routing.raw, &mut outbound) {
                 Ok(v) => v,
@@ -5862,5 +6050,108 @@ mod tests {
             resolve_action_session_identity(&h_blank, None, &CompactString::const_new("req-3"));
         assert!(ephem_blank);
         assert_eq!(sid_blank.as_str(), "shared-session-1");
+    }
+
+    #[test]
+    fn gemini_image_routing_and_agy1527_param_normalization_aligns_with_craggemini() {
+        for model in [
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-lite-image",
+            "gemini-2.5-flash-image",
+            "gemini-3-pro-image",
+            "nano-banana-2",
+            "nano-banana-pro-preview",
+            "imagen-3.0-generate-002",
+        ] {
+            assert!(
+                is_gemini_routed_image_model(model),
+                "expected Gemini image routing for `{model}`"
+            );
+        }
+        assert!(!is_gemini_routed_image_model("gpt-image-1"));
+
+        // Omitted model defaults cleanly & OpenAI `size` maps to agy 7-ratio enum; `n` clamps 1..=4.
+        let mut gen_body = json!({
+            "prompt": "watercolor sunrise",
+            "size": "1792x1024",
+            "n": 7
+        });
+        normalize_gemini_image_outbound_body(&mut gen_body, "").unwrap();
+        assert_eq!(gen_body["model"], "gemini-3.1-flash-image");
+        assert_eq!(gen_body["aspect_ratio"], "16:9");
+        assert_eq!(gen_body["n"], 4);
+
+        for (raw, expected) in [
+            ("1024x1024", "1:1"),
+            ("1792x1024", "16:9"),
+            ("1024x1792", "9:16"),
+            ("1536x1024", "3:2"),
+            ("1024x1536", "2:3"),
+            ("1024x768", "4:3"),
+            ("768x1024", "3:4"),
+            ("21:9", "16:9"),
+            ("4:5", "3:4"),
+            ("5:4", "4:3"),
+        ] {
+            assert_eq!(
+                parse_aspect_or_size_to_agy_ratio(raw),
+                Some(expected),
+                "size/ratio `{raw}`"
+            );
+        }
+        assert_eq!(parse_aspect_or_size_to_agy_ratio("auto"), None);
+
+        // Explicit `aspectRatio` overrides `size`, clamps to 7 ratios, and canonicalizes `nano-banana-2`.
+        let mut override_body = json!({
+            "model": "nano-banana-2",
+            "prompt": "cat",
+            "size": "1024x1024",
+            "aspectRatio": "4:5"
+        });
+        normalize_gemini_image_outbound_body(&mut override_body, "nano-banana-2").unwrap();
+        assert_eq!(override_body["model"], "gemini-3.1-flash-image");
+        assert_eq!(override_body["aspect_ratio"], "3:4");
+        assert!(override_body.get("aspectRatio").is_none());
+
+        // Reference images: up to 3 (data URL + `{source}` base64) succeed; >3 fails closed.
+        let mut edit_ok = json!({
+            "model": "gemini-3.1-flash-image",
+            "prompt": "combine",
+            "images": [
+                "data:image/png;base64,iVBORw0KGgo=",
+                {"source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+            ],
+            "image": {"url": "data:image/jpeg;base64,/9j/4AAQ"}
+        });
+        normalize_gemini_image_outbound_body(&mut edit_ok, "gemini-3.1-flash-image").unwrap();
+        assert_eq!(edit_ok["images"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            edit_ok["images"][0]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert_eq!(edit_ok["images"][1]["source"]["type"], "base64");
+        assert_eq!(
+            edit_ok["images"][2]["image_url"],
+            "data:image/jpeg;base64,/9j/4AAQ"
+        );
+        assert!(edit_ok.get("image").is_none());
+
+        let mut edit_too_many = json!({
+            "model": "gemini-3.1-flash-image",
+            "prompt": "too many",
+            "images": [
+                {"image_url": "data:image/png;base64,AA=="},
+                {"image_url": "data:image/png;base64,BB=="},
+                {"image_url": "data:image/png;base64,CC=="}
+            ],
+            "mask": {"image_url": "data:image/png;base64,DD=="}
+        });
+        let err =
+            normalize_gemini_image_outbound_body(&mut edit_too_many, "gemini-3.1-flash-image")
+                .unwrap_err();
+        assert!(err.contains("at most 3"), "{err}");
+
+        let mut bad_n = json!({"prompt": "bad n", "n": 0});
+        assert!(normalize_gemini_image_outbound_body(&mut bad_n, "").is_err());
     }
 }

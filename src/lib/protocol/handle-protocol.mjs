@@ -71,7 +71,7 @@ import {
 import { fingerprintRequest } from './client-fingerprint.mjs'
 import { validateOfficialModel } from './models.mjs'
 import { handleCodexImages, handleCodexProtocol, handleCodexSearch } from './handle-codex.mjs'
-import { DEFAULT_GEMINI_IMAGE_MODEL, handleGeminiImages } from '../gemini/handle-images.mjs'
+import { DEFAULT_GEMINI_IMAGE_MODEL, handleGeminiImages, isGeminiRoutedImageModel } from '../gemini/handle-images.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { parseGeminiGeneratePath } from '../gemini/routes.mjs'
@@ -6217,7 +6217,7 @@ export function createHandleProtocol(deps) {
     const imagesGroupType = keyScopeFromRequest(req).group_type
     const isGeminiImageKey = req.apiKeyKind === 'managed' && imagesGroupType === 'gemini'
     const isGeminiImageModel = Boolean(
-      rawImageModel && isAntigravityRoutedModel(rawImageModel, { aliasMap: getGeminiPolicyAliasMap() }),
+      rawImageModel && isGeminiRoutedImageModel(rawImageModel, { aliasMap: getGeminiPolicyAliasMap() }),
     )
     if (isGeminiImageKey && rawImageModel && !isGeminiImageModel) {
       stats.errors++
