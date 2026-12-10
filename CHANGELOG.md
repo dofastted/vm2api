@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.164 — 2026-12-11 · 删除 / 解绑代理前先检查仍附着在出口网络上的槽位容器，409 里报真实槽位 id（#3893，接管 #3612）
+
+- **删除代理遇到仍附着的槽位容器时返回 `409 proxy_still_in_use`，解绑时不再拆掉仍有容器在用的出口**（#3893，接管 Niutopia 的 #3612；作者提交保留，`Co-authored-by` 已带；只影响管理员，租户用户被 `userProxyPathAllowed()` 挡在代理路由之外）：
+  - 改前：`DELETE /api/panel/proxies/:id` 与 `POST /api/panel/proxies/:id/unbind` 直接拆掉该代理的出口 sidecar / iptables，仍附着在 `kin-eg-<id>` 网络上的槽位容器会随之断网。
+  - 改后：先 `docker network inspect kin-eg-<id>`（共享网络、`kin-<x>-egress` / `kin-egress-*` 等辅助容器忽略；`docker` 不可用或网络不存在按“没有附着”放行，与改前一致）。删除遇到附着的槽位返回 409，带 `details.vm_ids`，文案要求先恢复或重启对应槽位；解绑遇到附着的槽位则只解绑、不拆出口（出口留到该代理被删除时拆）。三个换绑路由在 reload 之后再核对一次容器所在网络，仍在旧网络就挂 `proxy_rebind_egress_stale` 维护保持，响应里多一个 `egress` 字段。
+  - **行为变化**：删除代理现在可能被 409 拦住（此前直接删）；解绑可能留下一个空闲出口直到该代理被删除。换绑后槽位若仍在旧网络，会进入“维护中”而不是回到可调度。
+  - **我发现并修的缺陷**：原实现用 `slice(4)` 把容器名还原成槽位 id，但容器名由 `containerName(vmId)` 生成并去掉 `vm-` 前缀（`vm-06` → `kin-06`），所以 409 里的 `vm_ids` 与文案是 `06` 而不是面板里的 `vm-06`，运维按它找不到槽位。作者的用例用 `kin-slot-alpha` 这类现实里不会出现的名字，所以没有暴露。现在 `slotsStillOnEgress` 接受注册表里的槽位 id 并反查。
+  - **没有改的两点（我 12-09 提的，作者没有回应）**：换绑后“容器仍在旧网络”这一支实际只在 reload 没能重建容器时才触发（reload 自己用同一个 `slotNetworkForVm` 判断），触发后的维护保持只会在下一次成功换绑或凭据导入时解除，没有自动恢复，也没有现场证据它真的出现过；我认为把仍走旧出口 IP 的槽位拿出调度是安全方向，所以保留。解绑留下的空闲出口无害、有界。
+- **测试**：作者的 5 条用例并入既有 `egress-maintenance.test.mjs`；我改了两条（守卫用例改用真实的 `containerName`；DELETE 的 409 用例改成“真实守卫 + 假 docker”并断言 `vm_ids` 是 `['vm-06']`），不新增文件。
+- **验证**（接管 PR 的合并树，`origin/dev` 上）：`npm run test:ci` 302/302；`egress-maintenance` 17 → 22/22；真实 Docker 上验证了守卫（槽位容器与两种辅助容器同在一个 `kin-eg-*` 网络，只报槽位容器）和网络核对（匹配 / 过期 / 已停止 / 不存在 / 关闭五种情形），验证后只删了我建的容器和网络；对守卫与路由手破 10 处，8/10 被拦下。
+  - **存活 2 处**：两个换绑路由里 `egress.ok === false` 时不挂 `proxy_rebind_egress_stale` 的分支没有用例（`reloadSlotReady` 不能从 `ctx` 注入，要在真实槽位上跑 reload）。
+  - **没有验证**：真实槽位上的换绑 + reload + 出口核对；真实面板里点“删除代理”看 409；Node 22 容器复跑。`proxy-pool-bind`、`panel-vm-create` 在 dev 基线与本树上都失败（旧 SQLite 夹具，不是本 PR 造成的）。
+
 ## 2.0.163 — 2026-12-11 · 本机跑全量单测时按全机检查槽位排队（#3889，接管 #3837）
 
 - **本机全量单测按全机检查槽位排队，auto 并发取一半核**（#3889，接管 panjinhe 的 #3837；他的三个提交保留，我只解了 `README.md` 的一处冲突；只改测试运行器与 `scripts/check-slot.sh`，不改生产代码）：
