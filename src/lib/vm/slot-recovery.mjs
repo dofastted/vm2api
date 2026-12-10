@@ -331,15 +331,19 @@ async function sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal) 
       status: accountStatus,
     })
   }
+  // `refreshing` is a normal, transient credential state (the kernel itself keeps `ok: true` and `state: ready`
+  // while it refreshes), so only the states the kernel counts as failing make the account unhealthy.
+  const credentialBad =
+    accountHealth.credential != null && accountHealth.credential !== 'ok' && accountHealth.credential !== 'refreshing'
   const unhealthy =
     accountHealth.ok === false ||
     accountHealth.proxy_ok === false ||
-    (accountHealth.credential != null && accountHealth.credential !== 'ok') ||
+    credentialBad ||
     (accountHealth.state != null && accountHealth.state !== 'ready')
   if (unhealthy) {
     const reason = internal && accountHealth.last_error ? `：${redactSecrets(accountHealth.last_error)}` : ''
     const issues = []
-    if (accountHealth.credential && accountHealth.credential !== 'ok') issues.push(`凭证=${accountHealth.credential}`)
+    if (credentialBad) issues.push(`凭证=${accountHealth.credential}`)
     if (accountHealth.proxy_ok === false) issues.push('出口异常')
     if (accountHealth.state && accountHealth.state !== 'ready') issues.push(`状态=${accountHealth.state}`)
     const summary = issues.length ? issues.join('，') : '账号状态异常'

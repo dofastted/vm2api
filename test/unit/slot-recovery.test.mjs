@@ -1540,6 +1540,52 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
     assert.equal(idleKernel.status, 'warn')
     assert.equal(idleKernel.code, 'codex_kernel_idle')
 
+    // 3b. A credential that is `refreshing` is transient and the kernel keeps `ok: true`; it must not read as down.
+    //     Each case violates only one rule: a refreshing credential is fine, a reauth_required one is not.
+    accountHealthHandler = () => ({
+      status: 200,
+      body: { ok: true, ref: vm.id, state: 'ready', credential: 'refreshing', proxy_ok: true, last_error: null },
+    })
+    const refreshing = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
+    const refreshingKernel = refreshing.checks.find((c) => c.id === 'kernel')
+    assert.equal(refreshing.ok, true)
+    assert.equal(refreshingKernel.status, 'ok')
+    assert.equal(refreshingKernel.code, null)
+    accountHealthHandler = () => ({
+      status: 200,
+      body: {
+        ok: false,
+        ref: vm.id,
+        state: 'failing',
+        credential: 'reauth_required',
+        proxy_ok: true,
+        last_error: null,
+      },
+    })
+    const reauth = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
+    const reauthKernel = reauth.checks.find((c) => c.id === 'kernel')
+    assert.equal(reauthKernel.status, 'error')
+    assert.equal(reauthKernel.code, 'codex_kernel_down')
+    assert.match(reauthKernel.message, /凭证=reauth_required/)
+    accountHealthHandler = () => ({ status: 404, body: { ok: false, code: 'account_not_found' } })
+    // 3c. Each unhealthy signal alone (everything else healthy) must be enough, and a non-200 account probe is an error
+    //     even when its body carries no health fields.
+    const healthyBody = { ok: true, ref: vm.id, state: 'ready', credential: 'ok', proxy_ok: true, last_error: null }
+    for (const [label, reply, message] of [
+      ['ok=false', { status: 200, body: { ...healthyBody, ok: false } }],
+      ['proxy_ok=false', { status: 200, body: { ...healthyBody, proxy_ok: false } }],
+      ['credential=missing', { status: 200, body: { ...healthyBody, credential: 'missing' } }],
+      ['state=draining', { status: 200, body: { ...healthyBody, state: 'draining' } }],
+      ['http 500 without health fields', { status: 500, body: { code: 'internal' } }, /账号探测失败（http_500）/],
+    ]) {
+      accountHealthHandler = () => reply
+      const diag = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
+      const kernel = diag.checks.find((c) => c.id === 'kernel')
+      assert.equal(kernel.status, 'error', label)
+      assert.equal(kernel.code, 'codex_kernel_down', label)
+      if (message) assert.match(kernel.message, message, label)
+    }
+
     // 4. ABI 1 (per-slot) mode still probes per-slot health even when shared socket exists
     const perSlotDiag = await diagnoseSlotServices(vm, {
       projectRoot: root,
@@ -1575,4 +1621,5 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
   })
   assert.equal(staleDiag.ok, false)
   assert.equal(staleDiag.checks.find((c) => c.id === 'kernel').code, 'codex_kernel_down')
+  assert.match(staleDiag.checks.find((c) => c.id === 'kernel').message, /^Codex 共享内核(无应答|探测失败)/)
 })
