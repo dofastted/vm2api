@@ -131,6 +131,8 @@ active / degraded ──退役──▶ retiring（流水线，每步落盘，�
 | **可恢复：内核/运行时** | 运行时类不可调度、Rust kernel fault（含 `usage_unverified`） | degraded | 交给现有 kernel-watchdog |
 | **额度** | 额度或限速导致的受限 | 保持 active（restricted 本来就自清） | 无 |
 | **额度长期用尽** | 同上，超过 8 天未清 | degraded（`quota_long`）+ 报人，**不算死**、不自动隔离 | — |
+| **刷新持续失败**（`refresh_failing`） | Claude 槽的 `refresh_error` 非临时性错误持续超过 1 小时，且凭据已过期或 Rust 报 `auth_dead` / `permanent_ban` | degraded，**计入熔断** | 控制面强制 refresh 复核，每槽每 6 小时最多一次：成功 → 清掉 `refresh_error`、回 active；仅本轮唯一一次带守卫的发送被拒 invalid_grant → 刷新路径停调度，下一轮按不可恢复隔离（`death_level=token`）；其他结果保持列出并带上游状态码 |
+| **开着但用不了**（`unavailable`） | 调度开关开着、上面各类都不成立，但调度器不用它（`unschedulable` / hold / Rust `availability_state=unavailable`） | 不动，只列出并记从何时起不可用 | 无 |
 | **未知 / 无凭据** | 其他不可调度原因（如 `legacy_unknown`、单次 `credential_refresh_failed`、`no_credential`） | 保持现状，列出 | 无 |
 
 ### 3.2 早复核与退役前复核
@@ -139,18 +141,25 @@ active / degraded ──退役──▶ retiring（流水线，每步落盘，�
 
 | 死因 | 复核方法 | 结论 |
 |---|---|---|
-| Claude 槽的 `oauth_invalid_grant` / `oauth_revoked`，由请求路径文本匹配判出 | 强制 refresh 一次（控制面执行，不要求槽在跑） | 成功 → `alive`，解除隔离并恢复调度，记一次误判；refresh 仍报 invalid_grant → `death_level=token` |
-| 同上，但由 refresh 本身返回（`claude.refresh_error` 已是 invalid_grant / revoked） | 不再拿同一个 RT 重试 | 直接 `death_level=token` |
+| Claude 槽的 `oauth_invalid_grant` / `oauth_revoked`，由请求路径文本匹配判出 | 强制 refresh 一次（控制面执行，不要求槽在跑） | 成功 → `alive`，解除隔离并恢复调度，记一次误判；refresh 被拒且是本轮唯一一次带守卫的发送 → `death_level=token`；否则 `inconclusive` |
+| 同上，但由 refresh 本身返回，且落盘的 `claude.refresh_error_detail.exclusive=true`（上游 invalid_grant / invalid_refresh_token，本轮只发了一次且有尝试日志守卫） | 不再拿同一个 RT 重试 | 直接 `death_level=token` |
+| 由 refresh 返回，但不能证明是唯一一次发送（多次发送、旧 worker 无守卫、码不是上游原码） | 7 分钟后强制 refresh 复核 | 同第一行 |
 | 其他（`organization_disabled`、`oauth_no_refresh` 等） | 探测（refresh 可能照样成功，不能证明组织禁用已解除） | 探测通过 → `alive`；仍报同一原因 → `organization_disabled` 记 `death_level=account`，其余记 `token` |
 | 结果不确定 | — | `inconclusive`，之后每天再查一次 |
 
+- 每次刷新失败都把上游状态码、错误码、原文（≤300 字）和是否唯一发送写到 `claude.refresh_error_detail`，失败起始时间跨次保留，刷新成功即删除。旧 worker 只回 `refresh_failed` 时，控制面从尝试事件里取回上游码（worker 侧保留原码需要发版，发版前靠控制面兜底）。
 - `death_level=token` 只说明这条 RT 失效，号本身可能还好（RT 轮换竞态也会报 invalid_grant）。**token 级等重新授权，不自动退役。**
 - 复核结果写 `lifecycle.recheck` 和事件；误判计数（早复核推翻次数 / 总复核次数）上面板，作为是否开自动退役的依据。
 - 隔离期凭据保活：刷新监控会跳过已停机的槽，误判又没被早复核推翻的号停久了 RT 可能真的过期。所以对 `inconclusive` 的槽每天再查一次；已确认 token 级或账号级死亡的不做（拿同一失效 RT 反复刷没意义，还可能触发风控）。
 
 ### 3.3 熔断
 
-判死靠文本/子串匹配，一次上游或代理异常就可能成片误判（生产中出现过多号同时出事）。**1 小时内新隔离数 > max(5, 槽数 × 10%)** 即熔断：dead_slot_reap 不停机、对账器不修复、不自动退役，只保留「退出调度」，报人；人工解除。判定器首次运行前就已存在的死号按 `migrated: true` 隔离，不计入熔断。
+判死靠文本/子串匹配，一次上游或代理异常就可能成片误判（生产中出现过多号同时出事）。**1 小时内新隔离数 > max(5, 槽数 × 10%)** 即熔断：dead_slot_reap 不停机、对账器不修复、不自动退役，只保留「退出调度」，报人；人工解除。判定器首次运行前就已存在的死号按 `migrated: true` 隔离，不计入熔断；首次运行时间记在 `judge-state.json`，蓝绿切换不会把切换间隙里新死的号当成迁移。
+
+- 熔断按**槽**计：同一个槽一小时内反复进出只算一次。
+- 一个槽一天内两次被复核放出又判死（`review: flapping`），保持隔离、停止自动处理，列给人看。
+- 每轮最多做 10 次复核 / 刷新复核，其余排到下一轮（迁移时会一下到期很多）。
+- 每处理一个槽前都检查 leader；交接中途失去 leader 的一轮不写任何状态。人工复位熔断时正在跑的那一轮不会把复位覆盖回去。
 
 ---
 
@@ -258,7 +267,7 @@ leader 每 5 分钟跑一次只读盘点（成为 leader 后 1 分钟首跑）�
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/lifecycle/slots?state=&class=` | 所有槽的状态、类别、证据、复核结果、计数和判定统计 |
+| GET | `/lifecycle/slots?state=&class=&on_unavailable=1` | 所有槽的状态、类别、「调度开关」与「当前可用」（原因、从何时起）、计数（含 `on_but_unavailable`）和判定统计；`on_unavailable=1` 只列开着但用不了的 |
 | GET | `/lifecycle/slots/:id` | 单槽详情和证据 |
 | POST | `/lifecycle/slots/:id/quarantine` | 人工隔离（`{note}`） |
 | POST | `/lifecycle/slots/:id/restore` | 隔离 → active：先复核，失败 409 `recheck_failed` |
@@ -268,7 +277,7 @@ leader 每 5 分钟跑一次只读盘点（成为 leader 后 1 分钟首跑）�
 | GET | `/lifecycle/reconcile[?run=1]` | 最近一次对账报告 / 立即跑一次 |
 | POST | `/lifecycle/reconcile/fix` | 按类别修复（`{classes, dry_run}`，默认 dry run；只修已确认的条目） |
 | POST | `/lifecycle/breaker/reset` | 人工解除熔断 |
-| POST | `/lifecycle/judge/run` | 立即跑一轮判定 |
+| POST | `/lifecycle/judge/run` | 立即开始一轮判定（返回 202，结果看统计） |
 | POST | `/vms/:id/retire/cancel` | 撤销退役（§4.3） |
 
 ### 6.2 兼容改动
@@ -276,11 +285,11 @@ leader 每 5 分钟跑一次只读盘点（成为 leader 后 1 分钟首跑）�
 - `GET /api/panel/vms` 每项多一个 `lifecycle` 视图（状态、步骤、已完成步骤、尝试次数、最近错误码、归档缺项，只加字段），已在轮询这个列表的集成方能看到槽在退役；`?include=archived` 额外返回最近 7 天归档的槽。
 - 集成方兼容：它按 `refresh_error / unschedulable_reason` 判掉线，隔离槽会显示「掉线」并可走重新授权（`POST /vms/import`）；archived 后显示缺失，走重推。集成方不需要改代码。
 - AFO 需要配合改一处：清除限制时，若调度开接口报错而本地已是受限状态，旧逻辑仍会改成「在接单」，隔离上线后会与 vm2api 实际状态不一致。改为收到 409 `slot_quarantined` 时保持受限并提示「凭据失效，请重新授权」。
-- Integration API 同样加字段；`PATCH schedulable=true` 对隔离中的槽返回 409 `slot_quarantined`。
+- Integration API 同样加字段；`PATCH schedulable=true` 对隔离中的槽返回 409 `slot_quarantined`。槽摘要另给 `availability_state` 和 `unavailable_reasons`：`schedulable` 是调度开关，`availability_state` 是当前能不能用，两者分开。
 
 ### 6.3 面板页面
 
-「槽位生命周期」页：状态计数 + 熔断状态 → 列表（状态、类别、原因）→ 详情抽屉（证据、复核、自愈，隔离 / 恢复 / 退役按钮）；另有归档列表和对账报告（每类一个修复按钮）。
+「槽位生命周期」页：状态计数 +「开着但用不了」计数（点开即过滤）+ 熔断状态 → 列表（状态、类别、调度开关、当前可用、原因）→ 详情抽屉（证据、复核、自愈，隔离 / 恢复 / 退役按钮）；另有归档列表和对账报告（每类一个修复按钮）。
 
 ---
 

@@ -2918,7 +2918,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     family: isCodex ? 'codex' : v.family || 'claude',
     codex_kernel: !!isCodex,
     email: v.email || acc?.email || workerCred?.email || slotIdent?.email || null,
-    // Slot lifecycle (docs/slot-lifecycle.md §2): null = an ordinary active slot.
+    // Slot lifecycle (docs/slot-lifecycle-design.zh.md §2): null = an ordinary active slot.
     lifecycle: v.lifecycle || null,
     ...(credLifecycle !== undefined ? { credential_lifecycle: credLifecycle } : {}),
     ...(extras.credentialAggregate !== undefined ? { credential_aggregate: extras.credentialAggregate } : {}),

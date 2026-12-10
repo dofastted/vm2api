@@ -1,5 +1,5 @@
 /**
- * Slot death judge, quarantine and self-heal (docs/slot-lifecycle.md §6, phase 5).
+ * Slot death judge, quarantine and self-heal (docs/slot-lifecycle-design.zh.md §3, phase 5).
  *
  * `classifySlot` is pure: from the signals already on the record (and the Rust node view) it
  * returns one class. The leader runs `createSlotJudge().tick()` every minute:
@@ -10,6 +10,9 @@
  *                fresh credential → degraded, `unrest` the node (capped; a relock stops it)
  *   proxy / runtime / quota_long → degraded (the existing loops heal them; we only record)
  *   quota        → nothing (it clears by itself)
+ *   refresh_failing a Claude refresh failing for over an hour with an expired credential or a Rust
+ *                auth verdict → degraded (counts for the breaker), one forced refresh per 6 hours
+ *   unavailable  switched on but the scheduler cannot use it → nothing; listed with since when
  *   unknown      → nothing; listed for a person
  *
  * Quarantine is separate from the schedule switch: while quarantined (or retiring) no operator
@@ -21,8 +24,10 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { createLeaderLoop } from './leader-loop.mjs'
 import { TERMINAL_DEATH_REASONS } from './dead-slot-reaper.mjs'
 import { lifecycleView } from './slot-retire.mjs'
+import { atomicWriteJson } from './vm-file.mjs'
 import { normalizeVmKind } from './vm-kind.mjs'
 
 export const JUDGE_INTERVAL_MS = 60_000
@@ -234,9 +239,6 @@ export function createSlotJudge(deps) {
     now = () => Date.now(),
     log = console,
   } = deps
-  let timer = null
-  let stopped = true
-  let inflight = null
   let startedAt = null
   let lastTick = null
   // Bumped by resetBreaker: a tick that was running keeps the reset instead of writing its own copy back.
@@ -251,8 +253,7 @@ export function createSlotJudge(deps) {
   }
   const writeState = (s) => {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 })
-    fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s), { mode: 0o600 })
-    fs.renameSync(`${stateFile}.tmp`, stateFile)
+    atomicWriteJson(stateFile, s, { mode: 0o600 })
   }
   const settings = () => {
     const s = getSettings() || {}
@@ -604,33 +605,21 @@ export function createSlotJudge(deps) {
     return st.last_tick
   }
 
-  function runNow() {
-    inflight ||= tickOnce()
-      .catch((e) => log.warn?.(`[slot-judge] ${e?.message || e}`))
-      .finally(() => {
-        inflight = null
-      })
-    return inflight
-  }
+  const loop = createLeaderLoop({
+    run: tickOnce,
+    intervalMs: JUDGE_INTERVAL_MS,
+    isLeader,
+    enabled: () => settings().enabled,
+    onError: (e) => log.warn?.(`[slot-judge] ${e?.message || e}`),
+  })
 
   return {
-    runNow,
-    tick() {
-      if (stopped || !isLeader() || !settings().enabled) return
-      void runNow()
-    },
+    runNow: () => loop.runNow(),
+    tick: () => loop.tick(),
     start() {
-      if (!stopped) return
-      stopped = false
-      startedAt = now()
-      timer = setInterval(() => this.tick(), JUDGE_INTERVAL_MS)
-      timer.unref?.()
+      if (loop.start()) startedAt = now()
     },
-    stop() {
-      stopped = true
-      clearInterval(timer)
-      timer = null
-    },
+    stop: () => loop.stop(),
     breaker: () => readState().breaker || null,
     breakerTripped: () => readState().breaker?.tripped === true,
     resetBreaker(actor = 'operator') {
@@ -689,7 +678,7 @@ export function createSlotJudge(deps) {
     /** id → since (ms) of slots the scheduler cannot use although nothing switched them off. */
     unavailableSince: () => readState().unavailable || {},
     get running() {
-      return Boolean(inflight)
+      return loop.running
     },
     get lastTick() {
       return lastTick

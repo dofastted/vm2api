@@ -1,4 +1,4 @@
-/** docs/slot-lifecycle.md §2 / §6.1 */
+/** docs/slot-lifecycle-design.zh.md §2 / §6.1 */
 export type LifecycleState =
   'active' | 'degraded' | 'quarantined' | 'retiring' | 'archived'
 

@@ -137,6 +137,18 @@ export function listSlotArchives(root) {
   return entries.sort((a, b) => a.at - b.at)
 }
 
+/** Where retired slots are archived, under the data directory. */
+export function slotArchiveRoot(dataDir) {
+  return path.join(dataDir, 'archive', 'slots')
+}
+
+/** Every archive with its record (null when unreadable); oldest first unless `newestFirst`. */
+export function listSlotArchiveRecords(root, { newestFirst = false, limit = Infinity } = {}) {
+  const entries = listSlotArchives(root)
+  if (newestFirst) entries.reverse()
+  return entries.slice(0, limit).map((a) => ({ ...a, record: readSlotArchiveRecord(a.dir) }))
+}
+
 export function readSlotArchiveRecord(dir) {
   try {
     return JSON.parse(fs.readFileSync(path.join(dir, 'record.json'), 'utf8'))

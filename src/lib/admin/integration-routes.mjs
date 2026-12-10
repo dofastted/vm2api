@@ -106,7 +106,7 @@ function projectOverview(raw, backendModeView = null) {
         unavailable_reasons: Array.isArray(v.unavailable_reasons) ? v.unavailable_reasons : [],
         schedule_state: v.schedule_state || null,
         schedule_disabled_reason: v.schedule_disabled_reason || null,
-        // docs/slot-lifecycle.md §2: quarantined / retiring slots refuse schedulable=true (409).
+        // docs/slot-lifecycle-design.zh.md §2: quarantined / retiring slots refuse schedulable=true (409).
         lifecycle: v.lifecycle?.state
           ? { state: v.lifecycle.state, since: v.lifecycle.since || null, reason: v.lifecycle.reason || null }
           : null,

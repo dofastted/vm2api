@@ -656,7 +656,7 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let deadSlotReaper = null
-// Retire pipeline executor (docs/slot-lifecycle.md §3); created by the panel handler, run on the leader.
+// Retire pipeline executor (docs/slot-lifecycle-design.zh.md §4); created by the panel handler, run on the leader.
 let slotRetirer = null
 let slotReconciler = null
 let slotJudge = null

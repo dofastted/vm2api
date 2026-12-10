@@ -510,7 +510,7 @@ export function createDeadSlotReaper({
   getGeminiOwner = null,
   syncSchedulerConfig = null,
   onLifecycleEvent = null,
-  /** The lifecycle breaker (docs/slot-lifecycle.md §10-11) pauses automatic stops. */
+  /** The lifecycle breaker (docs/slot-lifecycle-design.zh.md §10-11) pauses automatic stops. */
   paused = () => false,
   concurrency = 2,
   drainTimeoutMs = 15_000,

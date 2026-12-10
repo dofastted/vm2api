@@ -1,5 +1,5 @@
 /**
- * Periodic reconciler over the read-only slot inventory (docs/slot-lifecycle.md §8, phase 4).
+ * Periodic reconciler over the read-only slot inventory (docs/slot-lifecycle-design.zh.md §5, phase 4).
  *
  * Leader only, every 5 minutes: run the inventory (a child process, see slot-inventory-runner),
  * add the in-process checks the child cannot see (B4, C2, H1), count how many scans in a row each
@@ -17,6 +17,8 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { createLeaderLoop } from './leader-loop.mjs'
+import { atomicWriteJson } from './vm-file.mjs'
 
 export const RECONCILE_INTERVAL_MS = 5 * 60_000
 const FIRST_TICK_MS = 60_000
@@ -150,9 +152,6 @@ export function createSlotReconciler(deps) {
     now = () => Date.now(),
     log = console,
   } = deps
-  let timer = null
-  let inflight = null
-  let stopped = true
   let lastTick = null
 
   const readState = () => {
@@ -164,8 +163,7 @@ export function createSlotReconciler(deps) {
   }
   const writeState = (s) => {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 })
-    fs.writeFileSync(`${stateFile}.tmp`, JSON.stringify(s), { mode: 0o600 })
-    fs.renameSync(`${stateFile}.tmp`, stateFile)
+    atomicWriteJson(stateFile, s, { mode: 0o600 })
   }
   const settings = () => {
     const r = getSettings()?.reconcile
@@ -403,44 +401,26 @@ export function createSlotReconciler(deps) {
     return report
   }
 
-  function runNow(opts) {
-    inflight ||= reconcileOnce(opts)
-      .catch((e) => {
-        lastTick = { at: new Date(now()).toISOString(), error: String(e?.message || e) }
-        log.warn?.(`[slot-reconcile] ${lastTick.error}`)
-      })
-      .finally(() => {
-        inflight = null
-      })
-    return inflight
-  }
-
-  function tick() {
-    if (stopped || !isLeader() || !settings().enabled) return
-    void runNow()
-  }
+  const loop = createLeaderLoop({
+    run: reconcileOnce,
+    intervalMs: RECONCILE_INTERVAL_MS,
+    firstDelayMs: FIRST_TICK_MS,
+    isLeader,
+    enabled: () => settings().enabled,
+    onError: (e) => {
+      lastTick = { at: new Date(now()).toISOString(), error: String(e?.message || e) }
+      log.warn?.(`[slot-reconcile] ${lastTick.error}`)
+    },
+  })
 
   return {
     runner,
-    runNow: (opts = {}) => runNow({ manual: true, ...opts }),
-    tick,
-    start() {
-      if (!stopped) return
-      stopped = false
-      timer = setTimeout(function next() {
-        tick()
-        timer = setTimeout(next, RECONCILE_INTERVAL_MS)
-        timer.unref?.()
-      }, FIRST_TICK_MS)
-      timer.unref?.()
-    },
-    stop() {
-      stopped = true
-      clearTimeout(timer)
-      timer = null
-    },
+    runNow: (opts = {}) => loop.runNow({ manual: true, ...opts }),
+    tick: () => loop.tick(),
+    start: () => void loop.start(),
+    stop: () => loop.stop(),
     get running() {
-      return Boolean(inflight) || runner.running
+      return loop.running || runner.running
     },
     get lastTick() {
       return lastTick

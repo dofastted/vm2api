@@ -199,7 +199,7 @@ export function deriveScheduleFields(vm, { preserveStatus = true } = {}) {
 }
 
 /**
- * A quarantined or retiring slot (docs/slot-lifecycle.md §2) keeps its 不可调度 against every path but
+ * A quarantined or retiring slot (docs/slot-lifecycle-design.zh.md §2) keeps its 不可调度 against every path but
  * the lifecycle judge itself and an operator credential import (which re-verifies the account).
  */
 export function lifecycleLocked(vm, by = null) {
@@ -236,7 +236,7 @@ export function applyUnschedulable(vm, reason, detail = null, { now = Date.now()
 }
 
 /**
- * A fresh credential imported by an operator ends a quarantine (docs/slot-lifecycle.md §2), whatever the import
+ * A fresh credential imported by an operator ends a quarantine (docs/slot-lifecycle-design.zh.md §2), whatever the import
  * path (Claude, Codex) and whether or not the slot still carries an unschedulable reason.
  */
 function endQuarantineOnImport(vm, now) {

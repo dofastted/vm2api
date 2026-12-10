@@ -1303,7 +1303,7 @@ export class ProxyPool extends EventEmitter {
   }
 
   /**
-   * Reserve this exit for the account whose slot was retired (docs/slot-lifecycle.md §4). A slot that
+   * Reserve this exit for the account whose slot was retired (docs/slot-lifecycle-design.zh.md §4.4). A slot that
    * never logged in has no account to protect: nothing is recorded and the exit stays allocatable.
    */
   markRetired(proxyId, entry = {}) {

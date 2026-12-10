@@ -1,5 +1,5 @@
 /**
- * Slot retire pipeline (docs/slot-lifecycle.md §3): the only way a Claude/Codex slot is removed.
+ * Slot retire pipeline (docs/slot-lifecycle-design.zh.md §4): the only way a Claude/Codex slot is removed.
  *
  *   lock → drain → archive → destroy_and_release → proxy → records
  *
@@ -500,7 +500,7 @@ export function createSlotRetirer(deps) {
   const view = (id) => lifecycleView(getVm(projectRoot, id))?.retire || null
 
   /**
-   * DELETE semantics (docs/slot-lifecycle.md §3.1): an idle slot runs to the end; a busy one returns
+   * DELETE semantics (docs/slot-lifecycle-design.zh.md §4.3): an idle slot runs to the end; a busy one returns
    * `pending` once it is out of scheduling and the executor finishes it. Callers map this to HTTP.
    */
   async function retireNow(id, opts = {}) {
