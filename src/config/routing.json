@@ -384,6 +384,11 @@
     "delay_sec": 3600,
     "scan_interval_sec": 30
   },
+  "credential_health": {
+    "claude": "enforce",
+    "codex": "enforce",
+    "gemini": "enforce"
+  },
   "vm": {
     "default_runtime": "docker",
     "memory": "512m",

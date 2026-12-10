@@ -4215,6 +4215,27 @@ fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
     assert_eq!(crag_official.preset.as_str(), "official");
 }
 
+#[test]
+fn resolve_credential_health_policy_defaults_enforce_and_honors_overrides() {
+    use scheduler_proto::CredentialHealthMode;
+
+    let def = resolve_credential_health_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.claude, CredentialHealthMode::Enforce);
+    assert_eq!(def.codex, CredentialHealthMode::Enforce);
+    assert_eq!(def.gemini, CredentialHealthMode::Enforce);
+
+    let custom = resolve_credential_health_policy_from_routing(&serde_json::json!({
+        "credential_health": {
+            "claude": "off",
+            "codex": "SHADOW",
+            "gemini": "unknown"
+        }
+    }));
+    assert_eq!(custom.claude, CredentialHealthMode::Off);
+    assert_eq!(custom.codex, CredentialHealthMode::Shadow);
+    assert_eq!(custom.gemini, CredentialHealthMode::Enforce);
+}
+
 #[tokio::test]
 async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     let Some(pg) = TestPg::open("vm_mask_ov").await else {

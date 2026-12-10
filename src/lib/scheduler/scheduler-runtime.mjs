@@ -246,6 +246,9 @@ function isEmbeddedRustGateway(env = process.env) {
   return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
 }
 
+const CREDENTIAL_HEALTH_PLATFORMS = Object.freeze(['claude', 'codex', 'gemini'])
+const CREDENTIAL_HEALTH_MODES = new Set(['off', 'shadow', 'enforce'])
+
 export function normalizeCredentialHealthPolicy(routing = {}) {
   const raw =
     routing?.credential_health && typeof routing.credential_health === 'object' ? routing.credential_health : {}
@@ -253,12 +256,37 @@ export function normalizeCredentialHealthPolicy(routing = {}) {
     const s = String(val || '')
       .trim()
       .toLowerCase()
-    return s === 'shadow' || s === 'enforce' ? s : 'off'
+    return CREDENTIAL_HEALTH_MODES.has(s) ? s : 'enforce'
   }
   return {
     claude: norm(raw.claude),
     codex: norm(raw.codex),
     gemini: norm(raw.gemini),
+  }
+}
+
+export function validateCredentialHealthRoutingPatch(body = {}) {
+  if (!body || typeof body !== 'object' || !Object.hasOwn(body, 'credential_health')) return
+  const patch = body.credential_health
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw Object.assign(new TypeError('credential_health must be an object'), {
+      code: 'invalid_credential_health',
+      status: 400,
+    })
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    if (!CREDENTIAL_HEALTH_PLATFORMS.includes(key)) {
+      throw Object.assign(new TypeError(`Unsupported credential_health platform: ${key}`), {
+        code: 'invalid_credential_health',
+        status: 400,
+      })
+    }
+    if (typeof value !== 'string' || !CREDENTIAL_HEALTH_MODES.has(value.trim().toLowerCase())) {
+      throw Object.assign(new TypeError(`credential_health.${key} must be one of off, shadow, enforce`), {
+        code: 'invalid_credential_health',
+        status: 400,
+      })
+    }
   }
 }
 

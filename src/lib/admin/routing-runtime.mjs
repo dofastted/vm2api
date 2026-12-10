@@ -68,6 +68,10 @@ import {
   mergeOpenAIQuotaPolicy,
   normalizeOpenAIQuotaPolicy,
 } from '../pool/openai-quota-policy.mjs'
+import {
+  normalizeCredentialHealthPolicy,
+  validateCredentialHealthRoutingPatch,
+} from '../scheduler/scheduler-runtime.mjs'
 import { gatewayPolicyReady, rustKernelHealth } from '../transport/rust-kernel-client.mjs'
 import {
   requestKernelReloadWhenIdle,
@@ -706,6 +710,7 @@ export function createRoutingRuntime(ctx) {
     validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
+    validateCredentialHealthRoutingPatch(body)
     if (body.compatibility) {
       const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
       if (compatProblems.length > 0) {
@@ -906,6 +911,18 @@ export function createRoutingRuntime(ctx) {
     if (body.logging) {
       draft.logging = normalizeLoggingConfig({ ...(draft.logging || {}), ...body.logging })
     }
+    if (body.credential_health !== undefined) {
+      draft.credential_health = normalizeCredentialHealthPolicy({
+        credential_health: {
+          ...(draft.credential_health &&
+          typeof draft.credential_health === 'object' &&
+          !Array.isArray(draft.credential_health)
+            ? draft.credential_health
+            : {}),
+          ...body.credential_health,
+        },
+      })
+    }
     if (nextRedaction) {
       draft.redaction = nextRedaction
       await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
@@ -1073,6 +1090,7 @@ export function createRoutingRuntime(ctx) {
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
+      doc.credential_health = normalizeCredentialHealthPolicy(doc)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
         daily_session_gate: normalizeDailySessionGate(doc.quota?.daily_session_gate),

@@ -1070,26 +1070,26 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
 }
 
 #[test]
-fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
+fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
     let default_policy = CredentialHealthPolicy::default();
-    assert_eq!(default_policy.claude, CredentialHealthMode::Off);
-    assert_eq!(default_policy.codex, CredentialHealthMode::Off);
-    assert_eq!(default_policy.gemini, CredentialHealthMode::Off);
+    assert_eq!(default_policy.claude, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.codex, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.gemini, CredentialHealthMode::Enforce);
     assert_eq!(
         default_policy.mode_for_node_type(NodeType::ClaudeVm),
-        CredentialHealthMode::Off
+        CredentialHealthMode::Enforce
     );
     assert_eq!(
         default_policy.mode_for_node_type(NodeType::ApiEndpoint),
         CredentialHealthMode::Off
     );
 
-    // Backward compat: ConfigSnapshot without `credential_health` deserializes to all-off
+    // Backward compat: ConfigSnapshot without `credential_health` deserializes to default-enforce
     let snap: ConfigSnapshot = serde_json::from_str(r#"{"config_version":7}"#).unwrap();
     assert_eq!(snap.credential_health, CredentialHealthPolicy::default());
 
     let snap_shadow: ConfigSnapshot = serde_json::from_str(
-        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"enforce"}}"#,
+        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"off"}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -1098,11 +1098,11 @@ fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
     );
     assert_eq!(
         snap_shadow.credential_health.codex,
-        CredentialHealthMode::Enforce
+        CredentialHealthMode::Off
     );
     assert_eq!(
         snap_shadow.credential_health.gemini,
-        CredentialHealthMode::Off
+        CredentialHealthMode::Enforce
     );
 
     // Backward compat: FailureReport & UnrestRequest omit new optional flags cleanly
