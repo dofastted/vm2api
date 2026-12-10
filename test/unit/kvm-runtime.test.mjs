@@ -532,3 +532,19 @@ powerdown
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('kin-guest-init projects per-slot hostname to /etc/hostname read-only and unmounts on shutdown', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const guestInitPath = path.join(repoRoot, 'docker', 'kin-kvm', 'guest', 'kin-guest-init')
+  const syntax = spawnSync('sh', ['-n', guestInitPath], { encoding: 'utf8' })
+  assert.equal(syntax.status, 0, syntax.stderr)
+  const src = fs.readFileSync(guestInitPath, 'utf8')
+  assert.match(src, /printf '%s\\n' "\$host_val" > "\$RUN_KIN\/hostname"/)
+  assert.match(src, /chown 0:0 "\$RUN_KIN\/hostname"/)
+  assert.match(src, /chmod 0644 "\$RUN_KIN\/hostname"/)
+  assert.match(
+    src,
+    /if \[ -f \/etc\/hostname \] && \[ ! -L \/etc\/hostname \]; then\s+bind_ro "\$RUN_KIN\/hostname" \/etc\/hostname/,
+  )
+  assert.match(src, /umount \/etc\/hostname 2>\/dev\/null \|\| true/)
+})

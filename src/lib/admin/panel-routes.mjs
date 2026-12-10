@@ -7730,12 +7730,16 @@ export function createPanelHandler(ctx) {
               record.expires_at = null
               record.codex = record.codex?.installation_id ? { installation_id: record.codex.installation_id } : {}
               record.claude = {}
-              const hadMachineProfile = Boolean(
-                (record.machine_profile && typeof record.machine_profile === 'object') ||
-                  record.machine_profile_opt_in === true ||
-                  record.machine_profile_mode === '3os',
-              )
+              const kvmSlot = isKvmRuntime(record)
+              const hadMachineProfile =
+                !kvmSlot &&
+                Boolean(
+                  (record.machine_profile && typeof record.machine_profile === 'object') ||
+                    record.machine_profile_opt_in === true ||
+                    record.machine_profile_mode === '3os',
+                )
               delete record.machine_profile
+              if (kvmSlot) delete record.machine_profile_opt_in
               delete record.subscription_expires_at
               delete record.subscription_expires_account
               if (hadMachineProfile) {
@@ -7887,21 +7891,28 @@ export function createPanelHandler(ctx) {
           if (!isCodexVm(vm) && (vm.claude?.account_uuid || vm.claude?.email || vm.machine_profile)) {
             vm.slot_epoch = (Number(vm.slot_epoch) || 0) + 1
             vm.profile_generation = (Number(vm.profile_generation) || 0) + 1
-            const ensured = ensureVmSlotMachineProfile(
-              vm,
-              {
-                accountUuid: vm.claude?.account_uuid || vm.account_uuid || null,
-                email: vm.claude?.email || vm.email || null,
-                orgUuid: vm.claude?.org_uuid || vm.org_uuid || null,
-                timezoneHint: vm.timezone,
-              },
-              { forceReseed: true },
-            )
-            if (ensured.profile) {
-              vm.machine_profile_opt_in = true
-            }
-            if (ensured.profile?.reseed_nonce) {
-              vm.profile_reseed_nonce = ensured.profile.reseed_nonce
+            const kvmSlot = isKvmRuntime(vm)
+            let ensured = { profile: null }
+            if (kvmSlot) {
+              delete vm.machine_profile
+              delete vm.machine_profile_opt_in
+            } else {
+              ensured = ensureVmSlotMachineProfile(
+                vm,
+                {
+                  accountUuid: vm.claude?.account_uuid || vm.account_uuid || null,
+                  email: vm.claude?.email || vm.email || null,
+                  orgUuid: vm.claude?.org_uuid || vm.org_uuid || null,
+                  timezoneHint: vm.timezone,
+                },
+                { forceReseed: true },
+              )
+              if (ensured.profile) {
+                vm.machine_profile_opt_in = true
+              }
+              if (ensured.profile?.reseed_nonce) {
+                vm.profile_reseed_nonce = ensured.profile.reseed_nonce
+              }
             }
             if (physicalMachineId && vm.fingerprint && typeof vm.fingerprint === 'object') {
               vm.fingerprint.guest_machine_id = physicalMachineId
@@ -7915,16 +7926,23 @@ export function createPanelHandler(ctx) {
             } catch {}
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred && ensured.profile) {
-                const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
-                if (kernelSupportsMp) {
-                  writeWorkerCredentialFile(homeDir, {
-                    ...liveCred,
-                    machineProfile: toPublicSlotMachineProfile(ensured.profile),
-                  })
-                } else {
-                  const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
-                  writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+              if (liveCred) {
+                if (kvmSlot) {
+                  if (Object.hasOwn(liveCred, 'machineProfile') || Object.hasOwn(liveCred, 'machine_profile')) {
+                    const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                    writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+                  }
+                } else if (ensured.profile) {
+                  const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
+                  if (kernelSupportsMp) {
+                    writeWorkerCredentialFile(homeDir, {
+                      ...liveCred,
+                      machineProfile: toPublicSlotMachineProfile(ensured.profile),
+                    })
+                  } else {
+                    const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                    writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+                  }
                 }
               }
             } catch {}
@@ -8340,20 +8358,33 @@ export function createPanelHandler(ctx) {
           }
           vm = persisted.vm
           const { next, unsupported } = persisted
-          if ((timezone || locale) && !isCodexVm(vm) && vm.machine_profile && typeof vm.machine_profile === 'object') {
+          if (
+            (timezone || locale) &&
+            !isCodexVm(vm) &&
+            (isKvmRuntime(vm) || (vm.machine_profile && typeof vm.machine_profile === 'object'))
+          ) {
             const slotDir = path.join(cfg.paths.project, 'vms', id)
             const homeDir = path.join(slotDir, 'cli-home')
-            const kernelSupportsMp = slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })
             try {
               const liveCred = readWorkerCredentialFile(homeDir)
-              if (liveCred && kernelSupportsMp) {
-                writeWorkerCredentialFile(homeDir, {
-                  ...liveCred,
-                  machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
-                })
-                await slotHost(vm)
-                  .syncCredentials?.(vm, slotDir)
-                  ?.catch?.(() => null)
+              if (liveCred) {
+                if (isKvmRuntime(vm)) {
+                  if (Object.hasOwn(liveCred, 'machineProfile') || Object.hasOwn(liveCred, 'machine_profile')) {
+                    const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                    writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+                    await slotHost(vm)
+                      .syncCredentials?.(vm, slotDir)
+                      ?.catch?.(() => null)
+                  }
+                } else if (slotSupportsMachineProfileKernel(cfg.paths.project, vm, { homeDir })) {
+                  writeWorkerCredentialFile(homeDir, {
+                    ...liveCred,
+                    machineProfile: toPublicSlotMachineProfile(vm.machine_profile),
+                  })
+                  await slotHost(vm)
+                    .syncCredentials?.(vm, slotDir)
+                    ?.catch?.(() => null)
+                }
               }
             } catch {}
             if (!slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
@@ -9136,7 +9167,7 @@ export function createPanelHandler(ctx) {
             inflight: 0,
           },
           claude: {},
-          ...(!codexCreate ? { machine_profile_opt_in: true } : {}),
+          ...(!codexCreate && runtime !== RUNTIME_KVM ? { machine_profile_opt_in: true } : {}),
           ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
           stats: {},
           created_at: new Date().toISOString(),
@@ -9412,7 +9443,25 @@ export function createPanelHandler(ctx) {
               if (synced?.profile) codexIdentity = { ...codexIdentity, profile: synced.profile }
             } catch {}
           }
-          if (vm.machine_profile && typeof vm.machine_profile === 'object') {
+          if (isKvmRuntime(vm)) {
+            delete vm.machine_profile
+            delete vm.machine_profile_opt_in
+            try {
+              const slotDir = path.join(cfg.paths.project, 'vms', id)
+              const homeDir = path.join(slotDir, 'cli-home')
+              const liveCred = readWorkerCredentialFile(homeDir)
+              if (
+                liveCred &&
+                (Object.hasOwn(liveCred, 'machineProfile') || Object.hasOwn(liveCred, 'machine_profile'))
+              ) {
+                const { machineProfile: _mp1, machine_profile: _mp2, ...restCred } = liveCred
+                writeWorkerCredentialFile(homeDir, restCred, { includeMachineProfile: false })
+              }
+              if (!slotHost(vm).native && fs.existsSync(path.join(slotDir, 'run', 'kernel.json'))) {
+                writeKernelConfig(cfg.paths.project, vm, { routing: ctx.routingConfig, publish: true })
+              }
+            } catch {}
+          } else if (vm.machine_profile && typeof vm.machine_profile === 'object') {
             vm.machine_profile = { ...vm.machine_profile, timezone: zoned.timezone }
             try {
               const slotDir = path.join(cfg.paths.project, 'vms', id)
