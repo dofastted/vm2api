@@ -58,6 +58,8 @@ jobs:
               - 'test/fixtures/**'
               - 'test/harness.mjs'
               - 'scripts/**/*.mjs'
+              - 'contracts/**'
+              - 'scripts/ci/**'
               - 'package.json'
               - 'package-lock.json'
               - 'pnpm-lock.yaml'
@@ -65,6 +67,8 @@ jobs:
               - '.github/workflows/test.yml'
             rust_scheduler:
               - 'scheduler/**'
+              - 'contracts/**'
+              - 'scripts/ci/**'
               - '.github/workflows/test.yml'
             go_worker:
               - 'worker/**'
@@ -183,6 +187,19 @@ jobs:
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
         run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - name: contract gates (vendored copies, data ownership, surface registry & freeze)
+        if: needs.changes.outputs.backend == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node scripts/ci/check-contracts.mjs
+          node scripts/ci/check-data-ownership.mjs
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/ci/check-surfaces.mjs --diff FETCH_HEAD..HEAD
+          else
+            node scripts/ci/check-surfaces.mjs
+          fi
       - name: OAuth binary contract
         if: needs.changes.outputs.oauth == 'true' && !inputs.full
         run: |
@@ -254,6 +271,20 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
           cargo build --release --locked --bin kin-scheduler --bin kin-gateway --bin kin-proxy
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: contract & route-ownership gates
+        env:
+          GATEWAY_BIN: ${{ github.workspace }}/scheduler/target/release/kin-gateway
+        run: |
+          node scripts/ci/check-contracts.mjs
+          node scripts/ci/check-data-ownership.mjs
+          node scripts/ci/check-surfaces.mjs
+          bash scripts/ci/route-ownership/ci.sh
 
   go:
     needs: changes
