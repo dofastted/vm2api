@@ -598,8 +598,10 @@ test('Gemini routes mirror pool policy: fail stays schedulable, dead is unavaila
     const rebindFail = await run('PUT', `${environmentPath}/proxy`, { proxy_id: bound.id })
     assert.equal(rebindFail.status, 409)
     assert.equal(rebindFail.body.error.code, 'gemini_proxy_unavailable')
+    // A successful test-chat clears a stale eligibility block from a detached tail (void async), so where
+    // `clear-eligibility` lands among the other calls depends on timing: its own test asserts it is made.
     assert.deepEqual(
-      operations.map(([operation]) => operation),
+      operations.map(([operation]) => operation).filter((operation) => operation !== 'clear-eligibility'),
       ['get', 'proxy-probe', 'get', 'get'],
     )
   }
@@ -2978,16 +2980,19 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.equal(directCalls.length, 1)
   assert.equal(directCalls[0].envId, 'gemini-off')
   assert.equal(directCalls[0].sessionEphemeral, true)
-  const sentText = directCalls[0].body.contents[0].parts[0].text
+  // Since `craggemini_system_placement` defaults to 'contents', the first content carries the attached system
+  // prompt as its own leading part, followed by the sanitized caller request.
+  const sentText = directCalls[0].body.contents[0].parts.map((part) => part.text).join('\n')
   assert.doesNotMatch(sentText, /\x1b\[/)
   assert.doesNotMatch(sentText, /<USER_REQUEST>/)
   assert.match(sentText, /<caller_request>hello<\/caller_request>/)
   assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
-  // Full call contract: test-chat carries systemInstruction + tools + toolConfig through to CRAGGemini
-  assert.ok(
-    typeof directCalls[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
-      directCalls[0].body.systemInstruction.parts[0].text.length > 0,
-    'panel test-chat must carry systemInstruction through full pipeline',
+  // Full call contract: test-chat carries the system prompt + tools + toolConfig through to CRAGGemini.
+  // In the default 'contents' placement the system prompt is the leading `<attached_system_prompt>` part.
+  assert.match(
+    directCalls[0].body.contents[0].parts[0].text,
+    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    'panel test-chat must carry the system prompt through full pipeline',
   )
   assert.ok(
     Array.isArray(directCalls[0].body.tools?.[0]?.functionDeclarations) &&
