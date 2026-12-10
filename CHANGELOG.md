@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 2.0.147 — 2026-12-10 · Gemini 原生入口不再因历史里没有名字的 `functionCall` 返回 400（#3813，接管 #3811）
+
+- **修复历史里没有 `name` 的 `functionCall` 让会话永久卡死**（#3813，接管外部作者 Niutopia 的 #3811；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：`parseGeminiNativeInbound` 遇到历史里任何一个没有 `name` 的 `functionCall` 就返回 400 `functionCall.name is required.`；客户端每轮重发同一段历史，这一个 part 会让会话永久被拒（作者在生产上见到 13 分钟内连续 15 个 400，起点是 4 次被取消的流式回合）。
+  - 改后：先扫一遍收集 `functionResponse` 的 `id -> name`；无名调用若有同 id 的回复就用回复里的名字，否则说明这次调用没有跑完，只丢弃这一个 part，该轮其余内容保留；一轮只剩这个调用时整轮不再发出。上游 Gemini 本来就拒绝无名调用，原来能成功的请求不变。
+  - **范围**：只改 Node 路径（`gemini-convert.mjs`）；Rust 网关的 `gateway-proto/src/wire/gemini.rs` 解析 `functionCall` 时 `name` 缺省取空串，解析阶段不报错，后续阶段是否拒绝我没有查。
+- **测试**：作者 1 条用例并入既有 `gemini-convert.test.mjs`；我补 1 条（带空白的 id 仍能修复、三种非法 `contents` 条目仍是 400 而不是 `TypeError`），不新增测试文件。
+- **验证**：
+  - 验证树为 `origin/dev` 合入作者头：`gemini-convert.test.mjs` dev 基线 73/73、作者 74/74、加我的 75/75；`npm run test:ci` 296/296；17 个关联测试文件对照基线 16 个完全相同。把 `gemini-convert.mjs` 换回 dev 版本，作者的新用例红。
+  - 手破 9 处：作者原用例拦下 4 处，我的用例再拦下 3 处；**仍存活 2 处**：`openByName` / `lastByName` 用原始 `fc.name`（可能为空）而不是修复后的名字，我没有构造出能区分的请求，也没有证明它们等价。
+  - 未验证：真实 Gemini 客户端（编码代理）经 `streamGenerateContent` 的端到端请求；Rust 路径；Node 22 容器复跑；`ph24`。
+
+
 ## 2.0.146 — 2026-12-10 · SQLite 回滚前核验备份与原库、停服失败即中止、安全检出（#3807，接管 #3273）
 
 - **`replace-db-to-pg.sh --rollback` 的回滚安全加固**（#3807，接管外部作者 DNAlec 的 #3273；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
