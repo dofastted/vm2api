@@ -5,6 +5,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 test('Gemini verification links remain available without changing paid-tier eligibility', () => {
   execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-verification.py', import.meta.url))], {
@@ -165,4 +166,18 @@ test('panel recover and successful test-chat clear gemini-host eligibility and u
   assert.equal(slotPrefs.resolved(envId)?.unschedulable ?? null, null)
   assert.ok(clearedRestrictions.includes(envId))
   assert.ok(syncCalls > beforeSync)
+})
+
+test('classifyErrorClass keeps recoverable Google verification/location errors out of permanent_ban', () => {
+  assert.equal(classifyErrorClass({ status: 403, errorCode: 'gemini_account_verification_required' }), 'auth_error')
+  assert.equal(
+    classifyErrorClass({ status: 403, reason: 'VALIDATION_REQUIRED', errorCode: 'verification_required' }),
+    'auth_error',
+  )
+  assert.equal(classifyErrorClass({ status: 403, errorCode: 'gemini_location_unsupported' }), 'auth_error')
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'account_tos_disabled', reason: 'TOS_VIOLATION' }),
+    'permanent_ban',
+  )
+  assert.equal(classifyErrorClass({ status: 403, errorCode: 'account_suspended' }), 'permanent_ban')
 })

@@ -3416,10 +3416,10 @@ export function createGeminiPanelHandler({
               stateChanged = true
             }
           } catch {}
+          try {
+            await geminiScheduler?.clearRestriction?.(envId)
+          } catch {}
           if (stateChanged) {
-            try {
-              await geminiScheduler?.clearRestriction?.(envId)
-            } catch {}
             geminiScheduler?.invalidateCatalogCache?.()
             await triggerSchedulerSync('gemini_test_chat_recovered').catch(() => {})
           }
