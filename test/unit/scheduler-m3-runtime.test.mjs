@@ -3215,7 +3215,7 @@ test('M3 runtime: empty __virtual_gemini__ returns retryable 503 and auto-reconc
   await runtime.releaseLease(lease.lease_id, 'ok')
 })
 
-test('M3 runtime: credential_health defaults off, skips off RPCs, shadows observations & persists PG18 states', async (t) => {
+test('M3 runtime: credential_health defaults enforce, skips off RPCs, shadows observations & persists PG18 states', async (t) => {
   const tmp = makeTempDir('vm2api-m3-cred-health-')
   const fx = await makeFixtureState(tmp)
   let routingCfg = { pool: {} }
@@ -3244,14 +3244,24 @@ test('M3 runtime: credential_health defaults off, skips off RPCs, shadows observ
 
   await runtime.start({ waitMs: 5_000, startLoops: false })
 
-  // 1. All 3 platforms default to 'off'
+  // 1. All 3 platforms default to 'enforce'
+  assert.deepEqual(runtime.lastSnapshot.credential_health, {
+    claude: 'enforce',
+    codex: 'enforce',
+    gemini: 'enforce',
+  })
+
+  // 2. Explicit 'off' mode skips IPC cleanly without touching sidecar
+  routingCfg = {
+    pool: {},
+    credential_health: { claude: 'off', codex: 'off', gemini: 'off' },
+  }
+  await runtime.syncConfigNow('cred_health_off_test')
   assert.deepEqual(runtime.lastSnapshot.credential_health, {
     claude: 'off',
     codex: 'off',
     gemini: 'off',
   })
-
-  // 2. Off mode skips IPC cleanly without touching sidecar
   const offObs = await runtime.observeCredentialHealth({
     node_key: 'claude_vm:vm-c1',
     source: 'inference',

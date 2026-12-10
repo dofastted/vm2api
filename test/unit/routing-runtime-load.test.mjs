@@ -1788,3 +1788,48 @@ test('persistRoutingPatch skips kernel/Gemini sync on notify-only patch and repo
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('credential_health: defaults enforce, loadRoutingConfig normalizes, persistRoutingPatch merges & rejects invalid modes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-cred-health-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.deepEqual(shipped.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  fs.writeFileSync(
+    routingFile,
+    JSON.stringify({ concurrency: {}, tiers: {}, codex: { quota: { max_concurrency: 2 } } }),
+  )
+  const loaded = runtimeFor(routingFile).loadRoutingConfig()
+  assert.deepEqual(loaded.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  const built = await buildRouting({ routingConfig: {}, stickyRouter: { stats: () => ({}) } })
+  assert.deepEqual(built.data.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  const routingConfig = loaded
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+
+  await runtime.persistRoutingPatch({ credential_health: { gemini: 'shadow' } })
+  assert.deepEqual(routingConfig.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'shadow' })
+  assert.deepEqual(JSON.parse(fs.readFileSync(routingFile, 'utf8')).credential_health, {
+    claude: 'enforce',
+    codex: 'enforce',
+    gemini: 'shadow',
+  })
+
+  const before = fs.readFileSync(routingFile, 'utf8')
+  for (const bad of ['off', [], { unknown: 'off' }, { claude: 'bogus' }]) {
+    await assert.rejects(runtime.persistRoutingPatch({ credential_health: bad }), {
+      code: 'invalid_credential_health',
+      status: 400,
+    })
+    assert.equal(fs.readFileSync(routingFile, 'utf8'), before)
+  }
+})
