@@ -347,6 +347,7 @@ pub struct SchedulerEngine {
     daily_ledger: DailySessionLedger,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
+    persistence_wake: Arc<Notify>,
     events: Arc<EventRingBuffer>,
     lease_seq: AtomicU64,
     sink_seq: AtomicU64,
@@ -393,6 +394,7 @@ impl SchedulerEngine {
             daily_ledger: DailySessionLedger::new(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
+            persistence_wake: Arc::new(Notify::new()),
             events,
             lease_seq: AtomicU64::new(1),
             sink_seq: AtomicU64::new(0),
@@ -404,6 +406,26 @@ impl SchedulerEngine {
     #[inline]
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// Current scheduler role (`Leader` or `Standby`).
+    #[inline]
+    pub fn role(&self) -> Role {
+        *self.role.lock()
+    }
+
+    /// Transition scheduler role (used by embedded gateway startup and blue-green handover).
+    /// Returns the previous role.
+    pub fn set_role(&self, role: Role) -> Role {
+        let mut guard = self.role.lock();
+        std::mem::replace(&mut *guard, role)
+    }
+
+    /// Notification handle woken whenever an admin mutation (`unrest` / `delete_sticky`) records
+    /// dirty persistence deltas that should flush promptly instead of waiting for the 1s tick.
+    #[inline]
+    pub fn persistence_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.persistence_wake)
     }
 
     pub fn lease_ttl_ms(&self) -> u64 {
@@ -5123,10 +5145,14 @@ impl SchedulerEngine {
             }
         }
 
+        let reset_watermarks: Vec<StickyResetWatermarkDto> = bumped.into_values().collect();
+        if deleted > 0 || !reset_watermarks.is_empty() {
+            self.persistence_wake.notify_one();
+        }
         StickyDeleteResponse {
             ok: true,
             deleted,
-            reset_watermarks: bumped.into_values().collect(),
+            reset_watermarks,
         }
     }
 
@@ -5159,6 +5185,9 @@ impl SchedulerEngine {
                 &self.delta_ring,
                 now,
             );
+        }
+        if resp.cleared_cooldowns > 0 {
+            self.persistence_wake.notify_one();
         }
         self.try_handoff_for_node(&req.node_key);
         resp
@@ -5923,5 +5952,93 @@ mod tests {
             "hydrate_topology_from_db must become no-op once control-plane bootstrap landed"
         );
         assert_eq!(engine.health().config_version, 1);
+    }
+
+    #[tokio::test]
+    async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        assert_eq!(engine.role(), Role::Leader);
+
+        // Switching to Standby must immediately block persistence drain even without Node bootstrap.
+        assert_eq!(engine.set_role(Role::Standby), Role::Leader);
+        assert_eq!(engine.role(), Role::Standby);
+        assert!(matches!(
+            engine.drain_persistence(DrainRequest {
+                max_items: 16,
+                ack_batch_id: None,
+                ack_only: false,
+            }),
+            Err(ScheduleError::StandbyDrainForbidden)
+        ));
+
+        // Promoting back to Leader re-enables persistence drain.
+        assert_eq!(engine.set_role(Role::Leader), Role::Standby);
+        assert!(
+            engine
+                .drain_persistence(DrainRequest {
+                    max_items: 16,
+                    ack_batch_id: None,
+                    ack_only: false,
+                })
+                .is_ok()
+        );
+
+        // Seed a sticky binding and a penalty via hydrate, then verify delete_sticky & unrest wake persistence_wake.
+        let now = engine.now_ms();
+        let node_key = NodeKey::from("claude_vm:vm-wake");
+        engine.hydrate_persisted_state(
+            &[StickyBindingDto {
+                scope_kind: StickyScopeKind::Session,
+                pool_id: PoolId::from("pool_wake"),
+                model_family: ModelFamily::Claude,
+                identity_id: CompactString::const_new("sess-wake"),
+                node_key: node_key.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-wake"),
+                machine_id: None,
+                generation: 1,
+                bound_at_ms: now,
+                last_seen_ms: now,
+                expires_at_ms: now + 60_000,
+                hits: 1,
+                stood_in: false,
+            }],
+            &[NodePenaltyDto {
+                node_key: node_key.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-wake"),
+                model_scope: CompactString::const_new("*"),
+                reason: CompactString::const_new("rate_limit_429"),
+                cooldown_until_ms: now + 60_000,
+                ladder_step: 1,
+                permanent: false,
+                updated_at_ms: now,
+            }],
+            &[],
+        );
+
+        let wake = engine.persistence_wake();
+        let del_resp = engine.delete_sticky(&StickyQuery {
+            pool_id: Some(PoolId::from("pool_wake")),
+            session_id: Some(CompactString::const_new("sess-wake")),
+            record_reset: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(del_resp.deleted, 1);
+        tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+            .await
+            .expect("delete_sticky must wake persistence_wake");
+
+        let unrest_resp = engine.unrest(UnrestRequest {
+            node_key,
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: false,
+            credential_replaced: false,
+        });
+        assert!(unrest_resp.cleared_cooldowns >= 1);
+        tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+            .await
+            .expect("unrest must wake persistence_wake");
     }
 }
