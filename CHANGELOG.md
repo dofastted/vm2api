@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.142 — 2026-12-10 · 修复裸 `ephemeral` 缓存 5m 降级与 Bun 遥测 `node_version` 漂移、钉选 CRAG 6.0.13 及修复 Gemini 维护包授权模块路径（#3793、#3796、#3797）
+
+- **修复裸 `{"type":"ephemeral"}` 触发 `5m` 缓存降级、对齐 Bun 遥测 `node_version` 并钉选 CRAG 6.0.13**（#3797，配套闭源内核 `dofastted/crag#84` / `payload-2026.12.10-crag-6.0.13`）：
+  - **1h 缓存保真**：改前 `gateway-proto/src/wire/anthropic.rs::parse_cache_control_mark` 与 `gateway-upstream/src/unified.rs::resolve_proto_cache_ttl` 将真实 CC 经 `ANTHROPIC_BASE_URL` 发出的无 `ttl` 裸 `{"type":"ephemeral"}` 强转成显式 `5m`，导致线上长会话整包缓存退化为 `5m`（含级联污染 `messages[1]`）；改后在 `gateway-ir` 新增 `CacheTtl::Omitted` 并在网关与内核（`02b-native-override.mjs`）双端按路由默认 `1h` 补齐（规范键序 `["type","ttl","scope"]`），不触发 `5m` 级联降级。
+  - **Bun SEA 遥测 `node_version` 对齐**：将 `src/lib/identity/slot-machine-profile.mjs` 默认 `node_version` 与 `crag-runtime` Bun 遥测路径统一对齐至 `v26.12.1`，与 `/v1/messages` 出站 `X-Stainless-Runtime-Version: v26.12.1` 完全一致。
+  - **载荷续发钉选（零密钥轮换）**：`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选已发布至 GitHub Releases 与 CF R2（`https://dl.vm2api.org`）双渠道一致的 `payload-2026.12.10-crag-6.0.13`。
+- **修复 Gemini 维护包授权模块自包含路径与历史 `v2.0.x` 安装兼容**（#3793、#3796）：
+  - 将 `artifact-grant` SSOT 迁至 `src/lib/gemini/artifact-grant.mjs` 并保留 `src/lib/admin/artifact-grant.mjs` 纯重导出，`scripts/fetch-artifact-grant.mjs` 改为引用 `src/lib/gemini/artifact-grant.mjs`，避免仅同步 `scripts/` + `src/lib/gemini/` 的宿主机维护包报 `ERR_MODULE_NOT_FOUND`；同步更新前端 `gemini_maintenance_fetch_failed` 提示文案与单测落盘防 `E2BIG`（#3793）。
+  - `deploy/install.sh` 新增 `fetch_gemini_artifact_grant_module()`，按目标版本拉回的 `scripts/fetch-artifact-grant.mjs` 实际 import 自动选择 `src/lib/gemini/artifact-grant.mjs` 或 `src/lib/admin/artifact-grant.mjs`，保持对历史 `v2.0.0..v2.0.141` 及 `v1.5.146..v1.5.160` tag 的后向兼容（#3796）。
+- **验证**：`#3793` / `#3796` / `#3797` GitHub Actions `changes` / `backend` / `rust` / `web` / `ci` 全绿；本地 `cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test --workspace --locked`、`npm run test:ci`（13/13 PG18）、`kernel-catalog`（55/55）、`verifyCragV2Tree ok=true` 全通过；全栈原始抓包审计（`kin-gateway` + 签名 `CRAG 6.0.13` + 真实 `claude 2.1.337`）在 `ph24` 与 `claudeify` 双配置下 20/20 全通过；`ph24` 7/7 槽位与 `claudeify` 金丝雀 `cf-2436b77ab2b7` 已在线验证 `4.x`（`claude-haiku-4-5-20251001`）与 `5.x`（`claude-sonnet-5-5`）HTTP 200 并稳定运行于 `6.0.13-native-v4`。
+
 ## 2.0.141 — 2026-12-10 · 修复 SHM `RequestHead` 超长导致通道断链与 Claude 4.x `messages[1]` 400、钉选 CRAG 6.0.12（#3788、#3792）
 
 - **修复长首条用户消息触发 `SHM actor channel unavailable` 断链**（#3788，配套闭源内核 `dofastted/crag#82` / `CRAG 6.0.11`）：
