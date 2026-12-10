@@ -671,6 +671,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()

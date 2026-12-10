@@ -4,6 +4,7 @@ import type {
   JevProfile,
   PoolNodeType,
   PoolRole,
+  PromptMaskMode,
   ProviderScope,
   SchedulerExplainResponse,
   SchedulerPool,
@@ -40,6 +41,8 @@ export const POOL_LOCKED_DEFAULTS = {
   system_prompt_text: '',
   client_system_policy: 'prepend_pool' as ClientSystemPolicy,
   jev_profile: 'inherit_global' as JevProfile,
+  prompt_mask_mode: 'inherit' as PromptMaskMode,
+  allowed_models: [] as string[],
 } as const
 
 export const SYSTEM_PROMPT_MAX_BYTES = 64 * 1024 // 64 KiB 非 v3 CRAG 预检上限
@@ -173,6 +176,33 @@ export const JEV_PROFILE_LABELS: Record<JevProfile, string> = {
   bypass_trusted: '信任池豁免',
 }
 
+export const PROMPT_MASK_MODE_LABELS: Record<PromptMaskMode, string> = {
+  inherit: '跟随下级 / 全局',
+  on: '强制遮蔽（回传清除 + 扣除计费）',
+  off: '关闭遮蔽（保留真实耗量）',
+}
+
+export function normalizePromptMaskMode(raw: unknown): PromptMaskMode {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (s === 'on') return 'on'
+  if (s === 'off') return 'off'
+  return 'inherit'
+}
+
+export function normalizePromptMaskOverride(
+  raw: unknown
+): PromptMaskMode | null {
+  if (raw == null) return null
+  const s = String(raw).trim().toLowerCase()
+  if (!s) return null
+  if (s === 'on') return 'on'
+  if (s === 'off') return 'off'
+  if (s === 'inherit') return 'inherit'
+  return null
+}
+
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {
   claude_vm: 'Claude VM',
   codex_vm: 'Codex VM',
@@ -250,14 +280,24 @@ export function createDefaultPoolDraft(
     system_prompt_text: '',
     client_system_policy: POOL_LOCKED_DEFAULTS.client_system_policy,
     jev_profile: POOL_LOCKED_DEFAULTS.jev_profile,
+    prompt_mask_mode: POOL_LOCKED_DEFAULTS.prompt_mask_mode,
+    allowed_models: [...POOL_LOCKED_DEFAULTS.allowed_models],
   }
   const merged: SchedulerPoolDraft = {
     ...base,
     ...overrides,
     provider_scope,
+    allowed_models: normalizePoolAllowedModelsList(
+      overrides.allowed_models ?? base.allowed_models
+    ),
     system_prompt_preset: normalizePoolPromptPreset(
       overrides.system_prompt_preset ?? base.system_prompt_preset
     ),
+    prompt_mask_mode: locked
+      ? 'off'
+      : normalizePromptMaskMode(
+          overrides.prompt_mask_mode ?? base.prompt_mask_mode
+        ),
   }
   if (locked) {
     merged.system_prompt_mode = 'passthrough'
@@ -317,6 +357,10 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     system_prompt_text: locked ? '' : pool.system_prompt_text || '',
     client_system_policy: pool.client_system_policy || 'prepend_pool',
     jev_profile: pool.jev_profile || 'inherit_global',
+    prompt_mask_mode: locked
+      ? 'off'
+      : normalizePromptMaskMode(pool.prompt_mask_mode),
+    allowed_models: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
 
@@ -480,6 +524,10 @@ export function buildPoolPayload(
     system_prompt_text: text,
     client_system_policy: draft.client_system_policy,
     jev_profile: draft.jev_profile,
+    prompt_mask_mode: locked
+      ? 'off'
+      : normalizePromptMaskMode(draft.prompt_mask_mode),
+    allowed_models: normalizePoolAllowedModelsList(draft.allowed_models),
   }
 }
 
@@ -1049,4 +1097,199 @@ export function resolveGlobalStickyPoolDefaults(
       POOL_LOCKED_DEFAULTS.session_ttl_seconds
     ),
   }
+}
+
+export const POOL_MODEL_TOKEN_ANTHROPIC_NEW = '@anthropic:new'
+export const POOL_MODEL_TOKEN_ANTHROPIC_LEGACY = '@anthropic:legacy'
+
+export type PoolModelPreset =
+  'all' | 'anthropic_new' | 'anthropic_legacy' | 'custom'
+
+const BARE_CLAUDE_ALIASES: Record<string, string> = {
+  sonnet: 'claude-sonnet-5-5',
+  opus: 'claude-opus-5',
+  haiku: 'claude-haiku-4-5-20251001',
+  fable: 'claude-fable-5',
+}
+
+export function normalizePoolAllowedModelsList(
+  raw: readonly string[] | null | undefined
+): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const trimmed = String(item ?? '').trim()
+    if (!trimmed) continue
+    const lower = trimmed.toLowerCase()
+    const normalized =
+      lower === POOL_MODEL_TOKEN_ANTHROPIC_NEW ||
+      lower === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY
+        ? lower
+        : trimmed
+    const key = normalized.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(normalized)
+  }
+  return out
+}
+
+function canonicalizePoolModelId(raw: string): string {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const bare = trimmed.split('/').filter(Boolean).pop() || trimmed
+  const lower = bare
+    .replace(/\[[^\]]*\]$/, '')
+    .trim()
+    .toLowerCase()
+  if (!lower) return ''
+  if (Object.prototype.hasOwnProperty.call(BARE_CLAUDE_ALIASES, lower)) {
+    return BARE_CLAUDE_ALIASES[lower]
+  }
+  if (lower.startsWith('claude-')) {
+    return lower.replace(/(\d+)\.(\d+)/g, '$1-$2')
+  }
+  return lower
+}
+
+export function parseClaudeModelIdentity(
+  raw: string
+): { family: string; major: number; minor: number; canonical: string } | null {
+  const canonical = canonicalizePoolModelId(raw)
+  if (!canonical.startsWith('claude-')) return null
+  const tokens = canonical.slice('claude-'.length).split('-').filter(Boolean)
+  if (tokens.length < 2) return null
+  const isShortDigits = (t: string) => /^\d{1,2}$/.test(t)
+  const isAlpha = (t: string) => /^[a-z]+$/.test(t)
+
+  if (isAlpha(tokens[0]) && isShortDigits(tokens[1])) {
+    const minor = tokens[2] && isShortDigits(tokens[2]) ? Number(tokens[2]) : 0
+    return { family: tokens[0], major: Number(tokens[1]), minor, canonical }
+  }
+  if (isShortDigits(tokens[0])) {
+    const major = Number(tokens[0])
+    if (isShortDigits(tokens[1]) && tokens[2] && isAlpha(tokens[2])) {
+      return { family: tokens[2], major, minor: Number(tokens[1]), canonical }
+    }
+    if (isAlpha(tokens[1])) {
+      return { family: tokens[1], major, minor: 0, canonical }
+    }
+  }
+  return null
+}
+
+export function classifyAnthropicModelTier(
+  raw: string
+): 'new' | 'legacy' | null {
+  const parsed = parseClaudeModelIdentity(raw)
+  if (!parsed) return null
+  if (parsed.major > 5 || (parsed.major === 5 && parsed.minor >= 5)) {
+    return 'new'
+  }
+  return 'legacy'
+}
+
+export function poolAllowsModel(
+  allowedModels: readonly string[] | null | undefined,
+  model: string
+): boolean {
+  const list = normalizePoolAllowedModelsList(allowedModels)
+  if (list.length === 0) return true
+  const target = String(model ?? '').trim()
+  if (!target) return false
+  const mCanon = canonicalizePoolModelId(target)
+  const mId = parseClaudeModelIdentity(mCanon)
+  for (const entry of list) {
+    const lower = entry.toLowerCase()
+    if (lower === '*') return true
+    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_NEW) {
+      if (classifyAnthropicModelTier(target) === 'new') return true
+      continue
+    }
+    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY) {
+      if (classifyAnthropicModelTier(target) === 'legacy') return true
+      continue
+    }
+    const eCanon = canonicalizePoolModelId(entry)
+    if (!eCanon || !mCanon) continue
+    if (eCanon === mCanon) return true
+    const eId = parseClaudeModelIdentity(eCanon)
+    if (
+      mId &&
+      eId &&
+      (mId.family !== eId.family ||
+        mId.major !== eId.major ||
+        mId.minor !== eId.minor)
+    ) {
+      continue
+    }
+    if (mCanon.startsWith(`${eCanon}-`) || eCanon.startsWith(`${mCanon}-`)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function detectPoolModelPreset(
+  allowedModels: readonly string[] | null | undefined
+): PoolModelPreset {
+  const list = normalizePoolAllowedModelsList(allowedModels)
+  if (list.length === 0) return 'all'
+  if (list.length === 1 && list[0] === POOL_MODEL_TOKEN_ANTHROPIC_NEW) {
+    return 'anthropic_new'
+  }
+  if (list.length === 1 && list[0] === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY) {
+    return 'anthropic_legacy'
+  }
+  return 'custom'
+}
+
+export function poolModelsSummaryLabel(
+  allowedModels: readonly string[] | null | undefined,
+  { compact = false }: { compact?: boolean } = {}
+): string {
+  const list = normalizePoolAllowedModelsList(allowedModels)
+  const preset = detectPoolModelPreset(list)
+  if (preset === 'all') return '全部模型'
+  if (preset === 'anthropic_new') {
+    return compact ? '新模型 5-5+' : 'Anthropic 新模型 (5-5+)'
+  }
+  if (preset === 'anthropic_legacy') {
+    return compact ? '旧模型 <5-5' : 'Anthropic 旧模型 (<5-5)'
+  }
+  return `指定 ${list.length} 个模型`
+}
+
+export function candidateMatchesProviderScope(
+  candidate: { node_type: PoolNodeType; protocol?: string | null },
+  scope: ProviderScope
+): boolean {
+  if (scope === 'mixed') return true
+  if (scope === 'api') return candidate.node_type === 'api_endpoint'
+  const proto = String(candidate.protocol || '')
+    .trim()
+    .toLowerCase()
+  if (scope === 'anthropic') {
+    return (
+      candidate.node_type === 'claude_vm' ||
+      (candidate.node_type === 'api_endpoint' &&
+        (proto === 'anthropic' || proto === 'claude'))
+    )
+  }
+  if (scope === 'openai') {
+    return (
+      candidate.node_type === 'codex_vm' ||
+      (candidate.node_type === 'api_endpoint' &&
+        (proto === 'openai' || proto === 'codex'))
+    )
+  }
+  if (scope === 'google') {
+    return (
+      candidate.node_type === 'gemini_env' ||
+      (candidate.node_type === 'api_endpoint' &&
+        (proto === 'google' || proto === 'gemini'))
+    )
+  }
+  return true
 }

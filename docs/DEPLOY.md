@@ -96,7 +96,7 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 
 保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
-Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，配套 Antigravity CLI 固定为 `1.5.20`，见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
+Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，CRAGGemini 双 Profile 兼容 Antigravity CLI `1.5.20` 与 `1.5.27`（最新标定 `1.5.27`，滚动升级窗口保留 `1.5.20`），见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
 
 首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
 

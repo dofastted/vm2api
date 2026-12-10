@@ -46,6 +46,7 @@ use crate::log_fields::{
     resolve_gemini_logged_reasoning_effort, session_id_for_log,
 };
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
+use crate::output_limiter::ClientOutputLimiter;
 use crate::pricing::{
     AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
@@ -61,7 +62,7 @@ use gateway_ir::{
     DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatResultCollector,
     FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, FlatUsage, NormalizedFlatRequest,
     OfficialCcOriginTier, ReminderWrapper, SealedBlob, SlotContext, SystemDirective, TargetChannel,
-    VendorProto, VendorSignature, WireProtocol,
+    ThinkingMode, VendorProto, VendorSignature, WireProtocol,
 };
 use gateway_platform::api_direct::{
     AnthropicApiDirectBuilder, GeminiApiDirectBuilder, OpenAiApiDirectBuilder,
@@ -69,7 +70,7 @@ use gateway_platform::api_direct::{
 };
 use gateway_platform::cc_native::{
     CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
-    ClaudeUpstreamEventDecoder,
+    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -77,7 +78,7 @@ use gateway_platform::codex_oauth::{
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
     GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
-    is_valid_gemini_conversation_id,
+    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
 };
 use gateway_platform::google_interactions::{
     GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
@@ -114,13 +115,15 @@ use gateway_proto::wire::{
 };
 use gateway_proto::{
     BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
-    OutboundSessionInput, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
-    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
-    SseStreamProcessor, SseTransformOptions, SseTransformPlan, blocked_client_for,
-    claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
-    evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, is_official_auxiliary_request,
-    is_session_side_call, is_valid_previous_response_id, materialize_cached_segment,
-    outbound_session_mode_from_routing, parse_anthropic_inbound, resolve_outbound_session_id,
+    OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker,
+    PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
+    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
+    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
+    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_official_auxiliary_request,
+    is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
+    mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
+    parse_anthropic_inbound, resolve_outbound_session_id,
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
@@ -144,8 +147,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ProviderScope,
-    QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
+    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptMaskMode, PromptPolicySource,
+    ProviderScope, QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -2865,80 +2868,273 @@ fn make_client_stream_encoder(
     }
 }
 
+#[derive(Default)]
+struct GenericStreamMaskState {
+    mask_cfg: Option<PersonaResponseMaskConfig>,
+    hide_cfg: Option<PersonaHideConfig>,
+    text_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    thinking_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    raw_usage: FlatUsage,
+    client_usage_hide_applied: bool,
+}
+
+impl GenericStreamMaskState {
+    fn new(
+        mask_cfg: Option<PersonaResponseMaskConfig>,
+        hide_cfg: Option<PersonaHideConfig>,
+    ) -> Self {
+        Self {
+            mask_cfg,
+            hide_cfg: hide_cfg.filter(PersonaHideConfig::is_active),
+            ..Self::default()
+        }
+    }
+
+    fn flush_thinking_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
+        if let Some(mut m) = self.thinking_maskers.remove(&idx) {
+            let tail = m.flush();
+            if !tail.is_empty() {
+                out.push(FlatStreamEvent::ThinkingDelta {
+                    index: idx,
+                    text: tail,
+                });
+            }
+        }
+    }
+
+    fn flush_text_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
+        if let Some(mut m) = self.text_maskers.remove(&idx) {
+            let tail = m.flush();
+            if !tail.is_empty() {
+                out.push(FlatStreamEvent::TextDelta {
+                    index: idx,
+                    text: tail,
+                });
+            }
+        }
+    }
+
+    fn flush_open_maskers(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        let thinking_indices: Vec<u32> = self.thinking_maskers.keys().copied().collect();
+        for idx in thinking_indices {
+            self.flush_thinking_index(idx, out);
+        }
+        let text_indices: Vec<u32> = self.text_maskers.keys().copied().collect();
+        for idx in text_indices {
+            self.flush_text_index(idx, out);
+        }
+    }
+
+    fn process_event(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        match event {
+            FlatStreamEvent::Usage(ev_u) => {
+                self.raw_usage.merge_from(&ev_u);
+                if let Some(ref hide) = self.hide_cfg {
+                    let mut client_u = ev_u;
+                    let has_in_or_cache = client_u.input_tokens.is_some()
+                        || client_u.cache_read_input_tokens.is_some()
+                        || client_u.cache_creation_input_tokens.is_some();
+                    if has_in_or_cache {
+                        if !self.client_usage_hide_applied {
+                            apply_persona_hide_to_flat_usage(&mut client_u, hide);
+                            self.client_usage_hide_applied = true;
+                        } else {
+                            let mut deducted = self.raw_usage;
+                            apply_persona_hide_to_flat_usage(&mut deducted, hide);
+                            if client_u.input_tokens.is_some() {
+                                client_u.input_tokens = deducted.input_tokens;
+                            }
+                            if client_u.cache_read_input_tokens.is_some() {
+                                client_u.cache_read_input_tokens = deducted.cache_read_input_tokens;
+                            }
+                            if client_u.cache_creation_input_tokens.is_some() {
+                                client_u.cache_creation_input_tokens =
+                                    deducted.cache_creation_input_tokens;
+                            }
+                            if client_u.cache_creation_5m_tokens.is_some() {
+                                client_u.cache_creation_5m_tokens =
+                                    deducted.cache_creation_5m_tokens;
+                            }
+                            if client_u.cache_creation_1h_tokens.is_some() {
+                                client_u.cache_creation_1h_tokens =
+                                    deducted.cache_creation_1h_tokens;
+                            }
+                        }
+                    }
+                    out.push(FlatStreamEvent::Usage(client_u));
+                } else {
+                    out.push(FlatStreamEvent::Usage(ev_u));
+                }
+            }
+            FlatStreamEvent::TextDelta { index, text } => {
+                if let Some(ref cfg) = self.mask_cfg {
+                    let m = self
+                        .text_maskers
+                        .entry(index)
+                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
+                    let next = m.push(&text);
+                    if !next.is_empty() {
+                        out.push(FlatStreamEvent::TextDelta { index, text: next });
+                    }
+                } else {
+                    out.push(FlatStreamEvent::TextDelta { index, text });
+                }
+            }
+            FlatStreamEvent::ThinkingDelta { index, text } => {
+                if let Some(ref cfg) = self.mask_cfg {
+                    let m = self
+                        .thinking_maskers
+                        .entry(index)
+                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
+                    let next = m.push(&text);
+                    if !next.is_empty() {
+                        out.push(FlatStreamEvent::ThinkingDelta { index, text: next });
+                    }
+                } else {
+                    out.push(FlatStreamEvent::ThinkingDelta { index, text });
+                }
+            }
+            FlatStreamEvent::ThinkingSignature { index, signature } => {
+                self.flush_thinking_index(index, out);
+                out.push(FlatStreamEvent::ThinkingSignature { index, signature });
+            }
+            FlatStreamEvent::TextSignature { index, signature } => {
+                self.flush_text_index(index, out);
+                out.push(FlatStreamEvent::TextSignature { index, signature });
+            }
+            other @ (FlatStreamEvent::ToolCallStart { .. }
+            | FlatStreamEvent::SearchResult { .. }
+            | FlatStreamEvent::MediaOutput { .. }
+            | FlatStreamEvent::Stop { .. }
+            | FlatStreamEvent::Error(_)) => {
+                self.flush_open_maskers(out);
+                out.push(other);
+            }
+            other => {
+                out.push(other);
+            }
+        }
+    }
+
+    fn into_billed_usage(self) -> FlatUsage {
+        let mut usage = self.raw_usage;
+        if let Some(ref hide) = self.hide_cfg {
+            apply_persona_hide_to_flat_usage(&mut usage, hide);
+        }
+        usage
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Events update the active stream's encoding, restoration, and observation state"
+    reason = "Events update the active stream's encoding, restoration, masking, limiter, and observation state"
 )]
 fn encode_stream_events(
     raw_events: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
     usage: &mut FlatUsage,
     collector: &mut Option<FlatResultCollector>,
     saw_error_event: &mut bool,
     saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
+    mask_state: &mut GenericStreamMaskState,
 ) -> BytesMut {
     let mut out_bytes = BytesMut::new();
-    for mut event in raw_events {
-        let mut pre_flushed = Vec::new();
-        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
-        for flushed in pre_flushed {
-            if let Some(collector) = collector.as_mut() {
-                collector.push(flushed.clone());
-            }
-            let _ = encoder.encode(flushed, &mut out_bytes);
-        }
+    let mut emit_one = |event: FlatStreamEvent| {
         if let FlatStreamEvent::Usage(ref event_usage) = event {
             usage.merge_from(event_usage);
         }
         if matches!(event, FlatStreamEvent::Error(_)) {
             *saw_error_event = true;
         }
-        if matches!(
-            event,
-            FlatStreamEvent::Stop {
-                reason: FlatStopReason::Refusal,
-                ..
+        if let FlatStreamEvent::Stop { ref reason, .. } = event {
+            if *reason == FlatStopReason::Refusal {
+                *saw_refusal = true;
             }
-        ) {
-            *saw_refusal = true;
+            if let Some(sr) = flat_stop_reason_to_log(reason) {
+                *observed_stop_reason = Some(sr);
+            }
         }
         if let Some(collector) = collector.as_mut() {
             collector.push(event.clone());
         }
         let _ = encoder.encode(event, &mut out_bytes);
+    };
+
+    for mut event in raw_events {
+        if limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            break;
+        }
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        let mut masked = Vec::new();
+        for flushed in pre_flushed {
+            mask_state.process_event(flushed, &mut masked);
+        }
+        mask_state.process_event(event, &mut masked);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for ev in masked {
+                lim.push_event(ev, &mut filtered);
+            }
+            for ev in filtered {
+                emit_one(ev);
+            }
+            if lim.is_triggered() {
+                break;
+            }
+        } else {
+            for ev in masked {
+                emit_one(ev);
+            }
+        }
     }
     out_bytes
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "EOF output shares the active stream's encoding, restoration, and collection state"
+    reason = "EOF output shares the active stream's encoding, restoration, masking, limiter, and collection state"
 )]
 async fn flush_stream_tail(
     tx: &mpsc::Sender<Bytes>,
     tail_events: Vec<FlatStreamEvent>,
     restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
     encoder: &mut dyn ClientStreamEncoder,
     usage: &mut FlatUsage,
     collector: &mut Option<FlatResultCollector>,
     saw_error_event: &mut bool,
     saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
     id_map: &AttemptIdMap,
     truncated: bool,
     mut debug_resp_tap: Option<&mut DebugResponseCapture>,
+    mask_state: &mut GenericStreamMaskState,
 ) -> Result<(), mpsc::error::SendError<Bytes>> {
-    if !tail_events.is_empty() {
+    if !tail_events.is_empty()
+        && !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+    {
         let tail_bytes = encode_stream_events(
             tail_events,
             restorer,
+            limiter,
             encoder,
             usage,
             collector,
             saw_error_event,
             saw_refusal,
+            observed_stop_reason,
             id_map,
+            mask_state,
         );
         if !tail_bytes.is_empty() {
             let frozen = tail_bytes.freeze();
@@ -2950,22 +3146,53 @@ async fn flush_stream_tail(
     }
 
     // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
-    let mut remaining_events = Vec::new();
-    restorer.flush_remaining(id_map, &mut remaining_events);
-    if !remaining_events.is_empty() {
-        let mut remaining_bytes = BytesMut::new();
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut remaining_events = Vec::new();
+        restorer.flush_remaining(id_map, &mut remaining_events);
+        let mut final_masked = Vec::new();
         for event in remaining_events {
-            if let Some(collector) = collector.as_mut() {
-                collector.push(event.clone());
-            }
-            let _ = encoder.encode(event, &mut remaining_bytes);
+            mask_state.process_event(event, &mut final_masked);
         }
-        if !remaining_bytes.is_empty() {
-            let frozen = remaining_bytes.freeze();
-            if let Some(tap) = debug_resp_tap.as_deref_mut() {
-                tap.push_bytes(&frozen);
+        mask_state.flush_open_maskers(&mut final_masked);
+        let final_remaining = if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for ev in final_masked {
+                lim.push_event(ev, &mut filtered);
             }
-            tx.send(frozen).await?;
+            lim.flush_eof(&mut filtered);
+            filtered
+        } else {
+            final_masked
+        };
+        if !final_remaining.is_empty() {
+            let mut remaining_bytes = BytesMut::new();
+            for event in final_remaining {
+                if let FlatStreamEvent::Usage(ref event_usage) = event {
+                    usage.merge_from(event_usage);
+                }
+                if let FlatStreamEvent::Stop { ref reason, .. } = event {
+                    if *reason == FlatStopReason::Refusal {
+                        *saw_refusal = true;
+                    }
+                    if let Some(sr) = flat_stop_reason_to_log(reason) {
+                        *observed_stop_reason = Some(sr);
+                    }
+                }
+                if let Some(collector) = collector.as_mut() {
+                    collector.push(event.clone());
+                }
+                let _ = encoder.encode(event, &mut remaining_bytes);
+            }
+            if !remaining_bytes.is_empty() {
+                let frozen = remaining_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_deref_mut() {
+                    tap.push_bytes(&frozen);
+                }
+                tx.send(frozen).await?;
+            }
         }
     }
 
@@ -3145,6 +3372,156 @@ fn normalize_cc_slot_preset(raw: Option<&str>) -> Option<&'static str> {
         Some("custom") => Some("custom"),
         _ => None,
     }
+}
+
+/// Resolve whether response masking + injected-token billing deduction is enabled.
+///
+/// Precedence:
+/// 1. Official Claude Code / passthrough exemption (`false`, preserves 1h KV cache)
+/// 2. Member override (`scheduler_pool_members.prompt_mask_override`) > pool (`scheduler_pools.prompt_mask_mode`)
+///    resolved onto `prompt_policy.prompt_mask_mode`
+/// 3. VM slot override (`vms.prompt_mask_override`)
+/// 4. Global `/system` `routing.compatibility.usage_passthrough_presets[preset]` (with `"official_303"` fallback for `"official_full"`)
+fn resolve_effective_prompt_mask_enabled(
+    is_official_cc: bool,
+    is_official_aux: bool,
+    effective_official_passthrough: bool,
+    prompt_policy: &ResolvedPromptPolicy,
+    vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+    resolved_persona_preset: Option<&str>,
+    routing_raw: &Value,
+) -> bool {
+    if is_official_cc || is_official_aux || effective_official_passthrough {
+        return false;
+    }
+    match prompt_policy.prompt_mask_mode {
+        PromptMaskMode::On => return true,
+        PromptMaskMode::Off => return false,
+        PromptMaskMode::Inherit => {}
+    }
+    if let Some(vm_override) = vm_rec
+        .and_then(|v| v.prompt_mask_override.as_deref())
+        .map(str::trim)
+    {
+        if vm_override.eq_ignore_ascii_case("on") {
+            return true;
+        }
+        if vm_override.eq_ignore_ascii_case("off") {
+            return false;
+        }
+    }
+    let preset_key = normalize_cc_slot_preset(resolved_persona_preset)
+        .or_else(|| {
+            resolved_persona_preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("official_full");
+    let Some(presets) = routing_raw
+        .get("compatibility")
+        .and_then(|c| c.get("usage_passthrough_presets"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    presets
+        .get(preset_key)
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            (preset_key == "official_full")
+                .then(|| presets.get("official_303").and_then(Value::as_bool))
+                .flatten()
+        })
+        .unwrap_or(false)
+}
+
+/// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
+fn apply_persona_hide_to_flat_usage(usage: &mut FlatUsage, cfg: &PersonaHideConfig) -> bool {
+    if !cfg.is_active() {
+        return false;
+    }
+    let mut changed = false;
+    if cfg.wipe_cache {
+        for v in [
+            &mut usage.cache_read_input_tokens,
+            &mut usage.cache_creation_input_tokens,
+            &mut usage.cache_creation_5m_tokens,
+            &mut usage.cache_creation_1h_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if *v > 0 {
+                *v = 0;
+                changed = true;
+            }
+        }
+    }
+    let has_upstream_cache = usage.cache_read_input_tokens.unwrap_or(0) > 0
+        || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
+    let mut total_input_hide = cfg.input_hide;
+    if cfg.cache_hide > 0 && !cfg.wipe_cache {
+        if has_upstream_cache {
+            let mut rem = cfg.cache_hide;
+            if let Some(ref mut r) = usage.cache_read_input_tokens {
+                if rem > 0 && *r > 0 {
+                    let take = (*r).min(rem);
+                    *r -= take;
+                    rem -= take;
+                    changed = true;
+                }
+            }
+            if rem > 0 {
+                if let Some(ref mut c) = usage.cache_creation_input_tokens {
+                    if *c > 0 {
+                        let take = (*c).min(rem);
+                        *c -= take;
+                        let mut split_rem = take;
+                        let first_1h = cfg.cache_ttl != "5m";
+                        let order: [&mut Option<u64>; 2] = if first_1h {
+                            [
+                                &mut usage.cache_creation_1h_tokens,
+                                &mut usage.cache_creation_5m_tokens,
+                            ]
+                        } else {
+                            [
+                                &mut usage.cache_creation_5m_tokens,
+                                &mut usage.cache_creation_1h_tokens,
+                            ]
+                        };
+                        for sub in order {
+                            if split_rem == 0 {
+                                break;
+                            }
+                            if let Some(s) = sub {
+                                let t = (*s).min(split_rem);
+                                *s -= t;
+                                split_rem -= t;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            total_input_hide = total_input_hide.saturating_add(cfg.cache_hide);
+        }
+    }
+    if total_input_hide > 0 {
+        if let Some(ref mut inp) = usage.input_tokens {
+            let floor = if cfg.min_input_tokens > 0 {
+                (*inp).min(cfg.min_input_tokens)
+            } else {
+                0
+            };
+            let take = inp.saturating_sub(floor).min(total_input_hide);
+            if take > 0 {
+                *inp -= take;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Resolve `(persona_preset, official_passthrough, fixed_official)` for `SlotContext`.
@@ -6187,6 +6564,7 @@ impl FailoverRunner {
                         acquired.reset_generation,
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
+                        &acquired.prompt_policy,
                     )
                     .await;
 
@@ -6466,6 +6844,8 @@ impl FailoverRunner {
                 let attempt_reasoning_effort = attempt_meta.actual_reasoning_effort;
                 let attempt_has_tools = attempt_meta.has_tools;
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
+                let attempt_persona_hide = attempt_meta.persona_hide;
+                let attempt_persona_mask = attempt_meta.persona_mask;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -7047,14 +7427,26 @@ impl FailoverRunner {
                         let _ = guard.commit();
                         let _ = guard.release_ok(None, None, quota_hdrs);
                     }
-                    if serde_json::from_slice::<Value>(&body_bytes)
-                        .ok()
-                        .and_then(|v| v.get("input_tokens").and_then(Value::as_u64))
-                        .is_some()
-                    {
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::OK, body_bytes),
-                        ));
+                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(&body_bytes) {
+                        if parsed.get("input_tokens").and_then(Value::as_u64).is_some() {
+                            if let Some(ref hide_cfg) = attempt_persona_hide {
+                                if hide_cfg.is_active()
+                                    && hide_persona_usage_in_place(&mut parsed, hide_cfg)
+                                {
+                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
+                                        return Ok(UnifiedExecutionOutcome::Immediate(
+                                            RenderedClientResponse::json(
+                                                StatusCode::OK,
+                                                Bytes::from(modified_bytes),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            return Ok(UnifiedExecutionOutcome::Immediate(
+                                RenderedClientResponse::json(StatusCode::OK, body_bytes),
+                            ));
+                        }
                     }
                     let est = estimate_flat_request_input_tokens(&shared_flat);
                     return Ok(UnifiedExecutionOutcome::Immediate(
@@ -7078,6 +7470,26 @@ impl FailoverRunner {
                         lower == "priority" || lower == "fast"
                     });
 
+                // Client-facing `stop_sequences` & smaller `max_tokens` guard for CC native channels
+                // whose outbound payload intentionally strips `stop_sequences` and normalizes
+                // `max_tokens` to the official 2.1.337 CLI baseline.
+                let mut client_output_limiter = if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    ClientOutputLimiter::new(
+                        &draft.params().stop_sequences,
+                        draft.params().max_tokens,
+                        attempt_meta.outbound_max_tokens,
+                        !matches!(
+                            draft.params().thinking,
+                            ThinkingMode::Unspecified | ThinkingMode::Disabled
+                        ),
+                    )
+                } else {
+                    None
+                };
+
                 // Step 5: Symmetric Response Anti-Rectification (`holdWriter` + Shared Event Chain).
                 if !facts.stream {
                     // --- Non-Streaming Client (`stream = false`) ---
@@ -7093,6 +7505,7 @@ impl FailoverRunner {
                                 | TargetChannel::CcNativeShm
                                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                         )
+                        && client_output_limiter.is_none()
                         && !draft.id_map.has_redactions()
                         && !draft.id_map.has_tool_param_rewrites()
                         && !draft.id_map.has_text_path_rewrites();
@@ -7156,7 +7569,7 @@ impl FailoverRunner {
                         };
 
                         match native_res {
-                            Ok(native) => {
+                            Ok(mut native) => {
                                 if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                     self.sanitizer_prefix_cache()
                                         .lock()
@@ -7222,6 +7635,42 @@ impl FailoverRunner {
                                     .as_deref()
                                     .map(str::to_owned)
                                     .or(req_service_tier);
+                                if attempt_persona_mask.is_some()
+                                    || attempt_persona_hide
+                                        .as_ref()
+                                        .is_some_and(PersonaHideConfig::is_active)
+                                {
+                                    if let Ok(mut msg_val) =
+                                        serde_json::from_slice::<Value>(&native.body_bytes)
+                                    {
+                                        let mut modified = false;
+                                        if let Some(ref mask_cfg) = attempt_persona_mask {
+                                            modified |= mask_persona_response_message_in_place(
+                                                &mut msg_val,
+                                                mask_cfg,
+                                            );
+                                        }
+                                        if let Some(ref hide_cfg) = attempt_persona_hide {
+                                            if hide_cfg.is_active() {
+                                                if let Some(u) = msg_val.get_mut("usage") {
+                                                    modified |=
+                                                        hide_persona_usage_in_place(u, hide_cfg);
+                                                }
+                                            }
+                                        }
+                                        if modified {
+                                            if let Ok(bytes) = serde_json::to_vec(&msg_val) {
+                                                native.body_bytes = Bytes::from(bytes);
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref hide_cfg) = attempt_persona_hide {
+                                        apply_persona_hide_to_flat_usage(
+                                            &mut native.usage,
+                                            hide_cfg,
+                                        );
+                                    }
+                                }
                                 let total_ms = started_at.elapsed().as_millis() as i64;
                                 let rendered =
                                     RenderedClientResponse::json(StatusCode::OK, native.body_bytes);
@@ -7331,11 +7780,12 @@ impl FailoverRunner {
                         &slot_ctx.account_id,
                         &upstream_model,
                         &draft.id_map,
+                        &mut client_output_limiter,
                     )
                     .await;
 
                     match collected_res {
-                        Ok((collected, up_service_tier, extra_billing)) => {
+                        Ok((mut collected, up_service_tier, extra_billing)) => {
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
                                     .lock()
@@ -7405,6 +7855,30 @@ impl FailoverRunner {
                                 .map(str::to_owned)
                                 .or(req_service_tier);
                             let total_ms = started_at.elapsed().as_millis() as i64;
+                            if let Some(ref mask_cfg) = attempt_persona_mask {
+                                for block in &mut collected.blocks {
+                                    match block {
+                                        FlatBlock::Text { text, .. } => {
+                                            let (masked, changed) =
+                                                mask_persona_response_text(text, mask_cfg);
+                                            if changed {
+                                                *text = masked;
+                                            }
+                                        }
+                                        FlatBlock::Thinking { text: Some(t), .. } => {
+                                            let (masked, changed) =
+                                                mask_persona_response_text(t, mask_cfg);
+                                            if changed {
+                                                *t = masked;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(ref hide_cfg) = attempt_persona_hide {
+                                apply_persona_hide_to_flat_usage(&mut collected.usage, hide_cfg);
+                            }
                             let mut rendered = render_nonstream_for_endpoint(
                                 &ctx.endpoint_kind,
                                 &collected,
@@ -7661,6 +8135,14 @@ impl FailoverRunner {
                     rust_sse_caps.insert(CompactString::const_new("tool_id_restore"));
                     rust_sse_caps.insert(CompactString::const_new("tool_name_restore"));
                     rust_sse_caps.insert(CompactString::const_new("slot_rewrite"));
+                    rust_sse_caps.insert(CompactString::const_new("persona_mask"));
+                    rust_sse_caps.insert(CompactString::const_new("persona_token_hide"));
+                    let persona_mask_active = attempt_persona_mask.is_some();
+                    let persona_hide_tokens = attempt_persona_hide
+                        .as_ref()
+                        .filter(|h| h.is_active())
+                        .map(|h| h.input_hide.saturating_add(h.cache_hide).max(1))
+                        .unwrap_or(0);
                     let raw_sse_eligible = inbound_proto == WireProtocol::Anthropic
                         && upstream_is_sse
                         && matches!(
@@ -7669,6 +8151,7 @@ impl FailoverRunner {
                                 | TargetChannel::CcNativeShm
                                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
                         )
+                        && client_output_limiter.is_none()
                         && !draft.id_map.has_tool_param_rewrites()
                         && !draft.id_map.has_text_path_rewrites()
                         && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
@@ -7681,8 +8164,8 @@ impl FailoverRunner {
                             tool_id_restore_active: slot_ctx.tool_id_seed.is_some()
                                 || !draft.id_map.is_empty(),
                             tool_name_restore_active: !draft.id_map.is_empty(),
-                            persona_mask_active: false,
-                            persona_hide_tokens: 0,
+                            persona_mask_active,
+                            persona_hide_tokens,
                             error_remapper_active: !effective_strict_passthrough,
                             strict_passthrough: effective_strict_passthrough,
                             panel_diagnostics,
@@ -7723,6 +8206,8 @@ impl FailoverRunner {
                             panel_diagnostics,
                             tool_id_seed: effective_tool_id_seed,
                             origin_account_id: Some(slot_ctx.account_id.clone()),
+                            persona_hide: attempt_persona_hide.clone(),
+                            persona_mask: attempt_persona_mask.clone(),
                             max_response_capture_bytes: if log_cfg.is_debug() {
                                 log_cfg.max_debug_body_chars
                             } else {
@@ -7915,6 +8400,7 @@ impl FailoverRunner {
                         let selected_node_key = node.node_key.clone();
                         let resp_headers_for_debug = resp_headers.clone();
                         let mut raw_outbound_capture = attempt_outbound_capture;
+                        let raw_persona_hide = attempt_persona_hide;
                         let risk_principal = RiskPrincipal {
                             api_key_id: Some(ctx.api_key.id.clone()),
                             owner_id: ctx.api_key.owner_id.clone(),
@@ -8113,6 +8599,9 @@ impl FailoverRunner {
                                     .as_deref()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("refusal"));
                                 stream_err_class = out.error_class;
+                            }
+                            if let Some(ref hide_cfg) = raw_persona_hide {
+                                apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
                             }
 
                             if saw_refusal {
@@ -8478,6 +8967,8 @@ impl FailoverRunner {
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;
+                    let generic_persona_mask = attempt_persona_mask;
+                    let generic_persona_hide = attempt_persona_hide;
                     let risk_principal = RiskPrincipal {
                         api_key_id: Some(ctx.api_key.id.clone()),
                         owner_id: ctx.api_key.owner_id.clone(),
@@ -8492,6 +8983,7 @@ impl FailoverRunner {
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
                     let hb_engine = Arc::clone(self.engine());
                     tokio::spawn(async move {
+                        let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
@@ -8501,6 +8993,8 @@ impl FailoverRunner {
                             )
                         });
                         let mut restorer = SseRedactionRestorer::new();
+                        let mut mask_state =
+                            GenericStreamMaskState::new(generic_persona_mask, generic_persona_hide);
                         let mut usage = FlatUsage::default();
                         let mut extra_billing = ExtraBillingUsage::default();
                         let mut collector = record_prev.then(FlatResultCollector::new);
@@ -8527,13 +9021,22 @@ impl FailoverRunner {
                         let first_bytes = encode_stream_events(
                             initial_events,
                             &mut restorer,
+                            &mut client_output_limiter,
                             encoder.as_mut(),
                             &mut usage,
                             &mut collector,
                             &mut saw_error_event,
                             &mut saw_refusal,
+                            &mut observed_stop_reason,
                             &id_map,
+                            &mut mask_state,
                         );
+                        let mut limiter_triggered = client_output_limiter
+                            .as_ref()
+                            .is_some_and(ClientOutputLimiter::is_triggered);
+                        if limiter_triggered {
+                            up_stream.take();
+                        }
                         if !first_bytes.is_empty() {
                             let frozen = first_bytes.freeze();
                             if let Some(tap) = debug_resp_tap.as_mut() {
@@ -8557,7 +9060,7 @@ impl FailoverRunner {
                             }
                         }
 
-                        if !stream_already_eof {
+                        if !stream_already_eof && !limiter_triggered {
                             let mut keepalive_interval =
                                 (conv_keepalive_interval_ms > 0).then(|| {
                                     let mut iv = tokio::time::interval(Duration::from_millis(
@@ -8582,7 +9085,7 @@ impl FailoverRunner {
                                 tokio::select! {
                                     biased;
                                     _ = tx.closed() => {
-                                        drop(up_stream);
+                                        up_stream.take();
                                         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
                                             clear_gemini_continuation_ids(
                                                 &gemini_cont_store,
@@ -8618,13 +9121,18 @@ impl FailoverRunner {
                                                 tap.push_bytes(&frozen);
                                             }
                                             if tx.send(frozen).await.is_err() {
-                                                drop(up_stream);
+                                                up_stream.take();
                                                 let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                                                 return;
                                             }
                                         }
                                     }
-                                    chunk_opt = up_stream.next_chunk() => {
+                                    chunk_opt = async {
+                                        match up_stream.as_mut() {
+                                            Some(s) => s.next_chunk().await,
+                                            None => None,
+                                        }
+                                    } => {
                                         match chunk_opt {
                                             Some(Ok(chunk)) => {
                                                 if let Some(iv) = keepalive_interval.as_mut() {
@@ -8669,13 +9177,22 @@ impl FailoverRunner {
                                                 let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
+                                                    &mut client_output_limiter,
                                                     encoder.as_mut(),
                                                     &mut usage,
                                                     &mut collector,
                                                     &mut saw_error_event,
                                                     &mut saw_refusal,
+                                                    &mut observed_stop_reason,
                                                     &id_map,
+                                                    &mut mask_state,
                                                 );
+                                                limiter_triggered = client_output_limiter
+                                                    .as_ref()
+                                                    .is_some_and(ClientOutputLimiter::is_triggered);
+                                                if limiter_triggered {
+                                                    up_stream.take();
+                                                }
                                                 if !out_bytes.is_empty() {
                                                     let frozen = out_bytes.freeze();
                                                     if let Some(tap) = debug_resp_tap.as_mut() {
@@ -8686,7 +9203,7 @@ impl FailoverRunner {
                                                         return;
                                                     }
                                                 }
-                                                if truncated {
+                                                if truncated || limiter_triggered {
                                                     break;
                                                 }
                                             }
@@ -8703,7 +9220,31 @@ impl FailoverRunner {
                             }
                         }
 
-                        if !truncated {
+                        if limiter_triggered {
+                            if flush_stream_tail(
+                                &tx,
+                                Vec::new(),
+                                &mut restorer,
+                                &mut client_output_limiter,
+                                encoder.as_mut(),
+                                &mut usage,
+                                &mut collector,
+                                &mut saw_error_event,
+                                &mut saw_refusal,
+                                &mut observed_stop_reason,
+                                &id_map,
+                                false,
+                                debug_resp_tap.as_mut(),
+                                &mut mask_state,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ =
+                                    lease_guard.release_aborted(Some("client_disconnected".into()));
+                                return;
+                            }
+                        } else if !truncated {
                             let mut tail_evs = Vec::new();
                             if upstream_is_sse {
                                 for (ev_name, data) in framer.finish_eof() {
@@ -8742,14 +9283,17 @@ impl FailoverRunner {
                                 &tx,
                                 tail_evs,
                                 &mut restorer,
+                                &mut client_output_limiter,
                                 encoder.as_mut(),
                                 &mut usage,
                                 &mut collector,
                                 &mut saw_error_event,
                                 &mut saw_refusal,
+                                &mut observed_stop_reason,
                                 &id_map,
                                 truncated,
                                 debug_resp_tap.as_mut(),
+                                &mut mask_state,
                             )
                             .await
                             .is_err()
@@ -8759,6 +9303,12 @@ impl FailoverRunner {
                                 return;
                             }
                         }
+
+                        let mut billed_usage = mask_state.into_billed_usage();
+                        if limiter_triggered && usage.output_tokens.is_some() {
+                            billed_usage.output_tokens = usage.output_tokens;
+                        }
+                        usage = billed_usage;
 
                         if let Some(col) = collector {
                             if let Ok(collected) = col.finish() {
@@ -9000,6 +9550,7 @@ impl FailoverRunner {
             0,
             false,
             None,
+            &ResolvedPromptPolicy::default(),
         )
         .await
     }
@@ -9109,6 +9660,7 @@ impl FailoverRunner {
         reset_generation: u64,
         capture_outbound: bool,
         resolved_cache_ttl: Option<ProtoCacheTtl>,
+        prompt_policy: &ResolvedPromptPolicy,
     ) -> Result<
         (
             StatusCode,
@@ -9186,13 +9738,20 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
+                let resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
+                    && prompt_policy.mode == SystemPromptMode::Official
+                {
+                    CcPromptSectionsConfig::default_for_preset(effective_preset_for_sections)
+                } else {
+                    CcPromptSectionsConfig::from_routing_compat(
+                        routing_raw,
+                        effective_preset_for_sections,
+                    )
+                };
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
                     eager_tool_streaming: explicit_eager,
-                    prompt_sections: Some(CcPromptSectionsConfig::from_routing_compat(
-                        routing_raw,
-                        effective_preset_for_sections,
-                    )),
+                    prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
                     session_id_seed: vm_rec
@@ -9251,6 +9810,39 @@ impl FailoverRunner {
                         .tools
                         .as_ref()
                         .is_some_and(|t| !t.is_empty());
+                let is_official_cc = draft.facts().client_origin.is_verified_official_cc();
+                let is_official_aux = matches!(
+                    draft.facts().client_origin,
+                    ClientOrigin::OfficialClaudeCode {
+                        tier: OfficialCcOriginTier::OfficialAuxiliary,
+                        ..
+                    }
+                );
+                let mask_enabled = resolve_effective_prompt_mask_enabled(
+                    is_official_cc,
+                    is_official_aux,
+                    slot_ctx.official_passthrough,
+                    prompt_policy,
+                    vm_rec,
+                    slot_ctx.persona_preset.as_deref(),
+                    routing_raw,
+                );
+                let (attempt_persona_hide, attempt_persona_mask) = if mask_enabled {
+                    let audit = build_cc_persona_mask_audit(
+                        inbound_val.as_ref(),
+                        draft,
+                        slot_ctx,
+                        &outbound.payload,
+                        outbound.transport_envelope.as_ref(),
+                        &build_opts,
+                    );
+                    (
+                        Some(audit.persona_hide).filter(PersonaHideConfig::is_active),
+                        audit.persona_mask,
+                    )
+                } else {
+                    (None, None)
+                };
 
                 if let Some(mock_url) = http_mock {
                     let body_bytes =
@@ -9270,6 +9862,9 @@ impl FailoverRunner {
                         has_tools,
                         outbound_capture,
                         effective_cache_ttl: Some(sent_cache_ttl),
+                        outbound_max_tokens: Some(outbound.payload.max_tokens),
+                        persona_hide: attempt_persona_hide.clone(),
+                        persona_mask: attempt_persona_mask.clone(),
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -9357,6 +9952,9 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: Some(sent_cache_ttl),
+                    outbound_max_tokens: Some(outbound.payload.max_tokens),
+                    persona_hide: attempt_persona_hide,
+                    persona_mask: attempt_persona_mask,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -9559,6 +10157,9 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
                 };
 
                 let default_vm;
@@ -9586,7 +10187,9 @@ impl FailoverRunner {
                 ))
             }
             TargetChannel::GeminiCrag => {
+                let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let outbound = GeminiNativeBuilder::default()
+                    .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -9668,6 +10271,9 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
                 };
                 Ok((
                     resp.status,
@@ -9730,6 +10336,9 @@ impl FailoverRunner {
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
                 };
                 Ok((
                     resp.status,
@@ -9831,6 +10440,9 @@ impl FailoverRunner {
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: Some(sent_cache_ttl),
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -9905,6 +10517,9 @@ impl FailoverRunner {
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -9985,6 +10600,9 @@ impl FailoverRunner {
                             has_tools: !draft.tools().is_empty(),
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -10049,6 +10667,9 @@ impl FailoverRunner {
                             has_tools,
                             outbound_capture,
                             effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -10696,6 +11317,7 @@ async fn collect_full_response_from_upstream(
     origin_account_id: &CompactString,
     upstream_model: &str,
     id_map: &AttemptIdMap,
+    limiter: &mut Option<ClientOutputLimiter>,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -10706,7 +11328,52 @@ async fn collect_full_response_from_upstream(
 > {
     let mut extra_billing = ExtraBillingUsage::default();
     let mut json_usage_iterations: Option<Vec<Value>> = None;
-    let (raw_events, json_service_tier) = if !upstream_is_sse && !decoder.is_gemini() {
+    let mut restorer = SseRedactionRestorer::new();
+    let mut collector = FlatResultCollector::new();
+    let mut explicit_stream_err: Option<CanonicalStreamError> = None;
+
+    let push_batch = |events: Vec<FlatStreamEvent>,
+                      restorer: &mut SseRedactionRestorer,
+                      limiter: &mut Option<ClientOutputLimiter>,
+                      collector: &mut FlatResultCollector,
+                      explicit_stream_err: &mut Option<CanonicalStreamError>| {
+        for mut ev in events {
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
+            }
+            let mut pre_flushed = Vec::new();
+            restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
+            if let Some(lim) = limiter.as_mut() {
+                let mut filtered = Vec::new();
+                for pf in pre_flushed {
+                    lim.push_event(pf, &mut filtered);
+                }
+                lim.push_event(ev, &mut filtered);
+                for fev in filtered {
+                    if let FlatStreamEvent::Error(ref ce) = fev {
+                        *explicit_stream_err = Some(ce.clone());
+                    }
+                    collector.push(fev);
+                }
+                if lim.is_triggered() {
+                    break;
+                }
+            } else {
+                for pf in pre_flushed {
+                    collector.push(pf);
+                }
+                if let FlatStreamEvent::Error(ref ce) = ev {
+                    *explicit_stream_err = Some(ce.clone());
+                }
+                collector.push(ev);
+            }
+        }
+    };
+
+    let json_service_tier = if !upstream_is_sse && !decoder.is_gemini() {
         let bytes = up_stream
             .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
             .await
@@ -10729,7 +11396,7 @@ async fn collect_full_response_from_upstream(
                 }
             }
         }
-        decode_nonstreaming_upstream_json(
+        let (evs, st) = decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
             upstream_model,
@@ -10741,11 +11408,18 @@ async fn collect_full_response_from_upstream(
             status: 502,
             retryable: true,
             is_context_length_exceeded: false,
-        })?
+        })?;
+        push_batch(
+            evs,
+            &mut restorer,
+            limiter,
+            &mut collector,
+            &mut explicit_stream_err,
+        );
+        st
     } else {
         let mut framer = SseEventFramer::default();
         let mut utf8_rem = Vec::new();
-        let mut evs = Vec::new();
         while let Some(chunk_res) = up_stream.next_chunk().await {
             let chunk = chunk_res.map_err(|e| CanonicalStreamError {
                 code: CompactString::const_new("upstream_truncated"),
@@ -10754,6 +11428,7 @@ async fn collect_full_response_from_upstream(
                 retryable: false,
                 is_context_length_exceeded: false,
             })?;
+            let mut evs = Vec::new();
             if upstream_is_sse {
                 for (ev_name, data) in framer.push_bytes(&chunk) {
                     extra_billing.maybe_merge_raw_str(&data);
@@ -10786,52 +11461,82 @@ async fn collect_full_response_from_upstream(
                         })?;
                 }
             }
-        }
-        if upstream_is_sse {
-            for (ev_name, data) in framer.finish_eof() {
-                extra_billing.maybe_merge_raw_str(&data);
-                decoder
-                    .decode_chunk(ev_name.as_deref(), &data, &mut evs)
-                    .map_err(|e| CanonicalStreamError {
-                        code: CompactString::const_new("upstream_decode_error"),
-                        message: e.to_string(),
-                        status: 502,
-                        retryable: false,
-                        is_context_length_exceeded: false,
-                    })?;
+            push_batch(
+                evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
             }
         }
-        decoder.finish(&mut evs).map_err(|e| CanonicalStreamError {
-            code: CompactString::const_new("upstream_truncated"),
-            message: e.to_string(),
-            status: 502,
-            retryable: false,
-            is_context_length_exceeded: false,
-        })?;
-        (evs, decoder.upstream_service_tier())
+        if !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            let mut tail_evs = Vec::new();
+            if upstream_is_sse {
+                for (ev_name, data) in framer.finish_eof() {
+                    extra_billing.maybe_merge_raw_str(&data);
+                    decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        })?;
+                }
+            }
+            decoder
+                .finish(&mut tail_evs)
+                .map_err(|e| CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                })?;
+            push_batch(
+                tail_evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+        }
+        decoder.upstream_service_tier()
     };
 
-    let mut restorer = SseRedactionRestorer::new();
-    let mut collector = FlatResultCollector::new();
     collector.set_usage_iterations(
         json_usage_iterations.or_else(|| decoder.usage_iterations().map(|s| s.to_vec())),
     );
-    let mut explicit_stream_err: Option<CanonicalStreamError> = None;
-    for mut ev in raw_events {
-        let mut pre_flushed = Vec::new();
-        restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
-        for pf in pre_flushed {
-            collector.push(pf);
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut eof_flushed = Vec::new();
+        restorer.flush_remaining(id_map, &mut eof_flushed);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for pf in eof_flushed {
+                lim.push_event(pf, &mut filtered);
+            }
+            lim.flush_eof(&mut filtered);
+            for fev in filtered {
+                collector.push(fev);
+            }
+        } else {
+            for pf in eof_flushed {
+                collector.push(pf);
+            }
         }
-        if let FlatStreamEvent::Error(ref ce) = ev {
-            explicit_stream_err = Some(ce.clone());
-        }
-        collector.push(ev);
-    }
-    let mut eof_flushed = Vec::new();
-    restorer.flush_remaining(id_map, &mut eof_flushed);
-    for pf in eof_flushed {
-        collector.push(pf);
     }
 
     let collected = collector.finish().map_err(|ir_err| {
@@ -11008,6 +11713,9 @@ struct DispatchedAttemptMeta {
     has_tools: bool,
     outbound_capture: Option<DebugOutboundCapture>,
     effective_cache_ttl: Option<ProtoCacheTtl>,
+    outbound_max_tokens: Option<u32>,
+    persona_hide: Option<PersonaHideConfig>,
+    persona_mask: Option<PersonaResponseMaskConfig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -11374,18 +12082,24 @@ mod tests {
             events: Vec<FlatStreamEvent>,
             truncated: bool,
         ) -> Result<(), mpsc::error::SendError<Bytes>> {
+            let mut no_limiter = None;
+            let mut observed_stop_reason = None;
+            let mut noop_mask = GenericStreamMaskState::default();
             flush_stream_tail(
                 tx,
                 events,
                 &mut self.restorer,
+                &mut no_limiter,
                 &mut self.encoder,
                 &mut self.usage,
                 &mut self.collector,
                 &mut self.saw_error_event,
                 &mut self.saw_refusal,
+                &mut observed_stop_reason,
                 &self.id_map,
                 truncated,
                 None,
+                &mut noop_mask,
             )
             .await
         }
@@ -11558,6 +12272,7 @@ mod tests {
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::Inherit,
         };
 
         // 1. Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock (`official_passthrough=false`,
@@ -11608,6 +12323,7 @@ mod tests {
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::Inherit,
         };
         let (p_pt, pt_flag, fixed_pt) = resolve_slot_prompt_flags(
             TargetChannel::CcNativeCrag,
@@ -11655,6 +12371,7 @@ mod tests {
                 preset: None,
                 text: None,
                 client_system_policy: None,
+                prompt_mask_mode: PromptMaskMode::Inherit,
             };
             let (p_g, pt_g, fixed_g) = resolve_slot_prompt_flags(
                 TargetChannel::CcNativeCrag,
@@ -11757,6 +12474,7 @@ mod tests {
                 preset: None,
                 text: None,
                 client_system_policy: None,
+                prompt_mask_mode: PromptMaskMode::Inherit,
             },
         );
         assert_eq!(pg_zero.as_deref(), Some("zero"));
@@ -11951,6 +12669,7 @@ mod tests {
                 preset: None,
                 text: None,
                 client_system_policy: None,
+                prompt_mask_mode: PromptMaskMode::Inherit,
                 source: PromptPolicySource::Pool,
             },
         );
@@ -12850,6 +13569,7 @@ mod tests {
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::Inherit,
             source: PromptPolicySource::ProviderExempt,
         };
         let slot_ctx = SlotContext {
@@ -13002,6 +13722,7 @@ mod tests {
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::Inherit,
             source: PromptPolicySource::ProviderExempt,
         };
         let slot_ctx = SlotContext {
@@ -13981,6 +14702,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -14257,6 +14979,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: (i + 1) as i32,
                         })
                         .collect(),
@@ -14998,6 +15721,7 @@ mod tests {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: order,
         };
 
@@ -15447,6 +16171,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -15830,6 +16555,7 @@ mod tests {
                 preset: None,
                 text: Some("POOL_OPERATOR_OVERRIDE_RULE".to_owned()),
                 client_system_policy: Some(merge_policy),
+                prompt_mask_mode: PromptMaskMode::Inherit,
                 source: PromptPolicySource::Pool,
             };
 
@@ -16095,6 +16821,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         }],
                         ..Default::default()
@@ -16110,6 +16837,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         }],
                         ..Default::default()
@@ -16431,5 +17159,770 @@ mod tests {
 
         uds_handle.abort();
         mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cc_native_stop_sequences_and_max_tokens_enforced_downstream_while_preserving_cli_outbound()
+     {
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct LimiterStubLicense;
+        impl gateway_risk::CragLicenseVerifier for LimiterStubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let captured_outbound: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_outbound);
+
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_lim_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Alpha beta gamma ST\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OP_HERE delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":40}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                cap.lock().unwrap().push(v);
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(Bytes::from_static(sse_body.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct LimiterFleet {
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for LimiterFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-internal-tok"))
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-lim"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-lim-1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-lim-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-lim-1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-lim-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(LimiterFleet {
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-lim-1"),
+                node_key: CompactString::const_new("claude_vm:vm-lim-1"),
+                account_id: Some(CompactString::const_new(
+                    "11111111-1111-4111-8111-222222222222",
+                )),
+                dataplane: CompactString::const_new("http_mock"),
+                persona_preset: Some("official_full".to_owned()),
+                proxy_url: Some(mock_url),
+                ..Default::default()
+            }],
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(LimiterStubLicense),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet,
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            crag_client,
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-lim"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. Streaming `stop_sequences`: outbound has NO `stop_sequences`, downstream SSE stops cleanly
+        let out_stop_sse = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-stop-sse"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": true,
+                        "max_tokens": 128000,
+                        "stop_sequences": ["STOP_HERE"],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream_resp) = out_stop_sse else {
+            panic!("expected streaming response");
+        };
+        let mut sse_text = String::new();
+        while let Some(chunk) = stream_resp.body_rx.recv().await {
+            sse_text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let concat_sse_deltas = |raw: &str| -> String {
+            raw.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|json_str| serde_json::from_str::<Value>(json_str).ok())
+                .filter(|v| v["type"] == "content_block_delta")
+                .filter_map(|v| v["delta"]["text"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            concat_sse_deltas(&sse_text),
+            "Alpha beta gamma ",
+            "unexpected concatenated SSE text: {sse_text}"
+        );
+        assert!(
+            !sse_text.contains("delta epsilon"),
+            "trailing text leaked past stop_sequence: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"stop_reason\":\"stop_sequence\""),
+            "missing stop_sequence reason: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"stop_sequence\":\"STOP_HERE\""),
+            "missing matched stop_sequence: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("event: message_stop"),
+            "missing message_stop: {sse_text}"
+        );
+
+        // 2. Streaming `max_tokens: 6`: outbound STILL sends 128000, downstream truncates with `max_tokens`
+        let out_max_sse = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-max-sse"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": true,
+                        "max_tokens": 6,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut max_stream) = out_max_sse else {
+            panic!("expected streaming response");
+        };
+        let mut max_sse_text = String::new();
+        while let Some(chunk) = max_stream.body_rx.recv().await {
+            max_sse_text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert!(
+            max_sse_text.contains("\"stop_reason\":\"max_tokens\""),
+            "missing max_tokens stop_reason: {max_sse_text}"
+        );
+        assert!(
+            !max_sse_text.contains("sigma tau"),
+            "output not truncated at max_tokens: {max_sse_text}"
+        );
+        assert!(
+            max_sse_text.contains("event: message_stop"),
+            "missing message_stop: {max_sse_text}"
+        );
+
+        // 3. Non-streaming `stop_sequences` & `max_tokens`
+        let out_stop_json = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-stop-json"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": false,
+                        "max_tokens": 128000,
+                        "stop_sequences": ["STOP_HERE"],
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_stop) = out_stop_json else {
+            panic!("expected immediate response");
+        };
+        let stop_body: Value = serde_json::from_slice(&resp_stop.body).unwrap();
+        assert_eq!(stop_body["stop_reason"], "stop_sequence");
+        assert_eq!(stop_body["stop_sequence"], "STOP_HERE");
+        assert_eq!(stop_body["content"][0]["text"], "Alpha beta gamma ");
+
+        let out_max_json = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-max-json"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-opus-5-5",
+                        "stream": false,
+                        "max_tokens": 6,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }))
+                    .unwrap(),
+                ),
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_max) = out_max_json else {
+            panic!("expected immediate response");
+        };
+        let max_body: Value = serde_json::from_slice(&resp_max.body).unwrap();
+        assert_eq!(max_body["stop_reason"], "max_tokens");
+        assert!(max_body["stop_sequence"].is_null());
+        assert!(
+            !max_body["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sigma tau")
+        );
+
+        // Verify ALL 4 outbound requests preserved official 2.1.337 CLI structure!
+        let outs = captured_outbound.lock().unwrap();
+        assert_eq!(outs.len(), 4);
+        for body in outs.iter() {
+            assert!(
+                body.get("stop_sequences").is_none(),
+                "outbound must never leak stop_sequences"
+            );
+            assert_eq!(
+                body["max_tokens"], 128_000,
+                "outbound must preserve 128000 CLI baseline"
+            );
+        }
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() {
+        let mut policy = ResolvedPromptPolicy {
+            mode: SystemPromptMode::Official,
+            preset: Some("official_full".into()),
+            text: None,
+            client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::On,
+            source: PromptPolicySource::Pool,
+        };
+        let routing_true = json!({
+            "compatibility": {
+                "usage_passthrough_presets": {
+                    "official_303": true,
+                    "official": false
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("kin-unified-vmrec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        std::fs::write(
+            dir.join("vms").join("vm-on.json"),
+            r#"{"id":"vm-on","status":"active","schedulable":true,"prompt_mask_override":"on"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vms").join("vm-off.json"),
+            r#"{"id":"vm-off","status":"active","schedulable":true,"prompt_mask_override":"off"}"#,
+        )
+        .unwrap();
+        let view = gateway_store::RuntimeViewStore::new(
+            gateway_store::RuntimeViewConfig {
+                project_root: dir.clone(),
+                routing_file: dir.join("routing.json"),
+                mtime_fallback_interval: Duration::from_secs(60),
+                enable_watcher: false,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let vm_on = view.get_vm("vm-on").unwrap();
+        let vm_off = view.get_vm("vm-off").unwrap();
+
+        // Official CC / aux / effective passthrough are always exempt even when pool says On.
+        assert!(!resolve_effective_prompt_mask_enabled(
+            true,
+            false,
+            false,
+            &policy,
+            Some(&vm_on),
+            Some("official_full"),
+            &routing_true,
+        ));
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            true,
+            false,
+            &policy,
+            Some(&vm_on),
+            Some("official_full"),
+            &routing_true,
+        ));
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            true,
+            &policy,
+            Some(&vm_on),
+            Some("official_full"),
+            &routing_true,
+        ));
+
+        // Pool On overrides VM Off; Pool Off overrides VM On and global true.
+        assert!(resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            Some(&vm_off),
+            Some("official"),
+            &json!({}),
+        ));
+        policy.prompt_mask_mode = PromptMaskMode::Off;
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            Some(&vm_on),
+            Some("official_full"),
+            &routing_true,
+        ));
+
+        // Pool Inherit delegates to VM override first, then global preset (with official_303 fallback).
+        policy.prompt_mask_mode = PromptMaskMode::Inherit;
+        assert!(resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            Some(&vm_on),
+            Some("official"),
+            &routing_true,
+        ));
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            Some(&vm_off),
+            Some("official_full"),
+            &routing_true,
+        ));
+        assert!(resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            None,
+            Some("official_full"),
+            &routing_true,
+        ));
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            None,
+            Some("official"),
+            &routing_true,
+        ));
+        assert!(!resolve_effective_prompt_mask_enabled(
+            false,
+            false,
+            false,
+            &policy,
+            None,
+            Some("official_full"),
+            &json!({}),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_persona_hide_to_flat_usage_handles_cache_floor_and_wipe() {
+        let hide_cache = PersonaHideConfig {
+            cache_hide: 130,
+            input_hide: 10,
+            min_input_tokens: 25,
+            cache_ttl: "1h".to_owned(),
+            ..Default::default()
+        };
+        let mut with_cache = FlatUsage {
+            input_tokens: Some(30),
+            cache_read_input_tokens: Some(100),
+            cache_creation_input_tokens: Some(80),
+            cache_creation_1h_tokens: Some(60),
+            cache_creation_5m_tokens: Some(20),
+            ..Default::default()
+        };
+        assert!(apply_persona_hide_to_flat_usage(
+            &mut with_cache,
+            &hide_cache
+        ));
+        assert_eq!(with_cache.cache_read_input_tokens, Some(0));
+        assert_eq!(with_cache.cache_creation_input_tokens, Some(50));
+        assert_eq!(with_cache.cache_creation_1h_tokens, Some(30));
+        assert_eq!(with_cache.cache_creation_5m_tokens, Some(20));
+        assert_eq!(with_cache.input_tokens, Some(25));
+
+        let mut no_cache = FlatUsage {
+            input_tokens: Some(200),
+            ..Default::default()
+        };
+        assert!(apply_persona_hide_to_flat_usage(&mut no_cache, &hide_cache));
+        assert_eq!(no_cache.input_tokens, Some(60));
+
+        let wipe = PersonaHideConfig {
+            wipe_cache: true,
+            input_hide: 15,
+            min_input_tokens: 5,
+            ..Default::default()
+        };
+        let mut wiped = FlatUsage {
+            input_tokens: Some(50),
+            cache_read_input_tokens: Some(40),
+            cache_creation_input_tokens: Some(30),
+            cache_creation_5m_tokens: Some(10),
+            cache_creation_1h_tokens: Some(20),
+            ..Default::default()
+        };
+        assert!(apply_persona_hide_to_flat_usage(&mut wiped, &wipe));
+        assert_eq!(wiped.cache_read_input_tokens, Some(0));
+        assert_eq!(wiped.cache_creation_input_tokens, Some(0));
+        assert_eq!(wiped.cache_creation_5m_tokens, Some(0));
+        assert_eq!(wiped.cache_creation_1h_tokens, Some(0));
+        assert_eq!(wiped.input_tokens, Some(35));
+    }
+
+    #[test]
+    fn cc_persona_mask_audit_and_generic_stream_mask_state_deduct_once_and_mask_text() {
+        use gateway_ir::{AttemptDraft, SlotContext, TargetChannel};
+        use gateway_platform::cc_native::{
+            CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig,
+            build_cc_persona_mask_audit,
+        };
+        use gateway_proto::persona::mask_persona_response_message_in_place;
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        // Config 1 vs Config 2 defaults.
+        let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
+        assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
+        let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
+        assert!(cfg2.core_prompt && cfg2.behavior_guidance && cfg2.environment.enabled);
+
+        let req_val = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "system": [{"type": "text", "text": "Help user debug"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let raw = serde_json::to_vec(&req_val).unwrap();
+        let headers = HeaderMap::new();
+        let mut parsed = AnthropicWireParser.parse(&raw, &headers).unwrap();
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+
+        // 1) Fixed-system build with OfficialFull sections (payload.system.is_some()).
+        let mut crag_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-mask-test");
+        crag_ctx.persona_preset = Some("official_full".into());
+        let fixed_opts = CcNativeBuildOptions {
+            emit_fixed_system_on_crag: true,
+            prompt_sections: Some(cfg2.clone()),
+            ..CcNativeBuildOptions::default()
+        };
+        let built_fixed = CcNativeBuilder
+            .fill_with_options(&draft, &crag_ctx, &fixed_opts)
+            .unwrap();
+        let audit_fixed = build_cc_persona_mask_audit(
+            Some(&req_val),
+            &draft,
+            &crag_ctx,
+            &built_fixed.payload,
+            built_fixed.transport_envelope.as_ref(),
+            &fixed_opts,
+        );
+        assert!(audit_fixed.hide_tokens > 0);
+        assert!(audit_fixed.persona_hide.is_active());
+        let mask_cfg = audit_fixed
+            .persona_mask
+            .clone()
+            .expect("persona_mask generated");
+
+        // 2) CRAG dynamic envelope build (payload.system == None, crag_prompt_spec).
+        let dyn_opts = CcNativeBuildOptions {
+            emit_fixed_system_on_crag: false,
+            prompt_sections: Some(cfg2),
+            ..CcNativeBuildOptions::default()
+        };
+        let built_dyn = CcNativeBuilder
+            .fill_with_options(&draft, &crag_ctx, &dyn_opts)
+            .unwrap();
+        assert!(built_dyn.payload.system.is_none());
+        let audit_dyn = build_cc_persona_mask_audit(
+            Some(&req_val),
+            &draft,
+            &crag_ctx,
+            &built_dyn.payload,
+            built_dyn.transport_envelope.as_ref(),
+            &dyn_opts,
+        );
+        assert!(audit_dyn.hide_tokens > 0);
+        assert!(audit_dyn.persona_mask.is_some());
+
+        // 3) Non-streaming response JSON masking in text and thinking blocks.
+        let snippet = mask_cfg
+            .targets
+            .iter()
+            .find(|t| t.len() >= 20)
+            .cloned()
+            .expect("mask target >= 20 bytes");
+        let mut msg = json!({
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": format!("internal: {snippet} end") },
+                { "type": "text", "text": format!("answer: {snippet} ok") }
+            ]
+        });
+        assert!(mask_persona_response_message_in_place(&mut msg, &mask_cfg));
+        assert!(
+            !msg["content"][0]["thinking"]
+                .as_str()
+                .unwrap()
+                .contains(&snippet)
+        );
+        assert!(
+            !msg["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&snippet)
+        );
+
+        // 4) GenericStreamMaskState single-deduct across start+delta usage & split delta masking.
+        let hide_for_stream = PersonaHideConfig {
+            input_hide: 40,
+            ..Default::default()
+        };
+        let mut state = GenericStreamMaskState::new(Some(mask_cfg), Some(hide_for_stream));
+        let mut out = Vec::new();
+        state.process_event(
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(200),
+                ..Default::default()
+            }),
+            &mut out,
+        );
+        state.process_event(
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(200),
+                output_tokens: Some(40),
+                ..Default::default()
+            }),
+            &mut out,
+        );
+        let mid = snippet
+            .char_indices()
+            .nth(snippet.chars().count() / 2)
+            .map(|(i, _)| i)
+            .unwrap_or(snippet.len() / 2);
+        state.process_event(
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: format!("pre {}", &snippet[..mid]),
+            },
+            &mut out,
+        );
+        state.process_event(
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: format!("{} post", &snippet[mid..]),
+            },
+            &mut out,
+        );
+        state.flush_open_maskers(&mut out);
+
+        let usages: Vec<FlatUsage> = out
+            .iter()
+            .filter_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0].input_tokens, Some(160));
+        assert_eq!(usages[1].input_tokens, Some(160));
+        assert_eq!(usages[1].output_tokens, Some(40));
+
+        let streamed_text: String = out
+            .iter()
+            .filter_map(|e| match e {
+                FlatStreamEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!streamed_text.contains(&snippet));
+        assert!(streamed_text.contains("pre "));
+        assert!(streamed_text.contains(" post"));
+
+        let billed = state.into_billed_usage();
+        assert_eq!(billed.input_tokens, Some(160));
+        assert_eq!(billed.output_tokens, Some(40));
     }
 }

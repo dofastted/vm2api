@@ -6,7 +6,10 @@ import {
   ARTIFACT_ACCESS_QUERY_KEY,
   artifactCatalogQueryKey,
 } from '@/features/wrap/artifact-download'
-import { GeminiInstallPane } from './gemini-install-pane'
+import {
+  GeminiInstallPane,
+  resolveGeminiDefaultGoogleSearch,
+} from './gemini-install-pane'
 import {
   classifyMaintenanceSubmitError,
   GEMINI_INSTALL_COMMAND,
@@ -15,6 +18,7 @@ import {
   type MaintenanceSnapshot,
   type MaintenanceStatus,
 } from './gemini-maintenance'
+import { routingQueryOptions } from './queries'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
@@ -318,5 +322,51 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(bootstrapHtml).toContain('下载完整安装包 (.tar.gz)')
     expect(bootstrapHtml).toContain('复制一键安装命令')
     expect(bootstrapHtml).toContain('sudo bash install.sh')
+  })
+
+  test('renders default Google Search card and reflects routing.gemini.default_google_search state', () => {
+    expect(resolveGeminiDefaultGoogleSearch(undefined)).toBe(true)
+    expect(
+      resolveGeminiDefaultGoogleSearch({
+        gemini: { default_google_search: false },
+      })
+    ).toBe(false)
+    expect(
+      resolveGeminiDefaultGoogleSearch({
+        gemini: { default_google_search: true },
+      })
+    ).toBe(true)
+
+    const renderWithDefaultSearch = (enabled: boolean) => {
+      const client = new QueryClient()
+      client.setQueryData(maintenanceQueryOptions.queryKey, baseSnapshot())
+      client.setQueryData(['panel', 'gemini-environments'], {
+        available: true,
+        environments: [],
+      })
+      client.setQueryData(routingQueryOptions().queryKey, {
+        gemini: { enabled: true, default_google_search: enabled },
+      })
+      try {
+        return renderToStaticMarkup(
+          <QueryClientProvider client={client}>
+            <GeminiInstallPane />
+          </QueryClientProvider>
+        )
+      } finally {
+        client.clear()
+      }
+    }
+
+    const offHtml = renderWithDefaultSearch(false)
+    expect(offHtml).toContain('默认联网搜索（Google Search）')
+    expect(offHtml).toContain('CRAGGemini 默认携带 Google 搜索')
+    expect(offHtml).toContain('已关闭')
+    expect(offHtml).toContain('aria-checked="false"')
+
+    const onHtml = renderWithDefaultSearch(true)
+    expect(onHtml).toContain('默认联网搜索（Google Search）')
+    expect(onHtml).toContain('已开启')
+    expect(onHtml).toContain('aria-checked="true"')
   })
 })

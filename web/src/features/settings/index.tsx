@@ -568,7 +568,45 @@ export function SettingsPage() {
               {tab === 'socks5' ? <Socks5Pane /> : null}
               {tab === 'backup' ? <BackupPane /> : null}
               {tab === 'about' ? <AboutPane /> : null}
-              {tab === 'gemini' ? <GeminiInstallPane /> : null}
+              {tab === 'gemini' ? (
+                <GeminiInstallPane
+                  onDefaultGoogleSearchSaved={(enabled) => {
+                    setDraft((current) => {
+                      const prevGemini =
+                        current.gemini &&
+                        typeof current.gemini === 'object' &&
+                        !Array.isArray(current.gemini)
+                          ? (current.gemini as Record<string, unknown>)
+                          : {}
+                      return {
+                        ...current,
+                        gemini: {
+                          ...prevGemini,
+                          default_google_search: enabled,
+                        },
+                      }
+                    })
+                    if (serverSnapshot.current) {
+                      const snapGemini =
+                        serverSnapshot.current.gemini &&
+                        typeof serverSnapshot.current.gemini === 'object' &&
+                        !Array.isArray(serverSnapshot.current.gemini)
+                          ? (serverSnapshot.current.gemini as Record<
+                              string,
+                              unknown
+                            >)
+                          : {}
+                      serverSnapshot.current = {
+                        ...serverSnapshot.current,
+                        gemini: {
+                          ...snapGemini,
+                          default_google_search: enabled,
+                        },
+                      }
+                    }
+                  }}
+                />
+              ) : null}
             </div>
           </QueryGate>
         </div>

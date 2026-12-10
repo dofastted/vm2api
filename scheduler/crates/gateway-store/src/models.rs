@@ -613,6 +613,8 @@ pub struct VmRuntimeRecord {
     pub virtual_cwd: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
+    #[serde(default)]
+    pub prompt_mask_override: Option<String>,
     /// Per-account canonical model entitlement denials (`accounts.extra.unified.model_denied_until`).
     #[serde(default)]
     pub model_denied_until: BTreeMap<String, u64>,

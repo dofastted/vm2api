@@ -1,5 +1,74 @@
 # Changelog
 
+## 2.0.153 — 2026-12-10 · CC 原生通道下行精确补偿客户端 `stop_sequences` 与 `max_tokens`（#3853）
+
+- **CC 原生通道（`CcNativeCrag` / `CcNativeShm`）下行响应截断补偿**（#3853，+627/−21，3 个 Rust 文件）：
+  - 改前：出站 1:1 对齐官方 `claude 2.1.337` CLI 结构体时，`CcNativeBuilder` 与 CRAG `02b-native-override.mjs` 会剥离 `stop_sequences` 并将 `max_tokens` 归一化为模型官方基线（`128000` / `64000` / `32000`），但下行响应管线未做代理侧截断，导致调用方显式传入的 `stop_sequences` 不生效、小 `max_tokens` 不截断（返回 `stop_reason: "end_turn"` 而非 `"stop_sequence"` / `"max_tokens"`）。
+  - 改后：在 `scheduler/crates/gateway-upstream/src/output_limiter.rs` 新增 `ClientOutputLimiter`（SSOT）并接入 `unified.rs` 的流式与非流式下行事件管线（位于 `SseRedactionRestorer` 还原之后）：
+    - **出站零变动**：出站 Anthropic 报文仍 100% 维持官方 `2.1.337` CLI 结构体（不带 `stop_sequences`、`max_tokens` 维持模型官方基线）；未传 `stop_sequences` 且 `max_tokens >= 出站基线` 的常规流量保持零拷贝快路径（`raw_sse_eligible` / `native_anthropic_nonstream_eligible`）。
+    - **`stop_sequences`**：采用 UTF-8 字符边界安全的前瞻尾部缓冲（`max(seq.len()) - 1`）实现跨 chunk 精确匹配与最早结束匹配，命中后下发前缀、`Usage` 与 `stop_reason: "stop_sequence"` + `stop_sequence` 字段并立即中止上游流。
+    - **`max_tokens`**：客户端显式传入 `max_tokens < 出站基线` 时按固定点 UTF-8/CJK 感知预算计量可见输出（`text` + `tool_use`；仅调用方显式开启 thinking 时计入 `thinking`），达上限立即按字符边界截断、闭合未结束 `ToolCall`、下发 `stop_reason: "max_tokens"` 并中止上游流。
+  - **行为变化**：仅影响经 CC 原生通道且显式传入 `stop_sequences` 或 `max_tokens < 出站基线` 的请求；Anthropic SSE 中间 delta 不含精确 token 计数，因此流中 `max_tokens` 截断存在约 ±10%–20% 字符估算误差。
+- **验证**（#3853 合并提交 `b44806b29`）：
+  - 本地 WSL Rust 1.86.0：`cargo +1.86.0 fmt --check`、`cargo +1.86.0 clippy --workspace --all-targets -- -D warnings`、`cargo +1.86.0 test -p gateway-upstream --locked`（182 单元 + 5 集成，含 6 条 `output_limiter` 单元与 1 条全栈流式/非流式 + 出站校验集成测试）与 `cargo +1.86.0 test --workspace --locked` 全部通过；GitHub Actions `changes` / `rust` / `ci` 全绿。
+  - 手破验证：在 `ClientOutputLimiter::new` 注入 `return None;` 后 E2E 集成测试真实失败（返回完整未截断文本且 `stop_reason == "end_turn"`），恢复后转绿。
+  - 未验证：发版前尚未部署至生产 `ph24` / `claudeify` 跑真实线上流量（发版后即执行双服线上验证）；ARM64 镜像与发布产物交由 `release.yml` 构建验证。
+
+## 2.0.152 — 2026-12-10 · Gemini 默认联网搜索开关（默认开启）与 agy 1.5.27 双档位 / 图片生成对齐（#3842、#3847）
+
+本版收录两个已在 `dev` 上合入、但没有随上一版发出的 PR，都是另一个会话以维护者身份合入的，**我没有逐处手破它们**；下面写的是读 diff 和 PR 自带验收后的结论，已验证与未验证的分开写。
+
+- **Gemini 默认联网搜索（Google Search）开关，默认开启**（#3847，+474/−70，8 个文件）：
+  - 新增 `routing.gemini.default_google_search`（Node `routing-config.mjs`、Rust `resolve_gemini_default_google_search`、面板 Gemini 维护页的即时保存开关、`docs/gemini-maintenance.md` 同步），缺省为 `true`。
+  - **行为变化（默认开启即生效，升级后无需操作）**：经 CRAGGemini 通道（`TargetChannel::GeminiCrag`）的非 compact 请求，四种入站协议都会被追加 `{"googleSearch": {}}`（已有则去重）；调用方 `tool_choice: none` 或强制指定单个工具时不追加；与客户端自带的 `functionDeclarations` 并存。不想要的话在面板关掉，或 `PUT /api/panel/routing` 写 `gemini.default_google_search: false`。非 CRAGGemini 通道（直连、Google AI Plan）不注入。
+  - 我读 `gemini_native.rs` / `unified.rs` 的 diff 确认注入点只在 `GeminiCrag` 分支且读的是同一个路由配置；PR 自带 Rust 用例我只确认到覆盖四协议注入、与 `functionDeclarations` 并存与去重、非 CRAG 通道不注入（`tool_choice: none` / 强制单工具的例外分支有没有用例我没逐条核对）；前端并入既有 `gemini-install-pane.test.tsx`，不新增测试文件。
+- **agy 1.5.27 双档位（1.5.20 + 1.5.27）规格同步与 Option 2A 图片生成对齐**（#3842，+933/−91，13 个文件）：
+  - `src/config/agy-acp-spec.json` 与闭源 CRAGGemini `0.6.24` 逐字节对齐（`calibrated_agy_version: "1.5.27"`，`min_agy_version: "1.5.20"`）；Rust `p2_routes.rs` 与 Node `handle-images.mjs` 的图片接口补 OpenAI `size` → agy 7 种比例、`n` 夹到 1..4、规范化模型名；`gemini_native.rs` 流式 / 非流式解码多候选的 `inlineData` / `inline_data`，`nano-banana-*` 与 `*-image` / `imagen*` 一样去掉 `thinkingConfig`；`gemini_waf.rs` 对 1.5.27 的 `<cli_overrides>` 做去冲突；文档同步。
+  - 附带 12 条旧断言按 #3523（`craggemini_system_placement` 默认 `contents`）对齐，在 `gemini-prompt-normalizer.test.mjs` 里改，不新增文件。
+  - 本 PR 与闭源 `antigravity-cli-proxy` `0.6.24` 成对；**本版不改 `deploy/payload.json`，不钉选任何载荷**，所以这一版里与 0.6.24 内核配合的部分，要等载荷另行钉选才会在真实槽位里走到。
+- **验证**（合并后的 `origin/dev` `c02719ebc`）：GitHub `ci` / `rust` / `backend` / `web` 全部成功；本地没有为这两个 PR 单独跑；我为 #3849 做验证时，在含这两个 PR 的 `dev`（`c02719ebc`）加 #3849 的合并树上跑过 `npm run test:ci` 296/296，这只能说明这两个 PR 没有把核心集弄红。#3842、#3847 各自的 PR 验收（含 `cli-replay` 双版本 MITM E2E、各自的手破）是作者写的，我没有复跑。
+  - **没有验证**：真实 CRAGGemini `0.6.24` 与真实账号；`googleSearch` 与 `functionDeclarations` 同时出现时上游是否一律接受（PR 用例只断言请求体形状）；默认开启后对额度、响应里 grounding 字段与计费口径的影响；Node 22 容器复跑。
+
+## 2.0.151 — 2026-12-10 · Codex 已有凭据再次导入不再因期望代次写死 0 而 `409 generation_conflict`（#3843，接管 #3839，Fixes #3833）
+
+- **Codex 凭据导入：调用方没传期望的 `credential_generation` 时先读内核当前代次**（#3843，接管 dofastted 的 #3839；原提交保留为祖先；我只多一个提交）：
+  - 改前：`importCodexAccountCredential` 在调用方（`commitImportedCodexVm`、`vm-package.mjs`）没传 `expected_credential_generation` 时写死 0。内核导入的比较是“凭据文件不存在则 0，否则当前代次”，所以对**已有凭据**的槽位再次 OAuth 授权必然 `409 generation_conflict`（#3833，我在 dev 上用探针复现）。
+  - 改后：调用方省略时先 `GET /internal/v1/accounts/:ref/health` 读 `credential_generation`，再 `PUT`；遇到 `409 generation_conflict` 最多重试 3 次；显式传值则跳过 health、不重试；显式值非法返回 400；health 失败或缺少该字段返回错误，不静默退回 0。
+  - **我在 #3839 里发现并修了一个缺陷**：`codexUdsRequest` 把响应 body 展开到结果上，body 里的 `ok`（内核 health 的账号健康标志，凭据缺失或需要重新授权时为 `false`）会盖掉传输层的 `ok`；#3839 用 `!health.ok` 判断“内核是否回答”，结果**新账号首次导入**（health 的 `credential_generation` 为 `null`）会回归失败，**需要重新授权的账号再导入**（正是 #3833 的场景）也没修好。改为用 HTTP 状态判断，并把显式 `null` 按内核语义当 0；键缺失仍报 502。
+  - **行为变化**：调用方省略期望代次时，导入前多一次 `GET health`；新账号与需要重新授权的账号现在能导入；导入请求的序列变了（`GET` + `PUT`，冲突时重复）。
+- **测试**：#3839 自带的用例并入既有 `codex-kernel-client.test.mjs` 与 `codex-reauth-unrest.test.mjs`；我在 `codex-kernel-client.test.mjs` 的同一条用例里加了 6c 一段（新账号、需要重新授权两个 health 形状），不新增用例或文件。
+- **验证**（接管 PR #3843 的合并树，最新 `dev` 上）：`npm run test:ci` 296/296；Codex 客户端 / 重新授权 / 打包相关共 14 个 stem，10 个文件产生结果，逐个对照 dev 基线：8 个完全相同，另 2 个是新增用例所在的文件（`codex-kernel-client` 24 → 25、`codex-reauth-unrest` 6 → 7）；GitHub `backend` / `ci` 绿。
+  - 探针（假内核按 `kin-codex-kernel` 源码语义写）：dev——新账号成功，已有凭据的两种情况都 409；#3839 原样——新账号失败、健康账号成功、需要重新授权失败；本版——三种都成功。
+  - 手破 4 处全部被拦下（改回 `!health.ok` 即 #3839 原样；`null` 不当 0；键缺失也当 0；去掉状态码判断）；#3839 自带用例对第一项存活（它的假 health 恒为 `ok: true`）。
+  - **没有验证**：真实 Codex 内核与真实账号；Node 22 容器复跑；我没有重新验证作者的 3 次重试上限对各变异的敏感度。
+
+## 2.0.150 — 2026-12-10 · 修复 Gemini 账号被误判 `VALIDATION_REQUIRED` 而长期不可调度（#3834，接管 #3832）、Google/Gemini 风控默认不拦截并加固 Rust WAF（#3825）、钉选 CRAG 6.0.15 调用方工具契约隔离（#3831）
+
+本版一次带出三个合并：#3834 是你要求的紧急修复；#3825、#3831 在 v2.0.149 之后已经合入 `dev`，由另一个会话合并并在 `ph24` / `claudeify` 做过金丝雀，发版时一并带出（发版链要求 CHANGELOG 覆盖全部未发布合并）。
+
+- **修复可正常推理的 Gemini 账号被 `VALIDATION_REQUIRED` 持续拦截、被调度器永久摘除**（#3834，接管 #3832；原 PR 的两个提交保留为祖先，我只多一个提交）：
+  - 改前（PR 自述，来自 `claudeify` 线上现象，我没有复现）：账号的 `loadCodeAssist` 与 `fetchAvailableModels` 都是 200 且有完整模型列表，但辅助接口 `retrieveUserQuotaSummary` 偶发 403 `VALIDATION_REQUIRED`，被直接写成阻塞态 `eligibility=verification_required`；面板“测试模型”（`test-chat`）经 loopback 推理成功或手动“恢复”后，`gemini-host` 内存与持久化里的 `account.eligibility` 都不被清；宿主的清理与刷新路径漏清 `http_status` / `error_code` 等残留，后台恢复探针在 `call_models` 为空时直接跳过。第二个提交针对调度器：`classifyErrorClass` 把可恢复的 `verification_required` / `location_unsupported` 归为 `permanent_ban`，节点被永久置为不可调度；Rust 数据面下发 `auth_dead` 后，节点同时有模型级 429 冷却时 `unrestAfterHealthyCheck` 跳过解锁。
+  - 改后：
+    - `gemini_host_account.py`：`fetchAvailableModels` 返回 200 且有模型时，`retrieveUserQuotaSummary` 的 403 `VALIDATION_REQUIRED` 不再写入阻塞态，只保留安全的 `validation_url` 提示；`TOS_VIOLATION` 等仍照旧阻塞。
+    - `gemini-host.py`：新增 POST 操作 `clear-eligibility`（`verified: true|false`）；清理路径补清 `http_status` / `error_code` / `error_message` / `upstream_reason` / `appeal_url`；后台恢复探针在 `call_models` 为空时回退检查 `account.models`。
+    - `routes.mjs`：test-chat 成功后调用 `clear-eligibility(verified: true)`、清除可自动恢复的 `unschedulable`、清调度器限制并触发同步；`recover` 与**代理换绑**（PR 描述里没写这一处）调用 `clear-eligibility(verified: false)`。
+    - `scheduler-runtime.mjs`：`verification_required` / `location_unsupported` 从 `permanent_ban` 改归 `auth_error`；`scheduler.mjs`：`unrestAfterHealthyCheck` 在存在模型级冷却时也能解开过期的 `auth_dead` 锁。
+  - **行为变化**：① `verified=true` 对没有阻塞态的账号也会盖“已验证”戳、写盘并强制预热一次，即每次面板 test-chat 成功都会触发（手动低频操作）；② `classifyErrorClass` 在 `scheduler-runtime.mjs` 里是共享函数，这两个信号以前会让节点永久不可调度，现在不会；我没有逐个调用点核对只有 Gemini 会产生这两个信号，也没有核对 Rust 数据面是否有对应分类。
+  - **我加的（接管提交）**：`routes.mjs` 里 `recover` 与代理换绑两处 `callHost(...).catch(...)` 在 `callHost` 返回非 Promise 时抛 `TypeError`（映射成 503），三个现有测试文件因此比基线多红（`gemini-routes-import-proxy` 16/19、`gemini-host` 54/57、`gemini-proxy-seats` 8/9；它们不在 `test:ci`，PR 的 GitHub 检查不跑）。生产里 `callGeminiHost` 是 async，线上不受影响；改为 `try { await … } catch {}`。两个写死宿主调用序列的断言按新行为更新。
+- **测试**：#3832 自带 2 条面板路由用例与 2 条 Python 探针用例；接管提交在既有 `gemini-host-shards.py` 补 `gemini-host.py` 侧的断言（它的 8 处改动此前一条用例都没有），不新增测试文件。
+- **验证**（接管 PR #3834 的合并树，最新 `dev` 上）：`npm run test:ci` 296/296；Gemini / 调度 / 载荷 / 目录相关测试共 81 个 stem，71 个文件产生结果，逐个对照 dev 基线 70 个完全相同，另一个是新增用例所在的 `gemini-verification.test.mjs`（1 → 3）；`gemini-host.test.mjs` 57/57（基线 56/57，接管提交修了基线上就有的两条过期断言）、`gemini-routes-import-proxy` 19/19、`gemini-proxy-seats` 9/9、`gemini-host-shards.py` 通过；GitHub `backend` / `ci` 绿。门禁是在接管分支倒数第二个提交上跑的，最后一个提交只改 `gemini-host.test.mjs`，我单独跑了该文件和手破。
+  - 手破：#3832 自带用例对 host 侧 8 处变异全部存活；补用例后 host 侧 10 处里 9 处被拦下，**仍存活 1 处**（`refresh_account` 的 `inference_proven` 分支里新增的 `http_status` 清理，我没有构造出该状态）。#3832 自带的面板路由用例拦下接线的 4 处变异；**仍存活**：test-chat 被取消 / 失败时仍清理（`run.cancelled` / `run.state` 守卫）、Python 探针里“压制 403”的两个子条件（`model_status == 200`、`models` 非空）。我另用真实的 `Host` 对象把 `clear-eligibility` 的 12 个场景走了一遍，行为与 PR 描述一致。
+  - **没有验证**：真实 Gemini 账号与 `claudeify` / `ph24` 线上现象；`classifyErrorClass` 的 Rust 对应实现；Node 22 容器复跑。
+- **Google/Gemini 风控默认不拦截并加固 Rust WAF**（#3825，PR 自述，合并者验收，我只核对了它与 #3834 的关联测试）：
+  - 改前：Gemini 上游 429 默认触发 10 分钟会话封禁与 400 `refusal_guard` 止损，且没有独立开关；JEV / 硬正则 / 蒸馏在未配置白名单范围时默认放行进入 Google/Gemini 平台检测；Rust `gemini_waf.rs` 处理 Claude Code `2.1.337` 且 Turn-1 超 190KB 回落 `systemInstruction` 的请求时，`strip_cc_structural_sections` 的执行顺序与 `# Harness` 判定有误，Node 的 `dual_use_security_cc` 未移植到 Rust，导致 `Dual-use security tools …` 漏发上游触发 Google 429。
+  - 改后：新增独立开关 `refusal_gemini_429_block_enabled` / `gemini_429_block_enabled`（**默认 `false`**）控制 Gemini 429 止损与封禁（Claude 既有 `refusal_session_block_enabled` 默认行为不变），新增与 `openai_platform_enabled` 对称的 `google_platform_enabled`（默认 `false`）；修复上述 Rust WAF 两处并补 `scrub_dual_use_security_policy`。
+  - **行为变化**：升级后 Gemini 的 429 默认**原样透传**，不再返回 400 并封禁会话；需要旧行为的实例要在面板里把该开关打开。PR 自述在 `ph24` 回放 191KB 的真实 429 入站包，修复前 429、修复后 200。
+- **钉选 CRAG 6.0.15：调用方声明了工具就不再强拼官方 Claude Code 内置工具**（#3831，配套闭源内核 `dofastted/crag#86`，PR 自述）：
+  - 改前：`CRAG 6.0.10–6.0.14` 在 `assembleNativeOverrideEgress` 里无条件把 14 个官方 Claude Code `2.1.337` 内置工具合并进 `tools[]`；非 CC 客户端的自定义工具（经 `vm2api` 改写成 `mcp__ext__*`）或受限工具集的请求，上游模型会选中没声明的 `Bash`，下游报 `Upstream returned a function call outside the current tool contract. rawName="Bash"`。
+  - 改后：调用方声明了 ≥1 个工具就原样保留调用方的 `tools`，不再强拼；只有调用方没有工具时才回退到 14 工具骨架。`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选 `payload-2026.12.10-crag-6.0.15`。
+  - 我核对了：`payload.json` 里 6.0.15 的 3 条（二进制、`.payload.enc`、`manifest.json`）与 GitHub Release 资产的大小和 sha256 逐项相同；`kernel-catalog` / `install-payload` 测试在门禁里跑（结果见上）。PR 自述已在 `ph24`（7/7 槽）与 `claudeify`（64/64 槽）热切并做真实推理工具契约冒烟（仅声明 `mcp__ext__bash` 时返回 200 且没有 `Bash` 越界）。
+  - **没有验证**：我没有在 KVM 客机 / custom-os / 其它 Docker 槽里运行 6.0.15；`install.sh` 的 `SYNC_WRAP` 默认会把活跃 CRAG 槽同步到钉选版本。
+
 ## 2.0.149 — 2026-12-10 · Rust 原生 Google AI Plan（pi）独立接入点与单账号链路切换、钉选 CRAG 6.0.14 修复逐轮 `output_config.format` 泄漏（#3824、#3821）
 
 - **Rust 原生 Google AI Plan（`pi#12614`）独立接入点与单账号链路切换**（#3824）：

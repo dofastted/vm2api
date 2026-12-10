@@ -262,5 +262,26 @@ describe('API key limit payload', () => {
       expect(tenant).not.toHaveProperty('vm_pool_id')
       expect(tenant.group_type).toBe('all')
     }
+
+    // Legacy scope combined with an explicitly selected pool must not fail VM guard
+    const legacyWithPool = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'anthropic',
+        allowed_vms: [],
+        pool_binding_mode: 'legacy_scope',
+        default_pool_id: 'my-custom-pool',
+        allowed_pool_ids: ['my-custom-pool'],
+      },
+      'create',
+      { isAdmin: true }
+    )
+    expect(legacyWithPool).toMatchObject({
+      pool_binding_mode: 'legacy_scope',
+      default_pool_id: 'my-custom-pool',
+      allowed_pool_ids: ['my-custom-pool'],
+      group_type: 'anthropic',
+    })
   })
 })

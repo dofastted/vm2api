@@ -274,6 +274,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         }],
         ..Default::default()

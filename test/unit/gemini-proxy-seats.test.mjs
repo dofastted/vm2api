@@ -294,5 +294,6 @@ test('a pool without the setting (test stubs, older pools) never refuses and add
   const pathname = `${ROOT}/gemini-x/proxy`
   const res = await handler({ method: 'PUT', pathname, body: { proxy_id: proxy.id } }, { setHeader() {} }, pathname)
   assert.equal(res.status, 200)
-  assert.deepEqual(operations, ['get', 'proxy-bind'])
+  // A rebind also asks the host to drop a stale eligibility block; the seat check itself adds no call.
+  assert.deepEqual(operations, ['get', 'proxy-bind', 'clear-eligibility'])
 })

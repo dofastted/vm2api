@@ -36,6 +36,7 @@ export function normalizeGeminiPoolStrategy(raw, fallback = 'balanced') {
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
   official_passthrough: true,
+  default_google_search: true,
   protocols: Object.freeze({
     'google.gemini': Object.freeze({ mode: 'native', enabled: true }),
     'anthropic.messages': Object.freeze({ mode: 'convert', enabled: true }),
@@ -153,6 +154,7 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (!gem) throw typedError('gemini 必须是对象', 'invalid_gemini_routing')
   validateBoolean(gem, 'enabled', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'official_passthrough', 'gemini', 'invalid_gemini_routing')
+  validateBoolean(gem, 'default_google_search', 'gemini', 'invalid_gemini_routing')
 
   if (Object.hasOwn(gem, 'protocols') && gem.protocols !== undefined) {
     const protocols = asObject(gem.protocols)
@@ -442,6 +444,7 @@ export function normalizeGeminiRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
+    default_google_search: src.default_google_search !== false,
     ...(src.gate_derived_sessions === true ? { gate_derived_sessions: true } : {}),
     protocols,
     pool,

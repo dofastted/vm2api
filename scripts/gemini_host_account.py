@@ -1888,22 +1888,6 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             model_status, model_data = model_result.result()
             if summary is not None:
                 summary_status, summary_data = summary.result()
-                if summary_status == 200:
-                    account["quota_groups"] = quota_groups(summary_data)
-                elif summary_status == 403:
-                    summary_err = classify_http_error(summary_status, summary_data)
-                    if summary_err.get("eligibility") and not account.get("eligibility"):
-                        account["eligibility"] = summary_err["eligibility"]
-                    if summary_err.get("upstream_reason") and not account.get("upstream_reason"):
-                        account["upstream_reason"] = summary_err["upstream_reason"]
-                    if summary_err.get("validation_url") and not account.get("validation_url"):
-                        account["validation_url"] = summary_err["validation_url"]
-                    if summary_err.get("appeal_url") and not account.get("appeal_url"):
-                        account["appeal_url"] = summary_err["appeal_url"]
-                    if not account.get("error_code"):
-                        account["error_code"] = summary_err["error_code"]
-                        account["error_message"] = summary_err["error_message"]
-                        account["http_status"] = 403
         if model_status == 200:
             account["models"], account["quotas"] = models(model_data)
             catalog = model_catalog(model_data)
@@ -1914,6 +1898,36 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                 and account.get("models")
             ):
                 account.pop("eligibility", None)
+        if summary is not None:
+            if summary_status == 200:
+                account["quota_groups"] = quota_groups(summary_data)
+            elif summary_status == 403:
+                summary_err = classify_http_error(summary_status, summary_data)
+                summary_elig = summary_err.get("eligibility")
+                # fetchQuotaSummary is a secondary quota endpoint that can return
+                # transient/false 403 VALIDATION_REQUIRED even on active paid/current
+                # accounts whose loadCodeAssist and fetchAvailableModels both succeed.
+                # Keep only a safe validation_url hint in that case; real inference 403
+                # will still mark verification_required through the inference failure path.
+                suppress_summary_verification = (
+                    summary_elig == "verification_required"
+                    and model_status == 200
+                    and bool(account.get("models"))
+                    and not account.get("eligibility")
+                )
+                if summary_err.get("validation_url") and not account.get("validation_url"):
+                    account["validation_url"] = summary_err["validation_url"]
+                if not suppress_summary_verification:
+                    if summary_elig and not account.get("eligibility"):
+                        account["eligibility"] = summary_elig
+                    if summary_err.get("upstream_reason") and not account.get("upstream_reason"):
+                        account["upstream_reason"] = summary_err["upstream_reason"]
+                    if summary_err.get("appeal_url") and not account.get("appeal_url"):
+                        account["appeal_url"] = summary_err["appeal_url"]
+                    if not account.get("error_code"):
+                        account["error_code"] = summary_err["error_code"]
+                        account["error_message"] = summary_err["error_message"]
+                        account["http_status"] = 403
     has_rate_limit = onboard_rate_limited is not None or 429 in (
         user_status,
         assist_status,
