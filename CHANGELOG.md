@@ -1,6 +1,21 @@
 # Changelog
 
 
+## 2.0.145 — 2026-12-10 · Node 侧 API Key 分层权限准入、远端小文件读取上限与证据路径约束（#3414）
+
+- **Node 侧 Key 准入补回分层权限**（#3414，外部作者 Niutopia；作者原头合入，我未改动；维护者 12-08 已认可修复方向）：
+  - 改前：`keyScopeFromRecord` 不返回 `permission_tier`，`keyAllowsVm` 里 `resource` / `tenant` 两条分层分支在 Node 路径上读到的永远是 `undefined`：没有绑定 VM 的 `resource` Key 被当成全通 Key；`group_type` 为 `anthropic` / `openai`、`allowed_vms` 为空的 `tenant` Key（含带 `owner_id` 的历史租户 Key）被拒绝全部 VM。
+  - 改后：非 `platform` 层级带出 `permission_tier`；有 `owner_id` 却是 `platform` 的收敛为 `tenant`（与 Rust 网关 `gateway-store/src/auth.rs` 一致）；池缓存键加库实例前缀。
+  - **行为变化（权限语义）**：Node 回退路径上，未绑定 VM 的 `resource` Key 现在拒绝全部 VM，空 `allowed_vms` 的 `tenant` Key 现在放行同平台 VM。生产数据面主线是 Rust 网关，这只影响仍走 Node 的请求。
+- **远端文件读取与 SSH 执行**（#3414）：`readRemoteFileNoFollow` 的 `maxBytes < 65536` 时解码出乱码（`execCollect` 丢的是 base64 前部）已修；`execCollect` 用 `StringDecoder` 处理跨 chunk 多字节字符，stdout 保留前缀、stderr 保留尾部；`connectSsh` 在握手超时或同步 connect 抛错时销毁跳板 socket；远端临时文件目录改用 `path.posix.dirname`。**这是潜伏缺陷**：线上只有 `direct-link`（16 KiB）与 `crag-license`（32 KiB）传小上限，读的都是小文件。
+- **证据存储**（#3414）：读取与删除前把数据库里的相对路径限制在证据根目录内，拒绝符号链接与非常规文件，`gunzip` 加输出上限，截断尾部时去掉落单的代理项字符。防御性加固，不是已知被利用的漏洞。
+- **测试**：3 个新用例并入既有文件（`key-scope` 10 -> 11、`remote-fs` 1 -> 4、`evidence-store` 由 dev 上的 0/1（仍用已删除的 SQLite 夹具）迁到 PG18 夹具后 15/15）。
+- **验证**：
+  - 验证树为 `origin/dev`（`f9c95198cbcc46c9604db2144f2106bbc46cc618`）合入 #3414：`npm run test:ci` 296/296；21 个关联测试文件逐个与 dev 基线对照，18 个完全相同（其中 6 个基线上本来就有失败）；把 4 个源文件分别换回 dev 版本，PR 的新用例都变红。
+  - 手破 25 处单点变异：9 处被拦下、15 处存活（冗余防线、等价变异与未覆盖项已在 PR 验收评论里逐项归类）；4 个组合变异全部被拦下。
+  - 未验证：真实 sshd 上的远端读取（BSD / macOS 分支未测）、Node 回退路径下 `resource` / `tenant` Key 的端到端请求、`execCollect` 全部调用点的输出大小、Node 22 容器复跑、`ph24`。
+
+
 ## 2.0.144 — 2026-12-10 · 账号池删除补全引用检查并与 `scheduler_pools` 同事务双写、Key 绑池并发串行化；稳定 `panel-public-boot` 测试（#3342、#3802）
 
 - **账号池（`vm_pools`）一致性加固**（#3342，外部作者 Niutopia；作者原头合入，我未改动）：
