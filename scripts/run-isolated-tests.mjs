@@ -74,6 +74,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -115,21 +116,53 @@ if (
   !process.env.VM2API_CHECK_SLOT_HELD &&
   process.platform === 'linux'
 ) {
-  const { spawnSync } = await import('node:child_process')
-  const gated = spawnSync(
-    'bash',
-    [
-      path.join(import.meta.dirname, 'check-slot.sh'),
-      `vm2api ${path.basename(dir)}`,
-      process.execPath,
-      ...process.execArgv,
-      ...process.argv.slice(1),
-    ],
-    { stdio: 'inherit', env: { ...process.env, VM2API_CHECK_SLOT_HELD: '1' } },
-  )
-  // No bash, or it could not start: run without a slot, as check-slot.sh does without flock.
-  if (gated.error) console.error(`could not queue for a check slot (${gated.error.message}); running without one`)
-  else process.exit(gated.status ?? 128 + (os.constants.signals[gated.signal] ?? 0))
+  // The queue and the run it starts are their own process group, so a signal to this
+  // process reaches all of it. A SIGKILL cannot be passed on: the run also holds the read
+  // end of a pipe from this process (fd 3), and stops when that closes.
+  const status = await new Promise((resolve) => {
+    const gate = spawn(
+      'bash',
+      [
+        path.join(import.meta.dirname, 'check-slot.sh'),
+        `vm2api ${path.basename(dir)}`,
+        process.execPath,
+        ...process.execArgv,
+        ...process.argv.slice(1),
+      ],
+      {
+        stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
+        env: { ...process.env, VM2API_CHECK_SLOT_HELD: '1', VM2API_CHECK_SLOT_PARENT_FD: '3' },
+        detached: true,
+      },
+    )
+    const forward = (signal) => {
+      try {
+        process.kill(-gate.pid, signal)
+      } catch {}
+    }
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, forward)
+    // No bash, or it could not start: run without a slot, as check-slot.sh does without flock.
+    gate.on('error', (error) => {
+      console.error(`could not queue for a check slot (${error.message}); running without one`)
+      for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, forward)
+      resolve(null)
+    })
+    gate.on('exit', (code, signal) => resolve(code ?? 128 + (os.constants.signals[signal] ?? 0)))
+  })
+  if (status !== null) process.exit(status)
+}
+
+// Started by the queue above: stop, as on SIGTERM, when the process that queued goes away.
+if (process.env.VM2API_CHECK_SLOT_PARENT_FD) {
+  const fd = Number(process.env.VM2API_CHECK_SLOT_PARENT_FD)
+  delete process.env.VM2API_CHECK_SLOT_PARENT_FD
+  try {
+    const parent = new net.Socket({ fd, readable: true, writable: false })
+    parent.on('error', () => {})
+    parent.on('close', () => process.kill(process.pid, 'SIGTERM'))
+    parent.resume()
+    parent.unref()
+  } catch {}
 }
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
