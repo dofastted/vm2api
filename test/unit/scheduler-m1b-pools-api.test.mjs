@@ -27,14 +27,15 @@ function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'adm
   return req
 }
 
-function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
+async function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
   for (const vm of vms) {
     fs.writeFileSync(path.join(vmsDir, `${vm.id}.json`), JSON.stringify(vm, null, 2))
   }
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_harness' })
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
   const repo = new SchedulerPoolsRepo(apiKeyStore.db)
   const apiEndpointStore = {
     listRaw: () => endpoints,
@@ -87,9 +88,9 @@ function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
     return res
   }
 
-  const cleanup = () => {
+  const cleanup = async () => {
     try {
-      apiKeyStore.db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -156,7 +157,7 @@ const SAMPLE_GEMINI = [
 ]
 
 test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallback chain guards', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Create with minimal body verifies v4 locked defaults
     const c1 = await h.callPool('POST', '/api/panel/pools', {
@@ -328,12 +329,12 @@ test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallbac
     assert.equal(upstreamGuard.status, 400)
     assert.equal(upstreamGuard.body.error.code, 'fallback_cross_prompt_forbidden')
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cli-node reject, exclusive reject, and telemetry', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     const pOff = (
       await h.callPool('POST', '/api/panel/pools', {
@@ -415,12 +416,12 @@ test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cl
     assert.equal(penalized.cooldown_until_ms, futureMs)
     assert.equal(detail.body.data.pool.healthy_members, 1)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, and pool key bindings preserve Fail-Closed', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const p1 = (await h.callPool('POST', '/api/panel/pools', { name: 'Pool 1', provider_scope: 'anthropic' })).body.data
       .pool
@@ -542,12 +543,12 @@ test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, 
     assert.equal(afterForceKey.pool_binding_mode, 'strict_pool')
     assert.equal((await h.callPool('GET', `/api/panel/scheduler/sticky?pool_id=${p2.id}`)).body.data.items.length, 0)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, and /api/panel/api-keys pool bindings', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Non-admin blocked on /api/panel/pools and /api/panel/scheduler/sticky
     for (const role of ['user', 'super']) {
@@ -639,12 +640,12 @@ test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, a
     assert.equal(delLegacy.status, 200)
     assert.equal(h.repo.get(legacyId), null)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
-test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', () => {
-  const h = makeHarness()
+test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', async () => {
+  const h = await makeHarness()
   try {
     const mainPool = h.repo.insert({
       id: 'pool_main_1',
@@ -888,12 +889,12 @@ test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed,
     const filteredGoogle = filterModelsForPoolAccess(googleCatalog, gemAccess, { geminiEnvs: SAMPLE_GEMINI })
     assert.deepEqual(filteredGoogle.models, [{ name: 'models/gemini-2.5-pro' }])
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 3P, gemini key bare claude, ep.prefix, m.name, and official preset catalogs', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const agGeminiEnvs = [
       {
@@ -1050,12 +1051,12 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
       ['acme/sonnet-fast', 'claude-sonnet-4-5'],
     )
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on custom pool IDs and normalizes strict_pool group_type/allowed_vms', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const hexPool = h.repo.insert({ id: 'pool_a1b2c3d4', name: 'Hex Pool', provider_scope: 'anthropic' })
     const customPool = h.repo.insert({ id: 'pool_custom_openai', name: 'Custom OpenAI', provider_scope: 'openai' })
@@ -1102,12 +1103,12 @@ test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on
     assert.equal(afterUnbind.vm_pool_id, null) // stale hexPool ID MUST be cleared when falling back to customPool
     assert.equal(afterUnbind.pool_binding_mode, 'strict_pool')
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const createRes = await h.callPool('POST', '/api/panel/pools', {
       name: 'KVM Required Pool',
@@ -1142,18 +1143,20 @@ test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabi
     assert.equal(clearRes.status, 200)
     assert.deepEqual(clearRes.body.data.pool.required_runtime_capabilities, [])
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch without Node StickyRouter state I/O or global/disk wipes (M1/M10)', async () => {
   const { createIssuedToolReplay, getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sticky-del-sync-'))
+  let testDb = null
   try {
     const vmsDir = path.join(dir, 'vms')
     fs.mkdirSync(vmsDir, { recursive: true })
     fs.writeFileSync(path.join(vmsDir, 'vm-crag-1.json'), JSON.stringify(SAMPLE_VMS[0], null, 2))
-    const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+    testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_sticky' })
+    const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
     const repo = new SchedulerPoolsRepo(apiKeyStore.db)
     const replay = createIssuedToolReplay()
     const pool = repo.insert({ id: 'pool_sticky_sync', name: 'Sticky Sync Pool', provider_scope: 'anthropic' })
@@ -1226,8 +1229,10 @@ test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch wi
     )
     assert.equal(replay.stats().scopes, 1, 'bulk sticky delete must NOT wipe all issuedTools replay scopes')
 
-    apiKeyStore.db.close()
+    await testDb.close()
+    testDb = null
   } finally {
+    if (testDb) await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -1236,10 +1241,13 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-slot-code-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_slot_code' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
   fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
-  t.after(() => apiKeyStore.db.close())
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
   const slotRegistry = createSlotIdentityRegistry({ db: apiKeyStore.db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db: apiKeyStore.db, slotRegistry, flushIntervalMs: 0 })
 
@@ -1332,7 +1340,7 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
 })
 
 test('2-state pool projection exposes main_pool, available/restricted/unavailable counts, cache_first strategy, and Gemini weight/max_sessions', async () => {
-  const h = makeHarness({
+  const h = await makeHarness({
     vms: SAMPLE_VMS,
     geminiEnvs: [
       { id: 'gem-env-1', name: 'Gem 1', enabled: true, schedulable: true, weight: 30, models: ['gemini-2.5-pro'] },
@@ -1378,7 +1386,7 @@ test('2-state pool projection exposes main_pool, available/restricted/unavailabl
     assert.equal(p2.members[0].restricted, true)
     assert.ok(p2.members[0].restrict_reasons.includes('rate_limited_429'))
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
