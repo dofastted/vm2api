@@ -9,7 +9,11 @@ import { sealWorkerCredentialFile, writeWorkerCredentialFile } from '../../src/l
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { notifyRustKernelCredentialsSync } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { buildPanelOauthConfig, runSlotOauth } from '../../src/lib/transport/slot-oauth.mjs'
-import { pushCustomKvmSlotCredentials, slotHost } from '../../src/lib/vm/slot-host.mjs'
+import {
+  pushCustomKvmSlotCredentials,
+  pushRemoteCustomKvmSlotCredentials,
+  slotHost,
+} from '../../src/lib/vm/slot-host.mjs'
 
 function makeKvmSlot(t, vm = { id: 'vm-33', runtime: { type: 'kvm' }, kernel: 'crag-debian13', status: 'running' }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-ssot-kvm-'))
@@ -66,6 +70,55 @@ test('pushCustomKvmSlotCredentials strips email and one-way pushes sanitized cre
   const pushedText = Buffer.from(synced[0].content).toString('utf8')
   assert.doesNotMatch(pushedText, /never-guest@example\.com|"email"/)
   assert.equal(JSON.parse(pushedText).claudeAiOauth.refreshToken, 'rt-kvm')
+})
+
+test('node custom-erofs KVM slots project credentials to the node and into the guest agent', async (t) => {
+  const vm = { id: 'vm-41', node_id: 'node-a', runtime: { type: 'kvm' }, kernel: 'crag-debian13', status: 'running' }
+  const { slotDir, homeDir } = makeKvmSlot(t, vm)
+  fs.writeFileSync(
+    path.join(homeDir, '.claude', 'credentials.json'),
+    JSON.stringify({
+      claudeAiOauth: { accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() + 3600_000 },
+    }),
+  )
+  const host = slotHost(vm)
+  assert.equal(host.kind, 'node')
+  assert.notEqual(host.syncCredentials, slotHost({ id: 'vm-42', node_id: 'node-a' }).syncCredentials)
+
+  const order = []
+  const client = {
+    syncFile: async (params) => {
+      order.push(`guest:${params.target}`)
+      return { ok: true, result: { target: params.target } }
+    },
+  }
+  const result = await pushRemoteCustomKvmSlotCredentials(vm, slotDir, {
+    client,
+    pushNodeCredentials: async () => {
+      order.push('node')
+      return { pushed: true }
+    },
+  })
+  assert.equal(result.pushed, true)
+  assert.equal(result.node, true)
+  assert.deepEqual(order, ['node', 'guest:credentials'])
+
+  // A running guest whose agent rejects must fail closed, not report success.
+  await assert.rejects(
+    pushRemoteCustomKvmSlotCredentials(vm, slotDir, {
+      client: { syncFile: async () => ({ ok: false, error: 'agent_unreachable', message: 'down' }) },
+      pushNodeCredentials: async () => ({ pushed: true }),
+      isRunning: async () => true,
+    }),
+    (error) => error.code === 'agent_unreachable',
+  )
+  // Stopped slot: the next boot syncs through the kernel supervisor.
+  const stopped = await pushRemoteCustomKvmSlotCredentials(vm, slotDir, {
+    client: { syncFile: async () => ({ ok: false, error: 'agent_unreachable', message: 'down' }) },
+    pushNodeCredentials: async () => ({ pushed: true }),
+    isRunning: async () => false,
+  })
+  assert.equal(stopped.skipped, true)
 })
 
 test('pushCustomKvmSlotCredentials skips stopped KVM slots and fails closed when running without agent', async (t) => {
