@@ -51,6 +51,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 1,
             },
             PoolMemberConfig {
@@ -61,6 +62,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 2,
             },
         ],
@@ -834,6 +836,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         }],
         ..Default::default()
@@ -985,6 +988,7 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         }],
         ..Default::default()

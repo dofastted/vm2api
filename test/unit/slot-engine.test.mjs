@@ -19,7 +19,10 @@ import {
   parseCragShmProfilePatch,
   parseSlotEnginePolicyPatch,
   parseSlotPolicyTargets,
+  parseSlotPromptMaskOverridePatch,
   personaModeFromPreset,
+  SLOT_PROMPT_MASK_OVERRIDES,
+  normalizeSlotPromptMaskOverride,
   resolveCliSystemLayout,
   resolveInferenceEngine,
   resolveCragKernelVersion,
@@ -381,4 +384,40 @@ test('mode_b_builder_profile and mode_b_max_builders normalize and validate stri
   assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 0 } }).length > 0)
   assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 21 } }).length > 0)
   assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: '4' } }).length > 0)
+})
+
+test('slot prompt_mask_override normalizes, validates, persists, and summarizes cleanly', (t) => {
+  assert.deepEqual(SLOT_PROMPT_MASK_OVERRIDES, ['on', 'off'])
+  assert.equal(normalizeSlotPromptMaskOverride('on'), 'on')
+  assert.equal(normalizeSlotPromptMaskOverride('OFF'), 'off')
+  assert.equal(normalizeSlotPromptMaskOverride('inherit'), null)
+  assert.equal(normalizeSlotPromptMaskOverride(null), null)
+
+  assert.deepEqual(parseSlotPromptMaskOverridePatch('on'), { ok: true, value: 'on' })
+  assert.deepEqual(parseSlotPromptMaskOverridePatch('OFF'), { ok: true, value: 'off' })
+  assert.deepEqual(parseSlotPromptMaskOverridePatch('inherit'), { ok: true, value: '' })
+  assert.deepEqual(parseSlotPromptMaskOverridePatch(''), { ok: true, value: '' })
+  assert.deepEqual(parseSlotPromptMaskOverridePatch(null), { ok: true, value: '' })
+  assert.equal(parseSlotPromptMaskOverridePatch('always').ok, false)
+
+  const onPatch = parseSlotEnginePolicyPatch({ prompt_mask_override: 'on' })
+  assert.equal(onPatch.ok, true)
+  assert.equal(onPatch.patch.prompt_mask_override, 'on')
+  const inheritPatch = parseSlotEnginePolicyPatch({ prompt_mask_override: 'inherit' })
+  assert.equal(inheritPatch.ok, true)
+  assert.equal(inheritPatch.patch.prompt_mask_override, '')
+  assert.equal(parseSlotEnginePolicyPatch({ prompt_mask_override: 'bad' }).ok, false)
+
+  const root = makeRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = writeVm(root, 'vm-mask')
+  persistSlotEnginePolicy(root, 'vm-mask', { prompt_mask_override: 'off' })
+  let saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(saved.prompt_mask_override, 'off')
+  assert.equal(summarizeVm(saved).prompt_mask_override, 'off')
+
+  persistSlotEnginePolicy(root, 'vm-mask', { prompt_mask_override: '' })
+  saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(saved.prompt_mask_override, undefined)
+  assert.equal(summarizeVm(saved).prompt_mask_override, null)
 })

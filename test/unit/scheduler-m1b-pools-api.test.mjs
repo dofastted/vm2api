@@ -4,11 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { filterModelsForPoolAccess, resolvePoolAccessForKey } from '../../src/lib/admin/key-scope.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools-routes.mjs'
-import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import {
+  DEFAULT_ANTHROPIC_PRESET_POOLS,
+  DEFAULT_PRESET_POOLS_SETTING_KEY,
+  SchedulerPoolsRepo,
+  seedDefaultAnthropicPools,
+} from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 
 function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'admin', userId = 'u-admin' } = {}) {
@@ -1374,4 +1380,264 @@ test('2-state pool projection exposes main_pool, available/restricted/unavailabl
   } finally {
     h.cleanup()
   }
+})
+
+test('pool CRUD supports allowed_models persistence, PATCH atomic members update, and pool_model_not_allowed enforcement', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-models-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_pool_models' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    getVms: () => SAMPLE_VMS,
+    apiKeyStore,
+    apiEndpointStore: { listRaw: () => [], list: () => [], get: () => null },
+    geminiScheduler: { listEnvironments: () => [] },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  const created = await callPool('POST', '/api/panel/pools', {
+    name: 'Zero Legacy Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    allowed_models: ['@anthropic:legacy'],
+    members: [{ node_type: 'claude_vm', node_id: 'vm-crag-1', enabled: true }],
+  })
+  assert.equal(created.status, 201)
+  const pool = created.body.data.pool
+  assert.deepEqual(pool.allowed_models, ['@anthropic:legacy'])
+  assert.equal(pool.members.length, 1)
+
+  const patched = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    allowed_models: ['@anthropic:new', 'claude-sonnet-4-6'],
+    members: [{ node_type: 'claude_vm', node_id: 'vm-legacy-1', enabled: true, member_role: 'standby' }],
+  })
+  assert.equal(patched.status, 200)
+  assert.deepEqual(patched.body.data.pool.allowed_models, ['@anthropic:new', 'claude-sonnet-4-6'])
+  assert.equal(patched.body.data.pool.members.length, 1)
+  assert.equal(patched.body.data.pool.members[0].node_id, 'vm-legacy-1')
+  assert.equal(patched.body.data.pool.members[0].member_role, 'standby')
+
+  const denied = resolvePoolAccessForKey({
+    key: {
+      id: 'key-1',
+      pool_binding_mode: 'strict_pool',
+      default_pool_id: pool.id,
+      allowed_pool_ids: [pool.id],
+    },
+    poolsRepo: repo,
+    vms: SAMPLE_VMS,
+    model: 'claude-opus-5',
+  })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.reason, 'pool_model_not_allowed')
+
+  const bad = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    allowed_models: 'not-an-array-or-invalid???',
+  })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.error.code, 'invalid_allowed_models')
+})
+
+test('seedDefaultAnthropicPools idempotency, standby no-op, deleted persistence, and POST /presets/reset preservation', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-presets-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_presets' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+  let syncCalls = 0
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    apiKeyStore,
+    getVms: () => [{ id: 'vm-crag-1', name: 'CRAG 1', platform: 'anthropic', prompt_mask_override: 'on' }],
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => [] },
+    schedulerRuntime: {
+      syncConfigNow: async () => {
+        syncCalls += 1
+      },
+    },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  // Standby must perform zero DB reads/writes.
+  const standbyPoisonDb = {
+    prepare() {
+      throw new Error('standby must not query database')
+    },
+  }
+  const standbyRes = seedDefaultAnthropicPools({ db: standbyPoisonDb, isStandby: true })
+  assert.equal(standbyRes.skipped, true)
+  assert.equal(standbyRes.reason, 'standby')
+  assert.equal(standbyRes.created, 0)
+  assert.equal(standbyRes.restored, 0)
+
+  // First seed creates the 3 default Anthropic preset pools.
+  const first = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(first.skipped, false)
+  assert.equal(first.created, DEFAULT_ANTHROPIC_PRESET_POOLS.length)
+  assert.equal(first.pools.length, 3)
+
+  const minimal = repo.get('preset_anthropic_official_minimal')
+  const full = repo.get('preset_anthropic_official_full')
+  const zero = repo.get('preset_anthropic_zero_inject')
+  assert.equal(minimal?.system_prompt_mode, 'official')
+  assert.equal(minimal?.system_prompt_preset, 'official')
+  assert.equal(full?.system_prompt_mode, 'official')
+  assert.equal(full?.system_prompt_preset, 'official_full')
+  assert.equal(zero?.system_prompt_mode, 'zero_inject')
+
+  // Second seed is idempotent.
+  const second = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(second.created, 0)
+
+  // Deleting a seeded pool stays deleted across restarts without forceReset.
+  await callPool('DELETE', '/api/panel/pools/preset_anthropic_zero_inject')
+  assert.equal(repo.get('preset_anthropic_zero_inject'), null)
+  const afterDelete = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(afterDelete.created, 0)
+  assert.equal(repo.get('preset_anthropic_zero_inject'), null)
+
+  // Customize minimal preset's members, allowed_models, prompt_mask_mode, API key binding, and prompt_mode.
+  const patchRes = await callPool('PATCH', '/api/panel/pools/preset_anthropic_official_minimal', {
+    allowed_models: ['@anthropic:legacy'],
+    prompt_mask_mode: 'on',
+    system_prompt_mode: 'override',
+    system_prompt_text: 'temporary user override',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-crag-1', enabled: true, prompt_mask_override: 'off' }],
+  })
+  assert.equal(patchRes.status, 200)
+  const createdKey = apiKeyStore.create({ name: 'preset-key' })
+  repo.setKeyBindings(createdKey.id, ['preset_anthropic_official_minimal'], {
+    defaultPoolId: 'preset_anthropic_official_minimal',
+    bindingMode: 'strict_pool',
+  })
+
+  // Operator-triggered reset recreates deleted preset and restores preset prompt defaults,
+  // while preserving members, allowed_models, prompt_mask_mode, and API key bindings.
+  const resetRes = await callPool('POST', '/api/panel/pools/presets/reset', {})
+  assert.equal(resetRes.status, 200)
+  assert.equal(resetRes.body.data.created, 1)
+  assert.ok(resetRes.body.data.restored >= 1)
+  assert.ok(syncCalls >= 1)
+
+  const recreatedZero = repo.get('preset_anthropic_zero_inject')
+  assert.equal(recreatedZero?.system_prompt_mode, 'zero_inject')
+
+  const restoredMinimal = repo.get('preset_anthropic_official_minimal')
+  assert.equal(restoredMinimal.system_prompt_mode, 'official')
+  assert.equal(restoredMinimal.system_prompt_preset, 'official')
+  assert.equal(restoredMinimal.prompt_mask_mode, 'on')
+  assert.deepEqual(restoredMinimal.allowed_models, ['@anthropic:legacy'])
+  assert.equal(restoredMinimal.members.length, 1)
+  assert.equal(restoredMinimal.members[0].node_id, 'vm-crag-1')
+  assert.equal(restoredMinimal.members[0].prompt_mask_override, 'off')
+
+  const bound = repo.listBindingsByKey(createdKey.id)
+  assert.ok(bound.some((b) => b.pool_id === 'preset_anthropic_official_minimal'))
+  const seedSetting = apiKeyStore.db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .get(DEFAULT_PRESET_POOLS_SETTING_KEY)
+  assert.ok(seedSetting?.value)
+})
+
+test('pool prompt_mask_mode and member prompt_mask_override CRUD + validation + provider locking', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-mask-crud-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_mask_crud' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    apiKeyStore,
+    getVms: () => [
+      { id: 'vm-mask-on', name: 'VM On', platform: 'anthropic', prompt_mask_override: 'on' },
+      { id: 'vm-codex-1', name: 'Codex 1', platform: 'openai', family: 'codex', codex_kernel: true },
+    ],
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => [] },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  const badMode = await callPool('POST', '/api/panel/pools', {
+    name: 'Bad Mask Mode Pool',
+    provider_scope: 'anthropic',
+    prompt_mask_mode: 'always',
+  })
+  assert.equal(badMode.status, 400)
+  assert.equal(badMode.body.error.code, 'invalid_prompt_mask_mode')
+
+  const badMember = await callPool('POST', '/api/panel/pools', {
+    name: 'Bad Member Mask Pool',
+    provider_scope: 'anthropic',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'bad' }],
+  })
+  assert.equal(badMember.status, 400)
+  assert.equal(badMember.body.error.code, 'invalid_prompt_mask_override')
+
+  const created = await callPool('POST', '/api/panel/pools', {
+    name: 'Mask Enabled Pool',
+    provider_scope: 'anthropic',
+    prompt_mask_mode: 'on',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'off' }],
+  })
+  assert.equal(created.status, 201)
+  const pool = created.body.data.pool
+  assert.equal(pool.prompt_mask_mode, 'on')
+  assert.equal(pool.members[0].prompt_mask_override, 'off')
+  assert.equal(pool.members[0].slot_prompt_mask_override, 'on')
+
+  const updated = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    prompt_mask_mode: 'off',
+  })
+  assert.equal(updated.status, 200)
+  assert.equal(updated.body.data.pool.prompt_mask_mode, 'off')
+
+  const putMembers = await callPool('PUT', `/api/panel/pools/${pool.id}/members`, {
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'inherit' }],
+  })
+  assert.equal(putMembers.status, 200)
+  assert.equal(putMembers.body.data.pool.members[0].prompt_mask_override, null)
+  assert.equal(putMembers.body.data.pool.members[0].slot_prompt_mask_override, 'on')
+
+  // OpenAI / Google pools lock prompt_mask_mode to 'off'.
+  const openaiPool = await callPool('POST', '/api/panel/pools', {
+    name: 'OpenAI Locked Mask',
+    provider_scope: 'openai',
+    prompt_mask_mode: 'on',
+    members: [{ node_type: 'codex_vm', node_id: 'vm-codex-1' }],
+  })
+  assert.equal(openaiPool.status, 201)
+  assert.equal(openaiPool.body.data.pool.prompt_mask_mode, 'off')
 })

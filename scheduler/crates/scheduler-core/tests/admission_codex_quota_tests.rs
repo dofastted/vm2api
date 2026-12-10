@@ -74,6 +74,7 @@ fn pool_with(node: BackendNodeConfig) -> PoolConfig {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         }],
         ..Default::default()
@@ -525,6 +526,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         member_role: MemberRole::Active,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: ord,
     };
 
@@ -782,6 +784,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                     PoolMemberConfig {
@@ -792,6 +795,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 2,
                     },
                 ],
@@ -1095,6 +1099,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                     PoolMemberConfig {
@@ -1105,6 +1110,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 2,
                     },
                 ],
@@ -1358,6 +1364,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                     PoolMemberConfig {
@@ -1368,6 +1375,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 2,
                     },
                 ],
@@ -1632,6 +1640,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
         member_role: MemberRole::Active,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: ord,
     };
 
@@ -2071,6 +2080,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()

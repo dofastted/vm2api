@@ -617,6 +617,7 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -1161,6 +1162,7 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -1579,6 +1581,7 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -2091,6 +2094,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -2105,6 +2109,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -2119,6 +2124,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -2693,6 +2699,7 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -3060,6 +3067,7 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -3074,6 +3082,7 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -3595,6 +3604,7 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -3806,6 +3816,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -4167,6 +4178,7 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -4548,6 +4560,7 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -4916,6 +4929,7 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     },
                     PoolMemberConfig {
@@ -4926,6 +4940,7 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                 ],
@@ -5344,6 +5359,7 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -5359,6 +5375,7 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -5369,6 +5386,7 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -5384,6 +5402,7 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -5729,6 +5748,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -5743,6 +5763,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -5869,6 +5890,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -6217,6 +6239,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                     PoolMemberConfig {
@@ -6227,6 +6250,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 2,
                     },
                 ],
@@ -6703,6 +6727,7 @@ async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -7296,6 +7321,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -7306,6 +7332,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                             member_role: MemberRole::Active,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                         PoolMemberConfig {
@@ -7316,6 +7343,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                             member_role: MemberRole::Standby,
                             weight_tier_override: None,
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 3,
                         },
                     ],
@@ -7331,6 +7359,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()

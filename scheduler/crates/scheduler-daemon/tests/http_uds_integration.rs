@@ -56,6 +56,7 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: i as i32,
         });
     }
@@ -2233,6 +2234,7 @@ async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()

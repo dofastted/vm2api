@@ -50,6 +50,7 @@ fn member(key: &str, id: &str, role: MemberRole, order: i32) -> PoolMemberConfig
         member_role: role,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: order,
     }
 }
@@ -2675,6 +2676,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     },
                     PoolMemberConfig {
@@ -2685,6 +2687,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                 ],
@@ -3005,6 +3008,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()
