@@ -858,3 +858,83 @@ test('#3573: standby nodes and an already running sync do not trigger the config
   assert.equal(state.attempts, 3, 'a tick during an in-flight retry must not queue another pass')
   assert.equal(state.committed.length, 2)
 })
+
+test('I2-1: embedded Rust gateway skips direct Node PG writes in unrestNode and deleteSticky', async (t) => {
+  const prevEmbedded = process.env.KIN_GATEWAY_EMBEDDED
+  t.after(() => {
+    if (prevEmbedded === undefined) delete process.env.KIN_GATEWAY_EMBEDDED
+    else process.env.KIN_GATEWAY_EMBEDDED = prevEmbedded
+  })
+
+  let pgQueries = 0
+  let penaltySelects = 0
+  const fakePgPool = {
+    async query(sql) {
+      if (/^\s*SELECT\b[\s\S]*scheduler_node_penalties/i.test(String(sql))) {
+        penaltySelects += 1
+        return {
+          rowCount: 1,
+          rows: [{ node_type: 'claude_vm', node_id: 'vm-1', cooldown_until_ms: Date.now() + 60_000 }],
+        }
+      }
+      pgQueries += 1
+      return { rowCount: 1, rows: [] }
+    },
+  }
+  const calls = []
+  const fakeClient = {
+    isStandby: false,
+    stopped: false,
+    async unrestNode(payload) {
+      calls.push({ op: 'unrest', payload })
+      return { ok: true, cleared_cooldowns: 1, sink_cleared: false }
+    },
+    async deleteSticky(filter) {
+      calls.push({ op: 'deleteSticky', filter })
+      return {
+        ok: true,
+        deleted: 1,
+        reset_watermarks: [{ scope_key: 'pool_a:claude:sess-1', reset_generation: 2, updated_at_ms: Date.now() }],
+      }
+    },
+    async shutdown() {},
+  }
+  const runtime = createSchedulerRuntime({
+    client: fakeClient,
+    pgPool: fakePgPool,
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: false })
+  })
+
+  // 1. Embedded mode: Rust owns persistence drain, so Node must NOT dual-write PG.
+  process.env.KIN_GATEWAY_EMBEDDED = '1'
+  // Prime the Node-side active-penalties cache: a second read inside the TTL is served from it.
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  assert.equal(penaltySelects, 1, 'a second read inside the TTL must come from the cache')
+  const unrestEmbedded = await runtime.unrestNode('claude_vm:vm-1')
+  assert.equal(unrestEmbedded.unrested, true)
+  assert.equal(unrestEmbedded.db_cleared, 0)
+  // Embedded mode skips the PG delete branch, which used to be the only place the cache was dropped:
+  // the cache must still be gone, so the next read goes back to the database.
+  await runtime.refreshActiveNodePenaltiesAsync(Date.now())
+  assert.equal(penaltySelects, 2, 'unrestNode must drop the Node-side penalties cache in embedded mode too')
+  const delEmbedded = await runtime.deleteSticky({ pool_id: 'pool_a', session_id: 'sess-1' })
+  assert.equal(delEmbedded.deleted, 1)
+  assert.equal(delEmbedded.db_deleted, 0)
+  assert.equal(pgQueries, 0, 'embedded mode must not execute direct PG writes for unrest/deleteSticky')
+
+  // 2. Non-embedded (legacy standalone scheduler sidecar): Node still clears PG directly.
+  process.env.KIN_GATEWAY_EMBEDDED = '0'
+  const unrestLegacy = await runtime.unrestNode('claude_vm:vm-1')
+  assert.equal(unrestLegacy.db_cleared, 1)
+  const delLegacy = await runtime.deleteSticky({ pool_id: 'pool_a', session_id: 'sess-1' })
+  assert.equal(delLegacy.db_deleted, 1)
+  assert.ok(pgQueries >= 2, 'non-embedded mode must still clear PG directly')
+  assert.equal(calls.length, 4)
+})

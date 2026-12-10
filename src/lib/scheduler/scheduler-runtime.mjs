@@ -5899,8 +5899,9 @@ export class SchedulerRuntime {
     if (credentialReplaced) payload.credential_replaced = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
+    this.#activePenaltiesCache = null
     let dbCleared = 0
-    if (opts.clearDbPenalties !== false && !this.isStandby) {
+    if (opts.clearDbPenalties !== false && !this.isStandby && !isEmbeddedRustGateway()) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
@@ -6093,7 +6094,7 @@ export class SchedulerRuntime {
     this.invalidateLiveSnapshot()
 
     let dbDeleted = 0
-    if (opts.clearDb !== false && !this.isStandby) {
+    if (opts.clearDb !== false && !this.isStandby && !isEmbeddedRustGateway()) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
       const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
