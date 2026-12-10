@@ -112,7 +112,9 @@ if (
     ],
     { stdio: 'inherit', env: { ...process.env, VM2API_CHECK_SLOT_HELD: '1' } },
   )
-  process.exit(gated.status ?? 1)
+  // No bash, or it could not start: run without a slot, as check-slot.sh does without flock.
+  if (gated.error) console.error(`could not queue for a check slot (${gated.error.message}); running without one`)
+  else process.exit(gated.status ?? 128 + (os.constants.signals[gated.signal] ?? 0))
 }
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
