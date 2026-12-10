@@ -6729,11 +6729,12 @@ impl FailoverRunner {
                         }
                     }
 
-                    // Google 429 failover + poison stop-loss:
+                    // Google 429 failover + optional poison stop-loss (default off):
                     // Cool the failing account and switch to another healthy account first;
-                    // only trigger session stop-loss if multiple distinct accounts hit the same
-                    // 429 (poison request) or no switch budget remains.
-                    if gemini_ban_eligible_429 {
+                    // only trigger session stop-loss when `refusal_gemini_429_block_enabled` is
+                    // explicitly enabled and multiple distinct accounts hit the same 429 or no
+                    // switch budget remains.
+                    if gemini_ban_eligible_429 && self.pre_dispatch().gemini_429_block_enabled() {
                         gemini_429_nodes_hit.insert(node.node_key.clone());
                         if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
                         {
@@ -7545,6 +7546,7 @@ impl FailoverRunner {
                                 continue;
                             }
                             if target_channel == TargetChannel::GeminiCrag
+                                && self.pre_dispatch().gemini_429_block_enabled()
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
                                     Some(err.code.as_str()),
@@ -8279,6 +8281,7 @@ impl FailoverRunner {
                                     continue;
                                 }
                                 if target_channel == TargetChannel::GeminiCrag
+                                    && self.pre_dispatch().gemini_429_block_enabled()
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
