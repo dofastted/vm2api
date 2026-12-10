@@ -12,6 +12,7 @@
 
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { StringDecoder } from 'node:string_decoder'
 import ssh2 from 'ssh2'
 import { createAuthHandler } from './ssh-auth.mjs'
 
@@ -86,6 +87,7 @@ export function connectSsh({
       if (settled) return
       settled = true
       client.end()
+      sock?.destroy?.()
       reject(err)
     }
     client.once('ready', () => {
@@ -110,24 +112,28 @@ export function connectSsh({
     })
     client.once('close', () => fail(new ClusterError(502, 'ssh_closed', 'SSH 连接在就绪前关闭')))
 
-    client.connect({
-      host,
-      port,
-      username,
-      ...(sock ? { sock } : {}),
-      readyTimeout: readyTimeoutMs,
-      keepaliveInterval: KEEPALIVE_INTERVAL_MS,
-      keepaliveCountMax: KEEPALIVE_COUNT_MAX,
-      hostVerifier: (keyBlob) => {
-        hostKey = { alg: hostKeyAlgorithm(keyBlob), sha256: hostKeyDigest(keyBlob) }
-        if (expectedSha256 && hostKey.sha256 !== expectedSha256) {
-          mismatch = true
-          return false
-        }
-        return true
-      },
-      authHandler: createAuthHandler({ username, authType, password, privateKey, passphrase }),
-    })
+    try {
+      client.connect({
+        host,
+        port,
+        username,
+        ...(sock ? { sock } : {}),
+        readyTimeout: readyTimeoutMs,
+        keepaliveInterval: KEEPALIVE_INTERVAL_MS,
+        keepaliveCountMax: KEEPALIVE_COUNT_MAX,
+        hostVerifier: (keyBlob) => {
+          hostKey = { alg: hostKeyAlgorithm(keyBlob), sha256: hostKeyDigest(keyBlob) }
+          if (expectedSha256 && hostKey.sha256 !== expectedSha256) {
+            mismatch = true
+            return false
+          }
+          return true
+        },
+        authHandler: createAuthHandler({ username, authType, password, privateKey, passphrase }),
+      })
+    } catch (err) {
+      fail(new ClusterError(502, 'ssh_connect_failed', `SSH 连接失败：${err?.message || err}`))
+    }
   })
 }
 
@@ -486,18 +492,27 @@ export function execCollect(client, command, { timeoutMs = 30_000, maxBytes = 1 
       let stdout = ''
       let stderr = ''
       let code = null
-      const cap = (cur, chunk) => (cur.length >= maxBytes ? cur : (cur + chunk.toString('utf8')).slice(-maxBytes))
+      const outDec = new StringDecoder('utf8')
+      const errDec = new StringDecoder('utf8')
+      const appendPrefix = (cur, text) => (cur.length >= maxBytes ? cur : cur + text.slice(0, maxBytes - cur.length))
+      const appendTail = (cur, text) => {
+        if (!text) return cur
+        if (text.length >= maxBytes) return text.slice(-maxBytes)
+        return cur.length + text.length <= maxBytes ? cur + text : (cur + text).slice(-maxBytes)
+      }
       stream.on('data', (chunk) => {
-        stdout = cap(stdout, chunk)
+        stdout = appendPrefix(stdout, outDec.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
       })
       stream.stderr.on('data', (chunk) => {
-        stderr = cap(stderr, chunk)
+        stderr = appendTail(stderr, errDec.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
       })
       stream.on('exit', (exitCode) => {
         code = exitCode
       })
       stream.on('close', () => {
         clearTimeout(timer)
+        stdout = appendPrefix(stdout, outDec.end())
+        stderr = appendTail(stderr, errDec.end())
         resolve({ code, stdout, stderr })
       })
     })
