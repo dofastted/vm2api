@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.151 — 2026-12-10 · Codex 已有凭据再次导入不再因期望代次写死 0 而 `409 generation_conflict`（#3843，接管 #3839，Fixes #3833）
+
+- **Codex 凭据导入：调用方没传期望的 `credential_generation` 时先读内核当前代次**（#3843，接管 dofastted 的 #3839；原提交保留为祖先；我只多一个提交）：
+  - 改前：`importCodexAccountCredential` 在调用方（`commitImportedCodexVm`、`vm-package.mjs`）没传 `expected_credential_generation` 时写死 0。内核导入的比较是“凭据文件不存在则 0，否则当前代次”，所以对**已有凭据**的槽位再次 OAuth 授权必然 `409 generation_conflict`（#3833，我在 dev 上用探针复现）。
+  - 改后：调用方省略时先 `GET /internal/v1/accounts/:ref/health` 读 `credential_generation`，再 `PUT`；遇到 `409 generation_conflict` 最多重试 3 次；显式传值则跳过 health、不重试；显式值非法返回 400；health 失败或缺少该字段返回错误，不静默退回 0。
+  - **我在 #3839 里发现并修了一个缺陷**：`codexUdsRequest` 把响应 body 展开到结果上，body 里的 `ok`（内核 health 的账号健康标志，凭据缺失或需要重新授权时为 `false`）会盖掉传输层的 `ok`；#3839 用 `!health.ok` 判断“内核是否回答”，结果**新账号首次导入**（health 的 `credential_generation` 为 `null`）会回归失败，**需要重新授权的账号再导入**（正是 #3833 的场景）也没修好。改为用 HTTP 状态判断，并把显式 `null` 按内核语义当 0；键缺失仍报 502。
+  - **行为变化**：调用方省略期望代次时，导入前多一次 `GET health`；新账号与需要重新授权的账号现在能导入；导入请求的序列变了（`GET` + `PUT`，冲突时重复）。
+- **测试**：#3839 自带的用例并入既有 `codex-kernel-client.test.mjs` 与 `codex-reauth-unrest.test.mjs`；我在 `codex-kernel-client.test.mjs` 的同一条用例里加了 6c 一段（新账号、需要重新授权两个 health 形状），不新增用例或文件。
+- **验证**（接管 PR #3843 的合并树，最新 `dev` 上）：`npm run test:ci` 296/296；Codex 客户端 / 重新授权 / 打包相关共 14 个 stem，10 个文件产生结果，逐个对照 dev 基线：8 个完全相同，另 2 个是新增用例所在的文件（`codex-kernel-client` 24 → 25、`codex-reauth-unrest` 6 → 7）；GitHub `backend` / `ci` 绿。
+  - 探针（假内核按 `kin-codex-kernel` 源码语义写）：dev——新账号成功，已有凭据的两种情况都 409；#3839 原样——新账号失败、健康账号成功、需要重新授权失败；本版——三种都成功。
+  - 手破 4 处全部被拦下（改回 `!health.ok` 即 #3839 原样；`null` 不当 0；键缺失也当 0；去掉状态码判断）；#3839 自带用例对第一项存活（它的假 health 恒为 `ok: true`）。
+  - **没有验证**：真实 Codex 内核与真实账号；Node 22 容器复跑；我没有重新验证作者的 3 次重试上限对各变异的敏感度。
+
 ## 2.0.150 — 2026-12-10 · 修复 Gemini 账号被误判 `VALIDATION_REQUIRED` 而长期不可调度（#3834，接管 #3832）、Google/Gemini 风控默认不拦截并加固 Rust WAF（#3825）、钉选 CRAG 6.0.15 调用方工具契约隔离（#3831）
 
 本版一次带出三个合并：#3834 是你要求的紧急修复；#3825、#3831 在 v2.0.149 之后已经合入 `dev`，由另一个会话合并并在 `ph24` / `claudeify` 做过金丝雀，发版时一并带出（发版链要求 CHANGELOG 覆盖全部未发布合并）。
