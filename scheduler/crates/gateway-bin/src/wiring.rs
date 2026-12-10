@@ -829,13 +829,6 @@ impl WiredGatewayRuntime {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut ticks: u64 = 0;
-                let is_active_leader =
-                    |eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinator>>| -> bool {
-                        eng.role() != Role::Standby
-                            && coord
-                                .as_ref()
-                                .is_none_or(|h| h.role() == GatewayRole::Leader)
-                    };
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -1240,6 +1233,16 @@ fn spawn_on_demand_pg_notify_listener(
         )
         .await;
     })
+}
+
+/// Whether this process may write scheduler state to PostgreSQL: the engine must not be in Standby and,
+/// when a blue-green handover coordinator exists, it must be the Leader. Both must hold: the engine role
+/// is what a Standby start / SIGUSR1 demotion sets, the handover role is what the flock decides.
+fn is_active_leader(eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinator>>) -> bool {
+    eng.role() != Role::Standby
+        && coord
+            .as_ref()
+            .is_none_or(|h| h.role() == GatewayRole::Leader)
 }
 
 #[cfg(test)]
@@ -1672,5 +1675,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn persistence_is_leader_only_on_both_the_engine_and_the_handover_role() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let coord = |role| {
+            Some(Arc::new(HandoverCoordinator::with_options(
+                role,
+                None,
+                std::env::temp_dir(),
+                false,
+                100,
+            )))
+        };
+        // Neither side is Standby: may persist; a missing coordinator (no blue-green) is fine.
+        assert!(is_active_leader(&engine, &None));
+        assert!(is_active_leader(&engine, &coord(GatewayRole::Leader)));
+        // Only the handover side says no: a Standby or Draining gateway must not persist.
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Standby)));
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Draining)));
+        // Only the engine side says no: Standby engine must not persist even when the handover says Leader
+        // or there is no coordinator at all.
+        engine.set_role(Role::Standby);
+        assert!(!is_active_leader(&engine, &None));
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Leader)));
     }
 }
