@@ -586,6 +586,7 @@ export function defaultJevConfig() {
     enabled: false,
     hard_regex_enabled: true,
     openai_platform_enabled: false,
+    google_platform_enabled: false,
     account_types: [],
     account_plan_types: [],
     account_platform_plans: [],
@@ -1128,6 +1129,7 @@ export function normalizeJevConfig(raw) {
     enabled: raw.enabled === true,
     hard_regex_enabled: raw.hard_regex_enabled !== false,
     openai_platform_enabled: raw.openai_platform_enabled === true,
+    google_platform_enabled: raw.google_platform_enabled === true,
     account_types: accountTypes,
     account_plan_types: accountPlanTypes,
     account_platform_plans: accountPlatformPlans,
@@ -1168,6 +1170,7 @@ export function publicJevConfig(cfg) {
     enabled: c.enabled,
     hard_regex_enabled: c.hard_regex_enabled,
     openai_platform_enabled: c.openai_platform_enabled,
+    google_platform_enabled: c.google_platform_enabled,
     account_types: [...c.account_types],
     account_plan_types: [...c.account_plan_types],
     account_platform_plans: [...c.account_platform_plans],
@@ -1209,6 +1212,7 @@ export function publicJevConfig(cfg) {
       expand_base64: true,
       strip_reminders: true,
       openai_platform_enabled: false,
+      google_platform_enabled: false,
       account_types: [],
       account_plan_types: [],
       account_platform_plans: [],
@@ -1315,7 +1319,14 @@ export function validateJevPatch(body = {}) {
     const n = Number(body.max_state_chars)
     if (!Number.isInteger(n) || n < 256 || n > 64000) problems.push('max_state_chars 必须是 256–64000 的整数')
   }
-  for (const key of ['block_if_below', 'fail_open', 'expand_base64', 'strip_reminders', 'openai_platform_enabled']) {
+  for (const key of [
+    'block_if_below',
+    'fail_open',
+    'expand_base64',
+    'strip_reminders',
+    'openai_platform_enabled',
+    'google_platform_enabled',
+  ]) {
     if (Object.hasOwn(body, key) && typeof body[key] !== 'boolean') problems.push(`${key} 必须是布尔`)
   }
   for (const key of ['account_types', 'account_plan_types', 'account_platform_plans', 'account_ids']) {

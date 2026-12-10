@@ -26,6 +26,7 @@ export const REFUSAL_SIMILARITY_SETTING = 'refusal_similarity_enabled'
 export const REFUSAL_SIMILARITY_VALUE_SETTING = 'refusal_similarity'
 export const REFUSAL_DEVICE_BLOCK_SETTING = 'refusal_device_block_enabled'
 export const REFUSAL_SESSION_BLOCK_SETTING = 'refusal_session_block_enabled'
+export const REFUSAL_GEMINI_429_BLOCK_SETTING = 'refusal_gemini_429_block_enabled'
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 export const RISK_AUDIT_SETTING = 'risk_audit_policy'
 export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
@@ -1957,6 +1958,11 @@ function flagOn(value) {
   return !(value === false || value === 0 || value === '0' || value === 'false')
 }
 
+function flagOnDefaultOff(value) {
+  if (value == null || value === '') return false
+  return flagOn(value)
+}
+
 /** Panel policy. Missing settings stay on, with similarity at 90. */
 export function refusalGuardPolicy(readSetting) {
   const read = typeof readSetting === 'function' ? readSetting : () => undefined
@@ -1975,6 +1981,8 @@ export function refusalGuardPolicy(readSetting) {
     risk_audit: validAudit ? audit : { ...DEFAULT_RISK_POLICY },
     // Independent of `enabled`: a refused session stops even with the prompt cache off.
     session_block_enabled: flagOn(read(REFUSAL_SESSION_BLOCK_SETTING, true)),
+    // Google/Gemini 429 stop-loss & 10-minute session ban defaults to OFF.
+    gemini_429_block_enabled: flagOnDefaultOff(read(REFUSAL_GEMINI_429_BLOCK_SETTING, false)),
   }
 }
 
@@ -2068,6 +2076,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (Object.hasOwn(body, 'session_block_enabled') && typeof body.session_block_enabled !== 'boolean') {
     problems.push('session_block_enabled 必须是布尔')
   }
+  if (Object.hasOwn(body, 'gemini_429_block_enabled') && typeof body.gemini_429_block_enabled !== 'boolean') {
+    problems.push('gemini_429_block_enabled 必须是布尔')
+  }
   if (Object.hasOwn(body, 'similarity') && normalizeRefusalSimilarity(body.similarity) == null) {
     problems.push('similarity 只能是 80、85、90、95')
   }
@@ -2081,6 +2092,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   }
   if (typeof body.session_block_enabled === 'boolean') {
     settings.set(REFUSAL_SESSION_BLOCK_SETTING, body.session_block_enabled)
+  }
+  if (typeof body.gemini_429_block_enabled === 'boolean') {
+    settings.set(REFUSAL_GEMINI_429_BLOCK_SETTING, body.gemini_429_block_enabled)
   }
   if (Object.hasOwn(body, 'similarity')) {
     settings.set(REFUSAL_SIMILARITY_VALUE_SETTING, normalizeRefusalSimilarity(body.similarity))
