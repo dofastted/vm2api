@@ -598,8 +598,10 @@ test('Gemini routes mirror pool policy: fail stays schedulable, dead is unavaila
     const rebindFail = await run('PUT', `${environmentPath}/proxy`, { proxy_id: bound.id })
     assert.equal(rebindFail.status, 409)
     assert.equal(rebindFail.body.error.code, 'gemini_proxy_unavailable')
+    // A successful test-chat clears a stale eligibility block from a detached tail (void async), so where
+    // `clear-eligibility` lands among the other calls depends on timing: its own test asserts it is made.
     assert.deepEqual(
-      operations.map(([operation]) => operation),
+      operations.map(([operation]) => operation).filter((operation) => operation !== 'clear-eligibility'),
       ['get', 'proxy-probe', 'get', 'get'],
     )
   }

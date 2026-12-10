@@ -5928,7 +5928,9 @@ export function createGeminiPanelHandler({
           clear: true,
         })
         slotPrefs.clearUnschedulable(id)
-        await callHost('clear-eligibility', { id, verified: false }).catch(() => null)
+        try {
+          await callHost('clear-eligibility', { id, verified: false })
+        } catch {}
         await geminiScheduler?.clearRestriction?.(id)
         try {
           const slotId = canonicalSlotId(id, 'gemini')
@@ -6231,7 +6233,9 @@ export function createGeminiPanelHandler({
           } catch {}
         }
         slotPrefs.clearUnschedulable(id)
-        await callHost('clear-eligibility', { id, verified: false }).catch(() => null)
+        try {
+          await callHost('clear-eligibility', { id, verified: false })
+        } catch {}
         await geminiScheduler?.clearRestriction?.(id)
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_proxy')
