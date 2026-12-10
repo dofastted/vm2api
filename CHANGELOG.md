@@ -1,6 +1,19 @@
 # Changelog
 
 
+## 2.0.144 — 2026-12-10 · 账号池删除补全引用检查并与 `scheduler_pools` 同事务双写、Key 绑池并发串行化；稳定 `panel-public-boot` 测试（#3342、#3802）
+
+- **账号池（`vm_pools`）一致性加固**（#3342，外部作者 Niutopia；作者原头合入，我未改动）：
+  - 改前：① `deleteVmPoolAsync` 只数 `api_keys.vm_pool_id`。我在 dev 上实测，只被 `api_key_pool_bindings` 引用（`vm_pool_id` 为空）的池可以被删除，绑定被静默带走；面板绑 Key 只把默认池写进 `vm_pool_id`，所以多池 Key 的非默认池会踩到。② `vm_pools` 与 `scheduler_pools` 的镜像写入在池写入之后另行执行，且函数体包在 `try { … } catch {` 里，失败被吞，两边会不一致。③ 删池与 Key 新增 / 更新没有互斥。
+  - 改后：① 删池同时数 `vm_pool_id`、`default_pool_id`、`api_key_pool_bindings`，被引用时 409 `vm_pool_in_use`；② 池创建 / 更新 / 删除与 `scheduler_pools` 镜像在同一个数据库事务里，任一失败整体回滚（`scheduler_pool_name_taken` 等映射为 409），`vm_ids` 去重，成员唯一键冲突映射为 `vm_in_other_pool`；③ 带 `vm_pool_id` 的 Key 新增 / 更新与删池在事务里取按池的 `pg_advisory_xact_lock`，锁内再确认池存在（路由层本来就校验池存在，这是防并发的第二道）。
+  - **行为变化**：删池在“仅被绑定表或 `default_pool_id` 引用”时由成功变为 409；镜像失败不再被吞，会让池写入整体失败；带 `vm_pool_id` 的 Key 新增 / 更新多一次事务和一把按池的锁。没有迁移，没有配置项变化。
+- **稳定 `panel-public-boot` 测试**（#3802，外部作者 Niutopia；作者原头合入）：`3-OS machine_profile` 用例断言 `cpu_cores >= 8`，而画像目录里有 6 核机型，该断言时不时失败（同用例单跑 25 次，dev 失败 7 次、PR 0 次）。改为断言公开特征携带画像自己的 `cpu_cores`。只改测试，无生产变化。
+- **验证**：
+  - 验证树为 `origin/dev` 合入 #3342：`npm run test:ci` 295/295；`vm-pools.test.mjs` dev 基线 0/3（仍用已删除的 SQLite 夹具）-> 8/8；`impact-tests` 选出的 70 个关联文件，在同一个 dev 提交上对照基线与 PR 树，69 个完全相同（其中 19 个基线上本来就有失败，我没有逐个查原因），唯一不同的是 `vm-pools`。#3802 在独立的 dev 合并树上验证（与 #3342 无共同文件，没有在两者合并后的树上整体再跑）。
+  - 手破 #3342 共 15 处：11 处被拦下；存活 4 处：3 处是冗余防线（计数里的 `default_pool_id` / 绑定表两臂互为冗余、`vm-pools.mjs` 的去重与 repo 层重复），**1 处是未覆盖路径**：`isMemberUniqueViolation` 整个改成恒假仍全绿，“并发 23505 映射为 `vm_in_other_pool`”这条映射没有用例。#3802 的断言对 `cpu_cores` 派生的常数 / 加一变异都变红。
+  - 未验证：真实控制面上的建池 / 绑 Key / 删池端到端；多实例（蓝绿）下的锁行为；线上存量数据里“仅绑定表引用的池”的盘点；Node 22 容器复跑；`ph24`。
+
+
 ## 2.0.143 — 2026-12-10 · 修复后端 `ws` / `ip-address` 与 Web `zod` / `vite` / `seroval` / `decode-uri-component` 的已知安全公告（#3478）
 
 - **依赖安全补丁**（#3478，外部作者 DNAlec；作者原头合入，我未改动）：
