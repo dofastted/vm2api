@@ -9723,7 +9723,7 @@ impl FailoverRunner {
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id: session_id_for_log(fallback_session_seed),
-                    reasoning_effort,
+                    actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
                     effective_cache_ttl: None,
