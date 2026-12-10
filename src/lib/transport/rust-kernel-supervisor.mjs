@@ -1555,11 +1555,17 @@ export function writeKernelConfig(
           ...(shmProfile ? { shmProfile } : {}),
         }
       : null
+  const kind = runtimeKind(record)
   // Only emit 3-OS machine_profile when the slot actually has one (never lazily migrate
-  // legacy slots here) AND the active CRAG kernel advertises `slot_machine_profile_v1`
+  // legacy slots here), is NOT a dedicated KVM guest (KVM guests use real Guest OS facts
+  // directly inside CRAG), AND the active CRAG kernel advertises `slot_machine_profile_v1`
   // or CRAG version >= 5.0.2 (preserves legacy `dmi_dir` on `crag-v2 <= 5.0.0`).
   const activeMachineProfile =
-    !host.native && !isCodexVm(record) && target.machine_profile && typeof target.machine_profile === 'object'
+    kind !== 'kvm' &&
+    !host.native &&
+    !isCodexVm(record) &&
+    target.machine_profile &&
+    typeof target.machine_profile === 'object'
       ? target.machine_profile
       : null
   const kernelSupportsMachineProfile = supportsSlotMachineProfileKernel({
@@ -1567,7 +1573,7 @@ export function writeKernelConfig(
     capabilities: capabilities || target?.workerStatus?.capabilities || null,
     version: cragVersion || null,
   })
-  const emitMachineProfileToKernel = Boolean(activeMachineProfile && kernelSupportsMachineProfile)
+  const emitMachineProfileToKernel = kind !== 'kvm' && Boolean(activeMachineProfile && kernelSupportsMachineProfile)
   const tz = String(
     timezone ||
       target.timezone ||
@@ -1604,7 +1610,6 @@ export function writeKernelConfig(
       : normalizeSessionIdleTtlSeconds(routing?.inference?.session_idle_ttl_seconds)
 
   const modelEffort = modelEffortTable(routing, previous.model_effort)
-  const kind = runtimeKind(record)
   const config = {
     vm_id: vm.id,
     socket_path: nodePaths
@@ -1736,7 +1741,13 @@ export function writeKernelConfig(
       isTelemetryEnabled(defaultSeedPolicy(target.seed_policy || {})) &&
       (!host.bakedKernel || kind !== 'kvm')
     ) {
-      if (emitMachineProfileToKernel) {
+      if (kind === 'kvm') {
+        const { dmi_dir: _droppedDmiDir, identity: _droppedIdentity, ...telemetryBase } = config.telemetry
+        config.telemetry = {
+          ...telemetryBase,
+          enabled: true,
+        }
+      } else if (emitMachineProfileToKernel) {
         const { dmi_dir: _droppedDmiDir, ...telemetryBase } = config.telemetry
         config.telemetry = {
           ...telemetryBase,

@@ -51,6 +51,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 1,
             },
             PoolMemberConfig {
@@ -61,6 +62,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 2,
             },
         ],
@@ -82,6 +84,7 @@ fn build_two_node_engine() -> Arc<SchedulerEngine> {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     engine
 }
@@ -229,6 +232,7 @@ async fn fifty_concurrent_same_session_through_full_engine_peak_concurrency_one(
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
         }));
     }
@@ -515,6 +519,7 @@ async fn switch_keeps_session_gate_locked_until_final_release() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r2 = tokio::time::timeout(Duration::from_secs(2), h2)
@@ -536,6 +541,7 @@ async fn switch_keeps_session_gate_locked_until_final_release() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -602,6 +608,7 @@ async fn switch_failure_exhausted_releases_session_gate_and_wakes_r2() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -659,6 +666,7 @@ async fn ephemeral_probe_bypasses_session_gate() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     engine.release(ReleaseRequest {
         lease_id: r1.lease_id,
@@ -673,6 +681,7 @@ async fn ephemeral_probe_bypasses_session_gate() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }
@@ -711,6 +720,7 @@ async fn explain_peeks_session_gate_without_blocking() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -782,6 +792,7 @@ async fn batch_member_skips_session_gate_but_stays_sticky_and_counted() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(engine.health().active_session_gates, 0);
@@ -834,6 +845,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         }],
         ..Default::default()
@@ -853,6 +865,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let sid_a = "550e8400-e29b-41d4-a716-4466554400aa";
@@ -871,6 +884,7 @@ async fn engine_no_queue_serializes_same_session_and_skips_capacity_waits() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     };
 
@@ -985,6 +999,7 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         }],
         ..Default::default()
@@ -1006,6 +1021,7 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: creations,
+        ..Default::default()
     };
 
     let eng1 = SchedulerEngine::with_clock(
@@ -1040,6 +1056,7 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let drained = eng1
@@ -1105,6 +1122,7 @@ async fn daily_session_gate_survives_cross_day_restart_hydration_and_drains_delt
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Brand-new "sess-new" is blocked by daily_session_limit (1/1).
@@ -1186,6 +1204,7 @@ async fn empty_or_whitespace_session_id_bypasses_session_gate_and_runs_concurren
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(engine.health().active_leases, 0);
@@ -1240,6 +1259,7 @@ async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r2 = tokio::time::timeout(Duration::from_secs(2), h2)
@@ -1261,6 +1281,7 @@ async fn zero_session_queue_timeout_falls_back_to_default_and_waits_cleanly() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(engine.health().active_session_gates, 0);
 }

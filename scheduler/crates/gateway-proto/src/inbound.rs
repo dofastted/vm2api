@@ -1257,6 +1257,7 @@ struct MetaWrapperResult<'a> {
     stripped: &'a str,
     count: usize,
     valid: bool,
+    has_caveat: bool,
 }
 
 fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize)> {
@@ -1302,6 +1303,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let close_idx = REMINDER_OPEN.len() + rel_close;
@@ -1319,6 +1321,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let _inner = &trimmed[open_len..open_len + rel_close_start];
@@ -1332,6 +1335,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             }
             let Some(rel_close) = after_caveat_open.find(CAVEAT_CLOSE) else {
@@ -1339,6 +1343,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let inner = &after_caveat_open[..rel_close];
@@ -1347,6 +1352,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             }
             rest = &after_caveat_open[rel_close + CAVEAT_CLOSE.len()..];
@@ -1358,6 +1364,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
             stripped: if count > 0 { trimmed } else { text },
             count,
             valid: true,
+            has_caveat: caveat_count > 0,
         };
     }
 }
@@ -1422,13 +1429,23 @@ fn is_local_command_stdout(text: &str) -> bool {
     !LOCAL_COMMAND_STDOUT_TAG_RE.is_match(&inner.to_ascii_lowercase())
 }
 
-fn first_user_text_after_local_commands(messages: &[Value]) -> Option<String> {
+struct LeadingLocalCommandScan {
+    after_text: Option<String>,
+    caveat_commands: Vec<String>,
+}
+
+fn scan_leading_local_command_run(messages: &[Value]) -> LeadingLocalCommandScan {
     let mut saw_user = false;
     let mut saw_command = false;
+    let mut pending_caveat = false;
+    let mut caveat_commands = Vec::new();
     for msg in messages {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
             if saw_user {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands,
+                };
             }
             continue;
         }
@@ -1442,39 +1459,68 @@ fn first_user_text_after_local_commands(messages: &[Value]) -> Option<String> {
             let text = if let Some(s) = block.as_str() {
                 s
             } else if block.get("type").and_then(Value::as_str) == Some("text") {
-                block.get("text").and_then(Value::as_str)?
+                let Some(t) = block.get("text").and_then(Value::as_str) else {
+                    return LeadingLocalCommandScan {
+                        after_text: None,
+                        caveat_commands: Vec::new(),
+                    };
+                };
+                t
             } else {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             };
             if text.is_empty() {
                 continue;
             }
             let parsed = consume_leading_meta_wrappers(text);
             if !parsed.valid {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             }
             if parsed.count > 0 && parsed.stripped.is_empty() {
+                if parsed.has_caveat {
+                    pending_caveat = true;
+                }
                 continue;
             }
             if is_local_command_record(parsed.stripped) {
                 saw_command = true;
+                if pending_caveat || parsed.has_caveat {
+                    caveat_commands.push(text.to_owned());
+                }
+                pending_caveat = false;
                 continue;
             }
             if saw_command && is_local_command_stdout(parsed.stripped) {
+                pending_caveat = false;
                 continue;
             }
             let lower = trim_left_ascii(parsed.stripped).to_ascii_lowercase();
             if lower.starts_with("<command-") || lower.starts_with("<local-command-stdout") {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             }
-            return if saw_command {
-                Some(text.to_owned())
-            } else {
-                None
+            return LeadingLocalCommandScan {
+                after_text: if saw_command {
+                    Some(text.to_owned())
+                } else {
+                    None
+                },
+                caveat_commands,
             };
         }
     }
-    None
+    LeadingLocalCommandScan {
+        after_text: None,
+        caveat_commands,
+    }
 }
 
 fn text_from_content_block(block: &Value) -> &str {
@@ -1577,7 +1623,11 @@ fn candidate_first_user_texts(
         }
     }
 
-    if let Some(after_cmd) = first_user_text_after_local_commands(arr) {
+    let scan = scan_leading_local_command_run(arr);
+    for cmd in &scan.caveat_commands {
+        add_cand(&mut out, cmd);
+    }
+    if let Some(after_cmd) = scan.after_text {
         add_cand(&mut out, &after_cmd);
     }
     if out.is_empty() {

@@ -3,8 +3,11 @@ import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
+  CredentialHealthMode,
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
+  HealthVerdict,
+  LiveModelCooldown,
   VmCircuit,
 } from '@/types/panel-vm'
 import {
@@ -274,6 +277,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   restricted?: boolean
   restrict_reasons?: string[]
   unavailable_reasons?: string[]
+  health_mode?: CredentialHealthMode | null
+  health_verdict?: HealthVerdict | null
+  model_cooldowns?: LiveModelCooldown[]
   schedule_level?: number
   schedule_level_mode?: 'auto' | 'manual'
   weight?: number

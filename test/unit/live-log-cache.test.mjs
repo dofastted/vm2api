@@ -346,7 +346,13 @@ test('LiveLogCache fallback mode tracks full lifecycle, _live shape, recent brid
     input_tokens: 500,
     output_tokens: 120,
     total_cost: 0.012,
+    reasoning_effort: 'ultra',
+    actual_reasoning_effort: 'high',
   })
+  // The recent bridge is a column whitelist: both effort fields must survive it before the PG flush.
+  const firstFinish = (await live.listLiveAndRecent({ limit: 10 })).find((i) => i.request_id === 'req_1')
+  assert.equal(firstFinish.reasoning_effort, 'ultra')
+  assert.equal(firstFinish.actual_reasoning_effort, 'high')
   // Duplicate finishRequest is idempotent and does not make session count negative
   await live.finishRequest('req_1', { status: 200 })
 

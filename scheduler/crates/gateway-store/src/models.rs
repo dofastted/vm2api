@@ -613,6 +613,8 @@ pub struct VmRuntimeRecord {
     pub virtual_cwd: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
+    #[serde(default)]
+    pub prompt_mask_override: Option<String>,
     /// Per-account canonical model entitlement denials (`accounts.extra.unified.model_denied_until`).
     #[serde(default)]
     pub model_denied_until: BTreeMap<String, u64>,
@@ -800,7 +802,7 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
-/// 77-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
+/// 78-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
     pub id: String,
@@ -865,6 +867,7 @@ pub struct UsageLogRow {
     pub outbound_session_id: Option<String>,
     pub scheduler_session_id: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub actual_reasoning_effort: Option<String>,
     pub inbound_device_id: Option<String>,
     pub upstream_status: Option<i32>,
     pub upstream_400_message: Option<String>,

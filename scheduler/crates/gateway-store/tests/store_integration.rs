@@ -316,6 +316,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,
@@ -410,6 +411,22 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 model TEXT,
                 preview TEXT,
                 reason TEXT
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_credential_health_states (
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                axis TEXT NOT NULL,
+                scope_kind TEXT NOT NULL DEFAULT 'account',
+                scope_id TEXT NOT NULL DEFAULT '',
+                channel TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL,
+                observed_at_ms BIGINT NOT NULL,
+                until_ms BIGINT NOT NULL DEFAULT 0,
+                confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
+                history_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,
         )
@@ -1101,6 +1118,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1120,6 +1139,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1138,8 +1159,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 77 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 77);
+    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1147,7 +1168,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$77::text[]"));
+    assert!(usage_sql.contains("$78::text[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -1157,6 +1178,23 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         assert!(!drain.timed_out);
         assert_eq!(drain.usage_flushed, 4);
         assert_eq!(drain.debug_flushed, 0);
+        let client = pg.pool.get().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("ultra"));
+            assert_eq!(
+                row.get::<_, Option<String>>(1).as_deref(),
+                (i == 0).then_some("xhigh")
+            );
+        }
+        drop(client);
         pg.cleanup().await;
     }
 }
@@ -3572,6 +3610,77 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
 }
 
 #[tokio::test]
+async fn credential_health_states_persist_drain_and_load_roundtrip() {
+    let Some(pg) = TestPg::open("cred_health").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::default(),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 10_000,
+        until_ms: 310_000,
+        confirm_deadline_ms: 2_110_000,
+        history_json: r#"[{"source":"inference","code":"ban_suspected","observed_at_ms":10000}]"#
+            .to_owned(),
+        updated_at_ms: 10_000,
+    };
+    let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+        code: CompactString::const_new("rate_limited"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 70_000,
+        confirm_deadline_ms: 0,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto_ban.clone(), dto_cap_expired.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
+
+    // At now=80_000, expired capacity is filtered while long-lived ban_suspected remains.
+    let loaded = store.load_credential_health_states(80_000).await.unwrap();
+    assert_eq!(loaded, vec![dto_ban.clone()]);
+
+    // Delete via DrainResponse removes row cleanly.
+    let del_batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: scheduler_proto::NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            axis: CompactString::const_new("credential"),
+            scope_kind: CompactString::const_new("account"),
+            scope_id: CompactString::default(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&del_batch).await.unwrap(), 1);
+    let after_del = store.load_credential_health_states(80_000).await.unwrap();
+    assert!(after_del.is_empty());
+
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
     let (Some(pg), Some(redis_url)) = (TestPg::open("f05ack").await, test_redis_url()) else {
         return;
@@ -3985,6 +4094,207 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         .unwrap();
     assert_eq!(v_all.members.len(), 2);
 
+    // 3. Migrated schema (031 allowed_models_json) hydrates pool allowed_models cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN allowed_models_json TEXT NOT NULL DEFAULT '[]';
+                 UPDATE scheduler_pools SET allowed_models_json = '[\"@anthropic:legacy\",\"claude-sonnet-4-6\"]' WHERE id = 'pool_pg_custom';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_models = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with allowed_models")
+        .expect("populated snapshot with allowed_models");
+    let custom_with_models = snap_with_models
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_models.allowed_models,
+        vec![
+            CompactString::const_new("@anthropic:legacy"),
+            CompactString::const_new("claude-sonnet-4-6")
+        ]
+    );
+
+    // 3b. Pre-032 fallback defaults prompt_mask_mode to Inherit and member override to None.
+    assert_eq!(
+        custom_with_models.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::Inherit
+    );
+    assert!(
+        custom_with_models
+            .members
+            .iter()
+            .all(|m| m.prompt_mask_override.is_none())
+    );
+
+    // 4. Migrated schema (032 prompt_mask_mode + member prompt_mask_override) roundtrips cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN prompt_mask_mode TEXT NOT NULL DEFAULT 'inherit';
+                 ALTER TABLE scheduler_pool_members ADD COLUMN prompt_mask_override TEXT;
+                 UPDATE scheduler_pools SET prompt_mask_mode = 'on' WHERE id = 'pool_pg_custom';
+                 UPDATE scheduler_pool_members SET prompt_mask_override = 'off' WHERE pool_id = 'pool_pg_custom' AND node_id = 'vm-topo-1';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_masks = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with prompt mask columns")
+        .expect("populated snapshot with prompt mask columns");
+    let custom_with_masks = snap_with_masks
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_masks.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::On
+    );
+    let m_vm = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "vm-topo-1")
+        .unwrap();
+    let m_ep = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "ep-topo-1")
+        .unwrap();
+    assert_eq!(
+        m_vm.prompt_mask_override,
+        Some(scheduler_proto::PromptMaskMode::Off)
+    );
+    assert_eq!(m_ep.prompt_mask_override, None);
+
     drop(store);
+    pg.cleanup().await;
+}
+
+#[test]
+fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
+    use scheduler_proto::SystemPromptMode;
+
+    let def = resolve_global_prompt_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.mode, SystemPromptMode::Official);
+    assert_eq!(def.preset.as_str(), "official_full");
+
+    let zero = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "zero" }
+    }));
+    assert_eq!(zero.mode, SystemPromptMode::ZeroInject);
+    assert_eq!(zero.preset.as_str(), "zero");
+
+    let off = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "off", "crag_persona_preset": "official_full" }
+    }));
+    assert_eq!(off.mode, SystemPromptMode::Passthrough);
+    assert_eq!(off.preset.as_str(), "");
+
+    let custom = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_inject": "custom" }
+    }));
+    assert_eq!(custom.mode, SystemPromptMode::Custom);
+    assert_eq!(custom.preset.as_str(), "custom");
+
+    let crag_official = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "crag_persona_preset": "official" }
+    }));
+    assert_eq!(crag_official.mode, SystemPromptMode::Official);
+    assert_eq!(crag_official.preset.as_str(), "official");
+}
+
+#[tokio::test]
+async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
+    let Some(pg) = TestPg::open("vm_mask_ov").await else {
+        return;
+    };
+    let dir = TempDir::new("vm-mask-ov");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-ov-1.json"),
+        r#"{"id":"vm-ov-1","status":"active","schedulable":true,"claude":{"account_uuid":"acc-ov"}}"#,
+    )
+    .unwrap();
+
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            CREATE TABLE vms (
+                id TEXT PRIMARY KEY,
+                vm_json TEXT NOT NULL DEFAULT '{}'
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable)
+            VALUES ('acc-ov', 'vm-ov-1', 'claude', 'active', 1);
+            INSERT INTO vms (id, vm_json) VALUES ('vm-ov-1', '{}');
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        None,
+    )
+    .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_pre032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present pre-032");
+    assert_eq!(vm_pre032.prompt_mask_override, None);
+
+    // Migrate vms with 032 column and verify PG overlay + reload preservation.
+    client
+        .batch_execute(
+            r#"
+            ALTER TABLE vms ADD COLUMN prompt_mask_override TEXT;
+            UPDATE vms SET prompt_mask_override = 'off' WHERE id = 'vm-ov-1';
+            "#,
+        )
+        .await
+        .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_post032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present post-032");
+    assert_eq!(vm_post032.prompt_mask_override.as_deref(), Some("off"));
+
+    view.refresh_files_now();
+    let vm_after_disk = view.get_vm("vm-ov-1").unwrap();
+    assert_eq!(vm_after_disk.prompt_mask_override.as_deref(), Some("off"));
+
+    drop(client);
+    drop(view);
     pg.cleanup().await;
 }

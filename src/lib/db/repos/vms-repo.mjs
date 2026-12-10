@@ -17,7 +17,8 @@ import { isCodexVm } from '../../vm/vm-kind.mjs'
 const ACTIVE_VM_KEY = 'active_vm'
 const LIVE_VM_COLUMNS = `id, name, status, schedulable, email, account_uuid, org_uuid,
   oauth_expires_at, oauth_source, proxy_id, claude_code_version, timezone, locale,
-  owner_user_id, origin, vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at`
+  owner_user_id, origin, vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at,
+  prompt_mask_override`
 
 const CODEX_SECRET_KEYS = new Set([
   'access_token',
@@ -130,6 +131,7 @@ export function buildSafeVmRowParams(vm, mtimeMs = null, now = new Date().toISOS
     synced_at: now,
     created_at: vm.created_at ?? now,
     updated_at: now,
+    prompt_mask_override: vm.prompt_mask_override ? String(vm.prompt_mask_override).trim().toLowerCase() : null,
   }
 }
 
@@ -139,8 +141,8 @@ const PG_UPSERT_SQL = `
     oauth_expires_at, oauth_source,
     proxy_id, claude_code_version, timezone, locale,
     owner_user_id, origin,
-    vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
-  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+    vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
+  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
   ON CONFLICT (id) DO UPDATE SET
     name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
     email = EXCLUDED.email, account_uuid = EXCLUDED.account_uuid, org_uuid = EXCLUDED.org_uuid,
@@ -150,7 +152,7 @@ const PG_UPSERT_SQL = `
     locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
     vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
     file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at, prompt_mask_override = EXCLUDED.prompt_mask_override
   RETURNING ${LIVE_VM_COLUMNS}
 `
 
@@ -177,6 +179,7 @@ function vmParamArray(p) {
     p.synced_at,
     p.created_at,
     p.updated_at,
+    p.prompt_mask_override,
   ]
 }
 
@@ -194,8 +197,8 @@ export class VmsRepo {
         oauth_expires_at, oauth_source,
         proxy_id, claude_code_version, timezone, locale,
         owner_user_id, origin,
-        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name, status = excluded.status, schedulable = excluded.schedulable,
         email = excluded.email, account_uuid = excluded.account_uuid, org_uuid = excluded.org_uuid,
@@ -205,7 +208,7 @@ export class VmsRepo {
         locale = excluded.locale, owner_user_id = excluded.owner_user_id, origin = excluded.origin,
         vm_json = excluded.vm_json, encrypted = excluded.encrypted,
         file_mtime_ms = excluded.file_mtime_ms, synced_at = excluded.synced_at,
-        updated_at = excluded.updated_at
+        updated_at = excluded.updated_at, prompt_mask_override = excluded.prompt_mask_override
     `)
   }
 
@@ -349,6 +352,7 @@ export class VmsRepo {
       synced_at: row.synced_at,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      prompt_mask_override: row.prompt_mask_override ?? vm?.prompt_mask_override ?? null,
       vm,
     }
   }

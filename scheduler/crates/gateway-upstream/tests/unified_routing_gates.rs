@@ -227,6 +227,7 @@ fn build_runner_with_log_sink(
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -241,6 +242,7 @@ fn build_runner_with_log_sink(
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -253,6 +255,7 @@ fn build_runner_with_log_sink(
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let fleet_trait: Arc<dyn FleetSnapshotStore> = fleet;
@@ -988,6 +991,7 @@ mod pre_first_frame_failure_exits {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: order,
         }
     }
@@ -1083,6 +1087,7 @@ mod pre_first_frame_failure_exits {
                     initial_telemetry: vec![],
                     sticky_reset_watermarks: vec![],
                     daily_session_creations: vec![],
+                    ..Default::default()
                 });
                 let mut fleet = TestFleet {
                     routing_raw,

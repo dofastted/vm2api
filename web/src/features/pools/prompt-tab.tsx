@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
+  PromptMaskMode,
   SchedulerPool,
   SystemPromptMode,
   SystemPromptPreset,
@@ -34,11 +35,15 @@ import {
   ZeroInjectNotice,
 } from '@/features/system/zero-inject-warning'
 import { updateSchedulerPool } from './api'
+import { PoolModelSelector } from './pool-model-selector'
 import {
   CLIENT_SYSTEM_POLICY_LABELS,
   isPromptLockedProvider,
   NODE_TYPE_LABELS,
+  PROMPT_MASK_MODE_LABELS,
+  normalizePoolAllowedModelsList,
   normalizePoolPromptPreset,
+  normalizePromptMaskMode,
   PROVIDER_SCOPE_LABELS,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
@@ -110,6 +115,12 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
     pool.client_system_policy
   )
+  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(() =>
+    normalizePromptMaskMode(pool.prompt_mask_mode)
+  )
+  const [allowedModels, setAllowedModels] = useState<string[]>(() =>
+    normalizePoolAllowedModelsList(pool.allowed_models)
+  )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   useEffect(() => {
@@ -117,6 +128,10 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
     setText(locked ? '' : pool.system_prompt_text || '')
     setClientPolicy(pool.client_system_policy || 'prepend_pool')
+    setPromptMaskMode(
+      locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
+    )
+    setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
   }, [pool, locked])
 
   const bytes = utf8ByteLength(text)
@@ -133,14 +148,20 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   const saveMut = useMutation({
     mutationFn: () =>
       updateSchedulerPool(pool.id, {
-        system_prompt_mode: mode,
-        system_prompt_preset: preset,
-        system_prompt_text:
-          mode === 'override' || mode === 'append' ? text : '',
-        client_system_policy: clientPolicy,
+        allowed_models: allowedModels,
+        ...(locked
+          ? {}
+          : {
+              system_prompt_mode: mode,
+              system_prompt_preset: preset,
+              system_prompt_text:
+                mode === 'override' || mode === 'append' ? text : '',
+              client_system_policy: clientPolicy,
+              prompt_mask_mode: promptMaskMode,
+            }),
       }),
     onSuccess: async () => {
-      toast.success('池级 System Prompt 策略已保存并热生效')
+      toast.success('池级模型与提示词策略已保存并热生效')
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
@@ -163,10 +184,20 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     return { anthropicMembers: anth, nonAnthropicMembers: other }
   }, [pool.members])
 
-  // OpenAI / Google 分组池强锁 passthrough，隐藏/禁用编辑器
+  const allowedModelsDirty =
+    allowedModels.join('\0') !==
+    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
+
+  // OpenAI / Google 分组池强锁 passthrough，但仍允许配置池级模型策略
   if (locked) {
     return (
       <div className='space-y-4'>
+        <PoolModelSelector
+          value={allowedModels}
+          onChange={setAllowedModels}
+          providerScope={pool.provider_scope}
+          disabled={saveMut.isPending}
+        />
         <Alert className='border-border bg-muted/40'>
           <Lock className='size-4' />
           <AlertTitle>
@@ -185,13 +216,27 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
             </p>
           </AlertDescription>
         </Alert>
+        <div className='flex items-center justify-end gap-2'>
+          <Button
+            type='button'
+            size='sm'
+            disabled={!allowedModelsDirty || saveMut.isPending}
+            loading={saveMut.isPending}
+            onClick={() => saveMut.mutate()}
+          >
+            <Save className='size-3.5' />
+            保存模型策略
+          </Button>
+        </div>
       </div>
     )
   }
 
   const dirty =
+    allowedModelsDirty ||
     mode !== pool.system_prompt_mode ||
     preset !== pool.system_prompt_preset ||
+    promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
     (mode === 'override' || mode === 'append'
       ? text !== (pool.system_prompt_text || '')
       : false) ||
@@ -199,6 +244,13 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
 
   return (
     <div className='space-y-5'>
+      <PoolModelSelector
+        value={allowedModels}
+        onChange={setAllowedModels}
+        providerScope={pool.provider_scope}
+        disabled={saveMut.isPending}
+      />
+
       {pool.provider_scope === 'mixed' || pool.provider_scope === 'api' ? (
         <Alert>
           <Info className='size-4' />
@@ -388,6 +440,35 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       ) : null}
 
       {/* 生效 Anthropic 成员预览 */}
+      <section className='space-y-3 rounded-xl border bg-card p-4'>
+        <div className='space-y-1'>
+          <Label htmlFor='pool-prompt-mask-select'>
+            回包提示词遮蔽与注入 Token 扣除（prompt_mask_mode）
+          </Label>
+          <p className='text-xs text-muted-foreground'>
+            优先级：官方 Claude Code 透传豁免 &gt; 池成员覆盖 &gt; 池策略 &gt;
+            单槽覆盖 &gt; /system
+            全局开关。开启后隐藏回传中的系统提示词片段并扣除注入 Token 计费。
+          </p>
+        </div>
+        <Select
+          value={promptMaskMode}
+          disabled={saveMut.isPending}
+          onValueChange={(v) => setPromptMaskMode(v as PromptMaskMode)}
+        >
+          <SelectTrigger id='pool-prompt-mask-select' className='max-w-md'>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {(['inherit', 'on', 'off'] as const).map((m) => (
+              <SelectItem key={m} value={m}>
+                {PROMPT_MASK_MODE_LABELS[m]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </section>
+
       <section className='space-y-2 rounded-xl border bg-muted/20 p-4'>
         <div className='flex items-center justify-between gap-2'>
           <h4 className='text-xs font-semibold'>生效 Anthropic 成员预览</h4>
@@ -444,7 +525,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
           }}
         >
           <Save className='size-3.5' />
-          保存 Prompt 策略
+          保存模型与 Prompt 策略
         </Button>
       </div>
 

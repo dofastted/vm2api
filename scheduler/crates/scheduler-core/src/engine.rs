@@ -15,6 +15,7 @@ use crate::daily_gate::DailySessionLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::{self, FailureVerdict, PoisonWindow};
+use crate::health_shadow::CredentialHealthTracker;
 use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
@@ -31,17 +32,19 @@ use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
     BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
-    ConfigSyncResponse, DecisionExplain, DrainRequest, DrainResponse, ExcludeReason,
-    ExplainResponse, FailureReport, HealthResponse, HeartbeatRequest, HeartbeatResponse,
-    IntraTierStrategy, LeaseId, LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry,
-    LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary,
-    MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType, PoolAvailabilityState, PoolConfig,
-    PoolId, PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId,
-    Role, ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
-    SelectedNodeInfo, SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto,
-    StickyDeleteResponse, StickyListResponse, StickyQuery, StickyResetWatermarkDto,
-    StickyScopeKind, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource,
-    UnrestRequest, UnrestResponse,
+    ConfigSyncResponse, CredentialHealthMode, DecisionExplain, DrainRequest, DrainResponse,
+    ErrorClass, ExcludeReason, ExplainResponse, FailureReport, HealthBreakerResetRequest,
+    HealthBreakerResetResponse, HealthCredentialReplacedRequest, HealthCredentialReplacedResponse,
+    HealthObserveRequest, HealthObserveResponse, HealthResponse, HealthShadowReportResponse,
+    HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry,
+    LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse,
+    MainPoolKind, MainPoolLiveSummary, MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType,
+    PersistedCredentialHealthDto, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
+    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
+    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
+    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -211,6 +214,7 @@ impl TopologyOverlayState {
                                     member_role: MemberRole::Active,
                                     weight_tier_override: None,
                                     sub_weight_override: None,
+                                    prompt_mask_override: None,
                                     member_order: next_order,
                                 });
                                 overlay_reenabled_nodes.insert(aug.node_key.clone());
@@ -243,6 +247,7 @@ impl TopologyOverlayState {
                                 member_role: MemberRole::Active,
                                 weight_tier_override: None,
                                 sub_weight_override: None,
+                                prompt_mask_override: None,
                                 member_order: next_order,
                             });
                         }
@@ -340,6 +345,7 @@ pub struct SchedulerEngine {
     pool_queues: PoolQueueTable,
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     daily_ledger: DailySessionLedger,
+    health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
     events: Arc<EventRingBuffer>,
     lease_seq: AtomicU64,
@@ -385,6 +391,7 @@ impl SchedulerEngine {
             pool_queues: PoolQueueTable::new(),
             pool_last_probe_at_ms: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
             events,
             lease_seq: AtomicU64::new(1),
@@ -401,6 +408,311 @@ impl SchedulerEngine {
 
     pub fn lease_ttl_ms(&self) -> u64 {
         self.opts.lease_ttl_ms
+    }
+
+    pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
+        let snap = self.config.load();
+        snap.get_node(node_key)
+            .map(|n| n.node_type)
+            .or_else(|| CredentialHealthTracker::infer_node_type_and_id(node_key).map(|(nt, _)| nt))
+            .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
+            .unwrap_or(CredentialHealthMode::Off)
+    }
+
+    pub fn hydrate_credential_health_states(
+        &self,
+        states: &[PersistedCredentialHealthDto],
+    ) -> usize {
+        self.health_tracker.hydrate(states, self.now_ms())
+    }
+
+    pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
+        let now = self.now_ms();
+        let snap = self.config.load();
+        self.health_tracker
+            .observe_request(&req, &snap.raw, &self.delta_ring, now)
+    }
+
+    pub fn credential_replaced(
+        &self,
+        req: HealthCredentialReplacedRequest,
+    ) -> HealthCredentialReplacedResponse {
+        let now = self.now_ms();
+        let resp = self
+            .health_tracker
+            .credential_replaced_request(&req, &self.delta_ring, now);
+        if resp.cleared
+            && self.credential_health_mode_for(&req.node_key) == CredentialHealthMode::Enforce
+        {
+            let _ = health::unrest_node(
+                &self.nodes,
+                &self.delta_ring,
+                &self.events,
+                &req.node_key,
+                None,
+                false,
+            );
+            if let Some(rt) = self.nodes.get(&req.node_key) {
+                let mut st = rt.inner.lock();
+                if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.sync_fast(&rt.fast);
+                }
+            }
+            self.try_handoff_for_node(&req.node_key);
+        }
+        resp
+    }
+
+    pub fn health_shadow_report(&self) -> HealthShadowReportResponse {
+        let now = self.now_ms();
+        let snap = self.config.load();
+        self.health_tracker
+            .shadow_report(&snap.raw.credential_health, now)
+    }
+
+    pub fn reset_health_breaker(
+        &self,
+        req: HealthBreakerResetRequest,
+    ) -> HealthBreakerResetResponse {
+        self.health_tracker
+            .reset_breaker(req.platform.as_str(), self.now_ms())
+    }
+
+    fn apply_failure_with_health(
+        &self,
+        lease: &ActiveLease,
+        failure: &FailureReport,
+        snap: &IndexedSnapshot,
+        now: u64,
+    ) -> FailureVerdict {
+        let mode = snap
+            .raw
+            .credential_health
+            .mode_for_node_type(lease.node_type);
+        let eff_class = health::infer_error_class(failure);
+        if mode == CredentialHealthMode::Off
+            || health::is_request_fault(eff_class, failure.http_status)
+        {
+            return health::apply_failure(
+                lease,
+                failure,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+        }
+
+        if mode == CredentialHealthMode::Shadow {
+            let fv = health::apply_failure(
+                lease,
+                failure,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+            let (legacy_sched, legacy_reason) = self
+                .nodes
+                .get(&lease.node_key)
+                .map(|rt| {
+                    let st = rt.inner.lock();
+                    let sched = st.effective_schedulable()
+                        && !st.permanent_unschedulable
+                        && st.node_cooldown_until_ms <= now;
+                    let reason = st
+                        .permanent_reason
+                        .clone()
+                        .or_else(|| st.node_cooldown_reason.clone())
+                        .or_else(|| st.unschedulable_reason.clone());
+                    (sched, reason)
+                })
+                .unwrap_or((true, None));
+            let _ = self.health_tracker.observe_http_failure(
+                lease.node_type,
+                &lease.node_key,
+                lease.model.as_str(),
+                lease.quota_group.as_deref(),
+                failure,
+                eff_class,
+                &snap.raw,
+                &self.delta_ring,
+                now,
+                legacy_sched,
+                legacy_reason,
+            );
+            return fv;
+        }
+
+        // CredentialHealthMode::Enforce: run health tracker OUTSIDE NodeMutable locks first.
+        let (legacy_sched, legacy_reason) = self
+            .nodes
+            .get(&lease.node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (st.effective_schedulable(), st.unschedulable_reason.clone())
+            })
+            .unwrap_or((true, None));
+        let outcome = self.health_tracker.observe_http_failure(
+            lease.node_type,
+            &lease.node_key,
+            lease.model.as_str(),
+            lease.quota_group.as_deref(),
+            failure,
+            eff_class,
+            &snap.raw,
+            &self.delta_ring,
+            now,
+            legacy_sched,
+            legacy_reason,
+        );
+
+        if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
+            let mut adjusted = failure.clone();
+            adjusted.error_class = ErrorClass::Server5xx;
+            adjusted.retry_after_sec = Some(0);
+            return health::apply_failure(
+                lease,
+                &adjusted,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+        }
+
+        if outcome.accepted == 0
+            && failure.http_status == 503
+            && failure.upstream_reason.as_deref() == Some("MODEL_CAPACITY_EXHAUSTED")
+        {
+            return FailureVerdict::Recorded;
+        }
+
+        if !outcome.breaker_tripped {
+            if let Some(ref v) = outcome.verdict {
+                match v.credential {
+                    credential_health::CredentialState::SuspectedBan { until_ms, .. }
+                        if matches!(
+                            eff_class,
+                            ErrorClass::PermanentBan | ErrorClass::AuthError
+                        ) =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            if st.node_cooldown_until_ms <= now
+                                || until_ms >= st.node_cooldown_until_ms
+                            {
+                                st.node_cooldown_until_ms = until_ms;
+                                st.node_cooldown_reason =
+                                    Some(CompactString::const_new("ban_suspected"));
+                            }
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some(format!("ban_suspected until_ms={until_ms}")),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    credential_health::CredentialState::Banned
+                        if eff_class == ErrorClass::AuthError =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            st.permanent_unschedulable = true;
+                            st.permanent_reason = Some(CompactString::const_new("account_banned"));
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.delta_ring
+                            .record_penalty_upsert(scheduler_proto::NodePenaltyDto {
+                                node_key: lease.node_key.clone(),
+                                node_type: lease.node_type,
+                                node_id: lease.node_id.clone(),
+                                model_scope: CompactString::const_new("*"),
+                                reason: CompactString::const_new("permanent_ban"),
+                                cooldown_until_ms: u64::MAX / 2,
+                                ladder_step: 0,
+                                permanent: true,
+                                updated_at_ms: now,
+                            });
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some("account_banned".to_owned()),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    credential_health::CredentialState::NeedsUserAction { .. }
+                        if matches!(
+                            eff_class,
+                            ErrorClass::PermanentBan | ErrorClass::AuthError
+                        ) =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            st.schedulable = false;
+                            st.dataplane_locked_unschedulable = true;
+                            st.unschedulable_reason = Some(CompactString::const_new("auth_dead"));
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some("needs_user_action".to_owned()),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if outcome.verdict.as_ref().is_some_and(|v| !v.quarantined) {
+            if let Some(rt) = self.nodes.get(&lease.node_key) {
+                let mut st = rt.inner.lock();
+                if st.node_cooldown_reason.as_deref() == Some("ban_suspected")
+                    && st.node_cooldown_until_ms <= now
+                {
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.sync_fast(&rt.fast);
+                }
+            }
+        }
+
+        health::apply_failure(
+            lease,
+            failure,
+            Some(snap),
+            &self.nodes,
+            &self.poison_tracker,
+            &self.provider_last_healthy,
+            &self.sink_seq,
+            &self.delta_ring,
+            &self.events,
+            now,
+        )
     }
 
     #[inline]
@@ -1088,6 +1400,10 @@ impl SchedulerEngine {
         self.daily_ledger
             .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
+        // 6b. Hydrate long-lived credential health states (no delta emit, no breaker incident)
+        self.health_tracker
+            .hydrate(&req.credential_health_states, now);
+
         // 7. Evict hydrated sticky bindings targeting nodes/members that are already
         //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
         let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
@@ -1458,28 +1774,62 @@ impl SchedulerEngine {
                 .or_else(|| infer_node_type_from_key(&upd.node_key));
             let owned = node_type.is_some_and(|nt| self.is_dataplane_owned(nt));
             let control_plane_only = owned && source != TelemetrySource::DataPlane;
+            let health_mode = node_type
+                .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
+                .unwrap_or(CredentialHealthMode::Off);
+            let allow_enable = if health_mode != CredentialHealthMode::Off
+                && source == TelemetrySource::ControlPlane
+                && upd.schedulable == Some(true)
+            {
+                self.health_tracker
+                    .can_accept_control_plane_enable(&upd.node_key, now)
+            } else {
+                true
+            };
+            let guarded_upd;
+            let effective_upd = if !allow_enable && health_mode == CredentialHealthMode::Enforce {
+                let mut clone = upd.clone();
+                // Strip re-enable without forcing `Some(false)`, so a `SuspectedBan` node
+                // (which keeps `schedulable == true` and relies on 5m cooldown) can recheck after 5m.
+                clone.schedulable = None;
+                clone.unschedulable_reason = None;
+                guarded_upd = clone;
+                &guarded_upd
+            } else {
+                if !allow_enable && health_mode == CredentialHealthMode::Shadow {
+                    if let Some(nt) = node_type {
+                        self.health_tracker.record_control_plane_enable_shadow_diff(
+                            nt,
+                            &upd.node_key,
+                            now,
+                        );
+                    }
+                }
+                upd
+            };
 
             let rt = self.get_or_ensure_node_state(&upd.node_key);
             let was_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let became_freer = rt.apply_telemetry_scoped_synced(upd, control_plane_only, source);
+            let became_freer =
+                rt.apply_telemetry_scoped_synced(effective_upd, control_plane_only, source);
             let now_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
             if now_hard_unavail
                 && (!was_hard_unavail
-                    || upd.schedulable == Some(false)
-                    || upd.proxy_ready == Some(false)
-                    || upd.crag_license_ok == Some(false))
+                    || effective_upd.schedulable == Some(false)
+                    || effective_upd.proxy_ready == Some(false)
+                    || effective_upd.crag_license_ok == Some(false))
                 && !unschedulable_nodes.contains(&upd.node_key)
             {
                 unschedulable_nodes.push(upd.node_key.clone());
             }
             if !control_plane_only {
-                if let Some(used) = upd.daily_sessions_used {
+                if let Some(used) = effective_upd.daily_sessions_used {
                     let acc_key = node_cfg
                         .map(DailySessionLedger::account_key)
                         .unwrap_or_else(|| upd.node_key.clone());
@@ -1709,18 +2059,9 @@ impl SchedulerEngine {
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!
         let failure_snap = self.config.load();
-        if let FailureVerdict::PoisonAbort(reason) = health::apply_failure(
-            &old_lease,
-            &req.failure,
-            Some(failure_snap.as_ref()),
-            &self.nodes,
-            &self.poison_tracker,
-            &self.provider_last_healthy,
-            &self.sink_seq,
-            &self.delta_ring,
-            &self.events,
-            now,
-        ) {
+        if let FailureVerdict::PoisonAbort(reason) =
+            self.apply_failure_with_health(&old_lease, &req.failure, failure_snap.as_ref(), now)
+        {
             self.try_handoff_for_node(&old_lease.node_key);
             return Err(ScheduleError::PoisonAbort { reason });
         }
@@ -2032,6 +2373,7 @@ impl SchedulerEngine {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         };
         let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
@@ -2945,6 +3287,7 @@ impl SchedulerEngine {
                 member_role: cand.member_role,
                 weight_tier_override: Some(cand.effective_weight_tier),
                 sub_weight_override: Some(cand.sub_weight),
+                prompt_mask_override: None,
                 member_order: cand.member_order,
             });
         self.try_reserve_slot(
@@ -4327,12 +4670,35 @@ impl SchedulerEngine {
                 quota_headers: req.quota_headers,
                 cooldown_scope: req.cooldown_scope,
                 exit_id: req.exit_id,
+                wording_only_ban: req.wording_only_ban,
+                upstream_reason: req.upstream_reason,
+                action_url: req.action_url,
+                html_or_edge_403: req.html_or_edge_403,
+                quota_exhausted_confirmed: req.quota_exhausted_confirmed,
             })
         } else {
             if let Some(qh) = req.quota_headers {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
-                    if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let node_type = lease.node_type;
+                    let node_key = lease.node_key.clone();
+                    if let Some(rt) = self.nodes.get(&node_key) {
                         health::apply_quota_headers(&rt, &qh);
+                    }
+                    if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
+                    {
+                        let snap = self.config.load();
+                        if snap.raw.credential_health.mode_for_node_type(node_type)
+                            != CredentialHealthMode::Off
+                        {
+                            let _ = self.health_tracker.observe_quota_recovery(
+                                node_type,
+                                &node_key,
+                                credential_health::Scope::Model("claude-fable-5".to_owned()),
+                                &snap.raw,
+                                &self.delta_ring,
+                                self.now_ms(),
+                            );
+                        }
                     }
                 }
             }
@@ -4434,6 +4800,34 @@ impl SchedulerEngine {
                 self.clear_pool_probe_timestamp(&lease.resolved_pool_id);
             }
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
+            if lease.committed {
+                let snap = self.config.load();
+                let mode = snap
+                    .raw
+                    .credential_health
+                    .mode_for_node_type(lease.node_type);
+                if mode != CredentialHealthMode::Off {
+                    let out = self.health_tracker.observe_inference_success(
+                        lease.node_type,
+                        &lease.node_key,
+                        &snap.raw,
+                        &self.delta_ring,
+                        now,
+                    );
+                    if mode == CredentialHealthMode::Enforce
+                        && out.verdict.is_some_and(|v| !v.quarantined)
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                                st.node_cooldown_until_ms = 0;
+                                st.node_cooldown_reason = None;
+                                st.sync_fast(&rt.fast);
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             let node_fault = outcome == ReleaseOutcome::Error
                 && failure.is_some_and(|f| {
@@ -4454,18 +4848,7 @@ impl SchedulerEngine {
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
                     let failure_snap = self.config.load();
-                    health::apply_failure(
-                        &lease,
-                        f,
-                        Some(failure_snap.as_ref()),
-                        &self.nodes,
-                        &self.poison_tracker,
-                        &self.provider_last_healthy,
-                        &self.sink_seq,
-                        &self.delta_ring,
-                        &self.events,
-                        now,
-                    );
+                    self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
                     if self.is_node_hard_unavailable(
                         &lease.node_key,
                         Some(failure_snap.as_ref()),
@@ -4749,6 +5132,7 @@ impl SchedulerEngine {
 
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
+        let now = self.now_ms();
         let resp = health::unrest_node(
             &self.nodes,
             &self.delta_ring,
@@ -4757,6 +5141,25 @@ impl SchedulerEngine {
             req.model_scope.as_deref(),
             req.permanent_only,
         );
+        if req.credential_replaced {
+            let _ = self.health_tracker.credential_replaced_request(
+                &HealthCredentialReplacedRequest {
+                    node_key: req.node_key.clone(),
+                    channel: None,
+                    source: None,
+                    observed_at_ms: Some(now),
+                },
+                &self.delta_ring,
+                now,
+            );
+        } else {
+            let _ = self.health_tracker.clear_recoverable_node(
+                &req.node_key,
+                req.clear_ban || req.permanent_only,
+                &self.delta_ring,
+                now,
+            );
+        }
         self.try_handoff_for_node(&req.node_key);
         resp
     }
@@ -4829,8 +5232,13 @@ impl SchedulerEngine {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 };
+                let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
+                let health_verdict = (health_mode != CredentialHealthMode::Off)
+                    .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
+                    .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let (cls, _) = admission::classify_node_with_state(
@@ -4945,6 +5353,8 @@ impl SchedulerEngine {
                         effective_sub_weight,
                         main_pool,
                         restriction_until_ms: cls.restriction_until_ms,
+                        health_verdict,
+                        health_mode: Some(health_mode),
                     }
                 } else {
                     let (cls, _) = admission::classify_node_with_state(
@@ -4999,6 +5409,8 @@ impl SchedulerEngine {
                         effective_sub_weight,
                         main_pool,
                         restriction_until_ms: cls.restriction_until_ms,
+                        health_verdict,
+                        health_mode: Some(health_mode),
                     }
                 }
             })
@@ -5177,6 +5589,7 @@ impl SchedulerEngine {
             nodes,
             pools,
             main_pools,
+            health_breakers: Some(self.health_tracker.breaker_snapshot_json(now)),
         }
     }
 
@@ -5419,6 +5832,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()
@@ -5476,16 +5890,7 @@ mod tests {
         let _ = engine.release(ReleaseRequest {
             lease_id: acq.lease_id,
             outcome: ReleaseOutcome::Ok,
-            http_status: None,
-            error_class: None,
-            error_signature: None,
-            error_message: None,
-            retry_after_sec: None,
-            ttft_ms: None,
-            tokens_used: None,
-            quota_headers: None,
-            cooldown_scope: None,
-            exit_id: None,
+            ..Default::default()
         });
 
         // Hosted Node bootstrap supersedes DB hydration and blocks subsequent DB overwrites.

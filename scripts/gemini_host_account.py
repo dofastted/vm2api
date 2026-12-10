@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import json
 import os
 import re
@@ -8,8 +9,13 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
+
+DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60
+_PROFILE_REFRESH_LOCKS_GUARD = threading.Lock()
+_PROFILE_REFRESH_LOCKS = {}
 
 
 MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}\Z")
@@ -246,7 +252,7 @@ def _token_has_refresh(token_doc):
     return isinstance(rt, str) and bool(REFRESH_TOKEN_RE.fullmatch(rt))
 
 
-def _token_needs_refresh(token_doc, *, skew_seconds=300):
+def _token_needs_refresh(token_doc, *, skew_seconds=DEFAULT_TOKEN_REFRESH_SKEW_SECONDS):
     if not isinstance(token_doc, dict):
         return True
     cred = token_doc.get("token") if isinstance(token_doc.get("token"), dict) else token_doc
@@ -1226,6 +1232,78 @@ def _merge_refreshed_token_doc(existing_token, refreshed_doc):
     return merged
 
 
+def _token_access_value(token_doc):
+    if not isinstance(token_doc, dict):
+        return None
+    cred = token_doc.get("token") if isinstance(token_doc.get("token"), dict) else token_doc
+    if not isinstance(cred, dict):
+        return None
+    access = cred.get("access_token") or cred.get("accessToken")
+    return access.strip() if isinstance(access, str) and access.strip() else None
+
+
+@contextmanager
+def _profile_refresh_lock(profile):
+    try:
+        key = "none" if profile is None else os.path.normpath(os.fspath(profile))
+    except TypeError:
+        key = repr(profile)
+    with _PROFILE_REFRESH_LOCKS_GUARD:
+        thread_lock = _PROFILE_REFRESH_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _PROFILE_REFRESH_LOCKS[key] = thread_lock
+    with thread_lock:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        dir_fd = None
+        lock_fd = None
+        if profile is not None:
+            try:
+                dir_fd = os.open(os.fspath(profile), dir_flags)
+                for part in ("home", ".gemini", "antigravity-cli"):
+                    child_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = child_fd
+                lock_fd = os.open(".oauth-refresh.lock", file_flags, 0o600, dir_fd=dir_fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except (OSError, TypeError):
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
+            finally:
+                if dir_fd is not None:
+                    try:
+                        os.close(dir_fd)
+                    except OSError:
+                        pass
+        try:
+            yield
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
 def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     credential = token.get("token") if isinstance(token, dict) else None
     if not isinstance(credential, dict):
@@ -1245,9 +1323,46 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         merged = _merge_refreshed_token_doc(token, refreshed["token_doc"])
-        _write_token(profile, merged)
+        if not _write_token(profile, merged):
+            return None, {
+                "state": "error",
+                "error": "token_write_failed",
+                "error_kind": "transient",
+                "error_message": "无法写入刷新后的 Google OAuth 凭证文件",
+                "http_status": 500,
+            }
         return merged, refreshed
     return None, refreshed
+
+
+def _refresh_profile_token_locked(
+    proxy_url,
+    profile,
+    fallback_token,
+    *,
+    oauth_clients=None,
+    skew_seconds=DEFAULT_TOKEN_REFRESH_SKEW_SECONDS,
+    force=False,
+    stale_access_token=None,
+):
+    with _profile_refresh_lock(profile):
+        latest = read_token(profile)
+        current = latest if isinstance(latest, dict) else fallback_token
+        if not isinstance(current, dict):
+            return None, None, False
+        if not force:
+            if stale_access_token is not None:
+                current_access = _token_access_value(current)
+                if current_access and current_access != stale_access_token:
+                    return current, None, False
+            elif not _token_needs_refresh(current, skew_seconds=skew_seconds):
+                return current, None, False
+        merged, refresh_res = _refresh_profile_token(
+            proxy_url, profile, current, oauth_clients=oauth_clients
+        )
+        if merged is not None:
+            return merged, refresh_res, True
+        return None, refresh_res, False
 
 
 FETCH_MODELS_TIMEOUT = 15
@@ -1369,6 +1484,7 @@ def _refresh_error_account(refresh_res):
             error_message=err_msg or "宿主未配置 OAuth 客户端凭证",
             http_status=503,
             error_kind="oauth_client_not_configured",
+            token_refresh_failed=True,
         )
     if err_kind == "oauth_client_mismatch" or err in ("invalid_client", "unauthorized_client"):
         return checked(
@@ -1377,6 +1493,7 @@ def _refresh_error_account(refresh_res):
             error_message=err_msg or "OAuth 客户端凭证与刷新令牌不匹配，请检查宿主 OAuth 配置",
             http_status=503,
             error_kind="oauth_client_mismatch",
+            token_refresh_failed=True,
         )
     if err_kind == "rate_limited" or http_status == 429:
         return checked(
@@ -1385,6 +1502,7 @@ def _refresh_error_account(refresh_res):
             error_message=err_msg or "Google OAuth 刷新触发限流 (429)",
             http_status=429,
             error_kind="rate_limited",
+            token_refresh_failed=True,
         )
     if isinstance(refresh_res, dict) and refresh_res.get("state") == "reauth_required":
         return checked(
@@ -1393,6 +1511,7 @@ def _refresh_error_account(refresh_res):
             error_message=err_msg or "Google OAuth 凭证刷新被拒绝，请重新完成授权",
             http_status=http_status if isinstance(http_status, int) and http_status > 0 else 401,
             error_kind=err_kind or "grant_revoked",
+            token_refresh_failed=True,
         )
     return checked(
         "error",
@@ -1400,6 +1519,7 @@ def _refresh_error_account(refresh_res):
         error_message=err_msg or "无法通过绑定代理刷新 Google OAuth 凭证",
         http_status=http_status if isinstance(http_status, int) and http_status > 0 else 502,
         error_kind=err_kind or "transient",
+        token_refresh_failed=True,
     )
 
 
@@ -1408,7 +1528,7 @@ def refresh_profile_oauth_token(
     profile,
     *,
     oauth_clients=None,
-    skew_seconds=600,
+    skew_seconds=DEFAULT_TOKEN_REFRESH_SKEW_SECONDS,
     force=False,
 ):
     token = read_token(profile)
@@ -1433,14 +1553,24 @@ def refresh_profile_oauth_token(
             **checked("ok", refreshed=False, skipped=True, reason="token_fresh"),
             "expires_at": _token_expiry_ms(token),
         }
-    merged, refresh_res = _refresh_profile_token(
-        proxy_url, profile, token, oauth_clients=oauth_clients
+    res_token, refresh_res, did_refresh = _refresh_profile_token_locked(
+        proxy_url,
+        profile,
+        token,
+        oauth_clients=oauth_clients,
+        skew_seconds=skew_seconds,
+        force=force,
     )
-    if merged is not None:
+    if res_token is not None:
+        if did_refresh:
+            return {
+                **checked("ok", refreshed=True, skipped=False),
+                "expires_at": _token_expiry_ms(res_token),
+                "expiry": (res_token.get("token") or {}).get("expiry"),
+            }
         return {
-            **checked("ok", refreshed=True, skipped=False),
-            "expires_at": _token_expiry_ms(merged),
-            "expiry": (merged.get("token") or {}).get("expiry"),
+            **checked("ok", refreshed=False, skipped=True, reason="token_fresh"),
+            "expires_at": _token_expiry_ms(res_token),
         }
     if isinstance(refresh_res, dict):
         return {**_refresh_error_account(refresh_res), "refreshed": False}
@@ -1461,6 +1591,7 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
             error_kind="grant_revoked",
         )
     refreshed_already = False
+    token_refreshed = False
     pre_refresh_error = None
     has_refresh = _token_has_refresh(token)
     configured_clients = _resolve_oauth_clients(oauth_clients)
@@ -1470,12 +1601,14 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
             if at_expired and has_refresh:
                 return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
         elif has_refresh:
-            merged, refresh_res = _refresh_profile_token(
+            res_token, refresh_res, did_refresh = _refresh_profile_token_locked(
                 proxy_url, profile, token, oauth_clients=oauth_clients
             )
-            if merged is not None:
-                token = merged
+            if res_token is not None:
+                token = res_token
                 refreshed_already = True
+                if did_refresh:
+                    token_refreshed = True
             elif isinstance(refresh_res, dict):
                 if at_expired or refresh_res.get("state") == "reauth_required":
                     return _refresh_error_account(refresh_res)
@@ -1487,13 +1620,23 @@ def probe_oauth(proxy_url, profile, *, oauth_clients=None, platform=None):
         if has_refresh:
             if not configured_clients:
                 return _refresh_error_account({"state": "error", "error": "oauth_client_not_configured"})
-            merged, refresh_res = _refresh_profile_token(
-                proxy_url, profile, token, oauth_clients=oauth_clients
+            stale_access = _token_access_value(token)
+            res_token, refresh_res, did_refresh = _refresh_profile_token_locked(
+                proxy_url,
+                profile,
+                token,
+                oauth_clients=oauth_clients,
+                force=(stale_access is None),
+                stale_access_token=stale_access,
             )
-            if merged is not None:
-                result = probe_oauth_token(proxy_url, merged, platform=platform)
+            if res_token is not None:
+                if did_refresh:
+                    token_refreshed = True
+                result = probe_oauth_token(proxy_url, res_token, platform=platform)
             elif isinstance(refresh_res, dict):
                 return _refresh_error_account(refresh_res)
+    if token_refreshed and isinstance(result, dict):
+        result = {**result, "token_refreshed": True}
     return result
 
 
@@ -1509,11 +1652,11 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
         )
     refreshed_already = False
     if _token_needs_refresh(token):
-        merged, refresh_res = _refresh_profile_token(
+        res_token, refresh_res, _did_refresh = _refresh_profile_token_locked(
             proxy_url, profile, token, oauth_clients=oauth_clients
         )
-        if merged is not None:
-            token = merged
+        if res_token is not None:
+            token = res_token
             refreshed_already = True
         elif isinstance(refresh_res, dict):
             return _refresh_error_account(refresh_res)
@@ -1545,11 +1688,17 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
         bases=(CODE_ASSIST_DAILY, CODE_ASSIST, CODE_ASSIST_SANDBOX),
     )
     if status == 401 and not refreshed_already:
-        merged, refresh_res = _refresh_profile_token(
-            proxy_url, profile, token, oauth_clients=oauth_clients
+        stale_access = access_token
+        res_token, refresh_res, _did_refresh = _refresh_profile_token_locked(
+            proxy_url,
+            profile,
+            token,
+            oauth_clients=oauth_clients,
+            force=(stale_access is None),
+            stale_access_token=stale_access,
         )
-        if merged is not None:
-            access_token = merged["token"]["access_token"]
+        if res_token is not None:
+            access_token = res_token["token"]["access_token"]
             headers = _code_assist_headers(
                 f"Authorization: Bearer {access_token}", hub_ua
             )
@@ -2240,11 +2389,11 @@ if __name__ == "__main__":
             platform=request.get("platform"),
         )
     elif sys.argv[1] == "oauth-token-refresh":
-        raw_skew = request.get("skew_seconds", 600)
+        raw_skew = request.get("skew_seconds", DEFAULT_TOKEN_REFRESH_SKEW_SECONDS)
         try:
             skew_seconds = max(0, min(int(raw_skew), 3600))
         except (TypeError, ValueError):
-            skew_seconds = 600
+            skew_seconds = DEFAULT_TOKEN_REFRESH_SKEW_SECONDS
         result = refresh_profile_oauth_token(
             request["proxy_url"],
             sys.argv[2],

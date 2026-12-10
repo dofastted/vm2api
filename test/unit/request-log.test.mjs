@@ -1,4 +1,5 @@
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
@@ -23,9 +24,28 @@ import { createRespond } from '../../src/lib/http/respond.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
-function tmpStore(mode = 'normal') {
+const storeDatabases = new Map()
+const stores = []
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.close()
+  for (const fixture of storeDatabases.values()) await fixture.close()
+  storeDatabases.clear()
+})
+
+async function makeLogStore(options) {
+  let fixture = storeDatabases.get(options.dataDir)
+  if (!fixture) {
+    fixture = await openTestDatabase({ prefix: 'request_log' })
+    storeDatabases.set(options.dataDir, fixture)
+  }
+  const store = new RequestLogStore({ cache: {}, ...options, db: fixture.db })
+  stores.push(store)
+  return store
+}
+
+async function tmpStore(mode = 'normal') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
-  return new RequestLogStore({ dataDir: dir, mode })
+  return await makeLogStore({ dataDir: dir, mode })
 }
 
 test('resolveLogMode: env + header overrides', () => {
@@ -106,8 +126,8 @@ test('summarizeBody leaves tool metrics at zero without a catalog (#1310)', () =
   assert.equal(s.tools_search_declared, false)
 })
 
-test('normal mode writes jsonl without body', () => {
-  const store = tmpStore('normal')
+test('normal mode writes jsonl without body', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: { 'user-agent': 't' }, socket: {} },
     { protocol: 'anthropic.messages', pathName: '/v1/messages' },
@@ -131,8 +151,8 @@ test('normal mode writes jsonl without body', () => {
   assert.equal(store.listDebug({ limit: 5 }).length, 0)
 })
 
-test('summary persists protocol usage detail (cache/model/ttft/stop_reason)', () => {
-  const store = tmpStore('normal')
+test('summary persists protocol usage detail (cache/model/ttft/stop_reason)', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'anthropic.messages', pathName: '/v1/messages' },
@@ -171,8 +191,8 @@ test('summary persists protocol usage detail (cache/model/ttft/stop_reason)', ()
   assert.equal(row.total_cost, 0.0000926)
 })
 
-test('OpenAI log totals count cached input once and distinguish unknown from zero cache writes', (t) => {
-  const store = tmpStore('normal')
+test('OpenAI log totals count cached input once and distinguish unknown from zero cache writes', async (t) => {
+  const store = await tmpStore('normal')
   t.after(() => {
     store.db.close()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
@@ -198,8 +218,8 @@ test('OpenAI log totals count cached input once and distinguish unknown from zer
   }
 })
 
-test('backfillMissingCosts restores actual cost with the stored group multiplier', () => {
-  const store = tmpStore('normal')
+test('backfillMissingCosts restores actual cost with the stored group multiplier', async () => {
+  const store = await tmpStore('normal')
   const insert = store.db.prepare(`
     INSERT INTO usage_logs (
       id, request_id, created_at, model, upstream_model, status,
@@ -228,8 +248,8 @@ test('backfillMissingCosts restores actual cost with the stored group multiplier
   assert.equal(store.repo.backfillMissingCosts(), 0)
 })
 
-test('advisor iterations persist advisor_usage/advisor_cost, bill into total_cost/actual_cost, and survive reprice/backfill', () => {
-  const store = tmpStore('normal')
+test('advisor iterations persist advisor_usage/advisor_cost, bill into total_cost/actual_cost, and survive reprice/backfill', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'anthropic.messages', pathName: '/v1/messages' },
@@ -285,8 +305,8 @@ function finishWith(store, model, usage) {
   return store.finish(ctx, { status: 200, model, upstream_model: model, vm_id: 'vm-t', account_id: 'acc-t', usage })
 }
 
-test('tier-unpriced rows stay unpriced after backfill', () => {
-  const store = tmpStore('normal')
+test('tier-unpriced rows stay unpriced after backfill', async () => {
+  const store = await tmpStore('normal')
   // gpt-5.5 publishes no >272K fast column; gpt-5.3-codex has no flex band.
   const a = finishWith(store, 'gpt-5.5', { input_tokens: 1_000_000, output_tokens: 0, service_tier: 'priority' })
   const b = finishWith(store, 'gpt-5.3-codex', { input_tokens: 1000, output_tokens: 0, service_tier: 'flex' })
@@ -303,8 +323,8 @@ test('tier-unpriced rows stay unpriced after backfill', () => {
   }
 })
 
-test('backfill reprices with the stored service tier and speed', () => {
-  const store = tmpStore('normal')
+test('backfill reprices with the stored service tier and speed', async () => {
+  const store = await tmpStore('normal')
   const insert = store.db.prepare(`
     INSERT INTO usage_logs (id, request_id, created_at, model, upstream_model, status,
       input_tokens, output_tokens, service_tier, speed)
@@ -328,8 +348,8 @@ test('backfill reprices with the stored service tier and speed', () => {
   assert.equal(store.repo.backfillMissingCosts(), 0)
 })
 
-test('costByModel splits rows by billing band', () => {
-  const store = tmpStore('normal')
+test('costByModel splits rows by billing band', async () => {
+  const store = await tmpStore('normal')
   finishWith(store, 'claude-opus-4-8', { input_tokens: 1_000_000, output_tokens: 0, speed: 'fast' })
   finishWith(store, 'claude-opus-4-8', { input_tokens: 1_000_000, output_tokens: 0 })
   const rows = store.repo.costByModel({ vmId: 'vm-t' })
@@ -342,8 +362,8 @@ test('costByModel splits rows by billing band', () => {
   assert.equal(std.long_context, 0)
 })
 
-test('vmUsageStats buckets by Shanghai day, isolates the slot and ranks models and paths', () => {
-  const store = tmpStore('normal')
+test('vmUsageStats buckets by Shanghai day, isolates the slot and ranks models and paths', async () => {
+  const store = await tmpStore('normal')
   const insert = store.db.prepare(`
     INSERT INTO usage_logs (id, request_id, created_at, path, model, upstream_model, status,
       vm_id, input_tokens, output_tokens, total_cost, duration_ms)
@@ -385,8 +405,8 @@ test('vmUsageStats buckets by Shanghai day, isolates the slot and ranks models a
   assert.deepEqual(store.repo.vmUsageStats({ vmId: null }).history, [])
 })
 
-test('keyUsageStats counts only that key and ranks VMs', () => {
-  const store = tmpStore('normal')
+test('keyUsageStats counts only that key and ranks VMs', async () => {
+  const store = await tmpStore('normal')
   const insert = store.db.prepare(`
     INSERT INTO usage_logs (id, request_id, created_at, path, model, upstream_model, status,
       vm_id, api_key_id, input_tokens, output_tokens, total_cost, duration_ms)
@@ -416,8 +436,8 @@ test('keyUsageStats counts only that key and ranks VMs', () => {
   assert.deepEqual(store.repo.keyUsageStats({ apiKeyId: null }).history, [])
 })
 
-test('zero group multiplier keeps usage and key counters but charges no USD', () => {
-  const store = tmpStore('normal')
+test('zero group multiplier keeps usage and key counters but charges no USD', async () => {
+  const store = await tmpStore('normal')
   const groups = new GroupsRepo(store.db)
   groups.update(1, { rate_multiplier: 0 })
   const rateMultiplier = groups.rateMultiplier(1)
@@ -455,8 +475,8 @@ test('zero group multiplier keeps usage and key counters but charges no USD', ()
   assert.equal(stored.usage_5h, 0)
 })
 
-test('billingStats Extra window excludes older logs outside reset-5h', () => {
-  const store = tmpStore('normal')
+test('billingStats Extra window excludes older logs outside reset-5h', async () => {
+  const store = await tmpStore('normal')
   const now = Date.parse('2026-09-26T12:00:00.000Z')
   const ctxOld = store.start(
     { method: 'POST', headers: {}, socket: {} },
@@ -500,8 +520,8 @@ test('billingStats Extra window excludes older logs outside reset-5h', () => {
   assert.equal(rolling.accounts[0].window_5h_requests, 2)
 })
 
-test('billingStats aggregates official cost per account and today', () => {
-  const store = tmpStore('normal')
+test('billingStats aggregates official cost per account and today', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'anthropic.messages', pathName: '/v1/messages' },
@@ -537,8 +557,8 @@ test('billingStats aggregates official cost per account and today', () => {
   assert.equal(models[0].input_tokens, 1_000_000)
 })
 
-test('finish writes OpenAI Responses cache read and cache write', () => {
-  const store = tmpStore('normal')
+test('finish writes OpenAI Responses cache read and cache write', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'openai.responses', pathName: '/v1/responses' },
@@ -559,8 +579,8 @@ test('finish writes OpenAI Responses cache read and cache write', () => {
   assert.equal(sum.cache_creation_tokens, 10)
 })
 
-test('finish prices OpenAI usage with top-level cached_tokens', () => {
-  const store = tmpStore('normal')
+test('finish prices OpenAI usage with top-level cached_tokens', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'openai.chat', pathName: '/v1/chat/completions' },
@@ -576,8 +596,8 @@ test('finish prices OpenAI usage with top-level cached_tokens', () => {
   assert.equal(sum.cache_read_tokens, 200_000)
 })
 
-test('finish prices OpenAI-shaped usage from third-party clients', () => {
-  const store = tmpStore('normal')
+test('finish prices OpenAI-shaped usage from third-party clients', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: { 'user-agent': 'OpenAI/Python 1.70.0' }, socket: {} },
     { protocol: 'openai.chat', pathName: '/v1/chat/completions' },
@@ -597,8 +617,8 @@ test('finish prices OpenAI-shaped usage from third-party clients', () => {
   assert.equal(sum.cache_read_tokens, 1_000_000)
 })
 
-test('cache breakdown without a split bills 5m unless cache_ttl is explicitly 1h', () => {
-  const store = tmpStore('normal')
+test('cache breakdown without a split bills 5m unless cache_ttl is explicitly 1h', async () => {
+  const store = await tmpStore('normal')
   const five = store.finish(
     store.start(
       { method: 'POST', headers: {}, socket: {} },
@@ -630,8 +650,8 @@ test('cache breakdown without a split bills 5m unless cache_ttl is explicitly 1h
   assert.equal(hour.cache_creation_1h_tokens, 9)
 })
 
-test('cache breakdown puts the total beyond a partial split into the fallback TTL (#678)', () => {
-  const store = tmpStore('normal')
+test('cache breakdown puts the total beyond a partial split into the fallback TTL (#678)', async () => {
+  const store = await tmpStore('normal')
   const sum = store.finish(
     store.start(
       { method: 'POST', headers: {}, socket: {} },
@@ -653,8 +673,8 @@ test('cache breakdown puts the total beyond a partial split into the fallback TT
   assert.equal(sum.cache_creation_1h_tokens, 119)
 })
 
-test('finish persists web_search_requests from server_tool_use', () => {
-  const store = tmpStore('normal')
+test('finish persists web_search_requests from server_tool_use', async () => {
+  const store = await tmpStore('normal')
   const sum = store.finish(
     store.start(
       { method: 'POST', headers: {}, socket: {} },
@@ -676,8 +696,8 @@ test('finish persists web_search_requests from server_tool_use', () => {
   assert.equal(row.web_search_requests, 3)
 })
 
-test('repricing Ultrafast rows uses their request dates and preserves actual cost', () => {
-  const store = tmpStore('normal')
+test('repricing Ultrafast rows uses their request dates and preserves actual cost', async () => {
+  const store = await tmpStore('normal')
   const before = '2027-03-01T07:59:59.999Z'
   const after = '2027-03-01T08:00:00.000Z'
   store.db
@@ -706,8 +726,8 @@ test('repricing Ultrafast rows uses their request dates and preserves actual cos
   )
 })
 
-test('repriceRange rewrites total_cost and fills unpriced rows while actual_cost stays put', () => {
-  const store = tmpStore('normal')
+test('repriceRange rewrites total_cost and fills unpriced rows while actual_cost stays put', async () => {
+  const store = await tmpStore('normal')
   const now = new Date().toISOString()
   store.db
     .prepare(`
@@ -735,8 +755,8 @@ test('repriceRange rewrites total_cost and fills unpriced rows while actual_cost
   assert.equal(rows.log_rp_null.total_cost, 5)
 })
 
-test('finish records washed Responses path over inbound chat path', () => {
-  const store = tmpStore('normal')
+test('finish records washed Responses path over inbound chat path', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'openai.chat', pathName: '/v1/chat/completions' },
@@ -751,8 +771,8 @@ test('finish records washed Responses path over inbound chat path', () => {
   assert.equal(sum.protocol, 'openai.responses')
 })
 
-test('debug mode stores full redacted body', () => {
-  const store = tmpStore('normal')
+test('debug mode stores full redacted body', async () => {
+  const store = await tmpStore('normal')
   const req = { method: 'POST', headers: { 'x-kin-debug': '1', authorization: 'Bearer sk-kin-abc' }, socket: {} }
   const ctx = store.start(req, { protocol: 'openai.chat', pathName: '/v1/chat/completions' })
   assert.equal(ctx.mode, 'debug')
@@ -772,8 +792,8 @@ test('debug mode stores full redacted body', () => {
   assert.deepEqual(dbg[0].hop_meta.params.dropped, ['max_tokens'])
 })
 
-test('debug records retain final header provenance and a separate redacted worker envelope', () => {
-  const store = tmpStore('debug')
+test('debug records retain final header provenance and a separate redacted worker envelope', async () => {
+  const store = await tmpStore('debug')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'anthropic.messages' })
   store.finish(ctx, {
     status: 200,
@@ -788,7 +808,7 @@ test('debug records retain final header provenance and a separate redacted worke
   assert.deepEqual(record.worker_envelope_headers, { 'x-app': 'cli', authorization: '***REDACTED***' })
 })
 
-test('outbound bodies are stored only when the operator configured debug, not via caller headers', () => {
+test('outbound bodies are stored only when the operator configured debug, not via caller headers', async () => {
   const outbound = { body: { system: 'gateway persona overlay' }, headers: { 'x-app': 'cli' } }
   const record = (store, headers) => {
     const ctx = store.start({ method: 'POST', headers, socket: {} }, { pathName: '/v1/messages' })
@@ -803,28 +823,28 @@ test('outbound bodies are stored only when the operator configured debug, not vi
     return store.getDebug(ctx.request_id)
   }
   for (const headers of [{ 'x-kin-debug': '1' }, { 'x-kin-log': 'debug' }]) {
-    const forced = record(tmpStore('normal'), headers)
+    const forced = record(await tmpStore('normal'), headers)
     assert.deepEqual(forced.inbound_body, { model: 'm' })
     assert.equal(forced.outbound_body, null)
     assert.equal(forced.outbound_headers, null)
     assert.equal(forced.outbound_headers_source, null)
     assert.equal(forced.worker_envelope_headers, null)
   }
-  const operator = record(tmpStore('debug'), {})
+  const operator = record(await tmpStore('debug'), {})
   assert.deepEqual(operator.outbound_body, outbound.body)
   assert.deepEqual(operator.outbound_headers, outbound.headers)
 })
 
-test('off mode writes nothing', () => {
-  const store = tmpStore('off')
+test('off mode writes nothing', async () => {
+  const store = await tmpStore('off')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
   assert.equal(ctx.mode, 'off')
   assert.equal(store.finish(ctx, { status: 200 }), null)
   assert.equal(store.listNormal({ limit: 5 }).length, 0)
 })
 
-test('classifier debug diagnostics omit system and transcript bodies', () => {
-  const store = tmpStore('debug')
+test('classifier debug diagnostics omit system and transcript bodies', async () => {
+  const store = await tmpStore('debug')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'anthropic.messages', pathName: '/v1/messages' },
@@ -855,19 +875,22 @@ function logOne(store, extra = {}) {
   return store.finish(ctx, { status: 200, ...extra })
 }
 
-test('summaries persist in sqlite across store re-open', () => {
+test('summaries persist in PostgreSQL across store re-open', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
-  const s1 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  const s1 = await makeLogStore({ dataDir: dir, mode: 'normal' })
   logOne(s1, { model: 'claude-haiku-4-5', api_key_id: 'key_p' })
 
-  const s2 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  const s2 = await makeLogStore({ dataDir: dir, mode: 'normal' })
   const listed = s2.listNormal({ limit: 10 })
   assert.equal(listed.length, 1)
   assert.equal(listed[0].api_key_id, 'key_p')
+  s2._pgPool = storeDatabases.get(dir).pgPool
+  s2.snapshot()
+  await s2._totalRowsRefreshPromise
   assert.equal(s2.snapshot().total_rows, 1)
 })
-test('a jev block keeps the posted state beside the category', () => {
-  const store = tmpStore()
+test('a jev block keeps the posted state beside the category', async () => {
+  const store = await tmpStore()
   const state = '[current ask]\n[user message 4]\n请只改测试。'
   const row = logOne(store, {
     status: 403,
@@ -879,12 +902,12 @@ test('a jev block keeps the posted state beside the category', () => {
   })
   assert.equal(JSON.parse(row.intercept).keyword, 'jailbreak')
   assert.equal(row.jev_state, state)
-  const again = new RequestLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  const again = await makeLogStore({ dataDir: store.dataDir, mode: 'normal' })
   assert.equal(again.listNormal({ limit: 1 })[0].jev_state, state)
 })
 
-test('gate stats count every inbound request and keep the stored verdict', () => {
-  const store = tmpStore()
+test('gate stats count every inbound request and keep the stored verdict', async () => {
+  const store = await tmpStore()
   // Plain successes: error_code and final_state stay NULL.
   logOne(store, { intercept: gateVerdict({ kind: 'pass', by: 'jev' }) })
   logOne(store, { intercept: gateVerdict({ kind: 'pass', by: 'regex' }) })
@@ -915,8 +938,8 @@ test('gate stats count every inbound request and keep the stored verdict', () =>
   assert.deepEqual(blockBy, { 'distill:Memory-stage-one extractor': 1, 'refusal:device': 1 })
 })
 
-test('risk audit counts only routed hops and looks up upstream 400s by original request', () => {
-  const store = tmpStore()
+test('risk audit counts only routed hops and looks up upstream 400s by original request', async () => {
+  const store = await tmpStore()
   const verdict = gateVerdict({ kind: 'pass', by: 'jev', route: { kind: 'pool', target: 'pool_12345678', score: 0.6 } })
   const original = logOne(store, {
     status: 200,
@@ -945,7 +968,7 @@ test('risk audit counts only routed hops and looks up upstream 400s by original 
 })
 
 test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', async () => {
-  const store = tmpStore()
+  const store = await tmpStore()
   logOne(store, {
     status: 429,
     via: 'jev',
@@ -994,8 +1017,8 @@ test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/
   assert.equal(upstreamRisk[0].errorDetails?.risk_bucket, 'policy')
 })
 
-test('queryNormal filters + pagination + total', () => {
-  const store = tmpStore('normal')
+test('queryNormal filters + pagination + total', async () => {
+  const store = await tmpStore('normal')
   logOne(store, { api_key_id: 'key_a', model: 'm1', input_tokens: 10, output_tokens: 5 })
   logOne(store, { api_key_id: 'key_a', model: 'm2', status: 500, error_code: 'upstream_error' })
   logOne(store, { api_key_id: 'key_b', model: 'm1', vm_id: 'vm-9' })
@@ -1021,10 +1044,10 @@ for (const [reason, hit] of [
   ['machine_home_hit', false],
   ['subagent_follow_parent', false],
 ]) {
-  test(`windowStats sticky hits: ${reason} across SQLite and PG`, async (t) => {
+  test(`windowStats sticky hits: ${reason} across sync PG and async PG`, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-sticky-'))
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-    const store = new RequestLogStore({
+    const store = await makeLogStore({
       dataDir: dir,
       mode: 'normal',
       pgPool: {
@@ -1039,7 +1062,7 @@ for (const [reason, hit] of [
       attempts.begin({ requestId: 'req-sticky-stats', attemptNo, selectionReason: reason })
     }
     const expected = { selections: 2, hits: hit ? 2 : 0, rate: hit ? 1 : 0 }
-    assert.deepEqual(store.windowStats().sticky, expected, 'SQLite sync stats')
+    assert.deepEqual(store.windowStats().sticky, expected, 'PostgreSQL sync stats')
     assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'SQLite async stats')
     const originalEngine = store.db.engine
     try {
@@ -1052,8 +1075,8 @@ for (const [reason, hit] of [
   })
 }
 
-test('windowStats computes ttft percentiles, sla and qps', () => {
-  const store = tmpStore('normal')
+test('windowStats computes ttft percentiles, sla and qps', async () => {
+  const store = await tmpStore('normal')
   logOne(store, {
     status: 200,
     first_token_ms: 100,
@@ -1097,8 +1120,8 @@ test('windowStats computes ttft percentiles, sla and qps', () => {
   assert.equal(filtered.items[0].error_label, '过载排队')
 })
 
-test('windowStats treats 429 quota/rate-limit as SLA success', () => {
-  const store = tmpStore('normal')
+test('windowStats treats 429 quota/rate-limit as SLA success', async () => {
+  const store = await tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
   logOne(store, {
     status: 429,
@@ -1116,8 +1139,8 @@ test('windowStats treats 429 quota/rate-limit as SLA success', () => {
   assert.equal(w.error_collection.by_class[0].id, 'rate_limit')
 })
 
-test('windowStats treats ingress auth failures as SLA success', () => {
-  const store = tmpStore('normal')
+test('windowStats treats ingress auth failures as SLA success', async () => {
+  const store = await tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
   logOne(store, {
     status: 401,
@@ -1141,8 +1164,8 @@ test('windowStats treats ingress auth failures as SLA success', () => {
   assert.equal(w.error_collection.by_class[0].owner, 'client')
 })
 
-test('windowStats excludes client aborts from error counts', () => {
-  const store = tmpStore('normal')
+test('windowStats excludes client aborts from error counts', async () => {
+  const store = await tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
   logOne(store, { status: 200, error_code: 'client_cancelled', error_message: 'ECONNRESET', model: 'claude-sonnet-5' })
   const w = store.windowStats({ since: new Date(Date.now() - 60_000).toISOString() })
@@ -1153,8 +1176,8 @@ test('windowStats excludes client aborts from error counts', () => {
   assert.equal(store.queryNormal({ status: 'error' }).total, 0)
 })
 
-test('aggregate buckets by day with token sums', () => {
-  const store = tmpStore('normal')
+test('aggregate buckets by day with token sums', async () => {
+  const store = await tmpStore('normal')
   logOne(store, { input_tokens: 10, output_tokens: 5 })
   logOne(store, { input_tokens: 20, output_tokens: 15, status: 500, error_code: 'x' })
   const rows = store.aggregate({ bucket: 'day' })
@@ -1168,8 +1191,8 @@ test('aggregate buckets by day with token sums', () => {
   assert.equal(totals.input_tokens, 30)
 })
 
-test('cleanup removes rows older than retainDays', () => {
-  const store = tmpStore('normal')
+test('cleanup removes rows older than retainDays', async () => {
+  const store = await tmpStore('normal')
   // one fresh row
   logOne(store, {})
   // one stale row injected directly
@@ -1187,7 +1210,7 @@ test('cleanup removes rows older than retainDays', () => {
 
 test('jsonl mirror writes legacy format asynchronously, creates directory once, drains on close, and bounds queue', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
-  const store = new RequestLogStore({ dataDir: dir, mode: 'normal', jsonlMirror: true })
+  const store = await makeLogStore({ dataDir: dir, mode: 'normal', jsonlMirror: true })
   let mkdirCalls = 0
   const origMkdir = fs.promises.mkdir
   const origAppend = fs.promises.appendFile
@@ -1215,7 +1238,7 @@ test('jsonl mirror writes legacy format asynchronously, creates directory once, 
       releaseFirstAppend = resolve
     })
     let appendCount = 0
-    const boundedStore = new RequestLogStore({
+    const boundedStore = await makeLogStore({
       dataDir: dir,
       mode: 'normal',
       jsonlMirror: true,
@@ -1290,8 +1313,8 @@ test('sanitizeRequestBodySnapshot omits image bytes', async () => {
   assert.equal(JSON.stringify(snap).includes(payload), false)
 })
 
-test('setConfig hot-updates mode', () => {
-  const s = tmpStore('normal')
+test('setConfig hot-updates mode', async () => {
+  const s = await tmpStore('normal')
   s.setConfig({ mode: 'debug', retainDays: 3 })
   const snap = s.snapshot()
   assert.equal(snap.mode, 'debug')
@@ -1303,8 +1326,8 @@ test('setConfig hot-updates mode', () => {
   assert.deepEqual(s.snapshot().muted_error_classes, [])
 })
 
-test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
-  const store = tmpStore('normal')
+test('cleanup keeps 7-day summaries and drops 3-day-old debug', async () => {
+  const store = await tmpStore('normal')
   store.setConfig({ retainDays: 7, debugRetainDays: 3, maxMb: 0 })
   const fiveDaysAgo = new Date(Date.now() - 5 * 86400_000).toISOString()
   store.repo.insertSummary({
@@ -1318,8 +1341,8 @@ test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
   assert.equal(store.repo.getDebug('rid-mid'), null)
 })
 
-test('cleanup trims oldest debug rows when over max_mb', () => {
-  const store = tmpStore('debug')
+test('cleanup trims oldest debug rows when over max_mb', async () => {
+  const store = await tmpStore('debug')
   store.setConfig({ retainDays: 7, debugRetainDays: 7, maxMb: 1 })
   const blob = 'x'.repeat(400_000)
   for (let i = 0; i < 4; i++) {
@@ -1343,8 +1366,8 @@ test('normalizeLoggingConfig defaults debug retain to 3 and caps at retain_days'
   assert.equal(b.max_mb, 512)
 })
 
-test('ingress 401 stores presented key + ip and can be excluded from the list', () => {
-  const store = tmpStore('normal')
+test('ingress 401 stores presented key + ip and can be excluded from the list', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     {
       method: 'POST',
@@ -1374,8 +1397,8 @@ test('ingress 401 stores presented key + ip and can be excluded from the list', 
   assert.equal(hits[0].count, 1)
 })
 
-test('exportRows + csv/jsonl keep presented key and ip', () => {
-  const store = tmpStore('normal')
+test('exportRows + csv/jsonl keep presented key and ip', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     {
       method: 'POST',
@@ -1401,8 +1424,8 @@ test('exportRows + csv/jsonl keep presented key and ip', () => {
   assert.match(jsonl, /sk-export-plain/)
 })
 
-test('finish persists caller and outbound sessions (capped) and only known reasoning efforts', () => {
-  const store = tmpStore('normal')
+test('finish persists caller and outbound sessions (capped) and only known reasoning efforts', async () => {
+  const store = await tmpStore('normal')
   const write = (extra) => {
     const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
     store.finish(ctx, { status: 200, ...extra })
@@ -1411,15 +1434,23 @@ test('finish persists caller and outbound sessions (capped) and only known reaso
   const kept = write({
     session_id: `  ${'s'.repeat(250)}  `,
     outbound_session_id: '11111111-2222-4333-8444-555555555555',
-    reasoning_effort: 'xhigh',
+    reasoning_effort: 'ultra',
+    actual_reasoning_effort: 'xhigh',
   })
   assert.equal(kept.session_id, 's'.repeat(200))
   assert.equal(kept.outbound_session_id, '11111111-2222-4333-8444-555555555555')
-  assert.equal(kept.reasoning_effort, 'xhigh')
-  const dropped = write({ session_id: '   ', outbound_session_id: '', reasoning_effort: 'turbo' })
+  assert.equal(kept.reasoning_effort, 'ultra')
+  assert.equal(kept.actual_reasoning_effort, 'xhigh')
+  const dropped = write({
+    session_id: '   ',
+    outbound_session_id: '',
+    reasoning_effort: 'turbo',
+    actual_reasoning_effort: 'hyper',
+  })
   assert.equal(dropped.session_id, null)
   assert.equal(dropped.outbound_session_id, null)
   assert.equal(dropped.reasoning_effort, null)
+  assert.equal(dropped.actual_reasoning_effort, null)
 })
 
 /** Minimal ServerResponse double: write/end/finish/getHeaders like node:http. */
@@ -1447,8 +1478,8 @@ function fakeRes() {
   return res
 }
 
-test('debug mode records the exact client response; normal mode leaves res untouched', () => {
-  const store = new RequestLogStore({
+test('debug mode records the exact client response; normal mode leaves res untouched', async () => {
+  const store = await makeLogStore({
     dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-')),
     mode: 'debug',
     maxDebugBodyChars: 64,
@@ -1471,7 +1502,7 @@ test('debug mode records the exact client response; normal mode leaves res untou
   assert.ok(rec.response.body.startsWith('event: message_start'))
   assert.ok(rec.response.bytes > 64)
 
-  const normal = tmpStore('normal')
+  const normal = await tmpStore('normal')
   const nctx = normal.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
   const plain = fakeRes()
   const write = plain.write
@@ -1480,8 +1511,8 @@ test('debug mode records the exact client response; normal mode leaves res untou
   assert.equal(nctx.response, undefined)
 })
 
-test('debug response body masks credentials that fit inside the capture window', () => {
-  const store = tmpStore('debug')
+test('debug response body masks credentials that fit inside the capture window', async () => {
+  const store = await tmpStore('debug')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
   const res = fakeRes()
   store.tapResponse(ctx, res)
@@ -1492,8 +1523,8 @@ test('debug response body masks credentials that fit inside the capture window',
   assert.match(body, /REDACTED/)
 })
 
-test('tenant log scope follows the slot owner at write time, not the current owner', () => {
-  const store = tmpStore()
+test('tenant log scope follows the slot owner at write time, not the current owner', async () => {
+  const store = await tmpStore()
   store.db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES ('alice', 'a@x', 'alice', 'x'), ('bob', 'b@x', 'bob', 'x');
     INSERT INTO vms (id, name, vm_json) VALUES ('vm-a', 'Slot A', '{}');
@@ -1521,8 +1552,8 @@ const IMAGE_GEN_USAGE = {
   total_tokens: 1300,
 }
 
-test('Responses image tool usage is stored and billed on top of the text model', () => {
-  const store = tmpStore('normal')
+test('Responses image tool usage is stored and billed on top of the text model', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'openai.responses', pathName: '/v1/responses' },
@@ -1551,8 +1582,8 @@ test('Responses image tool usage is stored and billed on top of the text model',
   assert.equal(row.actual_cost, row.total_cost)
 })
 
-test('Images endpoint rows bill only the image usage', () => {
-  const store = tmpStore('normal')
+test('Images endpoint rows bill only the image usage', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {} },
     { protocol: 'openai.images', pathName: '/v1/images/generations' },
@@ -1582,8 +1613,8 @@ test('Images endpoint rows bill only the image usage', () => {
   assert.equal(missing.total_cost, null)
 })
 
-test('repriceRange re-prices image usage from the stored JSON and keeps actual_cost', () => {
-  const store = tmpStore('normal')
+test('repriceRange re-prices image usage from the stored JSON and keeps actual_cost', async () => {
+  const store = await tmpStore('normal')
   const now = new Date().toISOString()
   store.db
     .prepare(`
@@ -1619,8 +1650,8 @@ test('repriceRange re-prices image usage from the stored JSON and keeps actual_c
 
 // #1637 起 /v1beta/models 允许用 ?key= 携带凭据；start() 的 path 兜底必须剥掉查询串，
 // 否则漏传 pathName 的调用点会把真 key 写进 request-logs（redactSecrets 只作用于 body）。
-test('start(): path fallback strips the query string', () => {
-  const store = tmpStore('normal')
+test('start(): path fallback strips the query string', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     {
       method: 'POST',
@@ -1635,8 +1666,8 @@ test('start(): path fallback strips the query string', () => {
   assert.ok(!ctx.path.includes('?'))
 })
 
-test('start(): explicit pathName is used verbatim', () => {
-  const store = tmpStore('normal')
+test('start(): explicit pathName is used verbatim', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start(
     { method: 'POST', headers: {}, socket: {}, url: '/v1/messages?key=leak' },
     {
@@ -1647,14 +1678,14 @@ test('start(): explicit pathName is used verbatim', () => {
   assert.equal(ctx.path, '/v1/messages')
 })
 
-test('start(): missing url yields an empty path, not undefined', () => {
-  const store = tmpStore('normal')
+test('start(): missing url yields an empty path, not undefined', async () => {
+  const store = await tmpStore('normal')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'x' })
   assert.equal(ctx.path, '')
 })
 
 test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from real http.ServerResponse + createRespond().json (#1845)', async (t) => {
-  const store = tmpStore('debug')
+  const store = await tmpStore('debug')
   const respond = createRespond({ rewrite: { enabled: false } })
   const mapped = mapUpstreamError(409, {
     error: {
@@ -1716,7 +1747,7 @@ test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from
 })
 
 test('debug record keeps status and headers when it is persisted before the response emits finish (#1845)', async (t) => {
-  const store = tmpStore('debug')
+  const store = await tmpStore('debug')
   const respond = createRespond({ rewrite: { enabled: false } })
   let capturedRequestId = null
   const server = http.createServer((req, res) => {
@@ -1750,7 +1781,7 @@ test('debug record keeps status and headers when it is persisted before the resp
 })
 
 test('tapResponse handles all Node writeHead signatures, precedence over setHeader, and header redaction (#1845)', async (t) => {
-  const store = tmpStore('debug')
+  const store = await tmpStore('debug')
   const ids = {}
   const server = http.createServer((req, res) => {
     const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: req.url })
@@ -1819,8 +1850,8 @@ test('tapResponse handles all Node writeHead signatures, precedence over setHead
   assert.equal(tupleArr.response.headers['x-custom'], 'tuple-val')
 })
 
-test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, and attempt correlation IDs (#1845)', (t) => {
-  const store = tmpStore('normal')
+test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, and attempt correlation IDs (#1845)', async (t) => {
+  const store = await tmpStore('normal')
   t.after(() => {
     try {
       store.db.close()
@@ -1921,7 +1952,7 @@ test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, a
   // Normal mode writes no debug log, yet error_details & attempt IDs persist across reopen.
   assert.equal(store.listDebug({ limit: 5 }).length, 0)
 
-  const reopened = new RequestLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  const reopened = await makeLogStore({ dataDir: store.dataDir, mode: 'normal' })
   t.after(() => reopened.db.close())
   const q = reopened.queryNormal({ q: 'partial_provider_output_nonretryable' })
   assert.equal(q.total, 1)
@@ -1966,7 +1997,7 @@ test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, a
   assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
 })
 
-test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and SQLite cleanup prunes request_attempts', async (t) => {
+test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and PG cleanup prunes request_attempts', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-pg7-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const { DashboardCache, MultiTierCacheClient } = await import('../../src/lib/cache/index.mjs')
@@ -2018,11 +2049,9 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     },
   }
 
-  const store = new RequestLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
+  const store = await makeLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
   t.after(() => store.db.close())
-  // Simulate PG engine for windowStatsAsync routing while keeping SQLite db for cleanup test below
-  const origEngine = store.db.engine
-  store.db.engine = 'postgres'
+  // Use the fake async pool only for the query-shape and cache assertions.
   let syncRepoCalled = false
   const origSyncWindow = store.repo.windowStats.bind(store.repo)
   store.repo.windowStats = (...args) => {
@@ -2059,8 +2088,8 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     'changing mutedErrorClasses must produce a distinct ops-window cache key',
   )
 
-  // PG2 SQLite parity: periodic store.cleanup() also prunes expired request_attempts
-  store.db.engine = origEngine
+  // PG2: periodic store.cleanup() also prunes expired request_attempts
+  store._pgPool = storeDatabases.get(dir).pgPool
   const attempts = new RequestAttemptsRepo(store.db)
   attempts.record({
     requestId: 'req-old-att',
@@ -2072,7 +2101,7 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     attemptNo: 1,
     startedAt: new Date().toISOString(),
   })
-  const cleanRes = store.cleanup()
+  const cleanRes = await store.cleanup()
   assert.equal(cleanRes.request_attempts, 1)
   assert.equal(attempts.list('req-old-att').length, 0)
   assert.equal(attempts.list('req-fresh-att').length, 1)
@@ -2120,8 +2149,8 @@ test('server shutdown drains requestLog.close() after flushWrites() and before c
   assert.ok(closeCacheIdx > closeLogIdx, 'server.mjs shutdown must drain requestLog.close() before closeCacheRuntime()')
 })
 
-test('bindResponseLogPersistence detaches bindLifecycle before close fallback so close-before-finish persists once without abort wipe (#2370)', (t) => {
-  const store = tmpStore('normal')
+test('bindResponseLogPersistence detaches bindLifecycle before close fallback so close-before-finish persists once without abort wipe (#2370)', async (t) => {
+  const store = await tmpStore('normal')
   t.after(() => {
     store.close()
     fs.rmSync(store.dataDir, { recursive: true, force: true })
@@ -2217,8 +2246,8 @@ test('bindResponseLogPersistence detaches bindLifecycle before close fallback so
   )
 })
 
-test('RequestLogStore.finish invokes lifecycleTracker.recordRequest with committed-200 failure detection and gemini_environment_owners resolution', () => {
-  const store = tmpStore('normal')
+test('RequestLogStore.finish invokes lifecycleTracker.recordRequest with committed-200 failure detection and gemini_environment_owners resolution', async () => {
+  const store = await tmpStore('normal')
   const gemRaw = 'gemini-5566778899aabbccddeeff00'
   const gemSlot = `gemini:${gemRaw}`
   store.db

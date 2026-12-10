@@ -6,8 +6,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::error::ProtoError;
 use crate::inbound::{
-    AnthropicInboundRequest, OfficialCcTier, is_official_claude_tool_name_with_spec,
-    is_official_environment_block, text_matches_clone_signature,
+    AnthropicInboundRequest, OfficialCcTier, is_official_environment_block,
+    text_matches_clone_signature,
 };
 use crate::spec::{ClaudeCodeSpec, current_spec};
 use crate::tool_id::{
@@ -1271,26 +1271,28 @@ fn has_valid_three_segment_mcp_name(name: &str) -> bool {
             .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
 }
 
-/// Sanitize a non-official caller tool name into a valid 3-segment `mcp__ext__<sanitized_name>`
-/// Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`). Never emits 2-segment `mcp__<Tool>`.
-pub fn sanitize_mcp_ext_tool_name(raw: &str) -> String {
-    const PREFIX: &str = "mcp__ext__";
-    const MAX_SUFFIX: usize = 64 - PREFIX.len();
-    let mut suffix = String::with_capacity(raw.len().min(MAX_SUFFIX));
+/// Sanitize an invalid caller tool name into a valid flat Anthropic identifier
+/// (`^[A-Za-z0-9_-]{1,64}$`), mapping disallowed characters to `'_'`, capping length
+/// at 64 bytes (fallback `"tool"` if empty), and collapsing malformed leading `"mcp__"`
+/// to `"mcp_"` when it does not form 3 valid non-empty `__`-delimited segments.
+pub fn sanitize_flat_anthropic_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
     for ch in raw.chars() {
-        if suffix.len() >= MAX_SUFFIX {
+        if out.len() >= 64 {
             break;
         }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            suffix.push(ch);
+            out.push(ch);
         } else {
-            suffix.push('_');
+            out.push('_');
         }
     }
-    if suffix.is_empty() {
-        suffix.push_str("tool");
+    if out.is_empty() {
+        out.push_str("tool");
+    } else if out.starts_with("mcp__") && !has_valid_three_segment_mcp_name(&out) {
+        out = format!("mcp_{}", &out[5..]);
     }
-    format!("{PREFIX}{suffix}")
+    out
 }
 
 pub fn wire_tool_name(
@@ -1312,42 +1314,31 @@ pub fn wire_tool_name(
     )
 }
 
-/// Compute the wire tool name using `spec`:
-/// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers.
-/// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
-///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
-///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__ext__` rewriting.
-/// - Preserves official PascalCase CC builtins / provider server tools on official traffic.
-/// - Otherwise maps every non-official caller tool bi-directionally to valid 3-segment
-///   `mcp__ext__<sanitized_name>` when `rewrite_tools == true`.
+/// Compute the flat wire tool name using `spec`:
+/// - Returns `name` verbatim when empty or `!rewrite_tools`.
+/// - Preserves valid 3-segment `mcp__<server>__<tool>` identifiers.
+/// - Preserves any valid non-`mcp__` Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`) 1:1.
+/// - Otherwise sanitizes invalid / overlong / malformed-2-segment names via
+///   [`sanitize_flat_anthropic_tool_name`].
 pub fn wire_tool_name_with_spec(
     name: &str,
-    official: bool,
-    verified_official_direct: bool,
+    _official: bool,
+    _verified_official_direct: bool,
     rewrite_tools: bool,
-    tool: Option<&Value>,
-    allow_classifier_tool: bool,
-    spec: &ClaudeCodeSpec,
+    _tool: Option<&Value>,
+    _allow_classifier_tool: bool,
+    _spec: &ClaudeCodeSpec,
 ) -> String {
-    if name.is_empty() || has_valid_three_segment_mcp_name(name) {
+    if name.is_empty() || !rewrite_tools {
         return name.to_owned();
     }
-    if verified_official_direct
-        && spec.passthrough_verified_direct_tools()
-        && is_valid_anthropic_tool_name(name)
-    {
+    if has_valid_three_segment_mcp_name(name) {
         return name.to_owned();
     }
-    if !rewrite_tools {
+    if !name.starts_with("mcp__") && is_valid_anthropic_tool_name(name) {
         return name.to_owned();
     }
-    if official
-        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
-        && is_valid_anthropic_tool_name(name)
-    {
-        return name.to_owned();
-    }
-    sanitize_mcp_ext_tool_name(name)
+    sanitize_flat_anthropic_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,

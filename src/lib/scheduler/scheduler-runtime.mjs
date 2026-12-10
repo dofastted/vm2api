@@ -50,6 +50,7 @@ import {
   defaultSystemPromptModeForProvider,
   deleteStickyBindingsPgAsync,
   listActiveNodePenaltiesPgAsync,
+  listCredentialHealthStatesPgAsync,
   listLiveStickyBindingsPgAsync,
   listSchedulerPoolsPgAsync,
   normalizeProviderScope,
@@ -243,6 +244,22 @@ const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
  */
 function isEmbeddedRustGateway(env = process.env) {
   return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
+
+export function normalizeCredentialHealthPolicy(routing = {}) {
+  const raw =
+    routing?.credential_health && typeof routing.credential_health === 'object' ? routing.credential_health : {}
+  const norm = (val) => {
+    const s = String(val || '')
+      .trim()
+      .toLowerCase()
+    return s === 'shadow' || s === 'enforce' ? s : 'off'
+  }
+  return {
+    claude: norm(raw.claude),
+    codex: norm(raw.codex),
+    gemini: norm(raw.gemini),
+  }
 }
 
 export function resolveRustDataplaneOwnedPlatforms(env = process.env) {
@@ -1641,12 +1658,16 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
   const rawPenaltyUpserts = Array.isArray(batch?.penalty_upserts) ? batch.penalty_upserts : []
   const rawPenaltyDeletes = Array.isArray(batch?.penalty_deletes) ? batch.penalty_deletes : []
   const rawResetWatermarks = Array.isArray(batch?.sticky_reset_watermarks) ? batch.sticky_reset_watermarks : []
+  const rawHealthUpserts = Array.isArray(batch?.credential_health_upserts) ? batch.credential_health_upserts : []
+  const rawHealthDeletes = Array.isArray(batch?.credential_health_deletes) ? batch.credential_health_deletes : []
   if (
     !rawStickyUpserts.length &&
     !rawStickyDeletes.length &&
     !rawPenaltyUpserts.length &&
     !rawPenaltyDeletes.length &&
-    !rawResetWatermarks.length
+    !rawResetWatermarks.length &&
+    !rawHealthUpserts.length &&
+    !rawHealthDeletes.length
   ) {
     return
   }
@@ -1678,6 +1699,20 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
       model_scope: d.model_scope || '*',
     })
   }
+
+  const healthUpsertMap = new Map()
+  for (const h of rawHealthUpserts) {
+    const k = `${h.node_type}\0${h.node_id}\0${h.axis}\0${h.scope_kind || 'account'}\0${h.scope_id || ''}`
+    healthUpsertMap.set(k, h)
+  }
+  const healthUpserts = [...healthUpsertMap.values()]
+
+  const healthDeleteMap = new Map()
+  for (const d of rawHealthDeletes) {
+    const k = `${d.node_type}\0${d.node_id}\0${d.axis}\0${d.scope_kind || 'account'}\0${d.scope_id || ''}`
+    healthDeleteMap.set(k, d)
+  }
+  const healthDeletes = [...healthDeleteMap.values()]
 
   const runStatements = async (executor) => {
     if (stickyUpserts.length) {
@@ -1810,6 +1845,72 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
 
     if (rawResetWatermarks.length) {
       await saveResetWatermarksPgAsync(executor, rawResetWatermarks)
+    }
+
+    if (healthUpserts.length || healthDeletes.length) {
+      const check = await executor.query(
+        "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL AS present",
+      )
+      if (check?.rows?.[0]?.present) {
+        if (healthUpserts.length) {
+          const now = Date.now()
+          const nowIso = new Date(now).toISOString()
+          await executor.query(
+            `INSERT INTO scheduler_credential_health_states (
+               node_type, node_id, axis, scope_kind, scope_id, channel, code,
+               source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+               $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
+               $11::bigint[], $12::text[], $13::text[]
+             )
+             ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
+               channel = EXCLUDED.channel,
+               code = EXCLUDED.code,
+               source = EXCLUDED.source,
+               observed_at_ms = EXCLUDED.observed_at_ms,
+               until_ms = EXCLUDED.until_ms,
+               confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
+               history_json = EXCLUDED.history_json,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              healthUpserts.map((h) => String(h.node_type)),
+              healthUpserts.map((h) => String(h.node_id)),
+              healthUpserts.map((h) => String(h.axis)),
+              healthUpserts.map((h) => String(h.scope_kind || 'account')),
+              healthUpserts.map((h) => String(h.scope_id || '')),
+              healthUpserts.map((h) => String(h.channel)),
+              healthUpserts.map((h) => String(h.code)),
+              healthUpserts.map((h) => String(h.source)),
+              healthUpserts.map((h) => Number(h.observed_at_ms) || now),
+              healthUpserts.map((h) => Number(h.until_ms) || 0),
+              healthUpserts.map((h) => Number(h.confirm_deadline_ms) || 0),
+              healthUpserts.map((h) => (typeof h.history_json === 'string' && h.history_json ? h.history_json : '[]')),
+              healthUpserts.map((h) => (h.updated_at_ms ? new Date(Number(h.updated_at_ms)).toISOString() : nowIso)),
+            ],
+          )
+        }
+        if (healthDeletes.length) {
+          await executor.query(
+            `DELETE FROM scheduler_credential_health_states AS t
+             USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+               AS d(node_type, node_id, axis, scope_kind, scope_id)
+             WHERE t.node_type = d.node_type
+               AND t.node_id = d.node_id
+               AND t.axis = d.axis
+               AND t.scope_kind = d.scope_kind
+               AND t.scope_id = d.scope_id`,
+            [
+              healthDeletes.map((d) => String(d.node_type)),
+              healthDeletes.map((d) => String(d.node_id)),
+              healthDeletes.map((d) => String(d.axis)),
+              healthDeletes.map((d) => String(d.scope_kind || 'account')),
+              healthDeletes.map((d) => String(d.scope_id || '')),
+            ],
+          )
+        }
+      }
     }
   }
 
@@ -3319,6 +3420,9 @@ export class SchedulerRuntime {
         weight_tier_override: m.weight_tier_override != null ? clampInt(m.weight_tier_override, 1, 10, 5) : null,
         sub_weight_override: m.sub_weight_override != null ? clampInt(m.sub_weight_override, 1, 1000, 10) : null,
         member_order: Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : idx,
+        ...(m.prompt_mask_override === 'on' || m.prompt_mask_override === 'off'
+          ? { prompt_mask_override: m.prompt_mask_override }
+          : {}),
       }))
       const providerScope = normalizeProviderScope(p.provider_scope)
       const mainPool = mainPoolForProviderScope(providerScope)
@@ -3366,6 +3470,10 @@ export class SchedulerRuntime {
         ...(Array.isArray(p.required_runtime_capabilities)
           ? { required_runtime_capabilities: p.required_runtime_capabilities.map(String).filter(Boolean) }
           : {}),
+        ...(Array.isArray(p.allowed_models)
+          ? { allowed_models: p.allowed_models.map((item) => String(item || '').trim()).filter(Boolean) }
+          : {}),
+        prompt_mask_mode: p.prompt_mask_mode === 'on' || p.prompt_mask_mode === 'off' ? p.prompt_mask_mode : 'inherit',
         members: mappedMembers,
       }
       pools.push(poolCfg)
@@ -3587,6 +3695,7 @@ export class SchedulerRuntime {
         limit_7d: codexQuota.limit_7d,
       },
       anthropic_quota: anthropicQuota,
+      credential_health: normalizeCredentialHealthPolicy(routing),
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
     this.#lastAutoTierCheckedAt = Date.now()
@@ -3934,21 +4043,25 @@ export class SchedulerRuntime {
     let active_sticky_bindings = []
     let active_penalties = []
     let sticky_reset_watermarks = []
+    let credential_health_states = []
     let schedSnap = null
     let riskAuditPolicy = undefined
 
     if (pgPool && typeof pgPool.query === 'function') {
       try {
-        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks] = await Promise.all([
-          listSchedulerPoolsPgAsync(pgPool).catch(() => null),
-          listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
-          listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
-          this.#ensureSchedulingSnapshotAsync().catch(() => null),
-          this.#loadRiskAuditPolicyPgAsync(pgPool),
-          this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
-          this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
-          loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
-        ])
+        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks, healthStates] =
+          await Promise.all([
+            listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+            listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
+            listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
+            this.#ensureSchedulingSnapshotAsync().catch(() => null),
+            this.#loadRiskAuditPolicyPgAsync(pgPool),
+            this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+            this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
+            loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
+            listCredentialHealthStatesPgAsync(pgPool, now).catch(() => []),
+          ])
+        credential_health_states = Array.isArray(healthStates) ? healthStates : []
         dbPools = pools
         schedSnap = snap
         riskAuditPolicy = riskPolicy
@@ -4039,6 +4152,7 @@ export class SchedulerRuntime {
       active_sticky_bindings,
       active_penalties,
       sticky_reset_watermarks,
+      credential_health_states,
       initial_telemetry,
       onCommitted: (res) => {
         const ack = Number(res?.config_version)
@@ -5726,12 +5840,63 @@ export class SchedulerRuntime {
     return out
   }
 
+  credentialHealthModeFor(platformOrNodeType) {
+    const policy = normalizeCredentialHealthPolicy(this.#getRoutingConfig() || {})
+    const key = String(platformOrNodeType || '')
+      .trim()
+      .toLowerCase()
+    if (key === 'claude' || key === 'anthropic' || key === 'claude_vm') return policy.claude
+    if (key === 'codex' || key === 'openai' || key === 'codex_vm') return policy.codex
+    if (key === 'gemini' || key === 'google' || key === 'gemini_env') return policy.gemini
+    return 'off'
+  }
+
+  async observeCredentialHealth(payload = {}, opts = {}) {
+    const nodeKey = String(payload.node_key || '').trim()
+    const hint = payload.platform || (nodeKey.includes(':') ? nodeKey.split(':', 1)[0] : '')
+    const mode = this.credentialHealthModeFor(hint)
+    if (mode === 'off') {
+      return { ok: true, skipped: true, mode: 'off' }
+    }
+    const body = { ...payload, node_key: nodeKey }
+    delete body.platform
+    return this.#client.observeHealth(body, opts)
+  }
+
+  async notifyCredentialReplaced(nodeKey, opts = {}) {
+    const key = String(nodeKey || '').trim()
+    const hint = opts.platform || (key.includes(':') ? key.split(':', 1)[0] : '')
+    const mode = this.credentialHealthModeFor(hint)
+    if (mode === 'off') {
+      return { ok: true, skipped: true, mode: 'off' }
+    }
+    const body = {
+      node_key: key,
+      ...(opts.channel ? { channel: String(opts.channel) } : {}),
+      ...(opts.source ? { source: String(opts.source) } : {}),
+      ...(opts.observedAtMs != null ? { observed_at_ms: Number(opts.observedAtMs) } : {}),
+    }
+    return this.#client.notifyCredentialReplaced(body, opts)
+  }
+
+  async getHealthShadowReport(opts = {}) {
+    return this.#client.healthShadowReport(opts)
+  }
+
+  async resetHealthBreaker(platform, opts = {}) {
+    return this.#client.resetHealthBreaker(platform, opts)
+  }
+
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
     const permanentOnly = Boolean(opts.permanentOnly ?? opts.permanent_only)
+    const clearBan = Boolean(opts.clearBan ?? opts.clear_ban)
+    const credentialReplaced = Boolean(opts.credentialReplaced ?? opts.credential_replaced)
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
     if (permanentOnly) payload.permanent_only = true
+    if (clearBan) payload.clear_ban = true
+    if (credentialReplaced) payload.credential_replaced = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
     let dbCleared = 0

@@ -249,6 +249,7 @@ export function publicVmBootView(vm) {
     family: vm.family || null,
     inference_engine: vm.inference_engine || null,
     persona_preset: vm.persona_preset || null,
+    prompt_mask_override: vm.prompt_mask_override || null,
     schedulable: vm.schedulable !== false,
     schedule_disabled_reason: vm.schedule_disabled_reason || null,
     runtime_type: vm.runtime_type || runtimeKind(vm),
@@ -388,7 +389,15 @@ export function publicPhysicalFeatures(vm) {
 }
 
 /** Clear runtime cooldown, leftover /usage 429 flag, and sticky pins for a slot. */
-export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, schedulerRuntime = null, id } = {}) {
+export function clearVmCooldown({
+  cfg,
+  accountQuota,
+  poolScheduler = null,
+  schedulerRuntime = null,
+  id,
+  clearBan = false,
+  skipRuntimeUnrest = false,
+} = {}) {
   const vm = getVm(cfg?.paths?.project, id)
   if (!vm) {
     return fail(
@@ -446,10 +455,19 @@ export function clearVmCooldown({ cfg, accountQuota, poolScheduler = null, sched
   try {
     poolScheduler?.syncQuotaSchedule?.(live, acc)
   } catch {}
-  try {
-    if (isCodexVm(vm)) poolScheduler?.unrestCodexNode?.(vm.id)
-    else poolScheduler?.unrestVmNode?.(vm.id)
-  } catch {}
+  if (!skipRuntimeUnrest) {
+    try {
+      const rt = schedulerRuntime || poolScheduler?.schedulerRuntime
+      if (typeof rt?.unrestNode === 'function') {
+        const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id)
+        void rt.unrestNode(nodeKey, clearBan ? { clearBan: true } : {}).catch(() => {})
+      } else if (isCodexVm(vm)) {
+        poolScheduler?.unrestCodexNode?.(vm.id)
+      } else {
+        poolScheduler?.unrestVmNode?.(vm.id)
+      }
+    } catch {}
+  }
   try {
     poolScheduler?.notifyCapacity?.(acc?.account_id || vm.claude?.account_uuid || vm.id)
   } catch {}
@@ -2923,6 +2941,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     machine: v.machine || null,
     inference_engine: v.inference_engine || null,
     persona_preset: v.persona_preset || null,
+    prompt_mask_override: v.prompt_mask_override || null,
     dataplane: v.dataplane || null,
     resolved_inference_engine: resolveInferenceEngine(v, extras.routingConfig || {}),
     resolved_persona_preset: resolveSlotPersonaPreset(v, extras.routingConfig || {}),
@@ -3129,6 +3148,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     restrict_reasons: twoState.restrict_reasons,
     unavailable_reasons: twoState.unavailable_reasons,
     schedule_state: twoState.schedule_state,
+    health_mode: liveNode?.health_mode ?? null,
+    health_verdict: liveNode?.health_verdict ?? null,
+    model_cooldowns: Array.isArray(liveNode?.model_cooldowns) ? liveNode.model_cooldowns : [],
     restriction_reason: triad.restriction_reason || twoState.restrict_reasons[0] || null,
     restriction_until: effectiveRestrictionUntil,
     restriction_text: triad.restriction_text,
