@@ -24,15 +24,51 @@
  * --concurrency=1: each of its files boots a whole gateway, and dozens booting
  * at once overrun the harness's 8s readiness wait.
  *
- * Every file ends with one line: its wall time, the peak resident memory of its
- * process group, and its exit status. Those durations are saved, and with more
- * than one worker the next run starts the slowest files first, so a three-minute
- * file is not the last one to begin. Files with no saved duration go first.
- * Above one worker each file's output is buffered and printed when that file
- * exits, so a run stays readable instead of interleaving reporters.
+ * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<random>/<n>, removed
+ * when the file ends, and the whole run directory goes when the run ends. The runner
+ * holds an flock on <run directory>/.lock for its whole life (through a `flock … cat`
+ * helper that exits when the runner's pipe closes, however the runner died). A runner
+ * killed outright leaves its directory behind; the next run kills the processes still
+ * tagged with it and removes every run directory whose lock is free. Liveness is the
+ * lock, never a pid: a runner in a container is pid 1 there, and the host and the
+ * container cannot see each other's pids. A directory without a lock file (no flock
+ * binary, or one being set up right now) is left alone. Tests create well over a
+ * thousand temporary directories and most never remove them: before this, runs on a
+ * shared host left thousands of them in /dev/shm.
+ *
+ * Leftovers. A file fails when, after its test process exits,
+ *   - a process it started is still running (found by the VM2API_TEST_FILE tag in
+ *     its environment, so a daemon that left the process group is found too), or
+ *   - it created something directly in /tmp, /dev/shm or the outer TMPDIR instead of
+ *     under its own TMPDIR (an entry created while the file ran whose name stem
+ *     appears in the file's source).
+ * Leftover processes are killed. Stray entries are only reported, and removed only
+ * when CI is set: on a shared host another job may be running the same test by hand
+ * and using an entry of the same name, so the check can blame the wrong file for it,
+ * and must not delete it. CI owns its machine and is exact. A container whose mounts
+ * point into the run's temporary directory is reported at the end.
+ *
+ * Every file ends with one line: its wall time, CPU time (user+sys of the file and
+ * everything it waited for), the peak resident memory of its process group, and its
+ * exit status. Those figures are saved, and with more than one worker the next run
+ * starts the slowest files first, so a three-minute file is not the last one to
+ * begin. Files with no saved duration go first. Above one worker each file's output
+ * is buffered and printed when that file exits, so a run stays readable instead of
+ * interleaving reporters.
  */
-import { spawn } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -76,6 +112,7 @@ const concurrency = Math.min(files.length, resolveConcurrency(process.env.VM2API
 const timingsFile = resolveTimingsFile(process.env.VM2API_TEST_TIMINGS_FILE)
 // One /proc walk costs tens of ms on a busy host: sample faster only when files share the machine.
 const pollMs = concurrency > 1 ? 250 : 500
+const uid = process.getuid?.()
 
 function positiveInt(raw, fallback) {
   if (raw === undefined || raw === '') return fallback
@@ -123,15 +160,19 @@ function saveTimings(timings) {
   }
 }
 
-// One pass over /proc per tick for every running file: process group -> resident MiB.
-// Null where /proc is unavailable.
-function groupRssMb(pgids) {
-  let pids
+function procPids() {
   try {
-    pids = readdirSync('/proc').filter((name) => /^\d+$/.test(name))
+    return readdirSync('/proc').filter((name) => /^\d+$/.test(name))
   } catch {
     return null
   }
+}
+
+// One pass over /proc per tick for every running file: process group -> resident MiB.
+// Null where /proc is unavailable.
+function groupRssMb(pgids) {
+  const pids = procPids()
+  if (!pids) return null
   const kb = new Map()
   for (const pid of pids) {
     try {
@@ -145,6 +186,214 @@ function groupRssMb(pgids) {
   return new Map([...kb].map(([pgid, value]) => [pgid, value / 1024]))
 }
 
+// Live processes carrying VM2API_TEST_FILE=<tag> in their environment, zombies excluded.
+// Only our own processes' environments are readable, and only ours can carry the tag.
+function taggedProcesses(tag) {
+  const needle = `\0VM2API_TEST_FILE=${tag}\0`
+  const found = []
+  for (const pid of procPids() ?? []) {
+    if (Number(pid) === process.pid) continue
+    try {
+      if (!`\0${readFileSync(`/proc/${pid}/environ`, 'latin1')}`.includes(needle)) continue
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      if (stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z') continue
+      const cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim().slice(0, 160)
+      found.push({ pid: Number(pid), cmd })
+    } catch {}
+  }
+  return found
+}
+
+// ── temporary directories ────────────────────────────────────────────────────────────
+// Short on purpose: tests put Unix sockets below it, and those paths are capped at 107 bytes.
+const outerTmp = os.tmpdir()
+// No pid in the name: it is not needed to tell a live run, and every byte counts here
+// (gemini-host keeps its socket paths under 96 bytes). The name is claimed by mkdir.
+const RUN_DIR = /^vt-[0-9a-f]{6}$/
+let runRoot
+
+// True only when the run directory's lock file exists and nobody holds it. No lock file,
+// no flock binary, or any other doubt: treat the runner as alive and leave it be.
+function runnerGone(runDir) {
+  const lock = path.join(runDir, '.lock')
+  if (!existsSync(lock)) return false
+  try {
+    execFileSync('flock', ['-n', lock, 'true'], { stdio: 'ignore', timeout: 5000 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Hold <runRoot>/.lock until this process dies, however it dies: the helper's stdin is our
+// pipe, so `cat` sees end of file and exits when we do, and the lock goes with it.
+async function holdRunLock() {
+  return new Promise((resolve) => {
+    let holder
+    try {
+      holder = spawn('flock', ['-o', path.join(runRoot, '.lock'), 'sh', '-c', 'echo held; exec cat >/dev/null'], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+    } catch {
+      resolve(false)
+      return
+    }
+    holder.on('error', () => resolve(false))
+    holder.stdout.once('data', () => {
+      holder.unref()
+      holder.stdin.unref?.()
+      holder.stdout.unref?.()
+      resolve(true)
+    })
+  })
+}
+
+// Test processes left by runners that were killed outright. Each is tagged with its TMPDIR,
+// <run directory>/<n>; it is an orphan when that run directory is gone or its lock is free.
+// Only processes in our own mount namespace count: for those "gone" means gone for them too,
+// whereas a run in a container with its own /tmp may still be live. A runner in a container
+// that sweeps a dead host run's directory cannot see the host's processes, so this does not
+// depend on the directory still being there.
+function sweepOrphanProcesses() {
+  let ownNs
+  try {
+    ownNs = readlinkSync('/proc/self/ns/mnt')
+  } catch {
+    return
+  }
+  for (const pid of procPids() ?? []) {
+    if (Number(pid) === process.pid) continue
+    try {
+      const tag = /(?:^|\0)VM2API_TEST_FILE=([^\0]*)/.exec(readFileSync(`/proc/${pid}/environ`, 'latin1'))?.[1]
+      if (!tag || !/\/vt-[0-9a-f]{6}\/\d+$/.test(tag)) continue
+      if (readlinkSync(`/proc/${pid}/ns/mnt`) !== ownNs) continue
+      const runDir = path.dirname(tag)
+      if (existsSync(runDir) && !runnerGone(runDir)) continue
+      process.kill(Number(pid), 'SIGKILL')
+    } catch {}
+  }
+}
+
+// Directories of runners that were killed outright: nothing else removes them.
+function sweepStaleRunRoots() {
+  let names = []
+  try {
+    names = readdirSync(outerTmp)
+  } catch {}
+  for (const name of names) {
+    if (!RUN_DIR.test(name)) continue
+    const full = path.join(outerTmp, name)
+    try {
+      if (uid !== undefined && lstatSync(full).uid !== uid) continue
+    } catch {
+      continue
+    }
+    if (!runnerGone(full)) continue
+    removeTree(full)
+  }
+}
+
+function removeTree(target) {
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 3 })
+  } catch (error) {
+    console.error(`could not remove ${target}: ${error.message}`)
+  }
+}
+
+// Where a test that ignores TMPDIR could still leave things.
+const watchedDirs = [...new Set([outerTmp, '/tmp', '/dev/shm'].map((d) => path.resolve(d)))].filter((d) => {
+  try {
+    return lstatSync(d).isDirectory()
+  } catch {
+    return false
+  }
+})
+function listNames(d) {
+  try {
+    return readdirSync(d)
+  } catch {
+    return []
+  }
+}
+const before = new Map(watchedDirs.map((d) => [d, new Set(listNames(d))]))
+// "kin-sticky-Ab12Cd" -> "kin-sticky-": the part a test writes literally.
+function nameStem(name) {
+  const cut = Math.max(name.lastIndexOf('-'), name.lastIndexOf('_'), name.lastIndexOf('.'))
+  return cut >= 3 ? name.slice(0, cut + 1) : null
+}
+
+// Entries that appeared in a watched directory during [from, to], with their owner and time.
+function newOuterEntries(from, to) {
+  const found = []
+  for (const d of watchedDirs) {
+    const seen = before.get(d)
+    for (const name of listNames(d)) {
+      if (seen.has(name) || RUN_DIR.test(name)) continue
+      const full = path.join(d, name)
+      try {
+        const st = lstatSync(full)
+        if (uid !== undefined && st.uid !== uid) continue
+        const born = Math.min(st.birthtimeMs || Number.POSITIVE_INFINITY, st.ctimeMs)
+        if (born < from - 1000 || born > to + 1000) continue
+        found.push(full)
+      } catch {}
+    }
+  }
+  return found
+}
+
+function strayEntriesOf(file, from, to) {
+  let source = ''
+  try {
+    source = readFileSync(file, 'utf8')
+  } catch {
+    return []
+  }
+  return newOuterEntries(from, to).filter((full) => {
+    const stem = nameStem(path.basename(full))
+    return stem && stem.length >= 5 && source.includes(stem)
+  })
+}
+
+// Containers whose mounts point into this run's temporary directory. Best effort: no docker, no check.
+function strayContainers() {
+  try {
+    const ids = execFileSync('docker', ['ps', '-aq', '--no-trunc'], { encoding: 'utf8', timeout: 5000 })
+      .split('\n')
+      .filter(Boolean)
+    if (!ids.length) return []
+    const rows = execFileSync(
+      'docker',
+      ['inspect', '--format', '{{.Name}} {{range .Mounts}}{{.Source}} {{end}}', ...ids],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+    return rows
+      .split('\n')
+      .filter((row) => row.includes(`${runRoot}/`))
+      .map((row) => row.split(' ')[0].replace(/^\//, ''))
+  } catch {
+    return []
+  }
+}
+
+sweepOrphanProcesses()
+sweepStaleRunRoots()
+mkdirSync(outerTmp, { recursive: true })
+for (;;) {
+  runRoot = path.join(outerTmp, `vt-${randomBytes(3).toString('hex')}`)
+  try {
+    mkdirSync(runRoot, { mode: 0o700 })
+    break
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+}
+if (!(await holdRunLock())) {
+  console.error(`could not hold ${runRoot}/.lock (no flock?): a run killed outright will leave its directory behind`)
+}
+
+// ── running files ────────────────────────────────────────────────────────────────────
 const inFlight = new Map()
 function killGroup(child) {
   try {
@@ -153,7 +402,15 @@ function killGroup(child) {
 }
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
-    for (const run of inFlight.values()) killGroup(run.child)
+    for (const run of inFlight.values()) {
+      killGroup(run.child)
+      for (const { pid } of taggedProcesses(run.tag)) {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
+    }
+    removeTree(runRoot)
     process.exit(130)
   })
 }
@@ -177,17 +434,30 @@ const sampler = setInterval(() => {
 }, pollMs)
 sampler.unref()
 
+// `times` from the shell that waited for node: user and system CPU of node and of
+// every process it waited for, which is all of a well-behaved test file.
+function parseTimes(text) {
+  const line = text.trim().split('\n')[1]
+  const parts = [...(line ?? '').matchAll(/(\d+)m([\d.]+)s/g)].map((m) => Number(m[1]) * 60 + Number(m[2]))
+  return parts.length === 2 ? parts[0] + parts[1] : null
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+let fileIndex = 0
 function runFile(file) {
   return new Promise((resolve) => {
     // Serial runs keep streaming straight through, so an interrupted run still
     // shows how far the current file got. Concurrent ones cannot.
     const buffered = concurrency > 1
-    const child = spawn(process.execPath, ['--test', file], {
-      stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
-      env: process.env,
+    const tmp = path.join(runRoot, String(fileIndex++))
+    mkdirSync(tmp, { mode: 0o700 })
+    const tag = tmp
+    const child = spawn('/bin/sh', ['-c', '"$0" "$@"; s=$?; times >&3; exit $s', process.execPath, '--test', file], {
+      stdio: [buffered ? 'ignore' : 'inherit', buffered ? 'pipe' : 'inherit', buffered ? 'pipe' : 'inherit', 'pipe'],
+      env: { ...process.env, TMPDIR: tmp, VM2API_TEST_FILE: tag },
       detached: true,
     })
-    const run = { child, started: Date.now(), peakMb: 0, reason: null }
+    const run = { child, tag, started: Date.now(), peakMb: 0, reason: null }
     run.stop = (why) => {
       if (run.reason) return
       run.reason = why
@@ -195,18 +465,61 @@ function runFile(file) {
     }
     inFlight.set(child.pid, run)
     const chunks = []
+    let times = ''
     if (buffered) {
       child.stdout.on('data', (chunk) => chunks.push(chunk))
       child.stderr.on('data', (chunk) => chunks.push(chunk))
     }
-    child.on('close', (code, signal) => {
+    child.stdio[3].on('data', (chunk) => {
+      times += chunk
+    })
+    // 'exit', not 'close': a stray process holding our pipes would hold 'close' forever.
+    child.on('exit', async (code, signal) => {
+      const ended = Date.now()
+      const ms = ended - run.started
       inFlight.delete(child.pid)
-      const ms = Date.now() - run.started
+      // Whatever is still tagged after the file's own process exited was left behind.
+      // A moment's grace for processes that were already on their way out.
+      let left = taggedProcesses(tag)
+      if (left.length) {
+        await sleep(300)
+        left = taggedProcesses(tag)
+      }
+      killGroup(child)
+      for (const { pid } of left) {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
+      const stray = strayEntriesOf(file, run.started, ended)
+      if (process.env.CI) for (const entry of stray) removeTree(entry)
+      // Give the pipes a moment to drain now that nothing can hold them.
+      await Promise.race([
+        Promise.all(
+          [child.stdout, child.stderr, child.stdio[3]]
+            .filter(Boolean)
+            .map((s) => (s.readableEnded || s.destroyed ? null : new Promise((r) => s.once('close', r)))),
+        ),
+        sleep(2000),
+      ])
+      removeTree(tmp)
       if (buffered) process.stdout.write(Buffer.concat(chunks))
       if (run.reason) console.error(`\n✖ ${file} killed: ${run.reason}`)
+      for (const { pid, cmd } of left) console.error(`✖ ${file} left process ${pid} running: ${cmd}`)
+      for (const entry of stray) {
+        console.error(`✖ ${file} left ${entry} outside its TMPDIR${process.env.CI ? ' (removed)' : ''}`)
+      }
+      const cpuS = parseTimes(times)
       const peak = run.peakMb ? `${Math.round(run.peakMb)}MB` : '-'
-      console.log(`── ${file}  ${(ms / 1000).toFixed(1)}s  peak ${peak}  exit ${code ?? signal}`)
-      resolve({ file, ms, peakMb: Math.round(run.peakMb), ok: !run.reason && code === 0 })
+      const cpu = cpuS === null ? '-' : `${cpuS.toFixed(1)}s`
+      console.log(`── ${file}  ${(ms / 1000).toFixed(1)}s  cpu ${cpu}  peak ${peak}  exit ${code ?? signal}`)
+      resolve({
+        file,
+        ms,
+        cpuMs: cpuS === null ? null : Math.round(cpuS * 1000),
+        peakMb: Math.round(run.peakMb),
+        ok: !run.reason && code === 0 && !left.length && !stray.length,
+      })
     })
   })
 }
@@ -246,18 +559,25 @@ await Promise.all(
 )
 clearInterval(sampler)
 
-for (const { file, ms, peakMb } of results) timings[timingKey(file)] = { ms, peakMb }
+const containers = strayContainers()
+removeTree(runRoot)
+
+for (const { file, ms, cpuMs, peakMb } of results) timings[timingKey(file)] = { ms, cpuMs, peakMb }
 saveTimings(timings)
 
 const wallS = ((Date.now() - started) / 1000).toFixed(1)
+const cpuTotalS = results.reduce((sum, { cpuMs }) => sum + (cpuMs ?? 0), 0) / 1000
 const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 5)
 console.log(
-  `\n${results.length} files in ${wallS}s with ${concurrency} worker(s); ` +
+  `\n${results.length} files in ${wallS}s with ${concurrency} worker(s), ${cpuTotalS.toFixed(0)} CPU seconds; ` +
     `peak resident memory of all files together ${Math.round(peakTotalRssMb)}MB, ` +
     `lowest available memory ${Math.round(lowestAvailableMb)}MB`,
 )
 console.log(`slowest: ${slowest.map(({ file, ms }) => `${path.basename(file)} ${(ms / 1000).toFixed(1)}s`).join(', ')}`)
 
+if (containers.length) {
+  console.error(`\n✖ containers still mounting this run's temporary files: ${containers.join(', ')}`)
+}
 const failures = results
   .filter(({ ok }) => !ok)
   .map(({ file }) => file)
@@ -267,5 +587,5 @@ if (failures.length) {
   // one CI screen. List the failing files at the end to make the log actionable.
   console.error(`\n${failures.length}/${files.length} isolated test file(s) failed:`)
   for (const file of failures) console.error(`  - ${file}`)
-  process.exit(1)
 }
+if (failures.length || containers.length) process.exit(1)
