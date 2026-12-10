@@ -166,34 +166,39 @@ describe('release check display', () => {
     expect(html).toContain('docker logs vm2api-upgrade-vm2api')
   })
 
-  it('treats transient version polling errors during an active upgrade as restarting instead of check failure', async () => {
+  // An in-panel upgrade is running and every version poll since `lastSuccessMs` ago has failed with a 502.
+  async function renderUpgradePollError(lastSuccessMs: number) {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, retryOnMount: false } },
     })
-    client.setQueryData(versionQueryOptions().queryKey, {
-      current: '2.0.148',
-      current_tag: 'v2.0.148',
-      latest: '2.0.149',
-      latest_tag: 'v2.0.149',
-      update_available: true,
-      check_status: 'ok',
-      html_url: '',
-      published_at: null,
-      name: null,
-      notes: '',
-      needs_wrap_cli_sync: false,
-      upgrade_command: '',
-      check_command: '',
-      repo: 'dofastted/vm2api',
-      source_error: null,
-      changelog: [],
-      upgrade: {
-        state: 'running',
-        target: 'v2.0.149',
-        exit_code: null,
-        log_command: 'docker logs vm2api-upgrade-vm2api',
+    client.setQueryData(
+      versionQueryOptions().queryKey,
+      {
+        current: '2.0.148',
+        current_tag: 'v2.0.148',
+        latest: '2.0.149',
+        latest_tag: 'v2.0.149',
+        update_available: true,
+        check_status: 'ok',
+        html_url: '',
+        published_at: null,
+        name: null,
+        notes: '',
+        needs_wrap_cli_sync: false,
+        upgrade_command: '',
+        check_command: '',
+        repo: 'dofastted/vm2api',
+        source_error: null,
+        changelog: [],
+        upgrade: {
+          state: 'running',
+          target: 'v2.0.149',
+          exit_code: null,
+          log_command: 'docker logs vm2api-upgrade-vm2api',
+        },
       },
-    })
+      { updatedAt: lastSuccessMs }
+    )
     client.setQueryData(changelogQueryOptions().queryKey, {
       current: '2.0.148',
       current_tag: 'v2.0.148',
@@ -205,15 +210,44 @@ describe('release check display', () => {
       retry: false,
     })
     try {
-      const html = renderToStaticMarkup(
+      return renderToStaticMarkup(
         createElement(QueryClientProvider, { client }, createElement(AboutPane))
       )
-      expect(html).toContain('正在更新到 v2.0.149')
-      expect(html).toContain('控制面正在重启')
-      expect(html).toContain('502')
-      expect(html).not.toContain('检查失败')
     } finally {
       client.clear()
     }
+  }
+
+  it('treats transient version polling errors during an active upgrade as restarting instead of check failure', async () => {
+    const html = await renderUpgradePollError(Date.now())
+    expect(html).toContain('正在更新到 v2.0.149')
+    expect(html).toContain('控制面正在重启')
+    expect(html).toContain('502')
+    expect(html).not.toContain('检查失败')
+  })
+
+  it('stops calling polling errors a restart once the control plane has been unreachable for over five minutes', async () => {
+    const html = await renderUpgradePollError(Date.now() - 6 * 60 * 1000)
+    expect(html).toContain('正在更新到 v2.0.149')
+    // both the error alert (with its message) and the "GitHub 最新" badge come back
+    expect(html).toContain('无法读取版本')
+    expect(html.split('检查失败').length - 1).toBe(2)
+    expect(html).not.toContain('控制面正在重启')
+  })
+
+  it('does not tell source installs that the in-panel upgrade leaves docker-compose.yml alone', () => {
+    const html = renderStatus({
+      update_available: true,
+      latest: '2.0.149',
+      latest_tag: 'v2.0.149',
+      upgrade: {
+        state: 'failed',
+        target: 'v2.0.149',
+        exit_code: 1,
+        log_command: 'docker logs vm2api-upgrade-vm2api',
+      },
+    })
+    expect(html).toContain('镜像安装的面板升级不会更新')
+    expect(html).not.toContain('（面板升级不会更新')
   })
 })
