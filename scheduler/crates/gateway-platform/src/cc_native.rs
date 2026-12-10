@@ -4635,6 +4635,7 @@ pub struct ClaudeUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
+    last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -4664,6 +4665,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn usage_iterations(&self) -> Option<&[Value]> {
         self.last_usage_iterations.as_deref()
+    }
+
+    pub fn stop_details_category(&self) -> Option<&str> {
+        self.last_stop_details_category.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -4926,6 +4931,15 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             "message_delta" => {
                 self.saw_stream_activity = true;
                 if let Some(delta_obj) = obj.get("delta").and_then(Value::as_object) {
+                    if let Some(cat) = delta_obj
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.last_stop_details_category = Some(CompactString::from(cat));
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)

@@ -27,8 +27,90 @@ const REFUSAL_GUARD_MESSAGE: &str =
     "Request blocked by the refusal guard. Anthropic's API previously refused this pattern.";
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
-pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = 10 * 60_000;
+pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
+pub const MAX_SESSION_BLOCK_MINUTES: u64 = 525_600;
+pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = DEFAULT_SESSION_BLOCK_MINUTES * 60_000;
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
+const DEFAULT_COMMERCIAL_400_PRESET: &str = "commercial_warn";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RiskCopyPolicy {
+    pub session_block_minutes: u64,
+    pub commercial_400_notice_enabled: bool,
+    pub commercial_400_preset: String,
+}
+
+impl Default for RiskCopyPolicy {
+    fn default() -> Self {
+        Self {
+            session_block_minutes: DEFAULT_SESSION_BLOCK_MINUTES,
+            commercial_400_notice_enabled: false,
+            commercial_400_preset: DEFAULT_COMMERCIAL_400_PRESET.to_owned(),
+        }
+    }
+}
+
+pub fn clamp_session_block_minutes(minutes: u64) -> u64 {
+    if (1..=MAX_SESSION_BLOCK_MINUTES).contains(&minutes) {
+        minutes
+    } else {
+        DEFAULT_SESSION_BLOCK_MINUTES
+    }
+}
+
+pub fn parse_risk_copy_policy(settings: &BTreeMap<String, serde_json::Value>) -> RiskCopyPolicy {
+    let audit = settings.get("risk_audit_policy");
+    let session_block_minutes = audit
+        .and_then(|v| v.get("session_block_minutes"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|&n| n >= 1).map(|n| n as u64))
+        })
+        .filter(|&m| (1..=MAX_SESSION_BLOCK_MINUTES).contains(&m))
+        .unwrap_or(DEFAULT_SESSION_BLOCK_MINUTES);
+    let commercial_400_notice_enabled = audit
+        .and_then(|v| v.get("commercial_400_notice_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let preset_raw = audit
+        .and_then(|v| v.get("commercial_400_preset"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let commercial_400_preset = match preset_raw {
+        "commercial_warn" | "gentle" | "concise" | "support" | "bilingual" => preset_raw,
+        _ => DEFAULT_COMMERCIAL_400_PRESET,
+    }
+    .to_owned();
+    RiskCopyPolicy {
+        session_block_minutes,
+        commercial_400_notice_enabled,
+        commercial_400_preset,
+    }
+}
+
+pub fn gemini_429_block_message(minutes: u64) -> String {
+    let mins = clamp_session_block_minutes(minutes);
+    format!("此会话不符合google规范,请更换更为标准的请求格式.封禁{mins}分钟")
+}
+
+pub fn is_session_block_refusal_message(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("此会话不符合google规范,请更换更为标准的请求格式.封禁")
+    {
+        return true;
+    }
+    trimmed.contains("此会话")
+        || trimmed.contains("当前会话")
+        || trimmed.contains("上游不支持")
+        || trimmed.contains("The session has been blocked")
+        || trimmed.contains("Both the session and device have been blocked")
+        || trimmed.contains("This session")
+        || trimmed.contains("reasoning_extraction")
+}
 
 /// Classification result for an upstream HTTP 400/403/422 refusal or poisoned-session error,
 /// matching `src/lib/core/refusal-guard.mjs` (`UPSTREAM_400_CATEGORIES` & `upstreamRiskReason`).
@@ -38,6 +120,32 @@ pub struct Upstream400Verdict {
     pub reason: String,
     pub is_policy_refusal: bool,
     pub block_session: bool,
+}
+
+pub fn classify_upstream_400_with_stop_details(
+    http_status: u16,
+    error_code: Option<&str>,
+    error_message: &str,
+    stop_reason: Option<&str>,
+    stop_details_category: Option<&str>,
+) -> Option<Upstream400Verdict> {
+    if stop_reason
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("refusal"))
+    {
+        let is_reasoning_extraction = stop_details_category
+            .map(str::trim)
+            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"));
+        if is_reasoning_extraction {
+            return Some(Upstream400Verdict {
+                category: "policy_refusal",
+                reason: "upstream:reasoning_extraction".to_owned(),
+                is_policy_refusal: true,
+                block_session: true,
+            });
+        }
+    }
+    classify_upstream_400_error(http_status, error_code, error_message, stop_reason)
 }
 
 /// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
@@ -51,16 +159,28 @@ pub fn classify_upstream_400_error(
     error_message: &str,
     stop_reason: Option<&str>,
 ) -> Option<Upstream400Verdict> {
-    if stop_reason
-        .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("refusal"))
-    {
-        return Some(Upstream400Verdict {
-            category: "policy_refusal",
-            reason: "upstream:api_error_refusal".to_owned(),
-            is_policy_refusal: true,
-            block_session: true,
-        });
+    let lower_msg = error_message.to_ascii_lowercase();
+    let msg_is_reasoning_extraction = lower_msg.contains("reasoning_extraction")
+        || lower_msg.contains("reverse engineering or duplicating model outputs");
+    if let Some(sr) = stop_reason.map(str::trim) {
+        if sr.eq_ignore_ascii_case("refusal:reasoning_extraction")
+            || (sr.eq_ignore_ascii_case("refusal") && msg_is_reasoning_extraction)
+        {
+            return Some(Upstream400Verdict {
+                category: "policy_refusal",
+                reason: "upstream:reasoning_extraction".to_owned(),
+                is_policy_refusal: true,
+                block_session: true,
+            });
+        }
+        if sr.eq_ignore_ascii_case("refusal") {
+            return Some(Upstream400Verdict {
+                category: "policy_refusal",
+                reason: "upstream:api_error_refusal".to_owned(),
+                is_policy_refusal: true,
+                block_session: true,
+            });
+        }
     }
 
     if !matches!(http_status, 400 | 403 | 422) {
@@ -119,8 +239,14 @@ pub fn classify_upstream_400_error(
             || combined.contains("output blocked by content filtering")
             || is_unable_to_respond;
 
-        if is_api_refusal_code || is_policy_code || is_usage_policy_msg {
-            let reason = if is_api_refusal_code || combined.contains("api error: refusal") {
+        if is_api_refusal_code
+            || is_policy_code
+            || is_usage_policy_msg
+            || msg_is_reasoning_extraction
+        {
+            let reason = if msg_is_reasoning_extraction {
+                "upstream:reasoning_extraction"
+            } else if is_api_refusal_code || combined.contains("api error: refusal") {
                 "upstream:api_error_refusal"
             } else if is_unable_to_respond {
                 "upstream:unable_to_respond"
@@ -421,6 +547,26 @@ pub trait PreDispatchGate: Send + Sync {
         _stop_reason: Option<&str>,
     ) -> Result<Option<BanRecord>, RiskError> {
         Ok(None)
+    }
+
+    fn gemini_429_client_message(&self) -> String {
+        GEMINI_429_BLOCK_MESSAGE.to_owned()
+    }
+
+    fn resolve_upstream_400_client_message(
+        &self,
+        reason: &str,
+        expires_at_ms: Option<u64>,
+        session_blocked: bool,
+        device_blocked: bool,
+    ) -> String {
+        resolve_session_block_copy(
+            reason,
+            expires_at_ms,
+            &RiskCopyPolicy::default(),
+            session_blocked,
+            device_blocked,
+        )
     }
 }
 
@@ -809,6 +955,9 @@ impl UnifiedPreDispatchGate {
         };
 
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let ttl_ms = parse_risk_copy_policy(&self.store.refusal_policy_snapshot().settings)
+            .session_block_minutes
+            * 60_000;
         let reason = if is_resource_exhausted {
             GEMINI_429_REFUSAL_REASON
         } else {
@@ -819,18 +968,11 @@ impl UnifiedPreDispatchGate {
             key: CompactString::from(sid.as_str()),
             reason: reason.to_owned(),
             http_status: 400,
-            expires_at_ms: Some(now_ms + GEMINI_429_SESSION_BLOCK_MS),
+            expires_at_ms: Some(now_ms + ttl_ms),
         };
         let _ = self
             .store
-            .record_session_ban(
-                principal,
-                &sid,
-                request_id,
-                reason,
-                GEMINI_429_SESSION_BLOCK_MS,
-                now_ms,
-            )
+            .record_session_ban(principal, &sid, request_id, reason, ttl_ms, now_ms)
             .await;
         let map_key = format!("{scope_id}|{sid}");
         if let Ok(mut guard) = self.gemini_429_session_bans.write() {
@@ -870,6 +1012,8 @@ impl UnifiedPreDispatchGate {
         }
 
         let snapshot = self.store.refusal_policy_snapshot();
+        let copy_policy = parse_risk_copy_policy(&snapshot.settings);
+        let session_block_ttl_ms = copy_policy.session_block_minutes * 60_000;
         let device_block_enabled =
             setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
         let session_block_enabled =
@@ -919,7 +1063,7 @@ impl UnifiedPreDispatchGate {
                                 sid,
                                 request_id,
                                 &verdict.reason,
-                                UPSTREAM_400_SESSION_BLOCK_MS,
+                                session_block_ttl_ms,
                                 now_ms,
                             )
                             .await
@@ -945,7 +1089,7 @@ impl UnifiedPreDispatchGate {
                         sid,
                         request_id,
                         &verdict.reason,
-                        UPSTREAM_400_SESSION_BLOCK_MS,
+                        session_block_ttl_ms,
                         now_ms,
                     )
                     .await
@@ -1091,6 +1235,396 @@ pub const GEMINI_429_BLOCK_MESSAGE: &str =
 
 pub fn is_gemini_429_reason(reason: &str) -> bool {
     reason == GEMINI_429_REFUSAL_REASON || reason == GEMINI_429_SESSION_REASON
+}
+
+pub fn upstream_400_category_label(category: &str) -> &'static str {
+    match category {
+        "auto_mode_classifier" => "自动模式分类器侧请求",
+        "gateway_local" => "网关/内核本地前置拒绝",
+        "account_disabled" => "上游账号/组织被禁用或受限",
+        "auth_credential" => "上游凭据或鉴权失效",
+        "upstream_overloaded" => "上游过载或瞬时容量抖动",
+        "billing_credit" => "上游账号余额或额度不足",
+        "model_unavailable" => "上游模型不可用或无权限",
+        "context_too_long" => "上下文或 Token 超限",
+        "policy_refusal" => "上游内容/使用政策拒答",
+        "third_party_client" => "第三方客户端计费拒绝",
+        "tool_pair_broken" => "工具调用历史配对损坏",
+        "thinking_history_broken" => "Thinking/推理签名或配置损坏",
+        "search_or_cache_invalid" => "搜索加密块或缓存标记非法",
+        "media_invalid" => "图片/文档附件超限或损坏",
+        "message_structure_invalid" => "消息角色或空内容结构损坏",
+        "tool_schema_invalid" => "工具 Schema 或参数校验失败",
+        "state_reference_invalid" => "会话/响应引用 ID 已失效",
+        "beta_or_header_invalid" => "Beta 请求头或采样参数非法",
+        "unknown" => "其他上游 400 请求错误",
+        _ => "",
+    }
+}
+
+fn gemini_upstream_unsupported_category_label(category: &str) -> &'static str {
+    match category {
+        "acp_builtin_tool_denied" => "上游拒绝内置工具调用",
+        "payload_too_large" => "上游拒绝超大请求负载",
+        "unprocessable_entity" => "上游无法处理请求语义",
+        other => upstream_400_category_label(other),
+    }
+}
+
+fn upstream_400_category_from_reason(reason: &str) -> &str {
+    if reason == UPSTREAM_400_SESSION_REASON {
+        return "unknown";
+    }
+    if let Some(suffix) = reason.strip_prefix("upstream_400:") {
+        let s = suffix.trim();
+        if !upstream_400_category_label(s).is_empty() {
+            return s;
+        }
+        return "unknown";
+    }
+    ""
+}
+
+fn gemini_unsupported_category_from_reason(reason: &str) -> &str {
+    if reason == "gemini_upstream_unsupported" {
+        return "unknown";
+    }
+    if let Some(suffix) = reason.strip_prefix("gemini_upstream_unsupported:") {
+        let s = suffix.trim();
+        if !gemini_upstream_unsupported_category_label(s).is_empty() {
+            return s;
+        }
+        return "unknown";
+    }
+    ""
+}
+
+fn session_block_copy_scenario(ban: &str) -> &'static str {
+    if ban == "upstream:flagged_session" {
+        return "flagged_session";
+    }
+    if is_gemini_429_reason(ban) {
+        return "gemini_429";
+    }
+    if ban == "upstream:reasoning_extraction" {
+        return "reasoning_extraction";
+    }
+    if ban == "upstream:api_error_refusal" {
+        return "api_error_refusal";
+    }
+    if ban == "upstream:unable_to_respond"
+        || ban == "upstream:usage_policy"
+        || ban == "upstream_refusal"
+        || ban == "refusal"
+    {
+        return "unable_to_respond";
+    }
+    if ban == "gemini_upstream_unsupported" || ban.starts_with("gemini_upstream_unsupported:") {
+        return "gemini_upstream_unsupported";
+    }
+    if ban == UPSTREAM_400_SESSION_REASON || ban.starts_with("upstream_400:") {
+        return if upstream_400_category_from_reason(ban) == "third_party_client" {
+            "third_party_client"
+        } else {
+            "upstream_400"
+        };
+    }
+    "jev_session"
+}
+
+fn format_expires_iso(expires_at_ms: Option<u64>) -> String {
+    let Some(ms) = expires_at_ms else {
+        return String::new();
+    };
+    chrono::DateTime::<Utc>::from_timestamp_millis(ms as i64)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+
+fn render_session_block_template(
+    template: &str,
+    u400_label: &str,
+    expires_at: &str,
+    session_blocked: bool,
+    device_blocked: bool,
+) -> String {
+    let category_suffix = if u400_label.is_empty() {
+        String::new()
+    } else {
+        format!("（{u400_label}）")
+    };
+    let expires_suffix = if expires_at.is_empty() {
+        String::new()
+    } else {
+        format!("（至 {expires_at}）")
+    };
+    let expires_suffix_en = if expires_at.is_empty() {
+        String::new()
+    } else {
+        format!(" until {expires_at}")
+    };
+    let (punishment, punishment_en) = match (session_blocked, device_blocked) {
+        (true, true) => (
+            "已封禁当前会话和设备",
+            "Both the session and device have been blocked",
+        ),
+        (true, false) => ("已封锁当前会话", "The session has been blocked"),
+        (false, true) => ("已封禁当前设备", "The device has been blocked"),
+        (false, false) => ("本次请求已拒绝", "The request has been rejected"),
+    };
+    template
+        .replace("{category_suffix}", &category_suffix)
+        .replace("{expires_suffix}", &expires_suffix)
+        .replace("{expires_suffix_en}", &expires_suffix_en)
+        .replace("{punishment}", punishment)
+        .replace("{punishment_en}", punishment_en)
+}
+
+fn preset_template_for(preset_id: &str, scenario: &str) -> &'static str {
+    match (preset_id, scenario) {
+        ("commercial_warn", "third_party_client") => {
+            "我们的自动化检测系统发现您的账号有异常调用行为：\n在仅限 Claude Code 分组里，大量请求伪装成 ClaudeCode，实际来自其他客户端或转接程序；\n短时间内有大量自动重试。\n这些请求已被系统自动拒绝，请停止，并按各分组的使用说明调用。\n如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "flagged_session") => {
+            "我们的自动化检测系统发现当前会话存在异常调用行为：\n此会话已被 Anthropic 标记（Flag Session），继续沿用会持续触发上游拒绝与高频重试。\n这些请求已被系统自动拒绝，请停止使用此会话并开启新会话。\n如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "api_error_refusal") => {
+            "我们的自动化检测系统发现当前会话触发严重内容违规（API Error Refusal）：\n系统已自动拒绝本次请求，{punishment}。\n请立即停止自动重试并按各分组的使用说明规范调用。\n如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "reasoning_extraction") => {
+            "我们的自动化检测系统发现当前会话触发上游推理提取违规拒答（Reasoning Extraction）：\n请求涉嫌提取、逆向或复制模型推理过程，违反 Anthropic 服务条款，系统已自动拒绝本次请求，{punishment}。\n请立即停止此类调用并按规范使用；如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "unable_to_respond") => {
+            "我们的自动化检测系统发现当前会话触发上游使用政策限制（Unable to Respond）：\n系统已自动封锁当前会话并拒绝后续请求，请立即停止重试并开启新会话。\n如果继续高频重试，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "upstream_400") => {
+            "我们的自动化检测系统发现当前会话持续触发上游 400 错误{category_suffix}：\n短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n请停止重试，排查请求参数后开启新会话；如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", "gemini_upstream_unsupported") => {
+            "我们的自动化检测系统发现当前会话持续触发 Gemini 上游不支持错误{category_suffix}：\n短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n请停止重试，调整请求参数、模型或工具配置后开启新会话；如果继续，我们会限制或停用账号。"
+        }
+        ("commercial_warn", _) => {
+            "我们的自动化检测系统发现您的账号在当前会话有异常调用行为：\n当前会话已被风控系统自动拒绝并封锁{expires_suffix}，请停止并按各分组的使用说明调用。\n如果继续，我们会限制或停用账号。"
+        }
+
+        ("gentle", "third_party_client") => {
+            "温馨提示：当前分组仅支持官方 Claude Code 客户端调用。系统检测到异常客户端特征或短时间高频自动重试，已暂时拒绝本次请求，请停止重试并按分组说明规范调用，以免影响账号正常使用。"
+        }
+        ("gentle", "flagged_session") => {
+            "温馨提示：此会话已被 Anthropic 标记，继续沿用将无法获得正常回复。为避免触发更多异常重试，系统已暂停转发此会话，请您开启新会话继续使用。"
+        }
+        ("gentle", "api_error_refusal") => {
+            "温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。"
+        }
+        ("gentle", "reasoning_extraction") => {
+            "温馨提示：当前请求触发上游服务条款拒答（Reasoning Extraction · 涉嫌提取或复制模型推理过程），{punishment}。请调整提问方式，避免要求输出或还原内部推理过程后再试。"
+        }
+        ("gentle", "unable_to_respond") => {
+            "温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。"
+        }
+        ("gentle", "upstream_400") => {
+            "温馨提示：当前会话因上游 400 请求异常{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查上下文或客户端参数后开启新会话再试。"
+        }
+        ("gentle", "gemini_upstream_unsupported") => {
+            "温馨提示：当前会话因 Gemini 上游不支持{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查模型、工具或请求参数后开启新会话再试。"
+        }
+        ("gentle", _) => {
+            "温馨提示：当前会话已触发平台风控保护并被封锁{expires_suffix}。请您停止重试并开启新会话，按各分组的使用说明正常调用。"
+        }
+
+        ("concise", "third_party_client") => {
+            "请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。"
+        }
+        ("concise", "flagged_session") => {
+            "请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。"
+        }
+        ("concise", "api_error_refusal") => {
+            "请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。"
+        }
+        ("concise", "reasoning_extraction") => {
+            "请求已拒绝：触发上游推理提取限制（Reasoning Extraction · 违反服务条款），{punishment}，请停止重试。"
+        }
+        ("concise", "unable_to_respond") => {
+            "请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。"
+        }
+        ("concise", "upstream_400") => {
+            "请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。"
+        }
+        ("concise", "gemini_upstream_unsupported") => {
+            "请求已拒绝：上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}，请调整请求并开启新会话。"
+        }
+        ("concise", _) => {
+            "请求已拒绝：此会话已被风控系统封锁{expires_suffix}，请停止重试并开启新会话。"
+        }
+
+        ("support", "third_party_client") => {
+            "[风控通知] 系统监测到当前账号在仅限 Claude Code 分组存在非规范客户端接入或短时间高频自动重试行为，请求已被自动拦截。请立即停止异常转接并遵循分组接入规范；若持续触发，平台将按规则限制或停用账号，如有疑问请联系管理员。"
+        }
+        ("support", "flagged_session") => {
+            "[风控通知] 当前会话已被上游服务方（Anthropic）标记为异常会话，平台已自动停止该会话的后续转发。请勿继续复用此会话，新建会话即可恢复正常调用。"
+        }
+        ("support", "api_error_refusal") => {
+            "[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。"
+        }
+        ("support", "reasoning_extraction") => {
+            "[风控通知] 当前会话因涉嫌提取或复制模型推理过程触发上游条款拒答（Reasoning Extraction），{punishment}。请立即停止自动重试并规范调用；如需核查请保留请求 ID 联系管理员。"
+        }
+        ("support", "unable_to_respond") => {
+            "[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。"
+        }
+        ("support", "upstream_400") => {
+            "[风控通知] 当前会话因上游返回 400 请求异常{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，排查请求参数或新建会话后再行调用。"
+        }
+        ("support", "gemini_upstream_unsupported") => {
+            "[风控通知] 当前会话因 Gemini 上游返回不支持错误{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，核对模型、工具或请求参数后新建会话再试。"
+        }
+        ("support", _) => {
+            "[风控通知] 当前会话已命中平台安全风控策略并被限制访问{expires_suffix}。请按各分组使用说明规范调用；如存在误判，请保留请求 ID 联系管理员处理。"
+        }
+
+        ("bilingual", "third_party_client") => {
+            "检测到仅限 Claude Code 分组存在非官方客户端调用或短时间大量自动重试，请求已被拒绝，请停止并按分组说明调用，继续异常将限制或停用账号。 / Unusual client behavior or excessive automatic retries detected on this Claude Code-only group. Request rejected; please stop retrying and follow group usage guidelines to avoid account restriction."
+        }
+        ("bilingual", "flagged_session") => {
+            "此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。 / This session has been flagged by Anthropic. Please stop using this session and start a new one."
+        }
+        ("bilingual", "api_error_refusal") => {
+            "此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying."
+        }
+        ("bilingual", "reasoning_extraction") => {
+            "此会话触发上游推理提取违规拒答（Reasoning Extraction），{punishment}，请停止重试。 / This session was refused under Anthropic Terms of Service (reasoning_extraction). {punishment_en}; please stop retrying."
+        }
+        ("bilingual", "unable_to_respond") => {
+            "此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session."
+        }
+        ("bilingual", "upstream_400") => {
+            "此会话因上游 400 错误{category_suffix}已临时封锁{expires_suffix}，请停止重试并开启新会话。 / This session is temporarily blocked{expires_suffix_en} due to an upstream HTTP 400 error. Please stop retrying and start a new session."
+        }
+        ("bilingual", "gemini_upstream_unsupported") => {
+            "上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}，请停止重试并开启新会话。 / Upstream does not support this request; this session is temporarily blocked{expires_suffix_en}. Please stop retrying and start a new session."
+        }
+        ("bilingual", _) => {
+            "此会话已被风控系统封锁{expires_suffix}，请停止当前会话并规范调用。 / This session has been blocked by risk control{expires_suffix_en}. Please stop retrying and follow usage guidelines."
+        }
+
+        (_, scenario) => preset_template_for("commercial_warn", scenario),
+    }
+}
+
+pub fn resolve_session_block_copy(
+    reason: &str,
+    expires_at_ms: Option<u64>,
+    policy: &RiskCopyPolicy,
+    session_blocked: bool,
+    device_blocked: bool,
+) -> String {
+    let ban: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    if is_gemini_429_reason(&ban) {
+        return gemini_429_block_message(policy.session_block_minutes);
+    }
+    let expires_at = format_expires_iso(expires_at_ms);
+    let u400_cat = upstream_400_category_from_reason(&ban);
+    let u400_label = upstream_400_category_label(u400_cat);
+    let gem_cat = gemini_unsupported_category_from_reason(&ban);
+    let gem_label = if !gem_cat.is_empty() && gem_cat != "unknown" {
+        gemini_upstream_unsupported_category_label(gem_cat)
+    } else {
+        ""
+    };
+    let scenario = session_block_copy_scenario(&ban);
+
+    if policy.commercial_400_notice_enabled {
+        let template = preset_template_for(&policy.commercial_400_preset, scenario);
+        return render_session_block_template(
+            template,
+            if !u400_label.is_empty() {
+                u400_label
+            } else {
+                gem_label
+            },
+            &expires_at,
+            session_blocked,
+            device_blocked,
+        );
+    }
+
+    if ban == "gemini_upstream_unsupported" || ban.starts_with("gemini_upstream_unsupported:") {
+        let suffix = if gem_label.is_empty() {
+            String::new()
+        } else {
+            format!("（{gem_label}）")
+        };
+        return if expires_at.is_empty() {
+            format!("上游不支持{suffix}，请调整请求或开启新会话后重试。")
+        } else {
+            format!(
+                "上游不支持{suffix}，当前会话已临时封禁至 {expires_at}，请开启新会话或稍后再试。"
+            )
+        };
+    }
+
+    if ban == "upstream:flagged_session" {
+        return "此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。".to_owned();
+    }
+    if ban == "upstream:reasoning_extraction" {
+        return render_session_block_template(
+            "此会话触发上游推理提取违规拒答（Reasoning Extraction），{punishment}，请停止重试。",
+            "",
+            &expires_at,
+            session_blocked,
+            device_blocked,
+        );
+    }
+    if ban == "upstream:api_error_refusal" {
+        return render_session_block_template(
+            "此会话触发违规拒答（API Error Refusal），{punishment}，请停止重试。",
+            "",
+            &expires_at,
+            session_blocked,
+            device_blocked,
+        );
+    }
+    if ban == "upstream:unable_to_respond" {
+        return "此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。"
+            .to_owned();
+    }
+    if matches!(
+        ban.as_str(),
+        "upstream:usage_policy" | "upstream_refusal" | "refusal"
+    ) {
+        return if expires_at.is_empty() {
+            "此会话触发上游使用政策限制，已封锁当前会话，请开启新会话。".to_owned()
+        } else {
+            format!(
+                "此会话触发上游使用政策限制，已临时封锁至 {expires_at}，请开启新会话或稍后再试。"
+            )
+        };
+    }
+    if ban == UPSTREAM_400_SESSION_REASON || ban.starts_with("upstream_400:") {
+        return match (expires_at.is_empty(), u400_label.is_empty()) {
+            (false, false) => format!(
+                "此会话因上游 400 错误（{u400_label}）已临时封禁至 {expires_at}，请开启新会话或稍后再试。"
+            ),
+            (false, true) => {
+                format!("此会话因上游 400 错误已临时封禁至 {expires_at}，请开启新会话或稍后再试。")
+            }
+            (true, false) => {
+                format!("此会话因上游 400 错误（{u400_label}）已被封锁，请开启新会话。")
+            }
+            (true, true) => "此会话因上游 400 错误已被封锁，请开启新会话。".to_owned(),
+        };
+    }
+    if expires_at.is_empty() {
+        "此会话已封禁，请开启新会话。".to_owned()
+    } else {
+        format!("此会话已临时封禁至 {expires_at}，请开启新会话或稍后再试。")
+    }
 }
 
 pub fn is_gemini_scope_model(model: &str) -> bool {
@@ -1928,6 +2462,8 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         let device_block_enabled =
             setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
 
+        let copy_policy = parse_risk_copy_policy(&snapshot.settings);
+        let session_block_ttl_ms = copy_policy.session_block_minutes * 60_000;
         let is_gemini_scope = is_gemini_scope_model(&input.model)
             || input
                 .api_key
@@ -1942,7 +2478,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                 return Ok(PreDispatchDecision::Block {
                     http_status: 400,
                     code: CompactString::const_new("refusal_guard"),
-                    message: GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                    message: gemini_429_block_message(copy_policy.session_block_minutes),
                 });
             }
         }
@@ -2030,10 +2566,18 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                         400
                     };
                     let msg = if ban.scope == "session" {
-                        if is_gemini_429_reason(&ban.reason) {
-                            GEMINI_429_BLOCK_MESSAGE.to_owned()
-                        } else {
+                        if ban.reason.starts_with("jev:")
+                            && !copy_policy.commercial_400_notice_enabled
+                        {
                             "此会话已封禁，请开启新会话。".to_owned()
+                        } else {
+                            resolve_session_block_copy(
+                                &ban.reason,
+                                ban.expires_at_ms,
+                                &copy_policy,
+                                true,
+                                false,
+                            )
                         }
                     } else if ban.reason.is_empty() {
                         format!("{REFUSAL_GUARD_MESSAGE} 该设备此前已被封禁。")
@@ -2230,7 +2774,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
                                 sid,
                                 &input.request_id,
                                 "jev:distill",
-                                UPSTREAM_400_SESSION_BLOCK_MS,
+                                session_block_ttl_ms,
                                 now_ms.max(0) as u64,
                             )
                             .await
@@ -2334,6 +2878,28 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
             stop_reason,
         )
         .await
+    }
+
+    fn gemini_429_client_message(&self) -> String {
+        let policy = parse_risk_copy_policy(&self.store.refusal_policy_snapshot().settings);
+        gemini_429_block_message(policy.session_block_minutes)
+    }
+
+    fn resolve_upstream_400_client_message(
+        &self,
+        reason: &str,
+        expires_at_ms: Option<u64>,
+        session_blocked: bool,
+        device_blocked: bool,
+    ) -> String {
+        let policy = parse_risk_copy_policy(&self.store.refusal_policy_snapshot().settings);
+        resolve_session_block_copy(
+            reason,
+            expires_at_ms,
+            &policy,
+            session_blocked,
+            device_blocked,
+        )
     }
 }
 
@@ -3977,5 +4543,221 @@ mod tests {
             banned_gate.evaluate(&banned_classifier).await.unwrap(),
             PreDispatchDecision::Block { http_status: 400, ref code, .. } if code == "refusal_guard"
         ));
+    }
+
+    #[tokio::test]
+    async fn reasoning_extraction_dynamic_block_duration_and_session_block_copy() {
+        // 1) stop_details.category == "reasoning_extraction" maps to dedicated verdict
+        let verdict = classify_upstream_400_with_stop_details(
+            200,
+            None,
+            "",
+            Some("refusal"),
+            Some("reasoning_extraction"),
+        )
+        .expect("reasoning_extraction must classify");
+        assert_eq!(verdict.category, "policy_refusal");
+        assert_eq!(verdict.reason, "upstream:reasoning_extraction");
+        assert!(verdict.is_policy_refusal);
+        assert!(verdict.block_session);
+
+        // 2) Fallback stop_reason hint & message match also map to upstream:reasoning_extraction
+        let hint_verdict = classify_upstream_400_with_stop_details(
+            200,
+            None,
+            "",
+            Some("refusal:reasoning_extraction"),
+            None,
+        )
+        .expect("refusal:reasoning_extraction hint must classify");
+        assert_eq!(hint_verdict.reason, "upstream:reasoning_extraction");
+
+        // 3) Custom session_block_minutes = 1 drives TTL (60_000 ms) and dynamic Gemini 429 copy
+        struct RecordingBanStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            ban: Option<BanRecord>,
+            recorded_bans: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+        }
+        #[async_trait]
+        impl RiskDataStore for RecordingBanStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                Ok(self.ban.clone())
+            }
+            async fn record_violation(
+                &self,
+                _event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                now_ms: u64,
+            ) -> Result<Option<BanRecord>, StoreError> {
+                self.recorded_bans
+                    .lock()
+                    .unwrap()
+                    .push((reason.to_owned(), ttl_ms));
+                Ok(Some(BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: Some(now_ms + ttl_ms),
+                }))
+            }
+        }
+
+        let mut snap = RefusalPolicySnapshot::default();
+        snap.settings.insert(
+            "refusal_gemini_429_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        snap.settings.insert(
+            "risk_audit_policy".to_owned(),
+            serde_json::json!({
+                "session_block_minutes": 1,
+                "commercial_400_notice_enabled": true,
+                "commercial_400_preset": "commercial_warn"
+            }),
+        );
+        let recorded_bans = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Arc::new(RecordingBanStore {
+            snapshot: Arc::new(snap.clone()),
+            ban: None,
+            recorded_bans: Arc::clone(&recorded_bans),
+        });
+        let gate = UnifiedPreDispatchGate::new(store);
+        assert_eq!(
+            gate.gemini_429_client_message(),
+            "此会话不符合google规范,请更换更为标准的请求格式.封禁1分钟"
+        );
+
+        let principal = RiskPrincipal {
+            api_key_id: Some(CompactString::const_new("ak-1")),
+            owner_id: None,
+            session_id: Some(CompactString::const_new("sess-1m")),
+            device_id: Some(CompactString::const_new("dev-1m")),
+            client_ip: None,
+        };
+        let u400_ban = gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-u400-1m",
+                400,
+                Some("invalid_request_error"),
+                "tool_use ids were found without tool_result blocks immediately after",
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("tool_pair_broken 400 should create session ban");
+        assert_eq!(u400_ban.reason, "upstream_400:tool_pair_broken");
+
+        let gem_ban = gate
+            .record_gemini_429_session_ban(
+                &principal,
+                "req-g429-1m",
+                "gemini-2.5-pro",
+                "seed-1m",
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("gemini 429 should create session ban");
+        assert_eq!(gem_ban.reason, GEMINI_429_REFUSAL_REASON);
+
+        let recorded = recorded_bans.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("upstream_400:tool_pair_broken".to_owned(), 60_000),
+                (GEMINI_429_REFUSAL_REASON.to_owned(), 60_000),
+            ]
+        );
+
+        // 4) resolve_session_block_copy handles reasoning_extraction + unknown 400 + preset copy
+        let off_policy = RiskCopyPolicy {
+            session_block_minutes: 1,
+            commercial_400_notice_enabled: false,
+            commercial_400_preset: "commercial_warn".to_owned(),
+        };
+        let off_re = resolve_session_block_copy(
+            "upstream:reasoning_extraction",
+            None,
+            &off_policy,
+            true,
+            false,
+        );
+        assert!(off_re.contains("Reasoning Extraction"));
+
+        let on_policy = RiskCopyPolicy {
+            session_block_minutes: 1,
+            commercial_400_notice_enabled: true,
+            commercial_400_preset: "commercial_warn".to_owned(),
+        };
+        let on_re = resolve_session_block_copy(
+            "upstream:reasoning_extraction",
+            None,
+            &on_policy,
+            true,
+            false,
+        );
+        assert!(on_re.contains("Reasoning Extraction"));
+        assert!(on_re.contains("推理提取违规拒答"));
+        let on_unknown = resolve_session_block_copy(
+            "upstream_400:unknown",
+            u400_ban.expires_at_ms,
+            &on_policy,
+            true,
+            false,
+        );
+        assert!(on_unknown.contains("其他上游 400 请求错误"));
+        assert_eq!(
+            resolve_session_block_copy(GEMINI_429_REFUSAL_REASON, None, &on_policy, true, false),
+            "此会话不符合google规范,请更换更为标准的请求格式.封禁1分钟"
+        );
+
+        // 5) Stage 3 DB session ban returns resolved commercial copy instead of generic placeholder
+        let key = base_api_key();
+        let banned_re_gate = UnifiedPreDispatchGate::new(Arc::new(RecordingBanStore {
+            snapshot: Arc::new(snap),
+            ban: Some(BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::const_new("sess-12345678"),
+                reason: "upstream:reasoning_extraction".to_owned(),
+                http_status: 400,
+                expires_at_ms: None,
+            }),
+            recorded_bans: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }));
+        let decision = banned_re_gate
+            .evaluate(&base_input(&key, "hello"))
+            .await
+            .unwrap();
+        match decision {
+            PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            } => {
+                assert_eq!(http_status, 400);
+                assert_eq!(code, "refusal_guard");
+                assert!(message.contains("Reasoning Extraction"));
+                assert!(message.contains("推理提取违规拒答"));
+                assert_ne!(message, "此会话已封禁，请开启新会话。");
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
     }
 }

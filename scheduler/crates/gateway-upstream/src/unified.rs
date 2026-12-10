@@ -127,11 +127,11 @@ use gateway_proto::{
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    GEMINI_429_BLOCK_MESSAGE, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
-    PreDispatchDecision, PreDispatchInput, derive_gemini_prefix_seed_from_json,
+    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, PreDispatchDecision, PreDispatchInput,
+    classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
-    is_gemini_resource_exhausted_429, is_gemini_scope_model,
+    is_gemini_resource_exhausted_429, is_gemini_scope_model, is_session_block_refusal_message,
 };
 use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
@@ -1342,6 +1342,13 @@ impl AnyUpstreamDecoder {
     fn usage_iterations(&self) -> Option<&[Value]> {
         match self {
             Self::Anthropic(d) => d.usage_iterations(),
+            _ => None,
+        }
+    }
+
+    fn stop_details_category(&self) -> Option<CompactString> {
+        match self {
+            Self::Anthropic(d) => d.stop_details_category().map(CompactString::from),
             _ => None,
         }
     }
@@ -7125,7 +7132,9 @@ impl FailoverRunner {
                                         http_status: up_status.as_u16(),
                                         error_class: ErrorClass::RateLimit429,
                                         error_signature: Some("gemini_429_stop_loss".to_owned()),
-                                        error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                                        error_message: Some(
+                                            self.pre_dispatch().gemini_429_client_message(),
+                                        ),
                                         retry_after_sec: class.retry_after_sec,
                                         quota_headers: to_scheduler_quota_headers(&up_headers),
                                         cooldown_scope: None,
@@ -7191,7 +7200,7 @@ impl FailoverRunner {
                             }
                         }
                     }
-                    let canonical = CanonicalStreamError {
+                    let mut canonical = CanonicalStreamError {
                         code: class.reason.clone(),
                         message: gap_classified_message.unwrap_or_else(|| {
                             extract_readable_upstream_error(&err_text, up_status)
@@ -7200,14 +7209,19 @@ impl FailoverRunner {
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
                     };
+                    let raw_upstream_error_message = canonical.message.clone();
+                    let raw_upstream_400_message =
+                        (up_status.as_u16() == 400).then(|| raw_upstream_error_message.clone());
 
                     // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
-                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`).
+                    // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`),
+                    // and replace client-facing copy with the localized 400/refusal explanation.
                     let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
                         && matches!(
                             canonical.code.as_str(),
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
+                    let mut replaced_with_400_copy = false;
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
@@ -7224,7 +7238,7 @@ impl FailoverRunner {
                             device_id: effective_device_id.clone(),
                             client_ip: ctx.client_ip.clone(),
                         };
-                        let _ = self
+                        let recorded_ban = self
                             .pre_dispatch()
                             .record_upstream_400_refusal_or_session_ban(
                                 &risk_principal,
@@ -7234,7 +7248,29 @@ impl FailoverRunner {
                                 &err_text,
                                 None,
                             )
-                            .await;
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(verdict) = classify_upstream_400_error(
+                            up_status.as_u16(),
+                            Some(canonical.code.as_str()),
+                            &err_text,
+                            None,
+                        ) {
+                            if verdict.block_session {
+                                let client_msg =
+                                    self.pre_dispatch().resolve_upstream_400_client_message(
+                                        &verdict.reason,
+                                        recorded_ban.as_ref().and_then(|b| b.expires_at_ms),
+                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "session"),
+                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "device"),
+                                    );
+                                canonical.code = CompactString::const_new("refusal_guard");
+                                canonical.message = client_msg;
+                                canonical.status = 400;
+                                replaced_with_400_copy = true;
+                            }
+                        }
                     }
 
                     let non_2xx_quota_headers = to_scheduler_quota_headers(&up_headers);
@@ -7300,7 +7336,13 @@ impl FailoverRunner {
                             last_attempt_failure = Some(pending);
                             break;
                         }
-                        UnifiedAttemptFailureAction::ReturnImmediate(resp) => resp,
+                        UnifiedAttemptFailureAction::ReturnImmediate(r) => {
+                            if replaced_with_400_copy {
+                                with_no_retry_header(r)
+                            } else {
+                                r
+                            }
+                        }
                     };
                     if !log_cfg.is_off() {
                         let now_ms = self.engine().now_ms();
@@ -7349,7 +7391,8 @@ impl FailoverRunner {
                             ),
                             stop_reason: class.refusal.then(|| "refusal".to_owned()),
                             error_code: Some(canonical.code.to_string()),
-                            error_message: Some(canonical.message.clone()),
+                            error_message: Some(raw_upstream_error_message),
+                            upstream_400_message: raw_upstream_400_message,
                             session_id: session_id_for_log(facts.session_key.as_deref()),
                             outbound_session_id: session_id_for_log(
                                 attempt_outbound_session_id.as_deref(),
@@ -7597,6 +7640,14 @@ impl FailoverRunner {
                                         device_id: effective_device_id.clone(),
                                         client_ip: ctx.client_ip.clone(),
                                     };
+                                    let refusal_marker =
+                                        if native.stop_details_category.as_deref().is_some_and(
+                                            |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                        ) {
+                                            "refusal:reasoning_extraction"
+                                        } else {
+                                            "refusal"
+                                        };
                                     let _ = self
                                         .pre_dispatch()
                                         .record_upstream_400_refusal_or_session_ban(
@@ -7605,7 +7656,7 @@ impl FailoverRunner {
                                             200,
                                             None,
                                             "",
-                                            Some("refusal"),
+                                            Some(refusal_marker),
                                         )
                                         .await;
                                 }
@@ -7830,6 +7881,16 @@ impl FailoverRunner {
                                     device_id: effective_device_id.clone(),
                                     client_ip: ctx.client_ip.clone(),
                                 };
+                                let refusal_marker =
+                                    if extra_billing.stop_details_category.as_deref().is_some_and(
+                                        |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                    ) || decoder.stop_details_category().as_deref().is_some_and(
+                                        |c| c.eq_ignore_ascii_case("reasoning_extraction"),
+                                    ) {
+                                        "refusal:reasoning_extraction"
+                                    } else {
+                                        "refusal"
+                                    };
                                 let _ = self
                                     .pre_dispatch()
                                     .record_upstream_400_refusal_or_session_ban(
@@ -7838,7 +7899,7 @@ impl FailoverRunner {
                                         200,
                                         None,
                                         "",
-                                        Some("refusal"),
+                                        Some(refusal_marker),
                                     )
                                     .await;
                             }
@@ -8040,7 +8101,7 @@ impl FailoverRunner {
                                                     "gemini_429_stop_loss".to_owned(),
                                                 ),
                                                 error_message: Some(
-                                                    GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                    self.pre_dispatch().gemini_429_client_message(),
                                                 ),
                                                 quota_headers: quota_hdrs,
                                                 exit_id: attempt_exit_id.clone(),
@@ -8580,6 +8641,7 @@ impl FailoverRunner {
 
                             let mut usage = FlatUsage::default();
                             let mut saw_refusal = false;
+                            let mut raw_stop_details_category: Option<CompactString> = None;
                             let mut stream_err_class = None;
                             let mut observed_service_tier: Option<String> = None;
                             if let Some(ref out) = outcome {
@@ -8597,6 +8659,7 @@ impl FailoverRunner {
                                     .stop_reason
                                     .as_deref()
                                     .is_some_and(|s| s.eq_ignore_ascii_case("refusal"));
+                                raw_stop_details_category = out.stop_details_category.clone();
                                 stream_err_class = out.error_class;
                             }
                             if let Some(ref hide_cfg) = raw_persona_hide {
@@ -8604,6 +8667,14 @@ impl FailoverRunner {
                             }
 
                             if saw_refusal {
+                                let refusal_marker = if raw_stop_details_category
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                                {
+                                    "refusal:reasoning_extraction"
+                                } else {
+                                    "refusal"
+                                };
                                 let _ = pre_dispatch
                                     .record_upstream_400_refusal_or_session_ban(
                                         &risk_principal,
@@ -8611,7 +8682,7 @@ impl FailoverRunner {
                                         200,
                                         None,
                                         "",
-                                        Some("refusal"),
+                                        Some(refusal_marker),
                                     )
                                     .await;
                             }
@@ -8790,7 +8861,8 @@ impl FailoverRunner {
                                                         "gemini_429_stop_loss".to_owned(),
                                                     ),
                                                     error_message: Some(
-                                                        GEMINI_429_BLOCK_MESSAGE.to_owned(),
+                                                        self.pre_dispatch()
+                                                            .gemini_429_client_message(),
                                                     ),
                                                     quota_headers: quota_hdrs,
                                                     exit_id: attempt_exit_id.clone(),
@@ -9321,6 +9393,19 @@ impl FailoverRunner {
                         }
 
                         if saw_refusal {
+                            let refusal_marker = if decoder
+                                .stop_details_category()
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                                || extra_billing
+                                    .stop_details_category
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                            {
+                                "refusal:reasoning_extraction"
+                            } else {
+                                "refusal"
+                            };
                             let _ = pre_dispatch
                                 .record_upstream_400_refusal_or_session_ban(
                                     &risk_principal,
@@ -9328,7 +9413,7 @@ impl FailoverRunner {
                                     200,
                                     None,
                                     "",
-                                    Some("refusal"),
+                                    Some(refusal_marker),
                                 )
                                 .await;
                         }
@@ -10786,9 +10871,7 @@ impl FailoverRunner {
         }
         let (via, final_state, stop_reason) = match err_code {
             "refusal_guard" => {
-                let state = if err_message == GEMINI_429_BLOCK_MESSAGE
-                    || err_message.contains("此会话已封禁")
-                {
+                let state = if is_session_block_refusal_message(err_message) {
                     "refusal_session"
                 } else if err_message.contains("该设备此前已被封禁") {
                     "refusal_device"
@@ -10912,9 +10995,10 @@ impl FailoverRunner {
             Ok(Some(_))
         );
 
+        let gemini_block_msg = self.pre_dispatch().gemini_429_client_message();
         let err = CanonicalStreamError {
             code: CompactString::const_new("refusal_guard"),
-            message: GEMINI_429_BLOCK_MESSAGE.to_owned(),
+            message: gemini_block_msg.clone(),
             status: 400,
             retryable: false,
             is_context_length_exceeded: false,
@@ -10994,7 +11078,7 @@ impl FailoverRunner {
                 final_state: Some(final_state.to_owned()),
                 stop_reason: Some("refusal".to_owned()),
                 error_code: Some("refusal_guard".to_owned()),
-                error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
+                error_message: Some(gemini_block_msg),
                 error_details: details_json.clone(),
                 session_id: session_id_for_log(log_ctx.facts.session_key.as_deref()),
                 outbound_session_id: session_id_for_log(log_ctx.outbound_session_id),
@@ -11293,6 +11377,7 @@ struct ExtraBillingUsage {
     advisor_usage_json: Option<String>,
     image: Option<ImageUsageInput>,
     image_usage_json: Option<String>,
+    stop_details_category: Option<String>,
 }
 
 impl ExtraBillingUsage {
@@ -11300,6 +11385,7 @@ impl ExtraBillingUsage {
         if !data.contains("web_search_requests")
             && !data.contains("iterations")
             && !data.contains("image_gen")
+            && !data.contains("stop_details")
         {
             return;
         }
@@ -11309,6 +11395,25 @@ impl ExtraBillingUsage {
     }
 
     fn merge_from_json(&mut self, val: &Value) {
+        let stop_cat = val
+            .get("delta")
+            .and_then(|d| d.get("stop_details"))
+            .and_then(|s| s.get("category"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                val.get("stop_details")
+                    .and_then(|s| s.get("category"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                val.get("message")
+                    .and_then(|m| m.get("stop_details"))
+                    .and_then(|s| s.get("category"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(cat) = stop_cat.map(str::trim).filter(|s| !s.is_empty()) {
+            self.stop_details_category = Some(cat.to_owned());
+        }
         let usage_obj = val
             .get("usage")
             .or_else(|| val.get("message").and_then(|m| m.get("usage")))
@@ -17941,5 +18046,349 @@ mod tests {
         let billed = state.into_billed_usage();
         assert_eq!(billed.input_tokens, Some(160));
         assert_eq!(billed.output_tokens, Some(40));
+    }
+
+    #[tokio::test]
+    async fn execute_unified_replaces_blockable_400_client_copy_with_1m_ban_and_tracks_reasoning_extraction()
+     {
+        use gateway_risk::UnifiedPreDispatchGate;
+        use gateway_store::{
+            BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
+        };
+        use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CopyRiskStore {
+            snapshot: Arc<RefusalPolicySnapshot>,
+            active_ban: Mutex<Option<BanRecord>>,
+            recorded_bans: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+        #[async_trait::async_trait]
+        impl RiskDataStore for CopyRiskStore {
+            fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+                Arc::clone(&self.snapshot)
+            }
+            async fn find_device_or_session_ban(
+                &self,
+                _: &RiskPrincipal,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                Ok(self.active_ban.lock().unwrap().clone())
+            }
+            async fn record_violation(
+                &self,
+                event: ViolationEvent,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                let mut guard = self.recorded_bans.lock().unwrap();
+                guard.push((event.kind.to_string(), 0));
+                Ok(None)
+            }
+            async fn record_session_ban(
+                &self,
+                _principal: &RiskPrincipal,
+                session_id: &str,
+                _request_id: &str,
+                reason: &str,
+                ttl_ms: u64,
+                now_ms: u64,
+            ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+                self.recorded_bans
+                    .lock()
+                    .unwrap()
+                    .push((reason.to_owned(), ttl_ms));
+                let ban = BanRecord {
+                    scope: CompactString::const_new("session"),
+                    key: CompactString::from(session_id),
+                    reason: reason.to_owned(),
+                    http_status: 400,
+                    expires_at_ms: Some(now_ms + ttl_ms),
+                };
+                *self.active_ban.lock().unwrap() = Some(ban.clone());
+                Ok(Some(ban))
+            }
+        }
+
+        struct CaptureLogSink {
+            usage_rows: Arc<Mutex<Vec<UsageLogRow>>>,
+        }
+        #[async_trait::async_trait]
+        impl gateway_store::LogSink for CaptureLogSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.usage_rows.lock().unwrap().push(row);
+            }
+            fn record_live_recent(&self, row: &UsageLogRow, _completed_at_ms: u64) {
+                self.usage_rows.lock().unwrap().push(row.clone());
+            }
+            fn enqueue_attempt(&self, _: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(
+                &self,
+                _: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+        let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
+            let hit = hits_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if hit == 0 {
+                    let err_body = serde_json::json!({
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": "messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01abc"
+                        }
+                    });
+                    http::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            serde_json::to_vec(&err_body).unwrap(),
+                        )))
+                        .unwrap()
+                } else {
+                    let refusal_body = serde_json::json!({
+                        "id": "msg_re",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [{ "type": "text", "text": "Cannot assist with extracting reasoning." }],
+                        "stop_reason": "refusal",
+                        "stop_details": { "type": "refusal", "category": "reasoning_extraction" },
+                        "usage": { "input_tokens": 12, "output_tokens": 9 }
+                    });
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            serde_json::to_vec(&refusal_body).unwrap(),
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let clock = Arc::new(ManualClock::new(40_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-400-copy"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-copy"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-copy"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:ant-copy"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ant-copy"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: Value::Null,
+            endpoints: vec![make_qa_endpoint("ant-copy", &base_url, "anthropic", true)],
+        });
+        let recorded_bans = Arc::new(Mutex::new(Vec::new()));
+        let mut snap = RefusalPolicySnapshot::default();
+        snap.settings.insert(
+            "risk_audit_policy".to_owned(),
+            json!({
+                "session_block_minutes": 1,
+                "commercial_400_notice_enabled": true,
+                "commercial_400_preset": "commercial_warn"
+            }),
+        );
+        let risk_store = Arc::new(CopyRiskStore {
+            snapshot: Arc::new(snap),
+            active_ban: Mutex::new(None),
+            recorded_bans: Arc::clone(&recorded_bans),
+        });
+        let usage_rows = Arc::new(Mutex::new(Vec::new()));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(CaptureLogSink {
+                usage_rows: Arc::clone(&usage_rows),
+            }),
+            Arc::new(UnifiedPreDispatchGate::new(
+                Arc::clone(&risk_store) as Arc<dyn RiskDataStore>
+            )),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-copy"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        let make_req = |req_id: &str, sess_id: &str| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            hdrs.insert(
+                "x-claude-code-session-id",
+                HeaderValue::from_str(sess_id).unwrap(),
+            );
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "model": "claude-sonnet-4-6",
+                        "stream": false,
+                        "max_tokens": 64,
+                        "messages": [{ "role": "user", "content": "Hello" }]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }
+        };
+
+        // 1) First hit: upstream returns tool_pair_broken 400 -> client receives localized copy,
+        //    raw message stays in UsageLogRow, and session is banned for 1 minute (60_000 ms).
+        let res1 = runner
+            .execute_unified(make_req("req-400-1", "sess-copy-1"))
+            .await
+            .unwrap();
+        let imm1 = match res1 {
+            UnifiedExecutionOutcome::Immediate(r) => r,
+            _ => panic!("expected immediate 400 response"),
+        };
+        assert_eq!(imm1.status.as_u16(), 400);
+        let body1 = String::from_utf8_lossy(&imm1.body);
+        assert!(body1.contains("refusal_guard"), "got: {body1}");
+        assert!(body1.contains("工具调用历史配对损坏"), "got: {body1}");
+        assert!(
+            !body1.contains("toolu_01abc"),
+            "raw upstream 400 text should be replaced on client response: {body1}"
+        );
+
+        let rows = usage_rows.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("toolu_01abc")
+        );
+
+        // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
+        let res2 = runner
+            .execute_unified(make_req("req-400-2", "sess-copy-1"))
+            .await
+            .unwrap();
+        let imm2 = match res2 {
+            UnifiedExecutionOutcome::Immediate(r) => r,
+            _ => panic!("expected pre-dispatch 400 block"),
+        };
+        assert_eq!(imm2.status.as_u16(), 400);
+        let body2 = String::from_utf8_lossy(&imm2.body);
+        assert!(body2.contains("工具调用历史配对损坏"), "got: {body2}");
+        assert!(!body2.contains("此会话已封禁，请开启新会话。"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Clear active ban and trigger 200 non-stream refusal with stop_details.category = "reasoning_extraction"
+        *risk_store.active_ban.lock().unwrap() = None;
+        let _res3 = runner
+            .execute_unified(make_req("req-re-3", "sess-copy-2"))
+            .await
+            .unwrap();
+
+        let bans = recorded_bans.lock().unwrap().clone();
+        assert!(
+            bans.iter()
+                .any(|(reason, ttl)| reason == "upstream_400:tool_pair_broken" && *ttl == 60_000),
+            "expected 60_000ms session ban for tool_pair_broken, got: {bans:?}"
+        );
+        assert!(
+            bans.iter()
+                .any(|(reason, ttl)| reason == "upstream:reasoning_extraction" && *ttl == 60_000),
+            "expected reasoning_extraction 60_000ms session ban, got: {bans:?}"
+        );
+
+        srv_handle.abort();
     }
 }

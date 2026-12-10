@@ -72,6 +72,8 @@ pub struct StreamOutcome {
     pub terminal_verified: bool,
     pub usage: TokenUsage,
     pub stop_reason: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_details_category: Option<CompactString>,
     pub error_class: Option<ErrorClass>,
     /// Captured non-empty `usage.iterations` array (e.g. advisor iterations) for billing on raw SSE passthrough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -746,6 +748,15 @@ impl SseStreamProcessor {
                         msg.get("stop_sequence").and_then(Value::as_str),
                         msg.get("usage"),
                     );
+                    if let Some(cat) = msg
+                        .get("stop_details")
+                        .and_then(|sd| sd.get("category"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.outcome.stop_details_category = Some(CompactString::from(cat));
+                    }
                     if let Some(u) = msg.get("usage") {
                         self.merge_observed_token_usage(u);
                     }
@@ -871,6 +882,16 @@ impl SseStreamProcessor {
                 );
                 if let Some(sr) = stop_reason {
                     self.outcome.stop_reason = Some(CompactString::from(sr));
+                }
+                if let Some(cat) = event
+                    .get("delta")
+                    .and_then(|d| d.get("stop_details"))
+                    .and_then(|sd| sd.get("category"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.outcome.stop_details_category = Some(CompactString::from(cat));
                 }
                 if let Some(u) = event.get("usage") {
                     self.merge_observed_token_usage(u);

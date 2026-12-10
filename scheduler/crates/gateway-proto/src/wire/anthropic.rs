@@ -4237,6 +4237,7 @@ pub struct NativeAnthropicMessageResult {
     pub usage: FlatUsage,
     pub service_tier: Option<CompactString>,
     pub stop_reason: FlatStopReason,
+    pub stop_details_category: Option<CompactString>,
     pub web_search_requests: u32,
     pub usage_iterations: Option<Vec<Value>>,
 }
@@ -4428,6 +4429,13 @@ fn build_native_message_result(
         .and_then(Value::as_str)
         .map(map_wire_stop_reason)
         .unwrap_or(FlatStopReason::EndTurn);
+    let stop_details_category = message
+        .get("stop_details")
+        .and_then(|sd| sd.get("category"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from);
 
     let body_bytes = match (raw_bytes_if_unchanged, modified) {
         (Some(raw), false) => Bytes::copy_from_slice(raw),
@@ -4447,6 +4455,7 @@ fn build_native_message_result(
         usage,
         service_tier,
         stop_reason,
+        stop_details_category,
         web_search_requests,
         usage_iterations,
     })

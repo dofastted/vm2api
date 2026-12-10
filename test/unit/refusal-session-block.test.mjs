@@ -3157,3 +3157,172 @@ test('pre-dispatch isolates stateless Gemini 429 session blocks across shared [0
     assert.equal(preB.action, 'allow', 'unrelated session B with shared system prompts must not be blocked by A')
   })
 })
+
+test('reasoning_extraction scenario, upstream 400 client copy, and dynamic session_block_minutes', async () => {
+  // 1. reasoning_extraction stop_details classification & copy coverage across all 5 presets
+  assert.equal(
+    upstreamRiskReason({
+      status: 200,
+      body: {
+        stop_reason: 'refusal',
+        stop_details: { type: 'refusal', category: 'reasoning_extraction' },
+      },
+    }),
+    'upstream:reasoning_extraction',
+  )
+  assert.ok(SESSION_BLOCK_COPY_SCENARIOS.some((s) => s.id === 'reasoning_extraction'))
+  for (const preset of SESSION_BLOCK_COPY_PRESETS) {
+    assert.ok(preset.messages.reasoning_extraction, `preset ${preset.id} must define reasoning_extraction`)
+  }
+
+  // 2. Unknown 400 category still renders descriptive category label and replaces client copy
+  const offPolicy = refusalGuardPolicy((k) => {
+    if (k === 'risk_audit_policy') {
+      return {
+        session_block_minutes: 1,
+        commercial_400_notice_enabled: false,
+        commercial_400_preset: 'commercial_warn',
+      }
+    }
+    return undefined
+  })
+  assert.equal(offPolicy.risk_audit.session_block_minutes, 1)
+  const reDefaultCopy = resolveSessionBlockCopy({
+    reason: 'upstream:reasoning_extraction',
+    policy: offPolicy,
+    punishment: { sessionBlocked: true, deviceBlocked: false },
+  })
+  assert.match(reDefaultCopy.message, /Reasoning Extraction/)
+
+  const onPolicy = refusalGuardPolicy((k) => {
+    if (k === 'risk_audit_policy') {
+      return {
+        session_block_minutes: 1,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'commercial_warn',
+      }
+    }
+    return undefined
+  })
+  assert.equal(
+    resolveSessionBlockCopy({
+      reason: GEMINI_429_REFUSAL_REASON,
+      policy: onPolicy,
+      punishment: { sessionBlocked: true },
+    }).message,
+    '此会话不符合google规范,请更换更为标准的请求格式.封禁1分钟',
+  )
+  const unknown400Copy = resolveSessionBlockCopy({
+    reason: 'upstream_400:unknown',
+    policy: onPolicy,
+    expiresAt: '2026-12-10T17:00:00Z',
+    punishment: { sessionBlocked: true },
+  })
+  assert.match(unknown400Copy.message, /其他上游 400 请求错误/)
+
+  const clientErr = upstreamRiskClientError(
+    'upstream_400:tool_pair_broken',
+    'req-u400-copy',
+    onPolicy,
+    'session_1m_400',
+    {
+      expiresAt: '2026-12-10T17:00:00Z',
+    },
+  )
+  assert.equal(clientErr.status, 400)
+  assert.equal(clientErr.body?.error?.code, 'refusal_guard')
+  assert.match(clientErr.body?.error?.message || '', /工具调用历史配对损坏/)
+
+  // 3. applyRefusalGuardPatch validates session_block_minutes bounds and persists dynamic 1m TTL in DB
+  const patchSettings = memorySettings()
+  const baseAudit = { ...offPolicy.risk_audit }
+  const badZero = applyRefusalGuardPatch(patchSettings, {
+    risk_audit: { ...baseAudit, session_block_minutes: 0 },
+  })
+  assert.equal(badZero.ok, false)
+  assert.match(badZero.problems.join(' '), /session_block_minutes/)
+  const badTooLarge = applyRefusalGuardPatch(patchSettings, {
+    risk_audit: { ...baseAudit, session_block_minutes: 999999 },
+  })
+  assert.equal(badTooLarge.ok, false)
+  assert.match(badTooLarge.problems.join(' '), /session_block_minutes/)
+
+  const goodPatch = applyRefusalGuardPatch(patchSettings, {
+    risk_audit: {
+      ...baseAudit,
+      session_block_minutes: 1,
+      commercial_400_notice_enabled: true,
+      commercial_400_preset: 'commercial_warn',
+    },
+  })
+  assert.equal(goodPatch.ok, true)
+  const livePolicy = refusalGuardPolicy(patchSettings.get)
+  assert.equal(livePolicy.risk_audit.session_block_minutes, 1)
+
+  await withDb(async (db) => {
+    const repo = new RefusalGuardsRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+
+    const logBag = {}
+    const identity = {
+      sessionId: 'sess-dyn-1m',
+      deviceId: 'dev-dyn-1m',
+      ip: '127.0.0.1',
+      principal: 'key:ak-dyn-1m',
+      channel: 'anthropic',
+    }
+    const beforeMs = Date.now()
+    const u400Ban = recordUpstream400SessionBlock({
+      inbound: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+      headers: { 'x-claude-code-session-id': identity.sessionId },
+      identity,
+      result: {
+        status: 400,
+        body: {
+          error: {
+            type: 'invalid_request_error',
+            message: 'tool_use ids were found without tool_result blocks immediately after',
+          },
+        },
+      },
+      devices,
+      policy: livePolicy,
+      requestId: 'req-dyn-u400',
+      logBag,
+      now: beforeMs,
+    })
+    assert.ok(u400Ban)
+    assert.equal(u400Ban.reason, 'upstream_400:tool_pair_broken')
+    assert.equal(logBag.error_details?.session_block_minutes, 1)
+    assert.equal(logBag.risk_upstream_400_reason, 'upstream_400:tool_pair_broken')
+    assert.equal(Date.parse(u400Ban.expires_at) - beforeMs, 60_000)
+
+    const reLogBag = {}
+    const reIdentity = { ...identity, sessionId: 'sess-dyn-1m-re' }
+    const observedReason = observeUpstreamRisk({
+      inbound: { model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+      headers: { 'x-claude-code-session-id': reIdentity.sessionId },
+      identity: reIdentity,
+      result: {
+        status: 200,
+        stopReason: 'refusal',
+        stopDetails: { category: 'reasoning_extraction' },
+        body: {
+          stop_reason: 'refusal',
+          stop_details: { type: 'refusal', category: 'reasoning_extraction' },
+        },
+      },
+      logBag: reLogBag,
+      requestId: 'req-dyn-re',
+      policy: livePolicy,
+      repo,
+      devices,
+      now: beforeMs,
+    })
+    assert.equal(observedReason, 'upstream:reasoning_extraction')
+    const reBan = devices.findBan(reIdentity)
+    assert.ok(reBan)
+    assert.equal(reBan.reason, 'upstream:reasoning_extraction')
+    assert.equal(reLogBag.error_details?.risk_bucket, 'policy')
+  })
+})

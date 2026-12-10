@@ -6,7 +6,7 @@ import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice } from './blocks'
 import { type FeedKind, evidenceOf, feedKindOf } from './model'
 import {
-  UPSTREAM_400_ACTION_LABELS,
+  formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from './upstream-400'
 
@@ -125,7 +125,10 @@ export function RiskFeed({
                     )}
                     title={
                       u400Action
-                        ? UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action
+                        ? formatUpstream400ActionLabel(
+                          u400Action,
+                          row.error_details as Record<string, unknown> | null
+                        )
                         : undefined
                     }
                   >

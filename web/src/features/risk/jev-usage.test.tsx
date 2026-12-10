@@ -314,6 +314,63 @@ describe('session block copy settings', () => {
       client.clear()
     }
   })
+
+  it('dynamically substitutes configured session_block_minutes and displays reasoning_extraction scenario', () => {
+    refusalGuardsState.isLoading = false
+    refusalGuardsState.isError = false
+    refusalGuardsState.error = null
+    refusalGuardsState.data = {
+      risk_audit: {
+        session_block_minutes: 1,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'bilingual',
+      },
+      session_block_copy_scenarios: [
+        {
+          id: 'reasoning_extraction',
+          label: '推理提取违规（Reasoning Extraction）',
+        },
+        { id: 'upstream_400', label: '上游 400 临时封锁' },
+        {
+          id: 'gemini_upstream_unsupported',
+          label: 'Gemini 上游不支持（400/404/413/422/内置工具）',
+        },
+      ],
+      session_block_copy_presets: [
+        {
+          id: 'bilingual',
+          label: '中英双语（国际商用）',
+          description: '中英文对照返回',
+          messages: {
+            reasoning_extraction:
+              '此会话触发推理提取违规，{punishment}。 / Reasoning extraction blocked.',
+            upstream_400: '上游 400{category_suffix}{expires_suffix}',
+            gemini_upstream_unsupported:
+              '上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}。 / Upstream does not support this request{expires_suffix_en}.',
+          },
+        },
+      ],
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <SessionBlockCopySettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('推理提取违规（Reasoning Extraction）')
+      expect(html).toContain('上游 400 临时封锁（1 分钟）')
+      expect(html).toContain(
+        'Gemini 上游不支持（1 分钟 · 400/404/413/422/内置工具）'
+      )
+      expect(html).toContain('当前会话已临时封禁至 1 分钟后')
+      expect(html).toContain('for 1 minute.')
+    } finally {
+      client.clear()
+    }
+  })
 })
 
 describe('JEV prescreen advanced collapsible settings', () => {

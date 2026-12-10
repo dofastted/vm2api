@@ -13,36 +13,49 @@ import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import { Group, Panel, ToggleItem, ToggleList } from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
+import {
+  formatDurationMinutes,
+  formatDurationMinutesEn,
+  resolveSessionBlockMinutes,
+} from './upstream-400'
 
 const DEFAULT_COPY_PRESET: SessionBlockCopyPresetId = 'commercial_warn'
 
-const DEFAULT_GENTLE_EXAMPLES = [
-  {
-    id: 'flagged_session',
-    label: 'Flag Session（会话被 Anthropic 标记）',
-    text: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
-  },
-  {
-    id: 'api_error_refusal',
-    label: 'API Error Refusal（违规拒答 · 封会话与设备）',
-    text: '此会话触发违规拒答（API Error Refusal），已封禁当前会话和设备，请停止重试。',
-  },
-  {
-    id: 'unable_to_respond',
-    label: 'Unable to Respond（上游策略违规 · 封锁会话）',
-    text: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
-  },
-  {
-    id: 'upstream_400',
-    label: '上游 400 临时封锁（10 分钟）',
-    text: '此会话因上游 400 错误（工具调用历史配对损坏）已临时封禁至 10 分钟后，请开启新会话或稍后再试。',
-  },
-  {
-    id: 'gemini_upstream_unsupported',
-    label: 'Gemini 上游不支持（10 分钟 · 400/404/413/422/内置工具）',
-    text: '上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至 10 分钟后，请开启新会话或稍后再试。',
-  },
-] as const
+function buildDefaultGentleExamples(minutes: number) {
+  const durationZh = formatDurationMinutes(minutes)
+  return [
+    {
+      id: 'flagged_session',
+      label: 'Flag Session（会话被 Anthropic 标记）',
+      text: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+    },
+    {
+      id: 'api_error_refusal',
+      label: 'API Error Refusal（违规拒答 · 封会话与设备）',
+      text: '此会话触发违规拒答（API Error Refusal），已封禁当前会话和设备，请停止重试。',
+    },
+    {
+      id: 'reasoning_extraction',
+      label: 'Reasoning Extraction（思维链提取违规 · 封会话与设备）',
+      text: '此会话触发上游推理提取违规拒答（Reasoning Extraction），已封禁当前会话和设备，请停止重试。',
+    },
+    {
+      id: 'unable_to_respond',
+      label: 'Unable to Respond（上游策略违规 · 封锁会话）',
+      text: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+    },
+    {
+      id: 'upstream_400',
+      label: `上游 400 临时封锁（${durationZh}）`,
+      text: `此会话因上游 400 错误（工具调用历史配对损坏）已临时封禁至 ${durationZh}后，请开启新会话或稍后再试。`,
+    },
+    {
+      id: 'gemini_upstream_unsupported',
+      label: `Gemini 上游不支持（${durationZh} · 400/404/413/422/内置工具）`,
+      text: `上游不支持（上游拒绝内置工具调用），当前会话已临时封禁至 ${durationZh}后，请开启新会话或稍后再试。`,
+    },
+  ] as const
+}
 
 type CopyDraft = {
   enabled: boolean
@@ -56,15 +69,35 @@ function draftOf(data: RefusalGuardConfig): CopyDraft {
   }
 }
 
-function formatCopyPreview(template: string, scenarioId?: string) {
+function formatCopyPreview(
+  template: string,
+  scenarioId: string | undefined,
+  minutes: number
+) {
+  const durationZh = formatDurationMinutes(minutes)
+  const durationEn = formatDurationMinutesEn(minutes)
   const categorySample =
     scenarioId === 'gemini_upstream_unsupported'
       ? '（上游拒绝内置工具调用）'
       : '（工具调用历史配对损坏）'
   return template
     .replace(/\{category_suffix\}/g, categorySample)
-    .replace(/\{expires_suffix\}/g, '（至 10 分钟后）')
-    .replace(/\{expires_suffix_en\}/g, ' for 10 minutes')
+    .replace(/\{expires_suffix\}/g, `（至 ${durationZh}后）`)
+    .replace(/\{expires_suffix_en\}/g, ` for ${durationEn}`)
+}
+
+function formatScenarioLabel(
+  scenario: { id: string; label: string },
+  minutes: number
+) {
+  const durationZh = formatDurationMinutes(minutes)
+  if (scenario.id === 'upstream_400') {
+    return `上游 400 临时封锁（${durationZh}）`
+  }
+  if (scenario.id === 'gemini_upstream_unsupported') {
+    return `Gemini 上游不支持（${durationZh} · 400/404/413/422/内置工具）`
+  }
+  return scenario.label
 }
 
 function CopyTextButton({ text, label }: { text: string; label: string }) {
@@ -154,6 +187,10 @@ export function SessionBlockCopySettings({
 
   const presets = q.data?.session_block_copy_presets ?? []
   const scenarios = q.data?.session_block_copy_scenarios ?? []
+  const sessionBlockMinutes = resolveSessionBlockMinutes(
+    q.data?.risk_audit?.session_block_minutes
+  )
+  const gentleExamples = buildDefaultGentleExamples(sessionBlockMinutes)
   const selectedPreset =
     presets.find((preset) => preset.id === draft?.preset) ?? presets[0]
 
@@ -198,7 +235,7 @@ export function SessionBlockCopySettings({
             hint='即使未开启商用 400 警告文案，上游触发以下错误后用户继续沿用该会话时，网关也会按细分原因返回温和提示。'
           >
             <ul className='divide-y divide-[var(--hairline)] rounded-lg border bg-card'>
-              {DEFAULT_GENTLE_EXAMPLES.map((item) => (
+              {gentleExamples.map((item) => (
                 <li
                   key={item.id}
                   className='flex items-start justify-between gap-3 px-3.5 py-2.5'
@@ -292,9 +329,14 @@ export function SessionBlockCopySettings({
                           >
                         ).map((id) => ({ id, label: id }))
                     ).map((scenario) => {
+                      const scenarioLabel = formatScenarioLabel(
+                        scenario,
+                        sessionBlockMinutes
+                      )
                       const previewText = formatCopyPreview(
                         selectedPreset.messages[scenario.id] ?? '',
-                        scenario.id
+                        scenario.id,
+                        sessionBlockMinutes
                       )
                       return (
                         <li
@@ -303,7 +345,7 @@ export function SessionBlockCopySettings({
                         >
                           <div className='min-w-0 space-y-1'>
                             <p className='text-[11px] font-medium text-muted-foreground'>
-                              {scenario.label}
+                              {scenarioLabel}
                             </p>
                             <p className='text-xs leading-5 whitespace-pre-line text-foreground'>
                               {previewText}
@@ -311,7 +353,7 @@ export function SessionBlockCopySettings({
                           </div>
                           <CopyTextButton
                             text={previewText}
-                            label={scenario.label}
+                            label={scenarioLabel}
                           />
                         </li>
                       )

@@ -35,8 +35,13 @@ import {
   poolOptions,
   type PolicyOption,
 } from './policy-options'
+import {
+  formatDurationMinutes,
+  resolveSessionBlockMinutes,
+} from './upstream-400'
 
 const BAN_DURATIONS = [
+  [1, '1 分钟'],
   [5, '5 分钟'],
   [10, '10 分钟'],
   [30, '30 分钟'],
@@ -100,6 +105,14 @@ export function RiskPolicyForm({
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
 
   const lastTimedBan = draft.ban_steps[draft.ban_steps.length - 2] ?? 0
+  const sessionBlockMinutes = resolveSessionBlockMinutes(
+    draft.session_block_minutes
+  )
+  const validSessionBlockMinutes =
+    draft.session_block_minutes === undefined ||
+    (Number.isInteger(draft.session_block_minutes) &&
+      draft.session_block_minutes >= 1 &&
+      draft.session_block_minutes <= 525600)
   const validSteps = draft.ban_steps.every(
     (minutes, index, steps) =>
       index === steps.length - 1 ||
@@ -112,7 +125,12 @@ export function RiskPolicyForm({
       phrase.trim().length >= 6 &&
       !/^(api error|session|400错误)$/i.test(phrase.trim())
   )
-  const valid = validSteps && validMargins && validTools && validPhrases
+  const valid =
+    validSteps &&
+    validSessionBlockMinutes &&
+    validMargins &&
+    validTools &&
+    validPhrases
 
   return (
     <Group
@@ -212,8 +230,30 @@ export function RiskPolicyForm({
           ) : (
             <>
               <Group
+                title='会话临时封锁时长'
+                hint='统一控制上游 400 错误、Google 429 止损、思考泄露硬正则与仅蒸馏命中的临时会话封锁时长与展示文案。'
+              >
+                <div className='grid items-start gap-3 sm:grid-cols-2 xl:grid-cols-3'>
+                  <PresetNumber
+                    label='临时封锁时长（分钟）'
+                    value={sessionBlockMinutes}
+                    options={BAN_DURATIONS}
+                    min={1}
+                    max={525600}
+                    step={1}
+                    onChange={(next) => change('session_block_minutes', next)}
+                  />
+                </div>
+                {!validSessionBlockMinutes && (
+                  <p className='text-xs text-destructive' role='alert'>
+                    会话临时封锁时长须为 1–525600 的整数分钟。
+                  </p>
+                )}
+              </Group>
+
+              <Group
                 title='分级封禁'
-                hint='按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 10 分钟；非永久拦截返回 429 伪装负载，永久封禁返回 400。'
+                hint={`按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 ${formatDurationMinutes(sessionBlockMinutes)}；非永久拦截返回 429 伪装负载，永久封禁返回 400。`}
                 action={
                   <Button
                     type='button'
