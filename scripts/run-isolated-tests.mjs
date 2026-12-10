@@ -24,12 +24,17 @@
  * --concurrency=1: each of its files boots a whole gateway, and dozens booting
  * at once overrun the harness's 8s readiness wait.
  *
- * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<runner pid>/<n>, removed
- * when the file ends, and the whole vt-<runner pid> goes when the run ends. A runner
- * killed outright leaves its directory behind; the next run removes every vt-<pid>
- * whose runner is gone. Tests create well over a thousand temporary directories and
- * most never remove them: before this, runs on a shared host left thousands of
- * them in /dev/shm.
+ * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<pid>-<random>/<n>, removed
+ * when the file ends, and the whole run directory goes when the run ends. The runner
+ * holds an flock on <run directory>/.lock for its whole life (through a `flock … cat`
+ * helper that exits when the runner's pipe closes, however the runner died). A runner
+ * killed outright leaves its directory behind; the next run kills the processes still
+ * tagged with it and removes every run directory whose lock is free. Liveness is the
+ * lock, never a pid: a runner in a container is pid 1 there, and the host and the
+ * container cannot see each other's pids. A directory without a lock file (no flock
+ * binary, or one being set up right now) is left alone. Tests create well over a
+ * thousand temporary directories and most never remove them: before this, runs on a
+ * shared host left thousands of them in /dev/shm.
  *
  * Leftovers. A file fails when, after its test process exits,
  *   - a process it started is still running (found by the VM2API_TEST_FILE tag in
@@ -37,10 +42,11 @@
  *   - it created something directly in /tmp, /dev/shm or the outer TMPDIR instead of
  *     under its own TMPDIR (an entry created while the file ran whose name stem
  *     appears in the file's source).
- * Leftover processes are killed and stray entries removed. A container whose mounts point into the run's
- * temporary directory is reported at the end. With other jobs writing to the same
- * /dev/shm the second check can blame the wrong file for a name it shares; CI owns
- * its machine and is exact.
+ * Leftover processes are killed. Stray entries are only reported, and removed only
+ * when CI is set: on a shared host another job may be running the same test by hand
+ * and using an entry of the same name, so the check can blame the wrong file for it,
+ * and must not delete it. CI owns its machine and is exact. A container whose mounts
+ * point into the run's temporary directory is reported at the end.
  *
  * Every file ends with one line: its wall time, CPU time (user+sys of the file and
  * everything it waited for), the peak resident memory of its process group, and its
@@ -51,6 +57,7 @@
  * interleaving reporters.
  */
 import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -171,8 +178,9 @@ function groupRssMb(pgids) {
 
 // Live processes carrying VM2API_TEST_FILE=<tag> in their environment, zombies excluded.
 // Only our own processes' environments are readable, and only ours can carry the tag.
-function taggedProcesses(tag) {
-  const needle = `\0VM2API_TEST_FILE=${tag}\0`
+// With prefix set, every tag under that run directory.
+function taggedProcesses(tag, { prefix = false } = {}) {
+  const needle = `\0VM2API_TEST_FILE=${tag}${prefix ? '' : '\0'}`
   const found = []
   for (const pid of procPids() ?? []) {
     if (Number(pid) === process.pid) continue
@@ -190,38 +198,67 @@ function taggedProcesses(tag) {
 // ── temporary directories ────────────────────────────────────────────────────────────
 // Short on purpose: tests put Unix sockets below it, and those paths are capped at 107 bytes.
 const outerTmp = os.tmpdir()
-const runRoot = path.join(outerTmp, `vt-${process.pid}`)
+const RUN_DIR = /^vt-\d+-[0-9a-f]{6}$/
+const runRoot = path.join(outerTmp, `vt-${process.pid}-${randomBytes(3).toString('hex')}`)
 
-function runnerAlive(pid) {
+// True only when the run directory's lock file exists and nobody holds it. No lock file,
+// no flock binary, or any other doubt: treat the runner as alive and leave it be.
+function runnerGone(runDir) {
+  const lock = path.join(runDir, '.lock')
+  if (!existsSync(lock)) return false
   try {
-    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('run-isolated-tests')
+    execFileSync('flock', ['-n', lock, 'true'], { stdio: 'ignore', timeout: 5000 })
+    return true
   } catch {
-    if (!existsSync('/proc/self')) {
-      try {
-        process.kill(pid, 0)
-        return true
-      } catch {}
-    }
     return false
   }
 }
 
-// Directories of runners that were killed outright: nothing else removes them.
+// Hold <runRoot>/.lock until this process dies, however it dies: the helper's stdin is our
+// pipe, so `cat` sees end of file and exits when we do, and the lock goes with it.
+async function holdRunLock() {
+  return new Promise((resolve) => {
+    let holder
+    try {
+      holder = spawn('flock', ['-o', path.join(runRoot, '.lock'), 'sh', '-c', 'echo held; exec cat >/dev/null'], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+    } catch {
+      resolve(false)
+      return
+    }
+    holder.on('error', () => resolve(false))
+    holder.stdout.once('data', () => {
+      holder.unref()
+      holder.stdin.unref?.()
+      holder.stdout.unref?.()
+      resolve(true)
+    })
+  })
+}
+
+// Directories of runners that were killed outright, and the test processes they left
+// running: nothing else removes them.
 function sweepStaleRunRoots() {
   let names = []
   try {
     names = readdirSync(outerTmp)
   } catch {}
   for (const name of names) {
-    const match = /^vt-(\d+)$/.exec(name)
-    if (!match || Number(match[1]) === process.pid || runnerAlive(Number(match[1]))) continue
+    if (!RUN_DIR.test(name)) continue
     const full = path.join(outerTmp, name)
     try {
       if (uid !== undefined && lstatSync(full).uid !== uid) continue
-      rmSync(full, { recursive: true, force: true, maxRetries: 3 })
-    } catch (error) {
-      console.error(`could not remove stale ${full}: ${error.message}`)
+    } catch {
+      continue
     }
+    if (!runnerGone(full)) continue
+    for (const { pid } of taggedProcesses(`${full}/`, { prefix: true })) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {}
+    }
+    removeTree(full)
   }
 }
 
@@ -261,7 +298,7 @@ function newOuterEntries(from, to) {
   for (const d of watchedDirs) {
     const seen = before.get(d)
     for (const name of listNames(d)) {
-      if (seen.has(name) || /^vt-\d+$/.test(name)) continue
+      if (seen.has(name) || RUN_DIR.test(name)) continue
       const full = path.join(d, name)
       try {
         const st = lstatSync(full)
@@ -311,6 +348,9 @@ function strayContainers() {
 
 sweepStaleRunRoots()
 mkdirSync(runRoot, { recursive: true, mode: 0o700 })
+if (!(await holdRunLock())) {
+  console.error(`could not hold ${runRoot}/.lock (no flock?): a run killed outright will leave its directory behind`)
+}
 
 // ── running files ────────────────────────────────────────────────────────────────────
 const inFlight = new Map()
@@ -370,7 +410,7 @@ function runFile(file) {
     const buffered = concurrency > 1
     const tmp = path.join(runRoot, String(fileIndex++))
     mkdirSync(tmp, { mode: 0o700 })
-    const tag = `${process.pid}/${path.basename(tmp)}`
+    const tag = tmp
     const child = spawn('/bin/sh', ['-c', '"$0" "$@"; s=$?; times >&3; exit $s', process.execPath, '--test', file], {
       stdio: [buffered ? 'ignore' : 'inherit', buffered ? 'pipe' : 'inherit', buffered ? 'pipe' : 'inherit', 'pipe'],
       env: { ...process.env, TMPDIR: tmp, VM2API_TEST_FILE: tag },
@@ -411,7 +451,7 @@ function runFile(file) {
         } catch {}
       }
       const stray = strayEntriesOf(file, run.started, ended)
-      for (const entry of stray) removeTree(entry)
+      if (process.env.CI) for (const entry of stray) removeTree(entry)
       // Give the pipes a moment to drain now that nothing can hold them.
       await Promise.race([
         Promise.all(
@@ -425,7 +465,9 @@ function runFile(file) {
       if (buffered) process.stdout.write(Buffer.concat(chunks))
       if (run.reason) console.error(`\n✖ ${file} killed: ${run.reason}`)
       for (const { pid, cmd } of left) console.error(`✖ ${file} left process ${pid} running: ${cmd}`)
-      for (const entry of stray) console.error(`✖ ${file} left ${entry} outside its TMPDIR`)
+      for (const entry of stray) {
+        console.error(`✖ ${file} left ${entry} outside its TMPDIR${process.env.CI ? ' (removed)' : ''}`)
+      }
       const cpuS = parseTimes(times)
       const peak = run.peakMb ? `${Math.round(run.peakMb)}MB` : '-'
       const cpu = cpuS === null ? '-' : `${cpuS.toFixed(1)}s`
