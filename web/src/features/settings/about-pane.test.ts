@@ -147,4 +147,73 @@ describe('release check display', () => {
       /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*从面板发起/
     )
   })
+
+  it('shows common failure causes and log command when an in-panel upgrade failed', () => {
+    const html = renderStatus({
+      update_available: true,
+      latest: '2.0.149',
+      latest_tag: 'v2.0.149',
+      upgrade: {
+        state: 'failed',
+        target: 'v2.0.149',
+        exit_code: 1,
+        log_command: 'docker logs vm2api-upgrade-vm2api',
+      },
+    })
+    expect(html).toContain('更新失败（v2.0.149）')
+    expect(html).toContain('GHCR')
+    expect(html).toContain('docker-compose.yml')
+    expect(html).toContain('docker logs vm2api-upgrade-vm2api')
+  })
+
+  it('treats transient version polling errors during an active upgrade as restarting instead of check failure', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(versionQueryOptions().queryKey, {
+      current: '2.0.148',
+      current_tag: 'v2.0.148',
+      latest: '2.0.149',
+      latest_tag: 'v2.0.149',
+      update_available: true,
+      check_status: 'ok',
+      html_url: '',
+      published_at: null,
+      name: null,
+      notes: '',
+      needs_wrap_cli_sync: false,
+      upgrade_command: '',
+      check_command: '',
+      repo: 'dofastted/vm2api',
+      source_error: null,
+      changelog: [],
+      upgrade: {
+        state: 'running',
+        target: 'v2.0.149',
+        exit_code: null,
+        log_command: 'docker logs vm2api-upgrade-vm2api',
+      },
+    })
+    client.setQueryData(changelogQueryOptions().queryKey, {
+      current: '2.0.148',
+      current_tag: 'v2.0.148',
+      entries: [],
+    })
+    await client.prefetchQuery({
+      queryKey: versionQueryOptions().queryKey,
+      queryFn: () => Promise.reject(new Error('HTTP 502')),
+      retry: false,
+    })
+    try {
+      const html = renderToStaticMarkup(
+        createElement(QueryClientProvider, { client }, createElement(AboutPane))
+      )
+      expect(html).toContain('正在更新到 v2.0.149')
+      expect(html).toContain('控制面正在重启')
+      expect(html).toContain('502')
+      expect(html).not.toContain('检查失败')
+    } finally {
+      client.clear()
+    }
+  })
 })
