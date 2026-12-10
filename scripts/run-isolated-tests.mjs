@@ -19,7 +19,7 @@
  *   VM2API_TEST_MEM_RESERVE_MB      default min(4096, 10% of RAM)
  *   VM2API_TEST_TIMINGS_FILE        default node_modules/.cache/vm2api/test-timings.json; 0 disables
  *
- * Auto concurrency is min(cores, half of the memory available right now divided
+ * Auto concurrency is min(half the cores, half of the memory available right now divided
  * by the per-worker budget). Half, because other jobs share the host and its
  * memory: a full run once took a 62G box down. The budget is a typical file's
  * footprint, not the kill limit above -- most files stay under 200MB -- so on
@@ -105,6 +105,31 @@ if (!files.length) {
   process.exit(2)
 }
 
+// A full run takes one of the machine-wide check slots shared with other checkouts and
+// repositories (scripts/check-slot.sh), and queues for it when they are all in use. A few
+// named files go straight through. CI owns its machine and never queues.
+const SLOT_MIN_FILES = 50
+if (
+  files.length >= SLOT_MIN_FILES &&
+  !process.env.CI &&
+  !process.env.VM2API_CHECK_SLOT_HELD &&
+  process.platform === 'linux'
+) {
+  const { spawnSync } = await import('node:child_process')
+  const gated = spawnSync(
+    'bash',
+    [
+      path.join(import.meta.dirname, 'check-slot.sh'),
+      `vm2api ${path.basename(dir)}`,
+      process.execPath,
+      ...process.execArgv,
+      ...process.argv.slice(1),
+    ],
+    { stdio: 'inherit', env: { ...process.env, VM2API_CHECK_SLOT_HELD: '1' } },
+  )
+  process.exit(gated.status ?? 1)
+}
+
 const repoRoot = path.resolve(import.meta.dirname, '..')
 // Saved durations are keyed by path from the repository root, however the directory was spelled.
 const timingKey = (file) => path.relative(repoRoot, path.resolve(file))
@@ -160,7 +185,10 @@ function resolveConcurrency(raw) {
   if (raw !== undefined && raw !== '' && raw !== 'auto') return Math.max(1, positiveInt(raw, 1))
   if (!raw && process.env.CI) return 1
   const byMemory = Math.floor(memAvailableMb() / 2 / budgetMb)
-  return Math.max(1, Math.min(os.availableParallelism(), byMemory))
+  // Half the cores: past that the full suite barely gets faster (on 64 cores, 4 workers 302s,
+  // 8 212s, 16 208s, 32 157s, bounded by the slowest file), and two runs holding the two
+  // machine-wide check slots then fit in the machine together.
+  return Math.max(1, Math.min(Math.floor(os.availableParallelism() / 2), byMemory))
 }
 
 function resolveTimingsFile(raw) {
