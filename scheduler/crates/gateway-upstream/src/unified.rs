@@ -3462,27 +3462,24 @@ fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
 
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
     for t in draft.tools() {
-        if let Some(ttl) = t.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match t.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for d in draft.directives() {
-        if let Some(ttl) = d.cache_ttl() {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match d.cache_ttl() {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     for it in draft.items() {
-        if let Some(ttl) = it.cache_ttl {
-            return match ttl {
-                gateway_ir::CacheTtl::FiveMin => ProtoCacheTtl::FiveMin,
-                gateway_ir::CacheTtl::OneHour => ProtoCacheTtl::OneHour,
-            };
+        match it.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
         }
     }
     if let Some(ttl) = draft

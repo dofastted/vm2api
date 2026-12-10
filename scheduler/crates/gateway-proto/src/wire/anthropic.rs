@@ -1719,13 +1719,6 @@ pub(crate) fn parse_cache_control_mark(val: Option<&Value>) -> Option<CacheContr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(CompactString::from);
-    if ttl.is_none() && scope.is_none() {
-        // Explicit `{"type": "ephemeral"}` without TTL defaults to 5m/ephemeral marker
-        return Some(CacheControlMark {
-            ttl: Some(CacheTtl::FiveMin),
-            scope: None,
-        });
-    }
     Some(CacheControlMark { ttl, scope })
 }
 
@@ -2262,7 +2255,7 @@ fn parse_anthropic_messages(
                                 role: FlatRole::User,
                                 block: FlatBlock::InlineToolOp(op),
                                 block_boundary: true,
-                                cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+                                cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
                                 cache_scope: cc.and_then(|c| c.scope),
                                 is_system_context: true,
                                 readonly_protected: true,
@@ -2417,7 +2410,7 @@ pub(crate) fn push_anthropic_text_segments(
                     signature,
                 },
                 block_boundary: true,
-                cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+                cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
                 cache_scope: cc.and_then(|c| c.scope),
                 is_system_context: false,
                 readonly_protected: false,
@@ -2463,7 +2456,7 @@ pub(crate) fn push_anthropic_text_segments(
                 signature,
             },
             block_boundary: true,
-            cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+            cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
             cache_scope: cc.and_then(|c| c.scope),
             is_system_context: true,
             readonly_protected: false,
@@ -2556,7 +2549,7 @@ pub(crate) fn push_anthropic_text_segments(
                 signature,
             },
             block_boundary: !split_any,
-            cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+            cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
             cache_scope: cc.and_then(|c| c.scope),
             is_system_context: false,
             readonly_protected: false,
@@ -2743,7 +2736,7 @@ fn parse_anthropic_content_block(
 ) -> Result<(), WireError> {
     let btype = bobj.get("type").and_then(Value::as_str).unwrap_or("");
     let cc = parse_cache_control_mark(bobj.get("cache_control"));
-    let cache_ttl = cc.as_ref().and_then(|c| c.ttl);
+    let cache_ttl = cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted));
     let cache_scope = cc.clone().and_then(|c| c.scope);
 
     if let Some(op) = parse_inline_tool_op(btype, bobj) {
@@ -3033,7 +3026,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             .map(str::trim)
             .unwrap_or("");
         let cc = parse_cache_control_mark(tobj.get("cache_control"));
-        let cache_ttl = cc.as_ref().and_then(|c| c.ttl);
+        let cache_ttl = cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted));
         let cache_scope = cc.and_then(|c| c.scope);
 
         // OpenAI `{ "type": "function", "function": { ... } }` fallback tolerance

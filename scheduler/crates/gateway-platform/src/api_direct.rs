@@ -378,10 +378,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
 }
 
 fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
-    json!({
-        "type": "ephemeral",
-        "ttl": ttl.as_str(),
-    })
+    match ttl {
+        CacheTtl::Omitted => json!({ "type": "ephemeral" }),
+        CacheTtl::FiveMin | CacheTtl::OneHour => json!({
+            "type": "ephemeral",
+            "ttl": ttl.as_str(),
+        }),
+    }
 }
 
 fn extract_anthropic_direct_top_level_cache_control(
