@@ -9831,4 +9831,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn agy1527_non_agy_caller_cli_overrides_tag_is_deconflicted_to_caller_cli_overrides() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            "Custom rules:\n<cli_overrides>\nkeep user override text safely\n</cli_overrides>",
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "Check custom overrides."));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::default()
+            .sanitize(&mut draft, &make_gemini_ctx())
+            .unwrap();
+
+        let FlatBlock::Text { text: attached, .. } = &draft.items()[0].block else {
+            panic!("expected attached_system_prompt");
+        };
+        assert!(
+            !attached.contains("<cli_overrides>"),
+            "non-agy caller <cli_overrides> must be deconflicted: {attached}"
+        );
+        assert!(
+            !attached.contains("</cli_overrides>"),
+            "non-agy caller </cli_overrides> must be deconflicted: {attached}"
+        );
+        assert!(
+            attached.contains("<caller_cli_overrides>"),
+            "expected <caller_cli_overrides> rewrite: {attached}"
+        );
+        assert!(attached.contains("keep user override text safely"));
+    }
 }

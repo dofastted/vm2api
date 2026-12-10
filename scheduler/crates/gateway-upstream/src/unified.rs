@@ -77,7 +77,7 @@ use gateway_platform::codex_oauth::{
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
     GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
-    is_valid_gemini_conversation_id,
+    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
 };
 use gateway_platform::google_interactions::{
     GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
@@ -9587,7 +9587,9 @@ impl FailoverRunner {
                 ))
             }
             TargetChannel::GeminiCrag => {
+                let default_google_search = resolve_gemini_default_google_search(routing_raw);
                 let outbound = GeminiNativeBuilder::default()
+                    .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(

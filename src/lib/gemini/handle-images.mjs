@@ -9,9 +9,161 @@
 import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { canonicalSlotId } from '../vm/slot-code.mjs'
-import { resolveGeminiModelAlias } from './model-catalog.mjs'
+import { isAntigravityRoutedModel, resolveGeminiModelAlias } from './model-catalog.mjs'
 import { normalizeGeminiRouting } from './routing-config.mjs'
 export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-3.1-flash-image'
+
+export const AGY_IMAGE_ASPECT_RATIOS = Object.freeze(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9'])
+const AGY_IMAGE_ASPECT_RATIO_PAIRS = Object.freeze([
+  ['1:1', 1],
+  ['2:3', 2 / 3],
+  ['3:2', 3 / 2],
+  ['3:4', 3 / 4],
+  ['4:3', 4 / 3],
+  ['9:16', 9 / 16],
+  ['16:9', 16 / 9],
+])
+export const MAX_GEMINI_IMAGE_REFERENCES = 3
+export const MAX_GEMINI_IMAGE_N = 4
+
+export function isGeminiRoutedImageModel(model, { aliasMap = null } = {}) {
+  if (typeof model !== 'string') return false
+  const stripped = model.trim().split('/').filter(Boolean).pop() || ''
+  if (!stripped) return false
+  const lower = stripped.toLowerCase()
+  if (lower.startsWith('imagen-') || lower.startsWith('nano-banana-')) return true
+  return isAntigravityRoutedModel(stripped, { aliasMap })
+}
+
+export function isGeminiDedicatedImageModel(model) {
+  if (typeof model !== 'string') return false
+  const bare = (model.trim().split('/').filter(Boolean).pop() || '').toLowerCase()
+  return (
+    bare === 'gemini-3.1-flash-image' ||
+    bare === 'gemini-3.1-flash-lite-image' ||
+    bare === 'gemini-2.5-flash-image' ||
+    bare === 'gemini-3-pro-image' ||
+    bare === 'nano-banana-2' ||
+    bare.startsWith('nano-banana-') ||
+    bare.startsWith('imagen-')
+  )
+}
+
+export function canonicalizeGeminiImageModel(rawModel, { aliasMap = null } = {}) {
+  const trimmed = String(rawModel || '').trim()
+  if (!trimmed) return DEFAULT_GEMINI_IMAGE_MODEL
+  const bare = trimmed.split('/').filter(Boolean).pop() || trimmed
+  if (bare.toLowerCase() === 'nano-banana-2') return DEFAULT_GEMINI_IMAGE_MODEL
+  return resolveGeminiModelAlias(bare, { aliasMap }) || DEFAULT_GEMINI_IMAGE_MODEL
+}
+
+export function mapImageSizeOrRatioToAgyAspectRatio(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return null
+  const match = /^([0-9]+(?:\.[0-9]+)?)\s*[:xX×]\s*([0-9]+(?:\.[0-9]+)?)$/.exec(trimmed)
+  if (!match) return null
+  const w = Number(match[1])
+  const h = Number(match[2])
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null
+  const target = Math.log(w / h)
+  let best = AGY_IMAGE_ASPECT_RATIO_PAIRS[0][0]
+  let bestDist = Infinity
+  for (const [label, ratio] of AGY_IMAGE_ASPECT_RATIO_PAIRS) {
+    const dist = Math.abs(Math.log(ratio) - target)
+    if (dist < bestDist) {
+      best = label
+      bestDist = dist
+    }
+  }
+  return best
+}
+
+function normalizeImageRefEntry(entry) {
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim()
+    return trimmed ? { image_url: trimmed } : null
+  }
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const rawUrl =
+      typeof entry.image_url === 'string'
+        ? entry.image_url.trim()
+        : typeof entry.url === 'string'
+          ? entry.url.trim()
+          : ''
+    if (rawUrl) {
+      const { url: _dropUrl, ...rest } = entry
+      return { ...rest, image_url: rawUrl }
+    }
+    if (
+      entry.source &&
+      typeof entry.source === 'object' &&
+      typeof entry.source.data === 'string' &&
+      entry.source.data.trim()
+    ) {
+      return { ...entry }
+    }
+  }
+  return null
+}
+
+export function normalizeGeminiImageOutboundBody(body, effectiveModel, { aliasMap = null } = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, message: 'Images request body must be a JSON object.' }
+  }
+  const out = { ...body }
+  out.model = canonicalizeGeminiImageModel(effectiveModel || out.model, { aliasMap })
+
+  const explicitRatio =
+    typeof out.aspect_ratio === 'string' && out.aspect_ratio.trim()
+      ? out.aspect_ratio
+      : typeof out.aspectRatio === 'string' && out.aspectRatio.trim()
+        ? out.aspectRatio
+        : null
+  delete out.aspectRatio
+  if (explicitRatio) {
+    const mapped = mapImageSizeOrRatioToAgyAspectRatio(explicitRatio)
+    if (mapped) out.aspect_ratio = mapped
+  } else if (typeof out.size === 'string' && out.size.trim()) {
+    const mapped = mapImageSizeOrRatioToAgyAspectRatio(out.size)
+    if (mapped) out.aspect_ratio = mapped
+  }
+
+  if (out.n !== undefined && out.n !== null) {
+    if (typeof out.n !== 'number' || !Number.isInteger(out.n) || out.n < 1) {
+      return { ok: false, message: "Image parameter 'n' must be an integer >= 1" }
+    }
+    out.n = Math.min(out.n, MAX_GEMINI_IMAGE_N)
+  }
+
+  if ('images' in out || 'image' in out || 'reference_images' in out) {
+    const refs = []
+    for (const key of ['images', 'image', 'reference_images']) {
+      if (!(key in out)) continue
+      const val = out[key]
+      delete out[key]
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          const norm = normalizeImageRefEntry(item)
+          if (norm) refs.push(norm)
+        }
+      } else {
+        const norm = normalizeImageRefEntry(val)
+        if (norm) refs.push(norm)
+      }
+    }
+    const maskCount = out.mask !== undefined && normalizeImageRefEntry(out.mask) ? 1 : 0
+    if (refs.length + maskCount > MAX_GEMINI_IMAGE_REFERENCES) {
+      return {
+        ok: false,
+        message: `Gemini image generation supports at most ${MAX_GEMINI_IMAGE_REFERENCES} reference images`,
+      }
+    }
+    if (refs.length > 0) out.images = refs
+  }
+
+  return { ok: true, body: out }
+}
 
 function errorTypeForStatus(status) {
   if (status === 401) return 'authentication_error'
@@ -72,7 +224,12 @@ export async function handleGeminiImages({
   const rawModel = typeof body.model === 'string' ? body.model.trim() : ''
   const effectiveModel = rawModel || DEFAULT_GEMINI_IMAGE_MODEL
   const aliasMap = getGeminiPolicyAliasMap()
-  const resolvedModel = resolveGeminiModelAlias(effectiveModel, { aliasMap })
+  const resolvedModel = canonicalizeGeminiImageModel(effectiveModel, { aliasMap })
+  const normalized = normalizeGeminiImageOutboundBody(body, effectiveModel, { aliasMap })
+  if (!normalized.ok) {
+    return reject(400, 'invalid_image_request', normalized.message)
+  }
+  const normalizedBody = normalized.body
   logBag.requested_model = effectiveModel
   logBag.model = effectiveModel
   logBag.image_model = resolvedModel
@@ -115,7 +272,7 @@ export async function handleGeminiImages({
   try {
     const result = await geminiScheduler.images({
       kind: kind === 'edits' ? 'edits' : 'generations',
-      body,
+      body: normalizedBody,
       model: effectiveModel,
       requestId: res?._kinRequestId || undefined,
       ownerScope,
