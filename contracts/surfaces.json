@@ -73,6 +73,7 @@
   "repo_tooling_and_ci": [
    "scripts/bench-20k/",
    "scripts/check-gofmt.mjs",
+   "scripts/check-slot.sh",
    "scripts/ci/",
    "scripts/fetch-artifact-grant.mjs",
    "scripts/fetch-payload.mjs",
@@ -80,6 +81,7 @@
    "scripts/run-isolated-tests.mjs",
    "scripts/sync-agy-acp-spec.mjs",
    "scripts/sync-claude-code-spec.mjs",
+   "scripts/test-budgets.mjs",
    "scripts/verify-billing-deploy.py",
    "scripts/verify-craggemini-sessions.mjs",
    "scripts/verify-init-telemetry-sync.mjs",
@@ -167,6 +169,7 @@
    "state": "node",
    "route_groups": [],
    "tables": [
+    "scheduler_credential_health_states",
     "scheduler_node_penalties",
     "scheduler_outbox",
     "scheduler_pool_members",
@@ -188,6 +191,7 @@
    "rust_crates": [
     "scheduler-proto",
     "scheduler-core",
+    "credential-health",
     "scheduler-daemon",
     "gateway-store",
     "gateway-bin"

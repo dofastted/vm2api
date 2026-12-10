@@ -178,6 +178,12 @@
     "node"
    ]
   },
+  "scheduler_credential_health_states": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
   "scheduler_node_penalties": {
    "writers": [
     "node",

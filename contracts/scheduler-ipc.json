@@ -180,6 +180,50 @@
    ]
   },
   {
+   "name": "health_observe",
+   "method": "POST",
+   "path": "/internal/v1/health/observe",
+   "request": "HealthObserveRequest",
+   "response": "HealthObserveResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_credential_replaced",
+   "method": "POST",
+   "path": "/internal/v1/health/credential-replaced",
+   "request": "HealthCredentialReplacedRequest",
+   "response": "HealthCredentialReplacedResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_shadow_report",
+   "method": "GET",
+   "path": "/internal/v1/health/shadow-report",
+   "request": null,
+   "response": "HealthShadowReportResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
+   "name": "health_breaker_reset",
+   "method": "POST",
+   "path": "/internal/v1/health/breaker/reset",
+   "request": "HealthBreakerResetRequest",
+   "response": "HealthBreakerResetResponse",
+   "node_client": true,
+   "served_on": [
+    "scheduler_uds"
+   ]
+  },
+  {
    "name": "cache_invalidate",
    "method": "POST",
    "path": "/internal/v1/cache/invalidate",
