@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import test from 'node:test'
@@ -26,6 +27,7 @@ import {
   validateGeminiRoutingPatch,
 } from '../../src/lib/gemini/routing-config.mjs'
 import {
+  GEMINI_TOKEN_REFRESH_SKEW_SECS,
   checkGeminiAccounts,
   createGeminiPanelHandler,
   createGeminiPublicHandler,
@@ -2393,13 +2395,10 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 
-  // 2. Normal 429 quota_exhausted returns strict 400 refusal_guard 10m copy without polluting global refusal_guards
+  // 2. Normal 429 quota_exhausted passes through 429 by default (gemini_429_block_enabled=false) without polluting global refusal_guards
   mode = 'quota_429'
   const resQuota = await call({ text: 'normal quota prompt' })
-  assert.equal(resQuota.status, 400)
-  assert.equal(resQuota.headers['x-should-retry'], 'false')
-  assert.equal(resQuota.body.error.code, 'refusal_guard')
-  assert.equal(resQuota.body.error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+  assert.equal(resQuota.status, 429)
   assert.equal(remembered.length, 1, 'ordinary 429 quota must NOT remember global refusal_guards')
 
   // 3. license_invalid: non-diagnostic client gets masked 429 + warning; internal log retains license_invalid
@@ -3937,16 +3936,23 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, schedulable: false }), false)
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, unschedulable: { reason: 'account_tos_disabled' } }), false)
 
-  // 3. checkGeminiAccounts: proactive AT pre-refresh + checks oauth_imported (no unconditional skip)
+  // 3. checkGeminiAccounts: proactive AT pre-refresh (60s window) + checks oauth_imported (no unconditional skip)
+  assert.equal(GEMINI_TOKEN_REFRESH_SKEW_SECS, 60)
   const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
   const checkHostOps = []
   const checkSyncs = []
+  const checkLifecycleEvents = []
   const checkPrefs = createGeminiSlotPrefs()
   checkPrefs.patch('gem-manual-off', { schedulable: false })
   const checkReport = await checkGeminiAccounts({
     now: () => nowMs,
     tokenRefreshStaggerMs: 0,
     slotPrefs: checkPrefs,
+    lifecycleTracker: {
+      onCredentialRefresh(ev) {
+        checkLifecycleEvents.push(ev)
+      },
+    },
     syncSchedulerConfig: async (reason) => {
       checkSyncs.push(reason)
     },
@@ -3955,13 +3961,28 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
       getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
     },
     callHost: async (op, payload) => {
-      checkHostOps.push({ op, id: payload?.id })
+      checkHostOps.push({ op, id: payload?.id, skew_seconds: payload?.skew_seconds })
       if (op === 'list') {
         return {
           payload_state: 'installed',
           environments: [
             {
               id: 'gem-preref',
+              proxy_id: 'px-1',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+              credential_state: {
+                present: true,
+                state: 'refresh_window',
+                has_access: true,
+                has_refresh: true,
+                needs_refresh: true,
+                expires_at: nowMs + 45_000,
+              },
+            },
+            {
+              id: 'gem-outside-window',
               proxy_id: 'px-1',
               auth_method: 'oauth',
               auth_state: 'authorized',
@@ -3987,7 +4008,7 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
                 has_access: true,
                 has_refresh: true,
                 needs_refresh: true,
-                expires_at: nowMs + 120_000,
+                expires_at: nowMs + 45_000,
               },
             },
             {
@@ -4016,12 +4037,21 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   })
   assert.equal(checkReport.token_refreshed, 1)
   assert.equal(checkReport.checked, 1)
-  assert.ok(checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-preref'))
+  const preRefreshOp = checkHostOps.find((c) => c.op === 'token-refresh' && c.id === 'gem-preref')
+  assert.equal(preRefreshOp?.skew_seconds, 60)
+  assert.ok(
+    !checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-outside-window'),
+    'token outside 60s window must skip even if state is refresh_window',
+  )
   assert.ok(!checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-manual-off'))
   assert.ok(
     checkHostOps.some((c) => c.op === 'refresh' && c.id === 'gem-imp'),
     'oauth_imported must be checked when due',
   )
+  assert.equal(checkLifecycleEvents.length, 1)
+  assert.equal(checkLifecycleEvents[0].provider, 'gemini')
+  assert.equal(checkLifecycleEvents[0].ok, true)
+  assert.match(checkLifecycleEvents[0].slotId, /gem-preref/)
   assert.deepEqual(checkSyncs, ['gemini_account_check'])
 
   // 4. Panel handler: disable releases seat & syncs; enable restores disabled without unbanning confirmed ban; syncs Rust
@@ -4959,7 +4989,23 @@ test('Gemini public handler never bans sessions on local switchNode quota exhaus
   assert.notEqual(r4.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
   assert.equal(bans.size, 0)
 
-  // 5. Genuine Google upstream 429 (Resource has been exhausted) STILL stops on 1 attempt and writes 10m ban.
+  // 5a. Genuine Google upstream 429 with default policy (refusal_gemini_429_block_enabled unset -> false):
+  //     passes through 429 and records 0 session bans.
+  attempted.length = 0
+  scenario = 'real_google_429'
+  const r5Default = makeRes()
+  await handler(
+    makeReq({ contents: [{ role: 'user', parts: [{ text: 'Genuine upstream 429 prompt default off' }] }] }),
+    r5Default,
+  )
+  assert.deepEqual(attempted, ['env-c1'])
+  assert.equal(r5Default.statusCode, 429)
+  assert.notEqual(r5Default.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 0)
+
+  // 5b. Genuine Google upstream 429 with explicit opt-in (refusal_gemini_429_block_enabled=true):
+  //     stops on 1 attempt and writes 10m ban.
+  settingMap.refusal_gemini_429_block_enabled = true
   attempted.length = 0
   scenario = 'real_google_429'
   const r5 = makeRes()
@@ -5933,4 +5979,554 @@ test('raw pre-commit local socket resets (ECONNRESET / EPIPE) classify as bridge
   })
   assert.equal(soloCalls, 2)
   assert.equal(soloRes.account_id, 'env-sock-solo')
+})
+
+test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-Local-Tool-Drain: 1 on SSE and JSON without leaking onto real turns or retries (#3251)', async () => {
+  const sseStream = (frames, headers = {}) => {
+    const s = Readable.from(frames.map((f) => Buffer.from(f, 'utf8')))
+    s.statusCode = 200
+    s.headers = { 'content-type': 'text/event-stream', ...headers }
+    return s
+  }
+  const drainMakeRes = () => {
+    const res = new EventEmitter()
+    res.headers = {}
+    res.statusCode = 200
+    res.chunks = []
+    res.writableEnded = false
+    res.headersSent = false
+    res.setHeader = (k, v) => {
+      res.headers[k.toLowerCase()] = v
+    }
+    res.removeHeader = (k) => {
+      delete res.headers[k.toLowerCase()]
+    }
+    res.getHeaders = () => ({ ...res.headers })
+    res.writeHead = (status, headers = {}) => {
+      res.statusCode = status
+      res.headersSent = true
+      for (const [k, v] of Object.entries(headers)) res.headers[k.toLowerCase()] = v
+    }
+    res.write = (chunk) => {
+      res.headersSent = true
+      res.chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }
+    res.end = (chunk) => {
+      if (chunk) res.write(chunk)
+      res.headersSent = true
+      res.writableEnded = true
+      res.emit('finish')
+      res.emit('close')
+    }
+    res.bodyText = () => res.chunks.join('')
+    res.jsonBody = () => JSON.parse(res.bodyText())
+    return res
+  }
+  const drainMakeReq = ({ url, body, headers = {} }) => {
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = url
+    req.body = body
+    req.headers = headers
+    req.socket = { remoteAddress: '127.0.0.1' }
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'key-gem-drain', user_id: 9, group_id: 1, group_type: 'gemini' }
+    return req
+  }
+  const drainJson = (res, status, payload) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(payload))
+  }
+
+  const logs = []
+  let reqSeq = 0
+  const store = {
+    start: () => ({ request_id: `req-drain-${++reqSeq}`, t0: Date.now() }),
+    finish: (_ctx, bag) => logs.push(bag),
+  }
+
+  const convId = 'cs_drainhdr0123456789abcdef'
+  let callIndex = 0
+  const envs = [
+    {
+      id: 'env-drain-1',
+      proxy_id: 'px-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-carbon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+    {
+      id: 'env-drain-2',
+      proxy_id: 'px-2',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models_discovered: true,
+      models: ['gemini-4-carbon-high'],
+      capabilities: [...FULL_GEMINI_CAPABILITIES],
+    },
+  ]
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    directClient: {
+      resolveTarget: async () => ({
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }),
+      openDirectStream: async () => {
+        callIndex += 1
+        if (callIndex === 1) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 45, totalTokenCount: 1245 },
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        if (callIndex === 2) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_2', name: 'Grep', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        if (callIndex === 3) {
+          return {
+            ok: true,
+            res: sseStream([
+              `data: ${JSON.stringify({
+                candidates: [
+                  {
+                    index: 0,
+                    content: { role: 'model', parts: [{ functionCall: { id: 'call_d_3', name: 'Glob', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                modelVersion: 'gemini-4-carbon-high',
+                craggeminiMeta: { conversation_id: convId, awaiting_tool_results: true, local_tool_drain: true },
+              })}\n\n`,
+            ]),
+          }
+        }
+        const drainCallFrame = (callId, name) =>
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                index: 0,
+                content: { role: 'model', parts: [{ functionCall: { id: callId, name, args: {} } }] },
+                finishReason: 'STOP',
+              },
+            ],
+            modelVersion: 'gemini-4-carbon-high',
+          })}\n\n`
+        const drainProviderResult = JSON.stringify({
+          conversation_id: convId,
+          awaiting_tool_results: true,
+          local_tool_drain: true,
+        })
+        if (callIndex === 4 || callIndex >= 8) {
+          // Turn 4 attempt 1, and every attempt of the error-path turn: X-Kin-Provider-Result says local_tool_drain=true,
+          // then the bridge disconnects before the first frame (pre-commit failure).
+          const failing = new Readable({
+            read() {
+              this.destroy(
+                Object.assign(new Error('bridge disconnected before first frame'), {
+                  status: 502,
+                  code: 'gemini_inference_failed',
+                  bridgeDisconnected: true,
+                  localError: true,
+                }),
+              )
+            },
+          })
+          failing.statusCode = 200
+          failing.headers = { 'content-type': 'text/event-stream', 'x-kin-provider-result': drainProviderResult }
+          return { ok: true, res: failing }
+        }
+        if (callIndex === 6) {
+          // Drain signalled only by the X-Kin-Provider-Result response header.
+          return {
+            ok: true,
+            res: sseStream([drainCallFrame('call_d_6', 'Read')], { 'x-kin-provider-result': drainProviderResult }),
+          }
+        }
+        if (callIndex === 7) {
+          // Drain signalled only by a kin_provider_result SSE frame.
+          return {
+            ok: true,
+            res: sseStream([
+              `event: kin_provider_result\ndata: ${drainProviderResult}\n\n`,
+              drainCallFrame('call_d_7', 'Grep'),
+            ]),
+          }
+        }
+        return {
+          ok: true,
+          res: sseStream([
+            `data: ${JSON.stringify({
+              candidates: [
+                {
+                  index: 0,
+                  content: { role: 'model', parts: [{ text: 'All files inspected.' }] },
+                  finishReason: 'STOP',
+                },
+              ],
+              modelVersion: 'gemini-4-carbon-high',
+              usageMetadata: { promptTokenCount: 1500, candidatesTokenCount: 30, totalTokenCount: 1530 },
+              craggeminiMeta: { conversation_id: convId, awaiting_tool_results: false, local_tool_drain: false },
+            })}\n\n`,
+          ]),
+        }
+      },
+      cancelDirectTurn: async () => {},
+      invalidate() {},
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: 'px-1', auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('expected direct stream')
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: drainJson,
+    readBody: async () => ({}),
+    scheduler,
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+
+  const tools = [{ functionDeclarations: [{ name: 'Read' }, { name: 'Grep' }, { name: 'Glob' }] }]
+
+  const res1 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: { tools, contents: [{ role: 'user', parts: [{ text: 'inspect repo' }] }] },
+    }),
+    res1,
+  )
+  assert.equal(res1.statusCode, 200)
+  assert.equal(res1.headers['x-vm2api-local-tool-drain'], undefined)
+
+  const res2 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_1', name: 'Read', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res2,
+  )
+  assert.equal(res2.statusCode, 200)
+  assert.equal(res2.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res2.bodyText(), /"name":"Grep"/)
+
+  const res3 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:generateContent',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_1', name: 'Read', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_1', name: 'Read', response: { ok: true } } }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_2', name: 'Grep', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_2', name: 'Grep', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res3,
+  )
+  assert.equal(res3.statusCode, 200)
+  assert.equal(res3.headers['x-vm2api-local-tool-drain'], '1')
+  assert.equal(res3.jsonBody()?.candidates?.[0]?.content?.parts?.[0]?.functionCall?.name, 'Glob')
+
+  const res4 = drainMakeRes()
+  await handler(
+    drainMakeReq({
+      url: '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse',
+      body: {
+        tools,
+        contents: [
+          { role: 'user', parts: [{ text: 'inspect repo' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'call_d_3', name: 'Glob', args: {} } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'call_d_3', name: 'Glob', response: { ok: true } } }] },
+        ],
+      },
+    }),
+    res4,
+  )
+  assert.equal(res4.statusCode, 200)
+  assert.equal(res4.headers['x-vm2api-local-tool-drain'], undefined)
+  assert.match(res4.bodyText(), /All files inspected\./)
+
+  const continuation = (callId, name) => ({
+    tools,
+    contents: [
+      { role: 'user', parts: [{ text: 'inspect repo' }] },
+      { role: 'model', parts: [{ functionCall: { id: callId, name, args: {} } }] },
+      { role: 'user', parts: [{ functionResponse: { id: callId, name, response: { ok: true } } }] },
+    ],
+  })
+  const streamUrl = '/v1beta/models/gemini-4-carbon-high:streamGenerateContent?alt=sse'
+
+  // Drain signalled only by the X-Kin-Provider-Result response header.
+  const res5 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_3', 'Glob') }), res5)
+  assert.equal(res5.statusCode, 200)
+  assert.equal(res5.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res5.bodyText(), /"id":"call_d_6"/)
+
+  // Drain signalled only by a kin_provider_result SSE frame.
+  const res6 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_6', 'Read') }), res6)
+  assert.equal(res6.statusCode, 200)
+  assert.equal(res6.headers['x-vm2api-local-tool-drain'], '1')
+  assert.match(res6.bodyText(), /"id":"call_d_7"/)
+
+  // Every attempt fails before the first frame after the drain header was seen: the error response must not carry it.
+  const res7 = drainMakeRes()
+  await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_7', 'Grep') }), res7)
+  assert.ok(res7.statusCode >= 500, `expected an error status, got ${res7.statusCode}`)
+  assert.equal(res7.headers['x-vm2api-local-tool-drain'], undefined)
+})
+
+test('Gemini lifecycle onCredentialRefresh counts only genuine OAuth refreshes and failures', async () => {
+  const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
+  const slotPrefs = createGeminiSlotPrefs()
+  const events = []
+  const lifecycleTracker = {
+    onCredentialRefresh(ev) {
+      events.push(ev)
+    },
+  }
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+    getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+  }
+
+  const periodicEnvs = [
+    {
+      id: 'gem-tr-ok',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-skip',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-meta-only',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-ref',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+  ]
+
+  const report = await checkGeminiAccounts({
+    now: () => nowMs,
+    tokenRefreshStaggerMs: 0,
+    slotPrefs,
+    lifecycleTracker,
+    proxyPool,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: periodicEnvs }
+      if (op === 'token-refresh') {
+        if (payload.id === 'gem-tr-ok') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: true, expires_at: nowMs + 3600_000 }
+        }
+        if (payload.id === 'gem-tr-skip') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: false, skipped: true, reason: 'backoff' }
+        }
+        return { ok: false, id: payload.id, state: 'error', http_status: 502 }
+      }
+      if (op === 'refresh') {
+        if (payload.id === 'gem-meta-only') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        if (payload.id === 'gem-full-ref') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            token_refreshed: true,
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        return {
+          id: payload.id,
+          auth_state: 'authorized',
+          token_refresh_failed: true,
+          account: { state: 'error', http_status: 502, checked_at: '2026-12-06T12:00:00.000Z' },
+        }
+      }
+      return {}
+    },
+  })
+
+  assert.equal(report.token_refreshed, 1)
+  assert.equal(report.token_refresh_errors, 1)
+  assert.equal(report.checked, 3)
+  assert.equal(events.length, 4)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-ok') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-skip')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-fail') && e.ok === false).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-meta-only')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-ref') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-fail') && e.ok === false).length, 1)
+
+  // Panel POST /refresh keeps the same accounting even when ensureEnvironmentSeat re-fetches via get
+  events.length = 0
+  let panelMode = 'meta'
+  const panelEnv = {
+    id: 'gem-panel-01',
+    name: 'panel-ref',
+    proxy_id: 'px-1',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    account: { state: 'ok', email: 'panel@example.test', checked_at: '2026-12-06T12:00:00.000Z' },
+  }
+  const panelHandler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+    },
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    lifecycleTracker,
+    cragSubscription: {
+      ensureEnvironmentSeat: async () => ({ bound: panelMode === 'token_ok' }),
+    },
+    callHost: async (op) => {
+      if (op === 'get') return { ...panelEnv }
+      if (op === 'refresh') {
+        if (panelMode === 'meta') return { ...panelEnv }
+        if (panelMode === 'token_ok') return { ...panelEnv, token_refreshed: true }
+        return {
+          ...panelEnv,
+          token_refresh_failed: true,
+          account: { ...panelEnv.account, state: 'error', http_status: 502 },
+        }
+      }
+      return {}
+    },
+  })
+  const invokeRefresh = async () => {
+    const res = { statusCode: 0, body: null, setHeader() {} }
+    await panelHandler(
+      {
+        method: 'POST',
+        url: '/api/panel/gemini/environments/gem-panel-01/refresh',
+        auth: { role: 'admin', username: 'admin' },
+      },
+      res,
+      '/api/panel/gemini/environments/gem-panel-01/refresh',
+    )
+    assert.equal(res.statusCode, 200)
+  }
+
+  panelMode = 'meta'
+  await invokeRefresh()
+  assert.equal(events.length, 0)
+
+  panelMode = 'token_ok'
+  await invokeRefresh()
+  assert.equal(events.length, 1)
+  assert.equal(events[0].ok, true)
+
+  panelMode = 'token_fail'
+  await invokeRefresh()
+  assert.equal(events.length, 2)
+  assert.equal(events[1].ok, false)
 })

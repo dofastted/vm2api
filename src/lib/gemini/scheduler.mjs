@@ -1,5 +1,11 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
 import {
+  DEFAULT_GEMINI_IMAGE_MODEL,
+  canonicalizeGeminiImageModel,
+  isGeminiDedicatedImageModel,
+  normalizeGeminiImageOutboundBody,
+} from './handle-images.mjs'
+import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
   completedInferenceEvidence,
@@ -1281,6 +1287,7 @@ async function consumePassthroughStreamResponse(
     onEarlyStop = null,
     wantStream = true,
     onRawSseFrame = null,
+    onLocalToolDrain = null,
     onCommit = null,
     signal,
     startedAt = null,
@@ -1305,6 +1312,7 @@ async function consumePassthroughStreamResponse(
         localToolDrain: headerProviderResult.local_tool_drain === true,
       }
     : null
+  if (meta?.localToolDrain) onLocalToolDrain?.()
   let usage = usageFromProviderResult(headerProviderResult)
   let mergedGeminiRawUsage = null
   let providerResponseId =
@@ -1648,6 +1656,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
       usage = overlayProviderUsage(usage, parsed)
       return
     }
@@ -2765,6 +2774,7 @@ async function consumePassthroughStreamResponse(
         awaitingToolResults: parsed.meta.awaiting_tool_results === true || meta?.awaitingToolResults === true,
         localToolDrain: parsed.meta.local_tool_drain === true || meta?.localToolDrain === true,
       }
+      if (meta.localToolDrain) onLocalToolDrain?.()
     }
     if (typeof chunk.responseId === 'string' && chunk.responseId) geminiResponseId = chunk.responseId
     if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) {
@@ -3464,6 +3474,7 @@ async function consumeStreamResponse(
     onEvent,
     signal,
     onEarlyStop = null,
+    onLocalToolDrain = null,
     startedAt = null,
     now = () => Date.now(),
     streamPoolPolicy,
@@ -3477,6 +3488,7 @@ async function consumeStreamResponse(
   let sawChunk = false
   let earlyStopped = false
   let streamProviderResult = parseProviderResultHeader(response.headers)
+  if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
   let observedUsage = usageFromProviderResult(streamProviderResult)
   let pendingProviderUsage = null
   const emit = (event) => {
@@ -3487,6 +3499,9 @@ async function consumeStreamResponse(
     if (event?.kind === 'provider_result') {
       streamProviderResult = mergeStreamProviderResult(streamProviderResult, event.providerResult)
       pendingProviderUsage = usageFromProviderResult(event.providerResult) ? event.providerResult : null
+      if (streamProviderResult?.local_tool_drain === true) onLocalToolDrain?.()
+    } else if (event?.kind === 'meta' && event.meta?.localToolDrain === true) {
+      onLocalToolDrain?.()
     } else if (event?.kind === 'usage') {
       observedUsage = pendingProviderUsage ? overlayProviderUsage(observedUsage, pendingProviderUsage) : event.usage
       pendingProviderUsage = null
@@ -4509,9 +4524,12 @@ export function createGeminiScheduler({
     const rt = resolveSchedulerRuntime()
     if (!rt?.unrestNode) return
     const nodeKey = formatNodeKey('gemini_env', envId)
+    const isAuthDeadLocked =
+      node.schedulable === false && (unschedReason === 'auth_dead' || unavailReasons.includes('auth_dead'))
     if (hasProtectedModelCooldown) {
-      // Preserve active family/group 429 & `quota_exhausted` cooldowns; only lift non-quota node/model faults.
-      if ((nodeCooldownActive || Number(node.sink_seq) > 0) && !isProtectedNodeCooldown) {
+      // Preserve active family/group 429 & `quota_exhausted` cooldowns; only lift non-quota node/model faults
+      // or a stale dataplane `auth_dead` lock after a healthy metadata check.
+      if (isAuthDeadLocked || ((nodeCooldownActive || Number(node.sink_seq) > 0) && !isProtectedNodeCooldown)) {
         await rt.unrestNode(nodeKey, { modelScope: '*', clearDbPenalties: true })
       }
       for (const entry of activeModelCooldowns) {
@@ -4524,6 +4542,7 @@ export function createGeminiScheduler({
     }
     if (
       node.availability_state === 'available' &&
+      !isAuthDeadLocked &&
       !nodeCooldownActive &&
       !(Number(node.sink_seq) > 0) &&
       activeModelCooldowns.length === 0
@@ -4656,7 +4675,7 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
     },
 
-    async clearRestriction(envId, { permanentOnly = false } = {}) {
+    async clearRestriction(envId, { permanentOnly = false, clearBan = false } = {}) {
       if (!envId) return { cleared: false }
       if (!permanentOnly) {
         slotPrefs?.clearUnschedulable?.(envId)
@@ -4664,7 +4683,11 @@ export function createGeminiScheduler({
       const rt = resolveSchedulerRuntime()
       const nodeKey = formatNodeKey('gemini_env', envId)
       if (rt?.unrestNode) {
-        const opts = permanentOnly ? { permanentOnly: true, clearDbPenalties: true } : { clearDbPenalties: true }
+        const opts = {
+          clearDbPenalties: true,
+          ...(permanentOnly ? { permanentOnly: true } : {}),
+          ...(clearBan ? { clearBan: true } : {}),
+        }
         try {
           await rt.unrestNode(nodeKey, opts)
         } catch {}
@@ -5072,6 +5095,7 @@ export function createGeminiScheduler({
       schedulerRuntime: callSchedulerRuntime = null,
       requestLog: callRequestLog = null,
       onResetStream = null,
+      onLocalToolDrain = null,
       onOutboundBody = null,
       onRawSseFrame = null,
       onSchedulerSession = null,
@@ -6457,6 +6481,12 @@ export function createGeminiScheduler({
               }
             }
 
+            const notifyLocalToolDrain =
+              target === 'antigravity' &&
+              (effectiveContBinding?.accountId === id || continuationCallIds.length > 0) &&
+              typeof onLocalToolDrain === 'function'
+                ? onLocalToolDrain
+                : null
             let collected
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
@@ -6469,6 +6499,7 @@ export function createGeminiScheduler({
                 onEarlyStop: cancelActiveInferEarly,
                 wantStream,
                 onRawSseFrame,
+                onLocalToolDrain: notifyLocalToolDrain,
                 onCommit: markCommitted,
                 signal,
                 startedAt: turnStartedAt,
@@ -6488,6 +6519,7 @@ export function createGeminiScheduler({
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
+                onLocalToolDrain: notifyLocalToolDrain,
                 streamPoolPolicy: attemptPoolPolicy,
                 streamSilenceGraceMs,
                 onEvent: (event) => {
@@ -7531,22 +7563,31 @@ export function createGeminiScheduler({
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           throw fail(400, 'gemini_invalid_request', 'Images request body must be a JSON object.')
         }
-        const effectiveModel = String(model || body.model || 'gemini-3.1-flash-image').trim()
+        const effectiveModel = String(model || body.model || DEFAULT_GEMINI_IMAGE_MODEL).trim()
         const activeModelPolicy = getGeminiModelPolicy()
         const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
-        if (isBlockedUpstreamGeminiModel(effectiveModel) || !isGeminiModelEnabled(activeModelPolicy, effectiveModel)) {
+        const canonicalImageModel = canonicalizeGeminiImageModel(effectiveModel, { aliasMap: policyAliasMap })
+        const dedicatedImageModel = isGeminiDedicatedImageModel(canonicalImageModel)
+        const policyAllowsImageModel =
+          isGeminiModelEnabled(activeModelPolicy, effectiveModel) ||
+          (dedicatedImageModel && isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL))
+        if (isBlockedUpstreamGeminiModel(effectiveModel) || !policyAllowsImageModel) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
+        }
+        const normalizedImageReq = normalizeGeminiImageOutboundBody(body, effectiveModel, { aliasMap: policyAliasMap })
+        if (!normalizedImageReq.ok) {
+          throw fail(400, 'invalid_image_request', normalizedImageReq.message)
         }
         const rootRouting = typeof getRoutingConfig === 'function' ? getRoutingConfig() : null
         const allowRemote = resolveMaterializeRemoteImages(rootRouting)
-        let outboundBody = body
+        let outboundBody = normalizedImageReq.body
         if (kind === 'edits') {
           if (allowRemote) {
             const matFn =
               typeof materializeRemoteImages === 'function'
                 ? materializeRemoteImages
                 : materializeGeminiInboundRemoteImages
-            const mat = await matFn('openai-images', body, { signal })
+            const mat = await matFn('openai-images', outboundBody, { signal })
             if (mat?.changed && mat.body) outboundBody = mat.body
           } else {
             const checkNoExternal = (entry) => {
@@ -7603,11 +7644,25 @@ export function createGeminiScheduler({
           if (!geminiEnvMatchesOwnerScope(envOwnerOf(account.id), ownerScope)) continue
           if (Array.isArray(effectiveAllowedEnvIds) && !effectiveAllowedEnvIds.includes(account.id)) continue
           const enabledModels = (account.models || []).filter((mid) => isGeminiModelEnabled(activeModelPolicy, mid))
-          const resolved = resolveUpstreamModel(effectiveModel, enabledModels, {
+          let resolved = resolveUpstreamModel(effectiveModel, enabledModels, {
             allowUnprefixedNonGemini: true,
             catalogIndex: account.catalogIndex,
             aliasMap: policyAliasMap,
           })
+          if (!resolved && dedicatedImageModel && enabledModels.length > 0) {
+            const baseImgResolved = resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
+              allowUnprefixedNonGemini: true,
+              catalogIndex: account.catalogIndex,
+              aliasMap: policyAliasMap,
+            })
+            if (baseImgResolved) {
+              resolved = {
+                ...baseImgResolved,
+                publicId: canonicalImageModel,
+                upstreamModel: canonicalImageModel,
+              }
+            }
+          }
           if (!resolved) continue
           dispatchAccounts.push({ account, resolved })
         }

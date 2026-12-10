@@ -316,6 +316,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,
@@ -410,6 +411,22 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 model TEXT,
                 preview TEXT,
                 reason TEXT
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_credential_health_states (
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                axis TEXT NOT NULL,
+                scope_kind TEXT NOT NULL DEFAULT 'account',
+                scope_id TEXT NOT NULL DEFAULT '',
+                channel TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL,
+                observed_at_ms BIGINT NOT NULL,
+                until_ms BIGINT NOT NULL DEFAULT 0,
+                confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
+                history_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,
         )
@@ -1101,6 +1118,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1120,6 +1139,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1138,8 +1159,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 77 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 77);
+    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1147,7 +1168,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$77::text[]"));
+    assert!(usage_sql.contains("$78::text[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -1157,6 +1178,23 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         assert!(!drain.timed_out);
         assert_eq!(drain.usage_flushed, 4);
         assert_eq!(drain.debug_flushed, 0);
+        let client = pg.pool.get().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("ultra"));
+            assert_eq!(
+                row.get::<_, Option<String>>(1).as_deref(),
+                (i == 0).then_some("xhigh")
+            );
+        }
+        drop(client);
         pg.cleanup().await;
     }
 }
@@ -1416,8 +1454,8 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         Some("rediss://:s3cr%40t@redis.internal:6380/2")
     );
 
-    // Pool max clamping (default 32, min 4, max 200).
-    assert_eq!(resolve_pg_pool_max_from_lookup(make_lookup(&[])), 32);
+    // Pool max clamping (default 24, min 4, max 200).
+    assert_eq!(resolve_pg_pool_max_from_lookup(make_lookup(&[])), 24);
     assert_eq!(
         resolve_pg_pool_max_from_lookup(make_lookup(&[("VM2API_PG_POOL_MAX", "2")])),
         4
@@ -1431,7 +1469,7 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         64
     );
 
-    // Dedicated state Redis URL resolution (REDIS_STATE_URL / VM2API_REDIS_STATE_URL + disabled flag).
+    // Dedicated state Redis URL resolution (REDIS_STATE_URL / VM2API_REDIS_STATE_URL + disabled flags + external REDIS_URL fallback guard).
     assert!(
         resolve_redis_state_url_from_lookup(make_lookup(&[
             ("VM2API_REDIS_DISABLED", "1"),
@@ -1439,7 +1477,42 @@ fn env_url_and_pool_resolution_aligns_with_node_pg_config() {
         ]))
         .is_none()
     );
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("VM2API_REDIS_STATE_DISABLED", "1"),
+            ("REDIS_STATE_URL", "redis://127.0.0.1:6380/0"),
+        ]))
+        .is_none()
+    );
     assert!(resolve_redis_state_url_from_lookup(make_lookup(&[])).is_none());
+    assert!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@redis.example.com:6379/0"),
+            ("REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+        ]))
+        .is_none(),
+        "Compose loopback REDIS_STATE_HOST fallback must yield to external REDIS_URL"
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@127.0.0.1:6379/0"),
+            ("REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+            ("REDIS_STATE_PASSWORD", "p@ss"),
+        ]))
+        .as_deref(),
+        Some("redis://:p%40ss@127.0.0.1:6380/0")
+    );
+    assert_eq!(
+        resolve_redis_state_url_from_lookup(make_lookup(&[
+            ("REDIS_URL", "redis://:secret@redis.example.com:6379/0"),
+            ("VM2API_REDIS_STATE_HOST", "127.0.0.1"),
+            ("REDIS_STATE_PORT", "6380"),
+        ]))
+        .as_deref(),
+        Some("redis://127.0.0.1:6380/0")
+    );
     assert_eq!(
         resolve_redis_state_url_from_lookup(make_lookup(&[(
             "REDIS_STATE_URL",
@@ -1914,8 +1987,8 @@ async fn live_pg18_and_redis8_hardening_integration() {
         .await
         .unwrap();
     assert!(
-        (1..=600).contains(&sess_ttl),
-        "live:sess:conc:* TTL must be bounded to 600s, got {sess_ttl}"
+        (1..=3_600).contains(&sess_ttl),
+        "live:sess:conc:* TTL must be bounded to 3600s (LIVE_SESS_CONC_TTL_SEC), got {sess_ttl}"
     );
 
     // Repeated phase update for the same request_id must NOT double-INCR session concurrency.
@@ -3533,5 +3606,695 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         vec![row_recent]
     );
     drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn credential_health_states_persist_drain_and_load_roundtrip() {
+    let Some(pg) = TestPg::open("cred_health").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::default(),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 10_000,
+        until_ms: 310_000,
+        confirm_deadline_ms: 2_110_000,
+        history_json: r#"[{"source":"inference","code":"ban_suspected","observed_at_ms":10000}]"#
+            .to_owned(),
+        updated_at_ms: 10_000,
+    };
+    let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+        code: CompactString::const_new("rate_limited"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 70_000,
+        confirm_deadline_ms: 0,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto_ban.clone(), dto_cap_expired.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
+
+    // At now=80_000, expired capacity is filtered while long-lived ban_suspected remains.
+    let loaded = store.load_credential_health_states(80_000).await.unwrap();
+    assert_eq!(loaded, vec![dto_ban.clone()]);
+
+    // Delete via DrainResponse removes row cleanly.
+    let del_batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: scheduler_proto::NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            axis: CompactString::const_new("credential"),
+            scope_kind: CompactString::const_new("account"),
+            scope_id: CompactString::default(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&del_batch).await.unwrap(), 1);
+    let after_del = store.load_credential_health_states(80_000).await.unwrap();
+    assert!(after_del.is_empty());
+
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
+    let (Some(pg), Some(redis_url)) = (TestPg::open("f05ack").await, test_redis_url()) else {
+        return;
+    };
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, status) VALUES
+                 ('k_f05_rust', 'f05', 'kf05', 'hf05', 'active'),
+                 ('k_f05_race', 'f05r', 'kf05r', 'hf05r', 'active'),
+                 ('k_f05_dbfail', 'f05f', 'kf05f', 'hf05f', 'active');",
+            )
+            .await
+            .unwrap();
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let prefix = format!("vm2api_f05_{}_{}:", std::process::id(), now_ms % 100_000);
+    let cache = Arc::new(
+        GatewayCache::connect(GatewayCacheConfig {
+            key_prefix: prefix,
+            redis_url: Some(redis_url.clone()),
+            ..GatewayCacheConfig::default()
+        })
+        .await,
+    );
+    assert!(cache.has_state_redis());
+    let mut rconn = cache.state_redis_connection().unwrap();
+
+    let auth_a = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            write_behind_enabled: true,
+            inflight_lease_ms: 250,
+            ..Default::default()
+        },
+    );
+    let auth_b = GatewayAuthStore::new(
+        pg.db(),
+        Arc::clone(&cache),
+        AuthStoreConfig {
+            write_behind_enabled: true,
+            inflight_lease_ms: 5_000,
+            ..Default::default()
+        },
+    );
+
+    // 1. Worker A claims delta WITHOUT ACKing -> inflight persists with TTL == -1 until PG commit or lease expiry.
+    auth_a
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_rust"),
+            requests: 2,
+            tokens_in: 400,
+            cost_usd: 1.75,
+            now_ms,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let claim_a = auth_a.claim_dirty_billing_entries(50).await;
+    assert_eq!(claim_a.entries.len(), 1);
+    assert_eq!(claim_a.redis_claims.len(), 1);
+    let inflight_key = cache.redis_key("billing:keyusage:inflight:k_f05_rust");
+    let inflight_ttl: i64 = redis::cmd("TTL")
+        .arg(&inflight_key)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        inflight_ttl, -1,
+        "claimed inflight hash must stay persisted with TTL=-1 before PG commit"
+    );
+
+    // Active lease prevents duplicate claim by peer worker B.
+    let early_b = auth_b.claim_dirty_billing_entries(50).await;
+    assert!(early_b.entries.is_empty());
+
+    // Simulate worker A crash: wait past 250ms lease -> worker B reclaims and commits to PG18 cleanly.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let flush_b = auth_b.flush_pending_billing(50).await.unwrap();
+    assert_eq!(flush_b.flushed, 1);
+    assert!(flush_b.reclaimed >= 1);
+    let row = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT requests::bigint, tokens_in::bigint, quota_used::double precision FROM api_keys WHERE id = 'k_f05_rust'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, i64>(1), 400);
+    assert!((row.get::<_, f64>(2) - 1.75).abs() < 1e-6);
+
+    // 2. Stale lease_gen ACK/reclaim from slow worker A must NOT touch worker B's active lease.
+    auth_a
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_race"),
+            requests: 1,
+            cost_usd: 0.5,
+            now_ms: now_ms + 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let old_claim = auth_a.claim_dirty_billing_entries(50).await;
+    assert_eq!(old_claim.redis_claims.len(), 1);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let new_claim = auth_b.claim_dirty_billing_entries(50).await;
+    assert_eq!(new_claim.redis_claims.len(), 1);
+    assert_ne!(old_claim.redis_claims[0].1, new_claim.redis_claims[0].1);
+
+    assert_eq!(
+        auth_a
+            .ack_claimed_billing_entries(&old_claim.redis_claims)
+            .await,
+        0,
+        "stale lease_gen ACK must return 0 without deleting newer worker's inflight"
+    );
+    assert_eq!(
+        auth_a
+            .reclaim_claimed_billing_entries(&old_claim.redis_claims)
+            .await,
+        0,
+        "stale lease_gen reclaim must return 0 without rolling back newer worker's inflight"
+    );
+    let race_inflight = cache.redis_key("billing:keyusage:inflight:k_f05_race");
+    let cur_gen: Option<String> = redis::cmd("HGET")
+        .arg(&race_inflight)
+        .arg("_lease_gen")
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        cur_gen.as_deref(),
+        Some(new_claim.redis_claims[0].1.as_str())
+    );
+    assert_eq!(
+        auth_b
+            .ack_claimed_billing_entries(&new_claim.redis_claims)
+            .await,
+        1
+    );
+
+    // 3. PG failure reclaims claimed Redis delta back into Redis delta + dirty without local double-count.
+    auth_b
+        .record_billing_delta(BillingDelta {
+            api_key_id: CompactString::const_new("k_f05_dbfail"),
+            requests: 3,
+            cost_usd: 2.25,
+            now_ms: now_ms + 2_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let client = pg.pool.get().await.unwrap();
+        client.batch_execute("DROP TABLE api_keys").await.unwrap();
+    }
+    assert!(auth_b.flush_pending_billing(50).await.is_err());
+    let delta_fail = cache.redis_key("billing:keyusage:delta:k_f05_dbfail");
+    let exists_delta: i64 = redis::cmd("EXISTS")
+        .arg(&delta_fail)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        exists_delta, 1,
+        "PG failure must reclaim Redis delta back to delta hash"
+    );
+    assert_eq!(
+        auth_b.pending_local_dirty_count(),
+        0,
+        "Redis-backed reclaim must NOT duplicate into local_dirty_queue"
+    );
+    // Clean up test key in shared Redis
+    let pop_clean = auth_b.claim_dirty_billing_entries(50).await;
+    let _ = auth_b
+        .ack_claimed_billing_entries(&pop_clean.redis_claims)
+        .await;
+
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual_pools() {
+    use scheduler_proto::{MainPoolKind, NodeType, Provider, ProviderScope};
+    use std::collections::BTreeMap;
+
+    let Some(pg) = TestPg::open("topo_db").await else {
+        return;
+    };
+
+    struct TestFleet {
+        vms: Vec<Arc<VmRuntimeRecord>>,
+        endpoints: Vec<Arc<ApiEndpointRecord>>,
+    }
+
+    impl FleetSnapshotStore for TestFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            self.endpoints.iter().find(|e| e.id.as_str() == id).cloned()
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            self.endpoints.clone()
+        }
+        fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::Config("unused".to_string()))
+        }
+    }
+
+    let fleet = TestFleet {
+        vms: vec![Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-topo-1"),
+            node_key: CompactString::const_new("claude_vm:vm-topo-1"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("crag"),
+            proxy_id: Some(CompactString::const_new("proxy-1")),
+            proxy_ready: true,
+            schedulable: true,
+            plan_tier: Some(CompactString::const_new("max")),
+            allowed_models: vec![CompactString::const_new("claude-opus-4-6")],
+            ..Default::default()
+        })],
+        endpoints: vec![Arc::new(ApiEndpointRecord {
+            id: CompactString::const_new("ep-topo-1"),
+            node_key: CompactString::const_new("api_endpoint:ep-topo-1"),
+            protocol: CompactString::const_new("anthropic"),
+            enabled: true,
+            model_map: BTreeMap::from([(
+                "claude-sonnet-4-6".to_string(),
+                "claude-sonnet-4-6".to_string(),
+            )]),
+            ..Default::default()
+        })],
+    };
+
+    let store = SchedulerPersistenceStore::new(pg.db());
+    // 1. Missing scheduler_pools table (42P01) gracefully returns Ok(None).
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute("DROP TABLE IF EXISTS scheduler_pools CASCADE;")
+            .await
+            .unwrap();
+    }
+    assert!(
+        store
+            .load_topology_snapshot(&fleet)
+            .await
+            .expect("missing table must return Ok(None)")
+            .is_none()
+    );
+
+    // 2. Seed PG18 scheduler_pools, scheduler_pool_members, and proxies -> full snapshot hydrated.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE TABLE scheduler_pools (
+                   id TEXT PRIMARY KEY,
+                   slug TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1,
+                   exclusive_members INTEGER NOT NULL DEFAULT 0,
+                   provider_scope TEXT NOT NULL DEFAULT 'mixed',
+                   plan_tags_json TEXT NOT NULL DEFAULT '[]',
+                   pool_role TEXT NOT NULL DEFAULT 'standard',
+                   sort_order INTEGER NOT NULL DEFAULT 0,
+                   fallback_pool_id TEXT,
+                   allow_cross_prompt_fallback INTEGER NOT NULL DEFAULT 0,
+                   intra_tier_strategy TEXT NOT NULL DEFAULT 'balanced',
+                   session_queue_max INTEGER NOT NULL DEFAULT 16,
+                   session_queue_timeout_ms INTEGER NOT NULL DEFAULT 60000,
+                   queue_wait_ms INTEGER NOT NULL DEFAULT 15000,
+                   queue_max INTEGER NOT NULL DEFAULT 50,
+                   machine_sticky_enabled INTEGER NOT NULL DEFAULT 1,
+                   machine_ttl_seconds INTEGER NOT NULL DEFAULT 604800,
+                   session_sticky_enabled INTEGER NOT NULL DEFAULT 1,
+                   session_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+                   session_busy_wait_ms INTEGER NOT NULL DEFAULT 0,
+                   session_overflow_policy TEXT NOT NULL DEFAULT 'spill_immediately',
+                   system_prompt_mode TEXT NOT NULL DEFAULT 'inherit_global',
+                   system_prompt_preset TEXT NOT NULL DEFAULT 'official_full',
+                   system_prompt_text TEXT NOT NULL DEFAULT '',
+                   client_system_policy TEXT NOT NULL DEFAULT 'prepend_pool',
+                   jev_profile TEXT NOT NULL DEFAULT 'inherit_global',
+                   required_runtime_capabilities_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE scheduler_pool_members (
+                   pool_id TEXT NOT NULL,
+                   node_type TEXT NOT NULL,
+                   node_id TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1,
+                   member_role TEXT NOT NULL DEFAULT 'active',
+                   weight_tier_override INTEGER,
+                   sub_weight_override INTEGER,
+                   member_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE proxies (
+                   id TEXT PRIMARY KEY,
+                   enabled INTEGER DEFAULT 1,
+                   status TEXT,
+                   deleted_at TEXT
+                 );
+                 INSERT INTO proxies (id, enabled, status) VALUES ('proxy-1', 1, 'healthy');
+                 INSERT INTO scheduler_pools (
+                   id, slug, name, provider_scope, pool_role, sort_order, required_runtime_capabilities_json
+                 ) VALUES (
+                   'pool_pg_custom', 'pg-custom', 'PG Custom Pool', 'anthropic', 'primary', 1, '[\"os_kvm_native_smbios\"]'
+                 ), (
+                   'pool_pg_downgrade', 'pg-dg', 'PG Downgrade Pool', 'mixed', 'downgrade', 2, '[]'
+                 );
+                 INSERT INTO scheduler_pool_members (
+                   pool_id, node_type, node_id, enabled, member_role, member_order
+                 ) VALUES
+                   ('pool_pg_custom', 'claude_vm', 'vm-topo-1', 1, 'active', 0),
+                   ('pool_pg_custom', 'api_endpoint', 'ep-topo-1', 1, 'standby', 1);",
+            )
+            .await
+            .unwrap();
+    }
+
+    let snap = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology")
+        .expect("populated topology snapshot");
+    assert_eq!(snap.config_version, 0);
+    assert_eq!(
+        snap.trusted_downgrade_pool_ids,
+        vec![CompactString::const_new("pool_pg_downgrade")]
+    );
+    assert_eq!(snap.nodes.len(), 2);
+    let vm_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:vm-topo-1")
+        .expect("vm node");
+    assert_eq!(vm_node.node_type, NodeType::ClaudeVm);
+    assert_eq!(vm_node.provider, Provider::Anthropic);
+    assert_eq!(vm_node.plan_tier.as_deref(), Some("max"));
+    assert_eq!(
+        vm_node.model_allowlist,
+        vec![CompactString::const_new("claude-opus-4-6")]
+    );
+    let ep_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "api_endpoint:ep-topo-1")
+        .expect("endpoint node");
+    assert_eq!(ep_node.node_type, NodeType::ApiEndpoint);
+    assert_eq!(ep_node.provider, Provider::Anthropic);
+    assert_eq!(
+        ep_node.supported_models,
+        vec![CompactString::const_new("claude-sonnet-4-6")]
+    );
+
+    let custom_pool = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .expect("custom DB pool");
+    assert_eq!(custom_pool.provider_scope, ProviderScope::Anthropic);
+    assert_eq!(custom_pool.main_pool, Some(MainPoolKind::Anthropic));
+    assert_eq!(
+        custom_pool.required_runtime_capabilities,
+        vec!["os_kvm_native_smbios".to_string()]
+    );
+    assert_eq!(custom_pool.members.len(), 2);
+
+    for vid in [
+        "__virtual_claude__",
+        "__virtual_codex__",
+        "__virtual_gemini__",
+        "__virtual_api__",
+        "__virtual_all__",
+    ] {
+        assert!(
+            snap.pools.iter().any(|p| p.id.as_str() == vid),
+            "expected synthesized virtual pool {vid}"
+        );
+    }
+
+    let v_claude = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_claude__")
+        .unwrap();
+    assert_eq!(v_claude.members.len(), 1);
+    let v_all = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_all__")
+        .unwrap();
+    assert_eq!(v_all.members.len(), 2);
+
+    // 3. Migrated schema (031 allowed_models_json) hydrates pool allowed_models cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN allowed_models_json TEXT NOT NULL DEFAULT '[]';
+                 UPDATE scheduler_pools SET allowed_models_json = '[\"@anthropic:legacy\",\"claude-sonnet-4-6\"]' WHERE id = 'pool_pg_custom';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_models = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with allowed_models")
+        .expect("populated snapshot with allowed_models");
+    let custom_with_models = snap_with_models
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_models.allowed_models,
+        vec![
+            CompactString::const_new("@anthropic:legacy"),
+            CompactString::const_new("claude-sonnet-4-6")
+        ]
+    );
+
+    // 3b. Pre-032 fallback defaults prompt_mask_mode to Inherit and member override to None.
+    assert_eq!(
+        custom_with_models.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::Inherit
+    );
+    assert!(
+        custom_with_models
+            .members
+            .iter()
+            .all(|m| m.prompt_mask_override.is_none())
+    );
+
+    // 4. Migrated schema (032 prompt_mask_mode + member prompt_mask_override) roundtrips cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN prompt_mask_mode TEXT NOT NULL DEFAULT 'inherit';
+                 ALTER TABLE scheduler_pool_members ADD COLUMN prompt_mask_override TEXT;
+                 UPDATE scheduler_pools SET prompt_mask_mode = 'on' WHERE id = 'pool_pg_custom';
+                 UPDATE scheduler_pool_members SET prompt_mask_override = 'off' WHERE pool_id = 'pool_pg_custom' AND node_id = 'vm-topo-1';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_masks = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with prompt mask columns")
+        .expect("populated snapshot with prompt mask columns");
+    let custom_with_masks = snap_with_masks
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_masks.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::On
+    );
+    let m_vm = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "vm-topo-1")
+        .unwrap();
+    let m_ep = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "ep-topo-1")
+        .unwrap();
+    assert_eq!(
+        m_vm.prompt_mask_override,
+        Some(scheduler_proto::PromptMaskMode::Off)
+    );
+    assert_eq!(m_ep.prompt_mask_override, None);
+
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[test]
+fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
+    use scheduler_proto::SystemPromptMode;
+
+    let def = resolve_global_prompt_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.mode, SystemPromptMode::Official);
+    assert_eq!(def.preset.as_str(), "official_full");
+
+    let zero = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "zero" }
+    }));
+    assert_eq!(zero.mode, SystemPromptMode::ZeroInject);
+    assert_eq!(zero.preset.as_str(), "zero");
+
+    let off = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "off", "crag_persona_preset": "official_full" }
+    }));
+    assert_eq!(off.mode, SystemPromptMode::Passthrough);
+    assert_eq!(off.preset.as_str(), "");
+
+    let custom = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_inject": "custom" }
+    }));
+    assert_eq!(custom.mode, SystemPromptMode::Custom);
+    assert_eq!(custom.preset.as_str(), "custom");
+
+    let crag_official = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "crag_persona_preset": "official" }
+    }));
+    assert_eq!(crag_official.mode, SystemPromptMode::Official);
+    assert_eq!(crag_official.preset.as_str(), "official");
+}
+
+#[tokio::test]
+async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
+    let Some(pg) = TestPg::open("vm_mask_ov").await else {
+        return;
+    };
+    let dir = TempDir::new("vm-mask-ov");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-ov-1.json"),
+        r#"{"id":"vm-ov-1","status":"active","schedulable":true,"claude":{"account_uuid":"acc-ov"}}"#,
+    )
+    .unwrap();
+
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            CREATE TABLE vms (
+                id TEXT PRIMARY KEY,
+                vm_json TEXT NOT NULL DEFAULT '{}'
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable)
+            VALUES ('acc-ov', 'vm-ov-1', 'claude', 'active', 1);
+            INSERT INTO vms (id, vm_json) VALUES ('vm-ov-1', '{}');
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        None,
+    )
+    .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_pre032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present pre-032");
+    assert_eq!(vm_pre032.prompt_mask_override, None);
+
+    // Migrate vms with 032 column and verify PG overlay + reload preservation.
+    client
+        .batch_execute(
+            r#"
+            ALTER TABLE vms ADD COLUMN prompt_mask_override TEXT;
+            UPDATE vms SET prompt_mask_override = 'off' WHERE id = 'vm-ov-1';
+            "#,
+        )
+        .await
+        .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_post032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present post-032");
+    assert_eq!(vm_post032.prompt_mask_override.as_deref(), Some("off"));
+
+    view.refresh_files_now();
+    let vm_after_disk = view.get_vm("vm-ov-1").unwrap();
+    assert_eq!(vm_after_disk.prompt_mask_override.as_deref(), Some("off"));
+
+    drop(client);
+    drop(view);
     pg.cleanup().await;
 }

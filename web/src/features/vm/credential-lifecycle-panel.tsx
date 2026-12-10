@@ -108,7 +108,7 @@ export function CredentialLifecycleStrip({
  * 复用于统计弹窗（VmStatsDialog）、账号详情页（VmAccountTab）、Gemini 环境分析区和账号生命周期页详情抽屉。
  */
 export function CredentialLifecyclePanel({
-  lifecycle,
+  lifecycle: currentLifecycle,
   aggregate,
   history,
   compact = false,
@@ -120,7 +120,14 @@ export function CredentialLifecyclePanel({
   compact?: boolean
   className?: string
 }) {
-  const hist = history?.filter(Boolean) ?? []
+  const allHist = history?.filter(Boolean) ?? []
+  const promoted =
+    !currentLifecycle &&
+    (allHist[0]?.status === 'revoked' || allHist[0]?.status === 'banned')
+      ? allHist[0]
+      : null
+  const lifecycle = currentLifecycle ?? promoted
+  const hist = promoted ? allHist.slice(1) : allHist
   if (!lifecycle && hist.length === 0) return null
 
   const meta = lifecycle ? lifecycleStatusMeta(lifecycle.status) : null
@@ -172,7 +179,13 @@ export function CredentialLifecyclePanel({
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-2'>
-          <h3 className='text-sm font-semibold'>当前凭证全生命周期</h3>
+          <h3 className='text-sm font-semibold'>
+            {currentLifecycle
+              ? '当前凭证全生命周期'
+              : promoted
+                ? '上一个凭证全生命周期'
+                : '凭证历史'}
+          </h3>
           {meta ? (
             <span
               className={cn(
@@ -293,8 +306,8 @@ export function CredentialLifecyclePanel({
               <div className='mt-0.5 truncate text-[11px] text-muted-foreground tabular-nums'>
                 {actualCost != null && Math.abs(actualCost - totalCost) > 0.005
                   ? `实收 ${fmtUsd(actualCost, 2)}`
-                  : lifecycle.avg_duration_ms != null
-                    ? `均值 ${fmtMs(lifecycle.avg_duration_ms)}${lifecycle.avg_ttft_ms != null ? ` · TTFT ${fmtMs(lifecycle.avg_ttft_ms)}` : ''}`
+                  : reqs > 0 && Number(lifecycle.avg_duration_ms) > 0
+                    ? `均值 ${fmtMs(lifecycle.avg_duration_ms)}${Number(lifecycle.avg_ttft_ms) > 0 ? ` · TTFT ${fmtMs(lifecycle.avg_ttft_ms)}` : ''}`
                     : '按官方价计'}
               </div>
             </div>

@@ -36,9 +36,9 @@ use gateway_upstream::{
     PriceCatalog, PricingChannelContext, ResolvedRequestLog, UnifiedExecutionOutcome,
     UnifiedPricingInput, UnifiedRequestContext, api_key_kind_for_log, build_request_debug_row,
     compute_model_mismatch, derive_scoped_kernel_session_id, emit_sideband_observability,
-    extract_upstream_error_type, format_utc_rfc3339_ms, has_valid_agent_prompt,
-    resolve_agent_tenant_principal, resolve_anthropic_logged_reasoning_effort, resolve_request_log,
-    should_force_sync_flush, summarize_schedule_error,
+    extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
+    resolve_agent_tenant_principal, resolve_request_log, should_force_sync_flush,
+    summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -500,32 +500,86 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
             .into_response();
     }
 
+    // 4b. Native Rust Google AI Plan Panel APIs (`/api/panel/gemini/google-ai-plan/*`)
+    if crate::google_ai_plan_routes::is_google_ai_plan_panel_path(&path) {
+        if let Some(dp) = state.dataplane.as_ref() {
+            return crate::google_ai_plan_routes::handle_panel_google_ai_plan(&state, dp, req)
+                .await;
+        }
+    }
+
     // 4c. P2 Native Read-Only Public Routes (`GET /v1/me/{quota,usage}`, `GET /v1/usage`,
-    //     `GET /v1/models`, `/models`, `/v1beta/models`, and single-model `GET`)
+    //     `GET /v1/models`, `/models`, `/v1beta/models`, standalone `/v1/google-ai-plan/*models`,
+    //     and single-model `GET`)
     if method == Method::GET {
         if let Some(dp) = state.dataplane.as_ref() {
+            if let Some((is_v1beta, single_model)) =
+                crate::google_ai_plan_routes::parse_standalone_models_route(&path)
+            {
+                let req_id = resolve_request_id(req.headers());
+                let wire_proto = if is_v1beta {
+                    WireProtocol::Gemini
+                } else {
+                    WireProtocol::OpenAiChat
+                };
+                let resp = crate::google_ai_plan_routes::handle_standalone_models(
+                    &state,
+                    dp,
+                    is_v1beta,
+                    single_model,
+                    req.headers(),
+                    req.uri(),
+                )
+                .await;
+                return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
+            }
             if path == "/v1/me/quota" {
-                return crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if path == "/v1/me/usage" {
-                return crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if state.dataplane_platforms.any_enabled() {
                 if path == "/v1/usage" {
-                    return crate::p2_routes::handle_user_usage(
-                        &state,
-                        dp,
-                        req.headers(),
-                        req.uri(),
+                    let req_id = resolve_request_id(req.headers());
+                    let resp =
+                        crate::p2_routes::handle_user_usage(&state, dp, req.headers(), req.uri())
+                            .await;
+                    return stamp_dataplane_response(
+                        resp,
+                        Some(WireProtocol::OpenAiChat),
+                        req_id.as_str(),
                     )
                     .await;
                 }
                 if let Some((models_route, single_model)) =
                     crate::p2_routes::parse_models_route(&path)
                 {
-                    return crate::p2_routes::handle_models_route(
+                    let req_id = resolve_request_id(req.headers());
+                    let wire_proto = match &models_route {
+                        crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
+                        | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
+                            WireProtocol::Gemini
+                        }
+                        _ => WireProtocol::OpenAiChat,
+                    };
+                    let resp = crate::p2_routes::handle_models_route(
                         &state,
                         dp,
                         models_route,
@@ -534,6 +588,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
                         req.uri(),
                     )
                     .await;
+                    return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
                 }
             }
         }
@@ -582,10 +637,23 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
+    // 5d. Standalone Google AI Plan direct `pi` / Interactions `:createPerUserQuota` access point
+    //     (strictly Rust-native; never falls back to Node `.mjs`).
+    if method == Method::POST && crate::google_ai_plan_routes::is_native_interactions_path(&path) {
+        if let Some(dp) = state.dataplane.as_ref() {
+            return crate::google_ai_plan_routes::handle_native_interactions(
+                &state, dp, req, inflight,
+            )
+            .await;
+        }
+    }
+
     // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
-    //    OpenAI Responses (+ count_tokens / input_tokens), and Gemini `/v1beta/models/*`,
-    //    with smooth per-platform fallback to hosted Node `:8788`.
-    if state.dataplane_platforms.any_enabled() {
+    //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*`,
+    //    AND standalone `/v1/google-ai-plan/*` (or explicit `x-vm2api-gemini-transport: google_ai_plan`).
+    let is_explicit_gap =
+        crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(&path, req.headers());
+    if is_explicit_gap || state.dataplane_platforms.any_enabled() {
         if let Some(endpoint_kind) = classify_inbound_http_route(&method, req.uri()) {
             return handle_unified_http(&state, endpoint_kind, req, inflight).await;
         }
@@ -609,7 +677,10 @@ fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
     (status, Json(payload)).into_response()
 }
 
-fn is_internal_token_authorized(state: &GatewayHttpState, headers: &http::HeaderMap) -> bool {
+pub(crate) fn is_internal_token_authorized(
+    state: &GatewayHttpState,
+    headers: &http::HeaderMap,
+) -> bool {
     let provided = headers
         .get(INTERNAL_TOKEN_HEADER)
         .or_else(|| headers.get("x-internal-token"))
@@ -1101,7 +1172,9 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
     if *method != Method::POST {
         return None;
     }
-    let path = uri.path();
+    let raw_path = uri.path();
+    let path = crate::google_ai_plan_routes::strip_standalone_google_ai_plan_prefix(raw_path)
+        .unwrap_or(raw_path);
     match path {
         "/v1/messages" | "/messages" => Some(InboundEndpointKind::AnthropicMessages),
         "/v1/messages/count_tokens" | "/messages/count_tokens" => {
@@ -1122,10 +1195,10 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
                 || path.ends_with(":streamGenerateContent")
                 || path.ends_with(":countTokens")
             {
-                let pq = uri
-                    .path_and_query()
-                    .map(|p| p.as_str().to_owned())
-                    .unwrap_or_else(|| path.to_owned());
+                let pq = match uri.query() {
+                    Some(q) if !q.is_empty() => format!("{path}?{q}"),
+                    _ => path.to_owned(),
+                };
                 Some(InboundEndpointKind::Gemini { path_and_query: pq })
             } else {
                 None
@@ -1170,6 +1243,119 @@ pub(crate) fn localized_error_response(
         is_context_length_exceeded: false,
     };
     rendered_to_axum_response(write_error_as(proto, &canonical))
+}
+
+/// Response extension set on anything streamed back from hosted Node: Node already owns that
+/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
+/// it untouched (a Rust-generated id would disagree with Node's header).
+#[derive(Clone, Copy)]
+struct NodeProxiedResponse;
+
+pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(NodeProxiedResponse);
+    resp
+}
+
+/// Resolve per-request correlation ID matching Node `newRequestId` SSOT (`src/lib/admin/request-log.mjs`):
+/// adopt trimmed inbound `x-request-id` when non-empty, visible ASCII and `<= 128` bytes (Node counts
+/// UTF-16 units, identical for ASCII); otherwise generate a canonical lowercase RFC 4122 UUID v4.
+pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
+    if let Some(incoming) = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return CompactString::from(incoming);
+    }
+    CompactString::from(uuid::Uuid::new_v4().to_string())
+}
+
+/// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
+const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
+
+/// Stamp `x-request-id` on Rust dataplane HTTP responses (`src/lib/http/respond.mjs` SSOT),
+/// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
+///
+/// This is the single place the id is attached: handlers render errors without knowing the
+/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
+/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
+pub(crate) async fn stamp_dataplane_response(
+    mut resp: Response,
+    proto: Option<WireProtocol>,
+    req_id: &str,
+) -> Response {
+    use axum::body::HttpBody;
+
+    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+        return resp;
+    }
+    let rid = req_id.trim();
+    if rid.is_empty() {
+        return resp;
+    }
+    if !resp.headers().contains_key("x-request-id") {
+        if let Ok(hv) = HeaderValue::from_str(rid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), hv);
+        }
+    }
+    if resp.status().as_u16() < 400 || matches!(proto, Some(WireProtocol::Gemini)) {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return resp;
+    }
+
+    if resp
+        .body()
+        .size_hint()
+        .exact()
+        .is_none_or(|n| n > STAMP_MAX_ERROR_BODY_BYTES)
+    {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(collected) = body.collect().await else {
+        // The body is already consumed and cannot be restored; do not leave a stale length behind.
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    };
+    let bytes = collected.to_bytes();
+    let rewritten = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|mut val| {
+            let err_obj = val
+                .get_mut("error")
+                .and_then(serde_json::Value::as_object_mut)?;
+            if err_obj.contains_key("request_id") {
+                return None;
+            }
+            err_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+            serde_json::to_vec(&val).ok()
+        });
+    let Some(rewritten) = rewritten else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if parts.headers.contains_key(header::CONTENT_LENGTH) {
+        if let Ok(cl) = HeaderValue::from_str(&rewritten.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
+        }
+    }
+    Response::from_parts(parts, Body::from(rewritten))
 }
 
 pub(crate) fn current_time_ms() -> u64 {
@@ -1278,11 +1464,11 @@ async fn handle_anthropic_shadow(
                 }
             };
             let gate = evaluate_inbound_gates(&headers, &inbound, &routing.raw, false);
-            let (gate_label, strict_passthrough, device_id) = match &gate {
-                InboundGateOutcome::BlockedClient(m) => (m.id, false, None),
-                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None),
+            let (gate_label, strict_passthrough, device_id, is_official_cc) = match &gate {
+                InboundGateOutcome::BlockedClient(m) => (m.id, false, None, false),
+                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None, false),
                 InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                    ("claude_code_only_rejected", false, None)
+                    ("claude_code_only_rejected", false, None, false)
                 }
                 InboundGateOutcome::Allowed {
                     verdict,
@@ -1292,6 +1478,7 @@ async fn handle_anthropic_shadow(
                     "allowed",
                     *strict_passthrough,
                     extract_device_id(&headers, verdict.user_id.as_ref()),
+                    verdict.official,
                 ),
             };
             let raw_sse = evaluate_raw_sse_gate(&RawSseGateInput {
@@ -1338,6 +1525,11 @@ async fn handle_anthropic_shadow(
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
                     messages_tail_text: shadow_tail_text,
+                    is_auto_mode_classifier:
+                        gateway_proto::inbound::is_verified_auto_mode_classifier(
+                            &inbound.body_json,
+                            is_official_cc,
+                        ),
                 };
                 match dp.pre_dispatch.evaluate(&input).await {
                     Ok(PreDispatchDecision::Allow) => "allow",
@@ -1387,7 +1579,7 @@ pub(crate) async fn authenticate_and_peek_quota(
         .map(|(rec, _)| rec)
 }
 
-async fn authenticate_and_gate_quota(
+pub(crate) async fn authenticate_and_gate_quota(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
     headers: &http::HeaderMap,
@@ -1597,21 +1789,45 @@ async fn handle_unified_http(
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
+    let req_id = resolve_request_id(req.headers());
+    let resp =
+        handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+}
+
+async fn handle_unified_http_inner(
+    state: &GatewayHttpState,
+    endpoint_kind: InboundEndpointKind,
+    proto: WireProtocol,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let is_explicit_gap = crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(
+        req.uri().path(),
+        req.headers(),
+    );
 
     // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
     // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
     // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
-    if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
-        let (parser, _, _) =
-            gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
-        let url_model = parser.default_model.unwrap_or_default();
-        let enabled = to_enabled_target_platforms(state.dataplane_platforms);
-        let can_handle = state.dataplane_platforms.gemini
-            || state.dataplane_platforms.api
-            || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
+    // Standalone / explicitly Google AI Plan requests are strictly Rust-native and never fall back to Node.
+    if !is_explicit_gap {
+        if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
+            let (parser, _, _) =
+                gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
+            let url_model = parser.default_model.unwrap_or_default();
+            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
+            let can_handle = state.dataplane_platforms.gemini
+                || state.dataplane_platforms.api
+                || gateway_upstream::classify_model_family_and_virtual_pool(
+                    &endpoint_kind,
+                    &url_model,
+                )
                 .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
-        if !can_handle {
-            return proxy_http_streaming(state, req, inflight).await;
+            if !can_handle {
+                return mark_node_proxied(proxy_http_streaming(state, req, inflight).await);
+            }
         }
     }
 
@@ -1624,10 +1840,16 @@ async fn handle_unified_http(
         );
     };
 
-    let body_limit = crate::config::resolve_inbound_body_limit_bytes(
-        &dp.fleet_store.routing().raw,
-        state.max_body_bytes,
-    );
+    let body_ceiling = if is_explicit_gap {
+        state.max_body_bytes.max(100 * 1024 * 1024)
+    } else {
+        state.max_body_bytes
+    };
+    let body_limit = if is_explicit_gap {
+        body_ceiling
+    } else {
+        crate::config::resolve_inbound_body_limit_bytes(&dp.fleet_store.routing().raw, body_ceiling)
+    };
     let (mut parts, body) = req.into_parts();
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
@@ -1672,7 +1894,7 @@ async fn handle_unified_http(
 
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
-    if !state.dataplane_platforms.all_enabled() {
+    if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
         let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
             .ok()
             .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
@@ -1714,7 +1936,7 @@ async fn handle_unified_http(
                 }
                 if !gemini_key_override {
                     let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                    return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
                 }
             }
         }
@@ -1735,19 +1957,7 @@ async fn handle_unified_http(
         Err(resp) => return resp,
     };
 
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            CompactString::from(format!("gw_{now:x}"))
-        });
+    // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
     // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
     // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
@@ -1770,7 +1980,7 @@ async fn handle_unified_http(
     let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
-        request_id: req_id,
+        request_id: req_id.clone(),
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -1791,7 +2001,7 @@ async fn handle_unified_http(
                     .await;
             }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            proxy_http_streaming(state, rebuilt, inflight).await
+            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -1975,16 +2185,9 @@ impl AgentSessionBillingCtx {
         } else {
             None
         };
-        let routing_snap = self.dp.fleet_store.routing();
-        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
-            None,
-            None,
-            None,
-            Some(&self.inbound_body),
-            resolved_model,
-            Some(&routing_snap.raw),
-        );
-        drop(routing_snap);
+        // Agent sessions expose no final transformed payload; preserve caller intent only.
+        let reasoning_effort =
+            gateway_upstream::reasoning_effort_of_inbound(&self.inbound_body).map(str::to_owned);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
@@ -2041,7 +2244,11 @@ impl AgentSessionBillingCtx {
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
             reasoning_effort,
-            group_id: Some(1),
+            vm_owner_user_id: self
+                .dp
+                .engine
+                .resolve_vm_owner_user_id(Some(self.vm_id.as_str())),
+            group_id: group_id_for_log(&self.api_key),
             upstream_status: Some(status as i32),
             upstream_type,
             ..UsageLogRow::default()
@@ -2092,6 +2299,17 @@ pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requeste
 
 async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+}
+
+async fn handle_agent_sessions_http_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
@@ -2237,14 +2455,7 @@ async fn handle_agent_sessions_http(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| CompactString::from(format!("ags_{now_ns:x}")));
+    // `req_id` is resolved once at `handle_agent_sessions_http` entry (RFC 4122 UUID v4 fallback).
 
     let public_session_id = body_json
         .get("session_id")
@@ -2427,7 +2638,7 @@ async fn handle_agent_sessions_http(
                     api_key_id: Some(api_key.id.to_string()),
                     user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
                     rate_multiplier: Some(api_key.rate_multiplier),
-                    group_id: Some(1),
+                    group_id: group_id_for_log(&api_key),
                     via: Some("rust-scheduler".to_owned()),
                     upstream_type: None,
                     attempt_count: Some(0),
@@ -2588,6 +2799,7 @@ async fn handle_agent_sessions_http(
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: vm_exit_id.clone(),
+                        ..Default::default()
                     },
                     Some(ttft_ms),
                 );
@@ -2708,6 +2920,7 @@ async fn handle_agent_sessions_http(
                                                 quota_headers: None,
                                                 cooldown_scope: None,
                                                 exit_id: st.exit_id.clone(),
+                                                ..Default::default()
                                             },
                                             Some(ttft_ms),
                                         );
@@ -2761,6 +2974,7 @@ async fn handle_agent_sessions_http(
                                             quota_headers: None,
                                             cooldown_scope: None,
                                             exit_id: st.exit_id.clone(),
+                                            ..Default::default()
                                         },
                                         None,
                                     );
@@ -2843,6 +3057,7 @@ async fn handle_agent_sessions_http(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id.clone(),
+                    ..Default::default()
                 },
                 None,
             );
@@ -2886,6 +3101,7 @@ async fn handle_agent_sessions_http(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id,
+                    ..Default::default()
                 },
                 None,
             );
@@ -3456,9 +3672,15 @@ pub(crate) async fn proxy_http_streaming(
         }
     };
 
+    let incoming_host = req.headers().get(header::HOST).cloned().or_else(|| {
+        req.uri()
+            .authority()
+            .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+    });
+
     *req.uri_mut() = target_uri;
     strip_hop_by_hop_headers(req.headers_mut(), false);
-    if let Ok(host_val) = HeaderValue::from_str(&state.node_addr) {
+    if let Some(host_val) = incoming_host.or_else(|| HeaderValue::from_str(&state.node_addr).ok()) {
         req.headers_mut().insert(header::HOST, host_val);
     }
 
@@ -3530,13 +3752,16 @@ async fn proxy_websocket_upgrade(
     let mut up_req_builder = http::Request::builder()
         .method(req.method().clone())
         .uri(path_and_query);
+    let mut has_host = false;
     for (k, v) in req.headers() {
         if k == header::HOST {
-            continue;
+            has_host = true;
         }
         up_req_builder = up_req_builder.header(k, v);
     }
-    up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    if !has_host {
+        up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    }
 
     let up_req = match up_req_builder.body(Body::empty()) {
         Ok(r) => r,

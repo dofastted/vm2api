@@ -6,8 +6,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::error::ProtoError;
 use crate::inbound::{
-    AnthropicInboundRequest, OfficialCcTier, is_official_claude_tool_name_with_spec,
-    is_official_environment_block, text_matches_clone_signature,
+    AnthropicInboundRequest, OfficialCcTier, is_official_environment_block,
+    text_matches_clone_signature,
 };
 use crate::spec::{ClaudeCodeSpec, current_spec};
 use crate::tool_id::{
@@ -1263,6 +1263,38 @@ pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn has_valid_three_segment_mcp_name(name: &str) -> bool {
+    is_valid_anthropic_tool_name(name)
+        && name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
+}
+
+/// Sanitize an invalid caller tool name into a valid flat Anthropic identifier
+/// (`^[A-Za-z0-9_-]{1,64}$`), mapping disallowed characters to `'_'`, capping length
+/// at 64 bytes (fallback `"tool"` if empty), and collapsing malformed leading `"mcp__"`
+/// to `"mcp_"` when it does not form 3 valid non-empty `__`-delimited segments.
+pub fn sanitize_flat_anthropic_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("tool");
+    } else if out.starts_with("mcp__") && !has_valid_three_segment_mcp_name(&out) {
+        out = format!("mcp_{}", &out[5..]);
+    }
+    out
+}
+
 pub fn wire_tool_name(
     name: &str,
     official: bool,
@@ -1282,42 +1314,31 @@ pub fn wire_tool_name(
     )
 }
 
-/// Compute the wire tool name using `spec`:
-/// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
-///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
-///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__` prefix rewriting completely!
-/// - Otherwise preserves official builtin / server tools on official traffic and prefixes
-///   non-builtin tools with `mcp__` when `rewrite_tools == true`.
+/// Compute the flat wire tool name using `spec`:
+/// - Returns `name` verbatim when empty or `!rewrite_tools`.
+/// - Preserves valid 3-segment `mcp__<server>__<tool>` identifiers.
+/// - Preserves any valid non-`mcp__` Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`) 1:1.
+/// - Otherwise sanitizes invalid / overlong / malformed-2-segment names via
+///   [`sanitize_flat_anthropic_tool_name`].
 pub fn wire_tool_name_with_spec(
     name: &str,
-    official: bool,
-    verified_official_direct: bool,
+    _official: bool,
+    _verified_official_direct: bool,
     rewrite_tools: bool,
-    tool: Option<&Value>,
-    allow_classifier_tool: bool,
-    spec: &ClaudeCodeSpec,
+    _tool: Option<&Value>,
+    _allow_classifier_tool: bool,
+    _spec: &ClaudeCodeSpec,
 ) -> String {
-    if name.is_empty() || name.starts_with("mcp__") {
+    if name.is_empty() || !rewrite_tools {
         return name.to_owned();
     }
-    if verified_official_direct
-        && spec.passthrough_verified_direct_tools()
-        && is_valid_anthropic_tool_name(name)
-    {
+    if has_valid_three_segment_mcp_name(name) {
         return name.to_owned();
     }
-    if let Some(rest) = name.strip_prefix("mcp_") {
-        return format!("mcp__{rest}");
-    }
-    if !rewrite_tools {
+    if !name.starts_with("mcp__") && is_valid_anthropic_tool_name(name) {
         return name.to_owned();
     }
-    if official
-        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
-    {
-        return name.to_owned();
-    }
-    format!("mcp__{name}")
+    sanitize_flat_anthropic_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
@@ -1356,12 +1377,16 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
     }
     let mut tool_by_name: HashMap<String, Value> = HashMap::new();
     let mut declared: HashSet<String> = HashSet::new();
+    let mut custom_declared: HashSet<String> = HashSet::new();
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for t in tools {
             if let Some(name) = t.get("name").and_then(Value::as_str) {
                 if !name.is_empty() {
                     tool_by_name.insert(name.to_owned(), t.clone());
                     declared.insert(name.to_owned());
+                    if !is_anthropic_server_tool_with_spec(t, spec) {
+                        custom_declared.insert(name.to_owned());
+                    }
                 }
             }
         }
@@ -1394,6 +1419,9 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .entry(name.to_owned())
                                     .or_insert_with(|| def_val.clone());
                                 declared.insert(name.to_owned());
+                                if !is_anthropic_server_tool_with_spec(def_val, spec) {
+                                    custom_declared.insert(name.to_owned());
+                                }
                             }
                         }
                     }
@@ -1404,6 +1432,8 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
 
     let mut used: HashSet<String> = HashSet::new();
     let mut assigned: HashMap<String, String> = HashMap::new();
+    let is_undeclared_provider_name =
+        |n: &str| -> bool { !custom_declared.contains(n) && spec.is_provider_tool_name(n) };
 
     let mut rename = |orig: &str, tool_obj: Option<&Value>| -> String {
         if let Some(existing) = assigned.get(orig) {
@@ -1480,7 +1510,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                 } else if btype == "tool_reference" {
                     for key in ["tool_name", "name"] {
                         if let Some(tn) = obj.get(key).and_then(Value::as_str).map(str::to_owned) {
-                            if !spec.is_provider_tool_name(&tn) {
+                            if !is_undeclared_provider_name(&tn) {
                                 let wire = rename(&tn, None);
                                 if wire != tn {
                                     obj.insert(key.to_owned(), Value::String(wire));
@@ -1520,7 +1550,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     if let Some(name) =
                                         tobj.get(key).and_then(Value::as_str).map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&name) {
+                                        if !is_undeclared_provider_name(&name) {
                                             let wire = rename(&name, None);
                                             if wire != name {
                                                 tobj.insert(key.to_owned(), Value::String(wire));
@@ -1535,7 +1565,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                 if let Some(name) =
                                     tobj.get("name").and_then(Value::as_str).map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&name) {
+                                    if !is_undeclared_provider_name(&name) {
                                         let wire = rename(&name, Some(&tool_snapshot));
                                         if wire != name {
                                             tobj.insert("name".to_owned(), Value::String(wire));
@@ -1549,7 +1579,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                             if let Some(name) =
                                 obj.get(key).and_then(Value::as_str).map(str::to_owned)
                             {
-                                if !spec.is_provider_tool_name(&name) {
+                                if !is_undeclared_provider_name(&name) {
                                     let wire = rename(&name, None);
                                     if wire != name {
                                         obj.insert(key.to_owned(), Value::String(wire));
@@ -1570,7 +1600,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                         .and_then(Value::as_str)
                                         .map(str::to_owned)
                                     {
-                                        if !spec.is_provider_tool_name(&tn) {
+                                        if !is_undeclared_provider_name(&tn) {
                                             let wire = rename(&tn, None);
                                             if wire != tn {
                                                 iobj.insert(
@@ -1594,7 +1624,7 @@ pub fn rewrite_tool_names_mcp_with_spec_in_place(
                                     .and_then(Value::as_str)
                                     .map(str::to_owned)
                                 {
-                                    if !spec.is_provider_tool_name(&tn) {
+                                    if !is_undeclared_provider_name(&tn) {
                                         let wire = rename(&tn, None);
                                         if wire != tn {
                                             robj.insert("tool_name".to_owned(), Value::String(wire));

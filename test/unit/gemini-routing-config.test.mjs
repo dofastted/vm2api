@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
+import { publicRoutingConfig } from '../../src/lib/admin/notify.mjs'
 import { buildRouting, validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
@@ -18,6 +19,7 @@ import {
 } from '../../src/lib/gemini/routing-config.mjs'
 import { createGeminiPanelHandler, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import {
   CRAGGEMINI_SYSTEM_PLACEMENTS,
   normalizeCragGeminiSystemPlacement,
@@ -37,8 +39,9 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(def.pool.max_sessions_per_account, 20)
   assert.equal(def.pool.eligibility_probe_interval_secs, 180)
   assert.equal(def.pool.session_idle_ttl_secs, 1800)
-  assert.equal(def.pool.timeout_ms, 300_000)
+  assert.equal(def.pool.timeout_ms, 0)
   assert.equal(def.pool.idle_timeout_ms, 180_000)
+  assert.equal(def.pool.mcp_tool_timeout_ms, 1_800_000)
   assert.equal(def.sticky.ttl_seconds, 1800)
   assert.equal(def.shm.require_shm, true)
   assert.equal(def.shm.request_mb, 16)
@@ -92,16 +95,38 @@ test('routing-config defaults, validation, merge, and protocol gating', () => {
   assert.equal(disabledCheck.code, 'gemini_disabled')
   assert.equal(disabledCheck.status, 403)
 
-  // Default routing.json ships aligned 180s idle / 300s turn timeouts (never legacy 15s / 120s).
+  // Default routing.json ships aligned 180s idle / unlimited (0) turn timeout / 3600s session idle TTL.
   const shippedRouting = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
   assert.equal(shippedRouting.gemini.pool.idle_timeout_ms, 180_000)
-  assert.equal(shippedRouting.gemini.pool.timeout_ms, 300_000)
+  assert.equal(shippedRouting.gemini.pool.timeout_ms, 0)
+  assert.equal(shippedRouting.gemini.pool.session_idle_ttl_secs, 3600)
+  assert.equal(shippedRouting.gemini.pool.mcp_tool_timeout_ms, 1_800_000)
 
   // Persisted legacy 15s idle_timeout_ms (and paired 120s timeout_ms) lift to SSOT defaults,
   // while explicit non-legacy values remain untouched.
   const liftedPair = normalizeGeminiRouting({ pool: { timeout_ms: 120_000, idle_timeout_ms: 15_000 } })
   assert.equal(liftedPair.pool.idle_timeout_ms, 180_000)
-  assert.equal(liftedPair.pool.timeout_ms, 300_000)
+  assert.equal(liftedPair.pool.timeout_ms, 0)
+
+  // Long-task (>10m) bounds: timeout_ms=0 or 100..=3_600_000, mcp_tool_timeout_ms 100..=3_600_000
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        pool: {
+          timeout_ms: 0,
+          first_byte_timeout_ms: 900_000,
+          idle_timeout_ms: 1_200_000,
+          mcp_tool_timeout_ms: 3_600_000,
+        },
+      },
+    }),
+  )
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { timeout_ms: 3_600_001 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { mcp_tool_timeout_ms: 3_600_001 } } }), {
+    code: 'invalid_gemini_pool',
+  })
 
   const liftedIdleOnly = normalizeGeminiRouting({ pool: { timeout_ms: 240_000, idle_timeout_ms: 15_000 } })
   assert.equal(liftedIdleOnly.pool.idle_timeout_ms, 180_000)
@@ -1548,4 +1573,151 @@ test('craggemini_system_placement SSOT default, alias normalization, strict vali
     ).data.compatibility.craggemini_system_placement,
     'contents',
   )
+})
+
+test('Node thin preservation glue retains gemini.official_forward and masks oauth_client_secret', () => {
+  const existing = {
+    ...DEFAULT_GEMINI_ROUTING,
+    official_forward: {
+      enabled: true,
+      default_transport: 'auto_fallback',
+      user_agent: 'pi/0.68.0',
+      oauth_client_id: 'custom-client.apps.googleusercontent.com',
+      oauth_client_secret: 'test-oauth-client-secret-value',
+    },
+  }
+  assert.doesNotThrow(() =>
+    validateGeminiRoutingPatch({
+      gemini: {
+        official_forward: {
+          user_agent: 'custom-ua/2.0',
+          oauth_client_secret: '********',
+        },
+      },
+    }),
+  )
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { official_forward: 'bad' } }), {
+    code: 'invalid_gemini_routing',
+  })
+
+  // Unrelated pool patch must NOT drop Rust-owned official_forward.
+  const afterPoolPatch = mergeGeminiRouting(existing, { pool: { strategy: 'fill' } })
+  assert.equal(afterPoolPatch.official_forward?.oauth_client_secret, 'test-oauth-client-secret-value')
+  assert.equal(afterPoolPatch.official_forward?.default_transport, 'auto_fallback')
+
+  // Patching official_forward with masked placeholder preserves existing secret.
+  const afterMaskedPatch = mergeGeminiRouting(existing, {
+    official_forward: { user_agent: 'custom-ua/2.0', oauth_client_secret: '********' },
+  })
+  assert.equal(afterMaskedPatch.official_forward?.user_agent, 'custom-ua/2.0')
+  assert.equal(afterMaskedPatch.official_forward?.oauth_client_secret, 'test-oauth-client-secret-value')
+
+  // publicRoutingConfig must mask oauth_client_secret so panel reads never leak plaintext.
+  const pub = publicRoutingConfig({ gemini: afterMaskedPatch })
+  assert.equal(pub.gemini.official_forward.oauth_client_secret, '********')
+  assert.equal(afterMaskedPatch.official_forward.oauth_client_secret, 'test-oauth-client-secret-value')
+})
+
+test('createRoutingRuntime preserves Rust-written disk gemini.official_forward across stale Node saves', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-official-forward-ssot-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const routingFile = path.join(root, 'routing.json')
+
+  // Initial Node in-memory routingConfig does NOT know about Rust's official_forward yet.
+  const staleInMemory = {
+    compatibility: { craggemini_persona_preset: 'official_full', craggemini_inbound_system_mode: 'default' },
+    gemini: { enabled: true },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(staleInMemory))
+
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root }, limits: { max_body_bytes: 1024 * 1024 } },
+    routingConfigPath: routingFile,
+    routingConfig: staleInMemory,
+    stickyRouter: { stats: () => ({}), reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+
+  // Simulate Rust `PUT /api/panel/gemini/google-ai-plan/config` writing official_forward to routing.json on disk.
+  const rustUpdatedOnDisk = {
+    ...staleInMemory,
+    gemini: {
+      ...staleInMemory.gemini,
+      official_forward: {
+        enabled: true,
+        default_transport: 'google_ai_plan',
+        user_agent: 'vm2api-rust/2.0',
+        oauth_client_secret: 'test-rust-owned-client-secret',
+      },
+    },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(rustUpdatedOnDisk))
+
+  // Now Node saves an unrelated compatibility patch using its stale in-memory state.
+  await runtime.persistRoutingPatch({
+    compatibility: { craggemini_system_placement: 'system_prompt_append' },
+  })
+
+  const onDiskAfterNodeSave = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+  assert.equal(onDiskAfterNodeSave.compatibility.craggemini_system_placement, 'system_prompt_append')
+  assert.equal(onDiskAfterNodeSave.gemini?.official_forward?.enabled, true)
+  assert.equal(onDiskAfterNodeSave.gemini?.official_forward?.user_agent, 'vm2api-rust/2.0')
+  assert.equal(onDiskAfterNodeSave.gemini?.official_forward?.oauth_client_secret, 'test-rust-owned-client-secret')
+})
+
+test('gemini_slot_prefs preserves Rust-owned transport_mode across unrelated Node patches', () => {
+  const store = {
+    'gem-transport-1': { weight: 20, transport_mode: 'auto_fallback' },
+    'gem-transport-2': { transport_mode: 'google_ai_plan' },
+    'gem-transport-bad': { transport_mode: 'bogus_mode' },
+  }
+  const settingsRepo = {
+    get: () => ({ ...store }),
+    set: (_k, v) => {
+      for (const k of Object.keys(store)) delete store[k]
+      Object.assign(store, v)
+    },
+  }
+  const prefs = createGeminiSlotPrefs({ settingsRepo })
+  assert.equal(prefs.get('gem-transport-1').transport_mode, 'auto_fallback')
+  assert.equal(prefs.resolved('gem-transport-1').transport_mode, 'auto_fallback')
+  assert.equal(prefs.get('gem-transport-2').transport_mode, 'google_ai_plan')
+  assert.equal(prefs.get('gem-transport-bad').transport_mode, 'inherit')
+  assert.equal(prefs.resolved('gem-transport-bad').transport_mode, 'inherit')
+
+  // Unrelated patch must preserve valid transport_mode and drop invalid ones.
+  prefs.patch('gem-transport-1', { weight: 42 })
+  assert.equal(store['gem-transport-1']?.transport_mode, 'auto_fallback')
+  assert.equal(store['gem-transport-1']?.weight, 42)
+  prefs.patch('gem-transport-bad', { weight: 15 })
+  assert.equal(store['gem-transport-bad']?.transport_mode, undefined)
+  assert.equal(store['gem-transport-bad']?.weight, 15)
+})
+
+test('gemini routing-config validates, merges, and normalizes default_google_search', () => {
+  assert.equal(DEFAULT_GEMINI_ROUTING.default_google_search, true)
+  assert.equal(normalizeGeminiRouting({}).default_google_search, true)
+  assert.equal(normalizeGeminiRouting({ default_google_search: false }).default_google_search, false)
+  assert.equal(normalizeGeminiRouting({ default_google_search: true }).default_google_search, true)
+  assert.equal(normalizeGeminiRouting({ default_google_search: 'no' }).default_google_search, true)
+
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { default_google_search: true } }))
+  assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { default_google_search: false } }))
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { default_google_search: 'false' } }), {
+    code: 'invalid_gemini_routing',
+  })
+
+  const disabled = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { default_google_search: false })
+  assert.equal(disabled.default_google_search, false)
+  assert.equal(disabled.official_passthrough, true)
+
+  // Unrelated patch must preserve explicit default_google_search=false
+  const afterPoolPatch = mergeGeminiRouting(disabled, { pool: { strategy: 'fill' } })
+  assert.equal(afterPoolPatch.default_google_search, false)
+  assert.equal(afterPoolPatch.pool.strategy, 'fill')
+
+  const reEnabled = mergeGeminiRouting(afterPoolPatch, { default_google_search: true })
+  assert.equal(reEnabled.default_google_search, true)
 })

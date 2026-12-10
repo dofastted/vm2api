@@ -16,6 +16,35 @@ pub const QUEUE_KEEPALIVE_DELAY_MAX_MS: u64 = 90_000;
 static CLI_VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)claude-cli/(\d+\.\d+\.\d+)").unwrap());
 
+static CODEX_USER_AGENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*codex(?:[_-][A-Za-z0-9_-]*|\s[^/]*)?/").unwrap());
+
+pub fn should_use_codex_responses_keepalive(user_agent: &str) -> bool {
+    CODEX_USER_AGENT_RE.is_match(user_agent)
+}
+
+/// No response payload: a heartbeat must not replace response metadata or output.
+pub fn build_codex_responses_keepalive() -> Bytes {
+    Bytes::from_static(
+        b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n",
+    )
+}
+
+/// Stateless raw-stream heartbeat selection; Gemini disables SSE comments
+/// (matching `src/lib/protocol/stream-keepalive.mjs`), Codex Responses uses
+/// `response.in_progress`, and other protocols retain SSE comments.
+pub fn resolve_raw_stream_keepalive(protocol: &str, user_agent: &str) -> Bytes {
+    let norm = protocol.trim().to_ascii_lowercase();
+    if norm == "google.gemini" || norm == "gemini" {
+        return Bytes::new();
+    }
+    if protocol == "openai.responses" && should_use_codex_responses_keepalive(user_agent) {
+        build_codex_responses_keepalive()
+    } else {
+        build_comment_keepalive()
+    }
+}
+
 /// Compute queue keepalive delay (ms), strictly capped at `<= 90_000` ms for Cloudflare 524 protection.
 pub fn queue_keepalive_delay_ms(
     routing: Option<&Value>,
@@ -197,7 +226,7 @@ impl KeepaliveState {
             return None;
         }
         if protocol != "anthropic.messages" {
-            return Some(build_comment_keepalive());
+            return Some(resolve_raw_stream_keepalive(protocol, user_agent));
         }
         if should_use_claude_code_noop_delta_keepalive(user_agent) {
             if let (Some(idx), Some(dt)) = (self.block_index, self.delta_type.as_deref()) {

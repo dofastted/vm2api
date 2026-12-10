@@ -177,14 +177,28 @@ function isSuccess(summary) {
  * drop the oldest messages first: the newest turns and tool results are the
  * part most likely to explain a refusal, so they are always kept.
  */
+function stripUnpairedEdgeSurrogates(str) {
+  if (!str) return ''
+  let start = 0
+  let end = str.length
+  const first = str.charCodeAt(0)
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1
+  if (end > start) {
+    const last = str.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  }
+  return start === 0 && end === str.length ? str : str.slice(start, end)
+}
+
 export function serializeEvidenceBody(body, maxChars) {
   const redacted = redactImagePayloads(body)
   let raw = redactSecrets(redacted)
   if (raw.length <= maxChars) return { raw, trim: null }
   const messages = Array.isArray(redacted?.messages) ? redacted.messages : null
   if (!messages || messages.length < 2) {
+    const tail = stripUnpairedEdgeSurrogates(raw.slice(Math.max(0, raw.length - maxChars)))
     return {
-      raw: JSON.stringify({ _truncated: true, _chars: raw.length, tail: raw.slice(raw.length - maxChars) }),
+      raw: JSON.stringify({ _truncated: true, _chars: raw.length, tail }),
       trim: { mode: 'tail', original_chars: raw.length },
     }
   }
@@ -205,7 +219,7 @@ export function serializeEvidenceBody(body, maxChars) {
         : JSON.stringify({
             _truncated: true,
             _chars: candidate.length,
-            tail: candidate.slice(candidate.length - maxChars),
+            tail: stripUnpairedEdgeSurrogates(candidate.slice(Math.max(0, candidate.length - maxChars))),
           }),
     dropped,
   }
@@ -457,6 +471,18 @@ export class EvidenceStore {
     }
   }
 
+  _resolveContainedPath(relPath) {
+    if (typeof relPath !== 'string' || !relPath.trim() || path.isAbsolute(relPath)) {
+      throw new Error('invalid evidence relative path')
+    }
+    const rootAbs = path.resolve(this.root)
+    const abs = path.resolve(rootAbs, relPath)
+    if (!abs.startsWith(rootAbs + path.sep)) {
+      throw new Error('evidence path escapes evidence root')
+    }
+    return abs
+  }
+
   /** Delete the row first; the file goes only if the row did (never a row without its file). */
   _removeRow(row, { onlyIfReplaceable = false } = {}) {
     let deleted = 0
@@ -470,7 +496,10 @@ export class EvidenceStore {
     }
     if (deleted > 0) {
       try {
-        fs.rmSync(path.join(this.root, row.path), { force: true })
+        const abs = this._resolveContainedPath(row.path)
+        if (!fs.lstatSync(abs).isSymbolicLink()) {
+          fs.rmSync(abs, { force: true })
+        }
       } catch {}
     }
     return deleted
@@ -488,7 +517,11 @@ export class EvidenceStore {
     }
     if (deleted > 0) {
       try {
-        await fs.promises.rm(path.join(this.root, row.path), { force: true })
+        const abs = this._resolveContainedPath(row.path)
+        const st = await fs.promises.lstat(abs)
+        if (!st.isSymbolicLink()) {
+          await fs.promises.rm(abs, { force: true })
+        }
       } catch {}
     }
     return deleted
@@ -575,12 +608,17 @@ export class EvidenceStore {
   async read(evidenceId) {
     const row = await this.repo.getAsync(evidenceId)
     if (!row) return null
-    const gz = await fs.promises.readFile(path.join(this.root, row.path))
-    const text = (await gunzip(gz)).toString('utf8')
+    const abs = this._resolveContainedPath(row.path)
+    const st = await fs.promises.lstat(abs)
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error('evidence target must be a regular file')
+    }
+    const gz = await fs.promises.readFile(abs)
+    const maxOutputLength = Math.max(this.config.max_body_mb * 4, 128) * 1024 * 1024
+    const text = (await gunzip(gz, { maxOutputLength })).toString('utf8')
     const sha256 = crypto.createHash('sha256').update(text).digest('hex')
     return { meta: row, integrity_ok: sha256 === row.sha256, record: JSON.parse(text) }
   }
-
   /** Remove expired unpinned evidence, then enforce the byte budget. Pinned rows are never removed. */
   cleanup() {
     const nowMs = this._now()

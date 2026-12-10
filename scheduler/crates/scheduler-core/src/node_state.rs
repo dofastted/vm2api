@@ -67,6 +67,7 @@ pub struct ModelCooldownEntry {
 #[derive(Clone, Debug)]
 pub struct RecentStickSlot {
     pub session_id: CompactString,
+    pub machine_id: Option<CompactString>,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
 }
@@ -249,6 +250,10 @@ pub struct NodeMutable {
     pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
+    /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
+    /// shared account whose Google AI Plan OAuth is ready) so CRAG seat license expiry does
+    /// not block scheduling without mutating the underlying `crag_license_ok` telemetry bit.
+    pub bypass_crag_license_gate: bool,
     pub temp_unschedulable_until_ms: Option<u64>,
     pub temp_unschedulable_reason: Option<CompactString>,
     /// Set after any telemetry update to `temp_unschedulable_until_ms` (park, clear, or `0`).
@@ -275,6 +280,7 @@ pub struct NodeMutable {
     /// Subset of `live_leases` that have confirmed first-byte / HTTP 200 (`commit()`).
     pub committed_leases: HashSet<LeaseId>,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
+    pub active_session_machines: HashMap<ScopedSessionKey, CompactString>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
@@ -315,6 +321,7 @@ impl Default for NodeMutable {
             daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
+            bypass_crag_license_gate: false,
             temp_unschedulable_until_ms: None,
             temp_unschedulable_reason: None,
             temp_park_live_authoritative: false,
@@ -336,6 +343,7 @@ impl Default for NodeMutable {
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
             active_sessions: HashMap::new(),
+            active_session_machines: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             held_seats: HashMap::new(),
@@ -359,6 +367,19 @@ impl Default for NodeMutable {
 
 impl NodeMutable {
     #[inline]
+    pub fn effective_crag_license_ok(&self) -> bool {
+        self.crag_license_ok || self.bypass_crag_license_gate
+    }
+
+    #[inline]
+    pub fn effective_schedulable(&self) -> bool {
+        self.schedulable
+            || (self.bypass_crag_license_gate
+                && !self.dataplane_locked_unschedulable
+                && is_crag_side_unschedulable_reason(self.unschedulable_reason.as_deref()))
+    }
+
+    #[inline]
     pub fn has_committed_in_flight(&self) -> bool {
         !self.committed_leases.is_empty()
     }
@@ -368,7 +389,7 @@ impl NodeMutable {
         if self.kernel_busy {
             f |= FLAG_KERNEL_BUSY;
         }
-        if !self.schedulable {
+        if !self.effective_schedulable() {
             f |= FLAG_UNSCHEDULABLE;
         }
         if self.permanent_unschedulable {
@@ -380,7 +401,7 @@ impl NodeMutable {
         if !self.proxy_ready {
             f |= FLAG_PROXY_NOT_READY;
         }
-        if !self.crag_license_ok {
+        if !self.effective_crag_license_ok() {
             f |= FLAG_LICENSE_INVALID;
         }
         if self.host_memory_pressure {
@@ -477,6 +498,7 @@ impl NodeMutable {
     pub fn record_recent_session(
         &mut self,
         session_id: &str,
+        machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
         fast: &AtomicNodeFast,
@@ -484,16 +506,23 @@ impl NodeMutable {
         if session_id.is_empty() {
             return;
         }
+        let mid = machine_id
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from);
         if let Some(slot) = self
             .recent_sessions
             .iter_mut()
             .find(|s| s.session_id.as_str() == session_id)
         {
+            if mid.is_some() {
+                slot.machine_id = mid;
+            }
             slot.last_seen_ms = slot.last_seen_ms.max(last_seen_ms);
             slot.expires_at_ms = expires_at_ms;
         } else if self.recent_sessions.len() < 4 {
             self.recent_sessions.push(RecentStickSlot {
                 session_id: CompactString::from(session_id),
+                machine_id: mid,
                 last_seen_ms,
                 expires_at_ms,
             });
@@ -506,6 +535,7 @@ impl NodeMutable {
             if last_seen_ms >= min_slot.last_seen_ms {
                 self.recent_sessions[min_idx] = RecentStickSlot {
                     session_id: CompactString::from(session_id),
+                    machine_id: mid,
                     last_seen_ms,
                     expires_at_ms,
                 };
@@ -550,13 +580,14 @@ impl NodeMutable {
         source: TelemetrySource,
     ) -> bool {
         let mut became_freer = false;
+        let prev_eff_sched = self.effective_schedulable();
+        let prev_eff_lic = self.effective_crag_license_ok();
 
         if control_plane_only {
-            let dp_locked = self.dataplane_locked_unschedulable
-                || (!self.schedulable
-                    && is_dataplane_hard_unschedulable_reason(
-                        self.unschedulable_reason.as_deref(),
-                    ));
+            // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
+            // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
+            // `oauth_revoked` must stay clearable by ControlPlane once credentials are re-imported.
+            let dp_locked = self.dataplane_locked_unschedulable;
             if let Some(v) = upd.schedulable {
                 if !v {
                     self.schedulable = false;
@@ -766,6 +797,11 @@ impl NodeMutable {
                 }
                 self.kernel_busy = v;
             }
+        }
+        if (!prev_eff_sched && self.effective_schedulable())
+            || (!prev_eff_lic && self.effective_crag_license_ok())
+        {
+            became_freer = true;
         }
         became_freer
     }
@@ -1069,6 +1105,18 @@ impl NodeRuntimeState {
         st.sync_fast(&self.fast);
     }
 
+    pub fn set_bypass_crag_license_gate(&self, bypass: bool) -> bool {
+        let mut st = self.inner.lock();
+        if st.bypass_crag_license_gate == bypass {
+            return false;
+        }
+        let was_ok = st.effective_crag_license_ok() && st.effective_schedulable();
+        st.bypass_crag_license_gate = bypass;
+        let now_ok = st.effective_crag_license_ok() && st.effective_schedulable();
+        st.sync_fast(&self.fast);
+        !was_ok && now_ok
+    }
+
     pub fn snapshot_metrics(&self, node_cfg: &BackendNodeConfig) -> NodeMetricsSnapshot {
         let guard = self.inner.lock();
         guard.snapshot_metrics(&node_cfg.capacity)
@@ -1160,6 +1208,38 @@ impl NodeMetricsSnapshot {
         let used = (self.max_quota_pct().clamp(0.0, 100.0) * 100.0) as u32;
         10_000u32.saturating_sub(used)
     }
+}
+
+/// Returns `true` when `schedulable = false` telemetry stems strictly from CRAGGemini-side
+/// readiness/auth status (e.g. `disabled`, `auth_unverified`, `auth_disabled`, `env_not_ready`,
+/// `oauth_runtime_issue`, `oauth_imported`, `crag_license_invalid`, `env_*`) rather than an
+/// explicit operator disable (`manual_off`, `schedulable_false`, `manual_disabled`), ban, or
+/// proxy failure.
+pub fn is_crag_side_unschedulable_reason(reason: Option<&str>) -> bool {
+    let Some(raw) = reason else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "manual_off" | "schedulable_false" | "manual_disabled"
+        )
+        || lower.contains("ban")
+        || lower.contains("ineligible")
+        || lower.contains("proxy")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "disabled"
+            | "env_not_ready"
+            | "oauth_runtime_issue"
+            | "oauth_imported"
+            | "crag_license_invalid"
+    ) || lower.starts_with("auth_")
+        || lower.starts_with("env_")
 }
 
 pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {

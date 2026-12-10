@@ -428,6 +428,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
         self.inner.routing.load_full()
     }
 
+    fn routing_file_path(&self) -> Option<PathBuf> {
+        Some(self.inner.routing_file.clone())
+    }
+
+    fn reload_routing_now(&self) {
+        self.inner.reload_routing_forced();
+    }
+
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
         self.inner.vms.get(vm_id).map(|e| Arc::clone(e.value()))
     }
@@ -506,10 +514,18 @@ impl RuntimeViewInner {
     }
 
     fn reload_routing_if_changed(&self) {
+        self.reload_routing_inner(false);
+    }
+
+    fn reload_routing_forced(&self) {
+        self.reload_routing_inner(true);
+    }
+
+    fn reload_routing_inner(&self, force: bool) {
         let Some(sig) = FileStatSig::from_path(&self.routing_file) else {
             return;
         };
-        {
+        if !force {
             let prev = self.routing_sig.lock();
             if *prev == Some(sig) {
                 return;
@@ -918,6 +934,11 @@ pub fn parse_vm_runtime_record(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let prompt_mask_override = obj
+        .get("prompt_mask_override")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"));
     let model_denied_until = parse_model_denied_until(
         obj.get("unified")
             .and_then(|u| u.get("model_denied_until"))
@@ -967,6 +988,7 @@ pub fn parse_vm_runtime_record(
         is_kvm,
         virtual_cwd,
         persona_preset,
+        prompt_mask_override,
         model_denied_until,
         model_states,
         allowed_models,
@@ -985,6 +1007,7 @@ struct VmDbRuntimeOverlay {
     platform: Option<CompactString>,
     status: Option<CompactString>,
     schedulable: Option<bool>,
+    prompt_mask_override: Option<String>,
     model_denied_until: BTreeMap<String, u64>,
     model_states: BTreeMap<String, ModelStateRecord>,
     allowed_models: Vec<CompactString>,
@@ -1176,6 +1199,9 @@ fn apply_vm_db_overlay(rec: &mut VmRuntimeRecord, overlay: &VmDbRuntimeOverlay) 
     if rec.model_group.is_none() {
         rec.model_group = overlay.model_group.clone();
     }
+    if overlay.prompt_mask_override.is_some() {
+        rec.prompt_mask_override = overlay.prompt_mask_override.clone();
+    }
     rec.bypass_model_group_quota |= overlay.bypass_model_group_quota;
 }
 
@@ -1319,6 +1345,36 @@ async fn load_vm_db_overlays_pg(
             let ov = out.entry(vm_key).or_default();
             for (k, st) in parsed {
                 ov.model_states.insert(k, st);
+            }
+        }
+    }
+
+    let vm_cols = pg_table_columns(&client, "vms").await;
+    if vm_cols.contains("prompt_mask_override") {
+        if let Ok(rows) = client
+            .query(
+                "SELECT id, prompt_mask_override
+                 FROM vms
+                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let vm_id: String = r.get(0);
+                let raw_mask: Option<String> = r.get(1);
+                let vm_key = CompactString::from(vm_id.trim());
+                if vm_key.is_empty() {
+                    continue;
+                }
+                if let Some(norm) = raw_mask
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"))
+                {
+                    let ov = out.entry(vm_key).or_default();
+                    ov.prompt_mask_override = Some(norm);
+                }
             }
         }
     }

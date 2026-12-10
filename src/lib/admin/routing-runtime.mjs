@@ -29,6 +29,7 @@ import {
 } from '../core/config.mjs'
 
 import { accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { resolveSlotTier } from '../pool/slot-model-gate.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'
@@ -206,13 +207,13 @@ export function createRoutingRuntime(ctx) {
     return v
   }
 
+  // Inherited concurrency/RPM follow the tier the scheduler gates on (`resolveSlotTier`), so they cannot drift
+  // from dispatch: an unconfirmed `pro/default` slot keeps Pro limits until a probe confirms Max.
   function vmTierKey(vm) {
-    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
-    if (stored === 'pro' || stored === 'max') return stored
     const acc = ctx.accountQuota.repo.get(vm.claude?.account_uuid || vm.account_uuid || vm.id)
-    const accountTier = accountTierKey(acc)
-    if (accountTier !== 'default') return accountTier
-    return vm.claude?.has_access || vm.has_token ? 'pro' : accountTier
+    const stored = String(vm.account_tier || vm.claude?.account_tier || '').toLowerCase()
+    if (!vm.claude?.has_access && !vm.has_token && stored !== 'pro' && stored !== 'max') return accountTierKey(acc)
+    return resolveSlotTier(vm, acc)
   }
 
   function applyRoutingTierConcurrency(tiers, { preserveExisting = false } = {}) {
@@ -735,7 +736,20 @@ export function createRoutingRuntime(ctx) {
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
-    if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
+    if (body.sticky) {
+      const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
+      const nextSticky = { ...(draft.sticky || {}), ...patchSticky }
+      if (Object.hasOwn(patchSticky, 'session_ttl_seconds') && !Object.hasOwn(patchSticky, 'ttl_seconds')) {
+        nextSticky.ttl_seconds = patchSticky.session_ttl_seconds
+      } else if (
+        Object.hasOwn(patchSticky, 'ttl_seconds') &&
+        !Object.hasOwn(patchSticky, 'session_ttl_seconds') &&
+        Object.hasOwn(nextSticky, 'session_ttl_seconds')
+      ) {
+        nextSticky.session_ttl_seconds = patchSticky.ttl_seconds
+      }
+      draft.sticky = nextSticky
+    }
     if (body.quota) {
       const nextDailyGate = Object.prototype.hasOwnProperty.call(body.quota, 'daily_session_gate')
         ? mergeDailySessionGate(prevDailySessionGate, body.quota.daily_session_gate)
@@ -895,6 +909,28 @@ export function createRoutingRuntime(ctx) {
     if (nextRedaction) {
       draft.redaction = nextRedaction
       await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
+    }
+
+    // Preserve Rust-owned `gemini.official_forward` written directly by `kin-gateway`
+    // whenever a Node routing patch does not explicitly touch that subtree.
+    const patchesOfficialForward =
+      Boolean(body.gemini) &&
+      typeof body.gemini === 'object' &&
+      !Array.isArray(body.gemini) &&
+      Object.hasOwn(body.gemini, 'official_forward')
+    if (!patchesOfficialForward && ctx.routingConfigPath && fs.existsSync(ctx.routingConfigPath)) {
+      try {
+        const diskDoc = JSON.parse(fs.readFileSync(ctx.routingConfigPath, 'utf8'))
+        const diskOfficial = diskDoc?.gemini?.official_forward
+        if (diskOfficial && typeof diskOfficial === 'object' && !Array.isArray(diskOfficial)) {
+          draft.gemini = {
+            ...(draft.gemini && typeof draft.gemini === 'object' && !Array.isArray(draft.gemini) ? draft.gemini : {}),
+            official_forward: diskOfficial,
+          }
+        }
+      } catch {
+        // Ignore unreadable/corrupt disk file; atomicWriteJson below will rewrite cleanly.
+      }
     }
 
     fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })

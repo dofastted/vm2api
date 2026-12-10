@@ -7,7 +7,9 @@ use crate::admission::{
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
-use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::node_state::{
+    ModelCooldownEntry, NodeRuntimeState, is_dataplane_hard_unschedulable_reason,
+};
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -40,7 +42,17 @@ fn resolve_cooldown_scope(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if explicit.eq_ignore_ascii_case("fable") || explicit.eq_ignore_ascii_case("group:fable") {
+            return CompactString::const_new("group:fable");
+        }
         return CompactString::from(explicit);
+    }
+    if failure
+        .error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
+    {
+        return CompactString::const_new("group:fable");
     }
     if lease.node_type == NodeType::GeminiEnv {
         if let Some(group_scope) = lease
@@ -1343,7 +1355,12 @@ pub fn unrest_node(
                     st.node_cooldown_step = 0;
                     st.permanent_unschedulable = false;
                     st.permanent_reason = None;
-                    if st.dataplane_locked_unschedulable {
+                    if st.dataplane_locked_unschedulable
+                        || (!st.schedulable
+                            && is_dataplane_hard_unschedulable_reason(
+                                st.unschedulable_reason.as_deref(),
+                            ))
+                    {
                         st.dataplane_locked_unschedulable = false;
                         if !st.schedulable {
                             st.schedulable = true;
@@ -1819,10 +1836,7 @@ mod tests {
             error_class: ErrorClass::Timeout,
             error_signature: Some("gateway_timeout".to_owned()),
             error_message: Some("upstream gateway timed out".to_owned()),
-            exit_id: None,
-            cooldown_scope: None,
-            retry_after_sec: None,
-            quota_headers: None,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -2195,6 +2209,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 scheduler_proto::PoolMemberConfig {
@@ -2205,6 +2220,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
             ],

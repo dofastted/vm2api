@@ -8,6 +8,21 @@ vm2api 内置的是**商城代理和授权消费端**，不是收款服务。面
 
 ## 本地隔离准备
 
+Windows Docker Desktop 的数据绑定目录可能无法提供收据要求的 POSIX 权限。可以给控制面单独挂载 Linux 命名卷，例如在 Compose 覆盖文件中添加：
+
+```yaml
+services:
+  vm2api:
+    environment:
+      VM2API_CRAG_SHOP_RECEIPT_DIR: /opt/vm2api/shop-receipts
+    volumes:
+      - shop-receipts:/opt/vm2api/shop-receipts
+volumes:
+  shop-receipts:
+```
+
+此选项同时适用于 Claude 和 Gemini 商城。留空时继续使用原数据目录。已有订单的实例切换目录前，先停写并备份原密钥，将原 `crag-shop-private/receipt.key` 恢复到新卷的同一相对路径，目录权限为 `0700`，密钥权限为 `0600`，属主为控制进程用户。恢复后再启动服务。
+
 1. 按 [部署说明](DEPLOY.md) 启动官方控制面镜像；复跑本次基线固定 `ghcr.io/dofastted/vm2api:v1.4.104`。用独立容器名、仅本机可达的端口、独立数据目录和 `vms`、`share`，不要复用正在运行的实例。设备授权需要 Linux 私有运行目录；宿主订阅的数据目录需在 Linux 本地文件系统上，且目录属主与控制进程的要求一致，不使用 DrvFS 保存授权。按 Compose 约定挂载宿主 machine-id；不同实例目录并不意味着不同宿主身份。要测试新的宿主权益，使用明确允许绑定的隔离宿主；已有生产订阅时不要拿它试绑。
 2. `GET /healthz` 返回 `200`；`POST /api/panel/login` 后用 `GET /api/panel/me` 确认实际版本和管理员身份。以同源管理员会话执行写操作。将 `VM2API_CRAG_SHOP_AUTO_ACTIVATION=0` 用于本次手动验收，确保领码、核销和绑定分开验证。
 3. 本次镜像的出厂 CRAG 是 `3.0.7`。通过「内核」页或 `POST /api/panel/kernels/pull` 传 `{"kernel":"crag","tag":"payload-2026.11.15-crag-3.0.8"}` 拉取标准包，从 `GET /api/panel/kernels` 确认 `payload_tag`，不要将协议族 `v2` 当作发行版本。拉取只更新安装缓存。

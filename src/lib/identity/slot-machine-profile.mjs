@@ -177,6 +177,15 @@ export function isLegacySlotWithoutMachineProfile(vm) {
  * `machine_profile_mode: '3os'`, or `options.optIn / options.forceReseed`).
  */
 export function shouldEnable3OsMachineProfile(vm, options = {}) {
+  if (
+    vm &&
+    typeof vm === 'object' &&
+    String(vm?.runtime?.type || '')
+      .trim()
+      .toLowerCase() === 'kvm'
+  ) {
+    return false
+  }
   const opts = options && typeof options === 'object' ? options : {}
   if (opts.optIn === true || opts.allowLegacyMigration === true || opts.forceReseed === true) {
     return true
@@ -1429,7 +1438,7 @@ export function deriveSlotMachineProfile(input = {}) {
           linux_kernel,
         }
       : {}),
-    node_version: 'v24.3.0',
+    node_version: 'v26.12.1',
     shell,
     terminal,
     package_managers,
@@ -1569,7 +1578,7 @@ export function buildTelemetryIdentityFromProfile(profile) {
     platform_raw,
     deployment_environment,
     arch: profile.arch || profile.stainless_arch || 'x64',
-    node_version: profile.node_version || 'v24.3.0',
+    node_version: profile.node_version || 'v26.12.1',
     is_running_with_bun: true,
     shell: profile.shell || (osFamily === 'darwin' ? 'zsh' : 'bash'),
     terminal: profile.terminal || 'unknown',

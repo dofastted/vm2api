@@ -13,6 +13,7 @@ import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
+import { poolAllowsModel } from '../protocol/pool-model-policy.mjs'
 import { keyAllowsCatalogModel, keyAllowsModel, parseKeyAllowedModels } from './key-models.mjs'
 import {
   PLATFORM_SCOPE,
@@ -110,13 +111,17 @@ export function keyScopeFromRecord(rec) {
   if (!rec) return { group_type: 'all', allowed_vms: [], vm_pool_id: null }
   const group_type = normalizeGroupType(rec.group_type) || 'all'
   const vm_pool_id = group_type === 'gemini' ? null : poolIdOf(rec.vm_pool_id)
-  const tier = normalizePermissionTier(rec.permission_tier, { fallback: 'platform' })
+  const owner_id = normalizeOwnerId(rec.owner_id)
+  const explicitTier = normalizePermissionTier(rec.permission_tier, { fallback: null })
+  let tier = explicitTier || (owner_id ? 'tenant' : 'platform')
+  if (owner_id && tier === 'platform') tier = 'tenant'
   const pinnedVms = parseAllowedVms(rec.allowed_vms)
   const keepAllVms = tier === 'resource' && group_type === 'all' && pinnedVms.length > 0
   return {
     group_type,
     allowed_vms: vm_pool_id || group_type === 'gemini' || (group_type === 'all' && !keepAllVms) ? [] : pinnedVms,
     vm_pool_id,
+    ...(tier !== 'platform' ? { permission_tier: tier } : {}),
   }
 }
 
@@ -178,7 +183,7 @@ function defaultPoolLookup(id) {
   }
   const cache = getCacheRuntime()
   if (cache?.client?.enabled && (db.engine === 'postgres' || cache.client.hasRedis)) {
-    return cache.entity.getPoolAccessSync(`vmpool:${id}`, load)
+    return cache.entity.getPoolAccessSync(`${poolEntityScopePrefix(db)}vmpool:${id}`, load)
   }
   return load()
 }
@@ -239,7 +244,10 @@ export function keyAllowsVm(scope, vm) {
  * A named pool replaces the copied allowlist. An explicit platform list
  * clears a previously bound pool. Does not check that the VM or pool exists.
  */
-export function normalizeKeyScope(input = {}, { partial = false, current = null, isApi = false } = {}) {
+export function normalizeKeyScope(
+  input = {},
+  { partial = false, current = null, isApi = false, hasPoolBinding = false } = {},
+) {
   const hasType = input.group_type != null && input.group_type !== ''
   const hasVms = input.allowed_vms != null
   const hasPool = Object.prototype.hasOwnProperty.call(input, 'vm_pool_id')
@@ -288,7 +296,7 @@ export function normalizeKeyScope(input = {}, { partial = false, current = null,
   if (group_type === 'all' && effectiveTier !== 'resource') allowed_vms = []
   const allowTenantEmptyVms =
     effectiveTier === 'tenant' && Boolean(normalizeOwnerId(input.owner_id ?? current?.owner_id))
-  if (group_type !== 'all' && allowed_vms.length === 0 && !allowTenantEmptyVms && !mixedMode) {
+  if (group_type !== 'all' && allowed_vms.length === 0 && !allowTenantEmptyVms && !mixedMode && !hasPoolBinding) {
     throw Object.assign(new Error('选择 anthropic 或 openai 时至少勾选一台 VM'), { code: 'key_vms_required' })
   }
   return { group_type, allowed_vms, vm_pool_id: null }
@@ -962,6 +970,18 @@ export function resolvePoolAccessForKey({
       effectivePool: null,
     }
   }
+  const poolAllowedModels = Array.isArray(effectivePool.allowed_models) ? effectivePool.allowed_models : []
+  if (reqModel && poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, reqModel)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'pool_unavailable',
+      reason: 'pool_model_not_allowed',
+      message: `分组池 ${effectivePool.name || effectivePool.id} 不允许使用模型 ${reqModel}`,
+      originPool,
+      effectivePool: null,
+    }
+  }
 
   const effOwnerScope = ownerScope || (isMaster ? PLATFORM_SCOPE : ownerScopeFromApiKey(key, { apiKeyKind }))
   const allowUnprefixedGemini3p = !isMaster && normalizeGroupType(key?.group_type) === 'gemini'
@@ -1043,8 +1063,52 @@ export function resolvePoolAccessForKey({
     allowedGeminiEnvIds,
     allowedEndpointIds,
     allowedModels: keyAllowedModels,
+    poolAllowedModels,
     allowUnprefixedGemini3p,
   }
+}
+
+/**
+ * Claude VM ids a managed key may reach through `poolAccess`: the admitted members of the effective pool plus,
+ * following `fallback_pool_id` (depth capped like the scheduler's `collectFallbackChainPoolIds`, cycle-safe), the
+ * enabled members of each fallback pool. A `strict_pool` key never widens into a fallback pool it was not granted
+ * (`allowedPoolIds`), matching `buildApiKeyScope` and the scheduler's `resolve_authorized_pool`. Fallback members are
+ * not pre-filtered by owner or model here: the dispatch path still applies `vmMatchesOwnerScope` and the model gates.
+ */
+export function collectAuthorizedClaudeVmIds(poolAccess, { poolsRepo = null, maxDepth = 4 } = {}) {
+  const ids = new Set()
+  for (const m of poolAccess?.allowedMembers || []) {
+    if (m?.node_type === 'claude_vm' && m.node_id) ids.add(m.node_id)
+  }
+  const startPool = poolAccess?.effectivePool
+  if (!startPool?.fallback_pool_id) return ids
+  const repo = poolsRepo || (isDbOpen() ? getSchedPoolsRepo(getDb()) : null)
+  if (!repo?.get) return ids
+  const cacheEnabled = Boolean(shouldUsePoolAccessCache(poolsRepo, null))
+  const scopePrefix = cacheEnabled ? poolEntityScopePrefix(repo.db) : ''
+  const entityCache = cacheEnabled ? getCacheRuntime().entity : null
+  const loadPoolById = (poolId) =>
+    entityCache
+      ? entityCache.getPoolAccessSync(`${scopePrefix}pool:${poolId}`, () => repo.get(poolId) || null)
+      : repo.get(poolId) || null
+  const strict = poolAccess.mode === 'strict_pool'
+  const granted = new Set(poolAccess.allowedPoolIds || [])
+  const seen = new Set([startPool.id])
+  let cur = startPool
+  while (cur?.fallback_pool_id && seen.size < maxDepth) {
+    const fbId = String(cur.fallback_pool_id).trim()
+    if (!fbId || seen.has(fbId)) break
+    seen.add(fbId)
+    const fbPool = loadPoolById(fbId)
+    if (!fbPool) break
+    if (fbPool.enabled !== false && (!strict || granted.has(fbId))) {
+      for (const m of fbPool.members || []) {
+        if (m?.enabled !== false && m.node_type === 'claude_vm' && m.node_id) ids.add(m.node_id)
+      }
+    }
+    cur = fbPool
+  }
+  return ids
 }
 
 /**
@@ -1080,9 +1144,22 @@ export function filterModelsForPoolAccess(
   }
 
   const allowedModels = Array.isArray(poolAccess.allowedModels) ? poolAccess.allowedModels : []
+  const poolAllowedModels = Array.isArray(poolAccess.poolAllowedModels)
+    ? poolAccess.poolAllowedModels
+    : Array.isArray(poolAccess.effectivePool?.allowed_models)
+      ? poolAccess.effectivePool.allowed_models
+      : []
   if (poolAccess.legacy) {
-    if (!allowedModels.length) return catalog
-    return wrap(source.filter((item) => keyAllowsCatalogModel(allowedModels, modelIdOf(item))))
+    if (!allowedModels.length && !poolAllowedModels.length) return catalog
+    return wrap(
+      source.filter((item) => {
+        const id = modelIdOf(item)
+        if (!id) return false
+        if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+        if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
+        return true
+      }),
+    )
   }
 
   const members = Array.isArray(poolAccess.allowedMembers) ? poolAccess.allowedMembers : []
@@ -1098,6 +1175,7 @@ export function filterModelsForPoolAccess(
       const id = modelIdOf(item)
       if (!id) return false
       if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+      if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
       return members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
     }),
   )

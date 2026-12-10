@@ -436,6 +436,7 @@ export function deriveDeviceIdentifiers({
   identityJson,
   fallbackMac = '',
   provider = 'gemini',
+  platform = null,
   preserveInstallationId = null,
   term = null,
 } = {}) {
@@ -533,12 +534,17 @@ export function deriveDeviceIdentifiers({
     }
   }
 
+  const effectivePlatform = String(platform || DEFAULT_UNIFIED_PLATFORM)
+    .trim()
+    .toLowerCase()
+  const isLinux = effectivePlatform === 'linux'
+
   return {
     ...common,
     clearcut_device_id: installation_id,
-    os_name: String(osRelease.name || 'Microsoft Windows 11 Pro').trim(),
-    os_version: String(osRelease.version_id || '23H2').trim(),
-    os_build: String(osRelease.version_codename || '22631').trim(),
+    os_name: String(osRelease.name || (isLinux ? 'Debian GNU/Linux' : 'Microsoft Windows 11 Pro')).trim(),
+    os_version: String(osRelease.version_id || (isLinux ? '12' : '23H2')).trim(),
+    os_build: String(osRelease.version_codename || (isLinux ? 'bookworm' : '22631')).trim(),
   }
 }
 
@@ -735,6 +741,7 @@ export function createUnifiedComputerIdentity({
     identityJson,
     fallbackMac: computer.mac,
     provider: normalizedProvider,
+    platform: normalizedPlatform,
     preserveInstallationId: effectivePreserveInstallId,
     term,
   })
@@ -1228,6 +1235,9 @@ function ensureSafeSubdir(rootDir, segments = []) {
     throw err
   }
   if (!rootSt) fs.mkdirSync(rootDir, { recursive: true, mode: 0o755 })
+  if (process.platform !== 'win32' && (!rootSt || (rootSt.mode & 0o777) !== 0o755)) {
+    fs.chmodSync(rootDir, 0o755)
+  }
   let current = rootDir
   for (const seg of segments) {
     if (!SAFE_BASENAME_RE.test(seg) || seg === '.' || seg === '..') {
@@ -1243,6 +1253,9 @@ function ensureSafeSubdir(rootDir, segments = []) {
       throw err
     }
     if (!st) fs.mkdirSync(current, { mode: 0o755 })
+    if (process.platform !== 'win32' && (!st || (st.mode & 0o777) !== 0o755)) {
+      fs.chmodSync(current, 0o755)
+    }
   }
   return current
 }
@@ -1269,6 +1282,7 @@ function writeSafeSystemTextFile(dirPath, fileName, text, { mode = 0o644 } = {})
   const tmp = path.join(dirPath, `.${fileName}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
   try {
     fs.writeFileSync(tmp, buf, { mode })
+    if (process.platform !== 'win32') fs.chmodSync(tmp, mode)
     fs.renameSync(tmp, dest)
   } catch (err) {
     try {
@@ -1534,14 +1548,26 @@ export function materializeUnifiedComputerIdentity({
     if (cleanIdentity && typeof cleanIdentity === 'object') {
       delete cleanIdentity.vm_id
       const idPath = path.join(resolvedOutDir, 'identity.json')
-      assertNotSymlinkPath(idPath)
+      const idSt = assertNotSymlinkPath(idPath)
+      if (idSt && !idSt.isFile()) {
+        const err = new Error('identity.json target is not a regular file')
+        err.code = 'invalid_computer_file'
+        throw err
+      }
       atomicWriteJson(idPath, `${JSON.stringify(cleanIdentity, null, 2)}\n`, { mode: 0o644 })
+      if (process.platform !== 'win32') fs.chmodSync(idPath, 0o644)
     }
   }
 
   const profilePath = path.join(resolvedOutDir, COMPUTER_PROFILE_FILENAME)
-  assertNotSymlinkPath(profilePath)
+  const profileSt = assertNotSymlinkPath(profilePath)
+  if (profileSt && !profileSt.isFile()) {
+    const err = new Error(`${COMPUTER_PROFILE_FILENAME} target is not a regular file`)
+    err.code = 'invalid_computer_file'
+    throw err
+  }
   atomicWriteJson(profilePath, `${JSON.stringify(nextProfile, null, 2)}\n`, { mode: 0o644 })
+  if (process.platform !== 'win32') fs.chmodSync(profilePath, 0o644)
 
   const collected = collectComputerSystemFiles(resolvedOutDir, {
     timezone: fileTz,

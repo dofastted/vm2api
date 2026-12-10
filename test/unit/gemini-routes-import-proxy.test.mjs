@@ -1815,6 +1815,94 @@ test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and
   assert.equal(listCalls, 1)
 })
 
+test('Gemini panel inventoryCache re-projects only the environments whose overlay row changed, and matches a full recompute', async () => {
+  const root = '/api/panel/gemini'
+  const { createGeminiSlotPrefs } = await import('../../src/lib/gemini/slot-prefs.mjs')
+  const slotPrefs = createGeminiSlotPrefs()
+  const owners = new Map()
+  const inflight = new Map()
+  let listCalls = 0
+  let proxyUrl = 'socks5://198.51.100.41:1080'
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
+    getProxyByIdWithAuth: () => ({ url: proxyUrl }),
+  }
+  const mkEnv = (id) => ({
+    id,
+    name: id,
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    models_discovered: true,
+    models: ['gemini-2.5-pro'],
+    account: { state: 'ok', email: `${id}@gmail.com`, quotas: [], quota_groups: [] },
+  })
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return true
+    },
+    readBody: async () => ({}),
+    inventorySwrMs: 10_000,
+    now: () => 1_000,
+    proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    geminiOwnersRepo: { getOwner: (id) => owners.get(id) ?? null },
+    geminiScheduler: { inflightOf: (id) => inflight.get(id) ?? null },
+    callHost: async (op) => {
+      if (op !== 'list') return {}
+      listCalls += 1
+      return { payload_state: 'installed', environments: [mkEnv('env-a'), mkEnv('env-b')] }
+    },
+  })
+  const get = async (suffix = '') => {
+    const res = { statusCode: null, body: null, headers: {}, setHeader() {}, writeHead() {}, end() {} }
+    await handler({ method: 'GET', url: `${root}${suffix}`, headers: {} }, res, root)
+    assert.equal(res.statusCode, 200)
+    return res.body.data.environments
+  }
+
+  const first = await get()
+  assert.deepEqual(
+    first.map((e) => e.id),
+    ['env-a', 'env-b'],
+  )
+
+  // One environment's live inflight moves: only that view is rebuilt, the other is the very same object.
+  inflight.set('env-a', 3)
+  const afterInflight = await get()
+  assert.notEqual(afterInflight[0], first[0], 'env-a overlay row changed, so its view is rebuilt')
+  assert.equal(afterInflight[0].inflight, 3)
+  assert.equal(afterInflight[1], first[1], 'env-b overlay row is unchanged, so its view is reused')
+
+  // An owner change on env-b rebuilds env-b only, and the new owner shows up in it.
+  owners.set('env-b', 'u-b')
+  const afterOwner = await get()
+  assert.equal(afterOwner[0], afterInflight[0])
+  assert.notEqual(afterOwner[1], afterInflight[1])
+  assert.equal(afterOwner[1].owner_user_id, 'u-b')
+
+  // The global part of the stamp (telemetry switch) invalidates every reused view.
+  slotPrefs.patchConfig({ telemetry_enabled: false })
+  const afterGlobal = await get()
+  assert.notEqual(afterGlobal[0], afterOwner[0])
+  assert.notEqual(afterGlobal[1], afterOwner[1])
+  // A changed proxy endpoint (same proxy id) is part of every bound environment's row.
+  proxyUrl = 'socks5://198.51.100.42:1080'
+  const afterProxy = await get()
+  assert.notEqual(afterProxy[0], afterGlobal[0])
+  assert.notEqual(afterProxy[1], afterGlobal[1])
+  assert.equal(listCalls, 1, 'overlay re-projection never goes back to the host')
+
+  // The incrementally rebuilt inventory equals a from-scratch projection of the same state.
+  const cached = await get()
+  const recomputed = await get('?refresh=1')
+  assert.equal(listCalls, 2)
+  assert.deepEqual(cached, recomputed)
+})
+
 test('AFO/panel RT import routes honor bound proxy/settings, accept top-level RT/raw_json, fail closed on invalid proxy_id, and roll back proxy-bind on authorize-rt failure', async () => {
   const proxies = [
     {
@@ -2793,4 +2881,129 @@ test('POST /package restores Gemini fingerprint, inline proxy, sequential g-01/g
   assert.equal(rAuto.body.data.environment.slot_code, 'g-03')
   assert.equal(rAuto.body.data.environment.name, 'g-03')
   assert.equal(pool.snapshot().proxies.length, countBeforeAuto)
+
+  // Explicit proxy_id / auto_allocate_proxy skips invalid/local package.proxy; unoverridden envelope fails closed
+  const rBadEnvNoOverride = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: { package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'ftp', host: 'bad' } } },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rBadEnvNoOverride.status, 400)
+
+  const overridePx2 = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.45', port: 1080 })
+  const rOverrideLocal = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: {
+        package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'local' } },
+        proxy_id: overridePx2.proxy.id,
+      },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rOverrideLocal.status, 201, JSON.stringify(rOverrideLocal.body))
+  assert.equal(rOverrideLocal.body.data.environment.proxy_id, overridePx2.proxy.id)
+
+  const autoPx2 = pool.ensureSocks({ scheme: 'socks5', host: '198.51.100.46', port: 1080 })
+  pool.update(autoPx2.proxy.id, { geo_ip: '198.51.100.46', geo_timezone: 'America/Los_Angeles' })
+  const rAutoBadProxy = await panel(
+    {
+      method: 'POST',
+      panelRole: 'admin',
+      body: {
+        package: { ...makeGemPkg('198.51.100.21'), proxy: { kind: 'ftp', host: 'bad', port: -1 } },
+        auto_allocate_proxy: true,
+      },
+    },
+    { setHeader() {} },
+    `${root}/package`,
+  )
+  assert.equal(rAutoBadProxy.status, 201, JSON.stringify(rAutoBadProxy.body))
+  assert.equal(rAutoBadProxy.body.data.environment.proxy_id, autoPx2.proxy.id)
+})
+
+async function authorizeThroughProxy(proxyFlags) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-gemini-dnsfwd-'))
+  const sockPath = path.join(tmpDir, 'control.sock')
+  const seen = []
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      let body = {}
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+      } catch {}
+      seen.push({ op: req.url.replace(/^\//, ''), body })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (req.url === '/authorize') {
+        res.end(
+          JSON.stringify({
+            attempt_id: 'attempt-1',
+            url:
+              'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=cid.apps.googleusercontent.com' +
+              '&code_challenge=challenge&code_challenge_method=S256' +
+              '&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=st',
+          }),
+        )
+        return
+      }
+      res.end(JSON.stringify({ ...baseEnv, id: 'gemini-dns-only', proxy_id: 'px-dns-only', name: 'dns-only' }))
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  const prevSock = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = sockPath
+  try {
+    const run = makePanel({
+      proxies: [
+        {
+          id: 'px-dns-only',
+          enabled: true,
+          status: 'ok',
+          owner_user_id: null,
+          url: 'socks5://user:pass@203.0.113.10:1080',
+          domain_forward: false,
+          dns_disable_svcb_https: true,
+          ...proxyFlags,
+        },
+      ],
+      callHost: callGeminiHost,
+    })
+
+    const auth = await run('POST', `${root}/environments/gemini-dns-only/authorization`)
+    assert.equal(auth.status, 200, JSON.stringify(auth.body) + ' seen=' + JSON.stringify(seen.map((x) => x.op)))
+
+    return seen.find((c) => c.op === 'authorize')
+  } finally {
+    if (prevSock === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = prevSock
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+test('authorize forces domain_forward when the proxy asks for DNS overrides', async () => {
+  // The host rejects dns_empty_types / dns_upstream without domain_forward (503,
+  // surfaced as gemini_authorization_unavailable), and every proxy row with
+  // dns_disable_svcb_https=true contributes dns_empty_types, so authorize has to
+  // promote domain_forward even when the row itself has it off.
+  const authCall = await authorizeThroughProxy({})
+  assert.deepEqual(authCall.body.egress_options, {
+    domain_forward: true,
+    dns_empty_types: [64, 65],
+  })
+})
+
+test('authorize leaves a proxy without any DNS override alone, and keeps an explicit domain_forward', async () => {
+  const plain = await authorizeThroughProxy({ dns_disable_svcb_https: false })
+  assert.equal(plain.body.egress_options, undefined, 'no DNS override means domain_forward is not forced on')
+  const forwarded = await authorizeThroughProxy({ dns_disable_svcb_https: false, domain_forward: true })
+  assert.deepEqual(forwarded.body.egress_options, { domain_forward: true })
 })

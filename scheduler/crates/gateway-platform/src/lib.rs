@@ -6,6 +6,7 @@ pub mod api_direct;
 pub mod cc_native;
 pub mod codex_oauth;
 pub mod gemini_native;
+pub mod google_interactions;
 
 use compact_str::CompactString;
 use dashmap::DashMap;

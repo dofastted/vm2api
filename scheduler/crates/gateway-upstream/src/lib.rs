@@ -7,9 +7,11 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;
 pub mod media_materialize;
+pub mod output_limiter;
 pub mod pricing;
 pub mod quota_headers;
 pub mod routing_gates;
@@ -24,9 +26,11 @@ pub use craggemini_client::*;
 pub use debug_log::*;
 pub use error::*;
 pub use failover::*;
+pub use google_ai_plan::*;
 pub use lease_guard::*;
 pub use log_fields::*;
 pub use media_materialize::*;
+pub use output_limiter::*;
 pub use pricing::*;
 pub use quota_headers::*;
 pub use routing_gates::*;
@@ -72,6 +76,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     fn sample_engine_with_claude_vm() -> Arc<SchedulerEngine> {
+        sample_engine_with_claude_vm_and_telemetry(vec![])
+    }
+
+    /// Same engine, but the bootstrap replays `initial_telemetry` (what Node sends on a scheduler restart).
+    fn sample_engine_with_claude_vm_and_telemetry(
+        initial_telemetry: Vec<NodeTelemetryUpdate>,
+    ) -> Arc<SchedulerEngine> {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
         let snap = ConfigSnapshot {
             config_version: 1,
@@ -110,6 +121,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -123,7 +135,7 @@ mod tests {
             config_snapshot: snap,
             active_sticky_bindings: vec![],
             active_penalties: vec![],
-            initial_telemetry: vec![],
+            initial_telemetry,
             sticky_reset_watermarks: vec![],
             ..Default::default()
         });
@@ -171,6 +183,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(10u16.saturating_sub(idx as u16).max(1)),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (idx as i32) + 1,
             });
         }
@@ -265,6 +278,7 @@ mod tests {
         recent: Mutex<Vec<(UsageLogRow, u64)>>,
         attempts: Mutex<Vec<RequestAttemptRow>>,
         debug: Mutex<Vec<RequestDebugRow>>,
+        merges: Mutex<Vec<(String, i64, gateway_store::ToolContinuationRecord)>>,
         inflight: Mutex<HashMap<String, InflightMeta>>,
         inflight_marks: Mutex<Vec<(String, InflightMeta)>>,
     }
@@ -285,6 +299,18 @@ mod tests {
         }
         fn enqueue_debug(&self, row: RequestDebugRow) {
             self.debug.lock().unwrap().push(row);
+        }
+        fn merge_tool_continuation(
+            &self,
+            parent_request_id: &str,
+            duration_ms: i64,
+            continuation: gateway_store::ToolContinuationRecord,
+        ) {
+            self.merges.lock().unwrap().push((
+                parent_request_id.to_owned(),
+                duration_ms,
+                continuation,
+            ));
         }
         fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
             self.inflight
@@ -539,6 +565,142 @@ mod tests {
         assert_eq!(vm1.unschedulable_reason.as_deref(), Some("auth_dead"));
     }
 
+    fn push_control_plane(
+        engine: &SchedulerEngine,
+        schedulable: bool,
+        reason: Option<&'static str>,
+    ) {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(schedulable),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    }
+
+    fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        (
+            vm1.schedulable,
+            vm1.unschedulable_reason.as_deref().map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+        // New slot: Node gate reports `no_credential` before the OAuth import, then
+        // `schedulable=true` once the credential lands. The reason text contains
+        // "credential" but it is the control plane's own verdict, not a dataplane lock.
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
+        // A scheduler restart between slot creation and the OAuth import replays Node's `initial_telemetry`.
+        // That payload is the control plane's own verdict, so the hydrated `no_credential` must be liftable.
+        let engine = sample_engine_with_claude_vm_and_telemetry(vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("no_credential"))),
+            ..Default::default()
+        }]);
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        assert_eq!(
+            vm1_state(&engine),
+            (false, Some("no_credential".to_owned()))
+        );
+
+        push_control_plane(&engine, true, None);
+        assert_eq!(vm1_state(&engine), (true, None));
+    }
+
+    #[test]
+    fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+        push_control_plane(&engine, false, Some("no_credential"));
+        let headers = HeaderMap::new();
+        apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("claude_vm:vm1"),
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+        )
+        .expect("401 auth_dead should emit dataplane telemetry");
+
+        push_control_plane(&engine, true, None);
+        let (schedulable, reason) = vm1_state(&engine);
+        assert!(!schedulable);
+        assert_eq!(reason.as_deref(), Some("auth_dead"));
+    }
+
+    #[test]
+    fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
+        // The data plane locked the node (401 `auth_dead`). A later re-bootstrap replays Node's telemetry, which can
+        // carry a different reason (or none); the lock field alone must keep the control plane from lifting it.
+        for replayed in [
+            Some(Some(CompactString::const_new("no_credential"))),
+            Some(None),
+        ] {
+            let engine = sample_engine_with_claude_vm();
+            engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+            let headers = HeaderMap::new();
+            apply_upstream_response_telemetry(
+                &engine,
+                CompactString::const_new("claude_vm:vm1"),
+                StatusCode::UNAUTHORIZED,
+                &headers,
+                Some(r#"{"error":{"type":"authentication_error","message":"invalid_grant"}}"#),
+            )
+            .expect("401 auth_dead should emit dataplane telemetry");
+            assert_eq!(vm1_state(&engine), (false, Some("auth_dead".to_owned())));
+
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-3"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: engine.config_snapshot().raw.clone(),
+                initial_telemetry: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(replayed.clone().flatten())
+                        .filter(|_| replayed.is_some()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            push_control_plane(&engine, true, None);
+            let (schedulable, _) = vm1_state(&engine);
+            assert!(
+                !schedulable,
+                "replayed reason {replayed:?} must not unlock a dataplane auth_dead lock"
+            );
+        }
+    }
+
     #[test]
     fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
         use scheduler_proto::ErrorClass;
@@ -628,6 +790,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -753,6 +916,12 @@ mod tests {
             stream_idle_timeout_ms: 5_000,
             native_handoff_v1: false,
             provider_result_v2: true,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -846,6 +1015,12 @@ mod tests {
             stream_idle_timeout_ms: 2_000,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -1188,6 +1363,111 @@ mod tests {
         t1.abort();
         t2.abort();
         t3.abort();
+    }
+
+    #[tokio::test]
+    async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
+        let h1 = Arc::new(AtomicUsize::new(0));
+        let h2 = Arc::new(AtomicUsize::new(0));
+        let reset = "4102444800"; // 2100-01-01T00:00:00Z, far beyond any ladder step
+
+        // ep1: Fable window rejected, 5h/7d still allowed. ep2: healthy.
+        let (url1, t1) = spawn_mock_http_endpoint(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.0"),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.55"),
+                ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d_oi-reset", reset),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "seven_day_overage_included",
+                ),
+            ],
+            vec![
+                br#"{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"#,
+            ],
+            Arc::clone(&h1),
+        )
+        .await;
+        let (url2, t2) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            vec![
+                b"data: {\"type\":\"message_start\"}\n\n",
+                b"data: {\"type\":\"message_stop\"}\n\n",
+            ],
+            Arc::clone(&h2),
+        )
+        .await;
+
+        let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
+        let mut fleet = MockFleetStore::default();
+        for (id, url) in [("ep1", url1), ("ep2", url2)] {
+            fleet.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                max_accounts_per_request: 2,
+                max_account_switches: 2,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+
+        let resp = runner
+            .execute_anthropic(
+                sample_ctx("req-fable-oi-1"),
+                sample_inbound_stream("claude-fable-5-2"),
+            )
+            .await
+            .expect("Fable request must fail over to ep2");
+        assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep2"));
+        let _ = collect_rx_bytes(resp.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(h1.load(Ordering::SeqCst), 1);
+
+        // ep1 is cooled for the Fable family only: the node itself stays open.
+        let live = engine.live_snapshot();
+        let ep1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "api_endpoint:ep1")
+            .unwrap();
+        assert_eq!(
+            ep1.node_cooldown_until_ms, 0,
+            "node-wide cooldown must not be set"
+        );
+        assert_eq!(ep1.active_model_cooldowns, 1);
+        assert_eq!(ep1.model_cooldowns[0].model_scope, "group:fable");
+
+        t1.abort();
+        t2.abort();
     }
 
     #[tokio::test]
@@ -1774,6 +2054,12 @@ mod tests {
             stream_idle_timeout_ms: 60,
             native_handoff_v1: false,
             provider_result_v2: false,
+            cache_ttl: None,
+            preserve_cache_breakpoints: None,
+            virtual_cwd: None,
+            first_user_prefix: None,
+            slot_switched: None,
+            is_tool_continuation: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -2378,7 +2664,7 @@ mod tests {
         );
 
         let raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
+            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}},{"name":"bad tool!","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
         );
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let ctx = sample_ctx("req-nh-1")
@@ -2392,23 +2678,24 @@ mod tests {
         let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
         wait_until_zero_leases(&engine, 1000).await;
 
-        // 1. Upstream received prepared body (tool rewritten to mcp__* and eager_input_streaming injected).
+        // 1. Upstream received prepared body (valid tool passed flat 1:1, invalid sanitized, eager_input_streaming injected).
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
         let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
-        assert!(
-            sent_tool_name.starts_with("mcp__"),
-            "expected mcp__ tool rewrite in prepared body, got {sent_tool_name}"
+        assert_eq!(
+            sent_tool_name, "my_custom_tool",
+            "expected flat 1:1 passthrough for valid custom tool, got {sent_tool_name}"
         );
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
 
         // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
         assert!(!downstream.contains("kin_outbound_headers"));
         assert!(!downstream.contains("kin_provider_result"));
-        // 3. Downstream tool name is restored back to `my_custom_tool` via StatefulTransform!
+        // 3. Downstream tool name matches `my_custom_tool`!
         assert!(
             downstream.contains("\"name\":\"my_custom_tool\""),
-            "expected restored tool name in downstream SSE, got: {downstream}"
+            "expected tool name in downstream SSE, got: {downstream}"
         );
 
         // 4. Authoritative billing from `kin_provider_result` (2000 in / 1000 out -> $0.006 + $0.015 = $0.021).
@@ -2674,9 +2961,13 @@ mod tests {
                             *body_store.lock().unwrap() = bytes.to_vec();
                             let parsed: serde_json::Value =
                                 serde_json::from_slice(&bytes).unwrap_or_default();
-                            let wire_tool_name = parsed["tools"][0]["name"]
+                            let wire_tool_0 = parsed["tools"][0]["name"]
                                 .as_str()
-                                .unwrap_or("mcp__custom_calc")
+                                .unwrap_or("custom_calc")
+                                .to_owned();
+                            let wire_tool_1 = parsed["tools"][1]["name"]
+                                .as_str()
+                                .unwrap_or("bad_tool_")
                                 .to_owned();
                             let mapped_tool_id = parsed["messages"][1]["content"][0]["id"]
                                 .as_str()
@@ -2693,14 +2984,14 @@ mod tests {
                                     {
                                         "type": "tool_use",
                                         "id": mapped_tool_id,
-                                        "name": wire_tool_name,
+                                        "name": wire_tool_0,
                                         "input": {"x": 1}
                                     },
                                     {
                                         "type": "tool_addition",
                                         "tool": {
                                             "type": "tool_definition",
-                                            "definition": {"name": wire_tool_name}
+                                            "definition": {"name": wire_tool_1}
                                         }
                                     }
                                 ],
@@ -2753,7 +3044,7 @@ mod tests {
 
         let orig_tool_id = "toolu_01ABCDEFGHIJKLMNOPQRSTUV";
         let raw = Bytes::from(format!(
-            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
+            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}},{{"name":"bad tool!","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
         ));
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let opts = gateway_proto::AnthropicBodyPrepOptions {
@@ -2768,17 +3059,18 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten tool name (`mcp__custom_calc`) & anonymized Feistel ID.
+        // Upstream received flat passthrough `custom_calc`, sanitized `bad_tool_`, & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "custom_calc");
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
         );
         assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
 
-        // Downstream non-streaming 2xx JSON has BOTH tool name and Feistel tool ID restored!
+        // Downstream non-streaming 2xx JSON restores BOTH sanitized tool name (`bad tool!`) and Feistel tool ID!
         let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
         let downstream_json: serde_json::Value =
             serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
@@ -2786,7 +3078,7 @@ mod tests {
         assert_eq!(downstream_json["content"][0]["id"], orig_tool_id);
         assert_eq!(
             downstream_json["content"][1]["tool"]["definition"]["name"],
-            "custom_calc"
+            "bad tool!"
         );
         assert_eq!(engine.health().active_leases, 0);
         server_task.abort();
@@ -3895,7 +4187,7 @@ mod tests {
                     node_id: CompactString::const_new("genv-a"),
                     provider: Provider::Google,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 10,
@@ -3920,7 +4212,7 @@ mod tests {
                     node_id: CompactString::const_new("genv-b"),
                     provider: Provider::Google,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 5,
@@ -3945,7 +4237,7 @@ mod tests {
                     node_id: CompactString::const_new("cvm-a"),
                     provider: Provider::Anthropic,
                     protocol: None,
-                    owner_id: None,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
                     plan_tier: None,
                     weight_tier_mode: WeightTierMode::Manual,
                     weight_tier: 10,
@@ -3977,6 +4269,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -3987,6 +4280,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -4002,6 +4296,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -4011,6 +4306,18 @@ mod tests {
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-w3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap.clone(),
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let default_engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        default_engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-w3-default-off"),
             role: Role::Leader,
             config_version: Some(1),
             config_snapshot: snap,
@@ -4058,10 +4365,85 @@ mod tests {
                 ..VmRuntimeRecord::default()
             }),
         );
+        fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-        let risk_store = Arc::new(MemRiskStore {
+        // 0) Default snapshot (`refusal_gemini_429_block_enabled` absent -> false):
+        //    Google 429 must NOT trigger 400 stop-loss or persist any 10m session ban!
+        let default_risk_store = Arc::new(MemRiskStore {
             snap: Arc::new(RefusalPolicySnapshot::default()),
+            persisted_session_bans: Mutex::new(Vec::new()),
+        });
+        let default_pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
+            Arc::clone(&default_risk_store) as Arc<dyn RiskDataStore>,
+        ));
+        let default_runner = FailoverRunner::new(
+            Arc::clone(&default_engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+            default_pre_gate,
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let default_out = default_runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_default_off"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"default off probe"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("key_w3_default_off"),
+                    rate_multiplier: 1.0,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
+                    tier_policy: Some(serde_json::json!({ "group_id": 9 })),
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(default_resp) = default_out else {
+            panic!(
+                "expected Immediate 429 passthrough when gemini_429_block_enabled is default off"
+            );
+        };
+        assert_eq!(default_resp.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !String::from_utf8_lossy(&default_resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
+            "default-off must NOT emit 10m refusal_guard copy"
+        );
+        assert!(
+            default_risk_store
+                .persisted_session_bans
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "default-off must NOT persist any 10m Gemini 429 session ban"
+        );
+        // Reset hit counters for the opt-in test below.
+        genv_a_hits.store(0, Ordering::SeqCst);
+        genv_b_hits.store(0, Ordering::SeqCst);
+
+        let mut opt_in_snap = RefusalPolicySnapshot::default();
+        opt_in_snap.settings.insert(
+            "refusal_gemini_429_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        let risk_store = Arc::new(MemRiskStore {
+            snap: Arc::new(opt_in_snap),
             persisted_session_bans: Mutex::new(Vec::new()),
         });
         let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
@@ -4086,6 +4468,8 @@ mod tests {
         let api_key = ApiKeyAuthRecord {
             id: CompactString::const_new("key_w3_ban"),
             rate_multiplier: 1.0,
+            owner_id: Some(CompactString::const_new("owner-w3")),
+            tier_policy: Some(serde_json::json!({ "group_id": 9 })),
             ..ApiKeyAuthRecord::default()
         };
 
@@ -4130,8 +4514,8 @@ mod tests {
         assert_eq!(genv_a_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
             genv_b_hits.load(Ordering::SeqCst),
-            0,
-            "Google 429 MUST NOT failover to genv-b!"
+            1,
+            "first Google 429 cools genv-a and switches to genv-b; second consecutive account 429 triggers poison stop-loss"
         );
         {
             let bans = risk_store.persisted_session_bans.lock().unwrap();
@@ -4177,10 +4561,23 @@ mod tests {
             1,
             "Stage 3 ban must block before dialing upstream"
         );
-        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(genv_b_hits.load(Ordering::SeqCst), 1);
 
-        // 3) Explicit session `sess_shared_cross` hits Google 429 -> banned on Google,
+        // 3) Clear node cooldowns from step 1 so the new session can probe both accounts:
+        //    explicit session `sess_shared_cross` hits Google 429 across both accounts -> banned on Google,
         //    while the EXACT SAME session calling Claude (`claude-sonnet-4-6`) returns 200 OK!
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:genv-a"),
+            model_scope: None,
+            permanent_only: false,
+            ..Default::default()
+        });
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:genv-b"),
+            model_scope: None,
+            permanent_only: false,
+            ..Default::default()
+        });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
             "x-session-id",
@@ -4238,8 +4635,88 @@ mod tests {
         );
         {
             let usage_rows = log_sink.usage.lock().unwrap();
+            assert_eq!(
+                usage_rows.len(),
+                4,
+                "both upstream 429 stop-loss and Stage 3 refusal_guard blocks must persist UsageLogRow"
+            );
+            let r1 = &usage_rows[0];
+            assert_eq!(r1.request_id, "req_gem_429_1");
+            assert_eq!(r1.status, Some(400));
+            assert_eq!(r1.upstream_status, Some(429));
+            assert_eq!(r1.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r1.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
+            assert_eq!(r1.final_state.as_deref(), Some("refusal_session"));
+            assert_eq!(r1.attempt_count, Some(2));
+            assert_eq!(r1.via.as_deref(), Some("craggemini"));
+            assert_eq!(r1.group_id, Some(9));
+            assert_eq!(r1.vm_owner_user_id.as_deref(), Some("owner-w3"));
+            let r1_details: serde_json::Value =
+                serde_json::from_str(r1.error_details.as_deref().unwrap()).unwrap();
+            assert_eq!(r1_details["upstream_status"], 429);
+            assert!(
+                r1_details["ban_session_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("gemfp_")
+            );
+
+            let r2 = &usage_rows[1];
+            assert_eq!(r2.request_id, "req_gem_429_2");
+            assert_eq!(r2.status, Some(400));
+            assert_eq!(r2.upstream_status, None);
+            assert_eq!(r2.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r2.error_message.as_deref(), Some(GEMINI_429_BLOCK_MESSAGE));
+            assert_eq!(r2.final_state.as_deref(), Some("refusal_session"));
+            assert_eq!(r2.via.as_deref(), Some("refusal-guard"));
+            assert_eq!(r2.attempt_count, Some(0));
+            assert_eq!(r2.group_id, Some(9));
+
+            let r3 = &usage_rows[2];
+            assert_eq!(r3.request_id, "req_gem_shared_1");
+            assert_eq!(r3.status, Some(400));
+            assert_eq!(r3.upstream_status, Some(429));
+            assert_eq!(r3.error_code.as_deref(), Some("refusal_guard"));
+            assert_eq!(r3.final_state.as_deref(), Some("refusal_session"));
+
+            assert_eq!(usage_rows.last().unwrap().request_id, "req_claude_shared_2");
             assert_eq!(usage_rows.last().unwrap().stream, Some(0));
             assert_eq!(usage_rows.last().unwrap().cache_creation_1h_tokens, 12);
+
+            let attempt_rows = log_sink.attempts.lock().unwrap();
+            assert_eq!(
+                attempt_rows
+                    .iter()
+                    .filter(|a| a.request_id == "req_gem_429_1")
+                    .count(),
+                2,
+                "upstream Gemini 429 switch + stop-loss must record both RequestAttemptRows"
+            );
+            assert_eq!(
+                attempt_rows
+                    .iter()
+                    .filter(|a| a.request_id == "req_gem_429_2")
+                    .count(),
+                0,
+                "Stage 3 pre-dispatch block must not record RequestAttemptRow"
+            );
+
+            let debug_rows = log_sink.debug.lock().unwrap();
+            let d1 = debug_rows
+                .iter()
+                .find(|d| d.request_id == "req_gem_429_1")
+                .expect("expected debug row for req_gem_429_1");
+            let d1_json: serde_json::Value = serde_json::from_str(&d1.record_json).unwrap();
+            assert!(!d1_json["inbound_body"].is_null());
+            assert!(!d1_json["outbound_body"].is_null());
+            assert_eq!(d1_json["response"]["status"], 400);
+            let d2 = debug_rows
+                .iter()
+                .find(|d| d.request_id == "req_gem_429_2")
+                .expect("expected debug row for req_gem_429_2");
+            let d2_json: serde_json::Value = serde_json::from_str(&d2.record_json).unwrap();
+            assert!(!d2_json["inbound_body"].is_null());
+            assert_eq!(d2_json["response"]["status"], 400);
         }
 
         genv_a_srv.abort();
@@ -4639,6 +5116,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5002,6 +5480,14 @@ mod tests {
                 stream_req: false,
                 expect_failover_ok: true,
             },
+            Case {
+                name: "sse_nonstream_real_google_429_bans",
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}\n\n",
+                stream_req: false,
+                expect_failover_ok: false,
+            },
         ];
 
         for Case {
@@ -5052,30 +5538,46 @@ mod tests {
 
             let b_hits = Arc::new(AtomicUsize::new(0));
             let b_hits_srv = Arc::clone(&b_hits);
+            let b_status = if expect_failover_ok {
+                StatusCode::OK
+            } else {
+                a_status
+            };
+            let b_ct = if expect_failover_ok {
+                "text/event-stream"
+            } else {
+                a_ct
+            };
+            let b_body = if expect_failover_ok {
+                Bytes::from_static(
+                    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
+                )
+            } else {
+                Bytes::from_static(a_body)
+            };
             let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let b_addr = b_listener.local_addr().unwrap();
             let b_srv = tokio::spawn(async move {
                 while let Ok((stream, _)) = b_listener.accept().await {
                     let hits = Arc::clone(&b_hits_srv);
+                    let b_body = b_body.clone();
                     tokio::spawn(async move {
                         let _ = hyper_http1::Builder::new()
                             .serve_connection(
                                 TokioIo::new(stream),
                                 service_fn(move |req: Request<Incoming>| {
                                     let hits = Arc::clone(&hits);
+                                    let b_body = b_body.clone();
                                     async move {
                                         let _ = req.into_body().collect().await;
                                         hits.fetch_add(1, Ordering::SeqCst);
-                                        let ok_sse = Bytes::from_static(
-                                            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
-                                        );
                                         Ok::<_, Infallible>(
                                             Response::builder()
-                                                .status(StatusCode::OK)
-                                                .header("content-type", "text/event-stream")
+                                                .status(b_status)
+                                                .header("content-type", b_ct)
                                                 .body(StreamBody::new(futures_util::stream::once(
                                                     async move {
-                                                        Ok::<_, Infallible>(Frame::data(ok_sse))
+                                                        Ok::<_, Infallible>(Frame::data(b_body))
                                                     },
                                                 )))
                                                 .unwrap(),
@@ -5128,6 +5630,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -5138,6 +5641,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -5172,19 +5676,25 @@ mod tests {
                 );
             }
             let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let mut opt_in_snap = RefusalPolicySnapshot::default();
+            opt_in_snap.settings.insert(
+                "refusal_gemini_429_block_enabled".to_owned(),
+                serde_json::json!(true),
+            );
             let risk_store = Arc::new(MemRiskStore {
-                snap: Arc::new(RefusalPolicySnapshot::default()),
+                snap: Arc::new(opt_in_snap),
                 bans: Mutex::new(Vec::new()),
             });
             let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
                 Arc::clone(&risk_store) as Arc<dyn RiskDataStore>,
             ));
             let obs_sink = Arc::new(MemObsSink::default());
+            let log_sink = Arc::new(MockLogSink::default());
             let runner = FailoverRunner::new(
                 Arc::clone(&engine),
                 Arc::new(MockAuthStore::default()),
                 Arc::clone(&fleet_arc),
-                Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+                Arc::clone(&log_sink) as Arc<dyn LogSink>,
                 pre_gate,
                 Arc::new(CragUdsClient::new(
                     PathBuf::from("/virtual"),
@@ -5214,6 +5724,7 @@ mod tests {
                     api_key: ApiKeyAuthRecord {
                         id: CompactString::const_new("key_nb"),
                         rate_multiplier: 1.0,
+                        tier_policy: Some(serde_json::json!({ "group_id": 9 })),
                         ..ApiKeyAuthRecord::default()
                     },
                     client_ip: Some(CompactString::const_new("127.0.0.1")),
@@ -5267,18 +5778,17 @@ mod tests {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
                     b_hits.load(Ordering::SeqCst),
-                    0,
-                    "{name}: real Google 429 must not fail over"
+                    1,
+                    "{name}: first Google 429 switches to genv-b; second consecutive account 429 triggers stop-loss"
                 );
                 assert_eq!(
                     risk_store.bans.lock().unwrap().len(),
                     1,
-                    "{name}: real Google 429 must write 10m ban"
+                    "{name}: repeated Google 429 across 2 distinct accounts must write 10m ban"
                 );
                 if a_status == StatusCode::TOO_MANY_REQUESTS {
-                    assert_eq!(
-                        obs_sink.attempt_errors.lock().unwrap().len(),
-                        1,
+                    assert!(
+                        !obs_sink.attempt_errors.lock().unwrap().is_empty(),
                         "{name}: real HTTP 429 must record lifecycle attempt_error"
                     );
                 }
@@ -5289,6 +5799,34 @@ mod tests {
                 assert!(
                     String::from_utf8_lossy(&resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
                     "{name}"
+                );
+                let usage_rows = log_sink.usage.lock().unwrap();
+                assert_eq!(
+                    usage_rows.len(),
+                    1,
+                    "{name}: Gemini 429 stop-loss must enqueue UsageLogRow"
+                );
+                assert_eq!(usage_rows[0].status, Some(400), "{name}");
+                assert_eq!(
+                    usage_rows[0].group_id,
+                    Some(9),
+                    "{name}: stop-loss row must carry the key group_id"
+                );
+                assert_eq!(usage_rows[0].upstream_status, Some(429), "{name}");
+                assert_eq!(
+                    usage_rows[0].error_code.as_deref(),
+                    Some("refusal_guard"),
+                    "{name}"
+                );
+                assert_eq!(
+                    usage_rows[0].final_state.as_deref(),
+                    Some("refusal_session"),
+                    "{name}"
+                );
+                assert_eq!(
+                    log_sink.attempts.lock().unwrap().len(),
+                    2,
+                    "{name}: Gemini 429 switch + stop-loss must enqueue both RequestAttemptRows"
                 );
             }
             a_srv.abort();
@@ -5368,6 +5906,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5573,6 +6112,7 @@ mod tests {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         };
         engine.bootstrap(BootstrapRequest {
@@ -6100,6 +6640,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(weight),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: order,
             };
             let snap = ConfigSnapshot {
@@ -6130,6 +6671,7 @@ mod tests {
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
                 daily_session_creations: vec![],
+                ..Default::default()
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6186,6 +6728,7 @@ mod tests {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let mut fleet = MockFleetStore {
@@ -6496,6 +7039,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -6551,6 +7095,7 @@ mod tests {
             id: CompactString::const_new("key_blocked_403"),
             owner_id: Some(CompactString::const_new("user_blocked_403")),
             rate_multiplier: 1.5,
+            tier_policy: Some(json!({ "group_id": 7 })),
             ..ApiKeyAuthRecord::default()
         };
         let out = runner
@@ -6600,6 +7145,8 @@ mod tests {
         assert_eq!(row.via.as_deref(), Some("crag-uds"));
         assert_eq!(row.upstream_type, None);
         assert_eq!(row.user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.vm_owner_user_id.as_deref(), Some("user_blocked_403"));
+        assert_eq!(row.group_id, Some(7));
         assert_eq!(row.ip_address.as_deref(), Some("198.51.100.7"));
         assert_eq!(row.inbound_device_id.as_deref(), Some("dev-blocked-403"));
 
@@ -6809,6 +7356,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -7335,6 +7883,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -7569,6 +8118,990 @@ mod tests {
         assert!(acq_aux.skip_session_gate);
 
         drop(stream_txs);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes()
+    {
+        #[derive(Clone)]
+        struct MockGemReply {
+            headers: Vec<(&'static str, String)>,
+            sse_body: String,
+        }
+
+        #[derive(Debug)]
+        struct CapturedGemReq {
+            conv_header: Option<String>,
+            ephemeral_header: Option<String>,
+            envelope_conv_id: Option<String>,
+        }
+
+        let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<MockGemReply>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<CapturedGemReq>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_scripted = Arc::clone(&scripted);
+        let srv_captured = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let scripted = Arc::clone(&srv_scripted);
+                let captured = Arc::clone(&srv_captured);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let scripted = Arc::clone(&scripted);
+                        let captured = Arc::clone(&captured);
+                        async move {
+                            let conv_header = req
+                                .headers()
+                                .get("x-craggemini-conversation-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let ephemeral_header = req
+                                .headers()
+                                .get("x-craggemini-session-ephemeral")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let envelope_conv_id =
+                                serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("conversation_id")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                    });
+                            captured.lock().unwrap().push(CapturedGemReq {
+                                conv_header,
+                                ephemeral_header,
+                                envelope_conv_id,
+                            });
+
+                            let reply = scripted
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .expect("missing scripted Gemini mock reply");
+                            let mut builder = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream");
+                            for (k, v) in reply.headers {
+                                builder = builder.header(k, v);
+                            }
+                            Ok::<_, Infallible>(
+                                builder
+                                    .body(http_body_util::Full::new(Bytes::from(reply.sse_body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let make_gem_node = |id: &'static str, weight: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("gemini_env:{id}")),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new(id),
+            provider: Provider::Google,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: weight,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cont"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![make_gem_node("gem-a", 10)],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:gem-a"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("gem-a"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "gem-a".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("gem-a"),
+                node_key: CompactString::const_new("gemini_env:gem-a"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("gem-a")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let auth_store = Arc::new(MockAuthStore::default());
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::clone(&auth_store) as Arc<dyn AuthStore>,
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                delivery_mode: SseMode::Realtime,
+                stream_channel_capacity: 16,
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+
+        let gem_api_key = || ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_cont"),
+            owner_id: Some(CompactString::const_new("user_1")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+            quota_requests: 100,
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        // --- 1. Anthropic stream: Turn 1 (parent) -> Turn 2 (header drain) -> Turn 3 (chained craggeminiMeta drain) -> Turn 4 (final normal answer) ---
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_a1\",\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":30,\"totalTokenCount\":150},\"modelVersion\":\"gemini-3-pro\"}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_anth_1\",\"awaiting_tool_results\":true,\"usage\":{\"input_tokens\":120,\"output_tokens\":30}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![(
+                "x-kin-provider-result",
+                r#"{"conversation_id":"conv_anth_1","awaiting_tool_results":true,"local_tool_drain":true}"#.to_owned(),
+            )],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_a2\",\"name\":\"run_cmd\",\"args\":{\"cmd\":\"ls\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_a3\",\"name\":\"write_file\",\"args\":{\"path\":\"b.rs\"}}}]},\"finishReason\":\"STOP\"}]},\"craggeminiMeta\":{\"conversation_id\":\"conv_anth_1\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All done.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":200,\"candidatesTokenCount\":40,\"totalTokenCount\":240},\"modelVersion\":\"gemini-3-pro\"}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_anth_1\",\"awaiting_tool_results\":false}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+
+        let anth_tools = serde_json::json!([
+            {"name": "read_file", "input_schema": {"type": "object"}},
+            {"name": "run_cmd", "input_schema": {"type": "object"}},
+            {"name": "write_file", "input_schema": {"type": "object"}}
+        ]);
+        // Turn 1
+        let out1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-anth-1"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "max_tokens": 128,
+                        "tools": anth_tools,
+                        "messages": [{"role": "user", "content": "Inspect project"}]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(s1) = out1 else {
+            panic!("expected stream");
+        };
+        assert!(s1.headers.get("x-vm2api-local-tool-drain").is_none());
+        let _ = collect_rx_bytes(s1.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+        assert_eq!(log_sink.attempts.lock().unwrap().len(), 1);
+        assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
+        assert_eq!(log_sink.merges.lock().unwrap().len(), 0);
+
+        // Turn 2 (header-based local_tool_drain, stateless caller)
+        let out2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-anth-2"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "max_tokens": 128,
+                        "tools": anth_tools,
+                        "messages": [
+                            {"role": "user", "content": "Inspect project"},
+                            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_a1", "name": "read_file", "input": {"path": "a.rs"}}]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_a1", "content": "ok"}]}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(s2) = out2 else {
+            panic!("expected stream");
+        };
+        assert_eq!(
+            s2.headers
+                .get("x-vm2api-local-tool-drain")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let _ = collect_rx_bytes(s2.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let caps = captured.lock().unwrap();
+            assert_eq!(caps[1].conv_header.as_deref(), Some("conv_anth_1"));
+            assert_eq!(caps[1].envelope_conv_id.as_deref(), Some("conv_anth_1"));
+            assert!(caps[1].ephemeral_header.is_none());
+        }
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+        assert_eq!(log_sink.attempts.lock().unwrap().len(), 1);
+        assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
+        assert!(log_sink.inflight.lock().unwrap().is_empty());
+        {
+            let merges = log_sink.merges.lock().unwrap();
+            assert_eq!(merges.len(), 1);
+            assert_eq!(merges[0].0, "req-anth-1");
+            assert_eq!(merges[0].2.request_id, "req-anth-2");
+            assert_eq!(merges[0].2.conversation_id.as_deref(), Some("conv_anth_1"));
+            assert_eq!(merges[0].2.tools, vec!["run_cmd".to_owned()]);
+        }
+
+        // Turn 3 (chained craggeminiMeta drain MUST fold into root parent `req-anth-1`)
+        let out3 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-anth-3"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "max_tokens": 128,
+                        "tools": anth_tools,
+                        "messages": [
+                            {"role": "user", "content": "Inspect project"},
+                            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_a2", "name": "run_cmd", "input": {"cmd": "ls"}}]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_a2", "content": "a.rs"}]}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(s3) = out3 else {
+            panic!("expected stream");
+        };
+        assert_eq!(
+            s3.headers
+                .get("x-vm2api-local-tool-drain")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let _ = collect_rx_bytes(s3.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+        assert_eq!(auth_store.deltas.lock().unwrap().len(), 1);
+        {
+            let merges = log_sink.merges.lock().unwrap();
+            assert_eq!(merges.len(), 2);
+            assert_eq!(merges[1].0, "req-anth-1");
+            assert_eq!(merges[1].2.request_id, "req-anth-3");
+            assert_eq!(merges[1].2.tools, vec!["write_file".to_owned()]);
+        }
+
+        // Turn 4 (final normal answer logs normally & clears continuation)
+        let out4 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-anth-4"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "max_tokens": 128,
+                        "tools": anth_tools,
+                        "messages": [
+                            {"role": "user", "content": "Inspect project"},
+                            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_a3", "name": "write_file", "input": {"path": "b.rs"}}]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_a3", "content": "written"}]}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(s4) = out4 else {
+            panic!("expected stream");
+        };
+        let _ = collect_rx_bytes(s4.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 2);
+        assert_eq!(auth_store.deltas.lock().unwrap().len(), 2);
+        assert!(
+            runner
+                .gemini_tool_continuations()
+                .resolve_by_conv_id("conv_anth_1")
+                .is_none()
+        );
+
+        // --- 2. OpenAI Chat (stream: false, non-streaming drain via SSE kin_provider_result) ---
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_c1\",\"name\":\"get_weather\",\"args\":{\"city\":\"NYC\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":15}}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_chat_1\",\"awaiting_tool_results\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_c2\",\"name\":\"get_time\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_chat_1\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        let chat_tools = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+        ]);
+        let chat1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-1"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": false,
+                        "tools": chat_tools,
+                        "messages": [{"role": "user", "content": "weather?"}]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(chat1, UnifiedExecutionOutcome::Immediate(_)));
+        let chat2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-2"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": false,
+                        "tools": chat_tools,
+                        "messages": [
+                            {"role": "user", "content": "weather?"},
+                            {"role": "assistant", "tool_calls": [{"id": "call_c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]},
+                            {"role": "tool", "tool_call_id": "call_c1", "content": "sunny"}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(chat2_resp) = chat2 else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(
+            chat2_resp
+                .headers
+                .get("x-vm2api-local-tool-drain")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 3);
+        assert_eq!(auth_store.deltas.lock().unwrap().len(), 3);
+        {
+            let merges = log_sink.merges.lock().unwrap();
+            assert_eq!(merges.len(), 3);
+            assert_eq!(merges[2].0, "req-chat-1");
+            assert_eq!(merges[2].2.request_id, "req-chat-2");
+            assert_eq!(merges[2].2.tools, vec!["get_time".to_owned()]);
+        }
+
+        // --- 3. OpenAI Responses (stream: true, function_call_output drain) ---
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_r1\",\"name\":\"search_docs\",\"args\":{\"q\":\"rust\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":60,\"candidatesTokenCount\":12}}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_resp_1\",\"awaiting_tool_results\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![(
+                "x-kin-provider-result",
+                r#"{"conversation_id":"conv_resp_1","awaiting_tool_results":true,"local_tool_drain":true}"#.to_owned(),
+            )],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_r2\",\"name\":\"fetch_doc\",\"args\":{\"id\":1}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        let resp_tools = serde_json::json!([
+            {"type": "function", "name": "search_docs", "parameters": {"type": "object"}},
+            {"type": "function", "name": "fetch_doc", "parameters": {"type": "object"}}
+        ]);
+        let r1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-resp-1"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "tools": resp_tools,
+                        "input": [{"role": "user", "content": "find docs"}]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(rs1) = r1 else {
+            panic!("expected stream");
+        };
+        let _ = collect_rx_bytes(rs1.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let r2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-resp-2"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "model": "gemini-3-pro",
+                        "stream": true,
+                        "tools": resp_tools,
+                        "input": [
+                            {"role": "user", "content": "find docs"},
+                            {"type": "function_call", "call_id": "call_r1", "name": "search_docs", "arguments": "{\"q\":\"rust\"}"},
+                            {"type": "function_call_output", "call_id": "call_r1", "output": "hit"}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(rs2) = r2 else {
+            panic!("expected stream");
+        };
+        assert_eq!(
+            rs2.headers
+                .get("x-vm2api-local-tool-drain")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let _ = collect_rx_bytes(rs2.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 4);
+        {
+            let merges = log_sink.merges.lock().unwrap();
+            assert_eq!(merges.len(), 4);
+            assert_eq!(merges[3].0, "req-resp-1");
+            assert_eq!(merges[3].2.request_id, "req-resp-2");
+            assert_eq!(merges[3].2.tools, vec!["fetch_doc".to_owned()]);
+        }
+
+        // --- 4. Gemini native (functionResponse WITHOUT explicit `id` -> `by_conv_id` fallback) ---
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"k\":\"v\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":70,\"candidatesTokenCount\":10}}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"awaiting_tool_results\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        scripted.lock().unwrap().push_back(MockGemReply {
+            headers: vec![],
+            sse_body: concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"lookup_next\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"awaiting_tool_results\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        });
+        let mut gem_hdrs = HeaderMap::new();
+        gem_hdrs.insert("x-session-id", HeaderValue::from_static("sess-gem-conv-1"));
+        let g1 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-gem-1"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+                        .to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse".to_owned(),
+                headers: gem_hdrs.clone(),
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "tools": [{"functionDeclarations": [
+                            {"name": "lookup", "parameters": {"type": "object"}},
+                            {"name": "lookup_next", "parameters": {"type": "object"}}
+                        ]}],
+                        "contents": [{"role": "user", "parts": [{"text": "lookup key"}]}]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(gs1) = g1 else {
+            panic!("expected stream");
+        };
+        let _ = collect_rx_bytes(gs1.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let g2 = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-gem-2"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+                        .to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse".to_owned(),
+                headers: gem_hdrs,
+                raw_body: Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "tools": [{"functionDeclarations": [
+                            {"name": "lookup", "parameters": {"type": "object"}},
+                            {"name": "lookup_next", "parameters": {"type": "object"}}
+                        ]}],
+                        "contents": [
+                            {"role": "user", "parts": [{"text": "lookup key"}]},
+                            {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"k": "v"}}}]},
+                            {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"result": "42"}}}]}
+                        ]
+                    }))
+                    .unwrap(),
+                ),
+                api_key: gem_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(gs2) = g2 else {
+            panic!("expected stream");
+        };
+        let _ = collect_rx_bytes(gs2.body_rx).await;
+        wait_until_zero_leases(&engine, 500).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(log_sink.usage.lock().unwrap().len(), 5);
+        {
+            let merges = log_sink.merges.lock().unwrap();
+            assert_eq!(merges.len(), 5);
+            assert_eq!(merges[4].0, "req-gem-1");
+            assert_eq!(merges[4].2.request_id, "req-gem-2");
+            assert_eq!(merges[4].2.tools, vec!["lookup_next".to_owned()]);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_tool_continuation_negative_guards_never_false_fold() {
+        let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_scripted = Arc::clone(&scripted);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let scripted = Arc::clone(&srv_scripted);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let scripted = Arc::clone(&scripted);
+                        async move {
+                            let body = scripted.lock().unwrap().pop_front().unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-neg"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:gem-neg"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("gem-neg"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("gemini_env:gem-neg"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("gem-neg"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let mut fleet = MockFleetStore::default();
+        fleet.vms.insert(
+            "gem-neg".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("gem-neg"),
+                node_key: CompactString::const_new("gemini_env:gem-neg"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("gem-neg")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                delivery_mode: SseMode::Realtime,
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_neg"),
+            owner_id: Some(CompactString::const_new("user_1")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        let seed_binding = |call_id: &str, acct: &str| {
+            runner.gemini_tool_continuations().record(
+                acct,
+                "conv_neg_1",
+                Some("sess_neg"),
+                "req-parent-neg",
+                &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                    call_id: call_id.to_owned(),
+                    raw_call_id: Some(call_id.to_owned()),
+                    name: "read_file".to_owned(),
+                }],
+                &[],
+            );
+        };
+        let run_tool_result_turn = |req_id: &'static str, call_id: &'static str| {
+            let runner = &runner;
+            let api_key = api_key.clone();
+            async move {
+                let body = serde_json::json!({
+                    "model": "gemini-3-pro",
+                    "stream": false,
+                    "max_tokens": 128,
+                    "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
+                    ]
+                });
+                runner
+                    .execute_unified(UnifiedRequestContext {
+                        request_id: CompactString::const_new(req_id),
+                        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                        method: "POST".to_owned(),
+                        path: "/v1/messages".to_owned(),
+                        headers: HeaderMap::new(),
+                        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                        api_key,
+                        client_ip: None,
+                        device_id: None,
+                        enabled_platforms: EnabledTargetPlatforms::all(),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Non-zero tokens -> MUST NOT fold
+        seed_binding("call_neg_tok", "gem-neg");
+        scripted.lock().unwrap().push_back(
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_next_1\",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_neg_1\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        );
+        let _ = run_tool_result_turn("req-neg-tok", "call_neg_tok").await;
+
+        // 2. Native `modelVersion` WITHOUT explicit `local_tool_drain: true` (#2435) -> MUST NOT fold
+        seed_binding("call_neg_mv", "gem-neg");
+        scripted.lock().unwrap().push_back(
+            concat!(
+                "data: {\"modelVersion\":\"gemini-3-pro-preview\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_next_2\",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_neg_1\",\"awaiting_tool_results\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        );
+        let _ = run_tool_result_turn("req-neg-mv", "call_neg_mv").await;
+
+        // 3. Account mismatch (`other-acct` vs `gem-neg`) -> MUST NOT fold
+        seed_binding("call_neg_acct", "other-acct");
+        scripted.lock().unwrap().push_back(
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_next_3\",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_neg_1\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        );
+        let _ = run_tool_result_turn("req-neg-acct", "call_neg_acct").await;
+
+        // 4. `awaiting_tool_results: false` -> MUST NOT fold
+        seed_binding("call_neg_await", "gem-neg");
+        scripted.lock().unwrap().push_back(
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_next_4\",\"name\":\"read_file\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_neg_1\",\"awaiting_tool_results\":false,\"local_tool_drain\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        );
+        let _ = run_tool_result_turn("req-neg-await", "call_neg_await").await;
+
+        // 5. No tool calls emitted -> MUST NOT fold
+        seed_binding("call_neg_notool", "gem-neg");
+        scripted.lock().unwrap().push_back(
+            concat!(
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"plain text\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                "event: kin_provider_result\n",
+                "data: {\"conversation_id\":\"conv_neg_1\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        );
+        let _ = run_tool_result_turn("req-neg-notool", "call_neg_notool").await;
+
+        assert_eq!(
+            log_sink.merges.lock().unwrap().len(),
+            0,
+            "none of the 5 negative counterexamples may fold into parent"
+        );
+        assert_eq!(
+            log_sink.usage.lock().unwrap().len(),
+            5,
+            "all 5 negative counterexamples must emit standalone usage_logs rows"
+        );
+
         server.abort();
     }
 }

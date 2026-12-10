@@ -45,6 +45,15 @@ export const READONLY_ROUTING_KEYS = new Set([
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
+  unbound_idle_first_window_seconds: 300,
+}
+
+export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null
+  if (typeof value === 'string' && value.trim() === '') return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.min(86400, Math.max(0, Math.round(n)))
 }
 
 export const FAILOVER_DEFAULTS = {
@@ -500,12 +509,20 @@ export function buildRoutingSavePayload(
   }
   if (changedSections.has('pool')) {
     const pool = objOf(body, 'pool')
+    const nextPool: Obj = { ...pool }
     if (Object.prototype.hasOwnProperty.call(pool, 'strategy')) {
-      body.pool = {
-        ...pool,
-        strategy: normalizeMainPoolStrategy(pool.strategy),
-      }
+      nextPool.strategy = normalizeMainPoolStrategy(pool.strategy)
     }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        pool,
+        'unbound_idle_first_window_seconds'
+      )
+    ) {
+      nextPool.unbound_idle_first_window_seconds =
+        normalizeIdleFirstWindowSeconds(pool.unbound_idle_first_window_seconds)
+    }
+    body.pool = nextPool
   }
   if (changedSections.has('codex')) {
     const codex = objOf(body, 'codex')
@@ -860,7 +877,13 @@ export function computePendingCards(
       strategy:
         normalizeMainPoolStrategy(dp.strategy) !==
           normalizeMainPoolStrategy(sp.strategy) ||
-        (dp.reset_priority !== false) !== (sp.reset_priority !== false),
+        (dp.reset_priority !== false) !== (sp.reset_priority !== false) ||
+        (normalizeIdleFirstWindowSeconds(
+          dp.unbound_idle_first_window_seconds
+        ) ?? POOL_DEFAULTS.unbound_idle_first_window_seconds) !==
+          (normalizeIdleFirstWindowSeconds(
+            sp.unbound_idle_first_window_seconds
+          ) ?? POOL_DEFAULTS.unbound_idle_first_window_seconds),
       seats: !sameJson(
         [
           numberOf(di.session_slots, 20),

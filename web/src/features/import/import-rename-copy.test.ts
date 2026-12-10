@@ -196,4 +196,88 @@ describe('Stateless v2 and Gemini package facts & progress', () => {
       expect(facts.email).toBe('inner@example.com')
     }
   })
+
+  it('keeps platform detection aligned with backend and rejects vm.platform/family conflict', () => {
+    const anthWithGemCred = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'anthropic' },
+        credential: {
+          platform: 'gemini',
+          auth_method: 'api_key',
+          api_key: 'AIzaSyTest1234567890',
+        },
+      })
+    )
+    expect(anthWithGemCred?.ok).toBe(true)
+    if (anthWithGemCred?.ok) {
+      expect(anthWithGemCred.isGemini).toBe(false)
+      expect(anthWithGemCred.isCodex).toBe(false)
+      expect(anthWithGemCred.platform).toBe('anthropic')
+    }
+
+    const anthWithCodexCred = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'anthropic', family: 'claude' },
+        credential: { platform: 'openai', accounts: [] },
+      })
+    )
+    expect(anthWithCodexCred?.ok).toBe(true)
+    if (anthWithCodexCred?.ok) {
+      expect(anthWithCodexCred.isGemini).toBe(false)
+      expect(anthWithCodexCred.isCodex).toBe(false)
+    }
+
+    const inferredGem = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { auth_method: 'oauth' },
+        credential: { platform: 'gemini', auth_method: 'oauth' },
+      })
+    )
+    expect(inferredGem?.ok).toBe(true)
+    if (inferredGem?.ok) {
+      expect(inferredGem.isGemini).toBe(true)
+      expect(inferredGem.platform).toBe('gemini')
+    }
+
+    const conflictAnthGem = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'anthropic', family: 'gemini' },
+      })
+    )
+    expect(conflictAnthGem).toEqual({
+      ok: false,
+      error: 'vm.platform 与 vm.family 冲突',
+    })
+
+    const conflictGemClaude = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'gemini', family: 'claude' },
+      })
+    )
+    expect(conflictGemClaude?.ok).toBe(false)
+
+    const anthWithCodexAlias = readPackageFacts(
+      JSON.stringify({
+        type: 'vm2api-vm-package',
+        version: 2,
+        vm: { platform: 'anthropic' },
+        credential: { platform: 'codex', accounts: [] },
+      })
+    )
+    expect(anthWithCodexAlias?.ok).toBe(true)
+    if (anthWithCodexAlias?.ok) {
+      expect(anthWithCodexAlias.isCodex).toBe(false)
+      expect(anthWithCodexAlias.credential).toBe('Codex 凭证')
+    }
+  })
 })

@@ -524,21 +524,268 @@ export function sanitizePgParams(params) {
   })
 }
 
-/** Detect table names modified by INSERT / UPDATE / DELETE SQL for cache invalidation. */
+const PG_DOLLAR_TAG_RE = /^\$(?:[a-zA-Z_\x80-\uffff][a-zA-Z0-9_\x80-\uffff]*)?\$/
+const PG_IDENT_START_RE = /[a-zA-Z_\x80-\uffff]/
+const PG_IDENT_CONT_RE = /[a-zA-Z0-9_$\x80-\uffff]/
+const NON_TABLE_SQL_KEYWORDS = new Set([
+  'select',
+  'set',
+  'where',
+  'values',
+  'from',
+  'into',
+  'only',
+  'table',
+  'returning',
+  'on',
+  'do',
+  'for',
+  'skip',
+  'nowait',
+  'of',
+])
+
+function tokenizeSqlForDml(sql) {
+  const tokens = []
+  const n = sql.length
+  let i = 0
+
+  while (i < n) {
+    const ch = sql[i]
+    const next = sql[i + 1]
+
+    if (ch <= ' ') {
+      i += 1
+      continue
+    }
+
+    // Line comment: -- ... \n
+    if (ch === '-' && next === '-') {
+      i += 2
+      while (i < n && sql[i] !== '\n') i += 1
+      continue
+    }
+
+    // Nested PostgreSQL block comment: /* ... /* ... */ ... */
+    if (ch === '/' && next === '*') {
+      i += 2
+      let depth = 1
+      while (i < n && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth += 1
+          i += 2
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth -= 1
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+
+    // Escape/bit/hex prefixed string literals: E'...', B'...', X'...'
+    if ((ch === 'E' || ch === 'e' || ch === 'B' || ch === 'b' || ch === 'X' || ch === 'x') && next === "'") {
+      const allowBackslash = ch === 'E' || ch === 'e'
+      i += 2
+      while (i < n) {
+        if (allowBackslash && sql[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      tokens.push({ kind: 'lit' })
+      continue
+    }
+
+    // Standard single-quoted string literal: '...'
+    if (ch === "'") {
+      i += 1
+      while (i < n) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      tokens.push({ kind: 'lit' })
+      continue
+    }
+
+    // Double-quoted or backtick-quoted identifier (never treated as a SQL keyword)
+    if (ch === '"' || ch === '`') {
+      const quote = ch
+      i += 1
+      let buf = ''
+      while (i < n) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            buf += quote
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        buf += sql[i]
+        i += 1
+      }
+      if (buf) {
+        tokens.push({ kind: 'id', lower: buf.toLowerCase(), quoted: true })
+      }
+      continue
+    }
+
+    // PostgreSQL dollar-quoted string literal ($$...$$ or $tag1$...$tag1$) or $N parameter
+    if (ch === '$') {
+      const m = sql.slice(i).match(PG_DOLLAR_TAG_RE)
+      if (m) {
+        const tag = m[0]
+        i += tag.length
+        const closeIdx = sql.indexOf(tag, i)
+        i = closeIdx === -1 ? n : closeIdx + tag.length
+        tokens.push({ kind: 'lit' })
+        continue
+      }
+      i += 1
+      while (i < n && /[0-9]/.test(sql[i])) i += 1
+      tokens.push({ kind: 'param' })
+      continue
+    }
+
+    // Unquoted keyword or identifier
+    if (PG_IDENT_START_RE.test(ch)) {
+      const start = i
+      i += 1
+      while (i < n && PG_IDENT_CONT_RE.test(sql[i])) i += 1
+      tokens.push({ kind: 'id', lower: sql.slice(start, i).toLowerCase(), quoted: false })
+      continue
+    }
+
+    if (ch === '.' || ch === ',' || ch === ';' || ch === '(' || ch === ')') {
+      tokens.push({ kind: 'punct', value: ch })
+      i += 1
+      continue
+    }
+
+    tokens.push({ kind: 'other' })
+    i += 1
+  }
+
+  return tokens
+}
+
+function isSqlKw(tok, word) {
+  return tok != null && tok.kind === 'id' && !tok.quoted && tok.lower === word
+}
+
+function isTableIdentToken(tok) {
+  if (!tok || tok.kind !== 'id' || !tok.lower) return false
+  if (!tok.quoted && NON_TABLE_SQL_KEYWORDS.has(tok.lower)) return false
+  return true
+}
+
+function readTargetTable(tokens, idx) {
+  const first = tokens[idx]
+  if (!isTableIdentToken(first)) return null
+  if (tokens[idx + 1]?.kind === 'punct' && tokens[idx + 1].value === '.' && isTableIdentToken(tokens[idx + 2])) {
+    return { table: tokens[idx + 2].lower, nextIdx: idx + 3 }
+  }
+  return { table: first.lower, nextIdx: idx + 1 }
+}
+
+/** Detect table names modified by INSERT / UPDATE / DELETE / TRUNCATE SQL for cache invalidation. */
 export function detectMutatedTables(sql) {
-  if (typeof sql !== 'string') return []
+  if (typeof sql !== 'string' || !sql) return []
+  const tokens = tokenizeSqlForDml(sql)
   const tables = new Set()
-  const patterns = [
-    /\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/gi,
-    /\bUPDATE\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/gi,
-    /\bDELETE\s+FROM\s+["`]?([a-zA-Z_][a-zA-Z0-9_]*)["`]?/gi,
-  ]
-  for (const re of patterns) {
-    let m
-    while ((m = re.exec(sql)) !== null) {
-      tables.add(m[1].toLowerCase())
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind !== 'id' || tok.quoted) continue
+
+    if (tok.lower === 'insert') {
+      let j = i + 1
+      if (isSqlKw(tokens[j], 'or') && tokens[j + 1]?.kind === 'id' && !tokens[j + 1].quoted) {
+        j += 2
+      }
+      if (isSqlKw(tokens[j], 'into')) {
+        const hit = readTargetTable(tokens, j + 1)
+        if (hit) {
+          tables.add(hit.table)
+          i = hit.nextIdx - 1
+        }
+      }
+      continue
+    }
+
+    if (tok.lower === 'update') {
+      const prev = tokens[i - 1]
+      const prev2 = tokens[i - 2]
+      // Skip `ON CONFLICT ... DO UPDATE SET` and `SELECT ... FOR [NO KEY] UPDATE ...`
+      if (isSqlKw(prev, 'do') || isSqlKw(prev, 'for') || (isSqlKw(prev2, 'for') && isSqlKw(prev, 'key'))) {
+        continue
+      }
+      let j = i + 1
+      if (isSqlKw(tokens[j], 'or') && tokens[j + 1]?.kind === 'id' && !tokens[j + 1].quoted) {
+        j += 2
+      }
+      if (isSqlKw(tokens[j], 'only')) j += 1
+      const hit = readTargetTable(tokens, j)
+      if (hit) {
+        tables.add(hit.table)
+        i = hit.nextIdx - 1
+      }
+      continue
+    }
+
+    if (tok.lower === 'delete') {
+      let j = i + 1
+      if (!isSqlKw(tokens[j], 'from')) continue
+      j += 1
+      if (isSqlKw(tokens[j], 'only')) j += 1
+      const hit = readTargetTable(tokens, j)
+      if (hit) {
+        tables.add(hit.table)
+        i = hit.nextIdx - 1
+      }
+      continue
+    }
+
+    if (tok.lower === 'truncate') {
+      const atStmtStart = i === 0 || (tokens[i - 1]?.kind === 'punct' && tokens[i - 1].value === ';')
+      if (!atStmtStart) continue
+      let j = i + 1
+      if (isSqlKw(tokens[j], 'table')) j += 1
+      while (j < tokens.length) {
+        if (isSqlKw(tokens[j], 'only')) j += 1
+        const hit = readTargetTable(tokens, j)
+        if (!hit) break
+        tables.add(hit.table)
+        j = hit.nextIdx
+        if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') {
+          j += 1
+          continue
+        }
+        break
+      }
+      i = j - 1
     }
   }
+
   return [...tables]
 }
 
@@ -577,6 +824,26 @@ export function splitSqlStatements(sql) {
         continue
       }
       i += 1
+      continue
+    }
+
+    if ((ch === 'E' || ch === 'e') && next === "'" && (i === 0 || !PG_IDENT_CONT_RE.test(sql[i - 1]))) {
+      i += 2
+      while (i < n) {
+        if (sql[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
       continue
     }
 
@@ -619,13 +886,23 @@ export function splitSqlStatements(sql) {
 
     if (ch === '/' && next === '*') {
       i += 2
-      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1
-      if (i < n) i += 2
+      let depth = 1
+      while (i < n && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth += 1
+          i += 2
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth -= 1
+          i += 2
+        } else {
+          i += 1
+        }
+      }
       continue
     }
 
     if (ch === '$') {
-      const m = sql.slice(i).match(/^\$[a-zA-Z_]*\$/)
+      const m = sql.slice(i).match(PG_DOLLAR_TAG_RE)
       if (m) {
         dollarTag = m[0]
         i += dollarTag.length

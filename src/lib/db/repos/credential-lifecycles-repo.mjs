@@ -673,14 +673,23 @@ function buildLifecycleWhere(filters = {}, { dialect = 'sqlite', ignoreStatus = 
     }
   }
   const rawTimeField = cleanStr(filters.timeField ?? filters.time_field)?.toLowerCase()
-  const timeCol = rawTimeField === 'ended_at' ? 'ended_at' : 'loaded_at'
   const since = cleanStr(filters.since)
-  if (since) {
-    where.push(`${timeCol} >= ${ph(since)}`)
-  }
   const until = cleanStr(filters.until)
-  if (until) {
-    where.push(`${timeCol} <= ${ph(until)}`)
+  if (rawTimeField === 'active') {
+    if (since) {
+      where.push(`(ended_at IS NULL OR ended_at >= ${ph(since)})`)
+    }
+    if (until) {
+      where.push(`loaded_at <= ${ph(until)}`)
+    }
+  } else {
+    const timeCol = rawTimeField === 'ended_at' ? 'ended_at' : 'loaded_at'
+    if (since) {
+      where.push(`${timeCol} >= ${ph(since)}`)
+    }
+    if (until) {
+      where.push(`${timeCol} <= ${ph(until)}`)
+    }
   }
 
   return {

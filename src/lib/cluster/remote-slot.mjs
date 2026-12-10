@@ -2204,12 +2204,16 @@ async function reloadRemoteSlotAdmitted(vm, projectRoot, { routing }) {
       if (resolveKernelDataplane(vm, routing) === 'crag') {
         await publishKvmCragLicense(projectRoot, vm, { force: true })
       }
-      const argv = slotExecArgv(
-        { ...vm, runtime: { ...(vm.runtime || {}), container: name, type: 'kvm' } },
-        kvmCragAppArmorCommand({ restart: true }),
-        { user: '0', interactive: true },
-      )
-      await runRemote(session.client, ['docker', ...argv].map(shellQuote).join(' '), { timeoutMs: 60_000 })
+      // Custom-erofs guests (crag-debian13) have no systemd: the kernel supervisor
+      // syncs kernel.json and restarts crag-v2 through the guest agent instead.
+      if (!isCustomKvmMode({ vm })) {
+        const argv = slotExecArgv(
+          { ...vm, runtime: { ...(vm.runtime || {}), container: name, type: 'kvm' } },
+          kvmCragAppArmorCommand({ restart: true }),
+          { user: '0', interactive: true },
+        )
+        await runRemote(session.client, ['docker', ...argv].map(shellQuote).join(' '), { timeoutMs: 60_000 })
+      }
     } else {
       await containerAction(session.docker, name, running ? 'restart' : 'start')
       await chownRemoteKvmBinds(session, name, vm)

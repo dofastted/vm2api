@@ -238,7 +238,16 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       apiKeys.invalidateAll().catch(() => {})
     }
 
-    if (set.has('api_key_pool_bindings') || set.has('scheduler_pools') || set.has('scheduler_pool_members')) {
+    // key-scope also caches account pools here (`vmpool:<id>`), so a disabled pool or a changed membership must drop
+    // pool access too; VmPoolsRepo writes outside the panel (removeVm on slot delete, pruneUnknown) otherwise left the
+    // old members cached until the TTL ran out.
+    if (
+      set.has('api_key_pool_bindings') ||
+      set.has('scheduler_pools') ||
+      set.has('scheduler_pool_members') ||
+      set.has('vm_pools') ||
+      set.has('vm_pool_members')
+    ) {
       entity.invalidatePoolAccess().catch(() => {})
       panelNamespaces.add('panel')
     }
@@ -267,6 +276,10 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
     if (set.has('vms') || set.has('vm_pools') || set.has('vm_pool_members')) {
       entity.invalidateVmOwners().catch(() => {})
       entity.invalidateNames('vms').catch(() => {})
+      panelNamespaces.add('panel')
+      panelNamespaces.add('filter-options')
+    } else if (set.has('gemini_environment_owners')) {
+      entity.invalidateVmOwners().catch(() => {})
       panelNamespaces.add('panel')
       panelNamespaces.add('filter-options')
     }
@@ -313,6 +326,7 @@ function createRuntime({ redisConfig, redisStateConfig, cacheConfig, pgPool = nu
       set.has('account_groups') ||
       set.has('groups') ||
       set.has('vms') ||
+      set.has('gemini_environment_owners') ||
       set.has('vm_pools') ||
       set.has('vm_pool_members') ||
       set.has('scheduler_pools') ||

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ApiEndpoint } from '@/types/panel-api-endpoints'
 import type {
   MemberRole,
   PoolNodeType,
+  PromptMaskMode,
   SchedulerPool,
   SchedulerPoolMember,
   SchedulerPoolMemberInput,
@@ -62,10 +63,11 @@ import {
   analyzeMemberConflicts,
   NODE_TYPE_LABELS,
   nodeKeyOf,
+  normalizePromptMaskOverride,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
-type CandidateNode = {
+export type CandidateNode = {
   node_type: PoolNodeType
   node_id: string
   node_key: string
@@ -87,7 +89,37 @@ type CandidateNode = {
   cooldown_reason: string | null
 }
 
-function buildCandidates(
+export function toPercentUsed(value: number | null | undefined): number | null {
+  if (value == null) return null
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.round(n <= 1 ? n * 100 : n)
+}
+
+export function shouldResetPoolMembersDraft({
+  dirty,
+  syncedPoolId,
+  nextPoolId,
+}: {
+  dirty: boolean
+  syncedPoolId: string
+  nextPoolId: string
+}): boolean {
+  return !(dirty && syncedPoolId === nextPoolId)
+}
+
+export function isPoolMemberUnavailable(
+  member: Pick<SchedulerPoolMember, 'enabled' | 'availability_state'>,
+  healthy: boolean
+): boolean {
+  if (member.enabled === false) return true
+  if (member.availability_state) {
+    return member.availability_state === 'unavailable'
+  }
+  return !healthy
+}
+
+export function buildCandidates(
   vms: Vm[],
   geminiEnvs: GeminiEnvironment[],
   endpoints: ApiEndpoint[]
@@ -103,22 +135,8 @@ function buildCandidates(
         ? 'crag'
         : 'cli-node'
     const lvl = Number(vm.schedule_level)
-    const u5 =
-      vm.utilization_5h != null
-        ? Math.round(
-            Number(vm.utilization_5h) <= 1
-              ? Number(vm.utilization_5h) * 100
-              : Number(vm.utilization_5h)
-          )
-        : null
-    const u7 =
-      vm.utilization_7d != null
-        ? Math.round(
-            Number(vm.utilization_7d) <= 1
-              ? Number(vm.utilization_7d) * 100
-              : Number(vm.utilization_7d)
-          )
-        : null
+    const u5 = toPercentUsed(vm.utilization_5h)
+    const u7 = toPercentUsed(vm.utilization_7d)
     const vmCode = slotCodeOf(vm)
     const vmEmail = slotRawEmail(vm) || null
     const vmTitle = slotDisplayTitle(vm)
@@ -225,6 +243,7 @@ function toMemberInputs(
     member_role: m.member_role === 'standby' ? 'standby' : 'active',
     weight_tier_override: m.weight_tier_override ?? null,
     sub_weight_override: m.sub_weight_override ?? null,
+    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
     member_order: Number.isFinite(m.member_order) ? m.member_order : index,
   }))
 }
@@ -260,11 +279,21 @@ export function PoolMembersTab({
   )
   const [dirty, setDirty] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
-
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
+    if (
+      !shouldResetPoolMembersDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
     setDraft(pool.members || [])
     setDirty(false)
-  }, [pool.id, pool.members])
+  }, [pool.id, pool.members, dirty])
 
   const saveMut = useMutation({
     mutationFn: (members: SchedulerPoolMemberInput[]) =>
@@ -330,8 +359,8 @@ export function PoolMembersTab({
           10,
         inflight: m.inflight ?? c?.inflight ?? 0,
         maxConcurrency: m.max_concurrency ?? c?.max_concurrency ?? 0,
-        quota5h: m.quota_util_5h_pct ?? c?.quota_5h_pct ?? null,
-        quota7d: m.quota_util_7d_pct ?? c?.quota_7d_pct ?? null,
+        quota5h: toPercentUsed(m.quota_util_5h_pct ?? c?.quota_5h_pct ?? null),
+        quota7d: toPercentUsed(m.quota_util_7d_pct ?? c?.quota_7d_pct ?? null),
         sinkSeq: Number(m.sink_seq) || 0,
         cooldownUntil: m.cooldown_until_ms ?? c?.cooldown_until_ms ?? null,
         cooldownReason: m.cooldown_reason ?? c?.cooldown_reason ?? null,
@@ -345,9 +374,7 @@ export function PoolMembersTab({
   const tierGroups = useMemo(() => {
     const nowMs = Date.now()
     const isMemberUnavailable = (item: (typeof enriched)[number]) =>
-      item.member.availability_state === 'unavailable' ||
-      !item.member.enabled ||
-      !item.healthy
+      isPoolMemberUnavailable(item.member, item.healthy)
     const isMemberRestricted = (item: (typeof enriched)[number]) => {
       if (isMemberUnavailable(item)) return false
       const cooling =
@@ -538,10 +565,10 @@ export function PoolMembersTab({
                 {group.items.map((row) => {
                   const isCooling =
                     row.cooldownUntil != null && row.cooldownUntil > Date.now()
-                  const isUnavailable =
-                    row.member.availability_state === 'unavailable' ||
-                    !row.member.enabled ||
-                    !row.healthy
+                  const isUnavailable = isPoolMemberUnavailable(
+                    row.member,
+                    row.healthy
+                  )
                   const isRestricted =
                     !isUnavailable &&
                     Boolean(
@@ -700,6 +727,32 @@ export function PoolMembersTab({
 
                         <Select
                           value={
+                            normalizePromptMaskOverride(
+                              row.member.prompt_mask_override
+                            ) ?? 'inherit'
+                          }
+                          onValueChange={(v) =>
+                            updateMember(row.key, {
+                              prompt_mask_override:
+                                v === 'inherit' ? null : (v as PromptMaskMode),
+                            })
+                          }
+                        >
+                          <SelectTrigger
+                            className='h-8 w-28 text-xs'
+                            aria-label='提示词遮蔽覆盖'
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value='inherit'>跟随池/槽位</SelectItem>
+                            <SelectItem value='on'>遮蔽开启</SelectItem>
+                            <SelectItem value='off'>遮蔽关闭</SelectItem>
+                          </SelectContent>
+                        </Select>
+
+                        <Select
+                          value={
                             row.member.member_role === 'standby'
                               ? 'standby'
                               : 'active'
@@ -791,6 +844,7 @@ export function PoolMembersTab({
               member_role: 'active',
               weight_tier_override: null,
               sub_weight_override: null,
+              prompt_mask_override: null,
               member_order: next.length,
             })
           }

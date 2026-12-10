@@ -120,6 +120,20 @@ export function RefusalSettings({
               />
             </ToggleItem>
             <ToggleItem
+              label='Google 429 会话封禁'
+              desc='默认关闭（不拦截 Google 请求）。开启后 Google/Gemini 上游 429 触发止损并封锁该会话 10 分钟。'
+            >
+              <Switch
+                checked={data.gemini_429_block_enabled === true}
+                disabled={
+                  save.isPending || data.session_block_enabled === false
+                }
+                onCheckedChange={(gemini_429_block_enabled) =>
+                  save.mutate({ gemini_429_block_enabled })
+                }
+              />
+            </ToggleItem>
+            <ToggleItem
               label='拦截重复拒答'
               desc='REFUSAL_GUARD=0 时不使用拒答缓存'
             >

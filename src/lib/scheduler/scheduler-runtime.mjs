@@ -25,6 +25,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import {
+  applyVmPool,
   keyAllowsEndpoint,
   keyAllowsGeminiEnv,
   keyAllowsVm,
@@ -49,6 +50,7 @@ import {
   defaultSystemPromptModeForProvider,
   deleteStickyBindingsPgAsync,
   listActiveNodePenaltiesPgAsync,
+  listCredentialHealthStatesPgAsync,
   listLiveStickyBindingsPgAsync,
   listSchedulerPoolsPgAsync,
   normalizeProviderScope,
@@ -225,6 +227,9 @@ async function saveResetWatermarksPgAsync(executor, incoming, now = Date.now()) 
 export const DEFAULT_TELEMETRY_INTERVAL_MS = 2_000
 export const DEFAULT_TELEMETRY_FULL_HEARTBEAT_MS = 45_000
 export const DEFAULT_AUTO_TIER_CHECK_INTERVAL_MS = 30_000
+// syncConfig 失败（超时等）后的自愈重试间隔：10s 起翻倍，封顶 60s，避免调度器持续不可用时每个遥测 tick 都整包重建快照。
+const CONFIG_SYNC_RETRY_MIN_MS = 10_000
+const CONFIG_SYNC_RETRY_MAX_MS = 60_000
 const PERMANENT_PENALTY_THRESHOLD_MS = 8e15
 const DEFAULT_AUX_CACHE_TTL_MS = 10_000
 const DEFAULT_GEMINI_ENVS_TTL_MS = 5_000
@@ -239,6 +244,22 @@ const AUX_GEMINI_OWNERS_KEY = `${AUX_CACHE_PREFIX}gemini_owners`
  */
 function isEmbeddedRustGateway(env = process.env) {
   return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
+
+export function normalizeCredentialHealthPolicy(routing = {}) {
+  const raw =
+    routing?.credential_health && typeof routing.credential_health === 'object' ? routing.credential_health : {}
+  const norm = (val) => {
+    const s = String(val || '')
+      .trim()
+      .toLowerCase()
+    return s === 'shadow' || s === 'enforce' ? s : 'off'
+  }
+  return {
+    claude: norm(raw.claude),
+    codex: norm(raw.codex),
+    gemini: norm(raw.gemini),
+  }
 }
 
 export function resolveRustDataplaneOwnedPlatforms(env = process.env) {
@@ -526,7 +547,7 @@ export function classifyErrorClass({
     return 'transport'
   }
   if (
-    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|verification_required|location_unsupported/.test(
+    /permanent_ban|account_banned|organization_disabled|oauth_revoked|invalid_grant|token_revoked|account_ineligible|account_suspended|account_tos_disabled|tos_violation/.test(
       sig,
     )
   ) {
@@ -555,7 +576,7 @@ export function classifyErrorClass({
   if (
     st === 401 ||
     st === 403 ||
-    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required|verification_required|location_unsupported/.test(
       sig,
     )
   ) {
@@ -987,6 +1008,57 @@ export function buildGeminiModelGroupQuotas(account, now = Date.now(), { models 
   return out
 }
 
+/**
+ * Extract the earliest future quota reset timestamp (ms) from a Gemini environment
+ * so auto weight tier calculation aligns with `settings/pool` (`reset_priority`) SSOT.
+ */
+export function resolveGeminiAutoResetAtMs(env, now = Date.now()) {
+  if (!env || typeof env !== 'object') return null
+  let earliest = null
+  const consider = (raw) => {
+    const ms = typeof raw === 'string' && raw ? Date.parse(raw) : Number(raw)
+    if (Number.isFinite(ms) && ms > now) {
+      earliest = earliest == null ? Math.floor(ms) : Math.min(earliest, Math.floor(ms))
+    }
+  }
+  const quotas = buildGeminiModelGroupQuotas(env.account, now, { models: env.models || [] })
+  for (const entry of Object.values(quotas)) {
+    if (entry && entry.reset_at_ms != null) consider(entry.reset_at_ms)
+  }
+  consider(env?.account?.quota?.reset_at)
+  consider(env?.quota_reset_at)
+  consider(env?.reset_7d)
+  consider(env?.reset_at)
+  return earliest
+}
+
+/**
+ * Resolve Gemini node schedule level using the shared `resolveCredentialScheduleLevel` SSOT:
+ * - Explicit manual lock (`pref.schedule_level` or `env.schedule_level` in manual mode) -> `manual` (1..10).
+ * - Unset / `auto` -> `auto` (1..7 driven by `routing.pool.reset_priority` & earliest quota reset).
+ */
+export function resolveGeminiNodeScheduleLevel({
+  env = null,
+  pref = null,
+  now = Date.now(),
+  resetPriority = true,
+} = {}) {
+  const manualLevel =
+    pref?.schedule_level != null
+      ? pref.schedule_level
+      : env?.schedule_level_mode === 'manual' && env?.schedule_level != null
+        ? env.schedule_level
+        : env?.schedule_level_mode == null && env?.schedule_level != null
+          ? env.schedule_level
+          : null
+  return resolveCredentialScheduleLevel({
+    manualLevel,
+    resetAt: resolveGeminiAutoResetAtMs(env, now),
+    now,
+    resetPriority,
+  })
+}
+
 function buildAccountLookup(accountQuota) {
   const byId = new Map()
   const byVmId = new Map()
@@ -1272,8 +1344,11 @@ export function buildApiKeyScope({
       if (id) allowedPoolSet.add(String(id))
     }
   }
+  const legacyVmPoolId = isMaster ? null : keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null
   const explicitDefault =
-    poolAccess?.originPool?.id || (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || null) || null
+    poolAccess?.originPool?.id ||
+    (isMaster ? null : String(apiKeyRecord?.default_pool_id || '').trim() || legacyVmPoolId) ||
+    null
   const default_pool_id = explicitDefault || (originPoolId ? String(originPoolId) : null)
 
   if (pool_binding_mode === 'strict_pool') {
@@ -1583,12 +1658,16 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
   const rawPenaltyUpserts = Array.isArray(batch?.penalty_upserts) ? batch.penalty_upserts : []
   const rawPenaltyDeletes = Array.isArray(batch?.penalty_deletes) ? batch.penalty_deletes : []
   const rawResetWatermarks = Array.isArray(batch?.sticky_reset_watermarks) ? batch.sticky_reset_watermarks : []
+  const rawHealthUpserts = Array.isArray(batch?.credential_health_upserts) ? batch.credential_health_upserts : []
+  const rawHealthDeletes = Array.isArray(batch?.credential_health_deletes) ? batch.credential_health_deletes : []
   if (
     !rawStickyUpserts.length &&
     !rawStickyDeletes.length &&
     !rawPenaltyUpserts.length &&
     !rawPenaltyDeletes.length &&
-    !rawResetWatermarks.length
+    !rawResetWatermarks.length &&
+    !rawHealthUpserts.length &&
+    !rawHealthDeletes.length
   ) {
     return
   }
@@ -1620,6 +1699,20 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
       model_scope: d.model_scope || '*',
     })
   }
+
+  const healthUpsertMap = new Map()
+  for (const h of rawHealthUpserts) {
+    const k = `${h.node_type}\0${h.node_id}\0${h.axis}\0${h.scope_kind || 'account'}\0${h.scope_id || ''}`
+    healthUpsertMap.set(k, h)
+  }
+  const healthUpserts = [...healthUpsertMap.values()]
+
+  const healthDeleteMap = new Map()
+  for (const d of rawHealthDeletes) {
+    const k = `${d.node_type}\0${d.node_id}\0${d.axis}\0${d.scope_kind || 'account'}\0${d.scope_id || ''}`
+    healthDeleteMap.set(k, d)
+  }
+  const healthDeletes = [...healthDeleteMap.values()]
 
   const runStatements = async (executor) => {
     if (stickyUpserts.length) {
@@ -1753,6 +1846,72 @@ async function persistDrainBatchToPg(pgPool, batch, permanentThresholdMs) {
     if (rawResetWatermarks.length) {
       await saveResetWatermarksPgAsync(executor, rawResetWatermarks)
     }
+
+    if (healthUpserts.length || healthDeletes.length) {
+      const check = await executor.query(
+        "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL AS present",
+      )
+      if (check?.rows?.[0]?.present) {
+        if (healthUpserts.length) {
+          const now = Date.now()
+          const nowIso = new Date(now).toISOString()
+          await executor.query(
+            `INSERT INTO scheduler_credential_health_states (
+               node_type, node_id, axis, scope_kind, scope_id, channel, code,
+               source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+             )
+             SELECT * FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+               $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
+               $11::bigint[], $12::text[], $13::text[]
+             )
+             ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
+               channel = EXCLUDED.channel,
+               code = EXCLUDED.code,
+               source = EXCLUDED.source,
+               observed_at_ms = EXCLUDED.observed_at_ms,
+               until_ms = EXCLUDED.until_ms,
+               confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
+               history_json = EXCLUDED.history_json,
+               updated_at = EXCLUDED.updated_at`,
+            [
+              healthUpserts.map((h) => String(h.node_type)),
+              healthUpserts.map((h) => String(h.node_id)),
+              healthUpserts.map((h) => String(h.axis)),
+              healthUpserts.map((h) => String(h.scope_kind || 'account')),
+              healthUpserts.map((h) => String(h.scope_id || '')),
+              healthUpserts.map((h) => String(h.channel)),
+              healthUpserts.map((h) => String(h.code)),
+              healthUpserts.map((h) => String(h.source)),
+              healthUpserts.map((h) => Number(h.observed_at_ms) || now),
+              healthUpserts.map((h) => Number(h.until_ms) || 0),
+              healthUpserts.map((h) => Number(h.confirm_deadline_ms) || 0),
+              healthUpserts.map((h) => (typeof h.history_json === 'string' && h.history_json ? h.history_json : '[]')),
+              healthUpserts.map((h) => (h.updated_at_ms ? new Date(Number(h.updated_at_ms)).toISOString() : nowIso)),
+            ],
+          )
+        }
+        if (healthDeletes.length) {
+          await executor.query(
+            `DELETE FROM scheduler_credential_health_states AS t
+             USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+               AS d(node_type, node_id, axis, scope_kind, scope_id)
+             WHERE t.node_type = d.node_type
+               AND t.node_id = d.node_id
+               AND t.axis = d.axis
+               AND t.scope_kind = d.scope_kind
+               AND t.scope_id = d.scope_id`,
+            [
+              healthDeletes.map((d) => String(d.node_type)),
+              healthDeletes.map((d) => String(d.node_id)),
+              healthDeletes.map((d) => String(d.axis)),
+              healthDeletes.map((d) => String(d.scope_kind || 'account')),
+              healthDeletes.map((d) => String(d.scope_id || '')),
+            ],
+          )
+        }
+      }
+    }
   }
 
   if (typeof pgPool.connect === 'function') {
@@ -1863,6 +2022,10 @@ export class SchedulerRuntime {
   #dailySessionLeases = new Map()
   #lastAutoTierSignature = ''
   #lastAutoTierCheckedAt = 0
+  #lastGeminiMembersById = null
+  #configSyncDirty = false
+  #configSyncRetryAt = 0
+  #configSyncRetryDelayMs = 0
   #stickyCleanupHooks = new Set()
   #resetSlotKernel = null
 
@@ -2645,11 +2808,44 @@ export class SchedulerRuntime {
     try {
       const list = gSched.listEnvironments?.() || gSched.snapshot?.()?.accounts || []
       const result = Array.isArray(list) ? list : []
-      if (cacheable) this.#geminiEnvsCache = { value: result, loadedAt: now }
+      // Never cache an empty list: when vm2api-gemini boots or recovers after startup/standby,
+      // newly discovered environments must become visible to ConfigSnapshot immediately.
+      if (cacheable && result.length > 0) {
+        this.#geminiEnvsCache = { value: result, loadedAt: now }
+      } else if (result.length === 0) {
+        this.#geminiEnvsCache = null
+      }
       return result
     } catch {
       return []
     }
+  }
+
+  #collectGeminiMembersById(envs = null) {
+    const list = Array.isArray(envs) ? envs : this.#loadGeminiEnvs({ forceRefresh: false })
+    const map = new Map()
+    for (const env of list) {
+      const nodeId = String(env?.id || env?.name || '').trim()
+      if (!nodeId) continue
+      const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
+      map.set(nodeId, enabled)
+    }
+    return map
+  }
+
+  #needsGeminiMembersConfigSync(envs) {
+    const prev = this.#lastGeminiMembersById
+    if (!prev) return false
+    const cur = this.#collectGeminiMembersById(envs)
+    if (cur.size !== prev.size) return true
+    for (const [nodeId, enabled] of cur) {
+      if (!prev.has(nodeId)) return true
+      // Telemetry alone cannot re-enable a member marked `enabled: false` in ConfigSnapshot.
+      // Leaving `true -> false` to telemetry preserves `not_schedulable/disabled` affinity notes
+      // without unnecessary config_version bumps.
+      if (enabled && prev.get(nodeId) === false) return true
+    }
+    return false
   }
 
   #loadGeminiOwnerMap({ forceRefresh = false, now = Date.now() } = {}) {
@@ -3117,7 +3313,10 @@ export class SchedulerRuntime {
       const owner = normalizeOwnerId(env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)) || PLATFORM_OWNER_SENTINEL
       const maxConc = clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
       const maxSessions = clampInt(env?.max_sessions ?? pref?.max_sessions, 1, 256, defaultGeminiSessions)
-      const weightTier = clampInt(pref?.schedule_level ?? env?.schedule_level, 1, 10, 5)
+      const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now: nowMs, resetPriority })
+      if (schedInfo.mode === 'auto') {
+        autoTierParts.push(`${node_key}:${schedInfo.level}`)
+      }
       const subWeight = clampInt(pref?.weight ?? env?.weight, 1, 100, DEFAULT_GEMINI_WEIGHT)
       const enabled = env?.enabled !== false && env?.disabled !== true && env?.auth_state !== 'disabled'
 
@@ -3129,16 +3328,16 @@ export class SchedulerRuntime {
         protocol: 'google',
         owner_id: owner,
         plan_tier: env?.plan_tier || env?.tier || null,
-        weight_tier_mode: 'manual',
-        weight_tier: weightTier,
-        auto_weight_tier: null,
+        weight_tier_mode: schedInfo.mode === 'auto' ? 'auto7d_reset' : 'manual',
+        weight_tier: clampInt(schedInfo.level, 1, 10, schedInfo.mode === 'auto' ? 1 : 5),
+        auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
         sub_weight: subWeight,
         supported_models: [],
         capacity: {
           max_concurrency: maxConc,
           max_sessions: maxSessions,
-          max_primary_sessions: null,
-          max_subagents_per_session: null,
+          max_primary_sessions: defaultPrimarySessions,
+          max_subagents_per_session: defaultSubagents,
           max_rpm: null,
         },
         enabled,
@@ -3221,6 +3420,9 @@ export class SchedulerRuntime {
         weight_tier_override: m.weight_tier_override != null ? clampInt(m.weight_tier_override, 1, 10, 5) : null,
         sub_weight_override: m.sub_weight_override != null ? clampInt(m.sub_weight_override, 1, 1000, 10) : null,
         member_order: Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : idx,
+        ...(m.prompt_mask_override === 'on' || m.prompt_mask_override === 'off'
+          ? { prompt_mask_override: m.prompt_mask_override }
+          : {}),
       }))
       const providerScope = normalizeProviderScope(p.provider_scope)
       const mainPool = mainPoolForProviderScope(providerScope)
@@ -3268,6 +3470,10 @@ export class SchedulerRuntime {
         ...(Array.isArray(p.required_runtime_capabilities)
           ? { required_runtime_capabilities: p.required_runtime_capabilities.map(String).filter(Boolean) }
           : {}),
+        ...(Array.isArray(p.allowed_models)
+          ? { allowed_models: p.allowed_models.map((item) => String(item || '').trim()).filter(Boolean) }
+          : {}),
+        prompt_mask_mode: p.prompt_mask_mode === 'on' || p.prompt_mask_mode === 'off' ? p.prompt_mask_mode : 'inherit',
         members: mappedMembers,
       }
       pools.push(poolCfg)
@@ -3323,7 +3529,12 @@ export class SchedulerRuntime {
     const virtualQueueMax = clampInt(poolRouting.queue_max, 1, 999, 50)
     const stickyRouting = routing.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
     const virtualSessionStickyEnabled = stickyRouting.enabled !== false
-    const virtualSessionStickyTtl = clampInt(stickyRouting.ttl_seconds, 60, 604_800, 86_400)
+    const virtualSessionStickyTtl = clampInt(
+      stickyRouting.session_ttl_seconds ?? stickyRouting.ttl_seconds,
+      60,
+      604_800,
+      86_400,
+    )
     const virtualMachineStickyEnabled =
       stickyRouting.machine_enabled !== undefined ? Boolean(stickyRouting.machine_enabled) : virtualSessionStickyEnabled
     const virtualMachineStickyTtl = clampInt(
@@ -3350,11 +3561,42 @@ export class SchedulerRuntime {
       : virtualSessionBusyWaitMs > 0
         ? 'wait_then_spill'
         : 'spill_immediately'
-    const geminiVirtualStrategy = normalizeGeminiPoolStrategy(geminiRouting.pool.strategy, 'balanced')
-    const geminiVirtualQueueWaitMs = clampInt(geminiRouting.pool.queue_timeout_ms, 0, 600_000, virtualQueueWaitMs)
-    const geminiVirtualQueueMax = clampInt(geminiRouting.pool.max_queue, 1, 999, virtualQueueMax)
-    const geminiStickyTtlSeconds = clampInt(geminiRouting.sticky.ttl_seconds, 0, 604_800, 1_800)
-    const geminiSessionStickyEnabled = Boolean(geminiRouting.sticky.enabled && geminiStickyTtlSeconds > 0)
+    // Gemini virtual pool inherits `settings/pool` + `settings/sticky` as SSOT;
+    // explicit non-null fields under `routing.gemini.{pool,sticky}` remain optional overrides.
+    const rawGeminiPool = routing.gemini?.pool && typeof routing.gemini.pool === 'object' ? routing.gemini.pool : {}
+    const rawGeminiSticky =
+      routing.gemini?.sticky && typeof routing.gemini.sticky === 'object' ? routing.gemini.sticky : {}
+    const hasExplicitGeminiStrategy =
+      typeof rawGeminiPool.strategy === 'string' && rawGeminiPool.strategy.trim().length > 0
+    const geminiVirtualStrategy = hasExplicitGeminiStrategy
+      ? normalizeGeminiPoolStrategy(rawGeminiPool.strategy, virtualStrategy)
+      : virtualStrategy
+    const hasExplicitGeminiQueueWait =
+      rawGeminiPool.queue_timeout_ms != null && Number.isFinite(Number(rawGeminiPool.queue_timeout_ms))
+    const geminiVirtualQueueWaitMs = hasExplicitGeminiQueueWait
+      ? clampInt(rawGeminiPool.queue_timeout_ms, 0, 600_000, virtualQueueWaitMs)
+      : virtualQueueWaitMs
+    const hasExplicitGeminiQueueMax =
+      rawGeminiPool.max_queue != null && Number.isFinite(Number(rawGeminiPool.max_queue))
+    const geminiVirtualQueueMax = hasExplicitGeminiQueueMax
+      ? clampInt(rawGeminiPool.max_queue, 1, 999, virtualQueueMax)
+      : virtualQueueMax
+    const hasExplicitGeminiStickyTtl =
+      rawGeminiSticky.ttl_seconds != null && Number.isFinite(Number(rawGeminiSticky.ttl_seconds))
+    const geminiStickyTtlSeconds = hasExplicitGeminiStickyTtl
+      ? clampInt(rawGeminiSticky.ttl_seconds, 0, 604_800, virtualSessionStickyTtl)
+      : virtualSessionStickyTtl
+    const geminiSessionStickyEnabled =
+      rawGeminiSticky.enabled !== undefined
+        ? Boolean(rawGeminiSticky.enabled && geminiStickyTtlSeconds > 0)
+        : Boolean(virtualSessionStickyEnabled && geminiStickyTtlSeconds > 0)
+    const geminiMachineStickyEnabled =
+      rawGeminiSticky.machine_enabled !== undefined
+        ? Boolean(rawGeminiSticky.machine_enabled)
+        : virtualMachineStickyEnabled
+    const geminiIdleFirstWindowSeconds = hasVirtualIdleFirstWindow
+      ? clampInt(rawVirtualIdleFirstWindow, 0, 86_400, 300)
+      : 0
     const makeVirtualPool = (id, name, providerScope, promptMode, members, overrides = null) => {
       const mainPool = mainPoolForProviderScope(providerScope)
       return {
@@ -3415,10 +3657,10 @@ export class SchedulerRuntime {
         intra_tier_strategy: geminiVirtualStrategy,
         queue_wait_ms: geminiVirtualQueueWaitMs,
         queue_max: geminiVirtualQueueMax,
-        machine_sticky_enabled: false,
+        machine_sticky_enabled: geminiMachineStickyEnabled,
         session_sticky_enabled: geminiSessionStickyEnabled,
-        session_ttl_seconds: geminiStickyTtlSeconds > 0 ? geminiStickyTtlSeconds : 1_800,
-        unbound_idle_first_window_seconds: 0,
+        session_ttl_seconds: geminiStickyTtlSeconds > 0 ? geminiStickyTtlSeconds : virtualSessionStickyTtl,
+        unbound_idle_first_window_seconds: geminiIdleFirstWindowSeconds,
       }),
       makeVirtualPool(VIRTUAL_POOL_IDS.api, 'Virtual Legacy API', 'api', 'inherit_global', apiMembers, {
         unbound_idle_first_window_seconds: 0,
@@ -3453,9 +3695,11 @@ export class SchedulerRuntime {
         limit_7d: codexQuota.limit_7d,
       },
       anthropic_quota: anthropicQuota,
+      credential_health: normalizeCredentialHealthPolicy(routing),
     }
     this.#lastAutoTierSignature = `${resetPriority ? '1' : '0'}|${autoTierParts.join(',')}`
     this.#lastAutoTierCheckedAt = Date.now()
+    this.#lastGeminiMembersById = this.#collectGeminiMembersById(geminiEnvs)
     this.#lastSnapshot = snapshot
     this.#poolsById = poolsById
     this.#nodesByKey = nodesByKey
@@ -3799,21 +4043,25 @@ export class SchedulerRuntime {
     let active_sticky_bindings = []
     let active_penalties = []
     let sticky_reset_watermarks = []
+    let credential_health_states = []
     let schedSnap = null
     let riskAuditPolicy = undefined
 
     if (pgPool && typeof pgPool.query === 'function') {
       try {
-        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks] = await Promise.all([
-          listSchedulerPoolsPgAsync(pgPool).catch(() => null),
-          listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
-          listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
-          this.#ensureSchedulingSnapshotAsync().catch(() => null),
-          this.#loadRiskAuditPolicyPgAsync(pgPool),
-          this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
-          this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
-          loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
-        ])
+        const [pools, stickies, penalties, snap, riskPolicy, _eps, _gems, resetWatermarks, healthStates] =
+          await Promise.all([
+            listSchedulerPoolsPgAsync(pgPool).catch(() => null),
+            listLiveStickyBindingsPgAsync(pgPool, now).catch(() => []),
+            listActiveNodePenaltiesPgAsync(pgPool, now).catch(() => []),
+            this.#ensureSchedulingSnapshotAsync().catch(() => null),
+            this.#loadRiskAuditPolicyPgAsync(pgPool),
+            this.#ensureApiEndpointsAsync(pgPool).catch(() => null),
+            this.#ensureGeminiOwnerMapAsync(pgPool).catch(() => null),
+            loadResetWatermarksPgAsync(pgPool, now).catch(() => []),
+            listCredentialHealthStatesPgAsync(pgPool, now).catch(() => []),
+          ])
+        credential_health_states = Array.isArray(healthStates) ? healthStates : []
         dbPools = pools
         schedSnap = snap
         riskAuditPolicy = riskPolicy
@@ -3904,6 +4152,7 @@ export class SchedulerRuntime {
       active_sticky_bindings,
       active_penalties,
       sticky_reset_watermarks,
+      credential_health_states,
       initial_telemetry,
       onCommitted: (res) => {
         const ack = Number(res?.config_version)
@@ -4119,6 +4368,9 @@ export class SchedulerRuntime {
           const committed = Number.isFinite(ackVersion) && ackVersion > 0 ? ackVersion : nextVersion
           this.#configVersion = Math.max(this.#configVersion, committed)
           driftRetries = 0
+          this.#configSyncDirty = false
+          this.#configSyncRetryAt = 0
+          this.#configSyncRetryDelayMs = 0
           this.#lastPushedTelemetryByKey.clear()
           this.#lastFullTelemetryPushAt = 0
         }
@@ -4132,6 +4384,13 @@ export class SchedulerRuntime {
     let promise
     promise = run()
       .catch((err) => {
+        // buildConfigSnapshot 已提前更新 #lastSnapshot / 成员 / auto-tier 签名，各漂移检测会误以为已同步；
+        // 这里记下“未提交”，由遥测 tick 退避重试（#3573）。
+        this.#configSyncDirty = true
+        this.#configSyncRetryDelayMs = this.#configSyncRetryDelayMs
+          ? Math.min(CONFIG_SYNC_RETRY_MAX_MS, this.#configSyncRetryDelayMs * 2)
+          : CONFIG_SYNC_RETRY_MIN_MS
+        this.#configSyncRetryAt = Date.now() + this.#configSyncRetryDelayMs
         this.#onError?.(err, { phase: 'sync_config', reason })
         throw err
       })
@@ -4244,6 +4503,17 @@ export class SchedulerRuntime {
         parts.push(`${nodeKey}:${schedInfo.level}`)
       }
     }
+    const geminiEnvs = this.#loadGeminiEnvs({ now })
+    const geminiPrefs = this.#geminiSlotPrefs?.all?.() || this.#geminiSlotPrefs?.getAll?.() || {}
+    for (const env of geminiEnvs) {
+      const nodeId = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
+      if (!nodeId) continue
+      const pref = geminiPrefs?.[nodeId] || null
+      const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now, resetPriority })
+      if (schedInfo.mode === 'auto') {
+        parts.push(`${formatNodeKey('gemini_env', nodeId)}:${schedInfo.level}`)
+      }
+    }
     return `${resetPriority ? '1' : '0'}|${parts.join(',')}`
   }
 
@@ -4267,6 +4537,9 @@ export class SchedulerRuntime {
         ;[snapshot] = await Promise.all(tasks)
       }
       batch = this.buildTelemetryBatch({ now, snapshot })
+      if (this.#configSyncDirty && !this.isStandby && !this.#syncInFlight && now >= this.#configSyncRetryAt) {
+        await this.syncConfigNow('config_sync_retry').catch(() => {})
+      }
       // Auto-resync ConfigSnapshot when 7d reset / day boundary shifts any auto_weight_tier
       // or when dailySessionGate config was hot-reloaded.
       if (this.#lastSnapshot && !this.#syncInFlight) {
@@ -4278,6 +4551,10 @@ export class SchedulerRuntime {
             JSON.stringify(normalizeDailySessionGate(prevDailyGate || {}))
         if (dailyGateChanged) {
           await this.syncConfigNow('daily_session_gate_changed').catch(() => {})
+        } else if (this.#needsGeminiMembersConfigSync(this.#loadGeminiEnvs({ now }))) {
+          // Reconcile __virtual_gemini__ membership when gemini_env nodes are added/removed
+          // or re-enabled (e.g., vm2api-gemini starts/recovers after standby activation).
+          await this.syncConfigNow('gemini_env_membership_changed').catch(() => {})
         } else if (
           this.#lastAutoTierSignature &&
           (!diff ||
@@ -4382,6 +4659,51 @@ export class SchedulerRuntime {
    * Gemini 3P rules, and legacy key pins are strictly enforced by Rust Stage 0
    * while preserving Stage 4 fallback-pool visibility.
    */
+  #legacyKeyPolicy(apiKeyRecord, fallbackPoolIds = null) {
+    const policy = keyTierPolicyFromRecord(apiKeyRecord)
+    if (!policy?.vm_pool_id) return policy
+    return applyVmPool(policy, (id) => {
+      const pool = this.#poolsById.get(String(id || ''))
+      if (!pool) return null
+      const vmIds = (pool.members || [])
+        .filter((m) => m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm'))
+        .map((m) => m.node_id)
+      if (pool.enabled === false || vmIds.length === 0) {
+        return {
+          id: pool.id,
+          enabled: pool.enabled !== false,
+          vm_ids: vmIds,
+        }
+      }
+      if (
+        Array.isArray(fallbackPoolIds) &&
+        fallbackPoolIds.length > 0 &&
+        apiKeyRecord?.pool_binding_mode !== 'strict_pool'
+      ) {
+        const merged = new Set(vmIds)
+        for (const fbId of fallbackPoolIds) {
+          const fbPool = this.#poolsById.get(String(fbId || ''))
+          if (!fbPool || fbPool.enabled === false) continue
+          for (const m of fbPool.members || []) {
+            if (m.enabled !== false && (m.node_type === 'claude_vm' || m.node_type === 'codex_vm') && m.node_id) {
+              merged.add(m.node_id)
+            }
+          }
+        }
+        return {
+          id: pool.id,
+          enabled: true,
+          vm_ids: [...merged],
+        }
+      }
+      return {
+        id: pool.id,
+        enabled: true,
+        vm_ids: vmIds,
+      }
+    })
+  }
+
   #computeAllowedNodeKeys({
     model,
     requestedEffort,
@@ -4396,13 +4718,14 @@ export class SchedulerRuntime {
     snapshot = null,
     quotaRequest = null,
     requestRisk = null,
+    fallbackPoolIds = null,
   }) {
     const isMaster = apiKeyKind === 'master' || !apiKeyRecord
     const explicitSet = Array.isArray(explicitAllowedNodeKeys)
       ? new Set(explicitAllowedNodeKeys.map((k) => String(k || '').trim()).filter(Boolean))
       : null
     const typeFilter = Array.isArray(nodeTypes) && nodeTypes.length > 0 ? new Set(nodeTypes) : null
-    const legacyPolicy = !isMaster && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord) : null
+    const legacyPolicy = !isMaster && apiKeyRecord ? this.#legacyKeyPolicy(apiKeyRecord, fallbackPoolIds) : null
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
       Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
@@ -4559,8 +4882,18 @@ export class SchedulerRuntime {
     const apiKeyKind = params.apiKeyKind || params.api_key_kind || null
     const ownerScope = params.ownerScope || params.owner_scope || null
 
+    const isMasterKey = apiKeyKind === 'master' || (!apiKeyRecord && !poolAccess)
+    const keyDefaultPoolId = !isMasterKey ? String(apiKeyRecord?.default_pool_id || '').trim() || null : null
+    const legacyVmPoolId =
+      !isMasterKey && apiKeyRecord ? keyTierPolicyFromRecord(apiKeyRecord)?.vm_pool_id || null : null
     let originPoolId = String(
-      params.originPoolId ?? params.origin_pool_id ?? poolAccess?.originPool?.id ?? poolAccess?.effectivePool?.id ?? '',
+      params.originPoolId ??
+        params.origin_pool_id ??
+        poolAccess?.originPool?.id ??
+        poolAccess?.effectivePool?.id ??
+        keyDefaultPoolId ??
+        legacyVmPoolId ??
+        '',
     ).trim()
 
     if (!originPoolId) {
@@ -4592,6 +4925,7 @@ export class SchedulerRuntime {
         pinned: Boolean(pinNodeKey),
         gate,
         snapshot,
+        fallbackPoolIds: fallbackChain,
       })
       api_key_scope = buildApiKeyScope({
         apiKeyRecord,
@@ -5506,12 +5840,63 @@ export class SchedulerRuntime {
     return out
   }
 
+  credentialHealthModeFor(platformOrNodeType) {
+    const policy = normalizeCredentialHealthPolicy(this.#getRoutingConfig() || {})
+    const key = String(platformOrNodeType || '')
+      .trim()
+      .toLowerCase()
+    if (key === 'claude' || key === 'anthropic' || key === 'claude_vm') return policy.claude
+    if (key === 'codex' || key === 'openai' || key === 'codex_vm') return policy.codex
+    if (key === 'gemini' || key === 'google' || key === 'gemini_env') return policy.gemini
+    return 'off'
+  }
+
+  async observeCredentialHealth(payload = {}, opts = {}) {
+    const nodeKey = String(payload.node_key || '').trim()
+    const hint = payload.platform || (nodeKey.includes(':') ? nodeKey.split(':', 1)[0] : '')
+    const mode = this.credentialHealthModeFor(hint)
+    if (mode === 'off') {
+      return { ok: true, skipped: true, mode: 'off' }
+    }
+    const body = { ...payload, node_key: nodeKey }
+    delete body.platform
+    return this.#client.observeHealth(body, opts)
+  }
+
+  async notifyCredentialReplaced(nodeKey, opts = {}) {
+    const key = String(nodeKey || '').trim()
+    const hint = opts.platform || (key.includes(':') ? key.split(':', 1)[0] : '')
+    const mode = this.credentialHealthModeFor(hint)
+    if (mode === 'off') {
+      return { ok: true, skipped: true, mode: 'off' }
+    }
+    const body = {
+      node_key: key,
+      ...(opts.channel ? { channel: String(opts.channel) } : {}),
+      ...(opts.source ? { source: String(opts.source) } : {}),
+      ...(opts.observedAtMs != null ? { observed_at_ms: Number(opts.observedAtMs) } : {}),
+    }
+    return this.#client.notifyCredentialReplaced(body, opts)
+  }
+
+  async getHealthShadowReport(opts = {}) {
+    return this.#client.healthShadowReport(opts)
+  }
+
+  async resetHealthBreaker(platform, opts = {}) {
+    return this.#client.resetHealthBreaker(platform, opts)
+  }
+
   async unrestNode(nodeKey, opts = {}) {
     const key = String(nodeKey || '').trim()
     const modelScope = opts.modelScope ?? opts.model_scope ?? null
     const permanentOnly = Boolean(opts.permanentOnly ?? opts.permanent_only)
+    const clearBan = Boolean(opts.clearBan ?? opts.clear_ban)
+    const credentialReplaced = Boolean(opts.credentialReplaced ?? opts.credential_replaced)
     const payload = modelScope ? { node_key: key, model_scope: String(modelScope) } : { node_key: key }
     if (permanentOnly) payload.permanent_only = true
+    if (clearBan) payload.clear_ban = true
+    if (credentialReplaced) payload.credential_replaced = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
     let dbCleared = 0

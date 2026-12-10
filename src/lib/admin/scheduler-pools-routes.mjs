@@ -14,7 +14,10 @@ import {
   SchedulerPoolsRepo,
   defaultSystemPromptModeForProvider,
   isPromptLockedProvider,
+  normalizePromptMaskMode,
+  normalizePromptMaskOverride,
   normalizeProviderScope,
+  seedDefaultAnthropicPools,
   slugifyPoolName,
 } from '../db/repos/scheduler-pools-repo.mjs'
 import { listSlotIdentitiesByIdsPgAsync } from '../db/repos/slot-identities-repo.mjs'
@@ -22,6 +25,7 @@ import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
@@ -38,6 +42,7 @@ import { activeCragManifestForSlot, resolveKernelDataplane } from '../vm/slot-en
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { listVms } from '../vm/vm-registry.mjs'
 import { resolvePoolAccessForKey } from './key-scope.mjs'
+import { normalizePoolAllowedModels } from '../protocol/pool-model-policy.mjs'
 import { panelIdentity } from './panel-acl.mjs'
 import * as panel from './panel-api.mjs'
 import { PLATFORM_SCOPE, ownerScopeFromApiKey } from './resource-owner.mjs'
@@ -57,6 +62,25 @@ const VALID_CLIENT_SYSTEM_POLICIES = new Set(['prepend_pool', 'append_pool', 're
 const VALID_JEV_PROFILES = new Set(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
 const VALID_NODE_TYPES = new Set(['claude_vm', 'codex_vm', 'gemini_env', 'api_endpoint'])
 const VALID_MEMBER_ROLES = new Set(['active', 'standby'])
+const VALID_PROMPT_MASK_MODES = new Set(['inherit', 'on', 'off'])
+
+function normalizePromptMaskModeInput(raw) {
+  const val = String(raw ?? 'inherit')
+    .trim()
+    .toLowerCase()
+  if (!VALID_PROMPT_MASK_MODES.has(val)) {
+    throw badRequest('invalid_prompt_mask_mode', `不支持的 prompt_mask_mode: ${raw}`)
+  }
+  return val
+}
+
+function normalizePromptMaskOverrideInput(raw) {
+  if (raw == null) return null
+  const val = String(raw).trim().toLowerCase()
+  if (!val || val === 'inherit') return null
+  if (val === 'on' || val === 'off') return val
+  throw badRequest('invalid_prompt_mask_override', `不支持的 prompt_mask_override: ${raw}`)
+}
 
 function badRequest(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, status: 400, ...extra })
@@ -74,7 +98,10 @@ function parseIntInRange(value, min, max, field) {
   return n
 }
 
-function normalizeStringListField(raw, { code, invalidMessage, pattern = null, invalidItemMessage = null } = {}) {
+function normalizeStringListField(
+  raw,
+  { code, invalidMessage, pattern = null, invalidItemMessage = null, maxItems = 32 } = {},
+) {
   if (raw == null) return []
   if (Array.isArray(raw)) {
     const out = []
@@ -94,7 +121,7 @@ function normalizeStringListField(raw, { code, invalidMessage, pattern = null, i
       if (seen.has(trimmed)) continue
       seen.add(trimmed)
       out.push(trimmed)
-      if (out.length >= 32) break
+      if (out.length >= maxItems) break
     }
     return out
   }
@@ -111,13 +138,13 @@ function normalizeStringListField(raw, { code, invalidMessage, pattern = null, i
       if (!Array.isArray(parsed)) {
         throw badRequest(code, invalidMessage)
       }
-      return normalizeStringListField(parsed, { code, invalidMessage, pattern, invalidItemMessage })
+      return normalizeStringListField(parsed, { code, invalidMessage, pattern, invalidItemMessage, maxItems })
     }
     const parts = trimmed
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean)
-    return normalizeStringListField(parts, { code, invalidMessage, pattern, invalidItemMessage })
+    return normalizeStringListField(parts, { code, invalidMessage, pattern, invalidItemMessage, maxItems })
   }
   throw badRequest(code, invalidMessage)
 }
@@ -138,6 +165,20 @@ function normalizeRequiredRuntimeCapabilities(raw) {
     pattern: RUNTIME_CAPABILITY_RE,
     invalidItemMessage: 'required_runtime_capabilities 项必须是 1–64 位字母/数字/下划线/点/冒号/连字符',
   })
+}
+
+const POOL_ALLOWED_MODEL_RE = /^(@anthropic:(?:new|legacy)|\*|[a-z0-9][a-z0-9._:/[\]-]{0,127})$/i
+
+function normalizeAllowedModelsInput(raw) {
+  return normalizePoolAllowedModels(
+    normalizeStringListField(raw, {
+      code: 'invalid_allowed_models',
+      invalidMessage: 'allowed_models 必须是字符串数组',
+      pattern: POOL_ALLOWED_MODEL_RE,
+      invalidItemMessage: 'allowed_models 项格式无效（支持 @anthropic:new、@anthropic:legacy、* 或模型 ID）',
+      maxItems: 128,
+    }),
+  )
 }
 
 function validatePromptPolicy({ provider_scope, system_prompt_mode, system_prompt_text }) {
@@ -338,9 +379,36 @@ export function evaluatePoolMemberConflicts({ targetPool, members, allPools, vmB
   return warnings
 }
 
-function validateAndNormalizePoolInput(body, { existing = null } = {}) {
+function clampDefaultInt(raw, min, max, fallback) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 新建分组池的 TTL 缺省值取全局 routing.sticky（#2793）；开关不拷贝，避免全局关闭后每个新池都被静默关掉。 */
+function resolveGlobalStickyPoolDefaults(routing) {
+  const sticky = routing?.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
+  return {
+    machine_ttl_seconds: clampDefaultInt(
+      sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
+      60,
+      2_592_000,
+      SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds,
+    ),
+    session_ttl_seconds: clampDefaultInt(
+      sticky.session_ttl_seconds ?? sticky.ttl_seconds,
+      60,
+      604_800,
+      SCHEDULER_POOL_DEFAULTS.session_ttl_seconds,
+    ),
+  }
+}
+
+function validateAndNormalizePoolInput(body, { existing = null, routing = null } = {}) {
   const raw = body && typeof body === 'object' ? body : {}
   const isCreate = !existing
+  const stickyDefaults = existing ? SCHEDULER_POOL_DEFAULTS : resolveGlobalStickyPoolDefaults(routing)
 
   const name = raw.name !== undefined ? String(raw.name || '').trim() : existing ? existing.name : ''
   if (!name || name.length > NAME_MAX) {
@@ -435,11 +503,11 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
   const machine_ttl_seconds =
     raw.machine_ttl_seconds !== undefined
       ? parseIntInRange(raw.machine_ttl_seconds, 60, 2_592_000, 'machine_ttl_seconds')
-      : (existing?.machine_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds)
+      : (existing?.machine_ttl_seconds ?? stickyDefaults.machine_ttl_seconds)
   const session_ttl_seconds =
     raw.session_ttl_seconds !== undefined
       ? parseIntInRange(raw.session_ttl_seconds, 60, 604_800, 'session_ttl_seconds')
-      : (existing?.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds)
+      : (existing?.session_ttl_seconds ?? stickyDefaults.session_ttl_seconds)
   const session_queue_max =
     raw.session_queue_max !== undefined
       ? parseIntInRange(raw.session_queue_max, 1, 128, 'session_queue_max')
@@ -460,6 +528,12 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
     raw.session_busy_wait_ms !== undefined
       ? parseIntInRange(raw.session_busy_wait_ms, 0, 30_000, 'session_busy_wait_ms')
       : (existing?.session_busy_wait_ms ?? SCHEDULER_POOL_DEFAULTS.session_busy_wait_ms)
+  const unbound_idle_first_window_seconds =
+    raw.unbound_idle_first_window_seconds !== undefined
+      ? raw.unbound_idle_first_window_seconds === null || String(raw.unbound_idle_first_window_seconds).trim() === ''
+        ? null
+        : parseIntInRange(raw.unbound_idle_first_window_seconds, 0, 86_400, 'unbound_idle_first_window_seconds')
+      : (existing?.unbound_idle_first_window_seconds ?? null)
   const sort_order =
     raw.sort_order !== undefined
       ? parseIntInRange(raw.sort_order, -10_000, 10_000, 'sort_order')
@@ -478,6 +552,17 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
             : raw.required_runtime_capabilities_json,
         )
       : (existing?.required_runtime_capabilities ?? [])
+
+  const allowed_models =
+    raw.allowed_models !== undefined || raw.allowed_models_json !== undefined
+      ? normalizeAllowedModelsInput(raw.allowed_models !== undefined ? raw.allowed_models : raw.allowed_models_json)
+      : (existing?.allowed_models ?? [])
+
+  const prompt_mask_mode = isPromptLockedProvider(provider_scope)
+    ? 'off'
+    : raw.prompt_mask_mode !== undefined
+      ? normalizePromptMaskModeInput(raw.prompt_mask_mode)
+      : normalizePromptMaskMode(existing?.prompt_mask_mode ?? SCHEDULER_POOL_DEFAULTS.prompt_mask_mode)
 
   const fallback_pool_id =
     raw.fallback_pool_id !== undefined
@@ -528,12 +613,15 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
     session_ttl_seconds,
     session_busy_wait_ms,
     session_overflow_policy,
+    unbound_idle_first_window_seconds,
     system_prompt_mode,
     system_prompt_preset,
     system_prompt_text: isPromptLockedProvider(provider_scope) ? '' : system_prompt_text,
     client_system_policy,
     jev_profile,
     required_runtime_capabilities,
+    allowed_models,
+    prompt_mask_mode,
   }
 }
 
@@ -595,6 +683,9 @@ function normalizeMemberListInput(rawMembers, { vmById, epById } = {}) {
         ? parseIntInRange(item.member_order, 0, 100_000, 'member_order')
         : i
 
+    const prompt_mask_override =
+      item.prompt_mask_override !== undefined ? normalizePromptMaskOverrideInput(item.prompt_mask_override) : null
+
     out.push({
       node_type,
       node_id,
@@ -603,6 +694,7 @@ function normalizeMemberListInput(rawMembers, { vmById, epById } = {}) {
       weight_tier_override,
       sub_weight_override,
       member_order,
+      prompt_mask_override,
     })
   }
   return out
@@ -812,8 +904,8 @@ function buildEnrichedMember(
       max_concurrency,
       active_sessions,
       max_sessions,
-      quota_util_5h_pct: unified['5h']?.utilization != null ? Number(unified['5h'].utilization) : null,
-      quota_util_7d_pct: unified['7d']?.utilization != null ? Number(unified['7d'].utilization) : null,
+      quota_util_5h_pct: toPercentUsed(unified['5h']?.utilization),
+      quota_util_7d_pct: toPercentUsed(unified['7d']?.utilization),
       healthy,
       schedulable,
       availability_state: twoState.availability_state,
@@ -824,6 +916,7 @@ function buildEnrichedMember(
       cooldown_until_ms: penalty?.cooldown_until_ms ?? (Number(liveNode?.node_cooldown_until_ms) || null),
       cooldown_reason: penalty?.reason ?? liveNode?.node_cooldown_reason ?? null,
       sink_seq: 0,
+      slot_prompt_mask_override: member.node_type === 'claude_vm' ? vm?.prompt_mask_override || null : null,
     }
   }
 
@@ -906,6 +999,7 @@ function buildEnrichedMember(
       cooldown_until_ms: penalty?.cooldown_until_ms ?? (Number(liveNode?.node_cooldown_until_ms) || null),
       cooldown_reason: penalty?.reason ?? liveNode?.node_cooldown_reason ?? null,
       sink_seq: 0,
+      slot_prompt_mask_override: member.node_type === 'claude_vm' ? vm?.prompt_mask_override || null : null,
     }
   }
 
@@ -1102,61 +1196,228 @@ export function enrichApiKeyViewsWithPools(db, keys, rawById = null) {
   })
 }
 
+function mapSchedulerSyncConstraint(error, { op = '' } = {}) {
+  const code = String(error?.code || error?.pgCode || '')
+  if (code && !/^[0-9A-Z]{5}$/.test(code) && code !== 'SQLITE_CONSTRAINT' && !code.startsWith('SQLITE_CONSTRAINT_')) {
+    return error
+  }
+  const message = String(error?.message || error)
+  const detail = `${message} ${String(error?.constraint || '')}`
+  if (code === '23505' || /UNIQUE|duplicate key/i.test(message)) {
+    if (/idx_sched_pools_slug|slug/i.test(detail)) {
+      return Object.assign(new Error('分组池标识 slug 已存在'), { code: 'scheduler_pool_slug_taken' })
+    }
+    if (/idx_sched_pools_name|name/i.test(detail)) {
+      return Object.assign(new Error('分组池名称已存在'), { code: 'scheduler_pool_name_taken' })
+    }
+  }
+  if (code === '23503' || /FOREIGN KEY|foreign key/i.test(message)) {
+    if (op === 'remove' || /api_key_pool_bindings|pool_id/i.test(detail)) {
+      return Object.assign(new Error('分组池仍有绑定的 API 密钥，无法删除'), { code: 'scheduler_pool_in_use' })
+    }
+  }
+  return error
+}
+
+function buildSyncedVmPoolMembers(existingMembers, vmIds, vms = null) {
+  const vmById = Array.isArray(vms) ? new Map(vms.map((v) => [v.id, v])) : null
+  const nonVm = existingMembers.filter((m) => m.node_type !== 'claude_vm' && m.node_type !== 'codex_vm')
+  const prevByVm = new Map(
+    existingMembers.filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm').map((m) => [m.node_id, m]),
+  )
+  const nextVms = vmIds.map((vmId, idx) => {
+    const prev = prevByVm.get(vmId)
+    const vm = vmById?.get(vmId)
+    const node_type = vm ? (isCodexVm(vm) ? 'codex_vm' : 'claude_vm') : prev?.node_type || 'claude_vm'
+    return {
+      node_type,
+      node_id: vmId,
+      enabled: prev ? Boolean(Number(prev.enabled ?? 1)) : true,
+      member_role: prev ? prev.member_role : 'active',
+      weight_tier_override: prev ? (prev.weight_tier_override ?? null) : null,
+      sub_weight_override: prev ? (prev.sub_weight_override ?? null) : null,
+      member_order: prev ? Number(prev.member_order ?? idx) : idx,
+      prompt_mask_override: prev ? normalizePromptMaskOverride(prev.prompt_mask_override) : null,
+      created_at: prev?.created_at || null,
+    }
+  })
+  return [...nextVms, ...nonVm]
+}
+
+function disambiguateLegacyPoolSlug(baseSlug, poolId, isTaken) {
+  if (!isTaken(baseSlug)) return baseSlug
+  const suffix = String(poolId || '')
+    .toLowerCase()
+    .replace(/^pool_/, '')
+    .replace(/[^a-z0-9_-]+/g, '')
+    .slice(-12)
+  if (suffix) {
+    const withId = `${baseSlug}-${suffix}`
+    if (!isTaken(withId)) return withId
+  }
+  for (let i = 2; ; i += 1) {
+    const candidate = `${baseSlug}-${i}`
+    if (!isTaken(candidate)) return candidate
+  }
+}
+
 /**
  * Sync writes performed through legacy `/api/panel/vm-pools` into `scheduler_pools`
  * and `scheduler_pool_members` so both surfaces stay consistent.
+ * Propagates constraint/write failures so callers running inside a DB transaction roll back atomically.
  */
 export function syncVmPoolToSchedulerPool(db, action, pool, vms = null) {
   if (!db || !pool?.id) return
-  try {
-    const repo = new SchedulerPoolsRepo(db)
-    if (action === 'delete') {
-      if (repo.get(pool.id)) repo.forceRemove(pool.id)
-      return
-    }
-    const existing = repo.get(pool.id)
-    if (!existing) {
-      repo.insert({
-        id: pool.id,
-        slug: slugifyPoolName(pool.name, pool.id),
-        name: pool.name,
-        enabled: pool.enabled !== false,
-        provider_scope: 'anthropic',
-        system_prompt_mode: defaultSystemPromptModeForProvider('anthropic'),
-      })
-    } else {
-      repo.update(pool.id, {
-        name: pool.name,
-        enabled: pool.enabled !== false,
-      })
-    }
-    if (Array.isArray(pool.vm_ids)) {
-      const vmById = Array.isArray(vms) ? new Map(vms.map((v) => [v.id, v])) : null
-      const existingMembers = repo.listMembers(pool.id)
-      const nonVm = existingMembers.filter((m) => m.node_type !== 'claude_vm' && m.node_type !== 'codex_vm')
-      const prevByVm = new Map(
-        existingMembers
-          .filter((m) => m.node_type === 'claude_vm' || m.node_type === 'codex_vm')
-          .map((m) => [m.node_id, m]),
+  const repo = new SchedulerPoolsRepo(db)
+  if (action === 'delete') {
+    if (repo.get(pool.id)) repo.forceRemove(pool.id)
+    return
+  }
+  const existing = repo.get(pool.id)
+  if (!existing) {
+    const baseSlug = slugifyPoolName(pool.name, pool.id)
+    const slug = disambiguateLegacyPoolSlug(baseSlug, pool.id, (candidate) => {
+      const hit = repo.getBySlug(candidate)
+      return Boolean(hit && hit.id !== pool.id)
+    })
+    repo.insert({
+      id: pool.id,
+      slug,
+      name: pool.name,
+      enabled: pool.enabled !== false,
+      provider_scope: 'anthropic',
+      system_prompt_mode: defaultSystemPromptModeForProvider('anthropic'),
+    })
+  } else {
+    repo.update(pool.id, {
+      name: pool.name,
+      enabled: pool.enabled !== false,
+    })
+  }
+  if (Array.isArray(pool.vm_ids)) {
+    const merged = buildSyncedVmPoolMembers(repo.listMembers(pool.id), pool.vm_ids, vms)
+    repo.setMembers(pool.id, merged)
+  }
+}
+
+/**
+ * Execute the unified `scheduler_pools` + `scheduler_pool_members` sync on an active
+ * `pg.PoolClient` transaction so legacy `/api/panel/vm-pools` writes commit or roll back as one unit.
+ */
+export async function syncVmPoolToSchedulerPoolPgTx(client, action, pool, vms = null) {
+  if (!client || !pool?.id) return []
+  const now = new Date().toISOString()
+  if (action === 'delete') {
+    try {
+      const existingRes = await client.query('SELECT id FROM scheduler_pools WHERE id = $1 FOR UPDATE', [pool.id])
+      if (!existingRes?.rows?.[0]) return []
+      const boundRes = await client.query(
+        'SELECT api_key_id, is_default FROM api_key_pool_bindings WHERE pool_id = $1 ORDER BY is_default DESC, api_key_id',
+        [pool.id],
       )
-      const nextVms = pool.vm_ids.map((vmId, idx) => {
-        const prev = prevByVm.get(vmId)
-        const vm = vmById?.get(vmId)
-        const node_type = vm ? (isCodexVm(vm) ? 'codex_vm' : 'claude_vm') : prev?.node_type || 'claude_vm'
-        return {
-          node_type,
-          node_id: vmId,
-          enabled: prev ? prev.enabled : true,
-          member_role: prev ? prev.member_role : 'active',
-          weight_tier_override: prev ? prev.weight_tier_override : null,
-          sub_weight_override: prev ? prev.sub_weight_override : null,
-          member_order: prev ? prev.member_order : idx,
+      await client.query('DELETE FROM api_key_pool_bindings WHERE pool_id = $1', [pool.id])
+      for (const row of boundRes?.rows || []) {
+        if (Number(row.is_default)) {
+          const remRes = await client.query(
+            'SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id LIMIT 1',
+            [row.api_key_id],
+          )
+          const nextDefault = remRes?.rows?.[0]?.pool_id ?? null
+          if (nextDefault) {
+            await client.query(
+              'UPDATE api_key_pool_bindings SET is_default = 1 WHERE api_key_id = $1 AND pool_id = $2',
+              [row.api_key_id, nextDefault],
+            )
+          }
+          const nextLegacy = nextDefault && /^pool_[a-f0-9]{8}$/.test(nextDefault) ? nextDefault : null
+          await client.query(
+            "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3",
+            [nextDefault, nextLegacy, row.api_key_id],
+          )
         }
-      })
-      repo.setMembers(pool.id, [...nextVms, ...nonVm])
+      }
+      await client.query('UPDATE scheduler_pools SET fallback_pool_id = NULL WHERE fallback_pool_id = $1', [pool.id])
+      await client.query('DELETE FROM scheduler_sticky_bindings WHERE pool_id = $1', [pool.id])
+      await client.query('DELETE FROM scheduler_pools WHERE id = $1', [pool.id])
+      return [
+        'scheduler_pools',
+        'scheduler_pool_members',
+        'api_key_pool_bindings',
+        'api_keys',
+        'scheduler_sticky_bindings',
+      ]
+    } catch (error) {
+      throw mapSchedulerSyncConstraint(error, { op: 'remove' })
     }
-  } catch {
-    // Best-effort sync; primary legacy vm_pools write already succeeded.
+  }
+
+  try {
+    const existingRes = await client.query('SELECT id FROM scheduler_pools WHERE id = $1 FOR UPDATE', [pool.id])
+    const trimmedName = String(pool.name || '').trim()
+    const enabledInt = pool.enabled !== false ? 1 : 0
+    if (!existingRes?.rows?.[0]) {
+      const baseSlug = slugifyPoolName(trimmedName, pool.id)
+      const takenRes = await client.query(
+        'SELECT LOWER(slug) AS slug FROM scheduler_pools WHERE LOWER(slug) = LOWER($1) OR LOWER(slug) LIKE LOWER($2)',
+        [baseSlug, `${baseSlug}-%`],
+      )
+      const takenSlugs = new Set((takenRes?.rows || []).map((r) => String(r.slug || '').toLowerCase()))
+      const slug = disambiguateLegacyPoolSlug(baseSlug, pool.id, (c) => takenSlugs.has(c.toLowerCase()))
+      await client.query(
+        `INSERT INTO scheduler_pools (
+           id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'anthropic', $5, $6, $7)`,
+        [
+          pool.id,
+          slug,
+          trimmedName,
+          enabledInt,
+          defaultSystemPromptModeForProvider('anthropic'),
+          pool.created_at || now,
+          pool.updated_at || now,
+        ],
+      )
+    } else {
+      await client.query(
+        'UPDATE scheduler_pools SET name = $1, enabled = $2, config_version = config_version + 1, updated_at = $3 WHERE id = $4',
+        [trimmedName, enabledInt, now, pool.id],
+      )
+    }
+
+    if (Array.isArray(pool.vm_ids)) {
+      const existingMembersRes = await client.query(
+        'SELECT * FROM scheduler_pool_members WHERE pool_id = $1 ORDER BY member_order, node_type, node_id',
+        [pool.id],
+      )
+      const merged = buildSyncedVmPoolMembers(existingMembersRes?.rows || [], pool.vm_ids, vms)
+      await client.query('DELETE FROM scheduler_pool_members WHERE pool_id = $1', [pool.id])
+      for (let i = 0; i < merged.length; i += 1) {
+        const m = merged[i]
+        await client.query(
+          `INSERT INTO scheduler_pool_members (
+             pool_id, node_type, node_id, enabled, member_role,
+             weight_tier_override, sub_weight_override, member_order, prompt_mask_override, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [
+            pool.id,
+            String(m.node_type),
+            String(m.node_id),
+            (m.enabled ?? true) ? 1 : 0,
+            m.member_role || 'active',
+            m.weight_tier_override ?? null,
+            m.sub_weight_override ?? null,
+            Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : i,
+            normalizePromptMaskOverride(m.prompt_mask_override),
+            m.created_at || now,
+            now,
+          ],
+        )
+      }
+      return ['scheduler_pools', 'scheduler_pool_members']
+    }
+    return ['scheduler_pools']
+  } catch (error) {
+    throw mapSchedulerSyncConstraint(error)
   }
 }
 
@@ -1457,7 +1718,7 @@ export function createSchedulerPoolsHandler({
     if (req.method === 'POST' && p === '/api/panel/pools') {
       const body = await readBody(req, 128 * 1024).catch(() => ({}))
       try {
-        const normalized = validateAndNormalizePoolInput(body, { existing: null })
+        const normalized = validateAndNormalizePoolInput(body, { existing: null, routing: resolveRouting() })
         const allPools = repo.list()
         const warnings = []
         if (normalized.fallback_pool_id) {
@@ -1504,6 +1765,43 @@ export function createSchedulerPoolsHandler({
             message: String(e.message || e),
             code: e.code || 'create_pool_failed',
             ...(e.conflicting_pools ? { conflicting_pools: e.conflicting_pools } : {}),
+          },
+        })
+      }
+    }
+
+    // POST /api/panel/pools/presets/reset
+    if (req.method === 'POST' && p === '/api/panel/pools/presets/reset') {
+      try {
+        const resReset = seedDefaultAnthropicPools({ db, isStandby: false, forceReset: true })
+        const liveCtx = buildLiveContext(repo)
+        const allBound = repo.listAllBoundKeySummaries()
+        const boundByPool = new Map()
+        for (const b of allBound) {
+          const list = boundByPool.get(b.pool_id) || []
+          list.push(b)
+          boundByPool.set(b.pool_id, list)
+        }
+        const pools = (resReset.pools || []).map((pool) =>
+          enrichPoolView(pool, boundByPool.get(pool.id) || [], liveCtx),
+        )
+        invalidatePoolsCache(['scheduler_pools', 'scheduler_pool_members'])
+        await syncRuntimeConfig('panel_pool_presets_reset')
+        return json(
+          res,
+          200,
+          panel.ok({
+            created: resReset.created,
+            restored: resReset.restored,
+            pools,
+          }),
+        )
+      } catch (e) {
+        return json(res, httpStatusForPoolError(e), {
+          ok: false,
+          error: {
+            message: String(e.message || e),
+            code: e.code || 'reset_preset_pools_failed',
           },
         })
       }
@@ -1567,13 +1865,25 @@ export function createSchedulerPoolsHandler({
           )
         }
         const liveCtx = buildLiveContext(repo)
-        // Re-check member constraints if exclusive_members, enabled, provider_scope, or system_prompt_mode changed.
-        if (
+        let memberList = null
+        if (body && Object.prototype.hasOwnProperty.call(body, 'members')) {
+          memberList = normalizeMemberListInput(body.members, liveCtx)
+          warnings.push(
+            ...evaluatePoolMemberConflicts({
+              targetPool: { ...nextPool, id },
+              members: memberList,
+              allPools,
+              vmById: liveCtx.vmById,
+              routing: liveCtx.routing,
+            }),
+          )
+        } else if (
           nextPool.exclusive_members !== existing.exclusive_members ||
           nextPool.system_prompt_mode !== existing.system_prompt_mode ||
           nextPool.provider_scope !== existing.provider_scope ||
           nextPool.enabled !== existing.enabled
         ) {
+          // Re-check member constraints if exclusive_members, enabled, provider_scope, or system_prompt_mode changed.
           warnings.push(
             ...evaluatePoolMemberConflicts({
               targetPool: { ...nextPool, id },
@@ -1584,7 +1894,17 @@ export function createSchedulerPoolsHandler({
             }),
           )
         }
-        const updated = repo.update(id, nextPool)
+        let updated = repo.update(id, nextPool)
+        if (memberList !== null) {
+          try {
+            updated = repo.setMembers(id, memberList)
+          } catch (err) {
+            try {
+              repo.update(id, existing)
+            } catch {}
+            throw err
+          }
+        }
         // Keep legacy vm_pools row in sync if it exists with the same id.
         try {
           db.prepare('UPDATE vm_pools SET name = ?, enabled = ?, updated_at = ? WHERE id = ?').run(
@@ -1595,7 +1915,11 @@ export function createSchedulerPoolsHandler({
           )
         } catch {}
         const enriched = enrichPoolView(updated, repo.listBoundKeySummariesByPool(id), liveCtx)
-        invalidatePoolsCache(['scheduler_pools', 'vm_pools'])
+        invalidatePoolsCache(
+          memberList !== null
+            ? ['scheduler_pools', 'scheduler_pool_members', 'vm_pools']
+            : ['scheduler_pools', 'vm_pools'],
+        )
         await syncRuntimeConfig('panel_pool_update')
         return json(res, 200, panel.ok({ pool: enriched, warnings }))
       } catch (e) {
@@ -1977,14 +2301,28 @@ export function createSchedulerPoolsHandler({
               stood_in: Boolean(rustExplain.stood_in),
             }
           : null
+        const memberRoleByKey = new Map(
+          (Array.isArray(resolvedPool?.members) ? resolvedPool.members : []).map((m) => [
+            `${m.node_type}:${m.node_id}`,
+            m.member_role || 'active',
+          ]),
+        )
         const order = (exp.order || []).map((o) => {
           const parsed = parseNodeKey(o.node)
           const meta = nodeMetaOf(o.node)
           const maxConc = Number(o.max_conc) || 0
           const inFlight = Number(o.in_flight) || 0
+          const live = liveCtx.liveNodesByKey?.get?.(String(o.node)) || null
           return {
             node_key: o.node,
             node: o.node,
+            member_role: o.member_role || memberRoleByKey.get(String(o.node)) || 'active',
+            restricted: Boolean(o.restricted ?? live?.restricted),
+            restrict_reasons: Array.isArray(o.restrict_reasons)
+              ? o.restrict_reasons
+              : Array.isArray(live?.restrict_reasons)
+                ? live.restrict_reasons
+                : [],
             node_type: parsed?.node_type,
             node_id: parsed?.node_id,
             name: meta.name,
@@ -2009,6 +2347,7 @@ export function createSchedulerPoolsHandler({
         const excluded = (exp.excluded || []).map((ex) => ({
           node_key: ex.node,
           node: ex.node,
+          name: nodeMetaOf(ex.node).name,
           pool_id: ex.pool_id,
           reason: ex.reason,
           detail: ex.detail || '',

@@ -4,7 +4,7 @@ use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::models::{
     DrainStats, InflightMeta, MAX_DEBUG_RECORD_BYTES, RequestAttemptRow, RequestDebugRow,
-    UsageLogRow, truncate_utf8_bytes,
+    ToolContinuationRecord, UsageLogRow, truncate_utf8_bytes,
 };
 use crate::observability::{
     LIVE_RECENT_MAX_ENTRIES, LIVE_RECENT_REQ_PREFIX, LIVE_RECENT_TRIM_INTERVAL_MS,
@@ -27,6 +27,9 @@ pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
 pub const DEFAULT_PG_FLUSH_INTERVAL_MS: u64 = 200;
 /// Hard upper bound (50 MiB) for `VM2API_PG_LOG_MAX_DEBUG_BYTES`, matching `PgLogWriter` (`#3233`).
 pub const MAX_CONFIGURABLE_DEBUG_RECORD_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum Gemini local tool-continuation entries folded onto a single parent debug record
+/// (matches `pg-log-writer.mjs` / `usage-logs-repo.mjs` cap of 64).
+pub const MAX_TOOL_CONTINUATIONS_PER_PARENT: usize = 64;
 
 /// Parse and clamp an optional `VM2API_PG_LOG_MAX_DEBUG_BYTES` override (`0..=50 MiB`),
 /// falling back to `MAX_DEBUG_RECORD_BYTES` (`4 MiB`) when unset, empty, or non-numeric.
@@ -61,9 +64,9 @@ pub fn resolve_max_debug_record_bytes() -> usize {
 const LIVE_INFLIGHT_ZSET_KEY: &str = "live:inflight";
 const LIVE_REQ_KEY_PREFIX: &str = "live:req:";
 const LIVE_SESS_CONC_PREFIX: &str = "live:sess:conc:";
-const LIVE_REQ_TTL_SEC: u64 = 300;
-const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 600_000;
-const LIVE_SESS_CONC_TTL_SEC: u64 = 600;
+const LIVE_REQ_TTL_SEC: u64 = 3_600;
+const LIVE_INFLIGHT_PEXPIRE_MS: u64 = 3_600_000;
+const LIVE_SESS_CONC_TTL_SEC: u64 = 3_600;
 const LIVE_FLUSH_INTERVAL_MS: u64 = 50;
 const LIVE_BATCH_SIZE: usize = 64;
 
@@ -113,7 +116,7 @@ end
 return next
 "#;
 
-/// Exact 77 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
+/// Exact 78 columns matching `USAGE_LOG_COLUMN_SPECS` in `src/lib/db/pg/pg-log-writer.mjs`.
 pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("id", "text"),
     ("request_id", "text"),
@@ -177,6 +180,7 @@ pub const USAGE_LOG_COLUMNS: &[(&str, &str)] = &[
     ("outbound_session_id", "text"),
     ("scheduler_session_id", "text"),
     ("reasoning_effort", "text"),
+    ("actual_reasoning_effort", "text"),
     ("inbound_device_id", "text"),
     ("upstream_status", "integer"),
     ("upstream_400_message", "text"),
@@ -509,6 +513,77 @@ pub fn truncate_debug_record_json(raw: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Append a Gemini local tool-continuation entry onto an existing `request_log_debug.record_json`
+/// payload (adding `delta_ms` to `duration_ms` and pushing onto `hop_meta.tool_continuations`
+/// up to `MAX_TOOL_CONTINUATIONS_PER_PARENT`). Returns `None` if `raw_json` is not a JSON object
+/// or was already truncated (`_truncated: true`), matching `pg-log-writer.mjs::mergeToolContinuationInQueue`.
+pub fn apply_tool_continuation_to_debug_json(
+    raw_json: &str,
+    delta_ms: i64,
+    continuation: &ToolContinuationRecord,
+    max_debug_bytes: usize,
+) -> Option<String> {
+    let mut rec: serde_json::Map<String, serde_json::Value> =
+        match serde_json::from_str::<serde_json::Value>(raw_json).ok()? {
+            serde_json::Value::Object(map) => map,
+            _ => return None,
+        };
+    if rec.get("_truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        return None;
+    }
+    if delta_ms > 0 {
+        let prev = rec
+            .get("duration_ms")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        rec.insert(
+            "duration_ms".to_string(),
+            serde_json::Value::Number(prev.saturating_add(delta_ms).into()),
+        );
+    }
+    let mut hop_meta = match rec.remove("hop_meta") {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut list = match hop_meta.remove("tool_continuations") {
+        Some(serde_json::Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
+    if list.len() < MAX_TOOL_CONTINUATIONS_PER_PARENT {
+        if let Ok(item_val) = serde_json::to_value(continuation) {
+            list.push(item_val);
+        }
+    }
+    hop_meta.insert(
+        "tool_continuations".to_string(),
+        serde_json::Value::Array(list),
+    );
+    rec.insert("hop_meta".to_string(), serde_json::Value::Object(hop_meta));
+    let serialized = serde_json::to_string(&serde_json::Value::Object(rec)).ok()?;
+    Some(truncate_debug_record_json(&serialized, max_debug_bytes))
+}
+
+/// Build a compact `request_log_debug.record_json` row carrying `hop_meta.tool_continuations`
+/// for a normal-mode parent request that had no prior debug record.
+pub fn build_compact_tool_continuation_debug_json(
+    parent_request_id: &str,
+    ts: &str,
+    duration_ms: i64,
+    continuation: &ToolContinuationRecord,
+    max_debug_bytes: usize,
+) -> String {
+    let val = serde_json::json!({
+        "request_id": strip_nul(parent_request_id),
+        "ts": strip_nul(ts),
+        "duration_ms": duration_ms.max(0),
+        "hop_meta": {
+            "tool_continuations": [continuation],
+        },
+    });
+    let raw = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    truncate_debug_record_json(&raw, max_debug_bytes)
+}
+
 /// Merge two `RequestAttemptRow`s for the same `(request_id, attempt_no)`,
 /// preserving `GREATEST(downstream_committed)` and non-regressing `terminal_state`.
 pub fn merge_attempt_rows(prev: RequestAttemptRow, next: RequestAttemptRow) -> RequestAttemptRow {
@@ -639,15 +714,22 @@ pub struct LogSinkStats {
     pub inflight: usize,
 }
 
+struct PendingToolContinuationMerge {
+    parent_request_id: String,
+    duration_ms: i64,
+    continuation: ToolContinuationRecord,
+}
+
 struct Queues {
     usage: VecDeque<UsageLogRow>,
     attempts: VecDeque<RequestAttemptRow>,
     debug: VecDeque<RequestDebugRow>,
+    merges: VecDeque<PendingToolContinuationMerge>,
 }
 
 impl Queues {
     fn total_len(&self) -> usize {
-        self.usage.len() + self.attempts.len() + self.debug.len()
+        self.usage.len() + self.attempts.len() + self.debug.len() + self.merges.len()
     }
 }
 
@@ -716,10 +798,11 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
     } else {
         meta.phase.as_str()
     };
-    let owner_user_id = meta
-        .owner_id
+    let vm_owner_user_id = meta
+        .vm_owner_user_id
         .as_deref()
-        .or(meta.vm_owner_user_id.as_deref());
+        .filter(|id| !id.is_empty() && *id != crate::models::PLATFORM_OWNER_SENTINEL);
+    let owner_user_id = meta.owner_id.as_deref().or(vm_owner_user_id);
     let session_key = meta
         .session_id
         .as_deref()
@@ -731,9 +814,10 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
         "path": meta.path.as_deref(),
         "endpoint": meta.path.as_deref(),
         "api_key_id": meta.api_key_id.as_deref(),
+        "group_id": meta.group_id,
         "user_id": meta.owner_id.as_deref(),
         "owner_user_id": owner_user_id,
-        "vm_owner_user_id": meta.vm_owner_user_id.as_deref(),
+        "vm_owner_user_id": vm_owner_user_id,
         "protocol": meta.protocol.as_str(),
         "model": meta.model.as_str(),
         "requested_model": meta.model.as_str(),
@@ -874,6 +958,7 @@ impl GatewayLogSink {
                 usage: VecDeque::new(),
                 attempts: VecDeque::new(),
                 debug: VecDeque::new(),
+                merges: VecDeque::new(),
             }),
             inflight: DashMap::new(),
             live_sync: Mutex::new(LiveSyncState::default()),
@@ -1567,23 +1652,29 @@ impl GatewayLogSink {
                 break;
             }
             loop {
-                let flushed = self.flush_one_batch().await;
-                if flushed.0 + flushed.1 + flushed.2 == 0 {
+                let flushed = self.flush_one_batch_inner().await;
+                if flushed.0 + flushed.1 + flushed.2 + flushed.3 == 0 {
                     break;
                 }
             }
         }
     }
 
-    /// Flush a single micro-batch across usage/attempts/debug queues.
+    /// Flush a single micro-batch across usage/attempts/debug queues (and any queued tool-continuation merges).
     /// Returns `(usage_flushed, attempts_flushed, debug_flushed, errors)`.
     pub async fn flush_one_batch(&self) -> (usize, usize, usize, usize) {
+        let (u, a, d, _m, e) = self.flush_one_batch_inner().await;
+        (u, a, d, e)
+    }
+
+    async fn flush_one_batch_inner(&self) -> (usize, usize, usize, usize, usize) {
         let _guard = self.flush_lock.lock().await;
-        let (usage_items, attempt_items, debug_items) = {
+        let (usage_items, attempt_items, debug_items, merge_items) = {
             let mut q = self.queues.lock();
             let mut u = Vec::with_capacity(q.usage.len().min(self.batch_size));
             let mut a = Vec::with_capacity(q.attempts.len().min(self.batch_size));
             let mut d = Vec::with_capacity(q.debug.len().min(self.batch_size));
+            let mut m = Vec::with_capacity(q.merges.len().min(self.batch_size));
             for _ in 0..self.batch_size {
                 if let Some(item) = q.usage.pop_front() {
                     u.push(item);
@@ -1605,12 +1696,23 @@ impl GatewayLogSink {
                     break;
                 }
             }
-            (u, a, d)
+            for _ in 0..self.batch_size {
+                if let Some(item) = q.merges.pop_front() {
+                    m.push(item);
+                } else {
+                    break;
+                }
+            }
+            (u, a, d, m)
         };
 
-        if usage_items.is_empty() && attempt_items.is_empty() && debug_items.is_empty() {
+        if usage_items.is_empty()
+            && attempt_items.is_empty()
+            && debug_items.is_empty()
+            && merge_items.is_empty()
+        {
             self.flush_done.notify_waiters();
-            return (0, 0, 0, 0);
+            return (0, 0, 0, 0, 0);
         }
 
         let usage_batch = prepare_usage_batch(usage_items);
@@ -1624,6 +1726,8 @@ impl GatewayLogSink {
                     &usage_batch,
                     &attempt_batch,
                     &debug_batch,
+                    &merge_items,
+                    self.max_debug_bytes,
                     self.synchronous_commit,
                 )
                 .await
@@ -1639,7 +1743,7 @@ impl GatewayLogSink {
         self.counters
             .flushed_debug
             .fetch_add(res.2, Ordering::Relaxed);
-        self.counters.errors.fetch_add(res.3, Ordering::Relaxed);
+        self.counters.errors.fetch_add(res.4, Ordering::Relaxed);
         self.flush_done.notify_waiters();
         res
     }
@@ -1782,6 +1886,89 @@ impl LogSink for GatewayLogSink {
         if should_wake {
             self.wake.notify_one();
         }
+    }
+
+    fn merge_tool_continuation(
+        &self,
+        parent_request_id: &str,
+        duration_ms: i64,
+        continuation: ToolContinuationRecord,
+    ) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let target_id = parent_request_id.trim();
+        if target_id.is_empty() {
+            return;
+        }
+        let delta_ms = duration_ms.max(0);
+        {
+            let mut q = self.queues.lock();
+            let usage_idx = q.usage.iter().position(|item| item.request_id == target_id);
+            if let Some(u_idx) = usage_idx {
+                let debug_idx = q
+                    .debug
+                    .iter()
+                    .rposition(|item| item.request_id == target_id);
+                let is_debug_parent = q.usage[u_idx].log_mode.as_deref() == Some("debug");
+                // If parent was logged in debug mode but its debug row already left the queue,
+                // fall back to the queued DB merge path so debug continuation is not lost.
+                if !(is_debug_parent && debug_idx.is_none()) {
+                    if delta_ms > 0 {
+                        let prev = q.usage[u_idx].duration_ms.unwrap_or(0);
+                        q.usage[u_idx].duration_ms = Some(prev.saturating_add(delta_ms));
+                    }
+                    if let Some(d_idx) = debug_idx {
+                        if let Some(updated) = apply_tool_continuation_to_debug_json(
+                            &q.debug[d_idx].record_json,
+                            delta_ms,
+                            &continuation,
+                            self.max_debug_bytes,
+                        ) {
+                            q.debug[d_idx].record_json = updated;
+                        }
+                    } else {
+                        let ts = if !q.usage[u_idx].created_at.is_empty() {
+                            q.usage[u_idx].created_at.clone()
+                        } else if !continuation.ts.is_empty() {
+                            continuation.ts.clone()
+                        } else {
+                            now_iso()
+                        };
+                        let dur = q.usage[u_idx].duration_ms.unwrap_or(delta_ms);
+                        let record_json = build_compact_tool_continuation_debug_json(
+                            target_id,
+                            &ts,
+                            dur,
+                            &continuation,
+                            self.max_debug_bytes,
+                        );
+                        q.debug.push_back(RequestDebugRow {
+                            request_id: target_id.to_owned(),
+                            ts,
+                            record_json,
+                        });
+                    }
+                    return;
+                }
+            }
+            if q.total_len() >= self.max_pending {
+                if q.debug.pop_front().is_some() {
+                    self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
+                    drop(q);
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+            q.merges.push_back(PendingToolContinuationMerge {
+                parent_request_id: target_id.to_owned(),
+                duration_ms: delta_ms,
+                continuation,
+            });
+        }
+        self.wake.notify_one();
     }
 
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
@@ -2080,6 +2267,7 @@ async fn exec_usage_unnest_pg(
     let mut outbound_session_id = Vec::with_capacity(n);
     let mut scheduler_session_id = Vec::with_capacity(n);
     let mut reasoning_effort = Vec::with_capacity(n);
+    let mut actual_reasoning_effort = Vec::with_capacity(n);
     let mut inbound_device_id = Vec::with_capacity(n);
     let mut upstream_status = Vec::with_capacity(n);
     let mut upstream_400_message = Vec::with_capacity(n);
@@ -2174,6 +2362,7 @@ async fn exec_usage_unnest_pg(
         outbound_session_id.push(strip_nul_opt(&r.outbound_session_id));
         scheduler_session_id.push(strip_nul_opt(&r.scheduler_session_id));
         reasoning_effort.push(strip_nul_opt(&r.reasoning_effort));
+        actual_reasoning_effort.push(strip_nul_opt(&r.actual_reasoning_effort));
         inbound_device_id.push(strip_nul_opt(&r.inbound_device_id));
         upstream_status.push(r.upstream_status);
         upstream_400_message.push(strip_nul_opt(&r.upstream_400_message));
@@ -2191,7 +2380,7 @@ async fn exec_usage_unnest_pg(
         error_details.push(strip_nul_opt(&r.error_details));
     }
 
-    let params: [&(dyn ToSql + Sync); 77] = [
+    let params: [&(dyn ToSql + Sync); 78] = [
         &id,
         &request_id,
         &created_at,
@@ -2254,6 +2443,7 @@ async fn exec_usage_unnest_pg(
         &outbound_session_id,
         &scheduler_session_id,
         &reasoning_effort,
+        &actual_reasoning_effort,
         &inbound_device_id,
         &upstream_status,
         &upstream_400_message,
@@ -2405,29 +2595,109 @@ async fn exec_debug_unnest_pg(
     Ok(())
 }
 
+async fn exec_tool_continuation_merge_pg(
+    client: &deadpool_postgres::Client,
+    merge: &PendingToolContinuationMerge,
+    max_debug_bytes: usize,
+) -> Result<(), tokio_postgres::Error> {
+    let parent_id = strip_nul(&merge.parent_request_id);
+    let delta_ms = merge.duration_ms.max(0);
+    if delta_ms > 0 {
+        let upd = client
+            .prepare_cached(
+                "UPDATE usage_logs SET duration_ms = COALESCE(duration_ms, 0) + $1::bigint WHERE request_id = $2::text",
+            )
+            .await?;
+        client.execute(&upd, &[&delta_ms, &parent_id]).await?;
+    }
+    let get_dbg = client
+        .prepare_cached("SELECT ts, record_json FROM request_log_debug WHERE request_id = $1::text")
+        .await?;
+    let upsert_dbg = client
+        .prepare_cached(
+            "INSERT INTO request_log_debug (request_id, ts, record_json) VALUES ($1::text, $2::text, $3::text) \
+             ON CONFLICT (request_id) DO UPDATE SET ts = EXCLUDED.ts, record_json = EXCLUDED.record_json",
+        )
+        .await?;
+    if let Some(dbg_row) = client.query_opt(&get_dbg, &[&parent_id]).await? {
+        let existing_ts: String = dbg_row.get(0);
+        let existing_json: String = dbg_row.get(1);
+        if let Some(updated_json) = apply_tool_continuation_to_debug_json(
+            &existing_json,
+            delta_ms,
+            &merge.continuation,
+            max_debug_bytes,
+        ) {
+            let ts = if existing_ts.is_empty() {
+                now_iso()
+            } else {
+                strip_nul(&existing_ts)
+            };
+            client
+                .execute(&upsert_dbg, &[&parent_id, &ts, &strip_nul(&updated_json)])
+                .await?;
+        }
+    } else {
+        let get_usage = client
+            .prepare_cached(
+                "SELECT created_at, duration_ms FROM usage_logs WHERE request_id = $1::text",
+            )
+            .await?;
+        if let Some(parent_row) = client.query_opt(&get_usage, &[&parent_id]).await? {
+            let created_at: Option<String> = parent_row.get(0);
+            let total_dur: Option<i64> = parent_row.get(1);
+            let ts = created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul)
+                .or_else(|| {
+                    (!merge.continuation.ts.trim().is_empty())
+                        .then(|| strip_nul(merge.continuation.ts.trim()))
+                })
+                .unwrap_or_else(now_iso);
+            let dur = total_dur.unwrap_or(delta_ms);
+            let compact_json = build_compact_tool_continuation_debug_json(
+                &parent_id,
+                &ts,
+                dur,
+                &merge.continuation,
+                max_debug_bytes,
+            );
+            client
+                .execute(&upsert_dbg, &[&parent_id, &ts, &strip_nul(&compact_json)])
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn flush_batch_pg(
     pool: &deadpool_postgres::Pool,
     usage_rows: &[UsageLogRow],
     attempt_rows: &[RequestAttemptRow],
     debug_rows: &[RequestDebugRow],
+    merge_items: &[PendingToolContinuationMerge],
+    max_debug_bytes: usize,
     synchronous_commit: bool,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize, usize) {
     let client = match pool.get().await {
         Ok(c) => c,
         Err(err) => {
             tracing::warn!(error = %err, "pg log sink pool acquire failed");
-            return (0, 0, 0, 1);
+            return (0, 0, 0, 0, 1);
         }
     };
 
     let mut usage_ok = 0usize;
     let mut attempts_ok = 0usize;
     let mut debug_ok = 0usize;
+    let mut merges_ok = 0usize;
     let mut errors = 0usize;
 
     if let Err(err) = client.batch_execute("BEGIN").await {
         tracing::warn!(error = %err, "pg log sink BEGIN failed");
-        return (0, 0, 0, 1);
+        return (0, 0, 0, 0, 1);
     }
     if !synchronous_commit {
         let _ = client
@@ -2540,13 +2810,37 @@ async fn flush_batch_pg(
         }
     }
 
+    // 4. Gemini tool-continuation merges isolated inside per-item SAVEPOINTs.
+    for merge in merge_items {
+        let _ = client.batch_execute("SAVEPOINT sp_merge_row").await;
+        match exec_tool_continuation_merge_pg(&client, merge, max_debug_bytes).await {
+            Ok(()) => {
+                let _ = client.batch_execute("RELEASE SAVEPOINT sp_merge_row").await;
+                merges_ok += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    parent_request_id = %merge.parent_request_id,
+                    "tool_continuation merge failed"
+                );
+                errors += 1;
+                let _ = client
+                    .batch_execute(
+                        "ROLLBACK TO SAVEPOINT sp_merge_row; RELEASE SAVEPOINT sp_merge_row",
+                    )
+                    .await;
+            }
+        }
+    }
+
     if let Err(err) = client.batch_execute("COMMIT").await {
         let _ = client.batch_execute("ROLLBACK").await;
         tracing::warn!(error = %err, "pg log sink COMMIT failed");
-        return (0, 0, 0, errors + 1);
+        return (0, 0, 0, 0, errors + 1);
     }
 
-    (usage_ok, attempts_ok, debug_ok, errors)
+    (usage_ok, attempts_ok, debug_ok, merges_ok, errors)
 }
 
 #[cfg(test)]
@@ -2893,6 +3187,7 @@ mod tests {
             request_id: CompactString::from("gw_live_1"),
             api_key_id: Some(CompactString::from("key_9")),
             owner_id: Some(CompactString::from("usr_7")),
+            group_id: Some(46),
             protocol: CompactString::from("anthropic.messages"),
             model: CompactString::from("claude-sonnet-4-6"),
             session_id: Some(CompactString::from("sess_in_1")),
@@ -2923,6 +3218,17 @@ mod tests {
         assert_eq!(v["account_id"], "acct_42");
         assert_eq!(v["outbound_session_id"], "sess_out_1");
         assert_eq!(v["vm_owner_user_id"], "usr_vm_owner");
+        assert_eq!(v["group_id"], 46);
+
+        let mut platform_meta = meta.clone();
+        platform_meta.owner_id = None;
+        platform_meta.vm_owner_user_id =
+            Some(CompactString::from(crate::models::PLATFORM_OWNER_SENTINEL));
+        let platform_raw =
+            format_live_inflight_json("gw_live_2", &platform_meta, platform_meta.started_at_ms);
+        let pv: serde_json::Value = serde_json::from_str(&platform_raw).unwrap();
+        assert!(pv["vm_owner_user_id"].is_null());
+        assert!(pv["owner_user_id"].is_null());
         assert_eq!(v["stream"], true);
         assert_eq!(v["has_tools"], true);
         assert_eq!(v["method"], "POST");
@@ -2976,6 +3282,215 @@ mod tests {
         assert_eq!(
             kept_parsed["inbound_body"]["text"].as_str().unwrap().len(),
             600 * 1024
+        );
+    }
+
+    #[test]
+    fn merge_tool_continuation_updates_in_queue_normal_and_debug_and_falls_back_when_flushed() {
+        let sink = GatewayLogSink::new(
+            lazy_test_pg_db(),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+
+        // 1. Normal-mode parent still in queue -> adds duration_ms and synthesizes compact debug row;
+        //    second continuation appends onto the same hop_meta.tool_continuations list.
+        sink.enqueue_usage(UsageLogRow {
+            id: "log_parent_norm".to_string(),
+            request_id: "req_parent_norm".to_string(),
+            created_at: "2026-12-09T03:00:00.000Z".to_string(),
+            log_mode: Some("normal".to_string()),
+            via: Some("craggemini".to_string()),
+            duration_ms: Some(1200),
+            ..UsageLogRow::default()
+        });
+        sink.merge_tool_continuation(
+            "req_parent_norm",
+            350,
+            ToolContinuationRecord {
+                request_id: "req_drain_1".to_string(),
+                ts: "2026-12-09T03:00:01.000Z".to_string(),
+                duration_ms: 350,
+                conversation_id: Some("cs_abc123".to_string()),
+                tools: vec!["Read".to_string()],
+            },
+        );
+        sink.merge_tool_continuation(
+            "req_parent_norm",
+            150,
+            ToolContinuationRecord {
+                request_id: "req_drain_2".to_string(),
+                ts: "2026-12-09T03:00:02.000Z".to_string(),
+                duration_ms: 150,
+                conversation_id: Some("cs_abc123".to_string()),
+                tools: vec!["Grep".to_string()],
+            },
+        );
+        {
+            let q = sink.queues.lock();
+            assert_eq!(q.usage.len(), 1);
+            assert_eq!(q.usage[0].duration_ms, Some(1700));
+            assert!(q.merges.is_empty());
+            assert_eq!(q.debug.len(), 1);
+            let dbg: serde_json::Value = serde_json::from_str(&q.debug[0].record_json).unwrap();
+            assert_eq!(dbg["request_id"], "req_parent_norm");
+            assert_eq!(dbg["duration_ms"], 1700);
+            let list = dbg["hop_meta"]["tool_continuations"].as_array().unwrap();
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0]["request_id"], "req_drain_1");
+            assert_eq!(list[0]["tools"], serde_json::json!(["Read"]));
+            assert_eq!(list[0]["conversation_id"], "cs_abc123");
+            assert_eq!(list[1]["request_id"], "req_drain_2");
+            assert_eq!(list[1]["tools"], serde_json::json!(["Grep"]));
+        }
+
+        // 2. Debug-mode parent in queue WITH debug row -> preserves existing debug fields + appends continuation.
+        sink.enqueue_usage(UsageLogRow {
+            id: "log_parent_dbg".to_string(),
+            request_id: "req_parent_dbg".to_string(),
+            created_at: "2026-12-09T03:01:00.000Z".to_string(),
+            log_mode: Some("debug".to_string()),
+            via: Some("craggemini".to_string()),
+            duration_ms: Some(900),
+            ..UsageLogRow::default()
+        });
+        sink.enqueue_debug(RequestDebugRow {
+            request_id: "req_parent_dbg".to_string(),
+            ts: "2026-12-09T03:01:00.000Z".to_string(),
+            record_json: serde_json::json!({
+                "request_id": "req_parent_dbg",
+                "duration_ms": 900,
+                "inbound_body": { "hello": "world" },
+                "hop_meta": { "via": "craggemini" }
+            })
+            .to_string(),
+        });
+        sink.merge_tool_continuation(
+            "req_parent_dbg",
+            200,
+            ToolContinuationRecord {
+                request_id: "req_drain_dbg_1".to_string(),
+                ts: "2026-12-09T03:01:01.000Z".to_string(),
+                duration_ms: 200,
+                conversation_id: Some("cs_dbg".to_string()),
+                tools: vec!["Bash".to_string()],
+            },
+        );
+        {
+            let q = sink.queues.lock();
+            let usage = q
+                .usage
+                .iter()
+                .find(|u| u.request_id == "req_parent_dbg")
+                .unwrap();
+            assert_eq!(usage.duration_ms, Some(1100));
+            let dbg_row = q
+                .debug
+                .iter()
+                .find(|d| d.request_id == "req_parent_dbg")
+                .unwrap();
+            let dbg: serde_json::Value = serde_json::from_str(&dbg_row.record_json).unwrap();
+            assert_eq!(dbg["inbound_body"]["hello"], "world");
+            assert_eq!(dbg["hop_meta"]["via"], "craggemini");
+            assert_eq!(dbg["duration_ms"], 1100);
+            assert_eq!(
+                dbg["hop_meta"]["tool_continuations"][0]["tools"],
+                serde_json::json!(["Bash"])
+            );
+            assert!(q.merges.is_empty());
+        }
+
+        // 3. Debug-mode parent in queue whose debug row already left queue -> falls back to `merges` queue.
+        sink.enqueue_usage(UsageLogRow {
+            id: "log_parent_dbg_flushed".to_string(),
+            request_id: "req_parent_dbg_flushed".to_string(),
+            log_mode: Some("debug".to_string()),
+            duration_ms: Some(500),
+            ..UsageLogRow::default()
+        });
+        sink.merge_tool_continuation(
+            "req_parent_dbg_flushed",
+            120,
+            ToolContinuationRecord {
+                request_id: "req_drain_dbg_flushed".to_string(),
+                ts: "2026-12-09T03:02:00.000Z".to_string(),
+                duration_ms: 120,
+                conversation_id: None,
+                tools: vec!["Edit".to_string()],
+            },
+        );
+        {
+            let q = sink.queues.lock();
+            let usage = q
+                .usage
+                .iter()
+                .find(|u| u.request_id == "req_parent_dbg_flushed")
+                .unwrap();
+            assert_eq!(usage.duration_ms, Some(500));
+            assert_eq!(q.merges.len(), 1);
+            assert_eq!(q.merges[0].parent_request_id, "req_parent_dbg_flushed");
+            assert_eq!(q.merges[0].duration_ms, 120);
+        }
+
+        // 4. Parent already flushed (absent from `q.usage`) -> queued in `merges`.
+        sink.merge_tool_continuation(
+            "req_parent_already_in_pg",
+            80,
+            ToolContinuationRecord {
+                request_id: "req_drain_pg".to_string(),
+                ts: "2026-12-09T03:03:00.000Z".to_string(),
+                duration_ms: 80,
+                conversation_id: Some("cs_pg".to_string()),
+                tools: vec!["Write".to_string()],
+            },
+        );
+        {
+            let q = sink.queues.lock();
+            assert_eq!(q.merges.len(), 2);
+            assert_eq!(q.merges[1].parent_request_id, "req_parent_already_in_pg");
+        }
+
+        // 5. Truncated debug record is untouched, and cap at 64 entries is enforced.
+        let truncated_raw = r#"{"_truncated":true,"_original_bytes":999999}"#;
+        assert!(
+            apply_tool_continuation_to_debug_json(
+                truncated_raw,
+                50,
+                &ToolContinuationRecord::default(),
+                MAX_DEBUG_RECORD_BYTES,
+            )
+            .is_none()
+        );
+        let mut raw_capped = serde_json::json!({
+            "request_id": "req_cap",
+            "duration_ms": 100,
+            "hop_meta": { "tool_continuations": [] }
+        })
+        .to_string();
+        for i in 0..(MAX_TOOL_CONTINUATIONS_PER_PARENT + 5) {
+            raw_capped = apply_tool_continuation_to_debug_json(
+                &raw_capped,
+                10,
+                &ToolContinuationRecord {
+                    request_id: format!("req_c_{i}"),
+                    ts: "2026-12-09T03:04:00.000Z".to_string(),
+                    duration_ms: 10,
+                    conversation_id: None,
+                    tools: vec![format!("tool_{i}")],
+                },
+                MAX_DEBUG_RECORD_BYTES,
+            )
+            .unwrap();
+        }
+        let parsed_cap: serde_json::Value = serde_json::from_str(&raw_capped).unwrap();
+        assert_eq!(
+            parsed_cap["hop_meta"]["tool_continuations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_TOOL_CONTINUATIONS_PER_PARENT
         );
     }
 }

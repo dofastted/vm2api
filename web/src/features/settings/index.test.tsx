@@ -6,6 +6,13 @@ import type {
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { SettingsPage } from './index'
+import {
+  PoolLivePanel,
+  formatScheduleRankBadge,
+  isNextScheduledSeat,
+  liveSeatRows,
+  resolvePoolLiveQueueDepth,
+} from './pool-live-panel'
 
 type ReactQuery = {
   useQueryClient: typeof useQueryClient
@@ -13,8 +20,17 @@ type ReactQuery = {
   useQuery: typeof useQuery
 }
 
+const queryMockState = {
+  data: { logging: { mode: 'normal', retain_days: 7 } } as unknown,
+}
+
 vi.mock('@tanstack/react-router', () => ({
   useParams: () => ({ tab: 'logs' }),
+  Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
+}))
+
+vi.mock('@/features/vm/use-pool-seat-stream', () => ({
+  usePoolSeatStream: () => {},
 }))
 
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
@@ -22,8 +38,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
   useQuery: () => ({
-    data: { logging: { mode: 'normal', retain_days: 7 } },
+    data: queryMockState.data,
     isLoading: false,
+    isError: false,
     error: null,
   }),
 }))
@@ -40,5 +57,91 @@ describe('settings log boundary', () => {
       '设置请求日志的记录模式、保留天数与 Debug 载荷上限。逐条记录在日志页查看。'
     )
     expect(html).toContain('日志保留')
+  })
+})
+
+describe('PoolLivePanel queue depth deduplication and 0-based schedule_rank', () => {
+  it('does not multiply pool queue depth across every VM row and splits default vs named pool queues', () => {
+    const vms = [
+      {
+        id: 'vm-1',
+        name: 'Claude 01',
+        seats_used: 2,
+        seats_max: 2,
+        queue_depth: 3,
+        schedule_rank: 0,
+        availability_state: 'available' as const,
+      },
+      {
+        id: 'vm-2',
+        name: 'Claude 02',
+        seats_used: 2,
+        seats_max: 2,
+        queue_depth: 3,
+        schedule_rank: 1,
+        availability_state: 'available' as const,
+      },
+      {
+        id: 'vm-3',
+        name: 'Claude VIP',
+        seats_used: 2,
+        seats_max: 2,
+        queue_depth: 2,
+        schedule_rank: 2,
+        availability_state: 'available' as const,
+      },
+    ]
+    queryMockState.data = {
+      items: vms,
+      pool_queue: {
+        global_queue_depth: 3,
+        claude_queue_depth: 5,
+        queue_max: 50,
+      },
+      main_pools: {
+        anthropic: {
+          available_count: 3,
+          restricted_count: 0,
+          unavailable_count: 0,
+          queue_depth: 3,
+          queue_max: 50,
+          strategy: 'balanced',
+        },
+      },
+    }
+    try {
+      const html = renderToStaticMarkup(<PoolLivePanel queueMax={50} />)
+      expect(html).toContain('排队 5/50')
+      expect(html).not.toContain('排队 11/50')
+
+      const rows = liveSeatRows(vms)
+      expect(
+        resolvePoolLiveQueueDepth({
+          rows,
+          mainPools: {
+            anthropic: {
+              available_count: 3,
+              restricted_count: 0,
+              unavailable_count: 0,
+              queue_depth: 3,
+              queue_max: 50,
+            },
+          },
+          poolQueue: { global_queue_depth: 3, claude_queue_depth: 5 },
+        })
+      ).toEqual({
+        defaultPoolDepth: 3,
+        namedPoolDepth: 2,
+        queuedAll: 5,
+      })
+
+      expect(formatScheduleRankBadge(rows[0].rank)).toBe('1')
+      expect(isNextScheduledSeat(rows[0].rank)).toBe(true)
+      expect(formatScheduleRankBadge(rows[1].rank)).toBe('2')
+      expect(isNextScheduledSeat(rows[1].rank)).toBe(false)
+      expect(formatScheduleRankBadge(null)).toBe('—')
+    } finally {
+      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    }
   })
 })

@@ -378,10 +378,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
 }
 
 fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
-    json!({
-        "type": "ephemeral",
-        "ttl": ttl.as_str(),
-    })
+    match ttl {
+        CacheTtl::Omitted => json!({ "type": "ephemeral" }),
+        CacheTtl::FiveMin | CacheTtl::OneHour => json!({
+            "type": "ephemeral",
+            "ttl": ttl.as_str(),
+        }),
+    }
 }
 
 fn extract_anthropic_direct_top_level_cache_control(
@@ -983,11 +986,14 @@ fn build_anthropic_direct_messages(
                                 data,
                                 origin_account_id,
                             } => {
+                                let require_known_owner = ctx.slot_switched
+                                    || ctx.session_purified
+                                    || ctx.needs_signature_strip;
                                 let acct_ok = match origin_account_id.as_deref() {
                                     Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
                                         owner == target_acct
                                     }
-                                    _ => true,
+                                    _ => !require_known_owner,
                                 };
                                 if acct_ok && !data.is_empty() {
                                     push_block(
@@ -1017,7 +1023,13 @@ fn build_anthropic_direct_messages(
                             _ => {}
                         }
                     } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
+                        let require_known_owner =
+                            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                        let owner_verified = !require_known_owner
+                            || (!target_acct.is_empty()
+                                && sig.origin_account_id.as_deref() == Some(target_acct));
                         if sig.matches_account(VendorProto::Anthropic, target_acct)
+                            && owner_verified
                             && !sig.raw_signature.is_empty()
                         {
                             push_block(
@@ -3062,7 +3074,7 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
         // 2) `contents[]` (strictly alternating `"user"` / `"model"`, `thought: true` placed first
         //    on `"model"` turns, `functionResponse` reverse-mapped to non-empty `"name"` and
         //    JSON-object `"response"` per `#22` Iron Rule 5)
-        let contents = build_gemini_direct_contents(draft, &mid_turn_dirs);
+        let contents = build_gemini_direct_contents(draft, ctx, &mid_turn_dirs);
 
         // 3) Standard `tools` & `toolConfig`
         let (tools, tool_config) = build_gemini_direct_tools_and_config(draft);
@@ -3105,6 +3117,7 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
 
 fn build_gemini_direct_contents(
     draft: &AttemptDraft,
+    ctx: &SlotContext,
     mid_turn_dirs: &HashMap<usize, Vec<&SystemDirective>>,
 ) -> Vec<Value> {
     let mut call_id_to_name: HashMap<String, String> = HashMap::new();
@@ -3183,8 +3196,12 @@ fn build_gemini_direct_contents(
                 FlatBlock::Thinking {
                     text, signature, ..
                 } => {
-                    let valid_sig = gemini_valid_signature(signature.as_ref());
-                    if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
+                    let valid_sig = gemini_valid_signature(signature.as_ref(), ctx);
+                    let drop_unverified_thought =
+                        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                    if drop_unverified_thought && valid_sig.is_none() {
+                        // Drop foreign/unverified `thought: true` blocks when switching Gemini endpoints/accounts.
+                    } else if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
                         let mut p = Map::new();
                         p.insert("text".to_owned(), Value::String(t.to_owned()));
                         p.insert("thought".to_owned(), Value::Bool(true));
@@ -3205,7 +3222,7 @@ fn build_gemini_direct_contents(
                     }
                 }
                 FlatBlock::Text { text, signature } => {
-                    let valid_sig = gemini_valid_signature(signature.as_ref());
+                    let valid_sig = gemini_valid_signature(signature.as_ref(), ctx);
                     if !text.is_empty() || valid_sig.is_some() {
                         let mut p = Map::new();
                         p.insert("text".to_owned(), Value::String(text.clone()));
@@ -3236,7 +3253,7 @@ fn build_gemini_direct_contents(
 
                     let mut part = Map::new();
                     part.insert("functionCall".to_owned(), Value::Object(fc));
-                    if let Some(sig) = gemini_valid_signature(signature.as_ref()) {
+                    if let Some(sig) = gemini_valid_signature(signature.as_ref(), ctx) {
                         part.insert("thoughtSignature".to_owned(), Value::String(sig.to_owned()));
                     }
                     push_part(&mut turns, "model", Value::Object(part));
@@ -3279,10 +3296,26 @@ fn build_gemini_direct_contents(
         .collect()
 }
 
-fn gemini_valid_signature(sig: Option<&VendorSignature>) -> Option<&str> {
+fn gemini_valid_signature<'a>(
+    sig: Option<&'a VendorSignature>,
+    ctx: &SlotContext,
+) -> Option<&'a str> {
     let s = sig?;
-    if s.proto != VendorProto::Gemini {
+    if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
         return None;
+    }
+    let require_known_owner =
+        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+    if require_known_owner {
+        let target_acct = ctx.account_id.trim();
+        let owner = s
+            .origin_account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty());
+        if target_acct.is_empty() || owner != Some(target_acct) {
+            return None;
+        }
     }
     let raw = s.raw_signature.trim();
     if raw.is_empty() || raw == SKIP_GEMINI_THOUGHT_SIG {
@@ -3440,7 +3473,7 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         .gemini_generation_config
         .as_ref()
         .and_then(Value::as_object)
-        .cloned()
+        .map(gateway_proto::wire::gemini::normalize_gemini_generation_config_map)
         .unwrap_or_default();
 
     let params = draft.params();
@@ -3463,7 +3496,10 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         cfg.insert("seed".to_owned(), json!(seed));
     }
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
-        cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+        cfg.insert(
+            "imageConfig".to_owned(),
+            gateway_proto::wire::gemini::normalize_gemini_image_config_value(img_cfg),
+        );
     }
     if let Some(rf) = &params.response_format {
         let rf_type = rf.get("type").and_then(Value::as_str).unwrap_or("");
@@ -4554,6 +4590,167 @@ mod tests {
         assert!(
             out_cap.payload.cache_control.is_none(),
             "top-level cache_control must be dropped when 4 block breakpoints already fill the budget"
+        );
+    }
+
+    #[test]
+    fn api_direct_gemini_and_anthropic_builders_strip_foreign_and_unknown_signatures_on_switch() {
+        // 1) GeminiApiDirectBuilder on switch / post-switch session_purified
+        let mut gem_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            false,
+        ));
+        gem_req.items.push(FlatItem::user_text(0, "Hi"));
+        gem_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("old direct thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    "sig_unknown_gem_direct_12345678",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        gem_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_dir_1".to_owned(),
+                name: "lookup".to_owned(),
+                args_json: "{}".to_owned(),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    Some(CompactString::const_new("ep-gem-1")),
+                    "sig_foreign_gem_direct_12345678",
+                )),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        gem_req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("new ep-gem-2 thought".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    Some(CompactString::const_new("ep-gem-2")),
+                    "sig_own_gem_direct_87654321",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        gem_req.items.push(FlatItem::user_text(3, "Continue"));
+        gem_req.after_parse();
+
+        let mut gem_ctx =
+            SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem-2");
+        gem_ctx.account_id = CompactString::const_new("ep-gem-2");
+        gem_ctx.session_purified = true;
+        gem_ctx.needs_signature_strip = true;
+
+        let gem_out = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(gem_req)), &gem_ctx)
+            .unwrap();
+        let gem_json = serde_json::to_string(&gem_out.payload).unwrap();
+        assert!(
+            !gem_json.contains("sig_unknown_gem_direct_12345678")
+                && !gem_json.contains("sig_foreign_gem_direct_12345678")
+                && !gem_json.contains("old direct thought"),
+            "GeminiApiDirectBuilder must strip unknown/foreign signatures and thought blocks on purified sessions: {gem_json}"
+        );
+        assert!(
+            gem_json.contains("sig_own_gem_direct_87654321"),
+            "GeminiApiDirectBuilder must preserve verified same-endpoint thoughtSignature: {gem_json}"
+        );
+
+        // 2) AnthropicApiDirectBuilder on switch / post-switch session_purified
+        let mut ant_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        ant_req.items.push(FlatItem::user_text(0, "Hi"));
+        ant_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("old unknown".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "sig_unknown_ant_direct_12345678",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        ant_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                    data: "redacted_unknown_direct_12345678".to_owned(),
+                    origin_account_id: None,
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        ant_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::text("reply"),
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        ant_req.after_parse();
+
+        let mut ant_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "ep-ant-2",
+        );
+        ant_ctx.account_id = CompactString::const_new("ep-ant-2");
+        ant_ctx.session_purified = true;
+        ant_ctx.needs_signature_strip = true;
+
+        let ant_out = AnthropicApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(ant_req)), &ant_ctx)
+            .unwrap();
+        let ant_json = serde_json::to_string(&ant_out.payload).unwrap();
+        assert!(
+            !ant_json.contains("sig_unknown_ant_direct_12345678")
+                && !ant_json.contains("redacted_unknown_direct_12345678"),
+            "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
         );
     }
 }

@@ -1250,3 +1250,102 @@ test('prefetchSlotLifecycleSummariesAsync never resurrects pre-commit MVCC rows 
   assert.equal(coldTracker.getSlotLifecycleSummary('vm-race-2'), null)
   assert.equal(resB.get('vm-keep')?.lifecycle_id, 'lc-keep-1', 'unrelated slot must still hydrate cleanly')
 })
+
+test('time_field=active retains pre-window live lifecycles across PG18 queries and in-memory tracker fallback', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase()
+  let memTracker = null
+  t.after(async () => {
+    if (memTracker) await memTracker.stop()
+    await close()
+  })
+
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-active-old',
+      credential_key: 'claude:old-live',
+      provider: 'anthropic',
+      slot_id: 'vm-old-live',
+      email: 'old-live@example.com',
+      status: 'active',
+      loaded_at: '2026-10-01T00:00:00.000Z',
+      ended_at: null,
+    },
+    {
+      lifecycle_id: 'lc-ended-in-window',
+      credential_key: 'claude:ended-recent',
+      provider: 'anthropic',
+      slot_id: 'vm-ended-recent',
+      email: 'ended-recent@example.com',
+      status: 'revoked',
+      loaded_at: '2026-10-15T00:00:00.000Z',
+      ended_at: '2026-12-03T00:00:00.000Z',
+      end_reason: 'oauth_revoked',
+    },
+    {
+      lifecycle_id: 'lc-ended-before-window',
+      credential_key: 'claude:ended-old',
+      provider: 'anthropic',
+      slot_id: 'vm-ended-old',
+      email: 'ended-old@example.com',
+      status: 'banned',
+      loaded_at: '2026-09-01T00:00:00.000Z',
+      ended_at: '2026-10-20T00:00:00.000Z',
+      end_reason: 'account_banned',
+    },
+    {
+      lifecycle_id: 'lc-loaded-after-until',
+      credential_key: 'claude:loaded-late',
+      provider: 'anthropic',
+      slot_id: 'vm-loaded-late',
+      email: 'loaded-late@example.com',
+      status: 'active',
+      loaded_at: '2026-12-08T00:00:00.000Z',
+      ended_at: null,
+    },
+  ])
+
+  const windowFilters = {
+    time_field: 'active',
+    since: '2026-11-06T00:00:00.000Z',
+    until: '2026-12-06T00:00:00.000Z',
+    sort: 'ended_at_desc',
+  }
+  const pgRes = await listCredentialLifecyclesPgAsync(pgPool, windowFilters)
+  assert.deepEqual(
+    pgRes.items.map((r) => r.lifecycle_id),
+    ['lc-ended-in-window', 'lc-active-old'],
+    'ended_at_desc with time_field=active must order recently ended rows first while keeping pre-window live rows last',
+  )
+  const pgSummary = await summarizeCredentialLifecyclesPgAsync(pgPool, windowFilters)
+  assert.equal(pgSummary.total_imported, 2)
+  assert.equal(pgSummary.by_status.active, 1)
+  assert.equal(pgSummary.by_status.revoked, 1)
+
+  memTracker = createCredentialLifecycleTracker({ db, pgPool, flushIntervalMs: 0 })
+  memTracker.onCredentialLoaded({
+    slotId: 'vm-mem-old',
+    provider: 'anthropic',
+    credentialKey: 'claude:mem-old',
+    loadedAt: '2026-10-01T00:00:00.000Z',
+  })
+  memTracker.onCredentialLoaded({
+    slotId: 'vm-mem-ended-old',
+    provider: 'anthropic',
+    credentialKey: 'claude:mem-ended-old',
+    loadedAt: '2026-09-01T00:00:00.000Z',
+  })
+  memTracker.onCredentialEnded({
+    slotId: 'vm-mem-ended-old',
+    provider: 'anthropic',
+    status: 'revoked',
+    reason: 'oauth_revoked',
+    at: '2026-10-10T00:00:00.000Z',
+  })
+  const memRes = await memTracker.queryLifecyclesWithSummaryAsync({
+    timeField: 'active',
+    since: '2026-11-06T00:00:00.000Z',
+    until: '2026-12-06T00:00:00.000Z',
+  })
+  assert.deepEqual(memRes.items.map((r) => r.slot_id).sort(), ['vm-ended-recent', 'vm-mem-old', 'vm-old-live'])
+  assert.equal(memRes.summary.by_status.active, 2)
+})

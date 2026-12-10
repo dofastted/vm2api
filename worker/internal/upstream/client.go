@@ -86,10 +86,12 @@ func NewOAuthHTTPClient(proxyURL string, proxyRequired bool, timeout time.Durati
 		SetCookieJar(nil).
 		SetProxy(noProxy).
 		SetDial(dialContext)
-	client.GetClient().CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("OAuth redirects are disabled")
 	}
-	return client.GetClient(), nil
+	return httpClient, nil
 }
 
 func NewTransparentHTTPClient(timeout time.Duration) (*http.Client, error) {
@@ -119,10 +121,62 @@ func NewTransparentOAuthHTTPClient(timeout time.Duration) (*http.Client, error) 
 		SetCookieJar(nil).
 		SetProxy(noProxy).
 		SetDial(dial)
-	client.GetClient().CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("OAuth redirects are disabled")
 	}
-	return client.GetClient(), nil
+	return httpClient, nil
+}
+
+func newAnthropicOAuthHTTPClient(dial func(context.Context, string, string) (net.Conn, error), timeout time.Duration) *http.Client {
+	client := req.C().
+		SetTimeout(timeout).
+		EnableForceHTTP1().
+		SetTLSFingerprintSpec(node24HTTP1ClientHelloSpecValue).
+		SetCookieJar(nil).
+		SetProxy(noProxy).
+		SetDial(dial)
+	client.GetTLSClientConfig().NextProtos = []string{"http/1.1"}
+	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
+	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("OAuth redirects are disabled")
+	}
+	return httpClient
+}
+
+// NewAnthropicOAuthHTTPClient uses the Node/CLI uTLS fingerprint restricted
+// to HTTP/1.1 ALPN so Anthropic OAuth endpoints do not observe a Chrome HTTP/2
+// TLS handshake under axios / claude-cli User-Agents.
+func NewAnthropicOAuthHTTPClient(proxyURL string, proxyRequired bool, timeout time.Duration) (*http.Client, error) {
+	if strings.TrimSpace(proxyURL) == "" {
+		if proxyRequired {
+			return nil, errors.New("slot proxy is required for OAuth refresh")
+		}
+		return refuseHTTPClient(timeout), nil
+	}
+	dialContext, _, err := slotDialers(proxyURL, proxyRequired)
+	if err != nil {
+		if strings.Contains(err.Error(), "slot proxy is required") {
+			return nil, errors.New("slot proxy is required for OAuth refresh")
+		}
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	return newAnthropicOAuthHTTPClient(dialContext, timeout), nil
+}
+
+// NewTransparentAnthropicOAuthHTTPClient dials directly using the Node/CLI
+// HTTP/1.1 ALPN transport without Chrome HTTP/2 impersonation.
+func NewTransparentAnthropicOAuthHTTPClient(timeout time.Duration) (*http.Client, error) {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	dial := (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	return newAnthropicOAuthHTTPClient(dial, timeout), nil
 }
 
 func noProxy(*http.Request) (*url.URL, error) {
@@ -178,6 +232,7 @@ func refuseHTTPClient(timeout time.Duration) *http.Client {
 		SetProxy(noProxy).
 		SetDial(refuse)
 	httpClient := client.GetClient()
+	httpClient.Timeout = timeout
 	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return errors.New("upstream redirects are disabled")
 	}
@@ -331,7 +386,7 @@ func normalizedPort(value *url.URL) string {
 	if value.Port() != "" {
 		return value.Port()
 	}
-	if value.Scheme == "https" {
+	if strings.EqualFold(value.Scheme, "https") {
 		return "443"
 	}
 	return "80"

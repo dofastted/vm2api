@@ -31,6 +31,7 @@ import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { withCredentialRefreshLock } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { CodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import { classifyJev, resumePausedJevKeys } from '../../src/lib/protocol/jev-intercept.mjs'
+import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -464,6 +465,11 @@ test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-
     assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a1', 10_000, 60), true)
     assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a2', 10_000, 60), true)
     assert.equal(await concB.acquire('codex:vm-obs-1', 'hop-b1', 10_000, 60), true)
+    // RPM is counted in 60s buckets of Redis time. Start this block at least 10s before a bucket
+    // ends, so the three observations and both reads land in one bucket; otherwise a read just past
+    // the boundary sees 0.
+    const intoMinute = Number((await clientA.redis.time())[0]) % 60
+    if (intoMinute >= 50) await new Promise((resolve) => setTimeout(resolve, (61 - intoMinute) * 1000))
     await concA.recordRpmObservation('codex', 'vm-obs-1')
     await concA.recordRpmObservation('codex', 'vm-obs-1')
     await concB.recordRpmObservation('codex', 'vm-obs-1')
@@ -1118,6 +1124,93 @@ test('StickyRepo removeByAccount* avoids empty-string collateral deletes and rem
     assert.notEqual(await repo.getAsync('p1:family:uB1yyye'), null, 'anyId family LIKE must escape _ and %')
     assert.notEqual(await repo.getAsync('p1:dev2:uC1zzze'), null, 'anyId dev2 LIKE must escape _ and %')
   } finally {
+    await tdb.close()
+  }
+})
+
+test('F05 BillingCache + ApiKeyStore post-commit leaseGen ACK, stale ACK rejection, and PG failure reclaim on real Redis 8 + PG 18', {
+  skip: (!REDIS_URL || !PG_URL) && 'VM2API_TEST_REDIS_URL and VM2API_TEST_PG_URL required',
+}, async () => {
+  const prefix = `vm2api_f05_node_${Date.now()}_${Math.floor(Math.random() * 1e5)}:`
+  const tdb = await openTestDatabase({ prefix: 'vm2api_f05_node', global: true })
+  await closeCacheRuntime().catch(() => {})
+  const rt = await initCacheRuntime({
+    redisConfig: { url: REDIS_URL, keyPrefix: prefix },
+    redisStateConfig: null,
+    pgPool: tdb.pgPool,
+  })
+  const rawRedis = rt.client.redis
+  const billingA = new BillingCache(rt.client, { stateClient: rt.stateClient, inflightLeaseMs: 250 })
+  const billingB = new BillingCache(rt.client, { stateClient: rt.stateClient, inflightLeaseMs: 5_000 })
+  const store = new ApiKeyStore({
+    db: tdb.db,
+    writeBehindUsage: true,
+    usageFlushIntervalMs: 60_000,
+    pgPool: tdb.pgPool,
+  })
+
+  try {
+    const key1 = store.create({ name: 'f05-crash' })
+    const key2 = store.create({ name: 'f05-stale' })
+
+    // 1. claimDirtyKeyUsage keeps inflight hash alive (TTL=-1) until ACK; expired lease recovers losslessly
+    await billingA.accumulateKeyUsage(key1.id, { requests: 2, tokens_in: 100, cost: 1.5 })
+    const claimA = await billingA.claimDirtyKeyUsage(50)
+    assert.equal(claimA.entries.length, 1)
+    assert.equal(claimA.redisClaims.length, 1)
+    const inflightKey1 = rt.client.redisKey(`billing:keyusage:inflight:${key1.id}`)
+    assert.equal(await rawRedis.exists(inflightKey1), 1, 'inflight hash must stay alive before commit')
+    assert.equal(await rawRedis.ttl(inflightKey1), -1, 'inflight hash must have TTL=-1')
+
+    await sleep(320)
+    const claimB = await billingB.claimDirtyKeyUsage(50)
+    assert.equal(claimB.entries.length, 1)
+    assert.equal(claimB.entries[0].requests, 2)
+    assert.notEqual(claimA.redisClaims[0].leaseGen, claimB.redisClaims[0].leaseGen)
+
+    // Stale worker A wakes up -> ACK & reclaim return 0 and do NOT destroy worker B's lease
+    assert.equal(await billingA.ackDirtyKeyUsage(claimA.redisClaims), 0)
+    await billingA.reclaimDirtyKeyUsage(claimA.redisClaims)
+    assert.equal(await rawRedis.hget(inflightKey1, '_lease_gen'), claimB.redisClaims[0].leaseGen)
+
+    // Worker B persists via store._applyUsageBatchToPg then ACKs
+    await store._applyUsageBatchToPg(tdb.pgPool, claimB.entries, new Date().toISOString())
+    assert.equal(await billingB.ackDirtyKeyUsage(claimB.redisClaims), 1)
+    assert.equal(await rawRedis.exists(inflightKey1), 0)
+    const persisted = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key1.id]))
+      .rows[0]
+    assert.equal(Number(persisted.requests), 2)
+    assert.ok(Math.abs(Number(persisted.quota_used) - 1.5) < 1e-6)
+
+    // 2. ApiKeyStore.flushPendingUsage uses claim -> PG write -> post-commit ACK, and reclaims on PG error
+    await billingB.accumulateKeyUsage(key2.id, { requests: 3, tokens_in: 300, cost: 2.25 })
+    const origApply = store._applyUsageBatchToPg.bind(store)
+    let sawInflightDuringPgWrite = false
+    store._applyUsageBatchToPg = async (pgPoolArg, entriesArg, nowIsoArg) => {
+      const iKey2 = rt.client.redisKey(`billing:keyusage:inflight:${key2.id}`)
+      sawInflightDuringPgWrite = (await rawRedis.exists(iKey2)) === 1
+      throw new Error('simulated PG18 commit failure')
+    }
+    const failRes = await store.flushPendingUsage(50)
+    assert.equal(failRes.failed, 1)
+    assert.equal(sawInflightDuringPgWrite, true, 'inflight hash must remain present during PG write')
+    const deltaKey2 = rt.client.redisKey(`billing:keyusage:delta:${key2.id}`)
+    assert.equal(await rawRedis.exists(deltaKey2), 1, 'PG failure must reclaim inflight back to delta hash')
+
+    store._applyUsageBatchToPg = origApply
+    const okRes = await store.flushPendingUsage(50)
+    assert.equal(okRes.flushed, 1)
+    assert.equal(await rawRedis.exists(deltaKey2), 0)
+    assert.equal(await rawRedis.exists(rt.client.redisKey(`billing:keyusage:inflight:${key2.id}`)), 0)
+    const persisted2 = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key2.id]))
+      .rows[0]
+    assert.equal(Number(persisted2.requests), 3)
+    assert.ok(Math.abs(Number(persisted2.quota_used) - 2.25) < 1e-6)
+  } finally {
+    store.stopUsageFlusher()
+    const leftover = await rawRedis.keys(`${prefix}*`).catch(() => [])
+    if (leftover.length) await rawRedis.del(...leftover).catch(() => {})
+    await closeCacheRuntime().catch(() => {})
     await tdb.close()
   }
 })

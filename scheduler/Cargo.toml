@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/credential-health",
     "crates/scheduler-proto",
     "crates/scheduler-core",
     "crates/scheduler-daemon",
@@ -25,6 +26,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
+credential-health = { path = "crates/credential-health" }
 scheduler-proto = { path = "crates/scheduler-proto" }
 scheduler-core = { path = "crates/scheduler-core" }
 scheduler-daemon = { path = "crates/scheduler-daemon" }
@@ -74,9 +76,10 @@ hmac = "0.12"
 libc = "0.2"
 notify = "7"
 percent-encoding = "2.3"
-redis = { version = "0.29", features = ["tokio-comp", "connection-manager", "script"] }
+redis = { version = "0.29", features = ["tokio-comp", "connection-manager", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "socks", "stream", "json"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 socket2 = "0.6"

@@ -4,7 +4,7 @@ import type {
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   GEMINI_DEFAULTS,
   GeminiConfigPane,
@@ -14,9 +14,19 @@ import {
   resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
 } from './gemini-config-pane'
+import {
+  formatTransportLabel,
+  GoogleAiPlanAccountCard,
+  normalizeGoogleAiPlanStatus,
+  resolveOAuthPollOutcome,
+} from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
-const slotFixture = vi.hoisted(() => ({ unknown: false }))
+const slotFixture = vi.hoisted(() => ({
+  unknown: false,
+  inventoryQueryFn: null as
+    ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+}))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
   default_platform: 'windows',
@@ -49,9 +59,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
-  useQuery: (options?: { queryKey?: readonly unknown[] }) => {
+  useQuery: (options?: {
+    queryKey?: readonly unknown[]
+    queryFn?: (ctx: { signal: AbortSignal }) => Promise<unknown>
+  }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
     if (key.includes('gemini-environments')) {
+      slotFixture.inventoryQueryFn = options?.queryFn ?? null
       return {
         data: {
           available: true,
@@ -433,4 +447,123 @@ it('renders agy /usage probe interval (default 60s), custom input, and specified
   ).toEqual(['gem-oauth-1', 'gem-2'])
   expect(toggleUsageProbeAccountId([], 'gem-oauth-1')).toEqual(['gem-oauth-1'])
   expect(toggleUsageProbeAccountId(['gem-oauth-1'], 'gem-oauth-1')).toEqual([])
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+it('wires GEMINI_INVENTORY_KEY to GET /api/panel/gemini instead of 404 /api/panel/gemini/environments', async () => {
+  slotFixture.inventoryQueryFn = null
+  renderToStaticMarkup(<GeminiConfigPane value={{}} onChange={vi.fn()} />)
+  expect(slotFixture.inventoryQueryFn).toBeTypeOf('function')
+
+  vi.stubGlobal('location', { hostname: 'localhost' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) =>
+      key.includes('token') ? 'test-panel-token' : null,
+    setItem: () => {},
+    removeItem: () => {},
+  })
+  const requestedUrls: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation((async (
+    input: RequestInfo | URL
+  ) => {
+    requestedUrls.push(String(input))
+    return new Response(JSON.stringify({ available: true, environments: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch)
+
+  await slotFixture.inventoryQueryFn!({ signal: new AbortController().signal })
+  expect(requestedUrls).toEqual(['/api/panel/gemini'])
+})
+
+it('renders Rust Google AI Plan standalone section, endpoints, and per-account transport switcher', () => {
+  expect(normalizeGoogleAiPlanStatus(null)).toBeNull()
+  expect(normalizeGoogleAiPlanStatus({ available: true })).toBeNull()
+  const normalized = normalizeGoogleAiPlanStatus({
+    ok: true,
+    runtime: 'rust',
+    config: {
+      enabled: true,
+      default_transport: 'auto_fallback',
+      user_agent: 'custom-pi/1.0',
+      oauth_client_secret: '********',
+    },
+    ready_account_count: 2,
+    accounts: {
+      'gem-oauth-1': {
+        credential: {
+          bound: true,
+          ready: true,
+          email: 'ultra@example.com',
+          reauth_required: false,
+          has_dpop_key: true,
+        },
+        transport_mode: 'google_ai_plan',
+        effective_transport: 'google_ai_plan',
+        standalone: false,
+      },
+    },
+    standalone_environments: [],
+  })
+  expect(normalized?.runtime).toBe('rust')
+  expect(normalized?.config.user_agent).toBe('custom-pi/1.0')
+  expect(normalized?.endpoints.interactions).toBe(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(normalized?.ready_account_count).toBe(2)
+  expect(formatTransportLabel('inherit')).toBe('继承全局默认')
+  expect(formatTransportLabel('google_ai_plan')).toBe('官方 Google AI Plan')
+  expect(formatTransportLabel('auto_fallback')).toContain('自动回退')
+
+  const paneHtml = renderToStaticMarkup(
+    <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+  )
+  expect(paneHtml).toContain('官方转发链路（Google AI Plan / pi 协议）')
+  expect(paneHtml).toContain('Rust Native')
+  expect(paneHtml).toContain(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
+  expect(paneHtml).toContain('新增独立账号')
+
+  const accountCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard envId='gem-oauth-1' />
+  )
+  expect(accountCardHtml).toContain('本账号请求链路')
+  expect(accountCardHtml).toContain('原生 CRAGGemini')
+  expect(accountCardHtml).toContain('官方 Google AI Plan')
+  expect(accountCardHtml).toContain('优先官方自动回退')
+  expect(accountCardHtml).toContain('开始 Google AI Plan 授权')
+
+  const standaloneCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard
+      envId='gap-standalone-1'
+      standalone
+      title='Ultra-01 (gap-standalone-1)'
+    />
+  )
+  expect(standaloneCardHtml).toContain('独立接入账号')
+  expect(standaloneCardHtml).not.toContain('本账号请求链路')
+
+  // OAuth polling transitions strictly follow session.state (never pre-existing credential.ready).
+  expect(resolveOAuthPollOutcome({ state: 'pending' })).toEqual({
+    kind: 'pending',
+  })
+  expect(resolveOAuthPollOutcome(null)).toEqual({ kind: 'pending' })
+  expect(resolveOAuthPollOutcome({ state: 'completed' })).toEqual({
+    kind: 'completed',
+  })
+  expect(
+    resolveOAuthPollOutcome({ state: 'failed', error: 'missing scope' })
+  ).toEqual({ kind: 'failed', message: 'missing scope' })
+  expect(resolveOAuthPollOutcome({ state: 'expired' })).toEqual({
+    kind: 'expired',
+    message: 'Google AI Plan 授权会话已超时，请重新发起',
+  })
 })

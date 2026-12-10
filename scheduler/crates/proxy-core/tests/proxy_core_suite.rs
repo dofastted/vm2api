@@ -1201,8 +1201,43 @@ fn dns_lru_evicts_oldest_without_clearing_and_clamps_ttl() {
     );
 }
 
+fn build_test_tls_client_hello(sni: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+    body.extend_from_slice(&[0u8; 32]); // random
+    body.push(0x00); // session_id_len = 0
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher_suites
+    body.extend_from_slice(&[0x01, 0x00]); // compression_methods
+    if let Some(host) = sni {
+        let host_bytes = host.as_bytes();
+        let entry_len = 3 + host_bytes.len();
+        let ext_data_len = 2 + entry_len;
+        let ext_total = 4 + ext_data_len;
+        body.extend_from_slice(&(ext_total as u16).to_be_bytes());
+        body.extend_from_slice(&0x0000u16.to_be_bytes()); // server_name extension
+        body.extend_from_slice(&(ext_data_len as u16).to_be_bytes());
+        body.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        body.push(0x00); // host_name
+        body.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(host_bytes);
+    }
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01); // ClientHello
+    hs.push(((hs_len >> 16) & 0xff) as u8);
+    hs.push(((hs_len >> 8) & 0xff) as u8);
+    hs.push((hs_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
 #[tokio::test]
-async fn per_exit_domain_forward_isolated_and_ambiguous_ip_fails_closed() {
+async fn per_exit_domain_forward_isolated_and_ambiguous_ip_recovers_sni_or_falls_back_literal() {
     let echo = spawn_echo_server().await;
     let hits_a = Arc::new(AtomicUsize::new(0));
     let seen_a = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1260,7 +1295,7 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_fails_closed() {
         now,
     );
 
-    // Both forward cleanly with their own exit's hostname (no cross-exit pollution).
+    // 1. Unique IP fast-path: both forward cleanly with their own exit's hostname (no cross-exit pollution).
     let (mut ca, sa) = tcp_pair().await;
     let eng1 = Arc::clone(&engine);
     let ta = tokio::spawn(async move {
@@ -1293,27 +1328,160 @@ async fn per_exit_domain_forward_isolated_and_ambiguous_ip_fails_closed() {
     let _ = tb.await.unwrap();
     assert_eq!(seen_b.lock().as_slice(), &["beta.example.com:80"]);
 
-    // Now add a SECOND hostname for the same IP inside Exit A -> MUST FAIL CLOSED (`ambiguous_domain`)!
+    // 2. Add a SECOND hostname for the same IP inside Exit A -> ambiguous shared IP!
     exit_a.domain_table.observe(
         &build_dns_a_reply(3, "gamma.example.com.", shared_cdn_ip, 300),
         now,
     );
-    let hits_before = hits_a.load(Ordering::Relaxed);
-    let (_cx, sx) = tcp_pair().await;
-    let err = forward_tcp_direct(
+    // Direct DomainTable::rewrite still refuses to guess without client bytes.
+    assert_eq!(
+        exit_a
+            .domain_table
+            .rewrite("203.0.113.50:443", now)
+            .unwrap_err()
+            .class(),
+        "ambiguous_domain"
+    );
+
+    // 2a. TLS ClientHello with observed SNI `gamma.example.com` on port 443:
+    //     recovers exact hostname AND replays the full ClientHello bytes without RST.
+    seen_a.lock().clear();
+    let hello = build_test_tls_client_hello(Some("gamma.example.com"));
+    let (mut c_tls, s_tls) = tcp_pair().await;
+    let eng_tls = Arc::clone(&engine);
+    let t_tls = tokio::spawn(async move {
+        forward_tcp_direct(
+            &eng_tls,
+            s_tls,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "203.0.113.50:443",
+        )
+        .await
+    });
+    c_tls.write_all(&hello).await.unwrap();
+    let mut echoed = vec![0u8; hello.len()];
+    c_tls.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(
+        echoed, hello,
+        "peeked ClientHello must be replayed intact to upstream"
+    );
+    drop(c_tls);
+    t_tls.await.unwrap().unwrap();
+    assert_eq!(seen_a.lock().as_slice(), &["gamma.example.com:443"]);
+
+    // 2b. Plaintext HTTP/1.1 Host header on port 80 recovers `alpha.example.com`.
+    seen_a.lock().clear();
+    let http_req = b"GET /ok HTTP/1.1\r\nHost: alpha.example.com:80\r\n\r\n";
+    let (mut c_http, s_http) = tcp_pair().await;
+    let eng_http = Arc::clone(&engine);
+    let t_http = tokio::spawn(async move {
+        forward_tcp_direct(
+            &eng_http,
+            s_http,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "203.0.113.50:80",
+        )
+        .await
+    });
+    c_http.write_all(http_req).await.unwrap();
+    let mut http_echo = vec![0u8; http_req.len()];
+    c_http.read_exact(&mut http_echo).await.unwrap();
+    assert_eq!(http_echo.as_slice(), http_req.as_slice());
+    drop(c_http);
+    t_http.await.unwrap().unwrap();
+    assert_eq!(seen_a.lock().as_slice(), &["alpha.example.com:80"]);
+
+    // 2c. TLS ClientHello WITHOUT SNI falls back cleanly to literal IP (no RST).
+    seen_a.lock().clear();
+    let no_sni_hello = build_test_tls_client_hello(None);
+    let (mut c_nosni, s_nosni) = tcp_pair().await;
+    let eng_nosni = Arc::clone(&engine);
+    let t_nosni = tokio::spawn(async move {
+        forward_tcp_direct(
+            &eng_nosni,
+            s_nosni,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "203.0.113.50:443",
+        )
+        .await
+    });
+    c_nosni.write_all(&no_sni_hello).await.unwrap();
+    let mut nosni_echo = vec![0u8; no_sni_hello.len()];
+    c_nosni.read_exact(&mut nosni_echo).await.unwrap();
+    assert_eq!(nosni_echo, no_sni_hello);
+    drop(c_nosni);
+    t_nosni.await.unwrap().unwrap();
+    assert_eq!(seen_a.lock().as_slice(), &["203.0.113.50:443"]);
+
+    // 2d. Non-TLS/non-HTTP payload falls back cleanly to literal IP (no RST).
+    seen_a.lock().clear();
+    let raw_payload = b"raw-tcp-banner";
+    let (mut c_raw, s_raw) = tcp_pair().await;
+    let eng_raw = Arc::clone(&engine);
+    let t_raw = tokio::spawn(async move {
+        forward_tcp_direct(
+            &eng_raw,
+            s_raw,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "203.0.113.50:443",
+        )
+        .await
+    });
+    c_raw.write_all(raw_payload).await.unwrap();
+    let mut raw_echo = vec![0u8; raw_payload.len()];
+    c_raw.read_exact(&mut raw_echo).await.unwrap();
+    assert_eq!(raw_echo.as_slice(), raw_payload.as_slice());
+    drop(c_raw);
+    t_raw.await.unwrap().unwrap();
+    assert_eq!(seen_a.lock().as_slice(), &["203.0.113.50:443"]);
+
+    // 2e. Spoofed / unobserved / loopback SNI MUST NOT be forwarded as hostname; falls back to literal IP.
+    for bad_sni in ["localhost", "evil.internal"] {
+        seen_a.lock().clear();
+        let spoof_hello = build_test_tls_client_hello(Some(bad_sni));
+        let (mut c_bad, s_bad) = tcp_pair().await;
+        let eng_bad = Arc::clone(&engine);
+        let t_bad = tokio::spawn(async move {
+            forward_tcp_direct(
+                &eng_bad,
+                s_bad,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                "203.0.113.50:443",
+            )
+            .await
+        });
+        c_bad.write_all(&spoof_hello).await.unwrap();
+        let mut bad_echo = vec![0u8; spoof_hello.len()];
+        c_bad.read_exact(&mut bad_echo).await.unwrap();
+        assert_eq!(bad_echo, spoof_hello);
+        drop(c_bad);
+        t_bad.await.unwrap().unwrap();
+        assert_eq!(
+            seen_a.lock().as_slice(),
+            &["203.0.113.50:443"],
+            "spoofed SNI {bad_sni} must not override destination"
+        );
+    }
+
+    // 2f. CRAG OAuth KIN-BLOCK\n banner on TCP/443 is STILL blocked fail-closed without dialing!
+    let hits_before_block = hits_a.load(Ordering::Relaxed);
+    let (mut c_blk, s_blk) = tcp_pair().await;
+    c_blk.write_all(OAUTH_BLOCK_BANNER).await.unwrap();
+    let blk_err = forward_tcp_direct(
         &engine,
-        sx,
+        s_blk,
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        "203.0.113.50:80",
+        "203.0.113.50:443",
     )
     .await
     .unwrap_err();
-    assert_eq!(err.class(), "ambiguous_domain");
-    assert_eq!(
-        hits_a.load(Ordering::Relaxed),
-        hits_before,
-        "ambiguous domain_forward IP must fail closed without dialing upstream"
-    );
+    assert_eq!(blk_err.class(), "oauth_token_blocked");
+    assert_eq!(hits_a.load(Ordering::Relaxed), hits_before_block);
+
+    let snap = engine.metrics.snapshot();
+    assert_eq!(snap.tcp_ambiguous_domain_rejected, 0);
+    assert_eq!(snap.tcp_ambiguous_domain_sni_recovered, 2);
+    assert_eq!(snap.tcp_ambiguous_domain_literal_fallback, 4);
 
     // Bounded LRU check on DomainTable directly.
     let dt = DomainTable::new(2);

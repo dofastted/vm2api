@@ -16,13 +16,12 @@ import { createReportScheduler, REPORT_TYPES } from './notify/report-scheduler.m
 import {
   copyNotifySnapshot,
   detectOperationalSignals,
-  formatAccountLabelWithEmail,
+  formatCompactAccountLabel,
   formatPlatformDisplayLabel,
-  formatTimestampInTz,
   normalizeProviderKey,
   resolveAccountIssueAt,
   resolveAccountPlanLabel,
-  summarizePoolAccountsText,
+  summarizePoolOverviewText,
 } from './notify/snapshot.mjs'
 import { proxyUrlHasCredentials, redactProxyUrl, sendTelegramMessage } from './notify/telegram-client.mjs'
 import {
@@ -70,6 +69,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     cpu_pct: 90,
     mem_pct: 90,
     disk_pct: 85,
+    subscription_expiry_warn_days: 7,
+    api_key_expiry_warn_days: 7,
+    crag_license_expiry_warn_days: 14,
   }),
   reports: Object.freeze({
     daily: Object.freeze({ enabled: true, cron: '0 9 * * *', skip_if_unchanged: false }),
@@ -100,6 +102,9 @@ export const DEFAULT_NOTIFY = Object.freeze({
     anthropic_400_burst: true,
     platform_error_spike: true,
     server_resource_high: true,
+    subscription_expiring: true,
+    api_key_expiring: true,
+    crag_license_expiring: true,
   }),
   email: Object.freeze({
     enabled: false,
@@ -348,6 +353,24 @@ export function normalizeNotifyConfig(raw = {}) {
       cpu_pct: clampInt(thSrc.cpu_pct, 10, 100, DEFAULT_NOTIFY.thresholds.cpu_pct),
       mem_pct: clampInt(thSrc.mem_pct, 10, 100, DEFAULT_NOTIFY.thresholds.mem_pct),
       disk_pct: clampInt(thSrc.disk_pct, 10, 100, DEFAULT_NOTIFY.thresholds.disk_pct),
+      subscription_expiry_warn_days: clampInt(
+        thSrc.subscription_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.subscription_expiry_warn_days,
+      ),
+      api_key_expiry_warn_days: clampInt(
+        thSrc.api_key_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.api_key_expiry_warn_days,
+      ),
+      crag_license_expiry_warn_days: clampInt(
+        thSrc.crag_license_expiry_warn_days,
+        1,
+        365,
+        DEFAULT_NOTIFY.thresholds.crag_license_expiry_warn_days,
+      ),
     },
     reports: {
       daily: normalizeReportSpec(repSrc.daily, DEFAULT_NOTIFY.reports.daily),
@@ -378,6 +401,9 @@ export function normalizeNotifyConfig(raw = {}) {
       anthropic_400_burst: asBool(evSrc.anthropic_400_burst, true),
       platform_error_spike: asBool(evSrc.platform_error_spike, true),
       server_resource_high: asBool(evSrc.server_resource_high, true),
+      subscription_expiring: asBool(evSrc.subscription_expiring, true),
+      api_key_expiring: asBool(evSrc.api_key_expiring, true),
+      crag_license_expiring: asBool(evSrc.crag_license_expiring, true),
     },
     email: {
       enabled: asBool(emailSrc.enabled, false),
@@ -532,8 +558,25 @@ export function publicNotifyConfig(raw = {}) {
 }
 
 export function publicRoutingConfig(routing = {}) {
+  const gemini =
+    routing?.gemini && typeof routing.gemini === 'object' && !Array.isArray(routing.gemini)
+      ? {
+          ...routing.gemini,
+          ...(routing.gemini.official_forward &&
+          typeof routing.gemini.official_forward === 'object' &&
+          !Array.isArray(routing.gemini.official_forward)
+            ? {
+                official_forward: {
+                  ...routing.gemini.official_forward,
+                  ...(routing.gemini.official_forward.oauth_client_secret ? { oauth_client_secret: '********' } : {}),
+                },
+              }
+            : {}),
+        }
+      : routing?.gemini
   return {
     ...routing,
+    ...(gemini !== undefined ? { gemini } : {}),
     oauth: {
       captcha_solver: publicCaptchaSolverConfig(routing?.oauth?.captcha_solver),
     },
@@ -1016,10 +1059,9 @@ function shanghaiClock(iso) {
   }
 }
 
-function accountLine(a, tz = 'Asia/Shanghai') {
-  const label = formatAccountLabelWithEmail(a)
-  const ts = formatTimestampInTz(a.issue_at || a.revoked_at || a.invalid_at, tz)
-  return ts ? `${label} · ${a.status} · ${ts}` : `${label} · ${a.status}`
+function accountLine(a) {
+  const label = formatCompactAccountLabel(a)
+  return a?.status ? `${label} · ${a.status}` : label
 }
 
 function todayIssueAccounts(snap) {
@@ -1041,7 +1083,6 @@ function fmtTok(n) {
 }
 
 export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl = '') {
-  const tz = cfg?.timezone || 'Asia/Shanghai'
   const title = event?.title || EVENT_TITLES[event?.type] || '账号池汇报'
   const lines = [`【KIN】${title}`]
   const summary = []
@@ -1074,9 +1115,8 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
     if (event.type === 'vm_down') {
       details.push(`${event.id}${event.email ? ' ' + event.email : ''} ${event.status || ''}`.trim())
     } else {
-      const label = formatAccountLabelWithEmail(event)
-      const ts = formatTimestampInTz(event.issue_at || event.revoked_at || event.invalid_at, tz)
-      details.push([label, event.status || '', ts].filter(Boolean).join(' · '))
+      const label = formatCompactAccountLabel(event)
+      details.push([label, event.status || ''].filter(Boolean).join(' · '))
     }
   }
   if (event?.type === 'account_quota_5h' || event?.type === 'account_quota_7d') {
@@ -1149,7 +1189,7 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
   if (Array.isArray(event?.accounts) && event.accounts.length) {
     details.push(`涉及 ${event.count || event.accounts.length} 个`)
     for (const acc of event.accounts.slice(0, 5)) {
-      details.push(`· ${accountLine(acc, tz)}`)
+      details.push(`· ${accountLine(acc)}`)
     }
     if (event.accounts.length > 5) {
       details.push(`· 另有 ${event.accounts.length - 5} 个`)
@@ -1158,7 +1198,10 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
     details.push(`新增 ${event.count || event.ids.length} 个`)
   }
   lines.push(...details)
+  const eventType = event?.type || ''
+  const isOverviewEvent = !eventType || eventType === 'digest' || eventType === 'test'
   const poolRows = (() => {
+    if (!isOverviewEvent) return []
     if (Array.isArray(snap?.pools_summary) && snap.pools_summary.length) return snap.pools_summary
     if (!Array.isArray(snap?.pools) || !snap.pools.length) return []
     const byId = new Map((snap.accounts || []).map((a) => [a.id, a]))
@@ -1174,20 +1217,29 @@ export function formatNotifyMessage(event, snap, cfg = DEFAULT_NOTIFY, baseUrl =
   })()
   if (poolRows.length) {
     lines.push('')
-    lines.push('入池账号')
+    lines.push('调度池概览')
     for (const pool of poolRows.slice(0, 8)) {
-      const text = summarizePoolAccountsText(pool.accounts)
-      if (text) lines.push(`· ${pool.name} (${pool.count}): ${text}`)
+      const overview = summarizePoolOverviewText(pool)
+      if (overview) lines.push(`· ${pool.name}: ${overview}`)
     }
   }
-  const todayIssues = todayIssueAccounts(snap)
-  const preview = todayIssues.slice(0, 5)
-  const issues = preview.map((row) => `· ${accountLine(row, tz)}`)
+  const showTodayIssues =
+    !event?.id &&
+    !(Array.isArray(event?.accounts) && event.accounts.length) &&
+    (isOverviewEvent ||
+      eventType === 'pool_empty' ||
+      eventType === 'pool_low' ||
+      eventType === 'pool_recovered' ||
+      eventType === 'revoked' ||
+      eventType === 'invalid')
+  const todayIssues = showTodayIssues ? todayIssueAccounts(snap) : []
+  const preview = todayIssues.slice(0, 3)
+  const issues = preview.map((row) => `· ${accountLine(row)}`)
   if (issues.length) {
     lines.push('')
-    lines.push('今日不可用 / 失效')
+    lines.push('今日新增异常')
     const more = todayIssues.length - preview.length
-    if (more > 0) issues.push(`· 另有 ${more} 个`)
+    if (more > 0) issues.push(`· 另有 ${more} 个，详见通知看板`)
     lines.push(...issues)
   }
   const time = snap?.at ? shanghaiClock(snap.at) : ''
@@ -2500,7 +2552,14 @@ export function createNotifyMonitor(opts = {}) {
 
         // Evaluate enhanced operational signals (Anthropic 400, 3-platform pool, error spikes, host CPU/MEM/DISK, confirmed credentials)
         if (operationalActive) {
-          const opSignals = detectOperationalSignals(next, config, started)
+          // An item that expired days ago and was never alerted is not announced when this check first
+          // sees it (an upgrade would otherwise dump every long-dead key and account in one card). One
+          // already being tracked stays in the list so renewing it still sends the recovery.
+          const opSignals = detectOperationalSignals(next, config, started).filter((signal) => {
+            if (!signal.stale_expired) return true
+            const state = noiseEngine.getState(signal.fingerprint)?.state
+            return state === 'firing' || state === 'pending_debounce'
+          })
           if (moveCredToNoise) {
             for (const ev of events) {
               if (ev.type !== 'revoked' && ev.type !== 'invalid' && ev.type !== 'account_down') continue

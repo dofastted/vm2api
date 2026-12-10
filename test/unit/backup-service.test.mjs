@@ -820,3 +820,119 @@ test('VmsRepo._decode preserves owner_user_id and origin across sync and async P
     await tdb.close()
   }
 })
+
+test('VmsRepo strips nested Codex secrets, keeps has_access/has_refresh flags, and tolerates prototype keys and cycles in the vms.vm_json mirror', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vms-repo-pg18-'))
+  const tdb = await openTestDatabase({ dataDir: dir, prefix: 'vms_repo_pg18' })
+  try {
+    const repo = new VmsRepo(tdb.db, { pgPool: tdb.pgPool })
+    const sharedMeta = { tier: 'pro' }
+    const upserted = await repo.upsertFromVmJsonAsync(
+      {
+        id: 'vm-codex-nested',
+        name: 'Codex Slot',
+        provider: 'openai',
+        status: 'running',
+        schedulable: false,
+        OPENAI_API_KEY: 'sk-proj-top-secret',
+        session_key: 'sess-top-secret',
+        codex: {
+          email: 'codex@example.com',
+          chatgpt_account_id: 'org_codex_1',
+          tokens: {
+            access_token: 'eyJ.nested.access',
+            refresh_token: 'rt_nested_refresh',
+            id_token: 'eyJ.nested.id',
+          },
+          accounts: [
+            {
+              label: 'primary',
+              accessToken: 'eyJ.camel.access',
+              api_key: 'sk-nested-key',
+              meta: sharedMeta,
+            },
+          ],
+          extra_meta: sharedMeta,
+        },
+      },
+      { mtimeMs: 1_796_756_951_123.8 },
+    )
+
+    assert.strictEqual(upserted.file_mtime_ms, 1_796_756_951_123)
+    assert.strictEqual(upserted.vm.codex.has_access, true)
+    assert.strictEqual(upserted.vm.codex.has_refresh, true)
+    assert.deepEqual(upserted.vm.codex.extra_meta, { tier: 'pro' })
+    assert.deepEqual(upserted.vm.codex.accounts[0].meta, { tier: 'pro' })
+
+    const rawJson = JSON.stringify(upserted.vm)
+    for (const leaked of [
+      'sk-proj-top-secret',
+      'sess-top-secret',
+      'eyJ.nested.access',
+      'rt_nested_refresh',
+      'eyJ.nested.id',
+      'eyJ.camel.access',
+      'sk-nested-key',
+    ]) {
+      assert.equal(rawJson.includes(leaked), false, `vms.vm_json must not leak ${leaked}`)
+    }
+
+    const gotAsync = await repo.getAsync('vm-codex-nested')
+    assert.strictEqual(gotAsync.file_mtime_ms, 1_796_756_951_123)
+    assert.strictEqual(gotAsync.schedulable, false)
+
+    // A refresh token that only exists nested must still set has_refresh (and must not be stored).
+    const nestedOnly = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-nested-refresh',
+      name: 'Nested Refresh',
+      status: 'running',
+      codex: { has_refresh: false, tokens: { refresh_token: 'rt_only_nested' } },
+    })
+    assert.strictEqual(nestedOnly.vm.codex.has_refresh, true)
+    assert.strictEqual(JSON.stringify(nestedOnly.vm).includes('rt_only_nested'), false)
+
+    // Prototype-pollution keys are dropped and a self-referencing node does not throw or loop.
+    const cyclic = { label: 'loop' }
+    cyclic.self = cyclic
+    const hostile = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-hostile',
+      name: 'Hostile Shape',
+      status: 'running',
+      codex: JSON.parse('{"email":"h@example.com","__proto__":{"polluted":true},"constructor":{"x":1}}'),
+    })
+    assert.equal(Object.hasOwn(hostile.vm.codex, '__proto__'), false)
+    assert.equal(Object.hasOwn(hostile.vm.codex, 'constructor'), false)
+    assert.equal({}.polluted, undefined)
+    const looped = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-cyclic',
+      name: 'Cyclic Shape',
+      status: 'running',
+      codex: { email: 'c@example.com', node: cyclic },
+    })
+    assert.equal(looped.vm.codex.email, 'c@example.com')
+
+    // An empty-string token is not a token: it must not turn the has_* flags on.
+    const emptyToken = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-empty-token',
+      name: 'Empty Token',
+      status: 'running',
+      codex: { tokens: { access_token: '', refresh_token: '   ' } },
+    })
+    assert.strictEqual(emptyToken.vm.codex.has_access, false)
+    assert.strictEqual(emptyToken.vm.codex.has_refresh, false)
+
+    // Nesting beyond the depth cap is truncated instead of being copied without bound.
+    let deep = { marker: 'deep-leaf-marker' }
+    for (let i = 0; i < 24; i += 1) deep = { child: deep }
+    const deepRow = await repo.upsertFromVmJsonAsync({
+      id: 'vm-codex-deep',
+      name: 'Deep Shape',
+      status: 'running',
+      codex: { email: 'd@example.com', node: deep },
+    })
+    assert.equal(JSON.stringify(deepRow.vm).includes('deep-leaf-marker'), false)
+  } finally {
+    await tdb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

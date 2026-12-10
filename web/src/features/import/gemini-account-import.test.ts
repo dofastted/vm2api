@@ -559,4 +559,65 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       },
     })
   })
+
+  test('rejects vm2api-vm-package (bare, envelope, nested array, and text) so fingerprint and proxy are never dropped', () => {
+    const gemOauthPkg = {
+      type: 'vm2api-vm-package',
+      version: 2,
+      stateless: true,
+      vm: { platform: 'gemini', family: 'gemini', auth_method: 'oauth' },
+      proxy: { kind: 'socks5', host: '203.0.113.10', port: 1080 },
+      environment: { computer_profile: { device: { hostname: 'WIN-KEEP' } } },
+      credential: {
+        platform: 'gemini',
+        auth_method: 'oauth',
+        data: { refresh_token: '1//06ShouldNotStrip_abc123' },
+      },
+    }
+    const gemApiKeyPkg = {
+      type: 'vm2api-vm-package',
+      version: 2,
+      stateless: true,
+      vm: { platform: 'gemini', family: 'gemini', auth_method: 'api_key' },
+      credential: {
+        platform: 'gemini',
+        auth_method: 'api_key',
+        api_key: 'AIzaSyShouldNotStrip1234567890',
+      },
+    }
+    expect(() => parseGeminiAccountImportData(gemOauthPkg)).toThrow(
+      /导入 JSON 包/
+    )
+    expect(() => parseGeminiAccountImportData(gemApiKeyPkg)).toThrow(
+      /导入 JSON 包/
+    )
+    expect(() =>
+      parseGeminiAccountImportData({ package: gemOauthPkg, proxy_id: 'px-1' })
+    ).toThrow(/导入 JSON 包/)
+    expect(() => parseGeminiAccountImportData([gemOauthPkg])).toThrow(
+      /导入 JSON 包/
+    )
+    expect(() =>
+      parseGeminiAccountImportText(JSON.stringify(gemOauthPkg))
+    ).toThrow(/导入 JSON 包/)
+    expect(() =>
+      parseGeminiAccountImportData(JSON.stringify(gemOauthPkg))
+    ).toThrow(/导入 JSON 包/)
+    expect(() =>
+      parseGeminiAccountImportText(JSON.stringify(JSON.stringify(gemOauthPkg)))
+    ).toThrow(/导入 JSON 包/)
+    expect(() =>
+      parseGeminiAccountImportText(
+        `${JSON.stringify(gemOauthPkg)}\n${JSON.stringify(gemOauthPkg)}`
+      )
+    ).toThrow(/导入 JSON 包/)
+    expect(() =>
+      parseGeminiAccountImportData(
+        JSON.stringify(gemOauthPkg).replace(
+          'vm2api-vm-package',
+          'vm2api\\u002dvm-package'
+        )
+      )
+    ).toThrow(/导入 JSON 包/)
+  })
 })

@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { MessageChannel } from 'node:worker_threads'
 import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { openDatabase } from '../../src/lib/db/database.mjs'
-import { usagePoolEnabled } from '../../src/lib/db/sqlite-pool.mjs'
+import { readAll, startPgReadPool, stopSqlitePool, usagePoolEnabled } from '../../src/lib/db/sqlite-pool.mjs'
 import {
   DashboardCache,
   EntityCache,
@@ -2124,4 +2125,86 @@ test('PostgreSQL 18 live parity: UsageLogsView async pgPool matches sync and /ap
     db.prepare = origPrepare
     pool.query = origQuery
   }
+})
+
+test('sqlite-pool evicts failed reader workers, respawns live replacements, and restarts when pgSyncDb changes', async () => {
+  const prevWorkers = process.env.VM2API_PG_READ_WORKERS
+  process.env.VM2API_PG_READ_WORKERS = '1'
+  const ports = []
+  function makeMockPgSyncDb(tag, { failFirstChannel = false } = {}) {
+    let calls = 0
+    return {
+      get channelCount() {
+        return calls
+      },
+      createChannel() {
+        calls += 1
+        if (failFirstChannel && calls === 1) {
+          return null
+        }
+        const { port1, port2 } = new MessageChannel()
+        ports.push(port1)
+        port1.on('message', (req) => {
+          if (req?.sab && typeof req.id === 'number') {
+            port1.postMessage({ id: req.id, ok: true, result: [{ tag }] })
+            const i32 = new Int32Array(req.sab)
+            Atomics.add(i32, 0, 1)
+            Atomics.notify(i32, 0)
+          }
+        })
+        port1.unref()
+        return port2
+      },
+    }
+  }
+
+  try {
+    const flakyDb = makeMockPgSyncDb('recovered-db', { failFirstChannel: true })
+    await assert.rejects(() => startPgReadPool(flakyDb, null), /requires an attached MessagePort/)
+    assert.equal(usagePoolEnabled(), true, 'usagePoolEnabled must stay true so next read triggers respawn')
+    const recoveredRows = await readAll('SELECT 1')
+    assert.deepEqual(recoveredRows, [{ tag: 'recovered-db' }])
+    assert.equal(flakyDb.channelCount, 2)
+
+    const db2 = makeMockPgSyncDb('db2')
+    await startPgReadPool(db2, null)
+    assert.equal(db2.channelCount, 1, 'startPgReadPool must restart readers when pgSyncDb instance changes')
+    const rows2 = await readAll('SELECT 1')
+    assert.deepEqual(rows2, [{ tag: 'db2' }])
+  } finally {
+    stopSqlitePool()
+    for (const p of ports) {
+      try {
+        p.close()
+      } catch {}
+    }
+    if (prevWorkers === undefined) delete process.env.VM2API_PG_READ_WORKERS
+    else process.env.VM2API_PG_READ_WORKERS = prevWorkers
+  }
+})
+
+test('listBatch projects actualReasoningEffort alongside reasoningEffort and keeps historical NULL rows null', () => {
+  const db = freshDb()
+  seed(db, [
+    {
+      model: 'gemini-4-hydrogen',
+      upstream_model: 'gemini-4-hydrogen',
+      reasoning_effort: 'ultra',
+      actual_reasoning_effort: 'xhigh',
+    },
+    {
+      model: 'gemini-4-carbon',
+      upstream_model: 'gemini-4-carbon-high',
+      reasoning_effort: 'ultra',
+      actual_reasoning_effort: null,
+    },
+  ])
+  const view = new UsageLogsView(db)
+  const logs = view.listBatch({ limit: 10 }).logs
+  const hydrogen = logs.find((r) => r.model === 'gemini-4-hydrogen')
+  const carbon = logs.find((r) => r.model === 'gemini-4-carbon')
+  assert.equal(hydrogen?.reasoningEffort, 'ultra')
+  assert.equal(hydrogen?.actualReasoningEffort, 'xhigh')
+  assert.equal(carbon?.reasoningEffort, 'ultra')
+  assert.equal(carbon?.actualReasoningEffort, null)
 })

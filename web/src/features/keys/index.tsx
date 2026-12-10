@@ -29,7 +29,10 @@ import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
-import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import {
+  SCHEDULER_POOLS_KEY,
+  schedulerPoolsQueryOptions,
+} from '@/features/pools/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
@@ -85,7 +88,10 @@ export function KeysPage() {
   const editing = keys.find((k) => k.id === editId) || null
   const rotating = keys.find((k) => k.id === rotateId) || null
   const refresh = () =>
-    qc.invalidateQueries({ queryKey: apiKeysQueryOptions().queryKey })
+    Promise.all([
+      qc.invalidateQueries({ queryKey: apiKeysQueryOptions().queryKey }),
+      qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
+    ])
 
   const create = useMutation({
     mutationFn: (draft: KeyLimitsDraft) => {
@@ -316,6 +322,8 @@ export function KeysPage() {
         vmsReady={vms.isSuccess && !vms.isFetching}
         vmsError={vms.isError}
         pools={isAdmin ? pools.data || [] : undefined}
+        poolsLoading={pools.isPending}
+        poolsError={pools.isError}
         channels={isAdmin ? channels.data?.items || [] : undefined}
         channelsLoading={channels.isPending}
         channelsError={channels.isError}
@@ -334,6 +342,8 @@ export function KeysPage() {
         vmsReady={vms.isSuccess && !vms.isFetching}
         vmsError={vms.isError}
         pools={isAdmin ? pools.data || [] : undefined}
+        poolsLoading={pools.isPending}
+        poolsError={pools.isError}
         channels={isAdmin ? channels.data?.items || [] : undefined}
         channelsLoading={channels.isPending}
         channelsError={channels.isError}

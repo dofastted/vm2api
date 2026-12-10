@@ -8,6 +8,105 @@ import type {
 } from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
+export type CredentialHealthMode = 'off' | 'shadow' | 'enforce'
+
+export type HealthScope =
+  | { kind: 'account' }
+  | { kind: 'model'; id: string }
+  | { kind: 'quota_group'; id: string }
+
+export type HealthStrikeProgress = {
+  count: number
+  threshold: number
+  window_ms: number
+}
+
+export type HealthEvidenceItem = {
+  source: string
+  code: string
+  observed_at_ms: number
+}
+
+export type HealthRecovery =
+  | 'manual'
+  | {
+      kind: 'auto' | 'probe' | 'user_action' | 'manual' | (string & {})
+      until_ms?: number | null
+      next_probe_at?: number | null
+      at_ms?: number | null
+      action?: string | null
+    }
+
+export type HealthFinding = {
+  axis: 'credential' | 'capacity' | 'path' | 'operator'
+  code: string
+  severity: 'temporary' | 'action_required' | 'terminal'
+  scope: HealthScope
+  since: number
+  recovery?: HealthRecovery | null
+  evidence?: HealthEvidenceItem[]
+  http_status?: number
+  message?: string
+  action_url?: string
+  strikes?: HealthStrikeProgress
+}
+
+export type HealthUserActionKind =
+  | 'reauth'
+  | 'verify_account'
+  | 'change_location'
+  | 'change_client'
+  | 'check_eligibility'
+  | 'new_credential'
+
+export type HealthCredentialAxis =
+  | { kind: 'unknown' | 'valid' | 'revoked' | 'banned' }
+  | { kind: 'suspected_ban'; until_ms: number; confirm_deadline_ms: number }
+  | { kind: 'needs_user_action'; action: HealthUserActionKind | (string & {}) }
+
+export type HealthCapacityEntry =
+  | { kind: 'ok'; scope?: HealthScope; until_ms?: number }
+  | {
+      kind: 'rate_limited' | 'quota_exhausted'
+      scope: HealthScope
+      until_ms: number
+    }
+  | { kind: 'overloaded'; scope?: HealthScope; until_ms: number }
+
+export type HealthPathAxis =
+  | { kind: 'ok' }
+  | {
+      kind: 'fault'
+      fault:
+        | 'kernel_busy'
+        | 'host_admission'
+        | 'proxy_egress'
+        | 'timeout'
+        | 'transport'
+        | 'breaker_open'
+        | (string & {})
+    }
+
+export type HealthVerdict = {
+  credential: HealthCredentialAxis
+  quarantined?: boolean
+  capacity: HealthCapacityEntry[]
+  path: HealthPathAxis
+  operator_pause?: { since: number; until_ms: number } | null
+  schedulability:
+    | { kind: 'eligible' }
+    | { kind: 'blocked' }
+    | { kind: 'restricted'; scopes: HealthScope[] }
+  findings: HealthFinding[]
+}
+
+export type LiveModelCooldown = {
+  model_scope: string
+  reason: string
+  cooldown_until_ms: number
+  cooldown_left_ms: number
+}
+
 /**
  * 出站认证头方案。gateway 规范化后只有这两个值。
  *
@@ -757,6 +856,7 @@ export type Vm = {
   resolved_inference_engine?: 'go' | 'rust' | null
   persona_preset?: string | null
   resolved_persona_preset?: string | null
+  prompt_mask_override?: 'inherit' | 'on' | 'off' | string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
   crag_kernel_version?: 'legacy' | 'v2' | null
@@ -824,8 +924,14 @@ export type Vm = {
   restricted?: boolean
   /** 受限原因列表（seats_full / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
   restrict_reasons?: string[]
-  /** 不可用原因列表（disabled / permanent_ban / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
+  /** 不可用原因列表（disabled / permanent_ban / ban_suspected / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
   unavailable_reasons?: string[]
+  /** Rust credential-health 状态机模式（off / shadow / enforce）。 */
+  health_mode?: CredentialHealthMode | null
+  /** Enforce/Shadow 下的统一三轴裁决投影（off 模式通常为 null）。 */
+  health_verdict?: HealthVerdict | null
+  /** 模型 / 配额组粒度的活动冷却列表（例如 group:fable、model:xxx）。 */
+  model_cooldowns?: LiveModelCooldown[]
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
@@ -952,6 +1058,7 @@ export type Vm = {
 /** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
+  claude_queue_depth?: number
   queue_max: number
 }
 

@@ -1,8 +1,10 @@
 """Behavioral tests for PostgreSQL install.sh, install-pg.sh, and replace-db-to-pg.sh flows."""
 
+from contextlib import closing
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -209,6 +211,7 @@ start_stack
 INSTALL_DIR="{tmp}"
 LOCAL_DATA=1
 PG_DATA_DIR_ARG="/mnt/data/pg"
+REDIS_DATA_DIR_ARG="/mnt/data/redis"
 ensure_env
 """
             res = run_defs(body)
@@ -216,6 +219,65 @@ ensure_env
             env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
             self.assertIn("COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml", env_text)
             self.assertIn("VM2API_PG_DATA_DIR=/mnt/data/pg", env_text)
+            self.assertIn("VM2API_REDIS_DATA_DIR=/mnt/data/redis", env_text)
+            self.assertIn("VM2API_REDIS_STATE_DATA_DIR=/mnt/data/redis-state", env_text)
+
+    def test_ensure_env_sets_default_dual_redis_state_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
+            res = run_defs(f'INSTALL_DIR="{tmp}"\nensure_env\n')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
+            self.assertIn("VM2API_REDIS_PORT=6379\n", env_text)
+            self.assertIn("VM2API_REDIS_STATE_PORT=6380\n", env_text)
+
+    def test_external_database_url_with_local_redis_starts_dual_redis_containers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
+            trace = Path(tmp) / "compose.log"
+            body = f"""
+INSTALL_DIR="{tmp}"
+HOST_ARCH=amd64
+DATABASE_URL_ARG="postgresql://u:p@cloud.example.com:5432/vm2api?sslmode=require"
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+resolve_local_db_ports() {{ :; }}
+wait_local_service_ready() {{ echo "wait:$1" >> "{trace}"; return 0; }}
+wait_health() {{ :; }}
+verify_db_runtime() {{ :; }}
+refresh_slot_services() {{ :; }}
+compose() {{ echo "$*" >> "{trace}"; return 0; }}
+ensure_env
+start_stack
+"""
+            res = run_defs(body)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = trace.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    "pull redis redis-state vm2api",
+                    "up -d redis",
+                    "wait:redis",
+                    "up -d redis-state",
+                    "wait:redis-state",
+                    "up -d --no-deps vm2api",
+                ],
+            )
+
+    def test_compose_files_enable_dual_redis_by_default(self):
+        compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        arm64_text = (REPO_ROOT / "docker-compose.arm64.yml").read_text(encoding="utf-8")
+        local_text = (REPO_ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
+        self.assertIn("${REDIS_CACHE_APPENDONLY:-no}", compose_text)
+        self.assertIn("REDIS_STATE_HOST: ${REDIS_STATE_HOST:-127.0.0.1}", compose_text)
+        self.assertIn("VM2API_REDIS_STATE_DISABLED:", compose_text)
+        redis_state_section = compose_text.split("  redis-state:", 1)[1].split("  vm2api:", 1)[0]
+        self.assertNotIn("profiles:", redis_state_section)
+        vm2api_depends = compose_text.split("    depends_on:", 1)[1].split("    environment:", 1)[0]
+        self.assertIn("redis-state:", vm2api_depends)
+        self.assertIn("  redis-state:\n    platform: linux/arm64", arm64_text)
+        self.assertIn("VM2API_REDIS_STATE_DATA_DIR", local_text)
 
 
 class SourceUpgradeStateTests(unittest.TestCase):
@@ -919,6 +981,339 @@ cmd_upgrade
             self.assertIn("POSTGRES_USER=vm2api\n", env_text)
             self.assertRegex(env_text, r"POSTGRES_PASSWORD=[0-9a-f]{48}\n")
             self.assertRegex(env_text, r"REDIS_PASSWORD=[0-9a-f]{48}\n")
+
+
+ROLLBACK_DEFINITIONS = REPLACE_PG.read_text().split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
+ROLLBACK_STUBS = """
+ORIGINAL_STOP="$(declare -f stop_control_plane)"
+detect_mode() { echo docker; }
+detect_bluegreen_active() { :; }
+stop_control_plane() { echo stop >> "$INSTALL_DIR/events"; }
+start_control_plane() { echo start >> "$INSTALL_DIR/events"; }
+restore_gemini_postgres_env() { :; }
+curl() { return 0; }
+"""
+
+
+class RollbackSafetyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="rollback fixture ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "data/backups").mkdir(parents=True)
+        self.env = self.root / ".env"
+        self.env.write_text("VM2API_DB_DRIVER=postgres\nVM2API_IMAGE_TAG=v2.0.16\n")
+        self.database = self.root / "data/kin.db"
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("CREATE TABLE accounts(value TEXT)")
+            db.execute("INSERT INTO accounts VALUES ('original')")
+            db.commit()
+
+    def run_script(self, body="do_rollback"):
+        env = dict(os.environ, VM2API_DIR=str(self.root))
+        for key in ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "VM2API_SQLITE_LAST_TAG"):
+            env.pop(key, None)
+        return subprocess.run(["bash", "-s"], input=ROLLBACK_DEFINITIONS + ROLLBACK_STUBS + body,
+                              env=env, text=True, capture_output=True, timeout=12)
+
+    def backup(self, stamp="20261207-120000", identity=False):
+        backup = self.root / "data/backups" / ("pre-pg-migration-" + stamp)
+        backup.mkdir()
+        (backup / ".env.bak").write_text("VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.5.160\n")
+        (backup / "pre-migrate-meta.env").write_text("PREV_GIT_SHA=\n")
+        shutil.copy2(self.database, backup / "kin.db")
+        if identity:
+            result = self.run_script(f'record_rollback_sqlite "{self.database}" "{backup}"')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return backup
+
+    def assert_untouched(self, result):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.root / "events").exists(), result.stdout)
+        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+
+    def test_no_backup_does_not_stop_or_switch_the_running_backend(self):
+        self.assert_untouched(self.run_script())
+
+    def test_missing_original_database_is_not_recreated_as_empty_sqlite(self):
+        self.backup()
+        self.database.unlink()
+        self.assert_untouched(self.run_script(f'SQLITE_PATH="{self.database}"; do_rollback'))
+        self.assertFalse(self.database.exists())
+
+    def test_incomplete_latest_attempt_never_replays_an_older_backup(self):
+        self.backup()
+        latest = self.backup("20261207-130000")
+        (latest / "snapshot-incomplete").touch()
+        self.assert_untouched(self.run_script(f'SQLITE_PATH="{self.database}"; do_rollback'))
+
+    def test_old_backup_requires_explicit_sqlite_instead_of_guessing_custom_bind(self):
+        self.backup()
+        self.assert_untouched(self.run_script())
+
+    def test_legacy_backup_can_be_verified_with_explicit_original_path(self):
+        self.backup()
+        result = self.run_script(f'SQLITE_PATH="{self.database}"; do_rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop", "start"])
+
+    def test_changed_database_or_wal_keeps_pg_running(self):
+        backup = self.backup(identity=True)
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("INSERT INTO accounts VALUES ('new')")
+            db.commit()
+        self.assert_untouched(self.run_script())
+        shutil.copyfile(backup / "kin.db", self.database)
+        Path(str(self.database) + "-wal").write_bytes(b"new wal")
+        self.assert_untouched(self.run_script())
+
+    def test_replaced_database_with_identical_content_is_rejected(self):
+        backup = self.backup(identity=True)
+        self.database.rename(self.database.with_suffix(".old"))
+        shutil.copyfile(backup / "kin.db", self.database)
+        self.assert_untouched(self.run_script())
+
+    def test_stop_failure_keeps_configuration_and_does_not_restart(self):
+        self.backup(identity=True)
+        result = self.run_script('stop_control_plane() { return 1; }; do_rollback')
+        self.assert_untouched(result)
+
+    def test_database_change_while_stopping_prevents_config_switch(self):
+        self.backup(identity=True)
+        result = self.run_script('''
+stop_control_plane() {
+  echo stop >> "$INSTALL_DIR/events"
+  printf changed >> "$INSTALL_DIR/data/kin.db"
+}
+do_rollback
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
+        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+
+    def test_catchup_snapshot_requires_manual_recovery(self):
+        backup = self.backup(identity=True)
+        (backup / "pre-catchup").mkdir()
+        self.assert_untouched(self.run_script())
+
+    def test_incomplete_identity_does_not_fall_back_to_legacy(self):
+        backup = self.backup(identity=True)
+        (backup / "sqlite-source-id").unlink()
+        self.assert_untouched(self.run_script(f'SQLITE_PATH="{self.database}"; do_rollback'))
+
+    def run_failed_migration(self, backup, failure, stubs=""):
+        return self.run_script(f'''
+MODE=docker
+BG_ACTIVE=""
+MIGRATION_COMMITTED=0
+MIGRATION_BACKUP_DIR="{backup}"
+{stubs}
+trap cleanup_on_failure EXIT
+{failure}
+''')
+
+    def test_exit_trap_recovers_once_for_function_and_explicit_exit(self):
+        backup = self.backup(identity=True)
+        for failure in ('fail_inside_function() { false; }; fail_inside_function', 'exit 7'):
+            with self.subTest(failure=failure):
+                result = self.run_failed_migration(backup, failure)
+                self.assertNotEqual(result.returncode, 0)
+                events = self.root / "events"
+                self.assertEqual(events.read_text().splitlines(), ["stop", "start"])
+                self.assertIn("VM2API_DB_DRIVER=sqlite", self.env.read_text())
+                events.unlink()
+                self.env.write_text("VM2API_DB_DRIVER=postgres\n")
+
+    def test_auto_recovery_stop_failure_keeps_pg_configuration(self):
+        backup = self.backup(identity=True)
+        result = self.run_failed_migration(backup, "false", 'stop_control_plane() { return 1; }')
+        self.assert_untouched(result)
+
+    def test_auto_recovery_incomplete_snapshot_keeps_service_stopped(self):
+        backup = self.backup(identity=True)
+        (backup / "snapshot-incomplete").touch()
+        result = self.run_failed_migration(backup, "false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["stop"])
+        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+
+    def test_stop_control_plane_propagates_real_command_failures(self):
+        result = self.run_script('''
+eval "$ORIGINAL_STOP"
+compose_cmd() { return 1; }
+docker() { return 1; }
+stop_control_plane docker ""
+''')
+        self.assertNotEqual(result.returncode, 0)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
+                                        "-c", "user.email=fixture@invalid", *args], text=True).strip()
+
+    def test_checkout_preserves_staged_and_unstaged_operator_changes(self):
+        self.git("init", "-q")
+        config = self.root / "routing.json"
+        config.write_text("original")
+        self.git("add", "routing.json")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        config.write_text("current")
+        self.git("commit", "-qam", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        for content in ("operator edit", "original"):
+            with self.subTest(content=content):
+                config.write_text(content)
+                self.git("add", "routing.json")
+                tree = self.git("write-tree")
+                self.assert_untouched(self.run_script())
+                self.assertEqual(self.git("rev-parse", "HEAD"), head)
+                self.assertEqual(self.git("write-tree"), tree)
+                self.assertEqual(config.read_text(), content)
+
+        config.write_text("current")
+        self.git("add", "routing.json")
+        config.write_text("unstaged operator edit")
+        tree = self.git("write-tree")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(self.git("write-tree"), tree)
+        self.assertEqual(config.read_text(), "unstaged operator edit")
+
+    def test_clean_checkout_restores_saved_metadata_after_git(self):
+        self.git("init", "-q")
+        version = self.root / "VERSION"
+        version.write_text("original")
+        self.git("add", "VERSION")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        version.write_text("current")
+        self.git("commit", "-qam", "current")
+        backup = self.backup(identity=True)
+        (backup / "VERSION.bak").write_text("saved deployment version")
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), previous)
+        self.assertEqual(version.read_text(), "saved deployment version")
+
+    def test_checkout_refuses_to_restore_metadata_over_local_edit(self):
+        # VERSION is identical in both commits, so git itself would never touch it; only the explicit
+        # check keeps the later restore of VERSION.bak from silently replacing the operator's edit.
+        self.git("init", "-q")
+        version = self.root / "VERSION"
+        routing = self.root / "routing.json"
+        version.write_text("same")
+        routing.write_text("original")
+        self.git("add", "VERSION", "routing.json")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        routing.write_text("current")
+        self.git("commit", "-qam", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "VERSION.bak").write_text("saved deployment version")
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        version.write_text("operator edit")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(version.read_text(), "operator edit")
+
+    def test_checkout_refuses_to_change_postgres_environment_file(self):
+        self.git("init", "-q")
+        env_pg = self.root / ".env.postgres"
+        env_pg.write_text("PG_PASSWORD=old\n")
+        self.git("add", ".env.postgres")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        env_pg.write_text("PG_PASSWORD=current\n")
+        self.git("commit", "-qam", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(env_pg.read_text(), "PG_PASSWORD=current\n")
+
+    def test_checkout_never_overwrites_an_ignored_operator_file(self):
+        self.git("init", "-q")
+        (self.root / ".gitignore").write_text("operator.conf\n")
+        local = self.root / "operator.conf"
+        local.write_text("tracked in the old commit")
+        self.git("add", ".gitignore")
+        self.git("add", "-f", "operator.conf")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        self.git("rm", "--cached", "-q", "operator.conf")
+        self.git("commit", "-qm", "current")
+        head = self.git("rev-parse", "HEAD")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        local.write_text("ignored operator edit")
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(local.read_text(), "ignored operator edit")
+        self.assertIn("VM2API_DB_DRIVER=postgres", self.env.read_text())
+
+    def test_checkout_refuses_untracked_file_collision(self):
+        self.git("init", "-q")
+        config = self.root / "routing.json"
+        config.write_text("original")
+        self.git("add", "routing.json")
+        self.git("commit", "-qm", "original")
+        previous = self.git("rev-parse", "HEAD")
+        self.git("rm", "routing.json")
+        self.git("commit", "-qm", "current")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        config.write_text("untracked operator edit")
+        self.assert_untouched(self.run_script())
+        self.assertEqual(config.read_text(), "untracked operator edit")
+
+    def test_checkout_cannot_repoint_database_parent_symlink(self):
+        self.git("init", "-q")
+        live = self.root / "live-db"
+        live.symlink_to("old-data", target_is_directory=True)
+        self.git("add", "live-db")
+        self.git("commit", "-qm", "old database link")
+        previous = self.git("rev-parse", "HEAD")
+        live.unlink()
+        live.symlink_to("data", target_is_directory=True)
+        self.git("add", "live-db")
+        self.git("commit", "-qm", "current database link")
+        backup = self.backup(identity=True)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        result = self.run_script(f'SQLITE_PATH="{live}/kin.db"; do_rollback')
+        self.assert_untouched(result)
+        self.assertEqual(os.readlink(live), "data")
+        # The recorded original input must also be checked without --sqlite;
+        # its canonical target alone would hide the directory link.
+        result = self.run_script(f'record_rollback_sqlite "{live}/kin.db" "{backup}"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_untouched(self.run_script())
+
+    def test_checkout_cannot_replace_ignored_database_parent_with_symlink(self):
+        self.git("init", "-q")
+        live = self.root / "live-db"
+        live.symlink_to("old-data", target_is_directory=True)
+        self.git("add", "live-db")
+        self.git("commit", "-qm", "old database link")
+        previous = self.git("rev-parse", "HEAD")
+        self.git("rm", "live-db")
+        (self.root / ".gitignore").write_text("live-db/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "current database directory")
+        live.mkdir()
+        shutil.copyfile(self.database, live / "kin.db")
+        backup = self.backup(identity=True)
+        self.database = live / "kin.db"
+        result = self.run_script(f'record_rollback_sqlite "{self.database}" "{backup}"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (backup / "pre-migrate-meta.env").write_text(f"PREV_GIT_SHA={previous}\n")
+        self.assert_untouched(self.run_script())
+        self.assertTrue(live.is_dir())
+        self.assertFalse(live.is_symlink())
 
 
 if __name__ == "__main__":

@@ -386,7 +386,7 @@ function enforcesBan(policy, row, { geminiScope = false } = {}) {
   if (isGemini429Reason(row?.reason)) {
     if (!geminiScope) return false
     if (row?.subject_kind !== 'session') return false
-    return policy?.session_block_enabled !== false
+    return policy?.session_block_enabled !== false && policy?.gemini_429_block_enabled === true
   }
   if (
     isJevReason(row?.reason) ||
@@ -536,7 +536,7 @@ function attachBanRepoInvalidationHooks(repo, kind) {
 
 export function deviceBanCacheKey(db, identity, policy, { geminiScope = false } = {}) {
   const scope = riskScopePrefix(db)
-  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${geminiScope ? 1 : 0}`
+  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${policy?.gemini_429_block_enabled === true ? 1 : 0}:${geminiScope ? 1 : 0}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
@@ -939,6 +939,7 @@ export function recordGeminiUpstream429Risk({
   let ban = null
   if (
     policy?.session_block_enabled !== false &&
+    policy?.gemini_429_block_enabled === true &&
     effectiveIdentity.sessionId &&
     typeof devices?.blockSession === 'function'
   ) {
@@ -1322,6 +1323,7 @@ function resolvePreDispatchOutside({
     return jevScopeWaits(jev, scopePlatform) ? '' : 'scope'
   }
   if (openaiPlatform && jev?.openai_platform_enabled !== true) return 'platform'
+  if (geminiPlatform && jev?.google_platform_enabled !== true) return 'platform'
   return ''
 }
 
@@ -1401,7 +1403,10 @@ export async function evaluateProtocolIntercept({
         sessions,
         now,
       })
-      if (refused && !(isGemini429Reason(refused.row?.reason) && !geminiScope)) {
+      if (
+        refused &&
+        !(isGemini429Reason(refused.row?.reason) && (!geminiScope || policy?.gemini_429_block_enabled !== true))
+      ) {
         const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
@@ -1511,7 +1516,7 @@ export async function evaluateProtocolIntercept({
     }
   } else if (!scopeMatched && geminiScope) {
     if (!jevScopeConfigured(jev)) {
-      outside = ''
+      if (jev?.google_platform_enabled !== true) outside = 'platform'
     } else if (!jevScopeWaits(jev, 'google')) {
       outside = 'scope'
     } else if (!account && !routeConfigured) {

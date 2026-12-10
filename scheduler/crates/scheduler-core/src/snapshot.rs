@@ -1,9 +1,10 @@
 use crate::node_state::NodeRuntimeState;
+use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
     ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
-    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptPolicySource, ProviderScope,
-    ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
+    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptMaskMode, PromptPolicySource,
+    ProviderScope, ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
 };
 use smallvec::SmallVec;
 use std::cmp::Reverse;
@@ -61,6 +62,9 @@ pub struct IndexedSnapshot {
     pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
+    overlay_reenabled_nodes: HashSet<NodeKey>,
+    overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+    overlay_bypass_crag_license: HashSet<NodeKey>,
 }
 
 impl IndexedSnapshot {
@@ -72,6 +76,22 @@ impl IndexedSnapshot {
     pub fn from_config_with_nodes(
         raw: ConfigSnapshot,
         nodes_map: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    ) -> Self {
+        Self::from_config_with_nodes_and_overlay(
+            raw,
+            nodes_map,
+            HashSet::new(),
+            HashMap::new(),
+            HashSet::new(),
+        )
+    }
+
+    pub fn from_config_with_nodes_and_overlay(
+        raw: ConfigSnapshot,
+        nodes_map: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+        overlay_reenabled_nodes: HashSet<NodeKey>,
+        overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+        overlay_bypass_crag_license: HashSet<NodeKey>,
     ) -> Self {
         let mut pools_by_id = HashMap::with_capacity(raw.pools.len());
         let mut trusted_downgrade_pools: HashSet<PoolId> =
@@ -195,7 +215,30 @@ impl IndexedSnapshot {
             pool_indices,
             node_pools,
             trusted_downgrade_pools,
+            overlay_reenabled_nodes,
+            overlay_added_models,
+            overlay_bypass_crag_license,
         }
+    }
+
+    #[inline]
+    pub fn is_overlay_reenabled(&self, node_key: &str) -> bool {
+        self.overlay_reenabled_nodes.contains(node_key)
+    }
+
+    #[inline]
+    pub fn has_overlay_bypass_crag_license(&self, node_key: &str) -> bool {
+        self.overlay_bypass_crag_license.contains(node_key)
+    }
+
+    pub fn is_model_only_from_overlay(&self, node_key: &str, model: &str) -> bool {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.overlay_added_models
+            .get(node_key)
+            .is_some_and(|list| list.iter().any(|m| m.eq_ignore_ascii_case(trimmed)))
     }
 
     #[inline]
@@ -235,6 +278,23 @@ impl IndexedSnapshot {
             .unwrap_or(&[])
     }
 
+    /// Built-in default virtual pools synthesized by `SchedulerRuntime.buildConfigSnapshot`.
+    /// Unlike explicit user-configured pools, these pools always exist in the snapshot even
+    /// while a backend daemon (e.g. `vm2api-gemini`) is still warming up or temporarily has
+    /// zero enabled members. Treating an empty built-in virtual pool as `PoolExhausted` (503)
+    /// rather than `PoolUnavailable` (403) avoids emitting non-retryable 403s during cold
+    /// startup / standby cutover / daemon restart windows.
+    pub fn is_builtin_virtual_pool_id(pool_id: &str) -> bool {
+        matches!(
+            pool_id,
+            "__virtual_claude__"
+                | "__virtual_codex__"
+                | "__virtual_gemini__"
+                | "__virtual_api__"
+                | "__virtual_all__"
+        )
+    }
+
     /// Fail-Closed pool authorization and liveness validation.
     pub fn resolve_authorized_pool(
         &self,
@@ -248,12 +308,6 @@ impl IndexedSnapshot {
         if !pool.enabled {
             return Err(ScheduleError::PoolUnavailable(format!(
                 "pool '{pool_id}' is disabled"
-            )));
-        }
-
-        if !pool.members.iter().any(|m| m.enabled) {
-            return Err(ScheduleError::PoolUnavailable(format!(
-                "pool '{pool_id}' has no enabled members"
             )));
         }
 
@@ -279,6 +333,12 @@ impl IndexedSnapshot {
             return Err(ScheduleError::PoolForbidden(format!(
                 "api key '{}' is not authorized for pool '{pool_id}'",
                 scope.api_key_id
+            )));
+        }
+
+        if !pool.members.iter().any(|m| m.enabled) && !Self::is_builtin_virtual_pool_id(pool_id) {
+            return Err(ScheduleError::PoolUnavailable(format!(
+                "pool '{pool_id}' has no enabled members"
             )));
         }
 
@@ -336,9 +396,18 @@ impl IndexedSnapshot {
                 preset: None,
                 text: None,
                 client_system_policy: None,
+                prompt_mask_mode: PromptMaskMode::Off,
                 source: PromptPolicySource::ProviderExempt,
             };
         }
+
+        let member_mask_override = pool
+            .members
+            .iter()
+            .find(|m| m.node_key == node.node_key)
+            .and_then(|m| m.prompt_mask_override)
+            .filter(|m| *m != PromptMaskMode::Inherit);
+        let resolved_mask = member_mask_override.unwrap_or(pool.prompt_mask_mode);
 
         if pool.system_prompt_mode == SystemPromptMode::InheritGlobal {
             let g = &self.raw.global_prompt_policy;
@@ -347,6 +416,7 @@ impl IndexedSnapshot {
                 &g.preset,
                 &g.text,
                 g.client_system_policy,
+                resolved_mask,
                 PromptPolicySource::Global,
             );
         }
@@ -356,6 +426,7 @@ impl IndexedSnapshot {
             &pool.system_prompt_preset,
             &pool.system_prompt_text,
             pool.client_system_policy,
+            resolved_mask,
             PromptPolicySource::Pool,
         )
     }
@@ -401,6 +472,7 @@ fn build_prompt_policy(
     preset: &compact_str::CompactString,
     text: &str,
     client_policy: scheduler_proto::ClientSystemPolicy,
+    prompt_mask_mode: PromptMaskMode,
     source: PromptPolicySource,
 ) -> ResolvedPromptPolicy {
     match mode {
@@ -413,6 +485,7 @@ fn build_prompt_policy(
             }),
             text: None,
             client_system_policy: None,
+            prompt_mask_mode,
             source,
         },
         SystemPromptMode::ZeroInject | SystemPromptMode::Passthrough => ResolvedPromptPolicy {
@@ -420,6 +493,7 @@ fn build_prompt_policy(
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode,
             source,
         },
         SystemPromptMode::Custom => ResolvedPromptPolicy {
@@ -431,6 +505,7 @@ fn build_prompt_policy(
             }),
             text: None,
             client_system_policy: None,
+            prompt_mask_mode,
             source,
         },
         SystemPromptMode::Override => ResolvedPromptPolicy {
@@ -438,6 +513,7 @@ fn build_prompt_policy(
             preset: None,
             text: Some(text.to_owned()),
             client_system_policy: Some(client_policy),
+            prompt_mask_mode,
             source,
         },
         SystemPromptMode::Append => ResolvedPromptPolicy {
@@ -446,6 +522,7 @@ fn build_prompt_policy(
             text: Some(text.to_owned()),
             // Append always appends at tail to preserve Prompt Cache prefix.
             client_system_policy: None,
+            prompt_mask_mode,
             source,
         },
     }
@@ -491,5 +568,144 @@ mod tests {
         assert!(snap.fallback_prompt_allowed(&anthropic_passthrough, &google_default));
         assert!(!snap.fallback_prompt_allowed(&anthropic_official, &openai_default));
         assert!(!snap.fallback_prompt_allowed(&anthropic_official, &google_default));
+    }
+
+    #[test]
+    fn resolve_prompt_policy_precedence_and_provider_exempt() {
+        use compact_str::CompactString;
+        use scheduler_proto::{
+            BackendNodeConfig, NodeCapacityConfig, NodeType, PoolMemberConfig, PromptMaskMode,
+            PromptPolicySource, Provider, WeightTierMode,
+        };
+
+        let mut raw = ConfigSnapshot::default();
+        raw.global_prompt_policy.mode = SystemPromptMode::Official;
+        raw.global_prompt_policy.preset = CompactString::const_new("official_full");
+        let snap = IndexedSnapshot::from_config(raw);
+
+        let anth_node = BackendNodeConfig {
+            node_key: CompactString::const_new("claude_vm:vm-1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm-1"),
+            provider: Provider::Anthropic,
+            protocol: Some(CompactString::const_new("anthropic")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 1,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let codex_node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:cx-1"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("cx-1"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 1,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+
+        // Pool mask On + member override None -> On.
+        let pool_on = PoolConfig {
+            id: CompactString::const_new("p-mask-on"),
+            provider_scope: ProviderScope::Anthropic,
+            system_prompt_mode: SystemPromptMode::Official,
+            system_prompt_preset: CompactString::const_new("official"),
+            prompt_mask_mode: PromptMaskMode::On,
+            members: vec![PoolMemberConfig {
+                node_key: CompactString::const_new("claude_vm:vm-1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-1"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: 0,
+                prompt_mask_override: None,
+            }],
+            ..Default::default()
+        };
+        let resolved_on = snap.resolve_prompt_policy(&pool_on, &anth_node);
+        assert_eq!(resolved_on.source, PromptPolicySource::Pool);
+        assert_eq!(resolved_on.prompt_mask_mode, PromptMaskMode::On);
+
+        // Member override Off overrides pool On.
+        let mut pool_member_off = pool_on.clone();
+        pool_member_off.members[0].prompt_mask_override = Some(PromptMaskMode::Off);
+        let resolved_member_off = snap.resolve_prompt_policy(&pool_member_off, &anth_node);
+        assert_eq!(resolved_member_off.prompt_mask_mode, PromptMaskMode::Off);
+
+        // InheritGlobal system prompt mode still inherits/carries resolved prompt_mask_mode.
+        let pool_inherit_global = PoolConfig {
+            id: CompactString::const_new("p-inherit"),
+            provider_scope: ProviderScope::Anthropic,
+            system_prompt_mode: SystemPromptMode::InheritGlobal,
+            prompt_mask_mode: PromptMaskMode::On,
+            members: vec![PoolMemberConfig {
+                node_key: CompactString::const_new("claude_vm:vm-1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-1"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                member_order: 0,
+                prompt_mask_override: None,
+            }],
+            ..Default::default()
+        };
+        let resolved_global = snap.resolve_prompt_policy(&pool_inherit_global, &anth_node);
+        assert_eq!(resolved_global.source, PromptPolicySource::Global);
+        assert_eq!(resolved_global.prompt_mask_mode, PromptMaskMode::On);
+
+        // Non-Anthropic provider / scope -> ProviderExempt forces PromptMaskMode::Off.
+        let pool_openai = PoolConfig {
+            id: CompactString::const_new("p-openai"),
+            provider_scope: ProviderScope::Openai,
+            prompt_mask_mode: PromptMaskMode::On,
+            ..Default::default()
+        };
+        let resolved_exempt_pool = snap.resolve_prompt_policy(&pool_openai, &anth_node);
+        assert_eq!(
+            resolved_exempt_pool.source,
+            PromptPolicySource::ProviderExempt
+        );
+        assert_eq!(resolved_exempt_pool.prompt_mask_mode, PromptMaskMode::Off);
+
+        let resolved_exempt_node = snap.resolve_prompt_policy(&pool_on, &codex_node);
+        assert_eq!(
+            resolved_exempt_node.source,
+            PromptPolicySource::ProviderExempt
+        );
+        assert_eq!(resolved_exempt_node.prompt_mask_mode, PromptMaskMode::Off);
     }
 }

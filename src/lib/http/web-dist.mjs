@@ -89,12 +89,16 @@ export function clearWebDistCache(projectRoot) {
   clearGeneration += 1
   if (projectRoot == null) {
     fileCache.clear()
+    inflightLoads.clear()
     totalCachedBytes = 0
     return
   }
   const prefix = `${distRoot(projectRoot)}\0`
   for (const key of [...fileCache.keys()]) {
     if (key.startsWith(prefix)) deleteCacheKey(key)
+  }
+  for (const key of [...inflightLoads.keys()]) {
+    if (key.startsWith(prefix)) inflightLoads.delete(key)
   }
 }
 

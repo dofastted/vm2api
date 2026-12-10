@@ -462,6 +462,36 @@ impl ApiKeyAuthRecord {
         (mode, explicit_default, allowed)
     }
 
+    fn model_matches_allowlist(&self, req_trimmed: &str) -> bool {
+        if self
+            .allowed_models
+            .iter()
+            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
+            return true;
+        }
+        let req_base = strip_cc_1m_suffix(req_trimmed);
+        let req_lower = req_trimmed.to_ascii_lowercase();
+        self.allowed_models.iter().any(|entry| {
+            let entry_trimmed = entry.trim();
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+                return true;
+            }
+            let pat_lower = entry_trimmed.to_ascii_lowercase();
+            pat_lower
+                .strip_suffix('*')
+                .is_some_and(|prefix| req_lower.starts_with(prefix))
+        })
+    }
+
+    pub fn allows_model(&self, requested_model: &str) -> bool {
+        if self.is_master_session() || self.allowed_models.is_empty() {
+            return true;
+        }
+        let req_trimmed = requested_model.trim();
+        !req_trimmed.is_empty() && self.model_matches_allowlist(req_trimmed)
+    }
+
     /// 1:1 port of `keyAllowsModel` (`[1m]` suffix normalization) + wildcard prefix expansion
     /// (`src/lib/admin/key-models.mjs:68-74` & `src/lib/scheduler/scheduler-runtime.mjs:1079-1084`).
     pub fn effective_scheduler_allowed_models(&self, requested_model: &str) -> Vec<CompactString> {
@@ -472,27 +502,13 @@ impl ApiKeyAuthRecord {
         if req_trimmed.is_empty() {
             return self.allowed_models.clone();
         }
-        let exact_hit = self
-            .allowed_models
-            .iter()
-            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed));
-        if exact_hit {
-            return self.allowed_models.clone();
-        }
-        let req_base = strip_cc_1m_suffix(req_trimmed);
-        let req_lower = req_trimmed.to_ascii_lowercase();
-        let matched = self.allowed_models.iter().any(|entry| {
-            let entry_trimmed = entry.trim();
-            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
-                return true;
-            }
-            let pat_lower = entry_trimmed.to_ascii_lowercase();
-            pat_lower
-                .strip_suffix('*')
-                .is_some_and(|prefix| req_lower.starts_with(prefix))
-        });
+        let matched = self.model_matches_allowlist(req_trimmed);
         let mut out = self.allowed_models.clone();
-        if matched {
+        if matched
+            && !out
+                .iter()
+                .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(req_trimmed))
+        {
             out.push(CompactString::from(req_trimmed));
         }
         out
@@ -597,6 +613,8 @@ pub struct VmRuntimeRecord {
     pub virtual_cwd: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
+    #[serde(default)]
+    pub prompt_mask_override: Option<String>,
     /// Per-account canonical model entitlement denials (`accounts.extra.unified.model_denied_until`).
     #[serde(default)]
     pub model_denied_until: BTreeMap<String, u64>,
@@ -784,7 +802,7 @@ pub struct RoutingSnapshot {
     pub raw: serde_json::Value,
 }
 
-/// 77-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
+/// 78-column `usage_logs` row aligned 1:1 with `src/lib/db/pg/pg-log-writer.mjs` (`USAGE_LOG_COLUMN_SPECS`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UsageLogRow {
     pub id: String,
@@ -849,6 +867,7 @@ pub struct UsageLogRow {
     pub outbound_session_id: Option<String>,
     pub scheduler_session_id: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub actual_reasoning_effort: Option<String>,
     pub inbound_device_id: Option<String>,
     pub upstream_status: Option<i32>,
     pub upstream_400_message: Option<String>,
@@ -908,6 +927,20 @@ pub struct RequestDebugRow {
     pub record_json: String,
 }
 
+/// Compact Gemini local tool-continuation drain record appended onto
+/// `request_log_debug.record_json.hop_meta.tool_continuations`, matching
+/// `src/lib/admin/request-log.mjs` & `src/lib/db/repos/usage-logs-view.mjs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContinuationRecord {
+    pub request_id: String,
+    pub ts: String,
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
 impl RequestDebugRow {
     pub fn with_truncated_json(request_id: String, ts: String, record_json: &str) -> Self {
         Self {
@@ -938,6 +971,8 @@ pub struct InflightMeta {
     pub request_id: CompactString,
     pub api_key_id: Option<CompactString>,
     pub owner_id: Option<CompactString>,
+    #[serde(default)]
+    pub group_id: Option<i64>,
     pub protocol: CompactString,
     pub model: CompactString,
     pub session_id: Option<CompactString>,

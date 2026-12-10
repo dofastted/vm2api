@@ -37,7 +37,11 @@ import {
   takenFingerprintKeys,
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
-import { assignComputerFingerprint, readComputerIdentityJson } from '../identity/slot-computer.mjs'
+import {
+  assignComputerFingerprint,
+  normalizeFingerprintModes,
+  readComputerIdentityJson,
+} from '../identity/slot-computer.mjs'
 import {
   collectComputerSystemFiles,
   createUnifiedComputerIdentity,
@@ -446,6 +450,7 @@ export function restoreSlotComputerFiles(fpDir, files) {
     const tmp = path.join(cur, `.${leaf}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
     try {
       fs.writeFileSync(tmp, buf, { mode: 0o644 })
+      if (process.platform !== 'win32') fs.chmodSync(tmp, 0o644)
       fs.renameSync(tmp, dest)
     } catch (err) {
       try {
@@ -455,7 +460,174 @@ export function restoreSlotComputerFiles(fpDir, files) {
     }
     written += 1
   }
+  if (process.platform !== 'win32') normalizeFingerprintModes(fpDir)
   return written
+}
+
+function copyDirNoSymlinks(srcDir, dstDir) {
+  const srcSt = assertNoSymlinkAt(srcDir)
+  if (!srcSt || !srcSt.isDirectory()) return false
+  fs.mkdirSync(dstDir, { recursive: true, mode: 0o755 })
+  if (process.platform !== 'win32') fs.chmodSync(dstDir, 0o755)
+  for (const name of fs.readdirSync(srcDir)) {
+    const srcPath = path.join(srcDir, name)
+    const dstPath = path.join(dstDir, name)
+    let st
+    try {
+      st = fs.lstatSync(srcPath)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink()) continue
+    if (st.isDirectory()) {
+      copyDirNoSymlinks(srcPath, dstPath)
+      if (process.platform !== 'win32') fs.chmodSync(dstPath, st.mode & 0o777)
+    } else if (st.isFile()) {
+      fs.copyFileSync(srcPath, dstPath)
+      if (process.platform !== 'win32') fs.chmodSync(dstPath, st.mode & 0o777)
+    }
+  }
+  if (process.platform !== 'win32') fs.chmodSync(dstDir, srcSt.mode & 0o777)
+  return true
+}
+
+function replaceSlotComputerFiles(fpDir, files) {
+  const slotDir = path.dirname(path.dirname(fpDir))
+  const kvmDir = path.dirname(fpDir)
+  for (const dir of [slotDir, kvmDir]) {
+    const st = assertNoSymlinkAt(dir)
+    if (st && !st.isDirectory()) {
+      const err = new Error(`expected directory: ${path.basename(dir)}`)
+      err.code = 'invalid_environment'
+      throw err
+    }
+    if (!st) fs.mkdirSync(dir, { recursive: true, mode: 0o755 })
+  }
+  const prevSt = assertNoSymlinkAt(fpDir)
+  if (prevSt && !prevSt.isDirectory()) {
+    const err = new Error(`expected directory: ${path.basename(fpDir)}`)
+    err.code = 'invalid_environment'
+    throw err
+  }
+  const tag = `${process.pid}.${crypto.randomBytes(4).toString('hex')}`
+  const stageDir = path.join(kvmDir, `.fingerprint.stage.${tag}`)
+  const backupDir = prevSt ? path.join(kvmDir, `.fingerprint.bak.${tag}`) : null
+  try {
+    const count = restoreSlotComputerFiles(stageDir, files)
+    if (count === 0) {
+      fs.rmSync(stageDir, { recursive: true, force: true })
+      return { count: 0, backupDir: null, existed: Boolean(prevSt), replaced: false }
+    }
+    if (prevSt) {
+      const runtimeEtcSrc = path.join(fpDir, 'runtime-etc')
+      try {
+        const rtSt = fs.lstatSync(runtimeEtcSrc)
+        if (!rtSt.isSymbolicLink() && rtSt.isDirectory()) {
+          copyDirNoSymlinks(runtimeEtcSrc, path.join(stageDir, 'runtime-etc'))
+        }
+      } catch {}
+      fs.renameSync(fpDir, backupDir)
+    }
+    try {
+      fs.renameSync(stageDir, fpDir)
+    } catch (err) {
+      if (backupDir && fs.existsSync(backupDir) && !fs.existsSync(fpDir)) {
+        try {
+          fs.renameSync(backupDir, fpDir)
+        } catch {}
+      }
+      throw err
+    }
+    return { count, backupDir, existed: Boolean(prevSt), replaced: true }
+  } catch (err) {
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true })
+    } catch {}
+    throw err
+  }
+}
+
+function snapshotFileEntry(filePath) {
+  try {
+    const st = fs.lstatSync(filePath)
+    if (st.isSymbolicLink()) {
+      return { filePath, existed: true, kind: 'symlink', target: fs.readlinkSync(filePath), uid: st.uid, gid: st.gid }
+    }
+    if (st.isFile()) {
+      return {
+        filePath,
+        existed: true,
+        kind: 'file',
+        buf: fs.readFileSync(filePath),
+        mode: st.mode & 0o777,
+        uid: st.uid,
+        gid: st.gid,
+      }
+    }
+    return { filePath, existed: true, kind: 'other' }
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { filePath, existed: false, kind: 'absent' }
+    return null
+  }
+}
+
+function restoreFileEntry(entry) {
+  if (!entry || entry.kind === 'other') return
+  const isRoot = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() === 0
+  try {
+    const cur = fs.lstatSync(entry.filePath)
+    if (cur.isFile()) {
+      try {
+        fs.chmodSync(entry.filePath, process.platform === 'win32' ? 0o666 : 0o600)
+      } catch {}
+    }
+  } catch {}
+  if (!entry.existed) {
+    try {
+      fs.rmSync(entry.filePath, { force: true })
+    } catch {}
+    return
+  }
+  fs.mkdirSync(path.dirname(entry.filePath), { recursive: true, mode: 0o700 })
+  if (entry.kind === 'symlink') {
+    try {
+      fs.rmSync(entry.filePath, { force: true })
+    } catch {}
+    fs.symlinkSync(entry.target, entry.filePath)
+    if (isRoot && entry.uid != null && entry.gid != null) {
+      try {
+        fs.lchownSync(entry.filePath, entry.uid, entry.gid)
+      } catch {}
+    }
+    return
+  }
+  const tmp = `${entry.filePath}.rollback.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  try {
+    fs.writeFileSync(tmp, entry.buf, { mode: 0o600 })
+    fs.renameSync(tmp, entry.filePath)
+    if (isRoot && entry.uid != null && entry.gid != null) {
+      try {
+        fs.chownSync(entry.filePath, entry.uid, entry.gid)
+      } catch {}
+    }
+    if (process.platform !== 'win32' && entry.mode != null) {
+      fs.chmodSync(entry.filePath, entry.mode)
+    }
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {}
+    throw err
+  }
+}
+
+function syncProfileReseedNonce(vm, restoredMp, { clearWhenEmpty = false } = {}) {
+  const nonce = typeof restoredMp?.reseed_nonce === 'string' ? restoredMp.reseed_nonce.trim() : ''
+  if (nonce) {
+    vm.profile_reseed_nonce = nonce
+  } else if (clearWhenEmpty) {
+    delete vm.profile_reseed_nonce
+  }
 }
 
 function validateUnifiedSystemFiles(raw) {
@@ -536,10 +708,19 @@ function readSlotClaudeProfileSafe(homeDir) {
   return null
 }
 
-function seedSlotClaudeProfileSafe(homeDir, profile) {
+function seedSlotClaudeProfileSafe(
+  homeDir,
+  profile,
+  { replace = false, preserveIdentity = false, includeOauthAccount = true } = {},
+) {
   if (!homeDir || !isPlainObject(profile)) return
   const safe = sanitizeClaudeProfile(profile)
   if (!safe) return
+  if (!includeOauthAccount) {
+    delete safe.oauthAccount
+    if (!Object.keys(safe).length) return
+  }
+  const isRoot = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() === 0
   for (const rel of ['.claude.json', path.join('.claude', '.claude.json')]) {
     const file = path.join(homeDir, rel)
     try {
@@ -549,20 +730,29 @@ function seedSlotClaudeProfileSafe(homeDir, profile) {
       const st = assertNoSymlinkAt(file)
       if (st && !st.isFile()) continue
       let existing = {}
-      if (st) {
+      if (st && !replace) {
         try {
           const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
           if (isPlainObject(parsed)) existing = parsed
         } catch {}
       }
       const next = { ...existing, ...safe }
+      if (preserveIdentity) {
+        if (typeof existing.userID === 'string' && existing.userID) next.userID = existing.userID
+        if (typeof existing.machineID === 'string' && existing.machineID) next.machineID = existing.machineID
+      }
       delete next.email
       delete next.emailAddress
       if (isPlainObject(next.oauthAccount)) {
         delete next.oauthAccount.email
         delete next.oauthAccount.emailAddress
       }
-      atomicWriteJson(file, next, { mode: 0o600 })
+      atomicWriteJson(file, next, { mode: st ? st.mode & 0o777 : 0o600 })
+      if (isRoot && st) {
+        try {
+          fs.chownSync(file, st.uid, st.gid)
+        } catch {}
+      }
     } catch {}
   }
 }
@@ -731,16 +921,40 @@ export function unwrapPackageEnvelope(raw) {
   return { doc: raw, options: {} }
 }
 
+function classifyPackagePlatform(raw) {
+  const value = cleanText(raw, 24).toLowerCase()
+  if (!value) return null
+  if (value === 'gemini') return 'gemini'
+  if (value === 'openai' || value === 'codex' || value === 'gpt' || value === 'chatgpt') return 'openai'
+  if (value === 'anthropic' || value === 'claude') return 'anthropic'
+  return `unknown:${value}`
+}
+
+function resolvePackagePlatform(doc) {
+  const vm = isPlainObject(doc?.vm) ? doc.vm : null
+  const vmPlatform = classifyPackagePlatform(vm?.platform)
+  const vmFamily = classifyPackagePlatform(vm?.family)
+  if (vmPlatform && vmFamily && vmPlatform !== vmFamily) {
+    return fail('credential_kind_mismatch', 'vm.platform 与 vm.family 冲突')
+  }
+  const explicit = vmPlatform || vmFamily
+  if (explicit === 'gemini' || explicit === 'openai' || explicit === 'anthropic') {
+    return { ok: true, platform: explicit }
+  }
+  if (explicit) return { ok: true, platform: 'anthropic' }
+  const credPlatform = classifyPackagePlatform(doc?.credential?.platform)
+  if (credPlatform === 'gemini' || credPlatform === 'openai') {
+    return { ok: true, platform: credPlatform }
+  }
+  return { ok: true, platform: 'anthropic' }
+}
+
 /** Return true when `raw` (bare package or `{ package }` envelope) targets Gemini. */
 export function isGeminiPackageDoc(raw) {
   const { doc } = unwrapPackageEnvelope(raw)
-  if (!isPlainObject(doc) || doc.type !== VM_PACKAGE_TYPE) return false
-  const vmPlatform = cleanText(doc.vm?.platform, 24).toLowerCase()
-  const vmFamily = cleanText(doc.vm?.family, 24).toLowerCase()
-  if (vmPlatform === 'gemini' || vmFamily === 'gemini') return true
-  if (vmPlatform || vmFamily) return false
-  const credPlatform = cleanText(doc.credential?.platform, 24).toLowerCase()
-  return credPlatform === 'gemini'
+  if (!isPlainObject(doc) || doc.type !== VM_PACKAGE_TYPE || !isPlainObject(doc.vm)) return false
+  const resolved = resolvePackagePlatform(doc)
+  return resolved.ok && resolved.platform === 'gemini'
 }
 
 function fail(code, message) {
@@ -785,7 +999,7 @@ function personaOf(value) {
 function policyFromVm(vm, codex) {
   const policy = vm?.policy && typeof vm.policy === 'object' ? vm.policy : {}
   const out = {
-    weight: integer(policy.weight, 1, 100) ? policy.weight : 1,
+    weight: integer(policy.weight, 1, 100) ? policy.weight : 10,
   }
   if (integer(policy.maxConcurrency, codex ? 1 : 0, 256)) {
     out.maxConcurrency = policy.maxConcurrency
@@ -1266,19 +1480,21 @@ export function parseProxy(raw) {
 function parseCredential(raw, codex, accountMeta = null) {
   if (raw == null) return { ok: true, value: null }
   if (typeof raw !== 'object' || Array.isArray(raw)) return fail('invalid_package', 'credential 必须是对象或 null')
-  const platform = cleanText(raw.platform, 16).toLowerCase()
-  if (platform === 'gemini') {
+  const platformKind = classifyPackagePlatform(raw.platform)
+  if (platformKind === 'gemini') {
     return fail('credential_kind_mismatch', '不能把 Gemini 凭证放入 Claude/Codex 包')
   }
-  if (codex || platform === 'openai') {
+  if (codex || platformKind === 'openai') {
     if (!codex) return fail('credential_kind_mismatch', 'Claude 槽的包不能带 Codex 凭证')
-    if (platform && platform !== 'openai') return fail('credential_kind_mismatch', 'Codex 槽的包不能带 Claude 凭证')
+    if (platformKind && platformKind !== 'openai') {
+      return fail('credential_kind_mismatch', 'Codex 槽的包不能带 Claude 凭证')
+    }
     const rows = Array.isArray(raw.accounts) ? raw.accounts : []
     const accounts = rows.map(codexAccount).filter(Boolean)
     if (!accounts.length) return fail('credential_required', 'Codex 包需要 access_token 或 refresh_token')
     return { ok: true, value: { platform: 'openai', accounts } }
   }
-  if (platform && platform !== 'anthropic' && platform !== 'claude') {
+  if (platformKind && platformKind !== 'anthropic') {
     return fail('credential_kind_mismatch', '凭证平台与槽位不匹配')
   }
   const exportDoc = raw.export && typeof raw.export === 'object' ? raw.export : raw
@@ -1355,7 +1571,7 @@ function parseGeminiCredential(raw, expectedMethod, accountMeta = null) {
   }
 }
 
-function parseGeminiPackage(doc, vm, accountMeta) {
+function parseGeminiPackage(doc, vm, accountMeta, { ignoreProxy = false } = {}) {
   const credPlatform = cleanText(doc.credential?.platform, 16).toLowerCase()
   if (credPlatform && credPlatform !== 'gemini') {
     return fail('credential_kind_mismatch', 'Gemini 包不能携带其他平台凭证')
@@ -1387,7 +1603,7 @@ function parseGeminiPackage(doc, vm, accountMeta) {
     }
     policy.schedule_level = rawPolicy.schedule_level
   }
-  const proxy = parseProxy(doc.proxy)
+  const proxy = ignoreProxy ? { ok: true, value: null } : parseProxy(doc.proxy)
   if (!proxy.ok) return proxy
   if (proxy.value?.kind === 'local') {
     return fail('invalid_proxy', 'Gemini 不支持本机直连出口，请提供 SOCKS5 或 HTTP 代理')
@@ -1426,7 +1642,7 @@ function parseGeminiPackage(doc, vm, accountMeta) {
   }
 }
 
-export function parseVmPackage(doc, { forceStateless = false } = {}) {
+export function parseVmPackage(doc, { forceStateless = false, ignoreProxy = false } = {}) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return fail('invalid_package', '包必须是 JSON 对象')
   if (
     doc.type !== VM_PACKAGE_TYPE ||
@@ -1440,9 +1656,10 @@ export function parseVmPackage(doc, { forceStateless = false } = {}) {
     return fail('invalid_package', 'account 必须是对象或 null')
   }
   const accountMeta = isPlainObject(doc.account) ? cloneSafeValue(doc.account) : null
-  const vmPlatformRaw = cleanText(vm.platform || vm.family, 24).toLowerCase()
-  if (vmPlatformRaw === 'gemini') {
-    return parseGeminiPackage(doc, vm, accountMeta)
+  const platformResolved = resolvePackagePlatform(doc)
+  if (!platformResolved.ok) return platformResolved
+  if (platformResolved.platform === 'gemini') {
+    return parseGeminiPackage(doc, vm, accountMeta, { ignoreProxy })
   }
   const isV2 = doc.version === VM_PACKAGE_VERSION
   const hasExplicitId = has(vm, 'id') && vm.id !== null && vm.id !== undefined && String(vm.id) !== ''
@@ -1454,8 +1671,7 @@ export function parseVmPackage(doc, { forceStateless = false } = {}) {
     if (cleaned !== rawId || !isValidVmId(cleaned)) return fail('invalid_id', 'vm.id 无效')
     id = cleaned
   }
-  const probe = { platform: vm.platform, family: vm.family }
-  const codex = isCodexVm(probe)
+  const codex = platformResolved.platform === 'openai'
   const rawRuntime = has(doc, 'runtime_type') && doc.runtime_type !== '' ? doc.runtime_type : vm.runtime_type
   let runtimeType = null
   if (rawRuntime != null && String(rawRuntime).trim() !== '') {
@@ -1501,7 +1717,7 @@ export function parseVmPackage(doc, { forceStateless = false } = {}) {
   const effectiveCragVersion = !codex && cragDebian13Package ? cragVersion.value || 'v2' : cragVersion.value
   const policy = parsePolicy(vm.policy, codex)
   if (!policy.ok) return policy
-  const proxy = parseProxy(doc.proxy)
+  const proxy = ignoreProxy ? { ok: true, value: null } : parseProxy(doc.proxy)
   if (!proxy.ok) return proxy
   const environment = parseEnvironment(has(doc, 'environment') ? doc.environment : null, {
     platform: codex ? 'openai' : 'anthropic',
@@ -1775,11 +1991,11 @@ async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
       }
     }
   }
-  const file = writeWorkerCredentialFile(
-    home,
-    oauthToWrite,
-    includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false },
-  )
+  const accountSwapped = opts.accountSwapped === true
+  const file = writeWorkerCredentialFile(home, oauthToWrite, {
+    ...(includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false }),
+    inheritSubscriptionType: !accountSwapped,
+  })
   if (!file) return fail('credential_required', 'Claude 包需要 access_token、refresh_token 或 api_key')
   persistOauthToVm(vmPath, oauthToWrite, {
     acceptLiveGrant: true,
@@ -1788,12 +2004,15 @@ async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
   })
   try {
     const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-    if (saved && !isCodexVm(saved) && saved.machine_profile?.device_id) {
+    if (saved && !isCodexVm(saved) && (saved.machine_profile?.device_id || accountSwapped)) {
       syncSlotClaudeProfileJson(home, saved, {
         workDir: '/run/kin/work',
         containerHome: slotHome(saved),
-        wipeAccountState: false,
+        wipeAccountState: accountSwapped,
       })
+      if (accountSwapped && opts.claudeProfile) {
+        seedSlotClaudeProfileSafe(home, opts.claudeProfile, { preserveIdentity: true, includeOauthAccount: false })
+      }
     }
   } catch {}
   return { ok: true }
@@ -1929,30 +2148,53 @@ async function attachProxy(
     return fail(ensured.error || 'invalid_proxy', `${(spec.proxy.kind || 'socks5').toUpperCase()} 无法写入`)
   const hasFlags =
     typeof spec.proxy.domain_forward === 'boolean' || typeof spec.proxy.dns_disable_svcb_https === 'boolean'
+  let flagRestore = null
   if (
     hasFlags &&
     (ensured.created || !(ensured.proxy?.bound_vm_ids?.length > 0)) &&
     typeof proxyPool.update === 'function'
   ) {
     const flagPatch = {}
-    if (typeof spec.proxy.domain_forward === 'boolean') flagPatch.domain_forward = spec.proxy.domain_forward
+    const prevFlags = {}
+    if (typeof spec.proxy.domain_forward === 'boolean') {
+      flagPatch.domain_forward = spec.proxy.domain_forward
+      prevFlags.domain_forward = Boolean(ensured.proxy?.domain_forward)
+    }
     if (typeof spec.proxy.dns_disable_svcb_https === 'boolean') {
       flagPatch.dns_disable_svcb_https = spec.proxy.dns_disable_svcb_https
+      prevFlags.dns_disable_svcb_https = Boolean(ensured.proxy?.dns_disable_svcb_https)
     }
+    if (!ensured.created) flagRestore = { proxyId: ensured.proxy.id, prevFlags }
     proxyPool.update(ensured.proxy.id, flagPatch)
   }
-  const bound = proxyPool.bind(ensured.proxy.id, id)
-  if (!bound.ok) {
+  const revertEnsuredProxy = () => {
+    if (flagRestore && typeof proxyPool.update === 'function') {
+      try {
+        proxyPool.update(flagRestore.proxyId, flagRestore.prevFlags)
+      } catch {}
+    }
     if (ensured.created && typeof proxyPool.remove === 'function') {
       try {
         proxyPool.remove(ensured.proxy.id)
       } catch {}
     }
+  }
+  const bound = proxyPool.bind(ensured.proxy.id, id)
+  if (!bound.ok) {
+    revertEnsuredProxy()
     const message = bound.error === 'proxy_bind_limit' ? '代理绑定数量已满' : '绑定代理失败'
     return fail(bound.error || 'proxy_bind_failed', message)
   }
-  bindVmProxy(projectRoot, id, proxyPool.getProxyByIdWithAuth(ensured.proxy.id))
-  return { ok: true, created: ensured.created === true, proxyId: ensured.proxy.id }
+  try {
+    bindVmProxy(projectRoot, id, proxyPool.getProxyByIdWithAuth(ensured.proxy.id))
+  } catch (err) {
+    try {
+      proxyPool.unbindVm?.(id)
+    } catch {}
+    revertEnsuredProxy()
+    throw err
+  }
+  return { ok: true, created: ensured.created === true, proxyId: ensured.proxy.id, flagRestore }
 }
 
 function finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled = false } = {}) {
@@ -2053,19 +2295,60 @@ function resolveAccountHintsForMachineProfile(spec, vm) {
   }
 }
 
-function isAnthropicAccountSwap(prevClaude, spec) {
-  if (spec.codex || !spec.credential?.oauth || !isPlainObject(prevClaude)) return false
+function isAnthropicApiKeyCred(cred) {
+  if (!isPlainObject(cred)) return false
+  const mode = cleanText(cred.mode || cred.type, 32).toLowerCase()
+  return mode === 'apikey' || Boolean(cred.api_key && !cred.refresh_token)
+}
+
+function isAnthropicAccountSwap(prevVm, spec, prevDiskCred = null) {
+  if (spec.codex || !spec.credential?.oauth) return false
+  const prevClaude = isPlainObject(prevVm?.claude) ? prevVm.claude : {}
+  const disk = isPlainObject(prevDiskCred) ? prevDiskCred : {}
   const oauth = spec.credential.oauth
   const meta = isPlainObject(spec.account) ? spec.account : {}
   const nextUuid = cleanText(oauth.account_uuid || meta.account_uuid, 120).toLowerCase()
-  const prevUuid = cleanText(prevClaude.account_uuid, 120).toLowerCase()
+  const prevUuid = cleanText(
+    prevClaude.account_uuid || prevVm?.account_uuid || disk.account_uuid || disk.accountUuid,
+    120,
+  ).toLowerCase()
   if (nextUuid && prevUuid && nextUuid !== prevUuid) return true
+  const nextOrg = cleanText(oauth.org_uuid || meta.org_uuid, 120).toLowerCase()
+  const prevOrg = cleanText(prevClaude.org_uuid || prevVm?.org_uuid || disk.org_uuid || disk.orgUuid, 120).toLowerCase()
+  if (nextOrg && prevOrg && nextOrg !== prevOrg) return true
   const nextEmail = cleanText(oauth.email || meta.email, 200).toLowerCase()
-  const prevEmail = cleanText(prevClaude.email, 200).toLowerCase()
+  const prevEmail = cleanText(prevClaude.email || prevVm?.email || disk.email, 200).toLowerCase()
   if (nextEmail && prevEmail && nextEmail !== prevEmail) return true
-  const nextMode = cleanText(oauth.mode || oauth.type, 32).toLowerCase()
-  const prevMode = cleanText(prevClaude.mode, 32).toLowerCase()
-  if (nextMode && prevMode && (nextMode === 'apikey') !== (prevMode === 'apikey')) return true
+  if ((prevUuid && !nextUuid && nextEmail && !prevEmail) || (nextUuid && !prevUuid && prevEmail && !nextEmail)) {
+    return true
+  }
+  const prevMode = cleanText(prevClaude.mode || disk.mode || disk.type, 32).toLowerCase()
+  const prevIsApiKey = prevMode === 'apikey' || prevClaude.has_api_key === true || isAnthropicApiKeyCred(disk)
+  const prevHasCred = Boolean(
+    prevMode ||
+      prevClaude.has_api_key ||
+      prevClaude.has_access ||
+      prevClaude.has_refresh ||
+      prevUuid ||
+      prevOrg ||
+      prevEmail ||
+      disk.access_token ||
+      disk.refresh_token ||
+      disk.api_key,
+  )
+  const nextIsApiKey = isAnthropicApiKeyCred(oauth)
+  if (prevHasCred && nextIsApiKey !== prevIsApiKey) return true
+  if ((prevUuid || prevEmail || prevOrg) && !nextUuid && !nextEmail && !nextOrg) {
+    const nextAccess = String(oauth.access_token || '').trim()
+    const nextRefresh = String(oauth.refresh_token || '').trim()
+    const prevAccess = String(disk.access_token || '').trim()
+    const prevRefresh = String(disk.refresh_token || '').trim()
+    const sameToken = Boolean(
+      (nextAccess && prevAccess && nextAccess === prevAccess) ||
+        (nextRefresh && prevRefresh && nextRefresh === prevRefresh),
+    )
+    if (!sameToken) return true
+  }
   return false
 }
 
@@ -2073,6 +2356,12 @@ const STALE_ANTHROPIC_IDENTITY_KEYS = [
   'email',
   'account_uuid',
   'org_uuid',
+  'mode',
+  'has_access',
+  'has_refresh',
+  'has_api_key',
+  'expires_at',
+  'scope',
   'subscription_type',
   'rate_limit_tier',
   'account_tier',
@@ -2221,32 +2510,123 @@ export async function commitVmPackage({
           : null
 
     let rollbackFilesCreated = false
+    let updateMutated = false
+    let prevVmRaw = null
+    let prevProxyId = null
+    let fileSnapshots = []
+    let fpSwap = null
+    let computerSwap = null
+    let proxyMutated = false
+    let proxyFlagRestore = null
     let createdProxyId = null
-    const rollbackCreate = () => {
-      if (!create) return
-      try {
-        proxyPool?.unbindVm?.(id)
-      } catch {}
-      if (createdProxyId && typeof proxyPool?.remove === 'function') {
+    let committed = false
+    let rolledBack = false
+    const fpDir = path.join(slotDir, 'kvm', 'fingerprint')
+    const rollback = () => {
+      if (rolledBack) return
+      rolledBack = true
+      if (create) {
         try {
-          proxyPool.remove(createdProxyId)
+          proxyPool?.unbindVm?.(id)
+        } catch {}
+        if (proxyFlagRestore && typeof proxyPool?.update === 'function') {
+          try {
+            proxyPool.update(proxyFlagRestore.proxyId, proxyFlagRestore.prevFlags)
+          } catch {}
+        }
+        if (createdProxyId && typeof proxyPool?.remove === 'function') {
+          try {
+            proxyPool.remove(createdProxyId)
+          } catch {}
+        }
+        if (rollbackFilesCreated) {
+          try {
+            if (fs.existsSync(file)) fs.unlinkSync(file)
+          } catch {}
+          try {
+            invalidateVmSlotReadCache(projectRoot, id)
+          } catch {}
+          try {
+            removeVmFromDb(id)
+          } catch {}
+          try {
+            fs.rmSync(slotDir, { recursive: true, force: true })
+          } catch {}
+          try {
+            fs.rmSync(computerDir, { recursive: true, force: true })
+          } catch {}
+        }
+        return
+      }
+      if (!updateMutated) return
+      if (proxyFlagRestore && typeof proxyPool?.update === 'function') {
+        try {
+          proxyPool.update(proxyFlagRestore.proxyId, proxyFlagRestore.prevFlags)
         } catch {}
       }
-      if (rollbackFilesCreated) {
+      if (proxyMutated) {
+        const prevRow = prevProxyId
+          ? proxyPool?.snapshot?.()?.proxies?.find((row) => row?.id === prevProxyId) ||
+            proxyPool?.getProxyByIdWithAuth?.(prevProxyId)
+          : null
+        const stillBoundToPrev = Boolean(
+          prevProxyId && Array.isArray(prevRow?.bound_vm_ids) && prevRow.bound_vm_ids.includes(id),
+        )
+        if (!stillBoundToPrev) {
+          try {
+            proxyPool?.unbindVm?.(id)
+          } catch {}
+        }
+        if (createdProxyId && typeof proxyPool?.remove === 'function') {
+          try {
+            proxyPool.remove(createdProxyId)
+          } catch {}
+        }
+        if (prevProxyId && !stillBoundToPrev && typeof proxyPool?.bind === 'function') {
+          try {
+            proxyPool.bind(prevProxyId, id, { force: true })
+          } catch {}
+        }
+      }
+      if (fpSwap?.replaced) {
         try {
-          if (fs.existsSync(file)) fs.unlinkSync(file)
+          fs.rmSync(fpDir, { recursive: true, force: true })
         } catch {}
-        try {
-          invalidateVmSlotReadCache(projectRoot, id)
-        } catch {}
-        try {
-          removeVmFromDb(id)
-        } catch {}
-        try {
-          fs.rmSync(slotDir, { recursive: true, force: true })
-        } catch {}
+        if (fpSwap.existed && fpSwap.backupDir && fs.existsSync(fpSwap.backupDir)) {
+          try {
+            fs.renameSync(fpSwap.backupDir, fpDir)
+          } catch {}
+        }
+      }
+      if (computerSwap?.replaced) {
         try {
           fs.rmSync(computerDir, { recursive: true, force: true })
+        } catch {}
+        if (computerSwap.existed && computerSwap.backupDir && fs.existsSync(computerSwap.backupDir)) {
+          try {
+            fs.renameSync(computerSwap.backupDir, computerDir)
+          } catch {}
+        }
+      }
+      for (const snap of fileSnapshots) {
+        try {
+          restoreFileEntry(snap)
+        } catch {}
+      }
+      if (prevVmRaw !== null) {
+        try {
+          atomicWriteJson(file, prevVmRaw, { mode: 0o600 })
+        } catch {}
+      }
+      try {
+        invalidateVmSlotReadCache(projectRoot, id)
+      } catch {}
+    }
+    const cleanupBackups = () => {
+      for (const backupDir of [fpSwap?.backupDir, computerSwap?.backupDir]) {
+        if (!backupDir) continue
+        try {
+          fs.rmSync(backupDir, { recursive: true, force: true })
         } catch {}
       }
     }
@@ -2297,7 +2677,7 @@ export async function commitVmPackage({
           concurrencyOverride: false,
           maxRpm: 0,
           rpmOverride: false,
-          weight: 1,
+          weight: 10,
           inflight: 0,
         },
         ...(generated ? { fingerprint: applyGeneratedFingerprint({}, generated) } : {}),
@@ -2325,10 +2705,11 @@ export async function commitVmPackage({
           { ...machineProfileOptions, fallbackSeed: id },
         )
         if (!restoredMp) {
-          rollbackCreate()
+          rollback()
           return { ok: false, status: 400, error: { code: 'invalid_environment', message: 'machine_profile 无效' } }
         }
         vm.machine_profile = restoredMp
+        syncProfileReseedNonce(vm, restoredMp)
         vm.fingerprint = projectProfileToVmFingerprint(restoredMp, vm.fingerprint || {})
         fingerprintPreserved = true
       }
@@ -2340,7 +2721,14 @@ export async function commitVmPackage({
       }
       fs.mkdirSync(path.dirname(file), { recursive: true })
     } else {
-      vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+      prevVmRaw = fs.readFileSync(file, 'utf8')
+      vm = JSON.parse(prevVmRaw)
+      prevProxyId =
+        vm.proxy?.id ||
+        proxyPool
+          ?.snapshot?.()
+          ?.proxies?.find((row) => Array.isArray(row?.bound_vm_ids) && row.bound_vm_ids.includes(id))?.id ||
+        null
       if (vm.node_id) {
         return {
           ok: false,
@@ -2359,17 +2747,22 @@ export async function commitVmPackage({
     }
 
     if (proxyIdOverride && !proxyPool?.getProxyByIdWithAuth?.(proxyIdOverride)) {
-      rollbackCreate()
+      rollback()
       return { ok: false, status: 404, error: { code: 'proxy_not_found', message: '指定的代理不存在' } }
     }
     if (!proxyBindAllowed(spec, vm, owner.role, proxyPool, proxyIdOverride, { autoAllocateProxy })) {
-      rollbackCreate()
+      rollback()
       return { ok: false, status: 403, error: { code: 'proxy_forbidden', message: '无权绑定这个出口' } }
     }
 
-    if (!create && isAnthropicAccountSwap(vm.claude, spec)) {
-      vm.claude = { ...vm.claude }
+    const prevDiskCred = !create && !spec.codex ? readWorkerCredentialFile(path.join(slotDir, 'cli-home')) : null
+    const accountSwapped = !create && isAnthropicAccountSwap(vm, spec, prevDiskCred)
+    if (accountSwapped) {
+      vm.claude = isPlainObject(vm.claude) ? { ...vm.claude } : {}
       for (const key of STALE_ANTHROPIC_IDENTITY_KEYS) delete vm.claude[key]
+      delete vm.email
+      delete vm.account_uuid
+      delete vm.org_uuid
       delete vm.subscription_expires_at
     }
 
@@ -2392,6 +2785,7 @@ export async function commitVmPackage({
           return { ok: false, status: 400, error: { code: 'invalid_environment', message: 'machine_profile 无效' } }
         }
         vm.machine_profile = restoredMp
+        syncProfileReseedNonce(vm, restoredMp, { clearWhenEmpty: true })
         vm.machine_profile_opt_in = true
         vm.fingerprint = projectProfileToVmFingerprint(restoredMp, vm.fingerprint || {})
         fingerprintPreserved = true
@@ -2404,293 +2798,375 @@ export async function commitVmPackage({
       vm.seed_policy = standardSeedPolicy(vm.seed_policy || {}, { defaultEnabled: true })
     }
     if (create) applySchedule(vm, spec, false)
+    if (!create) {
+      const cliHome = path.join(slotDir, 'cli-home')
+      fileSnapshots = [
+        snapshotFileEntry(path.join(slotDir, 'machine-id')),
+        snapshotFileEntry(path.join(slotDir, 'codex-credentials.json')),
+        snapshotFileEntry(path.join(cliHome, '.claude.json')),
+        snapshotFileEntry(path.join(cliHome, '.claude', '.claude.json')),
+        snapshotFileEntry(path.join(cliHome, '.claude', 'credentials.json')),
+        snapshotFileEntry(path.join(cliHome, '.claude', '.credentials.json')),
+      ].filter(Boolean)
+      updateMutated = true
+    }
     rollbackFilesCreated = true
-    atomicWriteJson(file, vm, { mode: 0o600 })
+    try {
+      atomicWriteJson(file, vm, { mode: 0o600 })
 
-    const isHostCodexTarget = isHostCodexSlot(vm)
-    if (isHostCodexTarget && (create || envSpec?.computer_profile)) {
-      try {
-        let codexIdentity
-        if (envSpec?.computer_profile) {
-          codexIdentity = materializeUnifiedComputerIdentity({
-            outDir: computerDir,
-            envId: id,
-            provider: 'codex',
-            computerProfile: envSpec.computer_profile,
-            systemFiles: envSpec.system_files || null,
-            identityJson: envSpec.identity_json || null,
-            proxyGeo: spec.proxy?.geo || null,
-          })
-          fingerprintPreserved = true
-        } else {
-          codexIdentity = createUnifiedComputerIdentity({
-            projectRoot,
-            envId: id,
-            outDir: computerDir,
-            provider: 'codex',
-            platform: 'linux',
-            explicitGeo:
-              vm.timezone || vm.locale
-                ? {
-                    ...(vm.timezone ? { timezone: vm.timezone } : {}),
-                    ...(vm.locale ? { locale: vm.locale } : {}),
-                  }
-                : null,
-            fingerprintRev: 1,
-          })
-        }
-        const installationId = codexIdentity?.profile?.device?.installation_id || null
-        if (installationId) {
-          vm.device_id = installationId
-          vm.codex = {
-            ...(vm.codex && typeof vm.codex === 'object' ? vm.codex : {}),
-            installation_id: installationId,
-          }
-        }
-        if (!vm.timezone && codexIdentity?.profile?.device?.timezone) {
-          vm.timezone = codexIdentity.profile.device.timezone
-        }
-        if (codexIdentity?.profile?.device?.locale) {
-          vm.locale = codexIdentity.profile.device.locale
-        }
-        atomicWriteJson(file, vm, { mode: 0o600 })
-      } catch (err) {
-        rollbackCreate()
-        return {
-          ok: false,
-          status: 400,
-          error: {
-            code: err?.code || 'computer_create_failed',
-            message: String(err?.message || err),
-          },
-        }
-      }
-    } else if (!isHostCodexTarget) {
-      if (envSpec?.computer_files) {
+      const isHostCodexTarget = isHostCodexSlot(vm)
+      if (isHostCodexTarget && (create || envSpec?.computer_profile)) {
         try {
-          const restoredCount = restoreSlotComputerFiles(
-            path.join(slotDir, 'kvm', 'fingerprint'),
-            envSpec.computer_files,
-          )
-          if (restoredCount > 0) fingerprintPreserved = true
+          if (!create && envSpec?.computer_profile) {
+            const compSt = assertNoSymlinkAt(computerDir)
+            if (compSt && !compSt.isDirectory()) {
+              const err = new Error('computer directory is not a directory')
+              err.code = 'invalid_computer_file'
+              throw err
+            }
+            if (compSt) {
+              const backupDir = path.join(
+                path.dirname(computerDir),
+                `.${id}.bak.${process.pid}.${crypto.randomBytes(4).toString('hex')}`,
+              )
+              fs.renameSync(computerDir, backupDir)
+              computerSwap = { existed: true, backupDir, replaced: true }
+            } else {
+              computerSwap = { existed: false, backupDir: null, replaced: true }
+            }
+          }
+          let codexIdentity
+          if (envSpec?.computer_profile) {
+            codexIdentity = materializeUnifiedComputerIdentity({
+              outDir: computerDir,
+              envId: id,
+              provider: 'codex',
+              computerProfile: envSpec.computer_profile,
+              systemFiles: envSpec.system_files || null,
+              identityJson: envSpec.identity_json || null,
+              proxyGeo: spec.proxy?.geo || null,
+            })
+            fingerprintPreserved = true
+          } else {
+            codexIdentity = createUnifiedComputerIdentity({
+              projectRoot,
+              envId: id,
+              outDir: computerDir,
+              provider: 'codex',
+              platform: 'linux',
+              explicitGeo:
+                vm.timezone || vm.locale
+                  ? {
+                      ...(vm.timezone ? { timezone: vm.timezone } : {}),
+                      ...(vm.locale ? { locale: vm.locale } : {}),
+                    }
+                  : null,
+              fingerprintRev: 1,
+            })
+          }
+          const installationId = codexIdentity?.profile?.device?.installation_id || null
+          if (installationId) {
+            vm.device_id = installationId
+            vm.codex = {
+              ...(vm.codex && typeof vm.codex === 'object' ? vm.codex : {}),
+              installation_id: installationId,
+            }
+          }
+          if (!vm.timezone && codexIdentity?.profile?.device?.timezone) {
+            vm.timezone = codexIdentity.profile.device.timezone
+          }
+          if (codexIdentity?.profile?.device?.locale) {
+            vm.locale = codexIdentity.profile.device.locale
+          }
+          atomicWriteJson(file, vm, { mode: 0o600 })
         } catch (err) {
-          rollbackCreate()
+          rollback()
           return {
             ok: false,
             status: 400,
             error: {
-              code: err?.code || 'invalid_environment',
+              code: err?.code || 'computer_create_failed',
               message: String(err?.message || err),
             },
           }
         }
-      }
-      const guestMachineId =
-        envSpec?.guest_machine_id || vm.fingerprint?.guest_machine_id || vm.machine_profile?.guest_machine_id
-      if (create || envSpec?.guest_machine_id) {
-        try {
-          writeGuestMachineIdFile(projectRoot, id, guestMachineId)
-        } catch {}
-      }
-      if (create) {
-        try {
-          seedFreshCliHome(projectRoot, vm)
-        } catch {}
-      }
-      if (!spec.codex && envSpec?.claude_profile) {
-        seedSlotClaudeProfileSafe(path.join(slotDir, 'cli-home'), envSpec.claude_profile)
-      }
-    }
-
-    const attached = await attachProxy(projectRoot, id, spec, proxyPool, vm.owner_user_id || null, {
-      proxyIdOverride,
-      autoAllocateProxy,
-      role: owner.role,
-      allowPlatformProxyFallback,
-    })
-    if (!attached.ok) {
-      rollbackCreate()
-      const errCode = attached.error?.code
-      const errStatus = errCode === 'proxy_not_found' ? 404 : errCode === 'no_available_proxy' ? 409 : 400
-      return { ok: false, status: errStatus, error: attached.error }
-    }
-    if (attached.created) createdProxyId = attached.proxyId
-
-    let saved = getVm(projectRoot, id) || vm
-    let syncedTimezone = null
-    let syncedTimezoneSource = null
-    if (isHostCodexSlot(saved) && saved.proxy) {
-      const existingProfile = readComputerProfile(computerDir)
-      if (existingProfile) {
-        const { proxyGeo, ip: boundIp } = resolveProxyGeoAndIp(proxyPool, saved.proxy?.id, saved.proxy)
-        const preservedGeo =
-          fingerprintPreserved && existingProfile.egress?.geo?.timezone ? existingProfile.egress.geo : null
-        try {
-          const synced = syncUnifiedIdentityNetwork({
-            computerDir,
-            existingProfile,
-            requestIp: boundIp,
-            proxyGeo: proxyGeo || spec.proxy?.geo || null,
-            ...(preservedGeo && !proxyGeo ? { explicitGeo: preservedGeo } : {}),
+      } else if (!isHostCodexTarget) {
+        if (envSpec?.computer_files) {
+          try {
+            if (create) {
+              const restoredCount = restoreSlotComputerFiles(fpDir, envSpec.computer_files)
+              if (restoredCount > 0) fingerprintPreserved = true
+            } else {
+              const swapped = replaceSlotComputerFiles(fpDir, envSpec.computer_files)
+              fpSwap = swapped
+              if (swapped.count > 0) fingerprintPreserved = true
+            }
+          } catch (err) {
+            rollback()
+            return {
+              ok: false,
+              status: 400,
+              error: {
+                code: err?.code || 'invalid_environment',
+                message: String(err?.message || err),
+              },
+            }
+          }
+        }
+        const guestMachineId =
+          envSpec?.guest_machine_id || vm.fingerprint?.guest_machine_id || vm.machine_profile?.guest_machine_id
+        if (create || envSpec?.guest_machine_id) {
+          try {
+            const midPath = writeGuestMachineIdFile(projectRoot, id, guestMachineId)
+            if (process.platform !== 'win32' && midPath) {
+              const midSt = assertNoSymlinkAt(midPath)
+              if (midSt?.isFile()) fs.chmodSync(midPath, 0o644)
+            }
+          } catch {}
+        }
+        if (create) {
+          try {
+            seedFreshCliHome(projectRoot, vm)
+          } catch {}
+        }
+        if (!spec.codex && envSpec?.claude_profile) {
+          const incomingOauth = spec.credential?.oauth || null
+          const profileAcctUuid = cleanText(envSpec.claude_profile?.oauthAccount?.accountUuid, 120).toLowerCase()
+          const incomingAcctUuid = cleanText(
+            incomingOauth?.account_uuid || spec.account?.account_uuid,
+            120,
+          ).toLowerCase()
+          const allowProfileOauthAccount =
+            !accountSwapped &&
+            !isAnthropicApiKeyCred(incomingOauth) &&
+            (!incomingOauth ||
+              (Boolean(incomingAcctUuid) && (!profileAcctUuid || profileAcctUuid === incomingAcctUuid)))
+          seedSlotClaudeProfileSafe(path.join(slotDir, 'cli-home'), envSpec.claude_profile, {
+            replace: accountSwapped,
+            includeOauthAccount: allowProfileOauthAccount,
           })
-          if (!spec.vm.timezone && synced?.profile?.egress?.geo?.timezone) {
-            syncedTimezone = synced.profile.egress.geo.timezone
-            syncedTimezoneSource = proxyGeo ? 'proxy_geo' : saved.timezone_source
-            saved.timezone = syncedTimezone
-            saved.timezone_source = syncedTimezoneSource
-            saved.updated_at = new Date().toISOString()
-            atomicWriteJson(file, saved, { mode: 0o600 })
-          }
-        } catch (err) {
-          rollbackCreate()
-          return {
-            ok: false,
-            status: 500,
-            error: {
-              code: err?.code || 'identity_network_sync_failed',
-              message: String(err?.message || err),
-            },
+        }
+      }
+
+      proxyMutated = true
+      const attached = await attachProxy(projectRoot, id, spec, proxyPool, vm.owner_user_id || null, {
+        proxyIdOverride,
+        autoAllocateProxy,
+        role: owner.role,
+        allowPlatformProxyFallback,
+      })
+      if (!attached.ok) {
+        rollback()
+        const errCode = attached.error?.code
+        const errStatus = errCode === 'proxy_not_found' ? 404 : errCode === 'no_available_proxy' ? 409 : 400
+        return { ok: false, status: errStatus, error: attached.error }
+      }
+      if (attached.created) createdProxyId = attached.proxyId
+      if (attached.flagRestore) proxyFlagRestore = attached.flagRestore
+
+      let saved = getVm(projectRoot, id) || vm
+      let syncedTimezone = null
+      let syncedTimezoneSource = null
+      if (isHostCodexSlot(saved) && saved.proxy) {
+        const existingProfile = readComputerProfile(computerDir)
+        if (existingProfile) {
+          const { proxyGeo, ip: boundIp } = resolveProxyGeoAndIp(proxyPool, saved.proxy?.id, saved.proxy)
+          const preservedGeo =
+            fingerprintPreserved && existingProfile.egress?.geo?.timezone ? existingProfile.egress.geo : null
+          try {
+            if (!create && !computerSwap) {
+              const compSt = assertNoSymlinkAt(computerDir)
+              if (compSt?.isDirectory()) {
+                const backupDir = path.join(
+                  path.dirname(computerDir),
+                  `.${id}.bak.${process.pid}.${crypto.randomBytes(4).toString('hex')}`,
+                )
+                try {
+                  copyDirNoSymlinks(computerDir, backupDir)
+                } catch (copyErr) {
+                  try {
+                    fs.rmSync(backupDir, { recursive: true, force: true })
+                  } catch {}
+                  throw copyErr
+                }
+                computerSwap = { existed: true, backupDir, replaced: true }
+              }
+            }
+            const synced = syncUnifiedIdentityNetwork({
+              computerDir,
+              existingProfile,
+              requestIp: boundIp,
+              proxyGeo: proxyGeo || spec.proxy?.geo || null,
+              ...(preservedGeo && !proxyGeo ? { explicitGeo: preservedGeo } : {}),
+            })
+            if (!spec.vm.timezone && synced?.profile?.egress?.geo?.timezone) {
+              syncedTimezone = synced.profile.egress.geo.timezone
+              syncedTimezoneSource = proxyGeo ? 'proxy_geo' : saved.timezone_source
+              saved.timezone = syncedTimezone
+              saved.timezone_source = syncedTimezoneSource
+              saved.updated_at = new Date().toISOString()
+              atomicWriteJson(file, saved, { mode: 0o600 })
+            }
+          } catch (err) {
+            rollback()
+            return {
+              ok: false,
+              status: 500,
+              error: {
+                code: err?.code || 'identity_network_sync_failed',
+                message: String(err?.message || err),
+              },
+            }
           }
         }
       }
-    }
-    const written = await writeCredential(projectRoot, id, saved, spec, {
-      routingConfig,
-      codexKernelOps,
-      machineProfileOptions,
-    })
-    if (!written.ok) {
-      rollbackCreate()
-      return { ok: false, status: written.status || 400, error: written.error }
-    }
-    saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
-    if (written.account) mirrorCodex(saved, written.account)
-    if (integrationTokenId && create) saved.integration_token_id = String(integrationTokenId)
-    if (syncedTimezone && !spec.vm.timezone) {
-      saved.timezone = syncedTimezone
-      saved.timezone_source = syncedTimezoneSource
-    }
-    const prevPendingAutoStop = !create && saved?.auto_stop?.state === 'pending' ? { ...saved.auto_stop } : null
-    if (spec.credential && saved.auto_stop) {
-      delete saved.auto_stop
-    }
-    // Flag already follows the bound exit from attachProxy.
-    saved.updated_at = new Date().toISOString()
-    atomicWriteJson(file, saved, { mode: 0o600 })
-    if (prevPendingAutoStop && saved.auto_stop?.state !== 'pending') {
+      const written = await writeCredential(projectRoot, id, saved, spec, {
+        routingConfig,
+        codexKernelOps,
+        machineProfileOptions,
+        accountSwapped,
+        claudeProfile: envSpec?.claude_profile || null,
+      })
+      if (!written.ok) {
+        rollback()
+        return { ok: false, status: written.status || 400, error: written.error }
+      }
+      saved = finishControl(projectRoot, id, spec, status, { telemetryDefaultEnabled })
+      if (written.account) mirrorCodex(saved, written.account)
+      if (integrationTokenId && create) saved.integration_token_id = String(integrationTokenId)
+      if (syncedTimezone && !spec.vm.timezone) {
+        saved.timezone = syncedTimezone
+        saved.timezone_source = syncedTimezoneSource
+      }
+      const prevPendingAutoStop = !create && saved?.auto_stop?.state === 'pending' ? { ...saved.auto_stop } : null
+      if (spec.credential && saved.auto_stop) {
+        delete saved.auto_stop
+      }
+      // Flag already follows the bound exit from attachProxy.
+      saved.updated_at = new Date().toISOString()
+      atomicWriteJson(file, saved, { mode: 0o600 })
+      committed = true
+      if (prevPendingAutoStop && saved.auto_stop?.state !== 'pending') {
+        try {
+          const provider = spec.codex ? 'openai' : 'anthropic'
+          const email = spec.codex
+            ? saved.codex?.email || written.account?.email || null
+            : saved.claude?.email || spec.credential?.oauth?.email || null
+          lifecycleTracker?.recordEvent?.({
+            slotId: id,
+            provider,
+            slotCode: saved.slot_code || null,
+            email,
+            ownerUserId: saved.owner_user_id || null,
+            eventType: 'auto_close_cancelled',
+            reason: 'vm_package_import',
+            detail: prevPendingAutoStop.reason || null,
+            actor: actor || 'operator',
+            meta: {
+              death_reason: prevPendingAutoStop.reason || null,
+              detected_at: prevPendingAutoStop.detected_at || null,
+              previous_due_at: prevPendingAutoStop.due_at || null,
+            },
+            idempotencyKey: `auto_close_cancelled:${id}:${prevPendingAutoStop.detected_at || saved.updated_at}:vm_package_import`,
+          })
+        } catch {}
+      }
       try {
         const provider = spec.codex ? 'openai' : 'anthropic'
         const email = spec.codex
           ? saved.codex?.email || written.account?.email || null
           : saved.claude?.email || spec.credential?.oauth?.email || null
-        lifecycleTracker?.recordEvent?.({
-          slotId: id,
+        const ensuredSlot = slotRegistry?.ensureSlot?.({
+          rawId: id,
           provider,
-          slotCode: saved.slot_code || null,
           email,
-          ownerUserId: saved.owner_user_id || null,
-          eventType: 'auto_close_cancelled',
-          reason: 'vm_package_import',
-          detail: prevPendingAutoStop.reason || null,
-          actor: actor || 'operator',
-          meta: {
-            death_reason: prevPendingAutoStop.reason || null,
-            detected_at: prevPendingAutoStop.detected_at || null,
-            previous_due_at: prevPendingAutoStop.due_at || null,
-          },
-          idempotencyKey: `auto_close_cancelled:${id}:${prevPendingAutoStop.detected_at || saved.updated_at}:vm_package_import`,
+          displayName: create && !hasExplicitPackageName ? null : saved.name || null,
         })
-      } catch {}
-    }
-    try {
-      const provider = spec.codex ? 'openai' : 'anthropic'
-      const email = spec.codex
-        ? saved.codex?.email || written.account?.email || null
-        : saved.claude?.email || spec.credential?.oauth?.email || null
-      const ensuredSlot = slotRegistry?.ensureSlot?.({
-        rawId: id,
-        provider,
-        email,
-        displayName: create && !hasExplicitPackageName ? null : saved.name || null,
-      })
-      if (ensuredSlot?.slot_code) {
-        const nextName = resolveMigratedVmName(
-          create && !hasExplicitPackageName ? '' : saved.name,
-          id,
-          ensuredSlot.slot_code,
-        )
-        if (
-          saved.slot_code !== ensuredSlot.slot_code ||
-          saved.slot_seq !== ensuredSlot.slot_seq ||
-          saved.name !== nextName
-        ) {
-          saved.slot_code = ensuredSlot.slot_code
-          saved.slot_seq = ensuredSlot.slot_seq
-          saved.name = nextName
-          saved.updated_at = new Date().toISOString()
-          atomicWriteJson(file, saved, { mode: 0o600 })
-          slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, displayName: nextName })
+        if (ensuredSlot?.slot_code) {
+          const nextName = resolveMigratedVmName(
+            create && !hasExplicitPackageName ? '' : saved.name,
+            id,
+            ensuredSlot.slot_code,
+          )
+          if (
+            saved.slot_code !== ensuredSlot.slot_code ||
+            saved.slot_seq !== ensuredSlot.slot_seq ||
+            saved.name !== nextName
+          ) {
+            saved.slot_code = ensuredSlot.slot_code
+            saved.slot_seq = ensuredSlot.slot_seq
+            saved.name = nextName
+            saved.updated_at = new Date().toISOString()
+            atomicWriteJson(file, saved, { mode: 0o600 })
+            slotRegistry?.syncSlotMetadata?.({ rawId: id, provider, displayName: nextName })
+          }
         }
-      }
-      if (lifecycleTracker && spec.credential) {
-        if (spec.codex && written.account) {
-          const credKey =
-            deriveCredentialKey({
+        if (lifecycleTracker && spec.credential) {
+          if (spec.codex && written.account) {
+            const credKey =
+              deriveCredentialKey({
+                provider: 'openai',
+                chatgptAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
+                email,
+                secretMaterial: written.account.refresh_token || written.account.access_token || null,
+                authMethod: 'oauth',
+              }) || `openai:slot:${id}`
+            lifecycleTracker.onCredentialLoaded({
+              slotId: id,
               provider: 'openai',
-              chatgptAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
-              email,
-              secretMaterial: written.account.refresh_token || written.account.access_token || null,
+              credentialKey: credKey,
               authMethod: 'oauth',
-            }) || `openai:slot:${id}`
-          lifecycleTracker.onCredentialLoaded({
-            slotId: id,
-            provider: 'openai',
-            credentialKey: credKey,
-            authMethod: 'oauth',
-            externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
-            email,
-            ownerUserId: saved.owner_user_id || null,
-            loadSource: loadSource || 'vm_package',
-            actor: actor || 'operator',
-            state: 'normal',
-            isHealthy: saved.schedulable !== false,
-            slotCode: ensuredSlot?.slot_code || null,
-          })
-        } else if (!spec.codex && spec.credential.oauth) {
-          const oauth = spec.credential.oauth
-          const authMethod = oauth.mode || saved.claude?.mode || 'oauth'
-          const credKey =
-            deriveCredentialKey({
-              provider: 'anthropic',
-              accountUuid: saved.claude?.account_uuid || oauth.account_uuid || null,
+              externalAccountId: written.account.chatgpt_account_id || saved.codex?.chatgpt_account_id || null,
               email,
-              secretMaterial: oauth.api_key || oauth.refresh_token || oauth.access_token || null,
+              ownerUserId: saved.owner_user_id || null,
+              loadSource: loadSource || 'vm_package',
+              actor: actor || 'operator',
+              state: 'normal',
+              isHealthy: saved.schedulable !== false,
+              slotCode: ensuredSlot?.slot_code || null,
+            })
+          } else if (!spec.codex && spec.credential.oauth) {
+            const oauth = spec.credential.oauth
+            const authMethod = oauth.mode || saved.claude?.mode || 'oauth'
+            const credKey =
+              deriveCredentialKey({
+                provider: 'anthropic',
+                accountUuid: saved.claude?.account_uuid || oauth.account_uuid || null,
+                email,
+                secretMaterial: oauth.api_key || oauth.refresh_token || oauth.access_token || null,
+                authMethod,
+              }) || `anthropic:slot:${id}`
+            lifecycleTracker.onCredentialLoaded({
+              slotId: id,
+              provider: 'anthropic',
+              credentialKey: credKey,
               authMethod,
-            }) || `anthropic:slot:${id}`
-          lifecycleTracker.onCredentialLoaded({
-            slotId: id,
-            provider: 'anthropic',
-            credentialKey: credKey,
-            authMethod,
-            externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
-            email,
-            ownerUserId: saved.owner_user_id || null,
-            loadSource: loadSource || 'vm_package',
-            actor: actor || 'operator',
-            state: 'ok',
-            isHealthy: saved.schedulable !== false,
-            slotCode: ensuredSlot?.slot_code || null,
-          })
+              externalAccountId: saved.claude?.account_uuid || oauth.account_uuid || null,
+              email,
+              ownerUserId: saved.owner_user_id || null,
+              loadSource: loadSource || 'vm_package',
+              actor: actor || 'operator',
+              state: 'ok',
+              isHealthy: saved.schedulable !== false,
+              slotCode: ensuredSlot?.slot_code || null,
+            })
+          }
         }
+      } catch {}
+      return {
+        ok: true,
+        status: create ? 201 : 200,
+        vm: saved,
+        renamed_from: renamedFrom,
+        fingerprint_preserved: fingerprintPreserved,
+        proxy_created: attached.created === true,
       }
-    } catch {}
-    return {
-      ok: true,
-      status: create ? 201 : 200,
-      vm: saved,
-      renamed_from: renamedFrom,
-      fingerprint_preserved: fingerprintPreserved,
-      proxy_created: attached.created === true,
+    } catch (err) {
+      if (!committed) rollback()
+      throw err
+    } finally {
+      if (!committed) rollback()
+      cleanupBackups()
     }
   } finally {
     releaseReservation?.()

@@ -2,6 +2,7 @@ import { inferClaudeTier } from './claude-tier.mjs'
 import { isFableModel } from './upstream-error-policy.mjs'
 import { getModelEntry, getPolicyCatalogIds, resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { getGptPolicyCatalogIds, listImageToolModels, resolveGptFastAlias } from '../protocol/gpt-model-policy.mjs'
+import { canonicalizePoolModelId, sameClaudeFamilyVersion } from '../protocol/pool-model-policy.mjs'
 import { isCodexCatalogModel } from '../protocol/models.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 
@@ -32,13 +33,8 @@ function modelKeys(model) {
 function keysIntersect(left, right) {
   for (const a of left) {
     for (const b of right) {
-      if (a === b) return true
-      // The corrected 5-1 id must not widen a Fable 5 allowlist (or vice versa).
-      const fable51 = /^claude-fable-5(?:-1|\.1)(?:-|$)/
-      if (fable51.test(a) !== fable51.test(b)) continue
-      // claude-opus-5 is a prefix of claude-opus-5-5. They are different models.
-      const opus55 = /^claude-opus-5(?:-5|\.5)(?:-|$)/
-      if (opus55.test(a) !== opus55.test(b)) continue
+      if (a === b || canonicalizePoolModelId(a) === canonicalizePoolModelId(b)) return true
+      if (sameClaudeFamilyVersion(a, b) === false) continue
       if (a.startsWith(`${b}-`) || b.startsWith(`${a}-`)) return true
     }
   }

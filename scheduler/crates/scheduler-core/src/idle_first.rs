@@ -59,12 +59,14 @@ pub fn compute(
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     own: &ScopedSessionKey,
     parent: Option<&ScopedSessionKey>,
+    own_machine_id: Option<&str>,
     now_ms: u64,
     window_ms: u64,
 ) -> Occupancy {
     if admitted.is_empty() || window_ms == 0 {
         return Occupancy::none();
     }
+    let own_mid = own_machine_id.filter(|s| !s.is_empty());
 
     let mut occupied = SmallVec::<[NodeKey; 8]>::new();
 
@@ -107,7 +109,14 @@ pub fn compute(
             let own_in_flight: u32 = st
                 .active_sessions
                 .iter()
-                .filter(|(k, _)| same_conversation_id(k.session_id.as_str(), own, parent))
+                .filter(|(k, _)| {
+                    same_conversation_id(k.session_id.as_str(), own, parent)
+                        || own_mid.is_some_and(|m| {
+                            st.active_session_machines
+                                .get(*k)
+                                .is_some_and(|sm| sm.as_str() == m)
+                        })
+                })
                 .map(|(_, n)| *n)
                 .sum();
             if st.in_flight > own_in_flight {
@@ -118,6 +127,7 @@ pub fn compute(
 
         let has_foreign_recent = st.recent_sessions.iter().any(|slot| {
             !same_conversation_id(slot.session_id.as_str(), own, parent)
+                && own_mid.is_none_or(|m| slot.machine_id.as_deref() != Some(m))
                 && now_ms <= slot.expires_at_ms
                 && now_ms.saturating_sub(slot.last_seen_ms) <= window_ms
         });

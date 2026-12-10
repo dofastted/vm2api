@@ -14,13 +14,17 @@ function cloneSettingValue(value) {
   return structuredClone(value)
 }
 
+function normalizeStoredSettingValue(value) {
+  return value === undefined ? null : value
+}
+
 function isPrimaryDb(db) {
   if (!isDbOpen() || db !== getDb()) return false
   const dbId = db?.[DB_INSTANCE_ID] || null
   if (dbId && lastPrimaryDbId && dbId !== lastPrimaryDbId) {
     getCacheRuntime()
-      .entity.invalidateSettings()
-      .catch(() => {})
+      ?.entity?.invalidateSettings()
+      ?.catch(() => {})
   }
   if (dbId) lastPrimaryDbId = dbId
   return true
@@ -64,16 +68,16 @@ export class SettingsRepo {
     return resolveRepoPgPool(this.db, this._pgPool)
   }
 
-  _invalidateSettingsEntity() {
+  _invalidateSettingKey(key) {
     if (!isPrimaryDb(this.db)) return
-    getCacheRuntime()
-      .entity.invalidateSettings()
-      .catch(() => {})
+    const entity = getCacheRuntime()?.entity
+    if (!entity) return
+    const p = key != null && key !== '' ? entity.invalidateSetting(String(key)) : entity.invalidateSettings()
+    p?.catch(() => {})
   }
 
   _notifyPgMutated() {
     if (!isPrimaryDb(this.db)) return
-    this._invalidateSettingsEntity()
     notifyPrimaryTablesMutated(this.db, ['settings'])
   }
 
@@ -90,40 +94,48 @@ export class SettingsRepo {
 
   get(key, fallback = null) {
     if (key != null && key !== '' && isPrimaryDb(this.db)) {
-      const entry = getCacheRuntime().entity.getSettingSync(String(key), () => this._readParsedEntry(key))
-      if (!isSettingEntryFound(entry)) return fallback
-      return cloneSettingValue(entry.value)
+      const entity = getCacheRuntime()?.entity
+      if (entity) {
+        const entry = entity.getSettingSync(String(key), () => this._readParsedEntry(key))
+        if (!isSettingEntryFound(entry)) return fallback
+        return cloneSettingValue(entry.value)
+      }
     }
     const entry = this._readParsedEntry(key)
-    return entry.found ? entry.value : fallback
+    return entry.found ? cloneSettingValue(entry.value) : fallback
   }
 
   async getAsync(key, fallback = null) {
     if (key != null && key !== '' && isPrimaryDb(this.db)) {
-      const entry = await getCacheRuntime().entity.getSetting(String(key), () => this._readParsedEntryAsync(key))
-      if (!isSettingEntryFound(entry)) return fallback
-      return cloneSettingValue(entry.value)
+      const entity = getCacheRuntime()?.entity
+      if (entity) {
+        const entry = await entity.getSetting(String(key), () => this._readParsedEntryAsync(key))
+        if (!isSettingEntryFound(entry)) return fallback
+        return cloneSettingValue(entry.value)
+      }
     }
     const entry = await this._readParsedEntryAsync(key)
-    return entry.found ? entry.value : fallback
+    return entry.found ? cloneSettingValue(entry.value) : fallback
   }
 
   set(key, value) {
-    this._set.run(key, JSON.stringify(value), new Date().toISOString())
-    this._invalidateSettingsEntity()
-    return value
+    const normalized = normalizeStoredSettingValue(value)
+    this._set.run(key, JSON.stringify(normalized), new Date().toISOString())
+    this._invalidateSettingKey(key)
+    return cloneSettingValue(normalized)
   }
 
   async setAsync(key, value) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.set(key, value)
+    const normalized = normalizeStoredSettingValue(value)
     await pgPool.query(
       `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-      [key, JSON.stringify(value), new Date().toISOString()],
+      [key, JSON.stringify(normalized), new Date().toISOString()],
     )
     this._notifyPgMutated()
-    return value
+    return cloneSettingValue(normalized)
   }
 
   /**
@@ -132,23 +144,25 @@ export class SettingsRepo {
    * cold-start instances converge on the same key.
    */
   setIfAbsent(key, value) {
-    const res = this._setIfAbsent.run(key, JSON.stringify(value), new Date().toISOString())
+    const normalized = normalizeStoredSettingValue(value)
+    const res = this._setIfAbsent.run(key, JSON.stringify(normalized), new Date().toISOString())
     const entry = this._readParsedEntry(key)
-    if (res?.changes > 0) this._invalidateSettingsEntity()
-    return entry.found ? entry.value : value
+    if (res?.changes > 0) this._invalidateSettingKey(key)
+    return entry.found ? cloneSettingValue(entry.value) : cloneSettingValue(normalized)
   }
 
   async setIfAbsentAsync(key, value) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.setIfAbsent(key, value)
+    const normalized = normalizeStoredSettingValue(value)
     const res = await pgPool.query(
       `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
        ON CONFLICT (key) DO NOTHING`,
-      [key, JSON.stringify(value), new Date().toISOString()],
+      [key, JSON.stringify(normalized), new Date().toISOString()],
     )
     const entry = await this._readParsedEntryAsync(key)
     if ((res?.rowCount || 0) > 0) this._notifyPgMutated()
-    return entry.found ? entry.value : value
+    return entry.found ? cloneSettingValue(entry.value) : cloneSettingValue(normalized)
   }
 
   has(key) {
@@ -164,7 +178,7 @@ export class SettingsRepo {
 
   remove(key) {
     this._del.run(key)
-    this._invalidateSettingsEntity()
+    this._invalidateSettingKey(key)
   }
 
   async removeAsync(key) {

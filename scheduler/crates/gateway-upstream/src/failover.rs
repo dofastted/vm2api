@@ -14,10 +14,11 @@ use crate::debug_log::{
     build_request_debug_row, resolve_request_log,
 };
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
+use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
-    extract_session_id_from_anthropic_body, extract_upstream_error_type,
+    extract_session_id_from_anthropic_body, extract_upstream_error_type, group_id_for_log,
     resolve_anthropic_logged_reasoning_effort, session_id_for_log,
 };
 use crate::pricing::{
@@ -66,6 +67,16 @@ pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A 429 whose only rejected window is Fable's `7d_oi` (`classify_upstream_http_response` reason
+/// `fable_rate_limited`) must cool just the Fable family, never the whole node (#3626).
+fn is_fable_rate_limited(reason: &str) -> bool {
+    reason == "fable_rate_limited"
+}
+
+fn fable_cooldown_scope(reason: &str) -> Option<CompactString> {
+    is_fable_rate_limited(reason).then(|| CompactString::const_new("group:fable"))
+}
 const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TAIL_TEXT_BYTES: usize = 8 * 1024;
 const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
@@ -285,6 +296,9 @@ impl FailoverConfig {
         {
             out.total_retry_deadline_ms = n;
         }
+        if let Some(n) = fo.get("first_byte_timeout_ms").and_then(json_positive_u64) {
+            out.first_byte_timeout_ms = n.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
         if let Some(n) = fo.get("stream_idle_timeout_ms").and_then(json_positive_u64) {
             out.stream_idle_timeout_ms =
                 n.clamp(STREAM_IDLE_TIMEOUT_MIN_MS, STREAM_IDLE_TIMEOUT_MAX_MS);
@@ -313,7 +327,7 @@ impl FailoverConfig {
 
     /// Resolve `(first_byte_timeout_ms, stream_idle_timeout_ms)` for `GeminiCrag`,
     /// preferring `routing.gemini.pool.{first_byte_timeout_ms, idle_timeout_ms}`
-    /// (`100..=600_000`, matching `src/lib/gemini/routing-config.mjs`).
+    /// (`100..=3_600_000`, matching `src/lib/gemini/routing-config.mjs`).
     pub fn resolve_gemini_timeouts_ms(&self, routing: &serde_json::Value) -> (u64, u64) {
         let pool = routing
             .get("gemini")
@@ -322,22 +336,24 @@ impl FailoverConfig {
         let fb = pool
             .and_then(|p| p.get("first_byte_timeout_ms"))
             .and_then(json_positive_u64)
-            .map(|ms| ms.clamp(100, 600_000))
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.first_byte_timeout_ms);
         let idle = pool
             .and_then(|p| p.get("idle_timeout_ms"))
             .and_then(json_positive_u64)
-            .map(|ms| ms.clamp(100, 600_000))
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.stream_idle_timeout_ms);
         (fb, idle)
     }
 
-    /// Resolve `routing.gemini.failover.max_account_switches`, falling back to `self.max_account_switches`.
+    /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
+    /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
     pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
         routing
             .get("gemini")
             .and_then(|g| g.get("failover"))
             .and_then(|f| f.get("max_account_switches"))
+            .filter(|v| !v.is_null())
             .and_then(json_nonneg_u64)
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
             .unwrap_or(self.max_account_switches)
@@ -470,6 +486,7 @@ pub struct FailoverRunner {
     crag_client: Arc<CragUdsClient>,
     codex_client: Arc<CodexUdsClient>,
     gemini_client: Arc<CragGeminiClient>,
+    google_ai_plan_client: Option<Arc<GoogleAiPlanClient>>,
     api_direct_client: Arc<ApiDirectClient>,
     spec_registry: Arc<SpecRegistry>,
     price_catalog: Arc<PriceCatalog>,
@@ -479,6 +496,7 @@ pub struct FailoverRunner {
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     config: FailoverConfig,
 }
 
@@ -540,6 +558,7 @@ impl FailoverRunner {
             crag_client,
             codex_client,
             gemini_client,
+            google_ai_plan_client: None,
             api_direct_client,
             spec_registry: Arc::clone(global_spec_registry()),
             price_catalog: Arc::new(PriceCatalog::new()),
@@ -553,6 +572,7 @@ impl FailoverRunner {
                 gateway_proto::ConversationCacheTtlPin::default(),
             )),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             config,
         }
     }
@@ -567,12 +587,24 @@ impl FailoverRunner {
         self
     }
 
+    pub fn with_google_ai_plan_client(
+        mut self,
+        google_ai_plan_client: Arc<GoogleAiPlanClient>,
+    ) -> Self {
+        self.google_ai_plan_client = Some(google_ai_plan_client);
+        self
+    }
+
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
         &self.codex_client
     }
 
     pub fn gemini_client(&self) -> &Arc<CragGeminiClient> {
         &self.gemini_client
+    }
+
+    pub fn google_ai_plan_client(&self) -> Option<&Arc<GoogleAiPlanClient>> {
+        self.google_ai_plan_client.as_ref()
     }
 
     pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
@@ -589,6 +621,10 @@ impl FailoverRunner {
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
         &self.conversation_cache_ttl_pin
+    }
+
+    pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
+        &self.gemini_tool_continuations
     }
 
     /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
@@ -779,6 +815,10 @@ impl FailoverRunner {
             client_ip: ctx.client_ip.clone(),
             headers: flat_headers.clone(),
             messages_tail_text,
+            is_auto_mode_classifier: gateway_proto::inbound::is_verified_auto_mode_classifier(
+                &req.body_json,
+                ctx.official_verdict.as_ref().is_some_and(|v| v.official),
+            ),
         };
 
         let (jev_downgrade_pool_id, jev_state) =
@@ -846,6 +886,7 @@ impl FailoverRunner {
                 request_id: ctx.request_id.clone(),
                 api_key_id: Some(ctx.api_key.id.clone()),
                 owner_id: ctx.api_key.owner_id.clone(),
+                group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::const_new("anthropic.messages"),
                 model: req.model.clone(),
                 session_id: if req.session_id.is_empty() {
@@ -966,6 +1007,7 @@ impl FailoverRunner {
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
                 return self.finish_with_last_or_error(
@@ -1026,6 +1068,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     self.emit_usage_log(UsageLogParams {
@@ -1078,6 +1121,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     return Err(GatewayError::Proto(err));
@@ -1094,6 +1138,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     self.emit_attempt_log(RequestAttemptRow {
                         request_id: ctx.request_id.to_string(),
@@ -1233,6 +1278,7 @@ impl FailoverRunner {
                     Some(body_text.as_ref()),
                     now_ms,
                 );
+                let is_fable_scoped = is_fable_rate_limited(class.reason.as_str());
                 let failure = FailureReport {
                     http_status: upstream.status.as_u16(),
                     error_class: class.error_class,
@@ -1240,8 +1286,13 @@ impl FailoverRunner {
                     error_message: Some(error_message_truncated.clone()),
                     retry_after_sec: class.retry_after_sec,
                     quota_headers,
-                    cooldown_scope: None,
+                    cooldown_scope: fable_cooldown_scope(class.reason.as_str()),
                     exit_id: exit_id.clone(),
+                    wording_only_ban: class.wording_only_ban,
+                    upstream_reason: class.upstream_reason.clone(),
+                    action_url: class.action_url.clone(),
+                    html_or_edge_403: class.html_or_edge_403,
+                    quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                 };
 
                 let upstream_err_type = extract_upstream_error_type(body_text.as_ref());
@@ -1256,7 +1307,9 @@ impl FailoverRunner {
                     completed_at: Some(format_utc_rfc3339_ms(now_ms)),
                     upstream_status: Some(upstream.status.as_u16() as i32),
                     error_scope: Some(
-                        if class.retryable {
+                        if is_fable_scoped {
+                            "model"
+                        } else if class.retryable {
                             "account"
                         } else {
                             "request"
@@ -1616,6 +1669,7 @@ impl FailoverRunner {
                             quota_headers,
                             cooldown_scope: None,
                             exit_id: exit_id.clone(),
+                            ..Default::default()
                         };
                         match self
                             .advance_pre_commit_failure(
@@ -1744,6 +1798,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1945,6 +2000,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -2573,6 +2629,12 @@ impl FailoverRunner {
                     stream_idle_timeout_ms: idle_ms,
                     native_handoff_v1: effective_native_handoff,
                     provider_result_v2: self.config.provider_result_v2,
+                    cache_ttl: None,
+                    preserve_cache_breakpoints: None,
+                    virtual_cwd: vm.virtual_cwd.clone(),
+                    first_user_prefix: None,
+                    slot_switched: Some(sticky_switched),
+                    is_tool_continuation: None,
                     now_sec: Some((self.engine.now_ms() / 1000) as i64),
                 };
 
@@ -3206,7 +3268,8 @@ impl FailoverRunner {
                 .device_id
                 .map(str::to_owned)
                 .or_else(|| extract_device_id_from_body(p.inbound_body_json)),
-            group_id: Some(1),
+            vm_owner_user_id: self.engine.resolve_vm_owner_user_id(p.vm_id),
+            group_id: group_id_for_log(p.api_key),
             upstream_status: p.upstream_status,
             intercept: p.intercept.map(str::to_owned),
             jev_state: p.jev_state.map(str::to_owned),
@@ -3564,6 +3627,7 @@ async fn run_committed_stream_pump(
             quota_headers: meta.quota_headers,
             cooldown_scope: None,
             exit_id: guard.exit_id().map(str::to_owned),
+            ..Default::default()
         };
         let rel_outcome = if err.error_class() == ErrorClass::Timeout {
             ReleaseOutcome::Timeout
@@ -3696,7 +3760,8 @@ async fn run_committed_stream_pump(
             scheduler_session_id: meta.session_id,
             reasoning_effort: meta.reasoning_effort,
             inbound_device_id: meta.device_id,
-            group_id: Some(1),
+            vm_owner_user_id: engine.resolve_vm_owner_user_id(meta.vm_id.as_deref()),
+            group_id: group_id_for_log(&meta.api_key),
             upstream_status: Some(meta.status.as_u16() as i32),
             jev_state: meta.jev_state,
             upstream_type: None,
@@ -4490,6 +4555,24 @@ mod keep_session_home_tests {
     }
 
     #[test]
+    fn only_fable_rate_limited_reason_scopes_the_cooldown_to_group_fable() {
+        assert_eq!(
+            fable_cooldown_scope("fable_rate_limited").as_deref(),
+            Some("group:fable")
+        );
+        for other in [
+            "account_quota_exhausted",
+            "rate_limited_429",
+            "overloaded_529",
+            "fable_timeout",
+            "",
+        ] {
+            assert_eq!(fable_cooldown_scope(other), None, "{other}");
+            assert!(!is_fable_rate_limited(other), "{other}");
+        }
+    }
+
+    #[test]
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
@@ -4600,6 +4683,7 @@ mod keep_session_home_tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (i + 1) as i32,
             })
             .collect::<Vec<_>>();

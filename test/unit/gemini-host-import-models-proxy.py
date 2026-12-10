@@ -822,10 +822,42 @@ def test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
     assert pick({"call_models": []}) == "gemini-3.8-flash-medium"
 
 
+def test_f_read_computer_system_files_counts_json_encoded_bytes():
+    with tempfile.TemporaryDirectory(prefix="gem-sysfiles-budget-") as tmp:
+        env_dir = Path(tmp) / "env-1"
+        etc_dir = env_dir / "computer" / "system" / "etc"
+        dmi_dir = env_dir / "computer" / "system" / "dmi" / "id"
+        hw_dir = env_dir / "computer" / "system" / "hardware"
+        for d in (etc_dir, dmi_dir, hw_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        (etc_dir / "hostname").write_text("WIN-BUDGET\n", encoding="utf-8")
+        # Each control char `\x01` is 1 raw UTF-8 byte but 6 bytes (`\u0001`) in json.dumps().
+        # 20 files * 16 KiB raw (<= _MAX_SYSFILE_BYTES) = 320 KiB raw (< 384 KiB),
+        # yet ~1.92 MiB JSON-encoded (> 512 KiB MAX_RESPONSE_BYTES).
+        heavy_ctrl = "\x01" * (16 * 1024)
+        for i in range(20):
+            (dmi_dir / f"field_{i:03d}_{'k' * 40}").write_text(heavy_ctrl, encoding="utf-8")
+        # 6 bytes raw per repeat (`"` `\` `\n` + 3-byte `\u4e2d`) * 2000 = 12000 raw bytes,
+        # expanding to 12 bytes per repeat (`\"` `\\` `\n` `\u4e2d`) = 24000 JSON bytes.
+        heavy_esc = '"\\\n\u4e2d' * 2000
+        for i in range(10):
+            (hw_dir / f"hw_{i:03d}_{'n' * 40}").write_text(heavy_esc, encoding="utf-8")
+
+        host_stub = object.__new__(host_mod.Host)
+        result = host_stub._read_computer_system_files(env_dir)
+        assert isinstance(result, dict)
+        assert result.get("hostname") == "WIN-BUDGET"
+        assert 1 <= len(result.get("dmi", {})) < 20
+        assert 1 <= len(result.get("hardware", {})) < 10
+        encoded = json.dumps(result).encode("utf-8")
+        assert len(encoded) <= 384 * 1024, f"encoded size {len(encoded)} exceeded 384 KiB budget"
+
+
 if __name__ == "__main__":
     test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal()
     test_b_oauth_clients_extraction_multi_fallback_and_read_account_forwarding()
     test_c_direct_oauth_pull_models_and_accurate_error_status_codes()
     test_d_bind_proxy_shard_egress_options_and_domain_proxy_safety()
     test_e_default_session_model_prefers_supported_gemini_and_skips_blocked_3p()
+    test_f_read_computer_system_files_counts_json_encoded_bytes()
     print("OK")

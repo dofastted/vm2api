@@ -17,7 +17,8 @@ use gateway_store::{
 };
 use gateway_upstream::{
     AgentSessionClient, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
-    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, PriceCatalog,
+    CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient,
+    GoogleAiPlanStore, PriceCatalog,
 };
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::router::CacheInvalidationSink;
@@ -41,6 +42,7 @@ pub struct GatewayStatsResponse {
     pub active_session_gates: usize,
     pub dirty_deltas: usize,
     pub uptime_ms: u64,
+    pub control_plane_bootstrapped: bool,
     pub db_driver: DbBackend,
     pub pg_pool_size: usize,
     pub pg_pool_available: usize,
@@ -97,6 +99,7 @@ impl GatewayStatsCollector {
             active_session_gates: sched.active_session_gates,
             dirty_deltas: sched.dirty_deltas,
             uptime_ms: sched.uptime_ms,
+            control_plane_bootstrapped: self.engine.is_control_plane_bootstrapped(),
             db_driver: store_stats.db_driver,
             pg_pool_size: store_stats.pg_pool_size,
             pg_pool_available: store_stats.pg_pool_available,
@@ -525,7 +528,7 @@ pub async fn refresh_cluster_direct_links_from_db(
 /// `SchedulerEngine` using `TelemetrySource::ControlPlane` so Rust dataplane-owned
 /// quota/busy/auth_dead telemetry is never clobbered.
 ///
-/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.health().bootstrapped`),
+/// Once `SchedulerEngine` is bootstrapped by hosted Node (`engine.is_control_plane_bootstrapped()`),
 /// hosted Node's `SchedulerRuntime` (`claudeNodeGate`, `proxyBlockedReason`, `account-quota.json`)
 /// owns live `schedulable=true` and `plan_tier` evaluation: disk sync only enforces explicit
 /// hard-down states (`!vm.schedulable`, stopped/error/dead/disabled/creating, or explicit
@@ -539,7 +542,7 @@ pub fn sync_runtime_vm_telemetry(
     if vms.is_empty() {
         return 0;
     }
-    let bootstrapped = engine.health().bootstrapped;
+    let bootstrapped = engine.is_control_plane_bootstrapped();
     let updates: Vec<NodeTelemetryUpdate> = vms
         .into_iter()
         .filter_map(|vm| {
@@ -594,6 +597,33 @@ pub fn sync_runtime_vm_telemetry(
         .updated
 }
 
+/// Hydrate or refresh [`SchedulerEngine`] topology directly from PG18 (`scheduler_pools`,
+/// `scheduler_pool_members`, `proxies`) + [`FleetSnapshotStore`] before hosted Node pushes
+/// `/internal/v1/bootstrap`. Returns `false` immediately once `is_control_plane_bootstrapped()`.
+pub async fn refresh_topology_from_db(
+    store: &SchedulerPersistenceStore,
+    fleet: &dyn FleetSnapshotStore,
+    engine: &SchedulerEngine,
+) -> bool {
+    if engine.is_control_plane_bootstrapped() {
+        return false;
+    }
+    match store.load_topology_snapshot(fleet).await {
+        Ok(Some(snapshot)) => {
+            let applied = engine.hydrate_topology_from_db(snapshot);
+            if applied {
+                debug!("hydrated scheduler topology snapshot directly from PG18");
+            }
+            applied
+        }
+        Ok(None) => false,
+        Err(e) => {
+            debug!(error = %e, "refresh_topology_from_db failed");
+            false
+        }
+    }
+}
+
 fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| {
         p.starts_with("settings")
@@ -602,6 +632,13 @@ fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
             || p.starts_with("entity:cluster_node_direct_links")
             || p.starts_with("scheduler_pools")
             || p.starts_with("entity:scheduler_pools")
+            || p.starts_with("sched:")
+            || p.starts_with("entity:api_endpoints")
+            || p.starts_with("api_endpoints")
+            || p.starts_with("entity:proxies")
+            || p.starts_with("proxies")
+            || p.starts_with("entity:accounts")
+            || p.starts_with("entity:vms")
             || p.contains("price")
             || p.contains("direct_link")
     })
@@ -636,9 +673,12 @@ impl WiredGatewayRuntime {
         let price_catalog = Arc::new(PriceCatalog::new());
         let direct_dialer = Arc::new(ClusterDirectDialer::new());
 
-        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 1.4 sticky/penalties/telemetry).
+        // Best-effort startup hydration (1.2 direct links, 1.3 pricing layers, 2D PG18 topology, 1.4 sticky/penalties/telemetry).
         let _ = refresh_price_catalog_from_db(&store.scheduler_store, &price_catalog).await;
         let _ = refresh_cluster_direct_links_from_db(&store.scheduler_store, &direct_dialer).await;
+        let _ =
+            refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
+                .await;
         {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -665,6 +705,11 @@ impl WiredGatewayRuntime {
                 .load_daily_session_creations(daily_since_ms)
                 .await
                 .unwrap_or_default();
+            let health_states = store
+                .scheduler_store
+                .load_credential_health_states(now_ms)
+                .await
+                .unwrap_or_default();
             if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
                 let (s_cnt, p_cnt) =
                     engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -680,6 +725,13 @@ impl WiredGatewayRuntime {
                 info!(
                     daily_creations_loaded = d_cnt,
                     "hydrated daily session ledger from DB at startup"
+                );
+            }
+            if !health_states.is_empty() {
+                let h_cnt = engine.hydrate_credential_health_states(&health_states);
+                info!(
+                    health_states_loaded = h_cnt,
+                    "hydrated credential health states from DB at startup"
                 );
             }
         }
@@ -722,26 +774,48 @@ impl WiredGatewayRuntime {
             )
             .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
+        let google_ai_plan_store = match GoogleAiPlanStore::new(
+            cfg.data_dir.clone(),
+            Some(Arc::clone(&store.scheduler_store)),
+        ) {
+            Ok(s) => {
+                s.set_fleet_store(store.runtime_view.clone());
+                if let Err(e) = s.hydrate_from_storage().await {
+                    warn!(error = %e, "initial GoogleAiPlanStore hydration degraded");
+                }
+                s.sync_standalone_envs_to_scheduler(&engine);
+                Some(s)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to initialize GoogleAiPlanStore");
+                None
+            }
+        };
+        let google_ai_plan_client = google_ai_plan_store
+            .as_ref()
+            .map(|s| GoogleAiPlanClient::new(Arc::clone(s), store.runtime_view.clone()));
         let agent_sessions = Arc::new(
             AgentSessionClient::new(Arc::clone(&crag_client))
                 .with_direct_dialer(Arc::clone(&direct_dialer)),
         );
-        let failover = Arc::new(
-            FailoverRunner::new(
-                Arc::clone(&engine),
-                store.auth.clone(),
-                store.runtime_view.clone(),
-                store.logs.clone(),
-                Arc::clone(&pre_dispatch),
-                Arc::clone(&crag_client),
-                api_direct_client,
-            )
-            .with_codex_client(codex_client)
-            .with_gemini_client(gemini_client)
-            .with_spec_registry(Arc::clone(&spec_registry))
-            .with_price_catalog(Arc::clone(&price_catalog))
-            .with_observability(store.observability.clone()),
-        );
+        let mut failover_builder = FailoverRunner::new(
+            Arc::clone(&engine),
+            store.auth.clone(),
+            store.runtime_view.clone(),
+            store.logs.clone(),
+            Arc::clone(&pre_dispatch),
+            Arc::clone(&crag_client),
+            api_direct_client,
+        )
+        .with_codex_client(codex_client)
+        .with_gemini_client(gemini_client)
+        .with_spec_registry(Arc::clone(&spec_registry))
+        .with_price_catalog(Arc::clone(&price_catalog))
+        .with_observability(store.observability.clone());
+        if let Some(ref gap_cli) = google_ai_plan_client {
+            failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
+        }
+        let failover = Arc::new(failover_builder);
         let spec_reload = SpecReloadCoordinator::new(
             Arc::clone(&spec_registry),
             Some(store.runtime_view.clone()),
@@ -847,6 +921,7 @@ impl WiredGatewayRuntime {
             let dialer = Arc::clone(&direct_dialer);
             let fleet = Arc::clone(&store.runtime_view);
             let eng = Arc::clone(&engine);
+            let gap_store_sync = google_ai_plan_store.clone();
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval_at(
@@ -867,6 +942,13 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            if !eng.is_control_plane_bootstrapped() {
+                                let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
+                            }
+                            if let Some(ref gs) = gap_store_sync {
+                                let _ = gs.refresh_slot_prefs_from_storage().await;
+                                gs.sync_standalone_envs_to_scheduler(&eng);
+                            }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }
                         _ = ticker.tick() => {
@@ -875,6 +957,13 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            if !eng.is_control_plane_bootstrapped() {
+                                let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
+                            }
+                            if let Some(ref gs) = gap_store_sync {
+                                let _ = gs.refresh_slot_prefs_from_storage().await;
+                                gs.sync_standalone_envs_to_scheduler(&eng);
+                            }
                             let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
                         }
                     }
@@ -1320,5 +1409,290 @@ mod tests {
         let _ = shutdown_tx.send(true);
         sup.await.expect("supervisor task should exit cleanly");
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    struct StubFleet {
+        vms: Vec<Arc<gateway_store::VmRuntimeRecord>>,
+        endpoints: Vec<Arc<gateway_store::ApiEndpointRecord>>,
+    }
+
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot::default())
+        }
+
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
+        }
+
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+
+        fn get_api_endpoint(&self, id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            self.endpoints.iter().find(|e| e.id.as_str() == id).cloned()
+        }
+
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            self.endpoints.clone()
+        }
+
+        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::Config("unused in stub".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn db_topology_hydration_wires_telemetry_acquire_stats_and_control_plane_takeover() {
+        use compact_str::CompactString;
+        use gateway_store::{StoreDatabase, build_pg_pool};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+            MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodeType,
+            PoolConfig, PoolId, PoolMemberConfig, Provider, ProviderScope, ReleaseOutcome,
+            ReleaseRequest, SystemPromptMode, WeightTierMode,
+        };
+
+        assert!(should_wake_metadata_sync(&["sched:rev".to_string()]));
+        assert!(should_wake_metadata_sync(&[
+            "entity:api_endpoints:ep1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(
+            &["entity:proxies:p1".to_string()]
+        ));
+        assert!(should_wake_metadata_sync(&[
+            "entity:accounts:a1".to_string()
+        ]));
+        assert!(should_wake_metadata_sync(&["entity:vms:vm1".to_string()]));
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let vm_node_key = NodeKey::from("claude_vm:vm-wire-1");
+        let fleet = StubFleet {
+            vms: vec![Arc::new(gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-wire-1"),
+                node_key: vm_node_key.clone(),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("crag"),
+                proxy_ready: true,
+                schedulable: true,
+                plan_tier: Some(CompactString::const_new("max")),
+                ..Default::default()
+            })],
+            endpoints: Vec::new(),
+        };
+
+        let mut pg_schema_cleanup: Option<(String, String)> = None;
+        let sched_store = if let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
+            .ok()
+            .or_else(|| std::env::var("TEST_PG_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let schema = format!(
+                "t_wire_topo_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let admin = build_pg_pool(&base_pg, 2).expect("admin pg pool");
+            let c = admin.get().await.expect("connect admin pg");
+            c.batch_execute(&format!(
+                "CREATE SCHEMA \"{schema}\";
+                 SET search_path TO \"{schema}\";
+                 CREATE TABLE scheduler_pools (
+                   id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1, exclusive_members INTEGER NOT NULL DEFAULT 0,
+                   provider_scope TEXT NOT NULL DEFAULT 'mixed', plan_tags_json TEXT NOT NULL DEFAULT '[]',
+                   pool_role TEXT NOT NULL DEFAULT 'standard', sort_order INTEGER NOT NULL DEFAULT 0,
+                   fallback_pool_id TEXT, allow_cross_prompt_fallback INTEGER NOT NULL DEFAULT 0,
+                   intra_tier_strategy TEXT NOT NULL DEFAULT 'balanced',
+                   session_queue_max INTEGER NOT NULL DEFAULT 16, session_queue_timeout_ms INTEGER NOT NULL DEFAULT 60000,
+                   queue_wait_ms INTEGER NOT NULL DEFAULT 15000, queue_max INTEGER NOT NULL DEFAULT 50,
+                   machine_sticky_enabled INTEGER NOT NULL DEFAULT 1, machine_ttl_seconds INTEGER NOT NULL DEFAULT 604800,
+                   session_sticky_enabled INTEGER NOT NULL DEFAULT 1, session_ttl_seconds INTEGER NOT NULL DEFAULT 86400,
+                   session_busy_wait_ms INTEGER NOT NULL DEFAULT 0, session_overflow_policy TEXT NOT NULL DEFAULT 'spill_immediately',
+                   system_prompt_mode TEXT NOT NULL DEFAULT 'inherit_global', system_prompt_preset TEXT NOT NULL DEFAULT 'official_full',
+                   system_prompt_text TEXT NOT NULL DEFAULT '', client_system_policy TEXT NOT NULL DEFAULT 'prepend_pool',
+                   jev_profile TEXT NOT NULL DEFAULT 'inherit_global', required_runtime_capabilities_json TEXT NOT NULL DEFAULT '[]'
+                 );
+                 CREATE TABLE scheduler_pool_members (
+                   pool_id TEXT NOT NULL, node_type TEXT NOT NULL, node_id TEXT NOT NULL,
+                   enabled INTEGER NOT NULL DEFAULT 1, member_role TEXT NOT NULL DEFAULT 'active',
+                   weight_tier_override INTEGER, sub_weight_override INTEGER, member_order INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE proxies (id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, status TEXT, deleted_at TEXT);
+                 INSERT INTO scheduler_pools (id, slug, name, provider_scope, system_prompt_mode)
+                 VALUES ('pool_pg_direct', 'pool-pg-direct', 'PG Direct Pool', 'anthropic', 'inherit_global');
+                 INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, enabled, member_role, member_order)
+                 VALUES ('pool_pg_direct', 'claude_vm', 'vm-wire-1', 1, 'active', 0);"
+            ))
+            .await
+            .expect("seed wiring topology schema");
+            drop(c);
+            drop(admin);
+            let sep = if base_pg.contains('?') { '&' } else { '?' };
+            let url = format!("{base_pg}{sep}options=-csearch_path%3D{schema}");
+            pg_schema_cleanup = Some((base_pg, schema));
+            let pool = build_pg_pool(&url, 2).expect("isolated pg pool");
+            SchedulerPersistenceStore::new(StoreDatabase::Postgres(pool))
+        } else {
+            let dead_pool = build_pg_pool(
+                "postgresql://vm2api:pw@127.0.0.1:1/vm2api?sslmode=disable",
+                2,
+            )
+            .expect("lazy dead pool");
+            SchedulerPersistenceStore::new(StoreDatabase::Postgres(dead_pool))
+        };
+
+        let hydrated_from_db = refresh_topology_from_db(&sched_store, &fleet, &engine).await;
+        if pg_schema_cleanup.is_some() {
+            assert!(hydrated_from_db, "live PG topology must hydrate directly");
+        } else {
+            assert!(!hydrated_from_db);
+            assert!(engine.hydrate_topology_from_db(ConfigSnapshot {
+                config_version: 0,
+                pools: vec![PoolConfig {
+                    id: PoolId::from("pool_pg_direct"),
+                    slug: CompactString::const_new("pool-pg-direct"),
+                    name: CompactString::const_new("PG Direct Pool"),
+                    provider_scope: ProviderScope::Anthropic,
+                    main_pool: Some(MainPoolKind::Anthropic),
+                    system_prompt_mode: SystemPromptMode::InheritGlobal,
+                    members: vec![PoolMemberConfig {
+                        node_key: vm_node_key.clone(),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-wire-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 0,
+                    }],
+                    ..Default::default()
+                }],
+                nodes: vec![BackendNodeConfig {
+                    node_key: vm_node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-wire-1"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("__platform__")),
+                    plan_tier: Some(CompactString::const_new("max")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: Vec::new(),
+                    capacity: NodeCapacityConfig::default(),
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: Vec::new(),
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                ..Default::default()
+            }));
+        }
+
+        // sync_runtime_vm_telemetry sees is_control_plane_bootstrapped() == false and marks VM schedulable!
+        assert!(!engine.is_control_plane_bootstrapped());
+        assert_eq!(sync_runtime_vm_telemetry(&fleet, &engine), 1);
+
+        let stats_before = GatewayStatsCollector {
+            engine: Arc::clone(&engine),
+            handover: Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            store: None,
+            dataplane_mode: DataplaneMode::All,
+            worker_threads: 1,
+            background_tasks: Arc::new(Vec::new()),
+        };
+        assert!(!stats_before.snapshot().control_plane_bootstrapped);
+
+        let acq = engine
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req-wire-1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep"),
+                min_config_version: 0,
+                origin_pool_id: PoolId::from("pool_pg_direct"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("ak_test"),
+                    allowed_pool_ids: vec![PoolId::from("pool_pg_direct")],
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess-w1"),
+                legacy_session_id: None,
+                session_id_source: None,
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: Vec::new(),
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: Vec::new(),
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: Vec::new(),
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .expect("acquire must succeed after DB hydration + telemetry sync");
+        assert_eq!(acq.selected_node.node_key, vm_node_key);
+        let _ = engine.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+            ..Default::default()
+        });
+
+        // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-node"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot::default(),
+            ..Default::default()
+        });
+        assert!(engine.is_control_plane_bootstrapped());
+        assert!(stats_before.snapshot().control_plane_bootstrapped);
+        assert!(
+            !refresh_topology_from_db(&sched_store, &fleet, &engine).await,
+            "refresh_topology_from_db must no-op after control-plane bootstrap"
+        );
+
+        drop(sched_store);
+        if let Some((base_pg, schema)) = pg_schema_cleanup {
+            if let Ok(admin) = build_pg_pool(&base_pg, 2) {
+                if let Ok(c) = admin.get().await {
+                    let _ = c
+                        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                        .await;
+                }
+            }
+        }
     }
 }

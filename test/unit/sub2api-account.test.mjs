@@ -220,4 +220,42 @@ test('parses latest claudeAiOauth, anthropicApiKey, and subscription metadata wi
     extra: { subscription_profile: deepProf },
   })
   assert.equal(bounded.access_token, 'sk-ant-oat01-DEEP')
+
+  // claudeAiOauth accompanied by top-level metadata-only account object preserves account metadata
+  const withTopAccount = sub2apiAccountToOauth(
+    {
+      account: { email: 'new-meta@example.com', subscription_type: 'max' },
+      claudeAiOauth: { accessToken: 'sk-ant-oat01-META', refreshToken: 'sk-ant-ort01-META' },
+    },
+    { claude: { email: 'stale-old@example.com' } },
+  )
+  assert.equal(withTopAccount.email, 'new-meta@example.com')
+  assert.equal(withTopAccount.subscription_type, 'max')
+
+  // Reject vm2api-vm-package targeting non-Anthropic via vm.family or conflicting vm.platform/vm.family
+  assert.equal(
+    isSub2apiAccountExport({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { family: 'gemini' },
+      credential: { auth_method: 'api_key', api_key: 'AIzaSyTest1234567890' },
+    }),
+    false,
+  )
+  assert.equal(
+    isSub2apiAccountExport({
+      type: 'vm2api-vm-package',
+      version: 2,
+      vm: { platform: 'anthropic', family: 'gemini' },
+      credential: { platform: 'anthropic', claudeAiOauth: { accessToken: 'sk-ant-oat01-X' } },
+    }),
+    false,
+  )
+  assert.equal(
+    sub2apiAccountToOauth({
+      account: { email: 'cred-meta@example.com' },
+      credentials: { access_token: 'sk-ant-oat01-CM' },
+    }).email,
+    'cred-meta@example.com',
+  )
 })

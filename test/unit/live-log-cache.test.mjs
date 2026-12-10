@@ -346,7 +346,13 @@ test('LiveLogCache fallback mode tracks full lifecycle, _live shape, recent brid
     input_tokens: 500,
     output_tokens: 120,
     total_cost: 0.012,
+    reasoning_effort: 'ultra',
+    actual_reasoning_effort: 'high',
   })
+  // The recent bridge is a column whitelist: both effort fields must survive it before the PG flush.
+  const firstFinish = (await live.listLiveAndRecent({ limit: 10 })).find((i) => i.request_id === 'req_1')
+  assert.equal(firstFinish.reasoning_effort, 'ultra')
+  assert.equal(firstFinish.actual_reasoning_effort, 'high')
   // Duplicate finishRequest is idempotent and does not make session count negative
   await live.finishRequest('req_1', { status: 200 })
 
@@ -1466,4 +1472,59 @@ test('Dual-Redis split routes stateful keys to stateClient and cache keys to cac
     await cacheClient.close()
     await stateClient.close()
   }
+})
+
+test('resolveRedisStateConfig disables loopback fallback when primary Redis is external and honors disabled flag', () => {
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+        REDIS_STATE_HOST: '127.0.0.1',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        REDIS_HOST: '10.20.30.40',
+        REDIS_STATE_HOST: 'localhost',
+        REDIS_STATE_PORT: '6380',
+      },
+    }),
+    null,
+  )
+
+  assert.equal(
+    resolveRedisStateConfig({
+      env: {
+        VM2API_REDIS_STATE_DISABLED: '1',
+        REDIS_STATE_URL: 'redis://127.0.0.1:6380/0',
+      },
+    }),
+    null,
+  )
+
+  const localDual = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@127.0.0.1:6379/0',
+      REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+      REDIS_STATE_PASSWORD: 'secret',
+    },
+  })
+  assert.equal(localDual?.host, '127.0.0.1')
+  assert.equal(localDual?.port, 6380)
+
+  const explicitOverride = resolveRedisStateConfig({
+    env: {
+      REDIS_URL: 'redis://:secret@redis.example.com:6379/0',
+      VM2API_REDIS_STATE_HOST: '127.0.0.1',
+      REDIS_STATE_PORT: '6380',
+    },
+  })
+  assert.equal(explicitOverride?.host, '127.0.0.1')
+  assert.equal(explicitOverride?.port, 6380)
 })

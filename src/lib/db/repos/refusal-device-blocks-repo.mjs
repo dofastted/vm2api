@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { getDb, getPgPool, withSavepoint } from '../database.mjs'
+import { getDb, withSavepoint } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 export const DEFAULT_DEVICE_BLOCK_PRUNE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 
@@ -45,8 +46,9 @@ function rowToRec(row) {
 }
 
 export class RefusalDeviceBlocksRepo {
-  constructor(db = getDb()) {
+  constructor(db = getDb(), { pgPool = null } = {}) {
     this.db = db
+    this._pgPool = pgPool || null
     this._get = db.prepare('SELECT * FROM refusal_device_blocks WHERE device_id = ?')
     this._getForUpdate = undefined
     this._alias = db.prepare('SELECT device_key FROM risk_device_aliases WHERE alias_key = ?')
@@ -160,12 +162,7 @@ export class RefusalDeviceBlocksRepo {
   }
 
   _resolvePgPool() {
-    if (this.db?.pgPool && typeof this.db.pgPool.query === 'function') return this.db.pgPool
-    if (this.db?.engine === 'postgres') {
-      const pool = getPgPool()
-      if (pool && typeof pool.query === 'function') return pool
-    }
-    return null
+    return resolveRepoPgPool(this.db, this._pgPool)
   }
 
   _lockRowForUpdate(deviceId) {

@@ -732,7 +732,7 @@ export class ApiKeyStore {
             owner_id: multiTier.owner_id,
             ...(Object.prototype.hasOwnProperty.call(input, 'vm_pool_id') ? { vm_pool_id: input.vm_pool_id } : {}),
           },
-          { isApi: category === 'api' },
+          { isApi: category === 'api', hasPoolBinding: Boolean(input.has_pool_binding) },
         ),
       ),
       api_endpoint_id: category === 'api' || category === 'all' ? (input.api_endpoint_id ?? null) : null,
@@ -817,7 +817,14 @@ export class ApiKeyStore {
     else if (Object.hasOwn(patch, 'api_endpoint_id')) rec.api_endpoint_id = patch.api_endpoint_id ?? null
     const scope = normalizeKeyScope(
       { ...patch, category: rec.category, permission_tier: rec.permission_tier, owner_id: rec.owner_id },
-      { partial: true, current: rec, isApi: rec.category === 'api' },
+      {
+        partial: true,
+        current: rec,
+        isApi: rec.category === 'api',
+        hasPoolBinding: Boolean(
+          patch.has_pool_binding ?? (rec.default_pool_id || rec.pool_binding_mode === 'strict_pool'),
+        ),
+      },
     )
     if (scope) Object.assign(rec, storedKeyScope(scope))
     if (Object.hasOwn(patch, 'allowed_models')) {
@@ -1926,12 +1933,24 @@ export class ApiKeyStore {
 
   /**
    * Drain up to `batchSize` dirty API key usage deltas and persist in a single batch.
-   * Re-adds entries back to the dirty set on failure so zero usage is lost.
+   * Holds Redis inflight leases until PG/SQLite persistence commits (`claimDirtyKeyUsage` ->
+   * DB write -> `ackDirtyKeyUsage`), and reclaims/re-adds on failure so zero usage is lost.
    */
   flushPendingUsage(batchSize = DEFAULT_USAGE_FLUSH_BATCH_SIZE) {
     const run = async () => {
       const cache = getCacheRuntime()
-      const entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      const useTwoPhase = typeof cache.billing.claimDirtyKeyUsage === 'function'
+      let entries
+      let redisClaims = []
+      let localEntries = []
+      if (useTwoPhase) {
+        const claimed = await cache.billing.claimDirtyKeyUsage(batchSize)
+        entries = claimed.entries
+        redisClaims = claimed.redisClaims
+        localEntries = claimed.localEntries
+      } else {
+        entries = await cache.billing.popDirtyKeyUsage(batchSize)
+      }
       if (!entries.length) return { flushed: 0, failed: 0 }
 
       const nowMs = Date.now()
@@ -1942,6 +1961,10 @@ export class ApiKeyStore {
           pgPool && typeof pgPool.query === 'function'
             ? await this._applyUsageBatchToPg(pgPool, entries, nowIsoStr)
             : this._applyUsageBatchToSqlite(entries, nowMs, nowIsoStr)
+
+        if (useTwoPhase && redisClaims.length > 0) {
+          await cache.billing.ackDirtyKeyUsage(redisClaims).catch(() => {})
+        }
 
         for (const entry of entries) {
           this._subtractLocalPendingUsage(entry)
@@ -1982,7 +2005,16 @@ export class ApiKeyStore {
             errMsg,
           )
         }
-        await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        if (useTwoPhase) {
+          if (redisClaims.length > 0) {
+            await cache.billing.reclaimDirtyKeyUsage(redisClaims).catch(() => {})
+          }
+          if (localEntries.length > 0) {
+            await cache.billing.readdDirtyKeyUsage(localEntries).catch(() => {})
+          }
+        } else {
+          await cache.billing.readdDirtyKeyUsage(entries).catch(() => {})
+        }
         return { flushed: 0, failed: entries.length, error: errMsg }
       }
     }

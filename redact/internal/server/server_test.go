@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,4 +177,43 @@ func TestConcurrentMaskRestoreAndEmptyCapability(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestLoadOrCreateKeyConcurrentSingleWinner(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "nested", "redact.key")
+	const workers = 24
+	results := make([][]byte, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = LoadOrCreateKey(keyPath)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d LoadOrCreateKey error: %v", i, errs[i])
+		}
+		if len(results[i]) != 32 {
+			t.Fatalf("worker %d key length %d, want 32", i, len(results[i]))
+		}
+		if !bytes.Equal(results[i], results[0]) {
+			t.Fatalf("worker %d got divergent deployment key", i)
+		}
+	}
+
+	badPath := filepath.Join(t.TempDir(), "short.key")
+	if err := os.WriteFile(badPath, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateKey(badPath); err == nil {
+		t.Fatal("expected short key file to fail")
+	}
 }

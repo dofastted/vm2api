@@ -4,6 +4,7 @@ import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { resolveCredentialScheduleLevel } from '../../src/lib/pool/credential-weight.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { mergeStickyConfig } from '../../src/lib/pool/sticky-router.mjs'
 import {
   VIRTUAL_POOL_IDS,
   buildGeminiModelGroupQuotas,
@@ -282,7 +283,8 @@ test('Rust takeover config & telemetry: Gemini model_group_quotas propagation/re
   assert.equal(codexPool.unbound_idle_first_window_seconds, 0)
   assert.equal(geminiPool.intra_tier_strategy, 'cache_first')
   assert.equal(geminiPool.queue_wait_ms, 90_000)
-  assert.equal(geminiPool.unbound_idle_first_window_seconds, 0)
+  // Since #3729 the virtual Gemini pool inherits the global idle-first window (300 here) instead of a hard-coded 0.
+  assert.equal(geminiPool.unbound_idle_first_window_seconds, 300)
 
   const claudeNode = snap.nodes.find((n) => n.node_key === 'claude_vm:vm-reset-1')
   const codexNode = snap.nodes.find((n) => n.node_key === 'codex_vm:vm-codex-1')
@@ -320,4 +322,39 @@ test('Rust takeover config & telemetry: Gemini model_group_quotas propagation/re
   assert.equal(changed.action, 'keep')
   assert.equal(codexVm.temp_unschedulable_until, undefined)
   assert.equal(codexVm.temp_unschedulable_reason, undefined)
+})
+
+test('virtual pools take their session TTL from sticky.session_ttl_seconds, fall back to ttl_seconds, and keep machine TTL separate (#2793)', () => {
+  const build = (sticky) =>
+    createSchedulerRuntime({
+      cfg: { paths: { project: '' } },
+      getDb: () => null,
+      getVms: () => [],
+      getRoutingConfig: () => ({ pool: {}, sticky }),
+      accountQuota: { snapshot: () => ({ accounts: [] }) },
+      telemetryIntervalMs: 0,
+    }).buildConfigSnapshot({ configVersion: 1 })
+  const virtualClaude = (snap) => snap.pools.find((p) => p.id === VIRTUAL_POOL_IDS.claude)
+
+  const both = virtualClaude(
+    build({ enabled: true, session_ttl_seconds: 1_800, ttl_seconds: 86_400, machine_ttl_seconds: 172_800 }),
+  )
+  assert.equal(both.session_ttl_seconds, 1_800)
+  assert.equal(both.machine_ttl_seconds, 172_800)
+
+  const legacyOnly = virtualClaude(build({ enabled: true, ttl_seconds: 5_400 }))
+  assert.equal(legacyOnly.session_ttl_seconds, 5_400)
+  assert.equal(legacyOnly.machine_ttl_seconds, 604_800)
+
+  const neither = virtualClaude(build({ enabled: true }))
+  assert.equal(neither.session_ttl_seconds, 86_400)
+})
+
+test('mergeStickyConfig prefers sticky.session_ttl_seconds over ttl_seconds and defaults to 24h (#2793)', () => {
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 1_800, ttl_seconds: 86_400 } }).ttl_seconds, 1_800)
+  assert.equal(mergeStickyConfig({ sticky: { ttl_seconds: 5_400 } }).ttl_seconds, 5_400)
+  assert.equal(mergeStickyConfig({ sticky: {} }).ttl_seconds, 86_400)
+  assert.equal(mergeStickyConfig({}).ttl_seconds, 86_400)
+  // 0 / 空值仍落回 24h，行为与旧实现一致。
+  assert.equal(mergeStickyConfig({ sticky: { session_ttl_seconds: 0 } }).ttl_seconds, 86_400)
 })

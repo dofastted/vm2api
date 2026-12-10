@@ -29,10 +29,18 @@ type Refresher struct {
 	Skew      time.Duration
 	MaxTries  int
 	mu        sync.Mutex
-	inFlight  chan struct{}
-	last      Result
-	lastError error
+	inFlight  *refreshFlight
 	OnAttempt func(Attempt)
+}
+
+type refreshFlight struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	forced   bool
+	waiters  int
+	finished bool
+	result   Result
+	err      error
 }
 
 type Attempt struct {
@@ -77,33 +85,77 @@ func (e *RefreshError) Error() string {
 // Ensure is the only refresh manager. Inference and the panel both call this.
 // There is no background ticker. force is reserved for an explicit operator retry.
 func (r *Refresher) Ensure(ctx context.Context, force bool) (Result, error) {
-	r.mu.Lock()
-	if current := r.inFlight; current != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		r.mu.Lock()
+		flight := r.inFlight
+		leader := false
+		if flight == nil {
+			flightCtx, cancel := context.WithCancel(context.Background())
+			flight = &refreshFlight{
+				cancel:  cancel,
+				done:    make(chan struct{}),
+				forced:  force,
+				waiters: 1,
+			}
+			r.inFlight = flight
+			leader = true
+			go r.runFlight(flightCtx, flight, force)
+		} else {
+			flight.waiters++
+		}
 		r.mu.Unlock()
+
 		select {
-		case <-ctx.Done():
-			return Result{}, ctx.Err()
-		case <-current:
-			r.mu.Lock()
-			result := r.last
-			err := r.lastError
-			r.mu.Unlock()
-			result.Shared = true
+		case <-flight.done:
+			result, err := flight.result, flight.err
+			if !leader {
+				result.Shared = true
+			}
+			if force && !flight.forced && err == nil && !result.Refreshed && !result.Credential.IsAPIKey() {
+				continue
+			}
 			return result, err
+		case <-ctx.Done():
+			r.mu.Lock()
+			if flight.finished {
+				r.mu.Unlock()
+				return Result{}, ctx.Err()
+			}
+			flight.waiters--
+			lastWaiter := flight.waiters == 0
+			if lastWaiter {
+				if r.inFlight == flight {
+					r.inFlight = nil
+				}
+				flight.cancel()
+			}
+			r.mu.Unlock()
+			if lastWaiter {
+				<-flight.done
+			}
+			return Result{}, ctx.Err()
 		}
 	}
-	r.inFlight = make(chan struct{})
-	done := r.inFlight
-	r.mu.Unlock()
+}
 
+func (r *Refresher) runFlight(ctx context.Context, flight *refreshFlight, force bool) {
+	defer flight.cancel()
 	result, err := r.ensureLocked(ctx, force)
 	r.mu.Lock()
-	r.last = result
-	r.lastError = err
-	r.inFlight = nil
-	close(done)
+	flight.result = result
+	flight.err = err
+	flight.finished = true
+	if r.inFlight == flight {
+		r.inFlight = nil
+	}
+	close(flight.done)
 	r.mu.Unlock()
-	return result, err
 }
 
 func (r *Refresher) ensureLocked(ctx context.Context, force bool) (Result, error) {
@@ -274,7 +326,7 @@ func (r *Refresher) request(ctx context.Context, current credential.Credential) 
 	}
 	request.Header.Set("Accept", "application/json, text/plain, */*")
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("User-Agent", "axios/1.13.6")
+	request.Header.Set("User-Agent", "axios/1.15.2")
 	// Once the request is written the token endpoint may have rotated the token, answer or not.
 	var wrote atomic.Bool
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{

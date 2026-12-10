@@ -51,9 +51,57 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.10-crag-6.0.17',
+    label:
+      '6.0.17（推荐）独立 KVM 客体实时采集真实 OS/Kernel/Distro/Hostname 作为 SSOT（消除 ubuntu/6.1.0-31-amd64/apt 伪造并免疫陈旧 credentials machineProfile），暴露 env_projection 遥测状态，密钥零轮换',
+    size: 204040764,
+    manifestSha256: 'b47750568ced7fb39d45f1d6b21dafd74db69f2bc346e1ec5bddd6852f298eb5',
+    sha256: '2e562ab0724281289bd6e55925702aafb352ad7cb9bc02570d53e6498b45f237',
+  },
+  {
+    tag: 'payload-2026.12.10-crag-6.0.16',
+    label:
+      '6.0.16 默认 caller 模式下 0 工具轮次出站 tools: []（不再注入 14 个未声明 CC 内置工具），配合直传扁平工具契约消除 0 工具越界调用，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+    size: 204051410,
+    manifestSha256: '25d51a10ce2a397a5290354aca9d5f97c044ebe8399c9e29848c875076ca518e',
+    sha256: '72abf9c95523623d740db3b91bd8973a3375cc1d6906d1ea8d472e0ec5dc190f',
+  },
+  {
+    tag: 'payload-2026.12.10-crag-6.0.15',
+    label:
+      '6.0.15 隔离调用方工具契约（有自定义工具时不再强拼未声明 CC 内置工具，根治 rawName="Bash" 契约越界），含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+    size: 204052409,
+    manifestSha256: 'af6b2551bd55a93ac58d0f19bf6cdde1f27c6bc21825ffdcbf8a5e55b88102b2',
+    sha256: 'cb84cb6a4f67058f6d97704dec8e2084f636107121b19f4c72bd84ba97280f42',
+  },
+  {
+    tag: 'payload-2026.12.10-crag-6.0.14',
+    label:
+      '6.0.14 修复结构化输出请求将 output_config.format 误注入 messages[1].output_config 触发上游 400（#3810），含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+    size: 204052799,
+    manifestSha256: '0719c41d8e6f93efba6c3b8c2fba3199b3090bb21c3955efbe94957e7886cc9b',
+    sha256: 'edc56fa6e9f3aabfb5dfac6794ba7ba104deadf9c0e905cf2722ae3ff82f32e0',
+  },
+  {
+    tag: 'payload-2026.12.10-crag-6.0.13',
+    label:
+      '6.0.13 修复 Bun SEA 遥测 env.node_version 残留 v24.3.0 与 X-Stainless-Runtime-Version (v26.12.1) 不一致 + 裸 ephemeral cache_control 继承 1h 纵深防护，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换',
+    size: 204050029,
+    manifestSha256: 'e0351a1627780dad8cddacb16b89d1ba616077c05b9be94164fd87ecd74eb0e5',
+    sha256: 'c20f92058229b2b4971ebc256324b2308349a21338464030dd89b1ac729072d1',
+  },
+  {
+    tag: 'payload-2026.12.10-crag-6.0.12',
+    label:
+      '6.0.12（历史）修复 Claude 4.x messages[1] per-turn-control 400 + 修复超长首条 user prompt 致 first_user_prefix 撑爆 128 KiB SHM RequestHead 并隔离 DataTxWriterActor 协议错误，含全流量 2.1.337 CLI 流式 1:1 重建，密钥零轮换',
+    size: 204016268,
+    manifestSha256: '4f7eaf6d79af5643f7c785f779a02dd83894623ac15af8253b26062e8f33adae',
+    sha256: '291e41aeded8c9c6b641c9286efb17aad35360272e52d147b16ac7b76e215cfd',
+  },
+  {
     tag: 'payload-2026.12.08-crag-6.0.7',
     label:
-      '6.0.7（推荐）补齐 CC 2.1.337 全链路对齐（Config 1/2 提示词分段与锁、Haiku 4.5 11-beta、结构化输出/Compaction/Advisor/Subagent 透传与零双重前缀），密钥零轮换',
+      '6.0.7（历史）补齐 CC 2.1.337 全链路对齐（Config 1/2 提示词分段与锁、Haiku 4.5 11-beta、结构化输出/Compaction/Advisor/Subagent 透传与零双重前缀），密钥零轮换',
     size: 203419742,
     manifestSha256: '5f26e23d000c60325020b11f464f29a8ad1417f7de909909a91973263b48ad9f',
     sha256: 'f305926b177d2bcbf9126c64a29077caf0a60a3757faa1a7408315933b40ea64',

@@ -13,7 +13,7 @@
  * `api_keys.vm_pool_id` (strictly skipped under `KIN_STANDBY=1`).
  */
 import crypto from 'node:crypto'
-import { getDb, withTransaction } from '../database.mjs'
+import { getDb, withSavepoint, withTransaction } from '../database.mjs'
 import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
@@ -37,13 +37,73 @@ export const SCHEDULER_POOL_DEFAULTS = Object.freeze({
   session_ttl_seconds: 86400,
   session_busy_wait_ms: 0,
   session_overflow_policy: 'spill_immediately',
+  unbound_idle_first_window_seconds: null,
   system_prompt_mode: 'inherit_global',
   system_prompt_preset: 'official_full',
   system_prompt_text: '',
   client_system_policy: 'prepend_pool',
   jev_profile: 'inherit_global',
   required_runtime_capabilities: [],
+  allowed_models: [],
+  prompt_mask_mode: 'inherit',
 })
+
+export const DEFAULT_PRESET_POOLS_SETTING_KEY = 'scheduler_default_anthropic_pools_seeded_v1'
+
+export const DEFAULT_ANTHROPIC_PRESET_POOLS = Object.freeze([
+  Object.freeze({
+    id: 'preset_anthropic_official_minimal',
+    slug: 'anthropic-official-minimal',
+    name: '官方最简提示词池',
+    sort_order: 10,
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'official',
+    system_prompt_preset: 'official',
+    prompt_mask_mode: 'inherit',
+    allowed_models: Object.freeze([]),
+    description: '官方最简提示词（Config 1，仅写入 Claude Code 身份句，池级锁定不受全局子开关影响）',
+  }),
+  Object.freeze({
+    id: 'preset_anthropic_official_full',
+    slug: 'anthropic-official-full',
+    name: '完整官方提示词池',
+    sort_order: 20,
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'official',
+    system_prompt_preset: 'official_full',
+    prompt_mask_mode: 'inherit',
+    allowed_models: Object.freeze([]),
+    description:
+      '完整官方提示词（Config 2，含 core_prompt + behavior_guidance + environment，按模型自动匹配 5.5 Lean / 4.x Full）',
+  }),
+  Object.freeze({
+    id: 'preset_anthropic_zero_inject',
+    slug: 'anthropic-zero-inject',
+    name: '零注入池',
+    sort_order: 30,
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    system_prompt_preset: 'official_full',
+    prompt_mask_mode: 'inherit',
+    allowed_models: Object.freeze([]),
+    description: '0 注入模式（不注入系统提示词块，原样透传调用方业务 system；可搭配一键选旧模型 <5-5）',
+  }),
+])
+
+export function normalizePromptMaskMode(raw) {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (s === 'on' || s === 'off' || s === 'inherit') return s
+  return 'inherit'
+}
+
+export function normalizePromptMaskOverride(raw) {
+  if (raw == null) return null
+  const s = String(raw).trim().toLowerCase()
+  if (s === 'on' || s === 'off') return s
+  return null
+}
 
 const PROMPT_EXEMPT_PROVIDERS = new Set(['openai', 'google'])
 
@@ -108,6 +168,12 @@ function encodeJsonStringArray(values, jsonFallback) {
   return '[]'
 }
 
+function normalizeNullableIdleFirstWindow(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? Math.trunc(n) : null
+}
+
 function rowToMember(row) {
   if (!row) return null
   return {
@@ -119,6 +185,7 @@ function rowToMember(row) {
     weight_tier_override: row.weight_tier_override == null ? null : Number(row.weight_tier_override),
     sub_weight_override: row.sub_weight_override == null ? null : Number(row.sub_weight_override),
     member_order: Number(row.member_order) || 0,
+    prompt_mask_override: normalizePromptMaskOverride(row.prompt_mask_override),
     created_at: row.created_at,
     updated_at: row.updated_at,
   }
@@ -151,6 +218,8 @@ function rowToPool(row, members = []) {
     session_ttl_seconds: Number(row.session_ttl_seconds),
     session_busy_wait_ms: Number(row.session_busy_wait_ms),
     session_overflow_policy: row.session_overflow_policy,
+    unbound_idle_first_window_seconds:
+      row.unbound_idle_first_window_seconds == null ? null : Number(row.unbound_idle_first_window_seconds),
     system_prompt_mode: row.system_prompt_mode,
     system_prompt_preset: row.system_prompt_preset,
     system_prompt_text: row.system_prompt_text ?? '',
@@ -158,6 +227,9 @@ function rowToPool(row, members = []) {
     jev_profile: row.jev_profile,
     required_runtime_capabilities: parseJsonArray(row.required_runtime_capabilities_json),
     required_runtime_capabilities_json: row.required_runtime_capabilities_json ?? '[]',
+    allowed_models: parseJsonArray(row.allowed_models_json),
+    allowed_models_json: row.allowed_models_json ?? '[]',
+    prompt_mask_mode: normalizePromptMaskMode(row.prompt_mask_mode),
     config_version: Number(row.config_version) || 1,
     members,
     created_at: row.created_at,
@@ -270,11 +342,11 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         plan_tags_json, pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
         intra_tier_strategy, session_queue_max, session_queue_timeout_ms, queue_wait_ms,
         queue_max, machine_sticky_enabled, machine_ttl_seconds, session_sticky_enabled,
-        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy,
+        session_ttl_seconds, session_busy_wait_ms, session_overflow_policy, unbound_idle_first_window_seconds,
         system_prompt_mode, system_prompt_preset, system_prompt_text, client_system_policy,
-        jev_profile, required_runtime_capabilities_json, config_version, created_at, updated_at
+        jev_profile, required_runtime_capabilities_json, allowed_models_json, prompt_mask_mode, config_version, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `,
   _updatePool: `
@@ -301,12 +373,15 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         session_ttl_seconds = ?,
         session_busy_wait_ms = ?,
         session_overflow_policy = ?,
+        unbound_idle_first_window_seconds = ?,
         system_prompt_mode = ?,
         system_prompt_preset = ?,
         system_prompt_text = ?,
         client_system_policy = ?,
         jev_profile = ?,
         required_runtime_capabilities_json = ?,
+        allowed_models_json = ?,
+        prompt_mask_mode = ?,
         config_version = config_version + 1,
         updated_at = ?
       WHERE id = ?
@@ -319,8 +394,8 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
   _insertMember: `
       INSERT INTO scheduler_pool_members (
         pool_id, node_type, node_id, enabled, member_role,
-        weight_tier_override, sub_weight_override, member_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        weight_tier_override, sub_weight_override, member_order, prompt_mask_override, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
   _deleteNodeMembers: 'DELETE FROM scheduler_pool_members WHERE node_type = ? AND node_id = ?',
   _bindingsByPool: 'SELECT * FROM api_key_pool_bindings WHERE pool_id = ? ORDER BY is_default DESC, api_key_id',
@@ -486,12 +561,15 @@ export class SchedulerPoolsRepo {
         Number(input.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds),
         Number(input.session_busy_wait_ms ?? SCHEDULER_POOL_DEFAULTS.session_busy_wait_ms),
         input.session_overflow_policy ?? SCHEDULER_POOL_DEFAULTS.session_overflow_policy,
+        normalizeNullableIdleFirstWindow(input.unbound_idle_first_window_seconds),
         systemPromptMode,
         input.system_prompt_preset ?? SCHEDULER_POOL_DEFAULTS.system_prompt_preset,
         input.system_prompt_text ?? SCHEDULER_POOL_DEFAULTS.system_prompt_text,
         input.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy,
         input.jev_profile ?? SCHEDULER_POOL_DEFAULTS.jev_profile,
         encodeJsonStringArray(input.required_runtime_capabilities, input.required_runtime_capabilities_json),
+        encodeJsonStringArray(input.allowed_models, input.allowed_models_json),
+        isPromptLockedProvider(providerScope) ? 'off' : normalizePromptMaskMode(input.prompt_mask_mode),
         Number(input.config_version ?? 1),
         input.created_at || now,
         input.updated_at || now,
@@ -550,6 +628,9 @@ export class SchedulerPoolsRepo {
         patch.session_ttl_seconds !== undefined ? Number(patch.session_ttl_seconds) : existing.session_ttl_seconds,
         patch.session_busy_wait_ms !== undefined ? Number(patch.session_busy_wait_ms) : existing.session_busy_wait_ms,
         patch.session_overflow_policy ?? existing.session_overflow_policy,
+        patch.unbound_idle_first_window_seconds !== undefined
+          ? normalizeNullableIdleFirstWindow(patch.unbound_idle_first_window_seconds)
+          : existing.unbound_idle_first_window_seconds,
         systemPromptMode,
         patch.system_prompt_preset ?? existing.system_prompt_preset,
         patch.system_prompt_text !== undefined ? String(patch.system_prompt_text) : existing.system_prompt_text,
@@ -558,6 +639,14 @@ export class SchedulerPoolsRepo {
         patch.required_runtime_capabilities !== undefined || patch.required_runtime_capabilities_json !== undefined
           ? encodeJsonStringArray(patch.required_runtime_capabilities, patch.required_runtime_capabilities_json)
           : existing.required_runtime_capabilities_json,
+        patch.allowed_models !== undefined || patch.allowed_models_json !== undefined
+          ? encodeJsonStringArray(patch.allowed_models, patch.allowed_models_json)
+          : existing.allowed_models_json,
+        isPromptLockedProvider(providerScope)
+          ? 'off'
+          : normalizePromptMaskMode(
+              patch.prompt_mask_mode !== undefined ? patch.prompt_mask_mode : existing.prompt_mask_mode,
+            ),
         now,
         id,
       )
@@ -596,6 +685,7 @@ export class SchedulerPoolsRepo {
           m.weight_tier_override == null ? null : Number(m.weight_tier_override),
           m.sub_weight_override == null ? null : Number(m.sub_weight_override),
           m.member_order != null ? Number(m.member_order) : i,
+          normalizePromptMaskOverride(m.prompt_mask_override),
           m.created_at || now,
           now,
         )
@@ -999,6 +1089,39 @@ export async function listActiveNodePenaltiesPgAsync(pgPool, nowMs = Date.now())
 }
 
 /**
+ * Async PostgreSQL loader for long-lived credential health slots (`0 Atomics.wait`).
+ */
+export async function listCredentialHealthStatesPgAsync(pgPool, nowMs = Date.now()) {
+  if (!pgPool || typeof pgPool.query !== 'function') return []
+  const check = await pgPool.query("SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL AS present")
+  if (!check?.rows?.[0]?.present) return []
+  const res = await pgPool.query(
+    `SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
+            source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+       FROM scheduler_credential_health_states
+      WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+      ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC`,
+    [Number(nowMs)],
+  )
+  return (res?.rows || []).map((row) => ({
+    node_key: `${row.node_type}:${row.node_id}`,
+    node_type: row.node_type,
+    node_id: row.node_id,
+    channel: row.channel,
+    axis: row.axis,
+    scope_kind: row.scope_kind || 'account',
+    scope_id: row.scope_id || '',
+    code: row.code,
+    source: row.source,
+    observed_at_ms: Number(row.observed_at_ms) || 0,
+    until_ms: Number(row.until_ms) || 0,
+    confirm_deadline_ms: Number(row.confirm_deadline_ms) || 0,
+    history_json: typeof row.history_json === 'string' ? row.history_json : '[]',
+    updated_at_ms: Number(row.observed_at_ms) || 0,
+  }))
+}
+
+/**
  * Async PostgreSQL filter-based deletion for `scheduler_sticky_bindings` (`0 Atomics.wait`).
  */
 export async function deleteStickyBindingsPgAsync(
@@ -1201,6 +1324,8 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false } = {}
     }
   })
 
+  const presetRes = seedDefaultAnthropicPools({ db, isStandby })
+
   return {
     skipped: false,
     reason: null,
@@ -1208,5 +1333,168 @@ export function bootstrapSchedulerPools({ db = getDb(), isStandby = false } = {}
     members: membersInserted,
     bindings: bindingsInserted,
     apiKeysUpdated,
+    presetPoolsCreated: presetRes.created,
+  }
+}
+
+/**
+ * Idempotent Leader-only seeding/reset of the 3 default Anthropic prompt preset pools:
+ *   1. 官方最简提示词池 (official + official)
+ *   2. 完整官方提示词池 (official + official_full)
+ *   3. 零注入池 (zero_inject)
+ *
+ * Strictly skips with zero DB reads/writes when `isStandby === true`.
+ * Deleting a seeded pool does not trigger automatic re-creation unless `forceReset === true`.
+ */
+export function seedDefaultAnthropicPools({ db = getDb(), isStandby = false, forceReset = false } = {}) {
+  if (isStandby === true) {
+    return {
+      skipped: true,
+      reason: 'standby',
+      created: 0,
+      restored: 0,
+      pools: [],
+    }
+  }
+
+  const now = nowIso()
+  let created = 0
+  let restored = 0
+  let settingsTableAvailable = true
+
+  withTransaction(db, () => {
+    const seededIds = new Set()
+    try {
+      const rawSetting = withSavepoint(db, 'read_default_pools_seed', () =>
+        db.prepare('SELECT value FROM settings WHERE key = ?').get(DEFAULT_PRESET_POOLS_SETTING_KEY),
+      )
+      if (rawSetting?.value) {
+        const parsed = JSON.parse(String(rawSetting.value))
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.seeded_ids) ? parsed.seeded_ids : []
+        for (const id of list) {
+          const s = String(id || '').trim()
+          if (s) seededIds.add(s)
+        }
+      }
+    } catch {
+      settingsTableAvailable = false
+    }
+
+    const existingPools = db.prepare('SELECT id, slug, name FROM scheduler_pools').all()
+    const existingIds = new Set(existingPools.map((r) => r.id))
+    const usedSlugs = new Set(existingPools.map((r) => String(r.slug || '').toLowerCase()))
+    const usedNames = new Set(existingPools.map((r) => String(r.name || '').toLowerCase()))
+
+    const insertPreset = db.prepare(`
+      INSERT INTO scheduler_pools (
+        id, slug, name, description, enabled, provider_scope, sort_order,
+        system_prompt_mode, system_prompt_preset, system_prompt_text,
+        allowed_models_json, prompt_mask_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, '', ?, ?, ?, ?)
+      ON CONFLICT (id) DO NOTHING
+    `)
+    const restorePreset = db.prepare(`
+      UPDATE scheduler_pools SET
+        provider_scope = ?,
+        system_prompt_mode = ?,
+        system_prompt_preset = ?,
+        system_prompt_text = '',
+        enabled = 1,
+        config_version = config_version + 1,
+        updated_at = ?
+      WHERE id = ?
+    `)
+
+    for (const preset of DEFAULT_ANTHROPIC_PRESET_POOLS) {
+      const alreadyExists = existingIds.has(preset.id)
+      const previouslySeeded = seededIds.has(preset.id)
+
+      if (!forceReset) {
+        if (alreadyExists || previouslySeeded) {
+          if (alreadyExists) seededIds.add(preset.id)
+          continue
+        }
+        const slug = allocateUniqueLower(preset.slug, usedSlugs, preset.id)
+        const name = allocateUniqueLower(preset.name, usedNames, preset.id)
+        const info = insertPreset.run(
+          preset.id,
+          slug,
+          name,
+          preset.description,
+          preset.provider_scope,
+          preset.sort_order,
+          preset.system_prompt_mode,
+          preset.system_prompt_preset,
+          JSON.stringify(preset.allowed_models),
+          preset.prompt_mask_mode,
+          now,
+          now,
+        )
+        if (Number(info.changes) > 0) {
+          created += 1
+          existingIds.add(preset.id)
+        }
+        seededIds.add(preset.id)
+        continue
+      }
+
+      if (!alreadyExists) {
+        const slug = allocateUniqueLower(preset.slug, usedSlugs, preset.id)
+        const name = allocateUniqueLower(preset.name, usedNames, preset.id)
+        const info = insertPreset.run(
+          preset.id,
+          slug,
+          name,
+          preset.description,
+          preset.provider_scope,
+          preset.sort_order,
+          preset.system_prompt_mode,
+          preset.system_prompt_preset,
+          JSON.stringify(preset.allowed_models),
+          preset.prompt_mask_mode,
+          now,
+          now,
+        )
+        if (Number(info.changes) > 0) {
+          created += 1
+          existingIds.add(preset.id)
+        }
+      } else {
+        const info = restorePreset.run(
+          preset.provider_scope,
+          preset.system_prompt_mode,
+          preset.system_prompt_preset,
+          now,
+          preset.id,
+        )
+        if (Number(info.changes) > 0) {
+          restored += 1
+        }
+      }
+      seededIds.add(preset.id)
+    }
+
+    if (settingsTableAvailable && (created > 0 || forceReset || seededIds.size > 0)) {
+      try {
+        withSavepoint(db, 'write_default_pools_seed', () => {
+          db.prepare(
+            `INSERT INTO settings (key, value, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          ).run(DEFAULT_PRESET_POOLS_SETTING_KEY, JSON.stringify({ seeded_ids: [...seededIds], updated_at: now }), now)
+        })
+      } catch {}
+    }
+  })
+
+  const repo = new SchedulerPoolsRepo(db)
+  const pools = DEFAULT_ANTHROPIC_PRESET_POOLS.map((p) => repo.get(p.id)).filter(Boolean)
+
+  return {
+    skipped: false,
+    reason: null,
+    created,
+    restored,
+    pools,
   }
 }

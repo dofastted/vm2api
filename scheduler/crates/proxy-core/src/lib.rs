@@ -1,6 +1,7 @@
 //! `proxy-core` — high-density, self-healing, multi-entity Rust proxy engine
 //! (drop-in replacement for Go `worker/cmd/kin-egress`, designed for >5,000 accounts).
 
+pub mod client_host;
 pub mod clock;
 pub mod config;
 pub mod dialer;
@@ -17,6 +18,10 @@ pub mod server;
 pub mod snapshot;
 pub mod socket_opts;
 
+pub use client_host::{
+    AMBIGUOUS_PEEK_MAX_BYTES, AMBIGUOUS_PEEK_TIMEOUT, ClientHostProbe, extract_client_host,
+    peek_client_host, validate_forward_host,
+};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{
     Config, DEFAULT_DNS_UPSTREAMS, EntityKind, FsmConfig, PinMode, ProbeConfig, Route,
@@ -26,7 +31,7 @@ pub use dialer::{MAX_CONNECT_HEAD_BYTES, ProxyDialer, TunnelStream, build_tls_cl
 pub use dns::{
     DNS_RCODE_FORMERR, DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN, DNS_RCODE_SERVFAIL, DNS_TYPE_A,
     DNS_TYPE_AAAA, DNS_TYPE_CNAME, DNS_TYPE_OPT, DNS_TYPE_SOA, DnsCache, DnsSingleflight,
-    DomainTable, truncate_dns_udp, udp_max_payload_size,
+    DomainRewrite, DomainTable, truncate_dns_udp, udp_max_payload_size,
 };
 pub use error::ProxyError;
 pub use events::{

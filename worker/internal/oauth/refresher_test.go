@@ -159,7 +159,9 @@ func TestEnsureDoesNotPersistAfterCancellation(t *testing.T) {
 }
 
 func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
+	var gotUA string
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotUA = request.Header.Get("User-Agent")
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = writer.Write([]byte(`{"access_token":"access-new","refresh_token":"refresh-new","expires_in":28800}`))
 	}))
@@ -175,6 +177,9 @@ func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if gotUA != "axios/1.15.2" {
+		t.Fatalf("User-Agent = %q, want axios/1.15.2", gotUA)
+	}
 	if !result.Refreshed || result.Credential.AccessToken != "access-new" || result.Credential.Email != "" {
 		t.Fatalf("unexpected refresh result: %#v", result)
 	}
@@ -185,5 +190,155 @@ func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
 	text := string(raw)
 	if strings.Contains(text, "example.com") || strings.Contains(text, `"email"`) {
 		t.Fatalf("refreshed credentials still contain email: %s", text)
+	}
+}
+
+func TestEnsureLeaderCancellationDoesNotAbortLiveFollower(t *testing.T) {
+	var calls atomic.Int32
+	requestStarted := make(chan struct{})
+	releaseResponse := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if calls.Add(1) == 1 {
+			close(requestStarted)
+		}
+		<-releaseResponse
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"access_token":"access-2","refresh_token":"refresh-2","expires_in":28800,"scope":"user:inference"}`))
+	}))
+	defer upstream.Close()
+
+	store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := store.Save(credential.Credential{
+		AccessToken:  "access-1",
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(-time.Minute).UnixMilli(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &Refresher{
+		Store:    store,
+		Client:   upstream.Client(),
+		TokenURL: upstream.URL,
+		MaxTries: 1,
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := refresher.Ensure(leaderCtx, false)
+		leaderErrCh <- err
+	}()
+
+	<-requestStarted
+
+	type followerOutcome struct {
+		result Result
+		err    error
+	}
+	followerCh := make(chan followerOutcome, 1)
+	go func() {
+		res, err := refresher.Ensure(context.Background(), false)
+		followerCh <- followerOutcome{result: res, err: err}
+	}()
+
+	// Give the follower a moment to join the active flight, then cancel the leader.
+	time.Sleep(15 * time.Millisecond)
+	cancelLeader()
+
+	if leaderErr := <-leaderErrCh; leaderErr == nil {
+		t.Fatal("expected canceled leader to return context error")
+	}
+
+	close(releaseResponse)
+	follower := <-followerCh
+	if follower.err != nil {
+		t.Fatalf("follower Ensure failed after leader canceled: %v", follower.err)
+	}
+	if !follower.result.Refreshed || !follower.result.Shared || follower.result.Credential.AccessToken != "access-2" {
+		t.Fatalf("unexpected follower result: %#v", follower.result)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
+	}
+	current, err := store.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.AccessToken != "access-2" || current.RefreshToken != "refresh-2" {
+		t.Fatalf("rotated credential not persisted: %#v", current)
+	}
+}
+
+func TestEnsureForcedCallerJoiningUnforcedCachedFlightForcesRefresh(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"access_token":"access-forced","refresh_token":"refresh-forced","expires_in":28800}`))
+	}))
+	defer upstream.Close()
+
+	store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := store.Save(credential.Credential{
+		AccessToken:  "access-valid",
+		RefreshToken: "refresh-valid",
+		ExpiresAt:    time.Now().Add(time.Hour).UnixMilli(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &Refresher{
+		Store:    store,
+		Client:   upstream.Client(),
+		TokenURL: upstream.URL,
+		MaxTries: 1,
+	}
+
+	lockHeld := make(chan struct{})
+	releaseLock := make(chan struct{})
+	lockDone := make(chan struct{})
+	go func() {
+		defer close(lockDone)
+		_ = store.WithLock(context.Background(), func() error {
+			close(lockHeld)
+			<-releaseLock
+			return nil
+		})
+	}()
+	<-lockHeld
+
+	unforcedCh := make(chan Result, 1)
+	go func() {
+		res, err := refresher.Ensure(context.Background(), false)
+		if err != nil {
+			t.Errorf("unforced Ensure: %v", err)
+		}
+		unforcedCh <- res
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	forcedCh := make(chan Result, 1)
+	go func() {
+		res, err := refresher.Ensure(context.Background(), true)
+		if err != nil {
+			t.Errorf("forced Ensure: %v", err)
+		}
+		forcedCh <- res
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(releaseLock)
+	<-lockDone
+
+	unforced := <-unforcedCh
+	forced := <-forcedCh
+	if unforced.Refreshed || unforced.Credential.AccessToken != "access-valid" {
+		t.Fatalf("unexpected unforced result: %#v", unforced)
+	}
+	if !forced.Refreshed || forced.Credential.AccessToken != "access-forced" {
+		t.Fatalf("expected forced caller to refresh after unforced cached flight, got: %#v", forced)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
 	}
 }

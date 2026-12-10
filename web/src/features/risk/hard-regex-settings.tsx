@@ -43,6 +43,7 @@ function ruleKey(rules: PolicyRule[] = []) {
 type Draft = {
   hard_regex_enabled: boolean
   openai_platform_enabled: boolean
+  google_platform_enabled: boolean
   expand_base64: boolean
   strip_reminders: boolean
   rules: PolicyRule[]
@@ -53,6 +54,7 @@ function draftOf(data: JevInterceptConfig): Draft {
   return {
     hard_regex_enabled: data.hard_regex_enabled,
     openai_platform_enabled: data.openai_platform_enabled === true,
+    google_platform_enabled: data.google_platform_enabled === true,
     expand_base64: data.expand_base64 !== false,
     strip_reminders: data.strip_reminders !== false,
     rules: data.rules || [],
@@ -64,6 +66,7 @@ function draftDiffers(draft: Draft, saved: Draft) {
   return (
     draft.hard_regex_enabled !== saved.hard_regex_enabled ||
     draft.openai_platform_enabled !== saved.openai_platform_enabled ||
+    draft.google_platform_enabled !== saved.google_platform_enabled ||
     draft.expand_base64 !== saved.expand_base64 ||
     draft.strip_reminders !== saved.strip_reminders ||
     ruleKey(draft.rules) !== ruleKey(saved.rules) ||
@@ -110,6 +113,7 @@ export function HardRegexSettings({
       const body: Record<string, unknown> = {
         hard_regex_enabled: draft.hard_regex_enabled,
         openai_platform_enabled: draft.openai_platform_enabled,
+        google_platform_enabled: draft.google_platform_enabled,
         expand_base64: draft.expand_base64,
         strip_reminders: draft.strip_reminders,
         patterns: linesOf(draft.patterns),
@@ -168,12 +172,23 @@ export function HardRegexSettings({
           </ToggleItem>
           <ToggleItem
             label='OpenAI 平台'
-            desc='默认 Anthropic Claude 与 Google Gemini 进关卡；没设账号范围时，GPT 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
+            desc='默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
           >
             <Switch
               checked={draft.openai_platform_enabled}
               onCheckedChange={(v) =>
                 setDraft({ ...draft, openai_platform_enabled: v })
+              }
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='Google 平台'
+            desc='没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡'
+          >
+            <Switch
+              checked={draft.google_platform_enabled}
+              onCheckedChange={(v) =>
+                setDraft({ ...draft, google_platform_enabled: v })
               }
             />
           </ToggleItem>

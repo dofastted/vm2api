@@ -11,7 +11,8 @@
  * (`0 Atomics.wait` on the hot path) with `pg_advisory_xact_lock` per
  * `(platform, account_key)` for cross-process atomic reserve & commit.
  */
-import { getDb, getPgPool, isDbOpen } from '../database.mjs'
+import { getDb, isDbOpen } from '../database.mjs'
+import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 
 const SQLITE_LIST_SINCE_SQL = `SELECT platform, account_key, day_key, session_id, vm_id, created_at
 FROM vm_daily_session_creations
@@ -329,14 +330,28 @@ export async function tryReserveDailySessionPgAsync(
     const pending = Number(pendingRow?.rows?.[0]?.c || 0)
 
     if (committedHit?.rows?.length) {
-      return { ok: true, alreadyCommitted: true, reserved: false, duplicate: true, used, pending }
+      return {
+        ok: true,
+        alreadyCommitted: true,
+        reserved: false,
+        duplicate: true,
+        used,
+        pending,
+      }
     }
 
     const pendingHit = await q.query(PG_HAS_PENDING_SESSION_SQL, [plat, acc, sid, now])
     const alreadyPending = Boolean(pendingHit?.rows?.length)
 
     if (!alreadyPending && active && limit > 0 && used + pending >= limit) {
-      return { ok: false, alreadyCommitted: false, reserved: false, duplicate: false, used, pending }
+      return {
+        ok: false,
+        alreadyCommitted: false,
+        reserved: false,
+        duplicate: false,
+        used,
+        pending,
+      }
     }
 
     await q.query(PG_UPSERT_RESERVATION_SQL, [tok, plat, acc, sid, cleanText(vmId) || acc, now, expiresAt])
@@ -369,7 +384,14 @@ export async function commitDailySessionPgAsync(
   if (typeof pgPool.connect !== 'function') {
     const res = await pgPool.query(PG_INSERT_SQL, [plat, acc, dKey, sid, vid, now])
     const inserted = Number(res?.rowCount || 0) > 0
-    return { recorded: inserted, duplicate: !inserted, rejected: false, persisted: true, used: null, pending: null }
+    return {
+      recorded: inserted,
+      duplicate: !inserted,
+      rejected: false,
+      persisted: true,
+      used: null,
+      pending: null,
+    }
   }
 
   return withPgAccountTx(pgPool, plat, acc, async (q) => {
@@ -384,7 +406,14 @@ export async function commitDailySessionPgAsync(
 
     if (committedHit?.rows?.length) {
       await q.query(PG_DELETE_RES_BY_SESSION_SQL, [plat, acc, sid])
-      return { recorded: false, duplicate: true, rejected: false, persisted: true, used, pending: otherPending }
+      return {
+        recorded: false,
+        duplicate: true,
+        rejected: false,
+        persisted: true,
+        used,
+        pending: otherPending,
+      }
     }
 
     if (active && limit > 0 && used + otherPending >= limit) {
@@ -492,10 +521,9 @@ export class DailySessionGateRepo {
       return this._explicitPgPool && typeof this._explicitPgPool.query === 'function' ? this._explicitPgPool : null
     }
     const db = this._resolveDb()
-    if (db && db.engine !== 'postgres') return null
+    if (!db) return null
     try {
-      const pool = getPgPool()
-      return pool && typeof pool.query === 'function' ? pool : null
+      return resolveRepoPgPool(db)
     } catch {
       return null
     }
@@ -511,7 +539,7 @@ export class DailySessionGateRepo {
 
   _ensureSqliteStatements() {
     const db = this._resolveDb()
-    if (!db || db.engine === 'postgres' || typeof db.prepare !== 'function') return null
+    if (!db || this.isPgAsyncMode || typeof db.prepare !== 'function') return null
     if (this._stmtDb !== db) {
       this._stmtDb = db
       this._listSinceStmt = db.prepare(SQLITE_LIST_SINCE_SQL)
@@ -627,12 +655,26 @@ export class DailySessionGateRepo {
       const pending = Number(this._countPendingStmt.get(plat, acc, now, dayStartMs)?.c || 0)
 
       if (committedHit) {
-        return { ok: true, alreadyCommitted: true, reserved: false, duplicate: true, used, pending }
+        return {
+          ok: true,
+          alreadyCommitted: true,
+          reserved: false,
+          duplicate: true,
+          used,
+          pending,
+        }
       }
 
       const alreadyPending = Boolean(this._hasPendingSessionStmt.get(plat, acc, sid, now))
       if (!alreadyPending && active && limit > 0 && used + pending >= limit) {
-        return { ok: false, alreadyCommitted: false, reserved: false, duplicate: false, used, pending }
+        return {
+          ok: false,
+          alreadyCommitted: false,
+          reserved: false,
+          duplicate: false,
+          used,
+          pending,
+        }
       }
 
       this._upsertResStmt.run(tok, plat, acc, sid, cleanText(vmId) || acc, now, expiresAt)
@@ -675,7 +717,14 @@ export class DailySessionGateRepo {
 
       if (committedHit) {
         this._deleteResBySessionStmt.run(plat, acc, sid)
-        return { recorded: false, duplicate: true, rejected: false, persisted: true, used, pending: otherPending }
+        return {
+          recorded: false,
+          duplicate: true,
+          rejected: false,
+          persisted: true,
+          used,
+          pending: otherPending,
+        }
       }
 
       if (active && limit > 0 && used + otherPending >= limit) {

@@ -196,7 +196,7 @@ func TestResetStatusRequestsCedarEmber(t *testing.T) {
 	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "cli" {
 		t.Fatalf("path=%q beta=%q app=%q", gotPath, gotBeta, gotApp)
 	}
-	if gotUA != "claude-cli/2.1.293 (external, cli)" {
+	if gotUA != "claude-cli/2.1.337 (external, cli)" {
 		t.Fatalf("user-agent=%q", gotUA)
 	}
 }
@@ -442,5 +442,54 @@ func TestWriteUpstreamResponseRejectsOversizeAndNonJSON200(t *testing.T) {
 	bigErr, _ := bigBody["error"].(map[string]any)
 	if bigErr["code"] != "upstream_transport_error" {
 		t.Fatalf("want error.code=upstream_transport_error, got %#v", bigBody)
+	}
+}
+
+func TestGuardProbeWorksWithoutConfigFlagAndFirstBytesPreservesUTF8Runes(t *testing.T) {
+	for _, argv := range [][]string{
+		{"guard-probe"},
+		{"guard-probe", "--attempt-guard"},
+		{"guard-probe", "--config", "/definitely/not/there.json"},
+	} {
+		var out bytes.Buffer
+		if code := Run(argv, strings.NewReader(""), &out); code != 0 {
+			t.Fatalf("argv=%v exit=%d out=%s", argv, code, out.String())
+		}
+		var env responseEnvelope
+		decodeOutput(t, &out, &env)
+		body, _ := env.Body.(map[string]any)
+		if !env.OK || env.Status != http.StatusOK || body["attempt_guard"] != true {
+			t.Fatalf("argv=%v unexpected envelope: %+v", argv, env)
+		}
+	}
+
+	// Non-probe ops without --config or flag-first invocations must still be rejected with exit 2.
+	for _, bad := range [][]string{
+		{"refresh"},
+		{"--config", "/tmp/w.json", "refresh"},
+	} {
+		var out bytes.Buffer
+		if code := Run(bad, nil, &out); code != 2 {
+			t.Fatalf("argv=%v expected exit 2, got %d (%s)", bad, code, out.String())
+		}
+	}
+
+	// Multi-byte UTF-8 cut at 1 or 2 bytes into a 3-byte CJK rune or 3 bytes into a 4-byte emoji
+	// must trim cleanly at the rune boundary without emitting trailing replacement characters.
+	cjk := []byte("网关错误") // 4 * 3 = 12 bytes
+	for _, lim := range []int{4, 5} {
+		got := firstBytes(cjk, lim)
+		if got != "网" {
+			t.Fatalf("firstBytes(cjk, %d) = %q, want %q", lim, got, "网")
+		}
+	}
+	emoji := []byte("ok🙂done") // 'o','k' (2) + 4-byte emoji (6)
+	for _, lim := range []int{3, 4, 5} {
+		if got := firstBytes(emoji, lim); got != "ok" {
+			t.Fatalf("firstBytes(emoji, %d) = %q, want %q", lim, got, "ok")
+		}
+	}
+	if got := firstBytes(emoji, 6); got != "ok🙂" {
+		t.Fatalf("firstBytes(emoji, 6) = %q, want %q", got, "ok🙂")
 	}
 }

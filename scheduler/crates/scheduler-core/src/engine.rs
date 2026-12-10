@@ -15,6 +15,7 @@ use crate::daily_gate::DailySessionLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::{self, FailureVerdict, PoisonWindow};
+use crate::health_shadow::CredentialHealthTracker;
 use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
@@ -30,21 +31,23 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
-    BootstrapResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
-    DecisionExplain, DrainRequest, DrainResponse, ExcludeReason, ExplainResponse, FailureReport,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
-    LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
-    LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
-    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PoolAvailabilityState, PoolConfig, PoolId,
-    PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role,
-    ScheduleError, SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey,
-    SelectedNodeInfo, SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto,
-    StickyDeleteResponse, StickyListResponse, StickyQuery, StickyResetWatermarkDto,
-    StickyScopeKind, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource,
-    UnrestRequest, UnrestResponse,
+    BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
+    ConfigSyncResponse, CredentialHealthMode, DecisionExplain, DrainRequest, DrainResponse,
+    ErrorClass, ExcludeReason, ExplainResponse, FailureReport, HealthBreakerResetRequest,
+    HealthBreakerResetResponse, HealthCredentialReplacedRequest, HealthCredentialReplacedResponse,
+    HealthObserveRequest, HealthObserveResponse, HealthResponse, HealthShadowReportResponse,
+    HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry,
+    LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse,
+    MainPoolKind, MainPoolLiveSummary, MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType,
+    PersistedCredentialHealthDto, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
+    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
+    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
+    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -103,13 +106,226 @@ impl Default for EngineOptions {
     }
 }
 
+/// Version-neutral augmentation applied to an existing node in `base_snapshot` (e.g. a shared
+/// CRAGGemini account with ready Google AI Plan OAuth credentials).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExistingNodeAugment {
+    pub node_key: NodeKey,
+    /// Models appended to `node.supported_models` ONLY when `node.supported_models` is already
+    /// non-empty (preserving empty `supported_models` wildcard semantics).
+    pub extra_supported_models: Vec<CompactString>,
+    /// When `true`, re-enables a CRAG-side disabled `BackendNodeConfig` (and its members inside
+    /// the overlay's `pool_ids`) while still honoring explicit manual `NodeRuntimeState.schedulable == false`.
+    pub force_enable_if_disabled: bool,
+    /// When `true`, bypasses `NodeMutable.crag_license_ok == false` so an explicitly
+    /// `google_ai_plan`-routed account can serve Google AI Plan without an active CRAG seat.
+    pub bypass_crag_license_gate: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExternalNodeOverlay {
+    nodes: Vec<BackendNodeConfig>,
+    augments: Vec<ExistingNodeAugment>,
+    pool_ids: Vec<CompactString>,
+}
+
+#[derive(Default)]
+struct TopologyOverlayState {
+    base_snapshot: ConfigSnapshot,
+    overlays: BTreeMap<String, ExternalNodeOverlay>,
+}
+
+struct MergedTopology {
+    snapshot: ConfigSnapshot,
+    overlay_reenabled_nodes: HashSet<NodeKey>,
+    overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+    bypass_crag_license_nodes: HashSet<NodeKey>,
+}
+
+impl TopologyOverlayState {
+    fn build_merged(&self) -> MergedTopology {
+        let mut snap = self.base_snapshot.clone();
+        let mut overlay_reenabled_nodes: HashSet<NodeKey> = HashSet::new();
+        let mut overlay_added_models: HashMap<NodeKey, Vec<CompactString>> = HashMap::new();
+        let mut bypass_crag_license_nodes: HashSet<NodeKey> = HashSet::new();
+
+        for overlay in self.overlays.values() {
+            if overlay.nodes.is_empty() && overlay.augments.is_empty() {
+                continue;
+            }
+            if !overlay.nodes.is_empty() {
+                for pool_id in &overlay.pool_ids {
+                    if !snap.pools.iter().any(|p| p.id == *pool_id) {
+                        snap.pools.push(PoolConfig {
+                            id: pool_id.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            for aug in &overlay.augments {
+                let Some(existing) = snap.nodes.iter_mut().find(|n| n.node_key == aug.node_key)
+                else {
+                    continue;
+                };
+                if !existing.supported_models.is_empty() && !aug.extra_supported_models.is_empty() {
+                    let added_entry = overlay_added_models
+                        .entry(existing.node_key.clone())
+                        .or_default();
+                    for model in &aug.extra_supported_models {
+                        if !existing
+                            .supported_models
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(model.as_str()))
+                        {
+                            existing.supported_models.push(model.clone());
+                            if !added_entry
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(model.as_str()))
+                            {
+                                added_entry.push(model.clone());
+                            }
+                        }
+                    }
+                }
+                let node_type = existing.node_type;
+                let node_id = existing.node_id.clone();
+                if aug.force_enable_if_disabled {
+                    if !existing.enabled {
+                        existing.enabled = true;
+                        overlay_reenabled_nodes.insert(aug.node_key.clone());
+                    }
+                    for pool_id in &overlay.pool_ids {
+                        if let Some(pool) = snap.pools.iter_mut().find(|p| p.id == *pool_id) {
+                            if let Some(member) =
+                                pool.members.iter_mut().find(|m| m.node_key == aug.node_key)
+                            {
+                                if !member.enabled {
+                                    member.enabled = true;
+                                    overlay_reenabled_nodes.insert(aug.node_key.clone());
+                                }
+                            } else {
+                                let next_order = (pool.members.len() as i32) + 1;
+                                pool.members.push(PoolMemberConfig {
+                                    node_key: aug.node_key.clone(),
+                                    node_type,
+                                    node_id: node_id.clone(),
+                                    enabled: true,
+                                    member_role: MemberRole::Active,
+                                    weight_tier_override: None,
+                                    sub_weight_override: None,
+                                    prompt_mask_override: None,
+                                    member_order: next_order,
+                                });
+                                overlay_reenabled_nodes.insert(aug.node_key.clone());
+                            }
+                        }
+                    }
+                }
+                if aug.bypass_crag_license_gate {
+                    bypass_crag_license_nodes.insert(aug.node_key.clone());
+                }
+            }
+            for node in &overlay.nodes {
+                if snap.nodes.iter().any(|n| n.node_key == node.node_key) {
+                    continue;
+                }
+                let node_key = node.node_key.clone();
+                let node_type = node.node_type;
+                let node_id = node.node_id.clone();
+                let node_enabled = node.enabled;
+                snap.nodes.push(node.clone());
+                for pool_id in &overlay.pool_ids {
+                    if let Some(pool) = snap.pools.iter_mut().find(|p| p.id == *pool_id) {
+                        if !pool.members.iter().any(|m| m.node_key == node_key) {
+                            let next_order = (pool.members.len() as i32) + 1;
+                            pool.members.push(PoolMemberConfig {
+                                node_key: node_key.clone(),
+                                node_type,
+                                node_id: node_id.clone(),
+                                enabled: node_enabled,
+                                member_role: MemberRole::Active,
+                                weight_tier_override: None,
+                                sub_weight_override: None,
+                                prompt_mask_override: None,
+                                member_order: next_order,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        MergedTopology {
+            snapshot: snap,
+            overlay_reenabled_nodes,
+            overlay_added_models,
+            bypass_crag_license_nodes,
+        }
+    }
+}
+
+type SnapshotEvictions = (SmallVec<[NodeKey; 8]>, SmallVec<[(PoolId, NodeKey); 8]>);
+
+fn compute_snapshot_evictions(
+    cur: &IndexedSnapshot,
+    indexed: &IndexedSnapshot,
+) -> SnapshotEvictions {
+    let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
+    for old_node in &cur.raw.nodes {
+        let removed_or_disabled = indexed
+            .get_node(&old_node.node_key)
+            .is_none_or(|n| !n.enabled);
+        if removed_or_disabled && !evict_nodes.contains(&old_node.node_key) {
+            evict_nodes.push(old_node.node_key.clone());
+        }
+    }
+    for new_node in &indexed.raw.nodes {
+        if !new_node.enabled
+            && cur
+                .get_node(&new_node.node_key)
+                .is_none_or(|old| old.enabled)
+            && !evict_nodes.contains(&new_node.node_key)
+        {
+            evict_nodes.push(new_node.node_key.clone());
+        }
+    }
+    let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
+    for old_pool in &cur.raw.pools {
+        let new_pool = indexed.get_pool(&old_pool.id);
+        for old_member in &old_pool.members {
+            let removed_or_disabled = new_pool.is_none_or(|np| {
+                np.members
+                    .iter()
+                    .find(|m| m.node_key == old_member.node_key)
+                    .is_none_or(|nm| !nm.enabled)
+            });
+            if removed_or_disabled {
+                evict_pool_nodes.push((old_pool.id.clone(), old_member.node_key.clone()));
+            }
+        }
+    }
+    for new_pool in &indexed.raw.pools {
+        for new_member in &new_pool.members {
+            if !new_member.enabled {
+                let pair = (new_pool.id.clone(), new_member.node_key.clone());
+                if !evict_pool_nodes.contains(&pair) {
+                    evict_pool_nodes.push(pair);
+                }
+            }
+        }
+    }
+    (evict_nodes, evict_pool_nodes)
+}
+
 pub struct SchedulerEngine {
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
+    control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
+    topology_overlay: Mutex<TopologyOverlayState>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
@@ -129,6 +345,7 @@ pub struct SchedulerEngine {
     pool_queues: PoolQueueTable,
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     daily_ledger: DailySessionLedger,
+    health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
     events: Arc<EventRingBuffer>,
     lease_seq: AtomicU64,
@@ -155,7 +372,9 @@ impl SchedulerEngine {
             started_at: Instant::now(),
             boot_nonce,
             bootstrapped: AtomicBool::new(false),
+            control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
+            topology_overlay: Mutex::new(TopologyOverlayState::default()),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
@@ -172,6 +391,7 @@ impl SchedulerEngine {
             pool_queues: PoolQueueTable::new(),
             pool_last_probe_at_ms: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
             events,
             lease_seq: AtomicU64::new(1),
@@ -190,6 +410,311 @@ impl SchedulerEngine {
         self.opts.lease_ttl_ms
     }
 
+    pub fn credential_health_mode_for(&self, node_key: &str) -> CredentialHealthMode {
+        let snap = self.config.load();
+        snap.get_node(node_key)
+            .map(|n| n.node_type)
+            .or_else(|| CredentialHealthTracker::infer_node_type_and_id(node_key).map(|(nt, _)| nt))
+            .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
+            .unwrap_or(CredentialHealthMode::Off)
+    }
+
+    pub fn hydrate_credential_health_states(
+        &self,
+        states: &[PersistedCredentialHealthDto],
+    ) -> usize {
+        self.health_tracker.hydrate(states, self.now_ms())
+    }
+
+    pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
+        let now = self.now_ms();
+        let snap = self.config.load();
+        self.health_tracker
+            .observe_request(&req, &snap.raw, &self.delta_ring, now)
+    }
+
+    pub fn credential_replaced(
+        &self,
+        req: HealthCredentialReplacedRequest,
+    ) -> HealthCredentialReplacedResponse {
+        let now = self.now_ms();
+        let resp = self
+            .health_tracker
+            .credential_replaced_request(&req, &self.delta_ring, now);
+        if resp.cleared
+            && self.credential_health_mode_for(&req.node_key) == CredentialHealthMode::Enforce
+        {
+            let _ = health::unrest_node(
+                &self.nodes,
+                &self.delta_ring,
+                &self.events,
+                &req.node_key,
+                None,
+                false,
+            );
+            if let Some(rt) = self.nodes.get(&req.node_key) {
+                let mut st = rt.inner.lock();
+                if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.sync_fast(&rt.fast);
+                }
+            }
+            self.try_handoff_for_node(&req.node_key);
+        }
+        resp
+    }
+
+    pub fn health_shadow_report(&self) -> HealthShadowReportResponse {
+        let now = self.now_ms();
+        let snap = self.config.load();
+        self.health_tracker
+            .shadow_report(&snap.raw.credential_health, now)
+    }
+
+    pub fn reset_health_breaker(
+        &self,
+        req: HealthBreakerResetRequest,
+    ) -> HealthBreakerResetResponse {
+        self.health_tracker
+            .reset_breaker(req.platform.as_str(), self.now_ms())
+    }
+
+    fn apply_failure_with_health(
+        &self,
+        lease: &ActiveLease,
+        failure: &FailureReport,
+        snap: &IndexedSnapshot,
+        now: u64,
+    ) -> FailureVerdict {
+        let mode = snap
+            .raw
+            .credential_health
+            .mode_for_node_type(lease.node_type);
+        let eff_class = health::infer_error_class(failure);
+        if mode == CredentialHealthMode::Off
+            || health::is_request_fault(eff_class, failure.http_status)
+        {
+            return health::apply_failure(
+                lease,
+                failure,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+        }
+
+        if mode == CredentialHealthMode::Shadow {
+            let fv = health::apply_failure(
+                lease,
+                failure,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+            let (legacy_sched, legacy_reason) = self
+                .nodes
+                .get(&lease.node_key)
+                .map(|rt| {
+                    let st = rt.inner.lock();
+                    let sched = st.effective_schedulable()
+                        && !st.permanent_unschedulable
+                        && st.node_cooldown_until_ms <= now;
+                    let reason = st
+                        .permanent_reason
+                        .clone()
+                        .or_else(|| st.node_cooldown_reason.clone())
+                        .or_else(|| st.unschedulable_reason.clone());
+                    (sched, reason)
+                })
+                .unwrap_or((true, None));
+            let _ = self.health_tracker.observe_http_failure(
+                lease.node_type,
+                &lease.node_key,
+                lease.model.as_str(),
+                lease.quota_group.as_deref(),
+                failure,
+                eff_class,
+                &snap.raw,
+                &self.delta_ring,
+                now,
+                legacy_sched,
+                legacy_reason,
+            );
+            return fv;
+        }
+
+        // CredentialHealthMode::Enforce: run health tracker OUTSIDE NodeMutable locks first.
+        let (legacy_sched, legacy_reason) = self
+            .nodes
+            .get(&lease.node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (st.effective_schedulable(), st.unschedulable_reason.clone())
+            })
+            .unwrap_or((true, None));
+        let outcome = self.health_tracker.observe_http_failure(
+            lease.node_type,
+            &lease.node_key,
+            lease.model.as_str(),
+            lease.quota_group.as_deref(),
+            failure,
+            eff_class,
+            &snap.raw,
+            &self.delta_ring,
+            now,
+            legacy_sched,
+            legacy_reason,
+        );
+
+        if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
+            let mut adjusted = failure.clone();
+            adjusted.error_class = ErrorClass::Server5xx;
+            adjusted.retry_after_sec = Some(0);
+            return health::apply_failure(
+                lease,
+                &adjusted,
+                Some(snap),
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_seq,
+                &self.delta_ring,
+                &self.events,
+                now,
+            );
+        }
+
+        if outcome.accepted == 0
+            && failure.http_status == 503
+            && failure.upstream_reason.as_deref() == Some("MODEL_CAPACITY_EXHAUSTED")
+        {
+            return FailureVerdict::Recorded;
+        }
+
+        if !outcome.breaker_tripped {
+            if let Some(ref v) = outcome.verdict {
+                match v.credential {
+                    credential_health::CredentialState::SuspectedBan { until_ms, .. }
+                        if matches!(
+                            eff_class,
+                            ErrorClass::PermanentBan | ErrorClass::AuthError
+                        ) =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            if st.node_cooldown_until_ms <= now
+                                || until_ms >= st.node_cooldown_until_ms
+                            {
+                                st.node_cooldown_until_ms = until_ms;
+                                st.node_cooldown_reason =
+                                    Some(CompactString::const_new("ban_suspected"));
+                            }
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some(format!("ban_suspected until_ms={until_ms}")),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    credential_health::CredentialState::Banned
+                        if eff_class == ErrorClass::AuthError =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            st.permanent_unschedulable = true;
+                            st.permanent_reason = Some(CompactString::const_new("account_banned"));
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.delta_ring
+                            .record_penalty_upsert(scheduler_proto::NodePenaltyDto {
+                                node_key: lease.node_key.clone(),
+                                node_type: lease.node_type,
+                                node_id: lease.node_id.clone(),
+                                model_scope: CompactString::const_new("*"),
+                                reason: CompactString::const_new("permanent_ban"),
+                                cooldown_until_ms: u64::MAX / 2,
+                                ladder_step: 0,
+                                permanent: true,
+                                updated_at_ms: now,
+                            });
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some("account_banned".to_owned()),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    credential_health::CredentialState::NeedsUserAction { .. }
+                        if matches!(
+                            eff_class,
+                            ErrorClass::PermanentBan | ErrorClass::AuthError
+                        ) =>
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            st.schedulable = false;
+                            st.dataplane_locked_unschedulable = true;
+                            st.unschedulable_reason = Some(CompactString::const_new("auth_dead"));
+                            st.sync_fast(&rt.fast);
+                        }
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some("needs_user_action".to_owned()),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if outcome.verdict.as_ref().is_some_and(|v| !v.quarantined) {
+            if let Some(rt) = self.nodes.get(&lease.node_key) {
+                let mut st = rt.inner.lock();
+                if st.node_cooldown_reason.as_deref() == Some("ban_suspected")
+                    && st.node_cooldown_until_ms <= now
+                {
+                    st.node_cooldown_until_ms = 0;
+                    st.node_cooldown_reason = None;
+                    st.sync_fast(&rt.fast);
+                }
+            }
+        }
+
+        health::apply_failure(
+            lease,
+            failure,
+            Some(snap),
+            &self.nodes,
+            &self.poison_tracker,
+            &self.provider_last_healthy,
+            &self.sink_seq,
+            &self.delta_ring,
+            &self.events,
+            now,
+        )
+    }
+
     #[inline]
     pub fn has_pool(&self, pool_id: &str) -> bool {
         self.config.load().get_pool(pool_id).is_some()
@@ -198,6 +723,48 @@ impl SchedulerEngine {
     #[inline]
     pub fn config_snapshot(&self) -> Arc<IndexedSnapshot> {
         self.config.load_full()
+    }
+
+    /// Resolve the tenant `owner_user_id` of a dispatched VM or Gemini environment
+    /// (matching Node `UsageLogsRepo.vmOwnerOf`: returns `None` for `"__platform__"`,
+    /// empty owners, or `api_endpoint` IDs).
+    pub fn resolve_vm_owner_user_id(&self, vm_id: Option<&str>) -> Option<String> {
+        let raw = vm_id?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let snap = self.config.load();
+        let lookup = |prefix: &str, id: &str| -> Option<&BackendNodeConfig> {
+            let total = prefix.len() + id.len();
+            if total <= 256 {
+                let mut buf = [0u8; 256];
+                buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                buf[prefix.len()..total].copy_from_slice(id.as_bytes());
+                let key = std::str::from_utf8(&buf[..total]).ok()?;
+                snap.get_node(key)
+            } else {
+                let mut key = String::with_capacity(total);
+                key.push_str(prefix);
+                key.push_str(id);
+                snap.get_node(&key)
+            }
+        };
+        let candidate = if let Some(env_id) = raw.strip_prefix("gemini:") {
+            let env_trim = env_id.trim();
+            if env_trim.is_empty() {
+                return None;
+            }
+            lookup("gemini_env:", env_trim)
+        } else {
+            lookup("claude_vm:", raw)
+                .or_else(|| lookup("codex_vm:", raw))
+                .or_else(|| lookup("gemini_env:", raw))
+        }?;
+        let owner = candidate.owner_id.as_deref()?.trim();
+        if owner.is_empty() || owner == "__platform__" {
+            return None;
+        }
+        Some(owner.to_owned())
     }
 
     fn next_lease_id(&self) -> LeaseId {
@@ -260,6 +827,7 @@ impl SchedulerEngine {
         &self,
         node_key: &NodeKey,
         session_id: &str,
+        machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
     ) {
@@ -268,7 +836,13 @@ impl SchedulerEngine {
         }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
-            st.record_recent_session(session_id, last_seen_ms, expires_at_ms, &rt.fast);
+            st.record_recent_session(
+                session_id,
+                machine_id,
+                last_seen_ms,
+                expires_at_ms,
+                &rt.fast,
+            );
         }
     }
 
@@ -385,6 +959,249 @@ impl SchedulerEngine {
         }
     }
 
+    #[inline]
+    pub fn is_control_plane_bootstrapped(&self) -> bool {
+        self.control_plane_bootstrapped.load(Ordering::Acquire)
+    }
+
+    /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
+    /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
+    /// `/internal/v1/bootstrap`.
+    ///
+    /// Keeps `config_version = 0` and `control_plane_bootstrapped = false` so hosted Node's first
+    /// `/internal/v1/bootstrap` or `/internal/v1/config/sync` (`config_version >= 1`) takes over
+    /// seamlessly, and refuses to overwrite once control-plane bootstrap has landed.
+    pub fn hydrate_topology_from_db(&self, mut snapshot: ConfigSnapshot) -> bool {
+        if self.control_plane_bootstrapped.load(Ordering::Acquire) {
+            return false;
+        }
+        if snapshot.pools.is_empty() && snapshot.nodes.is_empty() {
+            return false;
+        }
+        let now = self.now_ms();
+        snapshot.config_version = 0;
+        for node in &snapshot.nodes {
+            let _ = self.get_or_ensure_node_state(&node.node_key);
+        }
+        let (merged_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            if self.control_plane_bootstrapped.load(Ordering::Acquire) {
+                return false;
+            }
+            topo.base_snapshot = snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            self.config.store(Arc::new(indexed));
+            self.bootstrapped.store(true, Ordering::Release);
+            (node_meta, bypass_set)
+        };
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
+            health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+        }
+        let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
+        self.config_notify.notify_waiters();
+        self.try_handoff_all_waiting_pools();
+        true
+    }
+
+    /// Returns `true` when `node_key`'s CRAG side is disabled in `base_snapshot` or has
+    /// `crag_license_ok == false` / `schedulable == false` (and was only admitted because an
+    /// external overlay bypassed CRAG gates for non-CRAG transports like `google_ai_plan`).
+    pub fn is_node_crag_unavailable(&self, node_key: &str) -> bool {
+        let snap = self.config.load();
+        if snap.is_overlay_reenabled(node_key) {
+            return true;
+        }
+        if snap.has_overlay_bypass_crag_license(node_key) {
+            return self.nodes.get(node_key).is_some_and(|rt| {
+                let st = rt.inner.lock();
+                !st.crag_license_ok || !st.schedulable
+            });
+        }
+        false
+    }
+
+    /// Returns `false` when `node_key`'s live runtime state is hard-unavailable
+    /// (permanent ban, `!effective_schedulable()`, `!proxy_ready`, or `!effective_crag_license_ok()`).
+    pub fn is_node_effectively_schedulable(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st.effective_schedulable()
+            && st.proxy_ready
+            && st.effective_crag_license_ok()
+    }
+
+    fn sync_overlay_runtime_flags(
+        &self,
+        bypass_crag_license_nodes: &HashSet<NodeKey>,
+    ) -> Vec<NodeKey> {
+        for nk in bypass_crag_license_nodes {
+            let rt = self.get_or_ensure_node_state(nk);
+            rt.set_bypass_crag_license_gate(true);
+        }
+        let mut newly_unavail = Vec::new();
+        for entry in self.nodes.iter() {
+            let should_bypass = bypass_crag_license_nodes.contains(entry.key());
+            entry.value().set_bypass_crag_license_gate(should_bypass);
+            if !should_bypass {
+                let st = entry.value().inner.lock();
+                if !st.effective_crag_license_ok() || !st.effective_schedulable() {
+                    newly_unavail.push(entry.key().clone());
+                }
+            }
+        }
+        newly_unavail
+    }
+
+    /// Overlay standalone Rust-owned nodes (e.g. Google AI Plan standalone accounts) on top of
+    /// the current topology WITHOUT touching `config_version` or `control_plane_bootstrapped`.
+    ///
+    /// - Preserves Node control-plane `config_version` monotonicity (`bootstrap` & `sync_config`
+    ///   automatically re-apply all registered external overlays atomically).
+    /// - Removes deleted standalone nodes immediately and evicts their sticky bindings.
+    /// - Marks `bootstrapped = true` when at least one overlay node exists so standalone-only
+    ///   gateways can serve traffic without CRAGGemini or hosted Node.
+    pub fn sync_external_nodes(
+        &self,
+        namespace: &str,
+        nodes: Vec<BackendNodeConfig>,
+        pool_ids: &[&str],
+    ) -> bool {
+        self.sync_external_nodes_with_augments(namespace, nodes, Vec::new(), pool_ids)
+    }
+
+    /// Version-neutral external topology overlay supporting both standalone nodes (`nodes`) and
+    /// existing-node augmentations (`augments`, e.g. advertising Google AI Plan models and
+    /// bypassing CRAG-side disable/license gates on explicitly `google_ai_plan`-routed shared
+    /// accounts without mutating `config_version` or `control_plane_bootstrapped`).
+    pub fn sync_external_nodes_with_augments(
+        &self,
+        namespace: &str,
+        nodes: Vec<BackendNodeConfig>,
+        augments: Vec<ExistingNodeAugment>,
+        pool_ids: &[&str],
+    ) -> bool {
+        let now = self.now_ms();
+        let overlay_node_keys: HashSet<NodeKey> =
+            nodes.iter().map(|n| n.node_key.clone()).collect();
+        for node in &nodes {
+            let _ = self.get_or_ensure_node_state(&node.node_key);
+        }
+        for aug in &augments {
+            if aug.bypass_crag_license_gate {
+                let _ = self.get_or_ensure_node_state(&aug.node_key);
+            }
+        }
+
+        let (node_meta, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            let prev_overlay = topo.overlays.get(namespace);
+            let empty_incoming = nodes.is_empty() && augments.is_empty();
+            let same_overlay = match prev_overlay {
+                None => empty_incoming,
+                Some(prev) => {
+                    prev.pool_ids.len() == pool_ids.len()
+                        && prev
+                            .pool_ids
+                            .iter()
+                            .zip(pool_ids.iter())
+                            .all(|(a, b)| a.as_str() == *b)
+                        && prev.augments == augments
+                        && prev.nodes.len() == nodes.len()
+                        && prev.nodes.iter().zip(nodes.iter()).all(|(a, b)| {
+                            a.node_key == b.node_key
+                                && a.enabled == b.enabled
+                                && a.weight_tier == b.weight_tier
+                                && a.sub_weight == b.sub_weight
+                                && a.supported_models == b.supported_models
+                                && a.capacity.max_concurrency == b.capacity.max_concurrency
+                        })
+                }
+            };
+            if same_overlay && (nodes.is_empty() || self.bootstrapped.load(Ordering::Acquire)) {
+                return false;
+            }
+
+            if empty_incoming {
+                topo.overlays.remove(namespace);
+            } else {
+                topo.overlays.insert(
+                    namespace.to_owned(),
+                    ExternalNodeOverlay {
+                        nodes,
+                        augments,
+                        pool_ids: pool_ids.iter().map(|&p| CompactString::from(p)).collect(),
+                    },
+                );
+            }
+
+            let cur = self.config.load();
+            let merged = topo.build_merged();
+            let has_nodes = !merged.snapshot.nodes.is_empty();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
+            self.config.store(Arc::new(indexed));
+            if has_nodes {
+                self.bootstrapped.store(true, Ordering::Release);
+            }
+            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in node_meta {
+            if overlay_node_keys.contains(&nk) {
+                let rt = self.get_or_ensure_node_state(&nk);
+                rt.apply_config_sync(max_conc);
+                health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+            }
+        }
+        let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
+        for nk in &evict_nodes {
+            self.unbind_all_sticks_for_node(nk);
+        }
+        for nk in &bypass_evict_nodes {
+            if !evict_nodes.contains(nk) {
+                self.unbind_all_sticks_for_node(nk);
+            }
+        }
+        for (pid, nk) in &evict_pool_nodes {
+            self.unbind_pool_sticks_for_node(pid, nk);
+        }
+        self.config_notify.notify_waiters();
+        self.try_handoff_all_waiting_pools();
+        true
+    }
+
     /// `/internal/v1/bootstrap`: Full warm-up, orphan epoch lease reaping (also releasing
     /// associated SessionGates!), sticky/penalty/telemetry hydration.
     pub fn bootstrap(&self, mut req: BootstrapRequest) -> BootstrapResponse {
@@ -408,24 +1225,48 @@ impl SchedulerEngine {
             }
         }
 
-        // 2. Store role, epoch, node states, and compiled snapshot
+        // 2. Store role, epoch, node states, and compiled snapshot (preserving external overlays)
         *self.role.lock() = req.role;
         self.events.set_epoch(&req.controller_epoch);
 
         for node in &req.config_snapshot.nodes {
-            let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.apply_config_sync(node.capacity.max_concurrency);
-            health::mark_provider_healthy(&self.provider_last_healthy, node.provider, now);
+            let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let indexed = IndexedSnapshot::from_config_with_nodes(req.config_snapshot, &self.nodes);
-        let daily_tz = indexed
-            .raw
-            .anthropic_quota
-            .as_ref()
-            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
-            .unwrap_or_else(|| CompactString::const_new("UTC"));
-        self.config.store(Arc::new(indexed));
+        let (daily_tz, merged_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            topo.base_snapshot = req.config_snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let daily_tz = indexed
+                .raw
+                .anthropic_quota
+                .as_ref()
+                .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+                .unwrap_or_else(|| CompactString::const_new("UTC"));
+            self.config.store(Arc::new(indexed));
+            (daily_tz, node_meta, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
+            health::mark_provider_healthy(&self.provider_last_healthy, provider, now);
+        }
+        let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
         // 3. Hydrate live sticky bindings (without marking dirty in DirtyDeltaRing!)
         let mut sticky_loaded = 0usize;
@@ -453,6 +1294,7 @@ impl SchedulerEngine {
                     self.record_node_recent_session(
                         &binding.node_key,
                         &binding.identity_id,
+                        binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
@@ -558,6 +1400,10 @@ impl SchedulerEngine {
         self.daily_ledger
             .hydrate_creations(&req.daily_session_creations, &daily_tz, now);
 
+        // 6b. Hydrate long-lived credential health states (no delta emit, no breaker incident)
+        self.health_tracker
+            .hydrate(&req.credential_health_states, now);
+
         // 7. Evict hydrated sticky bindings targeting nodes/members that are already
         //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
         let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
@@ -593,6 +1439,8 @@ impl SchedulerEngine {
         }
 
         self.bootstrapped.store(true, Ordering::Release);
+        self.control_plane_bootstrapped
+            .store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
 
@@ -654,6 +1502,7 @@ impl SchedulerEngine {
                     self.record_node_recent_session(
                         &binding.node_key,
                         &binding.identity_id,
+                        binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
@@ -796,75 +1645,63 @@ impl SchedulerEngine {
 
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
-        let cur = self.config.load();
-        let cur_ver = cur.config_version();
-        if req.config_version <= cur_ver {
-            return ConfigSyncResponse {
-                ok: true,
-                applied: false,
-                config_version: cur_ver,
-            };
+        let now = self.now_ms();
+        for node in &req.config_snapshot.nodes {
+            let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let now = self.now_ms();
-        req.config_snapshot.config_version = req.config_version;
-        for node in &req.config_snapshot.nodes {
-            let rt = self.get_or_ensure_node_state(&node.node_key);
-            rt.apply_config_sync(node.capacity.max_concurrency);
+        let (merged_nodes, evict_nodes, evict_pool_nodes, bypass_crag_license_nodes) = {
+            let mut topo = self.topology_overlay.lock();
+            let cur = self.config.load();
+            let cur_ver = cur.config_version();
+            if req.config_version <= cur_ver {
+                return ConfigSyncResponse {
+                    ok: true,
+                    applied: false,
+                    config_version: cur_ver,
+                };
+            }
+
+            req.config_snapshot.config_version = req.config_version;
+            topo.base_snapshot = req.config_snapshot;
+            let merged = topo.build_merged();
+            let node_meta: Vec<(NodeKey, u32, Provider)> = merged
+                .snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.node_key.clone(), n.capacity.max_concurrency, n.provider))
+                .collect();
+            let bypass_set = merged.bypass_crag_license_nodes;
+            let indexed = IndexedSnapshot::from_config_with_nodes_and_overlay(
+                merged.snapshot,
+                &self.nodes,
+                merged.overlay_reenabled_nodes,
+                merged.overlay_added_models,
+                bypass_set.clone(),
+            );
+            let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
+            self.config.store(Arc::new(indexed));
+            self.bootstrapped.store(true, Ordering::Release);
+            self.control_plane_bootstrapped
+                .store(true, Ordering::Release);
+            (node_meta, evict_nodes, evict_pool_nodes, bypass_set)
+        };
+
+        for (nk, max_conc, provider) in merged_nodes {
+            let rt = self.get_or_ensure_node_state(&nk);
+            rt.apply_config_sync(max_conc);
             self.provider_last_healthy
-                .entry(node.provider)
+                .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
-
-        let indexed = IndexedSnapshot::from_config_with_nodes(req.config_snapshot, &self.nodes);
-        let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
-        for old_node in &cur.raw.nodes {
-            let removed_or_disabled = indexed
-                .get_node(&old_node.node_key)
-                .is_none_or(|n| !n.enabled);
-            if removed_or_disabled && !evict_nodes.contains(&old_node.node_key) {
-                evict_nodes.push(old_node.node_key.clone());
-            }
-        }
-        for new_node in &indexed.raw.nodes {
-            if !new_node.enabled
-                && cur
-                    .get_node(&new_node.node_key)
-                    .is_none_or(|old| old.enabled)
-                && !evict_nodes.contains(&new_node.node_key)
-            {
-                evict_nodes.push(new_node.node_key.clone());
-            }
-        }
-        let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
-        for old_pool in &cur.raw.pools {
-            let new_pool = indexed.get_pool(&old_pool.id);
-            for old_member in &old_pool.members {
-                let removed_or_disabled = new_pool.is_none_or(|np| {
-                    np.members
-                        .iter()
-                        .find(|m| m.node_key == old_member.node_key)
-                        .is_none_or(|nm| !nm.enabled)
-                });
-                if removed_or_disabled {
-                    evict_pool_nodes.push((old_pool.id.clone(), old_member.node_key.clone()));
-                }
-            }
-        }
-        for new_pool in &indexed.raw.pools {
-            for new_member in &new_pool.members {
-                if !new_member.enabled {
-                    let pair = (new_pool.id.clone(), new_member.node_key.clone());
-                    if !evict_pool_nodes.contains(&pair) {
-                        evict_pool_nodes.push(pair);
-                    }
-                }
-            }
-        }
-
-        self.config.store(Arc::new(indexed));
+        let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &evict_nodes {
             self.unbind_all_sticks_for_node(nk);
+        }
+        for nk in &bypass_evict_nodes {
+            if !evict_nodes.contains(nk) {
+                self.unbind_all_sticks_for_node(nk);
+            }
         }
         for (pid, nk) in &evict_pool_nodes {
             self.unbind_pool_sticks_for_node(pid, nk);
@@ -937,28 +1774,62 @@ impl SchedulerEngine {
                 .or_else(|| infer_node_type_from_key(&upd.node_key));
             let owned = node_type.is_some_and(|nt| self.is_dataplane_owned(nt));
             let control_plane_only = owned && source != TelemetrySource::DataPlane;
+            let health_mode = node_type
+                .map(|nt| snap.raw.credential_health.mode_for_node_type(nt))
+                .unwrap_or(CredentialHealthMode::Off);
+            let allow_enable = if health_mode != CredentialHealthMode::Off
+                && source == TelemetrySource::ControlPlane
+                && upd.schedulable == Some(true)
+            {
+                self.health_tracker
+                    .can_accept_control_plane_enable(&upd.node_key, now)
+            } else {
+                true
+            };
+            let guarded_upd;
+            let effective_upd = if !allow_enable && health_mode == CredentialHealthMode::Enforce {
+                let mut clone = upd.clone();
+                // Strip re-enable without forcing `Some(false)`, so a `SuspectedBan` node
+                // (which keeps `schedulable == true` and relies on 5m cooldown) can recheck after 5m.
+                clone.schedulable = None;
+                clone.unschedulable_reason = None;
+                guarded_upd = clone;
+                &guarded_upd
+            } else {
+                if !allow_enable && health_mode == CredentialHealthMode::Shadow {
+                    if let Some(nt) = node_type {
+                        self.health_tracker.record_control_plane_enable_shadow_diff(
+                            nt,
+                            &upd.node_key,
+                            now,
+                        );
+                    }
+                }
+                upd
+            };
 
             let rt = self.get_or_ensure_node_state(&upd.node_key);
             let was_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let became_freer = rt.apply_telemetry_scoped_synced(upd, control_plane_only, source);
+            let became_freer =
+                rt.apply_telemetry_scoped_synced(effective_upd, control_plane_only, source);
             let now_hard_unavail = {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
             if now_hard_unavail
                 && (!was_hard_unavail
-                    || upd.schedulable == Some(false)
-                    || upd.proxy_ready == Some(false)
-                    || upd.crag_license_ok == Some(false))
+                    || effective_upd.schedulable == Some(false)
+                    || effective_upd.proxy_ready == Some(false)
+                    || effective_upd.crag_license_ok == Some(false))
                 && !unschedulable_nodes.contains(&upd.node_key)
             {
                 unschedulable_nodes.push(upd.node_key.clone());
             }
             if !control_plane_only {
-                if let Some(used) = upd.daily_sessions_used {
+                if let Some(used) = effective_upd.daily_sessions_used {
                     let acc_key = node_cfg
                         .map(DailySessionLedger::account_key)
                         .unwrap_or_else(|| upd.node_key.clone());
@@ -1188,18 +2059,9 @@ impl SchedulerEngine {
         // 2. Apply failure attribution & poison detection BEFORE waking waiters on the failed node
         //    so any new cooldown/sink is already visible to woken waiters!
         let failure_snap = self.config.load();
-        if let FailureVerdict::PoisonAbort(reason) = health::apply_failure(
-            &old_lease,
-            &req.failure,
-            Some(failure_snap.as_ref()),
-            &self.nodes,
-            &self.poison_tracker,
-            &self.provider_last_healthy,
-            &self.sink_seq,
-            &self.delta_ring,
-            &self.events,
-            now,
-        ) {
+        if let FailureVerdict::PoisonAbort(reason) =
+            self.apply_failure_with_health(&old_lease, &req.failure, failure_snap.as_ref(), now)
+        {
             self.try_handoff_for_node(&old_lease.node_key);
             return Err(ScheduleError::PoisonAbort { reason });
         }
@@ -1463,10 +2325,8 @@ impl SchedulerEngine {
             .remove_if(session_key, |_, v| v.pinned_node == *node_key)
             .is_some();
         if removed {
-            let idx_key = (session_key.model_family, session_key.session_id.clone());
-            self.session_latest_stick.remove_if(&idx_key, |_, v| {
-                v.pool_id == session_key.pool_id && v.node_key == *node_key
-            });
+            // Preserve `session_latest_stick` (matching `unbind_sticks_matching`) so the replacement
+            // attempt & subsequent turns still see `prior_node_key` and monotonic `sticky_generation`.
             self.remove_node_recent_session(node_key, &session_key.session_id);
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
                 scope_kind: StickyScopeKind::Session,
@@ -1513,6 +2373,7 @@ impl SchedulerEngine {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         };
         let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
@@ -1752,6 +2613,7 @@ impl SchedulerEngine {
                         &self.nodes,
                         &s_key,
                         parent_key.as_ref(),
+                        req.machine_id.as_deref(),
                         now,
                         cur_pool
                             .unbound_idle_first_window_seconds
@@ -2425,6 +3287,7 @@ impl SchedulerEngine {
                 member_role: cand.member_role,
                 weight_tier_override: Some(cand.effective_weight_tier),
                 sub_weight_override: Some(cand.sub_weight),
+                prompt_mask_override: None,
                 member_order: cand.member_order,
             });
         self.try_reserve_slot(
@@ -2554,10 +3417,10 @@ impl SchedulerEngine {
                             && now.saturating_sub(st.last_probe_at_ms)
                                 < admission::PROBE_ONE_MIN_INTERVAL_MS)
                         || st.permanent_unschedulable
-                        || !st.schedulable
+                        || !st.effective_schedulable()
                         || !st.active_hours_ok
                         || !st.proxy_ready
-                        || !st.crag_license_ok
+                        || !st.effective_crag_license_ok()
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)
                     {
@@ -2703,6 +3566,10 @@ impl SchedulerEngine {
                 }
                 if !req.is_ephemeral_probe {
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
+                    if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
+                        st.active_session_machines
+                            .insert(session_key.clone(), CompactString::from(mid));
+                    }
                     if let Some(pk) = parent_key.as_ref() {
                         *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                     } else {
@@ -2825,6 +3692,7 @@ impl SchedulerEngine {
             if let Some(cnt) = st.active_sessions.get_mut(session_key) {
                 if *cnt <= 1 {
                     st.active_sessions.remove(session_key);
+                    st.active_session_machines.remove(session_key);
                 } else {
                     *cnt -= 1;
                 }
@@ -3710,11 +4578,18 @@ impl SchedulerEngine {
                 self.record_node_recent_session(
                     &pinned_node,
                     &s_key.session_id,
+                    lease_snapshot.machine_id.as_deref(),
                     now,
                     expires_at_ms,
                 );
                 if let Some(sn) = stand_in_node.as_ref() {
-                    self.record_node_recent_session(sn, &s_key.session_id, now, expires_at_ms);
+                    self.record_node_recent_session(
+                        sn,
+                        &s_key.session_id,
+                        lease_snapshot.machine_id.as_deref(),
+                        now,
+                        expires_at_ms,
+                    );
                 }
                 self.delta_ring.record_sticky_upsert(dto);
             }
@@ -3795,12 +4670,35 @@ impl SchedulerEngine {
                 quota_headers: req.quota_headers,
                 cooldown_scope: req.cooldown_scope,
                 exit_id: req.exit_id,
+                wording_only_ban: req.wording_only_ban,
+                upstream_reason: req.upstream_reason,
+                action_url: req.action_url,
+                html_or_edge_403: req.html_or_edge_403,
+                quota_exhausted_confirmed: req.quota_exhausted_confirmed,
             })
         } else {
             if let Some(qh) = req.quota_headers {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
-                    if let Some(rt) = self.nodes.get(&lease.node_key) {
+                    let node_type = lease.node_type;
+                    let node_key = lease.node_key.clone();
+                    if let Some(rt) = self.nodes.get(&node_key) {
                         health::apply_quota_headers(&rt, &qh);
+                    }
+                    if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
+                    {
+                        let snap = self.config.load();
+                        if snap.raw.credential_health.mode_for_node_type(node_type)
+                            != CredentialHealthMode::Off
+                        {
+                            let _ = self.health_tracker.observe_quota_recovery(
+                                node_type,
+                                &node_key,
+                                credential_health::Scope::Model("claude-fable-5".to_owned()),
+                                &snap.raw,
+                                &self.delta_ring,
+                                self.now_ms(),
+                            );
+                        }
                     }
                 }
             }
@@ -3902,6 +4800,34 @@ impl SchedulerEngine {
                 self.clear_pool_probe_timestamp(&lease.resolved_pool_id);
             }
             health::mark_provider_healthy(&self.provider_last_healthy, lease.provider, now);
+            if lease.committed {
+                let snap = self.config.load();
+                let mode = snap
+                    .raw
+                    .credential_health
+                    .mode_for_node_type(lease.node_type);
+                if mode != CredentialHealthMode::Off {
+                    let out = self.health_tracker.observe_inference_success(
+                        lease.node_type,
+                        &lease.node_key,
+                        &snap.raw,
+                        &self.delta_ring,
+                        now,
+                    );
+                    if mode == CredentialHealthMode::Enforce
+                        && out.verdict.is_some_and(|v| !v.quarantined)
+                    {
+                        if let Some(rt) = self.nodes.get(&lease.node_key) {
+                            let mut st = rt.inner.lock();
+                            if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
+                                st.node_cooldown_until_ms = 0;
+                                st.node_cooldown_reason = None;
+                                st.sync_fast(&rt.fast);
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             let node_fault = outcome == ReleaseOutcome::Error
                 && failure.is_some_and(|f| {
@@ -3922,18 +4848,7 @@ impl SchedulerEngine {
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
                     let failure_snap = self.config.load();
-                    health::apply_failure(
-                        &lease,
-                        f,
-                        Some(failure_snap.as_ref()),
-                        &self.nodes,
-                        &self.poison_tracker,
-                        &self.provider_last_healthy,
-                        &self.sink_seq,
-                        &self.delta_ring,
-                        &self.events,
-                        now,
-                    );
+                    self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
                     if self.is_node_hard_unavailable(
                         &lease.node_key,
                         Some(failure_snap.as_ref()),
@@ -4217,6 +5132,7 @@ impl SchedulerEngine {
 
     /// `POST /internal/v1/admin/unrest`
     pub fn unrest(&self, req: UnrestRequest) -> UnrestResponse {
+        let now = self.now_ms();
         let resp = health::unrest_node(
             &self.nodes,
             &self.delta_ring,
@@ -4225,6 +5141,25 @@ impl SchedulerEngine {
             req.model_scope.as_deref(),
             req.permanent_only,
         );
+        if req.credential_replaced {
+            let _ = self.health_tracker.credential_replaced_request(
+                &HealthCredentialReplacedRequest {
+                    node_key: req.node_key.clone(),
+                    channel: None,
+                    source: None,
+                    observed_at_ms: Some(now),
+                },
+                &self.delta_ring,
+                now,
+            );
+        } else {
+            let _ = self.health_tracker.clear_recoverable_node(
+                &req.node_key,
+                req.clear_ban || req.permanent_only,
+                &self.delta_ring,
+                now,
+            );
+        }
         self.try_handoff_for_node(&req.node_key);
         resp
     }
@@ -4297,8 +5232,13 @@ impl SchedulerEngine {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 };
+                let health_mode = snap.raw.credential_health.mode_for_node_type(cfg.node_type);
+                let health_verdict = (health_mode != CredentialHealthMode::Off)
+                    .then(|| self.health_tracker.verdict_json_for(&cfg.node_key, now))
+                    .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let (cls, _) = admission::classify_node_with_state(
@@ -4413,6 +5353,8 @@ impl SchedulerEngine {
                         effective_sub_weight,
                         main_pool,
                         restriction_until_ms: cls.restriction_until_ms,
+                        health_verdict,
+                        health_mode: Some(health_mode),
                     }
                 } else {
                     let (cls, _) = admission::classify_node_with_state(
@@ -4467,6 +5409,8 @@ impl SchedulerEngine {
                         effective_sub_weight,
                         main_pool,
                         restriction_until_ms: cls.restriction_until_ms,
+                        health_verdict,
+                        health_mode: Some(health_mode),
                     }
                 }
             })
@@ -4645,6 +5589,7 @@ impl SchedulerEngine {
             nodes,
             pools,
             main_pools,
+            health_breakers: Some(self.health_tracker.breaker_snapshot_json(now)),
         }
     }
 
@@ -4661,6 +5606,14 @@ impl SchedulerEngine {
         self.nodes
             .get(node_key)
             .map(|rt| rt.inner.lock().active_sessions.len())
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests & observability to inspect how many active sessions on a node carry a machine id.
+    pub fn node_active_session_machines(&self, node_key: &str) -> usize {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().active_session_machines.len())
             .unwrap_or(0)
     }
 
@@ -4804,4 +5757,171 @@ fn format_node_key_for_platform(platform: &str, vm_id: &str) -> Option<NodeKey> 
         return None;
     };
     Some(NodeKey::from(format!("{prefix}:{vm_id}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scheduler_proto::{
+        ApiKeyScope, NodeCapacityConfig, NodeTelemetryUpdate, ProviderScope, SystemPromptMode,
+        WeightTierMode,
+    };
+
+    fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
+        AcquireRequest {
+            request_id: CompactString::const_new("req-db-hydrate-1"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep-1"),
+            min_config_version: 0,
+            origin_pool_id: PoolId::from(pool_id),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope {
+                api_key_id: CompactString::const_new("ak_test"),
+                pool_binding_mode: scheduler_proto::PoolBindingMode::LegacyScope,
+                allowed_pool_ids: vec![PoolId::from(pool_id)],
+                ..Default::default()
+            },
+            model: CompactString::from(model),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            machine_id: None,
+            session_id: CompactString::const_new("sess-1"),
+            legacy_session_id: None,
+            session_id_source: None,
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: true,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: Vec::new(),
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: Vec::new(),
+            skip_session_gate: false,
+            session_affinity_first: true,
+            continuing_node_keys: Vec::new(),
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bootstrap() {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        assert!(!engine.health().bootstrapped);
+        assert!(!engine.is_control_plane_bootstrapped());
+
+        let node_key = NodeKey::from("claude_vm:vm-db-1");
+        let db_snap = ConfigSnapshot {
+            config_version: 99, // hydrate_topology_from_db must pin to 0 before Node push
+            pools: vec![PoolConfig {
+                id: PoolId::from("__virtual_claude__"),
+                slug: CompactString::const_new("__virtual_claude__"),
+                name: CompactString::const_new("Virtual Legacy Claude"),
+                provider_scope: ProviderScope::Anthropic,
+                main_pool: Some(MainPoolKind::Anthropic),
+                system_prompt_mode: SystemPromptMode::InheritGlobal,
+                members: vec![PoolMemberConfig {
+                    node_key: node_key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-db-1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 0,
+                }],
+                ..Default::default()
+            }],
+            nodes: vec![BackendNodeConfig {
+                node_key: node_key.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-db-1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: Some(CompactString::const_new("__platform__")),
+                plan_tier: Some(CompactString::const_new("max")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 5,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: Vec::new(),
+                capacity: NodeCapacityConfig::default(),
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: Vec::new(),
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            ..Default::default()
+        };
+
+        assert!(engine.hydrate_topology_from_db(db_snap.clone()));
+        assert!(engine.health().bootstrapped);
+        assert_eq!(engine.health().config_version, 0);
+        assert!(!engine.is_control_plane_bootstrapped());
+
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: node_key.clone(),
+                    schedulable: Some(true),
+                    proxy_ready: Some(true),
+                    ..Default::default()
+                }],
+            },
+        );
+        let acq = engine
+            .acquire(minimal_acquire_req(
+                "__virtual_claude__",
+                "claude-sonnet-4-6",
+            ))
+            .await
+            .expect("DB-hydrated topology must serve acquire before Node bootstrap");
+        assert_eq!(acq.selected_node.node_key, node_key);
+        let _ = engine.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        // Hosted Node bootstrap supersedes DB hydration and blocks subsequent DB overwrites.
+        let cp_snap = ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool_cp_only"),
+                slug: CompactString::const_new("pool_cp_only"),
+                name: CompactString::const_new("Control Plane Pool"),
+                provider_scope: ProviderScope::Anthropic,
+                main_pool: Some(MainPoolKind::Anthropic),
+                members: Vec::new(),
+                ..Default::default()
+            }],
+            nodes: Vec::new(),
+            ..Default::default()
+        };
+        let boot = engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-cp"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: cp_snap,
+            ..Default::default()
+        });
+        assert!(boot.bootstrapped);
+        assert_eq!(boot.config_version, 1);
+        assert!(engine.is_control_plane_bootstrapped());
+        assert!(
+            !engine.hydrate_topology_from_db(db_snap),
+            "hydrate_topology_from_db must become no-op once control-plane bootstrap landed"
+        );
+        assert_eq!(engine.health().config_version, 1);
+    }
 }

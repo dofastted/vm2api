@@ -208,3 +208,46 @@ func TestSessionCodeProxyOverrideUsesLocalEgress(t *testing.T) {
 		t.Fatalf("requests = %d", fixture.requests)
 	}
 }
+
+func TestSessionCodeRejectsAuthorizeStateMismatch(t *testing.T) {
+	for _, redirectURI := range []string{
+		"https://platform.claude.com/oauth/code/callback?code=code-1&state=wrong-state",
+		"https://platform.claude.com/oauth/code/callback?code=code-1",
+	} {
+		fixture := &sessionCodeFixture{
+			orgsStatus:      http.StatusOK,
+			orgsBody:        `[{"uuid":"org-1"}]`,
+			authorizeStatus: http.StatusOK,
+			authorizeBody:   `{"redirect_uri":"` + redirectURI + `"}`,
+		}
+		envelope := runSessionCodeFixture(t, fixture, sessionCodeInputJSON)
+		if envelope.OK {
+			t.Fatalf("expected state mismatch rejection for %s, got %+v", redirectURI, envelope)
+		}
+		body, _ := envelope.Body.(map[string]any)
+		errBody, _ := body["error"].(map[string]any)
+		if errBody["code"] != "authorize_state_mismatch" {
+			t.Fatalf("error code = %v, want authorize_state_mismatch", errBody["code"])
+		}
+	}
+}
+
+func TestSessionCodeRejectsNilOrgUUIDAndInjectedCookieCharsWithoutNetwork(t *testing.T) {
+	for _, badInput := range []string{
+		`{"session_key":"sk-ant-sid01-test; evil=1","scope":"user:inference","state":"s1","code_challenge":"c1"}`,
+		`{"session_key":"sk-ant-sid01-test=extra","scope":"user:inference","state":"s1","code_challenge":"c1"}`,
+		`{"session_key":"sk-ant-sid01-test","org_uuid":"00000000-0000-0000-0000-000000000000","scope":"user:inference","state":"s1","code_challenge":"c1"}`,
+	} {
+		fixture := &sessionCodeFixture{}
+		server := newSessionCodeServer(t, fixture)
+		t.Setenv(claudeOAuthBaseEnv, server.URL)
+		cfg := config.Config{TestEndpoints: true, EgressMode: "transparent"}
+		var out bytes.Buffer
+		if code := runSessionCode(cfg, strings.NewReader(badInput), &out); code != 2 {
+			t.Fatalf("expected exit 2 for %s, got %d (%s)", badInput, code, out.String())
+		}
+		if fixture.requests != 0 {
+			t.Fatalf("expected 0 network requests for %s, got %d", badInput, fixture.requests)
+		}
+	}
+}

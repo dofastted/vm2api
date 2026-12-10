@@ -3,8 +3,11 @@ import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
+  CredentialHealthMode,
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
+  HealthVerdict,
+  LiveModelCooldown,
   VmCircuit,
 } from '@/types/panel-vm'
 import {
@@ -54,6 +57,7 @@ import {
 import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
+import { GoogleAiPlanAccountCard } from '@/features/settings/google-ai-plan-section'
 import { geminiConfigQueryOptions } from '@/features/settings/queries'
 import { usersQueryOptions } from '@/features/users/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
@@ -273,6 +277,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   restricted?: boolean
   restrict_reasons?: string[]
   unavailable_reasons?: string[]
+  health_mode?: CredentialHealthMode | null
+  health_verdict?: HealthVerdict | null
+  model_cooldowns?: LiveModelCooldown[]
   schedule_level?: number
   schedule_level_mode?: 'auto' | 'manual'
   weight?: number
@@ -2245,7 +2252,26 @@ export function GeminiEnvironments({
     )
   if (!inventory.data) return null
   if (!inventory.data.available)
-    return <GeminiStartupStatus inventory={inventory.data} />
+    return (
+      <div className='space-y-3'>
+        <GeminiStartupStatus inventory={inventory.data} />
+        {perms.admin ? (
+          <p className='text-xs text-muted-foreground'>
+            无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
+            独立接入点与独立账号，请前往{' '}
+            <Link
+              to='/settings'
+              search={{ tab: 'gemini-config' }}
+              hash='gemini-google-ai-plan'
+              className='text-primary underline'
+            >
+              设置 → Gemini → 官方转发链路
+            </Link>
+            。
+          </p>
+        ) : null}
+      </div>
+    )
   const awaitingRedemption =
     inventory.data.payload_state === 'awaiting_redemption'
   const isCragSubscription = inventory.data.payload_mode === 'crag_subscription'
@@ -2280,6 +2306,9 @@ export function GeminiEnvironments({
       {!isImport ? <AntigravityUsage environment={environment} /> : null}
       {!isImport ? (
         <GeminiBasicPrefs environment={environment} busy={busy} />
+      ) : null}
+      {!isImport && perms.admin ? (
+        <GoogleAiPlanAccountCard envId={environment.id} />
       ) : null}
       <GeminiIdentitySection
         environment={environment}
