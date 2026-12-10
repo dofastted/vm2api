@@ -110,13 +110,17 @@ export function keyScopeFromRecord(rec) {
   if (!rec) return { group_type: 'all', allowed_vms: [], vm_pool_id: null }
   const group_type = normalizeGroupType(rec.group_type) || 'all'
   const vm_pool_id = group_type === 'gemini' ? null : poolIdOf(rec.vm_pool_id)
-  const tier = normalizePermissionTier(rec.permission_tier, { fallback: 'platform' })
+  const owner_id = normalizeOwnerId(rec.owner_id)
+  const explicitTier = normalizePermissionTier(rec.permission_tier, { fallback: null })
+  let tier = explicitTier || (owner_id ? 'tenant' : 'platform')
+  if (owner_id && tier === 'platform') tier = 'tenant'
   const pinnedVms = parseAllowedVms(rec.allowed_vms)
   const keepAllVms = tier === 'resource' && group_type === 'all' && pinnedVms.length > 0
   return {
     group_type,
     allowed_vms: vm_pool_id || group_type === 'gemini' || (group_type === 'all' && !keepAllVms) ? [] : pinnedVms,
     vm_pool_id,
+    ...(tier !== 'platform' ? { permission_tier: tier } : {}),
   }
 }
 
@@ -178,7 +182,7 @@ function defaultPoolLookup(id) {
   }
   const cache = getCacheRuntime()
   if (cache?.client?.enabled && (db.engine === 'postgres' || cache.client.hasRedis)) {
-    return cache.entity.getPoolAccessSync(`vmpool:${id}`, load)
+    return cache.entity.getPoolAccessSync(`${poolEntityScopePrefix(db)}vmpool:${id}`, load)
   }
   return load()
 }
