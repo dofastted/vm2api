@@ -3618,7 +3618,8 @@ server.listen(cfg.port, cfg.host, () => {
           checkingGeminiAccounts = false
         }
       }
-      const checkTimer = setInterval(checkGemini, 60_000)
+      // Run every 30s so proactive 60s token-refresh checks reliably fire before agy's ~10s internal refresh.
+      const checkTimer = setInterval(checkGemini, 30_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
 
