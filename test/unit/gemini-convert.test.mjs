@@ -4656,3 +4656,46 @@ test('Gemini routes preserve overloaded_error type when internal 503s rewrite to
   assert.equal(rRate.statusCode, 429)
   assert.equal(rRate.body.error.type, 'rate_limit_error')
 })
+
+test('a history functionCall without a name is repaired from its functionResponse or dropped, not a 400', () => {
+  const parse = (contents) =>
+    parseInboundToGemini('gemini', { contents }, { routeModel: 'gemini-4-hydrogen', routeStream: false })
+  const toolCalls = (ir) => ir.messages.flatMap((m) => m.parts).filter((p) => p.kind === 'tool_call')
+
+  // Repaired: the answer with the same id carries the name.
+  const repaired = parse([
+    { role: 'user', parts: [{ text: 'read it' }] },
+    { role: 'model', parts: [{ functionCall: { id: 'call_1', args: { file_path: 'a.txt' } } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'call_1', name: 'read_file', response: { output: 'x' } } }] },
+    { role: 'user', parts: [{ text: 'go on' }] },
+  ])
+  assert.deepEqual(
+    toolCalls(repaired).map((p) => [p.id, p.name]),
+    [['call_1', 'read_file']],
+  )
+  const out = buildGeminiRequest(repaired, { target: 'gemini' })
+  const calls = out.contents.flatMap((c) => c.parts || []).filter((p) => p.functionCall)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].functionCall.name, 'read_file')
+
+  // Dropped: a call nobody answered (a cut-off stream the client kept); the rest of the history stays.
+  const dropped = parse([
+    { role: 'user', parts: [{ text: 'list it' }] },
+    {
+      role: 'model',
+      parts: [{ text: 'looking' }, { functionCall: { args: { dir_path: '.' } } }],
+    },
+    { role: 'user', parts: [{ text: 'go on' }] },
+  ])
+  assert.deepEqual(toolCalls(dropped), [])
+  assert.ok(dropped.messages.some((m) => m.role === 'assistant' && m.parts.some((p) => p.kind === 'text')))
+
+  // A model turn that held only the nameless call disappears instead of leaving an empty turn.
+  const emptied = parse([
+    { role: 'user', parts: [{ text: 'list it' }] },
+    { role: 'model', parts: [{ functionCall: { args: { dir_path: '.' } } }] },
+    { role: 'user', parts: [{ text: 'go on' }] },
+  ])
+  assert.ok(emptied.messages.every((m) => m.parts.length > 0))
+  assert.equal(toolCalls(emptied).length, 0)
+})
