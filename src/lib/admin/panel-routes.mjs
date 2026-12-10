@@ -120,7 +120,7 @@ import {
   getCodexKernelMode,
   getSharedCodexKernelInfo,
   removeSharedCodexAccount,
-  sharedCodexKernelPaths,
+  resolveSharedCodexKernelTarget,
   stopCodexKernel,
   upsertSharedCodexAccount,
 } from '../transport/codex-kernel-supervisor.mjs'
@@ -1864,19 +1864,12 @@ export function createPanelHandler(ctx) {
       return { rust: missing }
     }
     if (isCodexVm(vm)) {
-      const mode = (ctx.codexKernelOps?.getCodexKernelMode || getCodexKernelMode)()
-      const sharedInfo = (ctx.codexKernelOps?.getSharedCodexKernelInfo || getSharedCodexKernelInfo)({
+      const { mode, sharedInfo, target } = resolveSharedCodexKernelTarget({
         projectRoot: cfg.paths.project,
+        getMode: ctx.codexKernelOps?.getCodexKernelMode,
+        getInfo: ctx.codexKernelOps?.getSharedCodexKernelInfo,
       })
-      const sharedPaths = sharedCodexKernelPaths({ projectRoot: cfg.paths.project })
-      const sharedSocket =
-        sharedInfo?.socketPath || (fs.existsSync(sharedPaths.socketPath) ? sharedPaths.socketPath : null)
-      if (mode === 'shared' && sharedSocket) {
-        const target = {
-          mode: 'shared',
-          socketPath: sharedSocket,
-          tokenPath: sharedInfo?.tokenPath || sharedPaths.tokenPath,
-        }
+      if (mode === 'shared' && target) {
         const [health, accountHealth] = await Promise.all([
           (ctx.codexKernelOps?.healthCodexKernel || healthCodexKernel)(target, { timeoutMs: 600 }).catch(() => null),
           (ctx.codexKernelOps?.getSharedCodexAccountHealth || getSharedCodexAccountHealth)(target, id, {
