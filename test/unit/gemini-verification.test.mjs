@@ -181,3 +181,65 @@ test('classifyErrorClass keeps recoverable Google verification/location errors o
   )
   assert.equal(classifyErrorClass({ status: 403, errorCode: 'account_suspended' }), 'permanent_ban')
 })
+
+test('panel GET keeps authorized accounts with blocking OAuth error_code unavailable and unschedulable while leaving transient errors available', async () => {
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+    getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+  }
+  const slotPrefs = createGeminiSlotPrefs()
+  const baseEnv = (id, account) => ({
+    id,
+    name: id,
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models: ['gemini-4-neon'],
+    call_models: ['gemini-4-neon'],
+    models_discovered: true,
+    account,
+  })
+  const handler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(data))
+    },
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            baseEnv('gemini-111111111111111111111111', {
+              state: 'error',
+              error_code: 'gemini_oauth_client_mismatch',
+              error_message: 'Unauthorized',
+              http_status: 503,
+              checked_at: '2026-12-10T12:00:00Z',
+            }),
+            baseEnv('gemini-222222222222222222222222', {
+              state: 'error',
+              error_code: 'gemini_proxy_error',
+              error_message: 'proxy timeout',
+              http_status: 502,
+              checked_at: '2026-12-10T12:00:00Z',
+            }),
+          ],
+        }
+      }
+      return {}
+    },
+  })
+  const res = fakeRes()
+  await handler(fakeReq('GET', '/api/panel/gemini'), res, '/api/panel/gemini')
+  assert.equal(res.statusCode, 200)
+  const byId = Object.fromEntries(res.json.data.environments.map((e) => [e.id, e]))
+  assert.equal(byId['gemini-111111111111111111111111'].schedulable, false)
+  assert.equal(byId['gemini-111111111111111111111111'].unschedulable_reason, 'oauth_client_mismatch')
+  assert.equal(byId['gemini-111111111111111111111111'].availability_state, 'unavailable')
+  assert.ok(byId['gemini-111111111111111111111111'].unavailable_reasons.includes('auth_dead'))
+  assert.equal(byId['gemini-222222222222222222222222'].schedulable, true)
+  assert.equal(byId['gemini-222222222222222222222222'].availability_state, 'available')
+})

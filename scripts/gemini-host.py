@@ -2745,7 +2745,6 @@ TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
         "gemini_proxy_error",
         "gemini_upstream_unavailable",
         "gemini_oauth_client_not_configured",
-        "gemini_oauth_client_mismatch",
     }
 )
 
@@ -11404,6 +11403,7 @@ class Host:
             is_transient_error = (
                 account.get("state") == "error"
                 and not account.get("eligibility")
+                and account.get("error_code") != "gemini_oauth_client_mismatch"
                 and (
                     account.get("http_status") in (0, 502, 503, 504)
                     or account.get("error_code") in TRANSIENT_ACCOUNT_CHECK_ERROR_CODES
@@ -11444,6 +11444,7 @@ class Host:
                 for err_key in (
                     "error_code",
                     "error_message",
+                    "error_kind",
                     "http_status",
                     "eligibility",
                     "upstream_reason",
@@ -11452,7 +11453,7 @@ class Host:
                 ):
                     if account.get(err_key) is not None:
                         previous[err_key] = account[err_key]
-                    elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
+                    elif err_key in ("error_code", "error_message", "error_kind", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
                 prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}

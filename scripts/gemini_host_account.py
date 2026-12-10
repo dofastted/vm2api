@@ -652,6 +652,7 @@ def refresh_oauth_token(
     last_error = None
     last_message = None
     last_status = 0
+    revoked_grant = None
     for idx, (client_key_name, token_url, client_id, client_secret, resolved_method) in enumerate(clients):
         form = {
             "client_id": client_id,
@@ -717,6 +718,11 @@ def refresh_oauth_token(
             last_message = _sanitize_error_message(
                 data.get("error_description") or data.get("_transport_error")
             )
+            # Preserve an explicit invalid_grant response across any subsequent fallback
+            # OAuth client attempts so a wrong client's unauthorized_client never masks
+            # a genuinely revoked/expired refresh token.
+            if status in (400, 401) and err_code == "invalid_grant" and revoked_grant is None:
+                revoked_grant = (status, last_message)
             # Align with Antigravity-Manager: back off on 429 rate-limit before a single retry,
             # and confirm invalid_grant once when no fallback OAuth client remains.
             if status == 429 and attempt == 0:
@@ -747,7 +753,7 @@ def refresh_oauth_token(
         break
 
     err_lower = (last_error or "").strip().lower()
-    if last_status == 429:
+    if last_status == 429 and revoked_grant is None:
         out = {
             "state": "error",
             "error": err_lower or "rate_limited",
@@ -756,6 +762,17 @@ def refresh_oauth_token(
         }
         if last_message:
             out["error_message"] = last_message
+        return out
+    if revoked_grant is not None:
+        revoked_status, revoked_message = revoked_grant
+        out = {
+            "state": "reauth_required",
+            "error": "invalid_grant",
+            "error_kind": "grant_revoked",
+            "http_status": revoked_status,
+        }
+        if revoked_message:
+            out["error_message"] = revoked_message
         return out
     if last_status in (400, 401) and err_lower == "invalid_grant":
         out = {
