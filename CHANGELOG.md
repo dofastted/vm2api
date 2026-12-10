@@ -1,5 +1,61 @@
 # Changelog
 
+## 2.0.149 — 2026-12-10 · Rust 原生 Google AI Plan（pi）独立接入点与单账号链路切换、钉选 CRAG 6.0.14 修复逐轮 `output_config.format` 泄漏（#3824、#3821）
+
+- **Rust 原生 Google AI Plan（`pi#12614`）独立接入点与单账号链路切换**（#3824）：
+  - 改前：Gemini 推理流量仅支持原生 CRAGGemini 链路，不支持官方 Google AI Plan（Google Interactions API `:createPerUserQuota` + PKCE/ES256 DPoP OAuth），无法脱离 CRAGGemini 宿主作为独立接入点运行，也不能按账号粒度在官方转发与 CRAGGemini 之间切换或自动回退。
+  - 改后：
+    - **Rust 协议与 OAuth/DPoP（`gateway-platform` / `gateway-upstream`）**：在 Rust 数据面主线完整实现 Google AI Plan 协议栈——固定 4 模型目录（`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon` / `gemini-3.5-flash-lite`）、thinking level 截断、采样参数剥离、`store: false` / `stream: true`、自定义 UA / 请求头 / System Prompt 改写、PKCE S256 + P-256 原始 64B `R||S` DPoP（换码 `jti = base64url(SHA-256(code))`、`peruserquota` scope + OIDC ID Token 校验、刷新双重试含 `DPoP-Nonce` 与时钟偏移）、AES-256-GCM 凭证加密、共享账号代理 fail-closed 解析（`FleetSnapshotStore` → `gemini-host` UDS → PG `proxies`，过滤 `dead` 与保留 `px-local*`）及完整 `pi#12614` 错误分类。
+    - **独立接入点 + 账号粒度路由（`scheduler-core` / `gateway-bin` / `web`）**：新增 `/v1/google-ai-plan/*`（Anthropic Messages + 本地 `count_tokens`、OpenAI Chat、OpenAI Responses、Gemini v1beta、原生 `interactions:createPerUserQuota`、模型目录）与 `/v1beta/interactions:createPerUserQuota`，严格校验 API Key `category=="api"`、`group_type`、pool 绑定、`allowed_gemini_envs` 与 `allowed_models`；调度器通过版本中立外部 overlay 挂载独立账号并增强共享账号（显式 `google_ai_plan` 账号绕过 CRAG 侧 `disabled`/`auth_*`/`crag_license_invalid` 并保留人工 `schedulable=false` 禁用与基线节点遥测）；管理面板（`/api/panel/gemini/google-ai-plan/*` + React UI）支持独立导入账号及按账号切换 `inherit` / `craggemini` / `google_ai_plan` / `auto_fallback`。
+    - **Node 侧零业务逻辑**：仅在 `notify.mjs` / `routing-runtime.mjs` / `routing-config.mjs` / `slot-prefs.mjs` 保留 4 处最小配置防覆盖与 `oauth_client_secret` 脱敏钩子。
+  - **影响提示（OAuth 客户端配置）**：仓库零硬编码第三方 Google OAuth Client ID/Secret；使用 Google AI Plan OAuth 登录前需通过管理面板（`routing.json`）或环境变量 `VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID` / `VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET` 注入，未配置时 fail-fast 返回 `InvalidInput`。现有 CRAGGemini 账号默认保持 `inherit` 原行为不变。
+- **钉选 CRAG 6.0.14 与网关逐轮 `output_config.format` 剥离**（#3821，Fixes #3810，配套闭源内核 `dofastted/crag#85` / `payload-2026.12.10-crag-6.0.14`）：
+  - 改前：`CRAG 6.0.13` 将顶层 `output_config` 整体深拷贝到注入的 `messages[1].output_config`，导致带结构化输出（`output_config.format`）的请求被上游 Anthropic API 拒绝（`HTTP 400 invalid_request_error: messages.1.output_config.format: Extra inputs are not permitted`）；Rust 网关 `cc_native.rs::sanitize_turn_output_config` 亦未剥离 `format`。
+  - 改后：`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选 `payload-2026.12.10-crag-6.0.14`（`CRAG 6.0.14-native-v4`，GitHub Releases + CF R2 双渠道一致，零密钥轮换），内核与 Rust 网关 `sanitize_turn_output_config` 统一白名单仅在逐轮 `messages[].output_config` 保留 `effort` 与 `task_budget`，`format` 仅留顶层。
+- **验证**：
+  - `#3824` GitHub Actions `changes` / `web` / `backend` / `rust` / `ci` 全绿；本地 WSL PG18 + Redis 8 `cargo +1.86.0 fmt/clippy/test --workspace --locked`（含 `google_interactions` 8/8、`google_ai_plan` 12/12、`google_ai_plan_e2e` 3/3、`e2e_gateway_integration` 19/19）、`npm run test:ci`（13/13，含 `api-channel-routing` 50/50）、`gemini-routing-config`（16/16）、`web test:ci` + 关联单测（11 文件 171/171）+ `typecheck` + `build` 全部通过；4 项单点手破（OAuth callback `state` 校验、无 PG 代理 fail-closed、`category=="api"` 403 守卫、`oauth_client_secret` 脱敏）均真实变红并在恢复后转绿。
+  - `#3821` GitHub Actions 全绿；本地 `gateway-platform` 62/62、`kernel-catalog` 50/50、CRAG 6.0.14 回归 6/6 与 `crag-runtime` 192/192、CRAG 6.0.13 手破复现通过，并在生产 `ph24`（金丝雀 `vm-31`）与 `claudeify` 实测结构化输出请求返回 HTTP 200。
+  - 未验证：`#3824` 尚未连接真实线上 Google AI Ultra 账号直连 `oauth2.googleapis.com` / `generativelanguage.googleapis.com`，未在真实多进程 `gemini-host.py` / `ph24` 实测；ARM64 镜像与发布产物交由 `release.yml` 构建验证。
+
+
+## 2.0.148 — 2026-12-10 · 节点上的 custom-erofs KVM 槽刷新 / 导入凭据后同步进 guest（#3817，接管 #3816）
+
+- **节点 custom KVM 槽的凭据刷新 / 导入现在会经 kin-slot-agent 推进 guest**（#3817，接管外部作者 panjinhe 的 #3816；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：集群节点上的 custom-erofs（`crag-debian13`）KVM 槽，刷新或导入后只经 SFTP 把 `credentials.json` 写到节点；guest 里的 crag-v2 读的是 kin-slot-agent 在启动时写入的那份。作者的描述：首次轮换令牌后每个请求都得到上游 401 `OAuth access token has been revoked.`，对运行中的槽导入凭据则得到 `OAuth access token is not configured`，这些 401 被判成 `auth_dead` / `permanent_ban`，健康账号被锁；作者在生产上见到一个节点 7 个账号数小时内全部不可用，重启 / 恢复（启动时同步）后恢复。我没有复现这条因果。
+  - 改后：`slotHost()` 对节点 custom KVM 槽的 `syncCredentials` / `onImport` 改用 `pushRemoteCustomKvmSlotCredentials`：先照旧推到节点（保留容器内那份与官方 CLI 链接），再经 `createRemoteKvmSlotAgentClient` 把 `credentials`（以及存在时的 `kernel.json`）同步进 guest；语义与本机 custom KVM 槽一致。
+  - **行为变化**：槽容器在运行而 agent 不可达 / 拒绝时，这两个入口现在抛 502（此前静默成功）；容器已停则返回 `slot_stopped` 跳过（下次启动由内核 supervisor 同步）。导入会因此返回 `credential_import_failed`，刷新后的投影重试 2 次后再抛；调用方已有处理，我没有逐个调用点跑真实流量。
+- **测试**：作者 1 条用例并入 `panel-credential-ssot.test.mjs`；我在既有 `cluster-placement.test.mjs` 补 2 条（复用 `fakeNode` 与 `bindPlacement`，不新增测试文件）：经 `slotHost()` 的 `syncCredentials` / `onImport` 先写节点 SFTP 再推 guest agent，非 KVM 节点槽不调 agent；agent 不可达时由节点 docker 回答容器是否在运行（面板记录 `stopped`、容器在跑 → 502；容器已停 → `slot_stopped`）。
+- **验证**：
+  - 验证树为 `origin/dev` 合入本分支：`cluster-placement.test.mjs` dev 基线 33/33、本分支 35/35；`panel-credential-ssot.test.mjs` 9/9 → 10/10；`npm run test:ci` 296/296；12 个关联测试文件对照基线 12 个里 10 个完全相同、另 2 个是新增用例所在的文件。把 `slot-host.mjs` 换回 dev 版本，我的第 1 条用例红。
+  - 手破 9 处（`slot-host.mjs`）：只有作者用例时拦下 3 处，存活 6 处，其中**两处接线去掉（等于回到 dev 的缺陷）作者用例都拦不住**；加上我的 2 条用例后 8 处被拦下（另加 1 处“默认 `isRunning` 恒为 false”也被拦下）；**仍存活 1 处**：节点推送返回 `pushed: false` 时提前返回，它与不提前返回等价（同一个缺失的本地凭据文件下 guest 推送返回同样的 `local_missing`），我没有构造出能区分的输入。
+  - 未验证：真实节点上 custom KVM 槽的刷新 / 导入（作者写了 2.0.146 上的生产验证，我没有复现）；真实 kin-slot-agent 的应答形状（用例用假 `docker` 与本机 http 服务代替，只覆盖 `{ id, ok }`）；`runtime.container_name` 与 `runtime.container` 同时设置且不同的槽；Node 22 容器复跑；`ph24`。
+
+
+## 2.0.147 — 2026-12-10 · Gemini 原生入口不再因历史里没有名字的 `functionCall` 返回 400（#3813，接管 #3811）
+
+- **修复历史里没有 `name` 的 `functionCall` 让会话永久卡死**（#3813，接管外部作者 Niutopia 的 #3811；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：`parseGeminiNativeInbound` 遇到历史里任何一个没有 `name` 的 `functionCall` 就返回 400 `functionCall.name is required.`；客户端每轮重发同一段历史，这一个 part 会让会话永久被拒（作者在生产上见到 13 分钟内连续 15 个 400，起点是 4 次被取消的流式回合）。
+  - 改后：先扫一遍收集 `functionResponse` 的 `id -> name`；无名调用若有同 id 的回复就用回复里的名字，否则说明这次调用没有跑完，只丢弃这一个 part，该轮其余内容保留；一轮只剩这个调用时整轮不再发出。上游 Gemini 本来就拒绝无名调用，原来能成功的请求不变。
+  - **范围**：只改 Node 路径（`gemini-convert.mjs`）；Rust 网关的 `gateway-proto/src/wire/gemini.rs` 解析 `functionCall` 时 `name` 缺省取空串，解析阶段不报错，后续阶段是否拒绝我没有查。
+- **测试**：作者 1 条用例并入既有 `gemini-convert.test.mjs`；我补 1 条（带空白的 id 仍能修复、三种非法 `contents` 条目仍是 400 而不是 `TypeError`），不新增测试文件。
+- **验证**：
+  - 验证树为 `origin/dev` 合入作者头：`gemini-convert.test.mjs` dev 基线 73/73、作者 74/74、加我的 75/75；`npm run test:ci` 296/296；17 个关联测试文件对照基线 16 个完全相同。把 `gemini-convert.mjs` 换回 dev 版本，作者的新用例红。
+  - 手破 9 处：作者原用例拦下 4 处，我的用例再拦下 3 处；**仍存活 2 处**：`openByName` / `lastByName` 用原始 `fc.name`（可能为空）而不是修复后的名字，我没有构造出能区分的请求，也没有证明它们等价。
+  - 未验证：真实 Gemini 客户端（编码代理）经 `streamGenerateContent` 的端到端请求；Rust 路径；Node 22 容器复跑；`ph24`。
+
+
+## 2.0.146 — 2026-12-10 · SQLite 回滚前核验备份与原库、停服失败即中止、安全检出（#3807，接管 #3273）
+
+- **`replace-db-to-pg.sh --rollback` 的回滚安全加固**（#3807，接管外部作者 DNAlec 的 #3273；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：
+  - 改前：回滚把 `stop_control_plane` 的错误吞掉；找不到 `.env.bak` 备份也照样把驱动改成 sqlite 并启动；`git checkout -f` 覆盖操作者的本地修改；不核验原 SQLite 是否存在或被改过。把脚本换回 dev 版本后，本 PR 的 23 条新增用例里 22 条变红，所以这些缺陷在 dev 上确实存在。
+  - 改后：回滚前核验“最新一次迁移备份完整、原 SQLite 与 WAL 与备份一致且文件身份未变、Git 检出安全”；停服失败即中止且配置不变；停服后再核验一次，失败则保留配置、保持停止，不启动未核实的 SQLite；Git 检出保护暂存 / 未暂存 / 未跟踪 / 被忽略文件，拒绝软链与父目录被替换；迁移失败路径由单一 EXIT trap 处理。
+  - **行为变化 / 运维注意**：① 没有可核实的备份时回滚直接失败（此前照样切换）；② 停服前检查失败保留当前服务，停服后检查失败保留配置并**保持停止**，需要人工处理；③ 旧备份（原脚本没有记录 SQLite 路径）必须显式传 `--sqlite PATH`，而 `install.sh db-rollback` 固定不传该参数，这类旧备份要直接运行 `bash deploy/replace-db-to-pg.sh --dir <安装目录> --rollback --sqlite <SQLite 路径>`；④ 执行过离线 schema 追平（备份里有 `pre-catchup/`）的迁移不再自动回滚，需要人工核实。
+- **测试**（我）：在既有 `test/deploy/test_install_pg.py` 补 3 条用例（不新增测试文件）：本地改过的 `VERSION` 拒绝回滚、目标提交改了 `.env.postgres` 拒绝回滚、被忽略的文件不被检出覆盖。
+- **验证**：
+  - 验证树为 `origin/dev` 合入本 PR：`test_install_pg.py` dev 基线 35 例 -> 合并 #3273 后 55 例 -> 加我的 3 条 58 例，全过；`bash -n` 通过；本 PR 不碰 JS / Rust / Web。
+  - 手破 20 处守卫：作者原版 55 例拦下 10 处、存活 10 处；我的 3 条拦下其中 3 处；仍存活 7 处（2 处与核验阶段重复、1 处 `.env` 重复守卫，另 4 处没有用例：符号链接备份目录、空库放行、SQLite 魔数检查、记录输入路径比对），已在 PR 验收评论里逐项写明。
+  - 未验证：真实 Docker / systemd 部署上的迁移与回滚；`scripts/verify-pg-migration-e2e.mjs`；Node 22 容器复跑；shellcheck 本机没有安装；`ph24`。
+
 
 ## 2.0.145 — 2026-12-10 · Node 侧 API Key 分层权限准入、远端小文件读取上限与证据路径约束（#3414）
 

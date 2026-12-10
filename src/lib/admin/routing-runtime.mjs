@@ -911,6 +911,28 @@ export function createRoutingRuntime(ctx) {
       await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
     }
 
+    // Preserve Rust-owned `gemini.official_forward` written directly by `kin-gateway`
+    // whenever a Node routing patch does not explicitly touch that subtree.
+    const patchesOfficialForward =
+      Boolean(body.gemini) &&
+      typeof body.gemini === 'object' &&
+      !Array.isArray(body.gemini) &&
+      Object.hasOwn(body.gemini, 'official_forward')
+    if (!patchesOfficialForward && ctx.routingConfigPath && fs.existsSync(ctx.routingConfigPath)) {
+      try {
+        const diskDoc = JSON.parse(fs.readFileSync(ctx.routingConfigPath, 'utf8'))
+        const diskOfficial = diskDoc?.gemini?.official_forward
+        if (diskOfficial && typeof diskOfficial === 'object' && !Array.isArray(diskOfficial)) {
+          draft.gemini = {
+            ...(draft.gemini && typeof draft.gemini === 'object' && !Array.isArray(draft.gemini) ? draft.gemini : {}),
+            official_forward: diskOfficial,
+          }
+        }
+      } catch {
+        // Ignore unreadable/corrupt disk file; atomicWriteJson below will rewrite cleanly.
+      }
+    }
+
     fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
     atomicWriteJson(ctx.routingConfigPath, draft, { mode: 0o600 })
 

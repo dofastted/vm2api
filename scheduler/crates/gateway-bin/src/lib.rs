@@ -1,6 +1,7 @@
 pub mod cache_bridge;
 pub mod config;
 pub mod decompress;
+pub mod google_ai_plan_routes;
 pub mod handover;
 pub mod node_supervisor;
 pub mod p2_routes;
@@ -12,6 +13,7 @@ pub mod wiring;
 pub use cache_bridge::*;
 pub use config::*;
 pub use decompress::*;
+pub use google_ai_plan_routes::*;
 pub use handover::*;
 pub use node_supervisor::*;
 pub use p2_routes::*;

@@ -79,6 +79,11 @@ use gateway_platform::gemini_native::{
     GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
     is_valid_gemini_conversation_id,
 };
+use gateway_platform::google_interactions::{
+    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
+    GoogleInteractionsBuilder, GoogleInteractionsErrorKind, GoogleInteractionsUpstreamEventDecoder,
+    classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
+};
 use gateway_platform::{DecodeError, PlatformBuilder, UnfitFeatureKey, UpstreamEventDecoder};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
@@ -139,8 +144,8 @@ use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, QuotaHeaders,
-    ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
+    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptPolicySource, ProviderScope,
+    QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -352,6 +357,7 @@ impl EnabledTargetPlatforms {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
             TargetChannel::CodexOAuth => self.codex,
             TargetChannel::GeminiCrag => self.gemini,
+            TargetChannel::GoogleAiPlan => true,
             TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
             TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
                 self.api || self.codex
@@ -420,6 +426,42 @@ impl InboundEndpointKind {
             }
             _ => true,
         }
+    }
+}
+
+/// Explicit request-level override for Gemini transport selection (standalone access point
+/// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeminiTransportOverride {
+    GoogleAiPlanOnly,
+    CragGeminiOnly,
+}
+
+/// Resolves an explicit Gemini transport override from the request path (`/v1/google-ai-plan/*`)
+/// or `x-vm2api-gemini-transport` header.
+pub fn resolve_gemini_transport_override(
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<GeminiTransportOverride> {
+    let lower_path = path.trim().to_ascii_lowercase();
+    if lower_path == "/v1/google-ai-plan"
+        || lower_path.starts_with("/v1/google-ai-plan/")
+        || lower_path == "/google-ai-plan"
+        || lower_path.starts_with("/google-ai-plan/")
+    {
+        return Some(GeminiTransportOverride::GoogleAiPlanOnly);
+    }
+    let raw_hdr = headers
+        .get("x-vm2api-gemini-transport")
+        .and_then(|v| v.to_str().ok())?
+        .trim()
+        .to_ascii_lowercase();
+    match raw_hdr.as_str() {
+        "google_ai_plan" | "google-ai-plan" | "official" | "official_forward" => {
+            Some(GeminiTransportOverride::GoogleAiPlanOnly)
+        }
+        "craggemini" | "crag" | "native" => Some(GeminiTransportOverride::CragGeminiOnly),
+        _ => None,
     }
 }
 
@@ -1245,6 +1287,7 @@ enum AnyUpstreamDecoder {
     Responses(ResponsesUpstreamEventDecoder),
     OpenAiChat(OpenAiChatUpstreamEventDecoder),
     Gemini(Box<GeminiUpstreamEventDecoder>),
+    GoogleInteractions(Box<GoogleInteractionsUpstreamEventDecoder>),
 }
 
 impl AnyUpstreamDecoder {
@@ -1259,6 +1302,7 @@ impl AnyUpstreamDecoder {
             Self::Responses(d) => d.decode_chunk(event, data, out),
             Self::OpenAiChat(d) => d.decode_chunk(event, data, out),
             Self::Gemini(d) => d.decode_chunk(event, data, out),
+            Self::GoogleInteractions(d) => d.decode_chunk(event, data, out),
         }
     }
 
@@ -1268,6 +1312,7 @@ impl AnyUpstreamDecoder {
             Self::Responses(d) => d.finish(out),
             Self::OpenAiChat(d) => d.finish(out),
             Self::Gemini(d) => d.finish(out),
+            Self::GoogleInteractions(d) => d.finish(out),
         }
     }
 
@@ -1280,7 +1325,7 @@ impl AnyUpstreamDecoder {
             Self::Anthropic(_) => WireProtocol::Anthropic,
             Self::Responses(_) => WireProtocol::OpenAiResponses,
             Self::OpenAiChat(_) => WireProtocol::OpenAiChat,
-            Self::Gemini(_) => WireProtocol::Gemini,
+            Self::Gemini(_) | Self::GoogleInteractions(_) => WireProtocol::Gemini,
         }
     }
 
@@ -3670,6 +3715,7 @@ fn run_sanitizer_with_prefix_cache(
             Some((ch, "gemini", scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
+        | TargetChannel::GoogleAiPlan
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => None,
     };
@@ -3742,6 +3788,10 @@ fn run_sanitizer_with_prefix_cache(
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
             GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
+        }
+        TargetChannel::GoogleAiPlan => {
+            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF
+            // scrubbing; system prompt rewriting happens cleanly inside GoogleInteractionsBuilder.
         }
     }
 
@@ -4377,8 +4427,143 @@ impl FailoverRunner {
                             .as_ref()
                             .is_some_and(Vec::is_empty)
                     }));
+        let gemini_transport_override = resolve_gemini_transport_override(&ctx.path, &ctx.headers);
+        let gap_client = self.google_ai_plan_client().cloned();
+        let gap_config = gap_client
+            .as_ref()
+            .map(|c| c.current_config())
+            .unwrap_or_else(|| GoogleAiPlanConfig::from_routing_json(&routing_snap.raw));
+
+        // Standalone Google AI Plan access point (`/v1/google-ai-plan/*` or
+        // `x-vm2api-gemini-transport: google_ai_plan`) validates authz, model & client upfront and
+        // NEVER falls back to Node `.mjs` or CRAGGemini.
+        if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if !panel_diagnostics && !ctx.api_key.is_master_session() {
+                if key_cat == "api" {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("gemini_key_required"),
+                        message:
+                            "API-only key is not authorized for Google AI Plan OAuth access point"
+                                .to_owned(),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+                let default_virtual = CompactString::const_new("__virtual_gemini__");
+                let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+                    ctx.api_key.resolve_scheduler_pool_scope(&default_virtual);
+                let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+                    || !allowed_pool_ids.is_empty()
+                    || ctx.api_key.has_pool_binding();
+                if let Some(req_pid) = requested_pool_hdr {
+                    if is_pool_bound
+                        && !allowed_pool_ids.iter().any(|p| p.as_str() == req_pid)
+                        && default_pool_id.as_deref() != Some(req_pid)
+                    {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("pool_forbidden"),
+                            message: format!("API key cannot access pool '{req_pid}'"),
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
+                }
+                if is_pool_bound || explicit_pool.is_some() {
+                    let snap = self.engine().config_snapshot();
+                    let resolved_pid = explicit_pool.clone().or(default_pool_id);
+                    let pool_err: Option<(&'static str, String)> = match resolved_pid.as_deref() {
+                        None => Some((
+                            "pool_unavailable",
+                            "API key has strict pool binding with no allowed Gemini pool"
+                                .to_owned(),
+                        )),
+                        Some(pid) => match snap.get_pool(pid) {
+                            None => Some((
+                                "pool_unavailable",
+                                format!("Pool '{pid}' is not configured"),
+                            )),
+                            Some(pool) if !pool.enabled => {
+                                Some(("pool_disabled", format!("Pool '{pid}' is disabled")))
+                            }
+                            Some(pool)
+                                if !matches!(
+                                    pool.provider_scope,
+                                    ProviderScope::Google | ProviderScope::Mixed
+                                ) && !pool
+                                    .members
+                                    .iter()
+                                    .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv) =>
+                            {
+                                Some((
+                                    "gemini_key_required",
+                                    format!(
+                                        "Pool '{pid}' does not provide Gemini / Google AI Plan access"
+                                    ),
+                                ))
+                            }
+                            Some(_) => None,
+                        },
+                    };
+                    if let Some((code, message)) = pool_err {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new(code),
+                            message,
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
+                }
+            }
+            if !is_google_ai_plan_model(&facts.requested_model) {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("model_not_available_on_google_ai_plan"),
+                    message: format!(
+                        "{} is not available on the Google AI Ultra plan. Choose another model.",
+                        facts.requested_model
+                    ),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+            if gap_client.is_none() {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("google_ai_plan_unavailable"),
+                    message: "Google AI Plan client is not initialized on this gateway".to_owned(),
+                    status: 503,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
+        }
+
         let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
-            if prefer_virtual_api_pool {
+            if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+                CompactString::const_new("__virtual_gemini__")
+            } else if prefer_virtual_api_pool {
                 CompactString::const_new("__virtual_api__")
             } else {
                 CompactString::from(default_virtual_pool)
@@ -4388,9 +4573,11 @@ impl FailoverRunner {
         // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
         // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
         // policy gates so disabled platforms transparently delegate to Node).
-        if !ctx
-            .enabled_platforms
-            .allows_family_or_api(model_family, ctx.enabled_platforms.api)
+        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && !ctx
+                .enabled_platforms
+                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
         {
             return Ok(UnifiedExecutionOutcome::FallbackToNode);
         }
@@ -4452,11 +4639,13 @@ impl FailoverRunner {
             if !group_allows_family {
                 let (code, message) = if model_family == ModelFamily::Gemini
                     && key_cat != "api"
-                    && matches!(
-                        ctx.endpoint_kind,
-                        InboundEndpointKind::Gemini { .. }
-                            | InboundEndpointKind::OpenAiResponsesCompact
-                    ) {
+                    && (gemini_transport_override
+                        == Some(GeminiTransportOverride::GoogleAiPlanOnly)
+                        || matches!(
+                            ctx.endpoint_kind,
+                            InboundEndpointKind::Gemini { .. }
+                                | InboundEndpointKind::OpenAiResponsesCompact
+                        )) {
                     (
                         CompactString::const_new("gemini_key_required"),
                         "This endpoint requires a Gemini or all-access API key.".to_owned(),
@@ -4537,19 +4726,22 @@ impl FailoverRunner {
         // Step 1c1c: Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
         // `routing.gemini.{enabled, protocols}` policy gates (`handle-codex.mjs:860-904`,
         // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
-        if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
-            model_family,
-            &ctx.endpoint_kind,
-            origin_pool_id.as_str(),
-            panel_diagnostics,
-            &ctx.headers,
-            &ctx.raw_body,
-            &routing_snap.raw,
-        ) {
-            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                inbound_proto,
-                &err,
-            )));
+        // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+                model_family,
+                &ctx.endpoint_kind,
+                origin_pool_id.as_str(),
+                panel_diagnostics,
+                &ctx.headers,
+                &ctx.raw_body,
+                &routing_snap.raw,
+            ) {
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
+            }
         }
 
         // Step 1c2: Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`)
@@ -4979,12 +5171,15 @@ impl FailoverRunner {
                 }
             };
 
-        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`)
-        // short-circuit cleanly with exact per-protocol response schemas (#22 Rule 6).
-        // Anthropic `/v1/messages/count_tokens` continues into the peek-only upstream forwarding path below.
-        if ctx.endpoint_kind.is_count_tokens()
-            && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-        {
+        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
+        // AND Anthropic `/v1/messages/count_tokens` targeting Gemini / Google AI Plan which have no
+        // Anthropic count_tokens upstream) short-circuit cleanly with exact per-protocol response
+        // schemas (#22 Rule 6) without burning an upstream generation request.
+        let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
+            && (ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                || model_family == ModelFamily::Gemini
+                || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
+        if local_count_tokens {
             let mut parsed = match parse_normalized_for_endpoint(
                 &ctx.endpoint_kind,
                 &ctx.raw_body,
@@ -5000,6 +5195,7 @@ impl FailoverRunner {
             self.previous_responses().expand_into_request(&mut parsed);
             let tokens = estimate_flat_request_input_tokens(&parsed);
             let rendered = match ctx.endpoint_kind {
+                InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
                 InboundEndpointKind::OpenAiResponsesInputTokens => {
                     render_responses_input_tokens(tokens)
                 }
@@ -5134,6 +5330,20 @@ impl FailoverRunner {
             None
         };
         let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
+        let gap_canonical_model =
+            resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
+        let is_model_only_from_overlay =
+            |snap: &scheduler_core::snapshot::IndexedSnapshot, node_key: &str| -> bool {
+                snap.is_model_only_from_overlay(node_key, facts.requested_model.as_str())
+                    || gap_canonical_model
+                        .is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
+            };
+        let sched_model =
+            if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+                gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+            } else {
+                facts.requested_model.as_str()
+            };
 
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
@@ -5158,9 +5368,16 @@ impl FailoverRunner {
             };
             let (sched_owner_id, strict_tenant_only) =
                 ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
-            let allowed_models = ctx
-                .api_key
-                .effective_scheduler_allowed_models(&facts.requested_model);
+            let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);
+            if sched_model != facts.requested_model.as_str()
+                && ctx.api_key.allows_model(&facts.requested_model)
+                && !allowed_models.is_empty()
+                && !allowed_models
+                    .iter()
+                    .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(sched_model))
+            {
+                allowed_models.push(CompactString::from(sched_model));
+            }
             let lower_model = facts.requested_model.to_ascii_lowercase();
             let now_ms = self.engine().now_ms();
             let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
@@ -5178,6 +5395,66 @@ impl FailoverRunner {
             for nk in &model_gated_node_keys {
                 if pinned_node_key.as_ref() != Some(nk) && !excluded.contains(nk) {
                     excluded.push(nk.clone());
+                }
+            }
+            // Google AI Plan / dual-transport candidate filtering:
+            // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
+            // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
+            // - Normal routes: exclude standalone-only or strict `google_ai_plan` accounts when the
+            //   requested model is outside the 4-model catalog or Google AI Plan OAuth is not ready.
+            if let Some(ref gap) = gap_client {
+                let gap_store = gap.store();
+                let model_in_gap_catalog = is_google_ai_plan_model(facts.requested_model.as_str());
+                let snap = self.engine().config_snapshot();
+                let snap_nodes = &snap.raw.nodes;
+                for n in snap_nodes {
+                    if pinned_node_key.as_ref() == Some(&n.node_key) {
+                        continue;
+                    }
+                    let should_exclude = match gemini_transport_override {
+                        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+                            n.node_type != NodeType::GeminiEnv
+                                || !gap_store.is_account_ready(n.node_id.as_str())
+                        }
+                        Some(GeminiTransportOverride::CragGeminiOnly) => {
+                            n.node_type == NodeType::GeminiEnv
+                                && (gap_store.is_standalone_env(n.node_id.as_str())
+                                    || self.engine().is_node_crag_unavailable(n.node_key.as_str())
+                                    || is_model_only_from_overlay(&snap, n.node_key.as_str()))
+                        }
+                        None => {
+                            if n.node_type == NodeType::GeminiEnv {
+                                let eid = n.node_id.as_str();
+                                let is_standalone = gap_store.is_standalone_env(eid);
+                                let strict_gap = gap_store.get_transport_mode(eid)
+                                    == GoogleAiPlanTransportMode::GoogleAiPlan;
+                                if is_standalone || strict_gap {
+                                    !model_in_gap_catalog || !gap_store.is_account_ready(eid)
+                                } else {
+                                    let (planned_ch, _) = resolve_gemini_target_channel_plan(
+                                        eid,
+                                        facts.requested_model.as_str(),
+                                        None,
+                                        Some(gap.as_ref()),
+                                        &gap_config,
+                                    );
+                                    planned_ch == TargetChannel::GeminiCrag
+                                        && (self
+                                            .engine()
+                                            .is_node_crag_unavailable(n.node_key.as_str())
+                                            || is_model_only_from_overlay(
+                                                &snap,
+                                                n.node_key.as_str(),
+                                            ))
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if should_exclude && !excluded.contains(&n.node_key) {
+                        excluded.push(n.node_key.clone());
+                    }
                 }
             }
             let skip_session_gate = is_anthropic_count_tokens
@@ -5212,7 +5489,7 @@ impl FailoverRunner {
                     strict_tenant_only,
                     allowed_node_keys,
                 },
-                model: CompactString::from(facts.requested_model.as_str()),
+                model: CompactString::from(sched_model),
                 model_family,
                 protocol: CompactString::from(inbound_proto.as_str()),
                 // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
@@ -5344,12 +5621,36 @@ impl FailoverRunner {
                 active_guard.set_exit_id(attempt_exit_id.clone());
             }
 
-            let target_channel = resolve_target_channel(
-                node.node_type,
-                inbound_proto,
-                vm_rec.as_deref(),
-                ep_rec.as_deref(),
-            );
+            let (initial_target_channel, allow_fallback_to_crag) =
+                if node.node_type == NodeType::GeminiEnv {
+                    let (ch, raw_fallback) = resolve_gemini_target_channel_plan(
+                        node.node_id.as_str(),
+                        facts.requested_model.as_str(),
+                        gemini_transport_override,
+                        gap_client.as_deref(),
+                        &gap_config,
+                    );
+                    let can_fallback_to_crag = raw_fallback
+                        && !self
+                            .engine()
+                            .is_node_crag_unavailable(node.node_key.as_str())
+                        && !is_model_only_from_overlay(
+                            &self.engine().config_snapshot(),
+                            node.node_key.as_str(),
+                        );
+                    (ch, can_fallback_to_crag)
+                } else {
+                    (
+                        resolve_target_channel(
+                            node.node_type,
+                            inbound_proto,
+                            vm_rec.as_deref(),
+                            ep_rec.as_deref(),
+                        ),
+                        false,
+                    )
+                };
+            let mut target_channel = initial_target_channel;
             // If the selected target channel belongs to a platform not enabled in
             // `KIN_RUST_DATAPLANE_PLATFORMS` on the initial attempt, release lease and fall back to Node!
             if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
@@ -5530,6 +5831,7 @@ impl FailoverRunner {
             // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
             // `ApiEndpoint` multi-subkey rotation on retryable errors!
             let mut codex_schema_retried = false;
+            let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
             let max_sub_key_retries = ep_rec
@@ -5541,6 +5843,7 @@ impl FailoverRunner {
                 .is_some_and(|hk| *hk == node.node_key);
             let mut hop_in_slot = 0usize;
             loop {
+                slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
                 let hop_started_at = Instant::now();
@@ -6044,6 +6347,20 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
+                            if target_channel == TargetChannel::GoogleAiPlan
+                                && allow_fallback_to_crag
+                                && !auto_fallback_to_crag_used
+                            {
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    error = %e,
+                                    "google_ai_plan dispatch failed; auto-falling back to craggemini on same account"
+                                );
+                                auto_fallback_to_crag_used = true;
+                                target_channel = TargetChannel::GeminiCrag;
+                                continue;
+                            }
                             if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                                 if let (Some(ep), Some(kid)) = (
                                     ep_rec.as_ref(),
@@ -6259,11 +6576,110 @@ impl FailoverRunner {
                         continue;
                     }
 
+                    let is_ctx_overflow_precheck = is_context_length_exceeded_message(&err_text);
+                    if target_channel == TargetChannel::GoogleAiPlan
+                        && allow_fallback_to_crag
+                        && !auto_fallback_to_crag_used
+                        && !is_ctx_overflow_precheck
+                    {
+                        tracing::warn!(
+                            request_id = %ctx.request_id,
+                            env_id = %node.node_id,
+                            status = up_status.as_u16(),
+                            "google_ai_plan returned non-2xx; auto-falling back to craggemini on same account"
+                        );
+                        auto_fallback_to_crag_used = true;
+                        target_channel = TargetChannel::GeminiCrag;
+                        continue;
+                    }
+
                     let is_gemini_channel = matches!(
                         target_channel,
-                        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini)
+                        TargetChannel::GeminiCrag
+                            | TargetChannel::GoogleAiPlan
+                            | TargetChannel::ApiDirect(WireProtocol::Gemini)
                     );
-                    let class = if is_gemini_channel {
+                    let mut gap_cooldown_scope: Option<CompactString> = None;
+                    let mut gap_classified_message: Option<String> = None;
+                    let class = if target_channel == TargetChannel::GoogleAiPlan {
+                        let classified = classify_google_interactions_error(
+                            up_status.as_u16(),
+                            &up_headers,
+                            &err_text,
+                            &upstream_model,
+                        );
+                        gap_classified_message = Some(classified.message.clone());
+                        let (err_class, retryable, retry_same, reason_code) = match classified.kind
+                        {
+                            GoogleInteractionsErrorKind::RateLimitPerMinute => (
+                                ErrorClass::RateLimit429,
+                                true,
+                                false,
+                                "google_ai_plan_rate_limit",
+                            ),
+                            GoogleInteractionsErrorKind::DailyLimitReached => {
+                                gap_cooldown_scope =
+                                    Some(CompactString::from(upstream_model.as_str()));
+                                (
+                                    ErrorClass::QuotaExhausted,
+                                    true,
+                                    false,
+                                    "google_ai_plan_daily_limit",
+                                )
+                            }
+                            GoogleInteractionsErrorKind::ModelNotOnPlan => (
+                                ErrorClass::RequestProtocol,
+                                false,
+                                false,
+                                "google_ai_plan_model_not_on_plan",
+                            ),
+                            GoogleInteractionsErrorKind::ReauthRequired => (
+                                ErrorClass::AuthError,
+                                true,
+                                false,
+                                "google_ai_plan_reauth_required",
+                            ),
+                            GoogleInteractionsErrorKind::ServiceDisabled => (
+                                ErrorClass::RequestProtocol,
+                                false,
+                                false,
+                                "google_ai_plan_service_disabled",
+                            ),
+                            GoogleInteractionsErrorKind::PlanIneligible => (
+                                ErrorClass::AuthError,
+                                true,
+                                false,
+                                "google_ai_plan_ineligible",
+                            ),
+                            GoogleInteractionsErrorKind::Other => {
+                                let base = classify_gemini_upstream_response(
+                                    up_status,
+                                    &up_headers,
+                                    Some(&err_text),
+                                    self.engine().now_ms(),
+                                );
+                                (
+                                    base.error_class,
+                                    base.retryable,
+                                    base.retry_same_account,
+                                    "google_ai_plan_upstream_error",
+                                )
+                            }
+                        };
+                        crate::quota_headers::UpstreamHttpClassification {
+                            error_class: err_class,
+                            reason: CompactString::const_new(reason_code),
+                            retryable,
+                            retry_same_account: retry_same,
+                            retry_after_sec: classified.retry_after_secs,
+                            auth_dead: matches!(
+                                classified.kind,
+                                GoogleInteractionsErrorKind::ReauthRequired
+                                    | GoogleInteractionsErrorKind::PlanIneligible
+                            ),
+                            refusal: false,
+                        }
+                    } else if is_gemini_channel {
                         classify_gemini_upstream_response(
                             up_status,
                             &up_headers,
@@ -6296,6 +6712,7 @@ impl FailoverRunner {
                                     "openai"
                                 }
                                 TargetChannel::GeminiCrag
+                                | TargetChannel::GoogleAiPlan
                                 | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
                                 _ => "anthropic",
                             };
@@ -6395,7 +6812,9 @@ impl FailoverRunner {
                     }
                     let canonical = CanonicalStreamError {
                         code: class.reason.clone(),
-                        message: extract_readable_upstream_error(&err_text, up_status),
+                        message: gap_classified_message.unwrap_or_else(|| {
+                            extract_readable_upstream_error(&err_text, up_status)
+                        }),
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
@@ -6403,9 +6822,15 @@ impl FailoverRunner {
 
                     // Persist upstream 400/403/422 policy refusals & blockable 400 session cooldowns
                     // back into the Risk DB (`refusal_device_blocks` / `refusal_session_blocks`).
+                    let skip_gap_refusal = target_channel == TargetChannel::GoogleAiPlan
+                        && matches!(
+                            canonical.code.as_str(),
+                            "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
+                        );
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
+                        && !skip_gap_refusal
                     {
                         let risk_principal = RiskPrincipal {
                             api_key_id: Some(ctx.api_key.id.clone()),
@@ -6446,7 +6871,8 @@ impl FailoverRunner {
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
+                        cooldown_scope: gap_cooldown_scope
+                            .or_else(|| is_individual_quota.then(|| CompactString::const_new("*"))),
                         retry_same_account: class.retry_same_account,
                     };
                     let attempt_log = make_attempt_log(
@@ -7103,6 +7529,21 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
                         Err(err) => {
+                            if target_channel == TargetChannel::GoogleAiPlan
+                                && allow_fallback_to_crag
+                                && !auto_fallback_to_crag_used
+                                && !err.is_context_length_exceeded
+                            {
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    env_id = %node.node_id,
+                                    error = %err.message,
+                                    "google_ai_plan non-stream failed; auto-falling back to craggemini on same account"
+                                );
+                                auto_fallback_to_crag_used = true;
+                                target_channel = TargetChannel::GeminiCrag;
+                                continue;
+                            }
                             if target_channel == TargetChannel::GeminiCrag
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
@@ -7822,6 +8263,21 @@ impl FailoverRunner {
                         match hold_res {
                             Ok(v) => v,
                             Err(err) => {
+                                if target_channel == TargetChannel::GoogleAiPlan
+                                    && allow_fallback_to_crag
+                                    && !auto_fallback_to_crag_used
+                                    && !err.is_context_length_exceeded
+                                {
+                                    tracing::warn!(
+                                        request_id = %ctx.request_id,
+                                        env_id = %node.node_id,
+                                        error = %err.message,
+                                        "google_ai_plan pre-commit stream failed; auto-falling back to craggemini on same account"
+                                    );
+                                    auto_fallback_to_crag_used = true;
+                                    target_channel = TargetChannel::GeminiCrag;
+                                    continue;
+                                }
                                 if target_channel == TargetChannel::GeminiCrag
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
@@ -9218,6 +9674,68 @@ impl FailoverRunner {
                     attempt_meta,
                 ))
             }
+            TargetChannel::GoogleAiPlan => {
+                let gap_client = self.google_ai_plan_client().ok_or_else(|| {
+                    GatewayError::Upstream(
+                        "Google AI Plan client is not initialized on FailoverRunner".to_owned(),
+                    )
+                })?;
+                let gap_cfg = GoogleAiPlanConfig::from_routing_json(routing_raw);
+                let outbound = GoogleInteractionsBuilder::new(gap_cfg.clone())
+                    .fill(draft, slot_ctx)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
+                let upstream_model = outbound.payload.model.clone();
+                let reasoning_effort = outbound
+                    .payload
+                    .generation_config
+                    .as_ref()
+                    .and_then(|gc| gc.get("thinking_level"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&outbound.payload).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let resp = gap_client
+                    .dispatch_interactions(
+                        slot_ctx.slot_id.as_str(),
+                        &outbound,
+                        Some(&gap_cfg),
+                        None,
+                        Some(Duration::from_millis(gap_cfg.header_timeout_ms)),
+                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                    )
+                    .await?;
+                let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
+                    .with_account_id(slot_ctx.account_id.clone());
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id: session_id_for_log(fallback_session_seed),
+                    reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: None,
+                };
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    AnyUpstreamDecoder::GoogleInteractions(Box::new(dec)),
+                    attempt_meta,
+                ))
+            }
             TargetChannel::ApiDirect(proto) => {
                 let ep = ep_rec.ok_or_else(|| {
                     GatewayError::Upstream(format!(
@@ -10370,12 +10888,75 @@ fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
     }
 }
 
+fn resolve_gemini_target_channel_plan(
+    env_id: &str,
+    requested_model: &str,
+    override_mode: Option<GeminiTransportOverride>,
+    gap_client: Option<&crate::google_ai_plan::GoogleAiPlanClient>,
+    gap_config: &GoogleAiPlanConfig,
+) -> (TargetChannel, bool) {
+    match override_mode {
+        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+            return (TargetChannel::GoogleAiPlan, false);
+        }
+        Some(GeminiTransportOverride::CragGeminiOnly) => {
+            return (TargetChannel::GeminiCrag, false);
+        }
+        None => {}
+    }
+
+    let Some(client) = gap_client else {
+        return (TargetChannel::GeminiCrag, false);
+    };
+    let store = client.store();
+    if store.is_standalone_env(env_id) {
+        return (TargetChannel::GoogleAiPlan, false);
+    }
+
+    let model_supported = is_google_ai_plan_model(requested_model);
+    let cred_ready = store.is_account_ready(env_id);
+    match store.get_transport_mode(env_id) {
+        GoogleAiPlanTransportMode::CragGemini => (TargetChannel::GeminiCrag, false),
+        GoogleAiPlanTransportMode::GoogleAiPlan => (TargetChannel::GoogleAiPlan, false),
+        GoogleAiPlanTransportMode::AutoFallback => {
+            if model_supported && cred_ready {
+                (TargetChannel::GoogleAiPlan, true)
+            } else {
+                (TargetChannel::GeminiCrag, false)
+            }
+        }
+        GoogleAiPlanTransportMode::Inherit => {
+            if !gap_config.enabled {
+                return (TargetChannel::GeminiCrag, false);
+            }
+            match gap_config.default_transport {
+                GoogleAiPlanDefaultTransport::CragGemini => (TargetChannel::GeminiCrag, false),
+                GoogleAiPlanDefaultTransport::GoogleAiPlan => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, false)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+                GoogleAiPlanDefaultTransport::AutoFallback => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, true)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn target_channel_via(ch: TargetChannel) -> &'static str {
     match ch {
         TargetChannel::CcNativeCrag => "crag-uds",
         TargetChannel::CcNativeShm => "shm",
         TargetChannel::CodexOAuth => "codex-uds",
         TargetChannel::GeminiCrag => "craggemini",
+        TargetChannel::GoogleAiPlan => "google-ai-plan",
         TargetChannel::ApiDirect(_) => "api-direct",
     }
 }
@@ -10383,6 +10964,7 @@ fn target_channel_via(ch: TargetChannel) -> &'static str {
 fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
     match ch {
         TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
         | TargetChannel::CodexOAuth
         | TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm => Some("oauth"),
@@ -10391,7 +10973,7 @@ fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
 }
 
 fn canonical_logged_vm_id(ch: TargetChannel, slot_id: &str) -> String {
-    if ch == TargetChannel::GeminiCrag {
+    if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_vm_id(slot_id)
     } else {
         slot_id.trim().to_owned()
@@ -10399,7 +10981,7 @@ fn canonical_logged_vm_id(ch: TargetChannel, slot_id: &str) -> String {
 }
 
 fn canonical_logged_usage_account_id(ch: TargetChannel, slot_id: &str, account_id: &str) -> String {
-    if ch == TargetChannel::GeminiCrag {
+    if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
