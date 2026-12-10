@@ -757,6 +757,7 @@ export type Vm = {
   resolved_inference_engine?: 'go' | 'rust' | null
   persona_preset?: string | null
   resolved_persona_preset?: string | null
+  prompt_mask_override?: 'inherit' | 'on' | 'off' | string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
   crag_kernel_version?: 'legacy' | 'v2' | null

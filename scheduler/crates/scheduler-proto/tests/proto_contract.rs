@@ -412,6 +412,7 @@ fn resolved_prompt_policy_omits_none_fields() {
         preset: None,
         text: None,
         client_system_policy: None,
+        prompt_mask_mode: PromptMaskMode::Inherit,
         source: PromptPolicySource::Pool,
     };
     let val = serde_json::to_value(&pol).unwrap();
@@ -974,4 +975,94 @@ fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
     let cont_decoded: ContinuingNodesResponse = serde_json::from_str(&cont_raw).unwrap();
     assert!(cont_decoded.ok);
     assert_eq!(cont_decoded.continuing_node_keys, vec!["claude_vm:vm1"]);
+}
+
+#[test]
+fn pool_config_allowed_models_contract_roundtrip() {
+    let minimal: PoolConfig =
+        serde_json::from_str(r#"{"id":"pool_a","slug":"pool-a","name":"Pool A"}"#).unwrap();
+    assert!(minimal.allowed_models.is_empty());
+
+    let with_tiers: PoolConfig = serde_json::from_str(
+        r#"{"id":"pool_b","slug":"pool-b","name":"Pool B","allowed_models":["@anthropic:legacy","claude-opus-5"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        with_tiers.allowed_models,
+        vec![
+            CompactString::const_new("@anthropic:legacy"),
+            CompactString::const_new("claude-opus-5")
+        ]
+    );
+    let serialized = serde_json::to_value(&with_tiers).unwrap();
+    assert_eq!(
+        serialized["allowed_models"],
+        serde_json::json!(["@anthropic:legacy", "claude-opus-5"])
+    );
+}
+
+#[test]
+fn prompt_mask_mode_and_policy_serde_roundtrip() {
+    use scheduler_proto::{
+        ClientSystemPolicy, PoolConfig, PoolMemberConfig, PromptMaskMode, PromptPolicySource,
+        ResolvedPromptPolicy, SystemPromptMode,
+    };
+
+    for (variant, wire) in [
+        (PromptMaskMode::Inherit, "inherit"),
+        (PromptMaskMode::On, "on"),
+        (PromptMaskMode::Off, "off"),
+    ] {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, serde_json::json!(wire));
+        let decoded: PromptMaskMode = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+
+    let pool_default: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-def",
+        "slug": "pool-def",
+        "name": "Default Mask Pool"
+    }))
+    .unwrap();
+    assert_eq!(pool_default.prompt_mask_mode, PromptMaskMode::Inherit);
+
+    let pool_on: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-on",
+        "slug": "pool-on",
+        "name": "On Mask Pool",
+        "prompt_mask_mode": "on",
+        "members": [
+            {
+                "node_key": "claude_vm:vm-1",
+                "node_type": "claude_vm",
+                "node_id": "vm-1",
+                "prompt_mask_override": "off"
+            },
+            {
+                "node_key": "claude_vm:vm-2",
+                "node_type": "claude_vm",
+                "node_id": "vm-2"
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(pool_on.prompt_mask_mode, PromptMaskMode::On);
+    let m1: &PoolMemberConfig = &pool_on.members[0];
+    let m2: &PoolMemberConfig = &pool_on.members[1];
+    assert_eq!(m1.prompt_mask_override, Some(PromptMaskMode::Off));
+    assert_eq!(m2.prompt_mask_override, None);
+
+    let policy = ResolvedPromptPolicy {
+        mode: SystemPromptMode::Official,
+        preset: Some("official".into()),
+        text: None,
+        client_system_policy: Some(ClientSystemPolicy::PrependPool),
+        prompt_mask_mode: PromptMaskMode::On,
+        source: PromptPolicySource::Pool,
+    };
+    let policy_val = serde_json::to_value(&policy).unwrap();
+    assert_eq!(policy_val["prompt_mask_mode"], "on");
+    let decoded_policy: ResolvedPromptPolicy = serde_json::from_value(policy_val).unwrap();
+    assert_eq!(decoded_policy.prompt_mask_mode, PromptMaskMode::On);
 }

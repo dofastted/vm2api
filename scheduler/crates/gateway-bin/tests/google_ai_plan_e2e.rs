@@ -240,6 +240,7 @@ fn bootstrap_gemini_engine(env_ids: &[&str]) -> Arc<SchedulerEngine> {
             member_role: MemberRole::Active,
             weight_tier_override: Some(10u16.saturating_sub(i as u16).max(1)),
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: (i as i32) + 1,
         });
     }
@@ -1303,6 +1304,7 @@ async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
         member_role: MemberRole::Active,
         weight_tier_override: Some(10),
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: 1,
     };
     let node_snapshot = |ver: u64| ConfigSnapshot {
@@ -2432,6 +2434,7 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             member_role: MemberRole::Active,
             weight_tier_override: Some(tier),
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: order,
         };
         let nodes = vec![

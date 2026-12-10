@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.154 — 2026-12-10 · 分组池模型白名单与新旧 Anthropic 分级、默认提示词预设池、回包提示词遮蔽（池 / 成员 / 单槽三级）与注入 Token 扣减（#3857）、同版带出的测试修复（#3861）
+
+本版的功能只有 #3857 一个 PR（另有 #3861 一个只改测试的修复，见最后一条）：72 个文件、+5401/−175，由另一个会话以维护者身份合入，我没有逐处手破它；下面写的是读它的 diff、对匹配逻辑做新旧对照探针之后的结论，以及它自己的验收文本里写的内容，两者分开写。它含两个迁移、改了调度准入、改了回包流水与计费口径，所以单独发版。
+
+- **分组池：模型白名单与新旧 Anthropic 分级**（迁移 `031_scheduler_pool_allowed_models.sql`，`scheduler_pools.allowed_models_json`，默认 `'[]'` = 不限制）：
+  - 池可以配置允许的模型：具体模型 ID、`*`、`@anthropic:new`（`claude-*` 版本 ≥ 5-5）、`@anthropic:legacy`（< 5-5）。Rust 准入（`scheduler-core/src/admission.rs`：`filter_members_detailed`、`request_matches_static_node`）与 Node（`pool-model-policy.mjs`、`slot-model-gate.mjs`）共用一份黄金夹具 `test/fixtures/pool-model-allowlist-golden.json`。不在白名单的模型在该池里被排除，原因 `ModelUnsupported`。
+  - **行为变化（我用新旧实现对 21×20 个“白名单项 × 请求模型”组合做了对照，共 21 处不同）：这次同时改写了每个节点自己的 `model_allowlist` 匹配器**，不只影响新的池白名单。变严格的：白名单项 `claude-sonnet-4` 不再放行 `claude-sonnet-4-5*`，`claude-opus-4` 不再放行 `claude-opus-4-1*`，`claude-sonnet-5` 不再放行 `claude-sonnet-5-5*`，`claude-fable-5-2` 不再放行请求 `claude-fable-5`（旧实现的“前缀互相包含”会放行）；`claude-opus-5` 不再放行 `claude-opus-5-5[1m]`（旧实现这一处是误放行）。变宽的：带 `[1m]` 后缀的请求现在匹配对应的基础项（`claude-sonnet-4-5` 放行 `claude-sonnet-4-5[1m]`）；裸别名 `sonnet` / `opus` 写死映射到 `claude-sonnet-5-5` / `claude-opus-5`，所以白名单项 `sonnet` 现在放行 `claude-sonnet-5-5*`、请求 `sonnet` 命中 `claude-sonnet-5-5` 项。**升级前请检查节点的 `model_allowlist` 里有没有只写到大版本的项（如 `claude-sonnet-4`）**，有的话相应的 `-4-5` / `-4-1` 请求会被排除。
+- **默认提示词预设池**：启动时（仅 Leader；备机不读不写）幂等创建 3 个默认 Anthropic 预设池（官方最简、完整官方、零注入），已存在则不动，删除后不会自动重建；`POST /api/panel/pools/presets/reset` 可重置（保留成员、模型白名单、遮蔽开关与 Key 绑定）。这些是 PR 自述的行为，我只读了种子函数的开头，没有跑过。
+- **回包提示词遮蔽与注入 Token 扣减**（迁移 `032_prompt_mask_controls.sql`：`scheduler_pools.prompt_mask_mode` 默认 `'inherit'`，`scheduler_pool_members.prompt_mask_override`、`vms.prompt_mask_override` 可空）：按优先级「官方 CC / 辅助 / 透传豁免（关）> 池成员覆写 > 池策略 > 单槽覆写 > `/system` 全局开关」在 Rust 流式 SSE 与非流式路径遮蔽回包里的系统提示词片段，并扣减一次注入 Token 的成本 / 流水；OpenAI / Google 池锁定为关。流式管道统一为 `restorer -> mask_state -> limiter`，与 v2.0.153（#3853）新增的 `ClientOutputLimiter` 合并，保留截断后的 `output_tokens`。**这一块动了回包内容与计费口径，我没有验证**：没有拿真实流量对账扣减值，也没有核对遮蔽对工具调用 / 非文本帧的影响。
+- **面板与 API Key**：池表单的模型选择器（新旧分级一键选）、单账号“出站协议”卡片增加 `persona_preset` 四档（`zero` 需二次确认）与 `prompt_mask_override` 三档；API Key 创建与范围校验里的命名池绑定修复。
+- **验证**：合并后的 `origin/dev`（含 #3857）上，我为 #3829、#3858 做验证时跑过 `npm run test:ci`：加 #3858 的树 298/298（与 #3857 自述的 298 一致）、加 #3829 的树 302/302（#3829 自带 4 个用例），这只说明 #3857 没有把核心集弄红，不是对它的验证；GitHub 在该合并提交上 `ci` / `rust` / `backend` / `web` 成功。#3857 自带的验收（Rust 工作区 871 用例、`test:ci` 298、web 143、一处手破）是作者写的，我没有复跑。
+  - **没有验证**：真实流量下的遮蔽与扣减、预设池在已有部署上的首次创建、升级后节点 `model_allowlist` 的实际取值（我没有查生产库）、`scheduler-m1b-pools-api.test.mjs` 里 PR 自述未改造的 11 个旧用例、Node 22 容器复跑。
+
+- **同版带出的测试修复**（#3861）：#3857 往 `test/unit/scheduler-m1b-pools-api.test.mjs` 加了 3 个用例，这个文件因此成为“改动文件”，GitHub `backend` 开始运行它——文件里另外 11 个旧用例（SQLite 时代的同步 `makeHarness()`，在 PG18 下一律抛 `database not opened — call await openDatabaseAsync(...)`，自 v2.0.0 起就没人跑过，v2.0.153 的 dev 上同样 0/11）让 `dev` 上 #3857 的合入提交与本版 `dev→main` PR 的 `backend` / `ci` 变红，#3857 是带着红灯合入的。#3861 只改这一个测试文件（`makeHarness()` 改 async 并打开 PG18 测试库，另两个不走它的旧用例同样处理），不动生产代码、不改断言；改后 14/14，连续 3 次稳定。手破一处生产守卫（cli-node 提示词冲突拒绝）被拦下，另一处（重名 409 映射）存活——这些用例里没有断言重名状态码。
+
 ## 2.0.153 — 2026-12-10 · CC 原生通道下行精确补偿客户端 `stop_sequences` 与 `max_tokens`（#3853）
 
 - **CC 原生通道（`CcNativeCrag` / `CcNativeShm`）下行响应截断补偿**（#3853，+627/−21，3 个 Rust 文件）：

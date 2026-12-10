@@ -121,6 +121,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -182,6 +183,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(10u16.saturating_sub(idx as u16).max(1)),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (idx as i32) + 1,
             });
         }
@@ -4260,6 +4262,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -4270,6 +4273,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -4285,6 +4289,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -5102,6 +5107,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5615,6 +5621,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -5625,6 +5632,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -5889,6 +5897,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -6094,6 +6103,7 @@ mod tests {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         };
         engine.bootstrap(BootstrapRequest {
@@ -6621,6 +6631,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(weight),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: order,
             };
             let snap = ConfigSnapshot {
@@ -7017,6 +7028,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -7333,6 +7345,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -7859,6 +7872,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8220,6 +8234,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8896,6 +8911,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()

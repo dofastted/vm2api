@@ -211,6 +211,7 @@ impl TopologyOverlayState {
                                     member_role: MemberRole::Active,
                                     weight_tier_override: None,
                                     sub_weight_override: None,
+                                    prompt_mask_override: None,
                                     member_order: next_order,
                                 });
                                 overlay_reenabled_nodes.insert(aug.node_key.clone());
@@ -243,6 +244,7 @@ impl TopologyOverlayState {
                                 member_role: MemberRole::Active,
                                 weight_tier_override: None,
                                 sub_weight_override: None,
+                                prompt_mask_override: None,
                                 member_order: next_order,
                             });
                         }
@@ -2032,6 +2034,7 @@ impl SchedulerEngine {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 0,
         };
         let s_key = ScopedSessionKey::new(&start_pool.id, req.model_family, &req.session_id);
@@ -2945,6 +2948,7 @@ impl SchedulerEngine {
                 member_role: cand.member_role,
                 weight_tier_override: Some(cand.effective_weight_tier),
                 sub_weight_override: Some(cand.sub_weight),
+                prompt_mask_override: None,
                 member_order: cand.member_order,
             });
         self.try_reserve_slot(
@@ -4829,6 +4833,7 @@ impl SchedulerEngine {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 };
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
@@ -5419,6 +5424,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()

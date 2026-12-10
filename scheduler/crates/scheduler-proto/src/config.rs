@@ -507,6 +507,15 @@ pub struct ConfigSnapshot {
     pub anthropic_quota: Option<AnthropicQuotaPolicy>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMaskMode {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolConfig {
     pub id: PoolId,
@@ -574,6 +583,12 @@ pub struct PoolConfig {
     /// `vsock_transport_v1`). Empty/omitted preserves 100% legacy behavior.
     #[serde(default)]
     pub required_runtime_capabilities: Vec<String>,
+    /// Optional pool-level model allowlist / tier tokens (`@anthropic:new`, `@anthropic:legacy`, or explicit model IDs).
+    /// Empty means unrestricted.
+    #[serde(default)]
+    pub allowed_models: Vec<CompactString>,
+    #[serde(default)]
+    pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
@@ -621,6 +636,8 @@ impl Default for PoolConfig {
             client_system_policy: ClientSystemPolicy::PrependPool,
             jev_profile: JevProfile::InheritGlobal,
             required_runtime_capabilities: Vec::new(),
+            allowed_models: Vec::new(),
+            prompt_mask_mode: PromptMaskMode::Inherit,
             members: Vec::new(),
         }
     }
@@ -639,6 +656,8 @@ pub struct PoolMemberConfig {
     pub weight_tier_override: Option<u16>,
     #[serde(default)]
     pub sub_weight_override: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_mask_override: Option<PromptMaskMode>,
     #[serde(default)]
     pub member_order: i32,
 }
