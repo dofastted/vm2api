@@ -107,7 +107,8 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		}
 		result, err := refresher.Ensure(ctx, force)
 		if err != nil {
-			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), classifyError(err), errorMessage(classifyError(err))), 0)
+			code := classifyError(err)
+			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), code, refreshErrorMessage(err, code)), 0)
 		}
 		return writeAndReturn(stdout, responseEnvelope{
 			OK:     true,
@@ -421,6 +422,9 @@ func classifyError(err error) string {
 			return "credential_required"
 		case kinoauth.CodeOutcomeUnknown:
 			return kinoauth.CodeOutcomeUnknown
+		case "invalid_grant", "invalid_refresh_token":
+			// Only the upstream says these: the control plane decides whether the slot is dead.
+			return refreshErr.Code
 		}
 		return "refresh_failed"
 	}
@@ -449,6 +453,20 @@ func refreshErrorStatus(err error) int {
 		return refreshErr.Status
 	}
 	return 0
+}
+
+// refreshErrorMessage keeps the upstream error_description for the codes passed through as they are.
+func refreshErrorMessage(err error, code string) string {
+	var refreshErr *kinoauth.RefreshError
+	if (code == "invalid_grant" || code == "invalid_refresh_token") && errors.As(err, &refreshErr) {
+		if msg := strings.TrimSpace(refreshErr.Message); msg != "" {
+			if len(msg) > 300 {
+				msg = msg[:300]
+			}
+			return msg
+		}
+	}
+	return errorMessage(code)
 }
 
 func errorMessage(code string) string {

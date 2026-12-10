@@ -362,6 +362,32 @@ export async function runSlotOauth(exec, op, opts = {}) {
   return { ...legacy.response, attempt_guard: false }
 }
 
+const UPSTREAM_REFRESH_CODES = new Set(['invalid_grant', 'invalid_refresh_token'])
+
+/**
+ * What the attempt events of one refresh run prove. Older workers answer every upstream rejection as
+ * `refresh_failed` and keep the upstream code only in the attempt event: put it back on the answer. The
+ * rejection is `exclusive` (a final verdict on the token) only when the attempt journal guarded the send and
+ * this run made exactly one send; anything else may be a rotation race and is checked again.
+ */
+export function attemptEvidence(response, attempts, attemptCodes, attemptGuard) {
+  const codes = [...attemptCodes.values()]
+  const upstream = codes.find((c) => UPSTREAM_REFRESH_CODES.has(c)) || null
+  const body = response.body && typeof response.body === 'object' ? response.body : {}
+  const current = String(body.error?.code || '')
+  const out = {
+    refresh_attempt: {
+      attempts: attempts.size,
+      attempt_guard: Boolean(attemptGuard),
+      error_code: upstream || codes.at(-1) || null,
+      exclusive: Boolean(attemptGuard) && attempts.size === 1 && Boolean(upstream),
+    },
+  }
+  if (upstream && (!current || current === 'refresh_failed'))
+    out.body = { ...body, error: { ...(body.error || {}), code: upstream } }
+  return out
+}
+
 /** One panel-local `bin/kin-worker` run: `raw` is the process result, `response` the mapped answer. */
 async function runPanelOauthProcess(
   exec,
@@ -423,6 +449,7 @@ async function runPanelOauthProcess(
   let telemetry = Promise.resolve()
   let telemetryError = null
   const attempts = new Map()
+  const attemptCodes = new Map()
   const onStdoutLine = (line) => {
     let event
     try {
@@ -442,6 +469,7 @@ async function runPanelOauthProcess(
     } else if (event.phase === 'success' || event.phase === 'failure') {
       if (prior !== 'start') return
       attempts.set(event.attempt_id, event.phase)
+      if (event.phase === 'failure') attemptCodes.set(event.attempt_id, String(event.error_code || ''))
     } else return
     const notification = {
       event_id: cryptoRandomUUID(),
@@ -533,6 +561,8 @@ async function runPanelOauthProcess(
     }
   }
 
+  if (op === 'refresh' && !response.ok)
+    Object.assign(response, attemptEvidence(response, attempts, attemptCodes, attemptGuard))
   if (telemetryError) response.telemetry_error = telemetryError
   if (status === 0) response.transportError = true
   return done(response)

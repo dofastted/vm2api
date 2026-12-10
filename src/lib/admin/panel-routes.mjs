@@ -1564,7 +1564,12 @@ export function createPanelHandler(ctx) {
           vm,
           force: true,
         })
-        return { ok: !!d?.ok, code: d?.error?.code || d?.refresh_class || null, error: d?.error?.message || null }
+        return {
+          ok: !!d?.ok,
+          code: d?.error?.code || d?.refresh_class || null,
+          error: d?.error?.message || null,
+          exclusive: d?.refresh_attempt?.exclusive === true,
+        }
       },
       probe: async (vm) => {
         const r = await panel.buildProbeOne({

@@ -69,6 +69,12 @@ const DEATH_TEXT = {
   oauth_no_refresh: /no_refresh|refresh[ _]token/i,
 }
 
+/** The refresh path's own upstream rejection, proven to be the only guarded send of its run. */
+export function finalRefreshDeath(vm) {
+  const d = vm?.claude?.refresh_error_detail
+  return Boolean(d?.exclusive === true && /^(invalid_grant|invalid_refresh_token)$/.test(String(d.code || '')))
+}
+
 /**
  * A panel probe answer as a recheck result. Passive headers, or a rate-limited answer filled from cached
  * windows, say nothing about the account now: inconclusive, never alive.
@@ -250,14 +256,17 @@ export function createSlotJudge(deps) {
     const reason = vm.lifecycle?.reason || vm.unschedulable?.reason
     const manual = Boolean(vm.lifecycle?.manual)
     const method = !manual && providerOf(vm) === 'anthropic' && REFRESH_CHECKED.has(reason) ? 'refresh' : 'probe'
-    // A death the refresh itself returned is not retried with the same refresh token: it is final.
-    if (method === 'refresh' && /invalid_grant|revoked/i.test(String(vm.claude?.refresh_error || '')))
+    // A rejection the refresh itself got, on the only guarded send of its run, is final: the same refresh
+    // token is not sent again. Any other invalid_grant may be a rotation race and gets a forced refresh.
+    if (method === 'refresh' && finalRefreshDeath(vm))
       return {
         method,
         result: 'dead',
         done_at: iso(),
         death_level: 'token',
-        detail: `refresh_error: ${vm.claude.refresh_error}`.slice(0, 512),
+        detail: `refresh_error: ${vm.claude.refresh_error_detail.code} ${vm.claude.refresh_error_detail.message || ''}`
+          .trim()
+          .slice(0, 512),
       }
     let r
     try {
@@ -270,7 +279,8 @@ export function createSlotJudge(deps) {
     // Only a real answer from upstream counts: a cached or passive-header result says nothing about now.
     if (r?.ok && !r.inconclusive) result = 'alive'
     else if (r?.inconclusive) result = 'inconclusive'
-    else if (method === 'refresh' && /invalid_grant|revoked|refresh_token/i.test(text)) result = 'dead'
+    else if (method === 'refresh' && /invalid_grant|revoked|refresh_token/i.test(text))
+      result = r?.exclusive === true ? 'dead' : 'inconclusive'
     else if (
       method === 'probe' &&
       reason &&

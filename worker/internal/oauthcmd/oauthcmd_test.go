@@ -359,8 +359,18 @@ func TestAttemptGuardFlagAndUnknownOutcome(t *testing.T) {
 	if got := classifyError(unknown); got != kinoauth.CodeOutcomeUnknown {
 		t.Fatalf("unknown outcome must reach the control plane as itself, got %q", got)
 	}
-	if got := classifyError(&kinoauth.RefreshError{Status: 400, Code: "invalid_grant"}); got != "refresh_failed" {
-		t.Fatalf("an upstream rejection keeps its existing code, got %q", got)
+	rejected := &kinoauth.RefreshError{Status: 400, Code: "invalid_grant", Message: "Refresh token not found or invalid"}
+	if got := classifyError(rejected); got != "invalid_grant" {
+		t.Fatalf("an upstream invalid_grant must reach the control plane as itself, got %q", got)
+	}
+	if got := refreshErrorMessage(rejected, "invalid_grant"); got != "Refresh token not found or invalid" {
+		t.Fatalf("the upstream description is kept, got %q", got)
+	}
+	if got := classifyError(&kinoauth.RefreshError{Status: 400, Code: "invalid_scope"}); got != "refresh_failed" {
+		t.Fatalf("other upstream codes stay refresh_failed, got %q", got)
+	}
+	if got := refreshErrorMessage(&kinoauth.RefreshError{Code: "x"}, "refresh_failed"); got != "OAuth refresh failed" {
+		t.Fatalf("other codes keep the fixed message, got %q", got)
 	}
 }
 

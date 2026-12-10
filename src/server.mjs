@@ -1427,6 +1427,8 @@ function publicCredentialRefreshResult(vmId, result, { force = false } = {}) {
                 ? 'OAuth credential refresh is temporarily unavailable'
                 : 'OAuth credential refresh failed',
     }
+    // Whether the rejection came from this run's only guarded send (the lifecycle judge's final verdict).
+    if (result?.refresh_attempt) out.refresh_attempt = result.refresh_attempt
   }
   return out
 }

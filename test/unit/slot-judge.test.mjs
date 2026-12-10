@@ -165,7 +165,7 @@ test('a new terminal death is quarantined with evidence, and an early refresh th
 test('a refresh that fails with invalid_grant confirms a token-level death; organization_disabled is probed and account-level', async (t) => {
   const h = harness({
     vms: [claude('a'), claude('b')],
-    refresh: () => ({ ok: false, code: 'oauth_invalid_grant', error: 'invalid_grant' }),
+    refresh: () => ({ ok: false, code: 'oauth_invalid_grant', error: 'invalid_grant', exclusive: true }),
     probe: () => ({ ok: false, error: 'organization_disabled: this organization has been disabled' }),
   })
   t.after(h.cleanup)
@@ -372,19 +372,31 @@ test('an operator credential import ends a quarantine; a background refresh does
   assert.equal(op.unschedulable, undefined)
 })
 
-test('a death the refresh itself returned is confirmed without another refresh', async (t) => {
-  const h = harness({ vms: [claude('a')], refresh: () => ({ ok: true }) })
+test('a death the refresh itself returned on its only guarded send is final; any other invalid_grant is refreshed again', async (t) => {
+  let answer = { ok: false, code: 'invalid_grant', error: 'invalid_grant', exclusive: false }
+  const h = harness({ vms: [claude('a'), claude('b')], refresh: () => answer })
   t.after(h.cleanup)
   await h.judge.runNow()
-  h.vm('a').unschedulable = { reason: 'oauth_invalid_grant', at: new Date(T0 + 1).toISOString() }
-  h.vm('a').claude.refresh_error = 'oauth_invalid_grant'
+  const detail = (exclusive) => ({ status: 400, code: 'invalid_grant', message: 'Refresh token not found', exclusive })
+  for (const id of ['a', 'b']) {
+    h.vm(id).unschedulable = { reason: 'oauth_invalid_grant', at: new Date(T0 + 1).toISOString() }
+    h.vm(id).claude.refresh_error = 'invalid_grant'
+  }
+  h.vm('a').claude.refresh_error_detail = detail(true)
+  h.vm('b').claude.refresh_error_detail = detail(false) // e.g. two sends in one run: may be a rotation race
   h.advance(MIN)
   await h.judge.runNow()
   h.advance(RECHECK_AFTER_MS)
   await h.judge.runNow()
-  assert.deepEqual(h.calls.refresh, [])
+  assert.deepEqual(h.calls.refresh, ['b'], 'a is not sent again; b gets a forced refresh')
   assert.equal(h.vm('a').lifecycle.recheck.result, 'dead')
   assert.equal(h.vm('a').lifecycle.recheck.death_level, 'token')
+  assert.equal(h.vm('b').lifecycle.recheck.result, 'inconclusive', 'a shared rejection again is still not final')
+  // The daily keep-alive refresh, this time the only guarded send, settles it.
+  answer = { ok: false, code: 'invalid_grant', error: 'invalid_grant', exclusive: true }
+  h.advance(86_400_000)
+  await h.judge.runNow()
+  assert.equal(h.vm('b').lifecycle.recheck.result, 'dead')
 })
 
 test('a credential import ends a quarantine on every path: Codex, and Claude with no unschedulable reason left', async (t) => {

@@ -1365,6 +1365,7 @@ export function persistOauthToVm(
     return vm
   }
   vm.claude.refresh_error = null
+  delete vm.claude.refresh_error_detail
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
   const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
@@ -1718,6 +1719,15 @@ export function markVmRefreshError(
     String(result?.error?.message || result?.message || result?.error || vm.claude.refresh_error || '')
       .trim()
       .slice(0, 300) || null
+  // Every failure keeps what upstream said (status, its code, its words), not only our class of it: the
+  // lifecycle judge and the panel read it, and `exclusive` says the refresh was this run's only guarded send.
+  vm.claude.refresh_error_detail = {
+    status: Number(result?.status) || null,
+    code: String(result?.error?.code || result?.error_code || '').slice(0, 64) || null,
+    message: detailMsg,
+    exclusive: result?.refresh_attempt?.exclusive === true,
+    at: new Date().toISOString(),
+  }
   let normalizedReason = null
   let newlyArmed = false
   let armedStop = null
