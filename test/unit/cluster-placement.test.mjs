@@ -36,6 +36,7 @@ import {
   stageFreshClaudeKernels,
 } from '../../src/lib/cluster/remote-slot-files.mjs'
 import { cragSlotPayload, slotImageAction, slotImageSpec } from '../../src/lib/cluster/slot-image.mjs'
+import { slotHost } from '../../src/lib/vm/slot-host.mjs'
 import { tarStream } from '../../src/lib/cluster/tar.mjs'
 import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
 import { connectSsh } from '../../src/lib/cluster/ssh-link.mjs'
@@ -486,6 +487,127 @@ test('explicit push strips email and writes the node credential read-only at 040
   assert.equal(JSON.parse(remoteText).claudeAiOauth.refreshToken, 'imported-rt')
   assert.equal(fs.readFileSync(path.join(slotDir, 'cli-home', '.claude', 'credentials.json'), 'utf8'), remoteText)
   assert.equal(node.modes.get(node.remoteCred), 0o400, 'a 0777 local checkout must not leak its mode to the node')
+})
+
+test('slotHost projects node custom-erofs KVM credentials to the node, then into the guest agent', async (t) => {
+  const node = fakeNode()
+  const root = tmpDir('kin-node-kvm-credential-')
+  const calls = path.join(root, 'agent-calls.jsonl')
+  // Stands in for `docker exec -i <slot> python3 -c <relay>` on the node: records the op, answers ok.
+  const dockerBin = path.join(root, 'docker')
+  fs.writeFileSync(
+    dockerBin,
+    [
+      '#!/usr/bin/env node',
+      "let input = ''",
+      "process.stdin.on('data', (chunk) => { input += chunk }).on('end', () => {",
+      '  const req = JSON.parse(input)',
+      `  require('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ op: req.op, target: req.params.target }) + '\\n')`,
+      '  process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { target: req.params.target } }))',
+      '})',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  )
+  const savedBin = process.env.KIN_DOCKER_BIN
+  process.env.KIN_DOCKER_BIN = dockerBin
+  bindPlacement({
+    projectRoot: root,
+    manager: {
+      client: () => node.session.client,
+      remoteHost: async () => node.session.host,
+      bridgeSocketPath: () => path.join(root, 'bridge.sock'),
+    },
+  })
+  t.after(() => {
+    unbindPlacement()
+    if (savedBin === undefined) delete process.env.KIN_DOCKER_BIN
+    else process.env.KIN_DOCKER_BIN = savedBin
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const credential = JSON.stringify({
+    claudeAiOauth: { accessToken: 'at-rotated', refreshToken: 'rt-rotated', expiresAt: Date.now() + 3600_000 },
+  })
+  const agentCalls = () =>
+    (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trim().split('\n') : []).filter(Boolean)
+  const kvmVm = { ...vm, runtime: { type: 'kvm' }, kernel: 'crag-debian13', status: 'running' }
+
+  for (const entry of ['syncCredentials', 'onImport']) {
+    fs.rmSync(calls, { force: true })
+    node.files.delete(node.remoteCred)
+    const slotDir = localSlot(credential)
+    const result = await slotHost(kvmVm)[entry](kvmVm, slotDir)
+    assert.equal(result.pushed, true, entry)
+    assert.equal(result.node, true, `${entry}: node copy pushed first`)
+    assert.equal(JSON.parse(node.files.get(node.remoteCred).toString()).claudeAiOauth.refreshToken, 'rt-rotated', entry)
+    assert.deepEqual(
+      agentCalls().map((line) => JSON.parse(line).target),
+      ['credentials'],
+      `${entry}: guest agent received credentials`,
+    )
+  }
+
+  // A plain (non-KVM) node slot keeps the SFTP-only projection; no guest agent exists to call.
+  fs.rmSync(calls, { force: true })
+  node.files.delete(node.remoteCred)
+  const plain = await slotHost(vm).syncCredentials(vm, localSlot(credential))
+  assert.equal(plain.pushed, true)
+  assert.equal(JSON.parse(node.files.get(node.remoteCred).toString()).claudeAiOauth.refreshToken, 'rt-rotated')
+  assert.deepEqual(agentCalls(), [])
+})
+
+test('node custom-erofs KVM credential push asks the node docker whether the slot runs when the agent is unreachable', async (t) => {
+  const node = fakeNode()
+  const root = tmpDir('kin-node-kvm-running-')
+  const dockerBin = path.join(root, 'docker')
+  fs.writeFileSync(dockerBin, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const savedBin = process.env.KIN_DOCKER_BIN
+  process.env.KIN_DOCKER_BIN = dockerBin
+  let containerRunning = true
+  const inspected = []
+  const engine = http.createServer((req, res) => {
+    inspected.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ State: { Running: containerRunning } }))
+  })
+  await new Promise((resolve) => engine.listen(0, '127.0.0.1', resolve))
+  const connect = () =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(engine.address().port, '127.0.0.1')
+      sock.once('connect', () => resolve(sock))
+      sock.once('error', reject)
+    })
+  bindPlacement({
+    projectRoot: root,
+    manager: {
+      client: () => node.session.client,
+      remoteHost: async () => node.session.host,
+      bridgeSocketPath: () => path.join(root, 'bridge.sock'),
+      docker: () => connect,
+    },
+  })
+  t.after(() => {
+    unbindPlacement()
+    engine.close()
+    if (savedBin === undefined) delete process.env.KIN_DOCKER_BIN
+    else process.env.KIN_DOCKER_BIN = savedBin
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const credential = JSON.stringify({ claudeAiOauth: { accessToken: 'at', refreshToken: 'rt' } })
+  // The panel record says stopped; only the node's docker knows the container is up.
+  const kvmVm = { ...vm, runtime: { type: 'kvm' }, kernel: 'crag-debian13', status: 'stopped' }
+
+  await assert.rejects(
+    slotHost(kvmVm).syncCredentials(kvmVm, localSlot(credential)),
+    (error) => error.code === 'agent_unreachable' && error.status === 502,
+  )
+  assert.ok(inspected.some((url) => url.includes('/containers/kin-07/json')))
+  assert.equal(JSON.parse(node.files.get(node.remoteCred).toString()).claudeAiOauth.refreshToken, 'rt')
+
+  containerRunning = false
+  const skipped = await slotHost(kvmVm).onImport(kvmVm, localSlot(credential))
+  assert.equal(skipped.skipped, true)
+  assert.equal(skipped.reason, 'slot_stopped')
 })
 
 test('node credential reconciliation strips email, projects read-only, and restores platform-scoped scheduling', async (t) => {
