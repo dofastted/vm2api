@@ -284,7 +284,7 @@ jobs:
           node scripts/ci/check-contracts.mjs
           node scripts/ci/check-data-ownership.mjs
           node scripts/ci/check-surfaces.mjs
-          scripts/ci/route-ownership/ci.sh
+          bash scripts/ci/route-ownership/ci.sh
 
   go:
     needs: changes

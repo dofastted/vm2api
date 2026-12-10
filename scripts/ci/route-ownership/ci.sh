@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained route-ownership gate: throwaway PG18 + Redis, Node migrations + one probe key,
 # then probe contracts/routes.json against a real kin-gateway in both modes.
-#   GATEWAY_BIN=/path/to/kin-gateway scripts/ci/route-ownership/ci.sh
+#   GATEWAY_BIN=/path/to/kin-gateway bash scripts/ci/route-ownership/ci.sh
 # Needs docker, node (with dependencies installed) and python3.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../../.." && pwd)
@@ -25,6 +25,6 @@ node "$HERE/seed.mjs"
 rc=0
 for mode in default all; do
   echo "== route-ownership: $mode"
-  "$HERE/run.sh" "$mode" --check || rc=1
+  bash "$HERE/run.sh" "$mode" --check || rc=1
 done
 exit "$rc"
