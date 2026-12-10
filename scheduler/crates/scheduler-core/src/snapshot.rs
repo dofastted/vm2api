@@ -1,4 +1,5 @@
 use crate::node_state::NodeRuntimeState;
+use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
     ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
@@ -61,6 +62,9 @@ pub struct IndexedSnapshot {
     pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
     trusted_downgrade_pools: HashSet<PoolId>,
+    overlay_reenabled_nodes: HashSet<NodeKey>,
+    overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+    overlay_bypass_crag_license: HashSet<NodeKey>,
 }
 
 impl IndexedSnapshot {
@@ -72,6 +76,22 @@ impl IndexedSnapshot {
     pub fn from_config_with_nodes(
         raw: ConfigSnapshot,
         nodes_map: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    ) -> Self {
+        Self::from_config_with_nodes_and_overlay(
+            raw,
+            nodes_map,
+            HashSet::new(),
+            HashMap::new(),
+            HashSet::new(),
+        )
+    }
+
+    pub fn from_config_with_nodes_and_overlay(
+        raw: ConfigSnapshot,
+        nodes_map: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
+        overlay_reenabled_nodes: HashSet<NodeKey>,
+        overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
+        overlay_bypass_crag_license: HashSet<NodeKey>,
     ) -> Self {
         let mut pools_by_id = HashMap::with_capacity(raw.pools.len());
         let mut trusted_downgrade_pools: HashSet<PoolId> =
@@ -195,7 +215,30 @@ impl IndexedSnapshot {
             pool_indices,
             node_pools,
             trusted_downgrade_pools,
+            overlay_reenabled_nodes,
+            overlay_added_models,
+            overlay_bypass_crag_license,
         }
+    }
+
+    #[inline]
+    pub fn is_overlay_reenabled(&self, node_key: &str) -> bool {
+        self.overlay_reenabled_nodes.contains(node_key)
+    }
+
+    #[inline]
+    pub fn has_overlay_bypass_crag_license(&self, node_key: &str) -> bool {
+        self.overlay_bypass_crag_license.contains(node_key)
+    }
+
+    pub fn is_model_only_from_overlay(&self, node_key: &str, model: &str) -> bool {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.overlay_added_models
+            .get(node_key)
+            .is_some_and(|list| list.iter().any(|m| m.eq_ignore_ascii_case(trimmed)))
     }
 
     #[inline]

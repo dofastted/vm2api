@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.149 — 2026-12-10 · Rust 原生 Google AI Plan（pi）独立接入点与单账号链路切换、钉选 CRAG 6.0.14 修复逐轮 `output_config.format` 泄漏（#3824、#3821）
+
+- **Rust 原生 Google AI Plan（`pi#12614`）独立接入点与单账号链路切换**（#3824）：
+  - 改前：Gemini 推理流量仅支持原生 CRAGGemini 链路，不支持官方 Google AI Plan（Google Interactions API `:createPerUserQuota` + PKCE/ES256 DPoP OAuth），无法脱离 CRAGGemini 宿主作为独立接入点运行，也不能按账号粒度在官方转发与 CRAGGemini 之间切换或自动回退。
+  - 改后：
+    - **Rust 协议与 OAuth/DPoP（`gateway-platform` / `gateway-upstream`）**：在 Rust 数据面主线完整实现 Google AI Plan 协议栈——固定 4 模型目录（`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon` / `gemini-3.5-flash-lite`）、thinking level 截断、采样参数剥离、`store: false` / `stream: true`、自定义 UA / 请求头 / System Prompt 改写、PKCE S256 + P-256 原始 64B `R||S` DPoP（换码 `jti = base64url(SHA-256(code))`、`peruserquota` scope + OIDC ID Token 校验、刷新双重试含 `DPoP-Nonce` 与时钟偏移）、AES-256-GCM 凭证加密、共享账号代理 fail-closed 解析（`FleetSnapshotStore` → `gemini-host` UDS → PG `proxies`，过滤 `dead` 与保留 `px-local*`）及完整 `pi#12614` 错误分类。
+    - **独立接入点 + 账号粒度路由（`scheduler-core` / `gateway-bin` / `web`）**：新增 `/v1/google-ai-plan/*`（Anthropic Messages + 本地 `count_tokens`、OpenAI Chat、OpenAI Responses、Gemini v1beta、原生 `interactions:createPerUserQuota`、模型目录）与 `/v1beta/interactions:createPerUserQuota`，严格校验 API Key `category=="api"`、`group_type`、pool 绑定、`allowed_gemini_envs` 与 `allowed_models`；调度器通过版本中立外部 overlay 挂载独立账号并增强共享账号（显式 `google_ai_plan` 账号绕过 CRAG 侧 `disabled`/`auth_*`/`crag_license_invalid` 并保留人工 `schedulable=false` 禁用与基线节点遥测）；管理面板（`/api/panel/gemini/google-ai-plan/*` + React UI）支持独立导入账号及按账号切换 `inherit` / `craggemini` / `google_ai_plan` / `auto_fallback`。
+    - **Node 侧零业务逻辑**：仅在 `notify.mjs` / `routing-runtime.mjs` / `routing-config.mjs` / `slot-prefs.mjs` 保留 4 处最小配置防覆盖与 `oauth_client_secret` 脱敏钩子。
+  - **影响提示（OAuth 客户端配置）**：仓库零硬编码第三方 Google OAuth Client ID/Secret；使用 Google AI Plan OAuth 登录前需通过管理面板（`routing.json`）或环境变量 `VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_ID` / `VM2API_GOOGLE_AI_PLAN_OAUTH_CLIENT_SECRET` 注入，未配置时 fail-fast 返回 `InvalidInput`。现有 CRAGGemini 账号默认保持 `inherit` 原行为不变。
+- **钉选 CRAG 6.0.14 与网关逐轮 `output_config.format` 剥离**（#3821，Fixes #3810，配套闭源内核 `dofastted/crag#85` / `payload-2026.12.10-crag-6.0.14`）：
+  - 改前：`CRAG 6.0.13` 将顶层 `output_config` 整体深拷贝到注入的 `messages[1].output_config`，导致带结构化输出（`output_config.format`）的请求被上游 Anthropic API 拒绝（`HTTP 400 invalid_request_error: messages.1.output_config.format: Extra inputs are not permitted`）；Rust 网关 `cc_native.rs::sanitize_turn_output_config` 亦未剥离 `format`。
+  - 改后：`deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 钉选 `payload-2026.12.10-crag-6.0.14`（`CRAG 6.0.14-native-v4`，GitHub Releases + CF R2 双渠道一致，零密钥轮换），内核与 Rust 网关 `sanitize_turn_output_config` 统一白名单仅在逐轮 `messages[].output_config` 保留 `effort` 与 `task_budget`，`format` 仅留顶层。
+- **验证**：
+  - `#3824` GitHub Actions `changes` / `web` / `backend` / `rust` / `ci` 全绿；本地 WSL PG18 + Redis 8 `cargo +1.86.0 fmt/clippy/test --workspace --locked`（含 `google_interactions` 8/8、`google_ai_plan` 12/12、`google_ai_plan_e2e` 3/3、`e2e_gateway_integration` 19/19）、`npm run test:ci`（13/13，含 `api-channel-routing` 50/50）、`gemini-routing-config`（16/16）、`web test:ci` + 关联单测（11 文件 171/171）+ `typecheck` + `build` 全部通过；4 项单点手破（OAuth callback `state` 校验、无 PG 代理 fail-closed、`category=="api"` 403 守卫、`oauth_client_secret` 脱敏）均真实变红并在恢复后转绿。
+  - `#3821` GitHub Actions 全绿；本地 `gateway-platform` 62/62、`kernel-catalog` 50/50、CRAG 6.0.14 回归 6/6 与 `crag-runtime` 192/192、CRAG 6.0.13 手破复现通过，并在生产 `ph24`（金丝雀 `vm-31`）与 `claudeify` 实测结构化输出请求返回 HTTP 200。
+  - 未验证：`#3824` 尚未连接真实线上 Google AI Ultra 账号直连 `oauth2.googleapis.com` / `generativelanguage.googleapis.com`，未在真实多进程 `gemini-host.py` / `ph24` 实测；ARM64 镜像与发布产物交由 `release.yml` 构建验证。
+
+
 ## 2.0.148 — 2026-12-10 · 节点上的 custom-erofs KVM 槽刷新 / 导入凭据后同步进 guest（#3817，接管 #3816）
 
 - **节点 custom KVM 槽的凭据刷新 / 导入现在会经 kin-slot-agent 推进 guest**（#3817，接管外部作者 panjinhe 的 #3816；作者提交保留，`Co-authored-by` 已带；生产代码是作者原样，我只补测试）：

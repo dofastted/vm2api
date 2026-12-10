@@ -27,6 +27,7 @@ import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import { GoogleAiPlanConfigSection } from './google-ai-plan-section'
 import {
   GEMINI_CONFIG_KEY,
   geminiConfigQueryOptions,
@@ -693,6 +694,8 @@ export function GeminiConfigPane({
         onAction={(payload) => daemonAction.mutate(payload)}
         actionPending={daemonAction.isPending}
       />
+
+      <GoogleAiPlanConfigSection />
 
       <PaneSection
         icon={Fingerprint}

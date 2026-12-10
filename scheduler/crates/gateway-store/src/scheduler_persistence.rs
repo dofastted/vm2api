@@ -44,6 +44,17 @@ pub struct ClusterDirectLinkDbRow {
     pub cert_sha256: Option<String>,
 }
 
+/// Result of resolving an explicit `proxies.id` in PG18.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProxyIdLookup {
+    /// Active, non-dead proxy with a normalized upstream URL.
+    Url(String),
+    /// Explicitly configured local direct egress (`px-local*` / `protocol='local'` / `host='local'`).
+    LocalDirect,
+    /// Missing, deleted, disabled, marked `dead`, or missing usable connection fields.
+    Unavailable,
+}
+
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
@@ -694,7 +705,8 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+    /// Load a JSON value stored under `settings.key` (returns `Ok(None)` if absent or table missing).
+    pub async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
         let key_owned = key.to_owned();
         match &self.db {
             StoreDatabase::Postgres(pool) => {
@@ -713,6 +725,177 @@ impl SchedulerPersistenceStore {
                 Ok(row
                     .and_then(|r| r.try_get::<_, String>(0).ok())
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+            }
+        }
+    }
+
+    /// Upsert a JSON value into `settings(key, value, updated_at)`.
+    pub async fn save_setting_json(&self, key: &str, value: &Value) -> Result<(), StoreError> {
+        let key_owned = key.to_owned();
+        let serialized = serde_json::to_string(value)?;
+        let now_iso = ms_to_iso(current_time_ms());
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                match client
+                    .execute(
+                        "INSERT INTO settings (key, value, updated_at)
+                         VALUES ($1, $2, $3)
+                         ON CONFLICT (key) DO UPDATE
+                         SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                        &[&key_owned, &serialized, &now_iso],
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if is_pg_missing_table(&e) => Ok(()),
+                    Err(e) => Err(StoreError::Database(pg_err_msg(&e))),
+                }
+            }
+        }
+    }
+
+    /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
+    /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
+    pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {
+        let pid = proxy_id.trim().to_owned();
+        if pid.is_empty() {
+            return Ok(ProxyIdLookup::Unavailable);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT protocol, host, port, username, password, raw, status
+                         FROM proxies
+                         WHERE id = $1 AND deleted_at IS NULL AND COALESCE(enabled, 1) <> 0",
+                        &[&pid],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_undefined_column(&e) => match client
+                        .query_opt(
+                            "SELECT protocol, host, port, username, password, raw, NULL::text AS status
+                             FROM proxies
+                             WHERE id = $1 AND deleted_at IS NULL AND COALESCE(enabled, 1) <> 0",
+                            &[&pid],
+                        )
+                        .await
+                    {
+                        Ok(row) => row,
+                        Err(e2) if is_pg_missing_table(&e2) => {
+                            return Ok(ProxyIdLookup::Unavailable);
+                        }
+                        Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+                    },
+                    Err(e) if is_pg_missing_table(&e) => return Ok(ProxyIdLookup::Unavailable),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                let Some(r) = row else {
+                    return Ok(ProxyIdLookup::Unavailable);
+                };
+                let protocol: Option<String> = r.try_get(0).ok().flatten();
+                let host: Option<String> = r.try_get(1).ok().flatten();
+                let port: Option<i32> = r.try_get(2).ok().flatten();
+                let username: Option<String> = r.try_get(3).ok().flatten();
+                let password: Option<String> = r.try_get(4).ok().flatten();
+                let raw: Option<String> = r.try_get(5).ok().flatten();
+                let status: Option<String> = r.try_get(6).ok().flatten();
+                if is_local_direct_proxy(&pid, protocol.as_deref(), host.as_deref()) {
+                    return Ok(ProxyIdLookup::LocalDirect);
+                }
+                if status
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dead"))
+                {
+                    return Ok(ProxyIdLookup::Unavailable);
+                }
+                match assemble_proxy_url(protocol, host, port, username, password, raw) {
+                    Some(url) => Ok(ProxyIdLookup::Url(url)),
+                    None => Ok(ProxyIdLookup::Unavailable),
+                }
+            }
+        }
+    }
+
+    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
+    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
+        match self.resolve_proxy_by_id(proxy_id).await? {
+            ProxyIdLookup::Url(url) => Ok(Some(url)),
+            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
+        }
+    }
+
+    /// Resolve `(proxy_id, proxy_url)` for an account bound in `proxies.bound_vm_id`.
+    pub async fn load_proxy_for_bound_targets(
+        &self,
+        bound_targets: &[String],
+    ) -> Result<Option<(String, String)>, StoreError> {
+        if bound_targets.is_empty() {
+            return Ok(None);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT id, protocol, host, port, username, password, raw
+                         FROM proxies
+                         WHERE bound_vm_id = ANY($1)
+                           AND deleted_at IS NULL
+                           AND COALESCE(enabled, 1) <> 0
+                           AND LOWER(COALESCE(status, '')) <> 'dead'
+                         LIMIT 1",
+                        &[&bound_targets],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_undefined_column(&e) => match client
+                        .query_opt(
+                            "SELECT id, protocol, host, port, username, password, raw
+                             FROM proxies
+                             WHERE bound_vm_id = ANY($1)
+                               AND deleted_at IS NULL
+                               AND COALESCE(enabled, 1) <> 0
+                             LIMIT 1",
+                            &[&bound_targets],
+                        )
+                        .await
+                    {
+                        Ok(row) => row,
+                        Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
+                        Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+                    },
+                    Err(e) if is_pg_missing_table(&e) => return Ok(None),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                Ok(row.and_then(|r| {
+                    let id: String = r.try_get(0).ok()?;
+                    let protocol: Option<String> = r.try_get(1).ok().flatten();
+                    let host: Option<String> = r.try_get(2).ok().flatten();
+                    if is_local_direct_proxy(&id, protocol.as_deref(), host.as_deref()) {
+                        return None;
+                    }
+                    let port: Option<i32> = r.try_get(3).ok().flatten();
+                    let username: Option<String> = r.try_get(4).ok().flatten();
+                    let password: Option<String> = r.try_get(5).ok().flatten();
+                    let raw: Option<String> = r.try_get(6).ok().flatten();
+                    let url = assemble_proxy_url(protocol, host, port, username, password, raw)?;
+                    Some((id, url))
+                }))
             }
         }
     }
@@ -1488,4 +1671,70 @@ fn merge_reset_watermarks(
     merged.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     merged.truncate(RESET_WATERMARKS_MAX_ENTRIES);
     merged
+}
+
+fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+    let pid = proxy_id.trim();
+    if pid.eq_ignore_ascii_case("px-local")
+        || pid
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("px-local-"))
+    {
+        return true;
+    }
+    if protocol
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("local"))
+    {
+        return true;
+    }
+    host.map(str::trim)
+        .is_some_and(|h| h.eq_ignore_ascii_case("local"))
+}
+
+fn assemble_proxy_url(
+    protocol: Option<String>,
+    host: Option<String>,
+    port: Option<i32>,
+    username: Option<String>,
+    password: Option<String>,
+    raw: Option<String>,
+) -> Option<String> {
+    if let Some(h) = host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = port.filter(|&p| (1..=65535).contains(&p)) {
+            let proto_raw = protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("socks5")
+                .to_ascii_lowercase();
+            let scheme = match proto_raw.as_str() {
+                "socks5" | "socks" => "socks5h",
+                "socks5h" | "http" | "https" => proto_raw.as_str(),
+                _ => "socks5h",
+            };
+            let formatted_host = if h.contains(':') && !h.starts_with('[') {
+                format!("[{h}]")
+            } else {
+                h.to_owned()
+            };
+            if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{formatted_host}:{p}")) {
+                if let Some(u) = username.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = parsed.set_username(u);
+                    if let Some(pw) = password.as_deref() {
+                        let _ = parsed.set_password(Some(pw));
+                    }
+                }
+                return Some(parsed.to_string());
+            }
+        }
+    }
+    let raw_trimmed = raw.as_deref()?.trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw_trimmed.strip_prefix("socks5://") {
+        return Some(format!("socks5h://{rest}"));
+    }
+    Some(raw_trimmed.to_owned())
 }

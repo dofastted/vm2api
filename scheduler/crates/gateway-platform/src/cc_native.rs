@@ -3838,15 +3838,14 @@ fn normalize_effort(raw: Option<&str>) -> Option<String> {
 
 fn sanitize_turn_output_config(raw: &Value, allow_effort: bool) -> Option<Value> {
     let obj = raw.as_object()?;
-    let mut out = obj.clone();
-    if out.contains_key("effort") {
-        if !allow_effort {
-            out.remove("effort");
-        } else if let Some(norm) = normalize_effort(out.get("effort").and_then(Value::as_str)) {
+    let mut out = Map::new();
+    if allow_effort {
+        if let Some(norm) = normalize_effort(obj.get("effort").and_then(Value::as_str)) {
             out.insert("effort".to_owned(), Value::String(norm));
-        } else {
-            out.remove("effort");
         }
+    }
+    if let Some(tb) = obj.get("task_budget").filter(|v| !v.is_null()) {
+        out.insert("task_budget".to_owned(), tb.clone());
     }
     (!out.is_empty()).then_some(Value::Object(out))
 }
@@ -8519,6 +8518,34 @@ mod tests {
             compute_fingerprint_from_text_utf16(&huge_prompt, "2.1.337"),
             compute_fingerprint_from_text_utf16(env_prefix, "2.1.337"),
             "capped prefix must preserve identical fp3 hash"
+        );
+    }
+
+    #[test]
+    fn sanitize_turn_output_config_strips_format_and_keeps_per_turn_fields() {
+        let raw = json!({
+            "effort": "high",
+            "task_budget": { "type": "tokens", "total": 10000 },
+            "format": {
+                "type": "json_schema",
+                "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            }
+        });
+        let cleaned = sanitize_turn_output_config(&raw, true).expect("per-turn fields preserved");
+        assert_eq!(
+            cleaned,
+            json!({
+                "effort": "high",
+                "task_budget": { "type": "tokens", "total": 10000 }
+            }),
+            "per-turn messages[].output_config must strip request-level format"
+        );
+        let format_only = json!({
+            "format": { "type": "json_schema", "schema": { "type": "object" } }
+        });
+        assert!(
+            sanitize_turn_output_config(&format_only, true).is_none(),
+            "format-only per-turn output_config must collapse to None"
         );
     }
 }

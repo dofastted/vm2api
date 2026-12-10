@@ -15,7 +15,7 @@ pub mod snapshot;
 pub mod tier_rank;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use engine::{EngineOptions, SchedulerEngine};
+pub use engine::{EngineOptions, ExistingNodeAugment, SchedulerEngine};
 pub use session_gate::{GateHoldGuard, GateToken, SessionGateTable};
 
 use std::time::{SystemTime, UNIX_EPOCH};

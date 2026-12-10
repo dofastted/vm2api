@@ -558,8 +558,25 @@ export function publicNotifyConfig(raw = {}) {
 }
 
 export function publicRoutingConfig(routing = {}) {
+  const gemini =
+    routing?.gemini && typeof routing.gemini === 'object' && !Array.isArray(routing.gemini)
+      ? {
+          ...routing.gemini,
+          ...(routing.gemini.official_forward &&
+          typeof routing.gemini.official_forward === 'object' &&
+          !Array.isArray(routing.gemini.official_forward)
+            ? {
+                official_forward: {
+                  ...routing.gemini.official_forward,
+                  ...(routing.gemini.official_forward.oauth_client_secret ? { oauth_client_secret: '********' } : {}),
+                },
+              }
+            : {}),
+        }
+      : routing?.gemini
   return {
     ...routing,
+    ...(gemini !== undefined ? { gemini } : {}),
     oauth: {
       captcha_solver: publicCaptchaSolverConfig(routing?.oauth?.captcha_solver),
     },

@@ -304,6 +304,12 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'waf_sanitizer') && gem.waf_sanitizer !== undefined) {
     validateGeminiWafSanitizerPatch(gem.waf_sanitizer, 'gemini.waf_sanitizer')
   }
+
+  if (Object.hasOwn(gem, 'official_forward') && gem.official_forward !== undefined) {
+    if (!asObject(gem.official_forward)) {
+      throw typedError('gemini.official_forward 必须是对象', 'invalid_gemini_routing')
+    }
+  }
 }
 
 export function mergeGeminiRouting(previous = {}, patch = {}) {
@@ -317,6 +323,15 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
       }
     }
   }
+  const prevOfficial = asObject(prev.official_forward)
+  const srcOfficial = asObject(src.official_forward)
+  let nextOfficial
+  if (prevOfficial || srcOfficial) {
+    nextOfficial = { ...(prevOfficial || {}), ...(srcOfficial || {}) }
+    if (nextOfficial.oauth_client_secret === '********' && prevOfficial?.oauth_client_secret) {
+      nextOfficial.oauth_client_secret = prevOfficial.oauth_client_secret
+    }
+  }
   return normalizeGeminiRouting({
     ...prev,
     ...src,
@@ -328,6 +343,7 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
     acp_overrides: mergeGeminiAcpOverrides(prev.acp_overrides, src.acp_overrides),
     waf_sanitizer: mergeGeminiWafSanitizerConfig(prev.waf_sanitizer, src.waf_sanitizer),
+    ...(nextOfficial ? { official_forward: nextOfficial } : {}),
   })
 }
 
@@ -435,6 +451,7 @@ export function normalizeGeminiRouting(raw = {}) {
     tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
     acp_overrides: normalizeGeminiAcpOverrides(src.acp_overrides),
     waf_sanitizer: normalizeGeminiWafSanitizerConfig(src.waf_sanitizer),
+    ...(asObject(src.official_forward) ? { official_forward: { ...src.official_forward } } : {}),
   }
 }
 
