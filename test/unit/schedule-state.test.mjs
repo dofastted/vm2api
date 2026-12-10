@@ -550,3 +550,15 @@ test('projectTwoStateStatus projects canonical 2-state availability + restricted
   assert.equal(mapUnavailableReasonCode('organization_disabled'), 'permanent_ban')
   assert.equal(mapUnavailableReasonCode('proxy_required'), 'proxy_not_ready')
 })
+
+test('a suspected Claude ban under recheck keeps its own reason, apart from a confirmed ban', () => {
+  const suspected = projectTwoStateStatus({
+    triad: { schedule_state: 'on' },
+    liveNode: { availability_state: 'unavailable', unavailable_reasons: ['ban_suspected'] },
+  })
+  assert.equal(suspected.availability_state, 'unavailable')
+  assert.deepEqual(suspected.unavailable_reasons, ['ban_suspected'])
+  assert.equal(mapUnavailableReasonCode('ban_suspected'), 'ban_suspected')
+  assert.equal(mapUnavailableReasonCode('node_cooldown:ban_suspected'), 'ban_suspected')
+  assert.equal(mapUnavailableReasonCode('permanent_ban'), 'permanent_ban')
+})

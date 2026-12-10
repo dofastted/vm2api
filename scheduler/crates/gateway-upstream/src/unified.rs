@@ -2506,6 +2506,63 @@ struct UnifiedAttemptLogCtx<'a> {
     upstream_status: Option<i32>,
     upstream_type: Option<String>,
     error_scope: &'static str,
+    /// Raw upstream error body of a non-2xx HTTP answer, kept (truncated) in `error_details_json`.
+    upstream_body: Option<&'a str>,
+}
+
+/// Cap for the upstream error text kept per attempt row.
+const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// `error_details_json` for a failed 4xx/5xx attempt: the upstream error as received (truncated),
+/// so a ban or auth verdict can be checked against the original wording later.
+fn build_attempt_upstream_error_details(
+    status: Option<i32>,
+    pending: &PendingAttemptFailure,
+    upstream_body: Option<&str>,
+) -> Option<String> {
+    let status = status.unwrap_or(i32::from(pending.canonical.status));
+    if status < 400 {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("source".to_owned(), Value::from("upstream"));
+    obj.insert("upstream_status".to_owned(), Value::from(status));
+    obj.insert(
+        "error_code".to_owned(),
+        Value::from(pending.canonical.code.as_str()),
+    );
+    obj.insert(
+        "error_class".to_owned(),
+        serde_json::to_value(pending.error_class).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "upstream_message".to_owned(),
+        Value::from(truncate_utf8(
+            &pending.canonical.message,
+            ATTEMPT_ERROR_DETAIL_MAX_BYTES,
+        )),
+    );
+    if let Some(body) = upstream_body.map(str::trim).filter(|b| !b.is_empty()) {
+        obj.insert(
+            "upstream_body".to_owned(),
+            Value::from(truncate_utf8(body, ATTEMPT_ERROR_DETAIL_MAX_BYTES)),
+        );
+        if body.len() > ATTEMPT_ERROR_DETAIL_MAX_BYTES {
+            obj.insert("upstream_body_truncated".to_owned(), Value::from(true));
+        }
+    }
+    serde_json::to_string(&Value::Object(obj)).ok()
 }
 
 fn emit_unified_pre_commit_attempt(
@@ -2544,6 +2601,11 @@ fn emit_unified_pre_commit_attempt(
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
         upstream_type: ctx.upstream_type.clone(),
+        error_details_json: build_attempt_upstream_error_details(
+            ctx.upstream_status,
+            pending,
+            ctx.upstream_body,
+        ),
         ..RequestAttemptRow::default()
     });
 }
@@ -5570,6 +5632,7 @@ impl FailoverRunner {
                         upstream_status,
                         upstream_type,
                         error_scope,
+                        upstream_body: None,
                     }
                 };
                 slot_ctx.sticky_rejected_betas =
@@ -6449,7 +6512,7 @@ impl FailoverRunner {
                         cooldown_scope: is_individual_quota.then(|| CompactString::const_new("*")),
                         retry_same_account: class.retry_same_account,
                     };
-                    let attempt_log = make_attempt_log(
+                    let mut attempt_log = make_attempt_log(
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
                         if class.retryable {
@@ -6458,6 +6521,7 @@ impl FailoverRunner {
                             "request"
                         },
                     );
+                    attempt_log.upstream_body = Some(err_text.as_str());
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
@@ -12058,6 +12122,9 @@ mod tests {
             upstream_status: Some(529),
             upstream_type: Some("overloaded_error".to_owned()),
             error_scope: "upstream",
+            upstream_body: Some(
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            ),
         };
         emit_unified_pre_commit_attempt(
             &fail_ctx,
@@ -12077,6 +12144,21 @@ mod tests {
             Some("Some(SessionHit)")
         );
         assert_eq!(fail_attempts[0].error_code.as_deref(), Some("upstream_529"));
+        let details: Value = serde_json::from_str(
+            fail_attempts[0]
+                .error_details_json
+                .as_deref()
+                .expect("failed upstream attempt keeps the upstream error text"),
+        )
+        .unwrap();
+        assert_eq!(details["upstream_status"], 529);
+        assert_eq!(details["error_class"], "overloaded529");
+        assert!(
+            details["upstream_body"]
+                .as_str()
+                .unwrap()
+                .contains("overloaded_error")
+        );
         // 4. Raw custom Gemini env ID (production `node.node_id` shape without `gemini:` prefix,
         //    e.g. `celly131417`) MUST be canonicalized to `gemini:<id>` and `gemini:slot:<id>` /
         //    `gemini:email:<lower>`, and fallback to `req_model` pricing if `up_model` is unknown.

@@ -45,6 +45,7 @@ export const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   proxy_not_ready: '代理不可用',
   license_invalid: '授权无效',
   hard_fault_cooldown: '故障冷却',
+  ban_suspected: '疑似封禁·复核中',
 }
 
 export function restrictReasonLabel(reason: string): string {

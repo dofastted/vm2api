@@ -916,16 +916,16 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
     assert_eq!(drained.penalty_upserts[0].node_key, "claude_vm:n1");
     assert_eq!(drained.penalty_upserts[0].model_scope, "*");
 
-    // PermanentBan on n2
+    // PermanentBan on n2 (an explicit revocation: Claude ban wording alone is only quarantined)
     let r2 = eng.acquire(req("r2", "p1", "m", "s2")).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:n2");
     eng.release(ReleaseRequest {
         lease_id: r2.lease_id,
         outcome: ReleaseOutcome::Error,
-        http_status: Some(403),
+        http_status: Some(401),
         error_class: Some(ErrorClass::PermanentBan),
         error_signature: None,
-        error_message: Some("account suspended".to_owned()),
+        error_message: Some("OAuth token has been revoked.".to_owned()),
         retry_after_sec: None,
         ttft_ms: None,
         tokens_used: None,

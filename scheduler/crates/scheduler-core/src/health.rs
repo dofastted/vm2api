@@ -31,6 +31,131 @@ const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
 const NODE_COOLDOWN_LADDER_MS: &[u64] = &[30_000, 60_000, 120_000, 300_000, 600_000];
 
+/// Node cooldown reason for a Claude slot quarantined on a ban-looking 401/403 that still needs an
+/// early recheck before it may become a permanent ban.
+pub const BAN_SUSPECTED_REASON: &str = "ban_suspected";
+/// How long a suspected Claude ban keeps the slot out of rotation before the next request rechecks it.
+pub const BAN_SUSPECT_QUARANTINE_MS: u64 = 300_000;
+/// A ban-looking failure only confirms the ban when it arrives within this window after the
+/// quarantine ended; later ones start a fresh quarantine.
+pub const BAN_SUSPECT_CONFIRM_WINDOW_MS: u64 = 30 * 60_000;
+
+/// Explicit credential revocation (the OAuth grant itself is gone): stays an immediate permanent ban.
+pub fn is_confirmed_credential_revocation_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("invalid_grant")
+        || lower.contains("token has been revoked")
+        || lower.contains("token_revoked")
+        || lower.contains("invalidated oauth token")
+        || lower.contains("oauth_revoked")
+}
+
+/// A Claude slot's `PermanentBan` that came from ban-looking wording alone (organization disabled /
+/// blocked, account disabled, ...), not from an explicit revocation. Anthropic has returned such
+/// 401/403 bodies for accounts that were fine minutes later, so these get quarantined and rechecked.
+fn is_suspected_claude_ban(lease: &ActiveLease, failure: &FailureReport) -> bool {
+    if lease.node_type != NodeType::ClaudeVm {
+        return false;
+    }
+    let sig = failure.error_signature.as_deref().unwrap_or("");
+    let msg = failure.error_message.as_deref().unwrap_or("");
+    !is_confirmed_credential_revocation_text(sig) && !is_confirmed_credential_revocation_text(msg)
+}
+
+fn mark_permanent_ban(
+    lease: &ActiveLease,
+    failure: &FailureReport,
+    node_rt: &NodeRuntimeState,
+    delta_ring: &DirtyDeltaRing,
+    events: &EventRingBuffer,
+    now_ms: u64,
+) {
+    let mut st = node_rt.inner.lock();
+    st.permanent_unschedulable = true;
+    st.permanent_reason = Some(CompactString::from(
+        failure.error_message.as_deref().unwrap_or("permanent_ban"),
+    ));
+    st.sync_fast(&node_rt.fast);
+    drop(st);
+    delta_ring.record_penalty_upsert(NodePenaltyDto {
+        node_key: lease.node_key.clone(),
+        node_type: lease.node_type,
+        node_id: lease.node_id.clone(),
+        model_scope: CompactString::const_new("*"),
+        reason: CompactString::const_new("permanent_ban"),
+        cooldown_until_ms: u64::MAX / 2,
+        ladder_step: 0,
+        permanent: true,
+        updated_at_ms: now_ms,
+    });
+    events.emit(
+        SchedulerEventKind::NodeCooldown,
+        Some(lease.resolved_pool_id.clone()),
+        Some(lease.node_key.clone()),
+        Some(lease.request_id.clone()),
+        Some("permanent_ban".to_owned()),
+    );
+}
+
+/// Quarantine a suspected Claude ban, or confirm it when the recheck after a quarantine failed the
+/// same way. Failures that land while the quarantine is still running come from requests that were
+/// already in flight and neither extend nor confirm it.
+fn apply_suspected_claude_ban(
+    lease: &ActiveLease,
+    failure: &FailureReport,
+    node_rt: &NodeRuntimeState,
+    delta_ring: &DirtyDeltaRing,
+    events: &EventRingBuffer,
+    now_ms: u64,
+) {
+    let mut st = node_rt.inner.lock();
+    let suspected = st.node_cooldown_reason.as_deref() == Some(BAN_SUSPECTED_REASON);
+    if suspected && st.node_cooldown_until_ms > now_ms {
+        return;
+    }
+    let recheck_failed = suspected
+        && now_ms.saturating_sub(st.node_cooldown_until_ms) <= BAN_SUSPECT_CONFIRM_WINDOW_MS;
+    if recheck_failed {
+        drop(st);
+        mark_permanent_ban(lease, failure, node_rt, delta_ring, events, now_ms);
+        return;
+    }
+    let until = now_ms.saturating_add(BAN_SUSPECT_QUARANTINE_MS);
+    st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(until);
+    st.node_cooldown_reason = Some(CompactString::const_new(BAN_SUSPECTED_REASON));
+    let cooldown_until_ms = st.node_cooldown_until_ms;
+    let ladder_step = st.node_cooldown_step;
+    st.sync_fast(&node_rt.fast);
+    drop(st);
+    delta_ring.record_penalty_upsert(NodePenaltyDto {
+        node_key: lease.node_key.clone(),
+        node_type: lease.node_type,
+        node_id: lease.node_id.clone(),
+        model_scope: CompactString::const_new("*"),
+        reason: CompactString::const_new(BAN_SUSPECTED_REASON),
+        cooldown_until_ms,
+        ladder_step,
+        permanent: false,
+        updated_at_ms: now_ms,
+    });
+    events.emit(
+        SchedulerEventKind::NodeCooldown,
+        Some(lease.resolved_pool_id.clone()),
+        Some(lease.node_key.clone()),
+        Some(lease.request_id.clone()),
+        Some(format!(
+            "{BAN_SUSPECTED_REASON} dur_ms={BAN_SUSPECT_QUARANTINE_MS} detail={}",
+            failure
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect::<String>()
+        )),
+    );
+}
+
 fn resolve_cooldown_scope(
     lease: &ActiveLease,
     failure: &FailureReport,
@@ -280,34 +405,31 @@ pub fn apply_failure(
         apply_quota_headers(&node_rt, qh);
     }
 
-    // 2. Permanent account ban / unrecoverable fault
+    // 2. Permanent account ban / unrecoverable fault. A Claude slot whose ban rests on wording
+    //    alone is quarantined first and only confirmed when the recheck fails the same way.
     if effective_class == ErrorClass::PermanentBan {
-        let mut st = node_rt.inner.lock();
-        st.permanent_unschedulable = true;
-        st.permanent_reason = Some(CompactString::from(
-            failure.error_message.as_deref().unwrap_or("permanent_ban"),
-        ));
-        st.sync_fast(&node_rt.fast);
-        drop(st);
-        delta_ring.record_penalty_upsert(NodePenaltyDto {
-            node_key: lease.node_key.clone(),
-            node_type: lease.node_type,
-            node_id: lease.node_id.clone(),
-            model_scope: CompactString::const_new("*"),
-            reason: CompactString::const_new("permanent_ban"),
-            cooldown_until_ms: u64::MAX / 2,
-            ladder_step: 0,
-            permanent: true,
-            updated_at_ms: now_ms,
-        });
-        events.emit(
-            SchedulerEventKind::NodeCooldown,
-            Some(lease.resolved_pool_id.clone()),
-            Some(lease.node_key.clone()),
-            Some(lease.request_id.clone()),
-            Some("permanent_ban".to_owned()),
-        );
+        if is_suspected_claude_ban(lease, failure) {
+            apply_suspected_claude_ban(lease, failure, &node_rt, delta_ring, events, now_ms);
+        } else {
+            mark_permanent_ban(lease, failure, &node_rt, delta_ring, events, now_ms);
+        }
         return FailureVerdict::Recorded;
+    }
+
+    // 2b. Upstream answered the recheck with account-level rate/quota signals: the account is not
+    //     banned, so an expired ban suspicion is cleared (the normal cooldown below takes over).
+    if matches!(
+        effective_class,
+        ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted | ErrorClass::Overloaded529
+    ) {
+        let mut st = node_rt.inner.lock();
+        if st.node_cooldown_reason.as_deref() == Some(BAN_SUSPECTED_REASON)
+            && st.node_cooldown_until_ms <= now_ms
+        {
+            st.node_cooldown_reason = None;
+            st.node_cooldown_until_ms = 0;
+            st.sync_fast(&node_rt.fast);
+        }
     }
 
     // Snapshot pre-failure state for potential poison rollback.
@@ -1416,6 +1538,234 @@ pub fn unrest_node(
 mod tests {
     use super::*;
     use scheduler_proto::{ModelFamily, ScopedSessionKey};
+
+    struct BanHarness {
+        lease: ActiveLease,
+        nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
+        node: Arc<NodeRuntimeState>,
+        poison_tracker: DashMap<RequestId, PoisonWindow>,
+        provider_last_healthy: DashMap<Provider, AtomicU64>,
+        sink_counter: AtomicU64,
+        delta_ring: DirtyDeltaRing,
+        events: EventRingBuffer,
+    }
+
+    impl BanHarness {
+        fn new(node_type: NodeType) -> Self {
+            let (prefix, provider, family) = match node_type {
+                NodeType::GeminiEnv => ("gemini_env", Provider::Google, ModelFamily::Gemini),
+                _ => ("claude_vm", Provider::Anthropic, ModelFamily::Claude),
+            };
+            let node_key = CompactString::from(format!("{prefix}:n1"));
+            let lease = ActiveLease {
+                lease_id: CompactString::const_new("lease_ban"),
+                request_id: CompactString::const_new("req_ban"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep1"),
+                origin_pool_id: CompactString::const_new("p1"),
+                resolved_pool_id: CompactString::const_new("p1"),
+                model: CompactString::const_new("m"),
+                model_group: None,
+                model_family: family,
+                quota_group: None,
+                provider,
+                node_key: node_key.clone(),
+                node_type,
+                node_id: CompactString::const_new("n1"),
+                session_key: ScopedSessionKey::new("p1", family, "s1"),
+                parent_session_key: None,
+                machine_id: None,
+                daily_account_key: None,
+                is_ephemeral_probe: false,
+                is_probe_one: false,
+                stood_in: false,
+                preserve_machine_home: false,
+                keep_session_pin: false,
+                prior_node_key: None,
+                prior_generation: 0,
+                parent_node_key: None,
+                reset_generation: 0,
+                target_generation: 0,
+                committed: false,
+                strict_session_overflow: false,
+                gate_hold: None,
+                created_at_ms: 1_000,
+                expires_at_ms: 10_000_000,
+            };
+            let nodes = DashMap::new();
+            let node = Arc::new(NodeRuntimeState::default());
+            nodes.insert(node_key, Arc::clone(&node));
+            Self {
+                lease,
+                nodes,
+                node,
+                poison_tracker: DashMap::new(),
+                provider_last_healthy: DashMap::new(),
+                sink_counter: AtomicU64::new(0),
+                delta_ring: DirtyDeltaRing::new(),
+                events: EventRingBuffer::new("ep1"),
+            }
+        }
+
+        fn fail(&self, failure: &FailureReport, now_ms: u64) {
+            apply_failure(
+                &self.lease,
+                failure,
+                None,
+                &self.nodes,
+                &self.poison_tracker,
+                &self.provider_last_healthy,
+                &self.sink_counter,
+                &self.delta_ring,
+                &self.events,
+                now_ms,
+            );
+        }
+
+        fn penalty_upserts(&self) -> Vec<NodePenaltyDto> {
+            let drained = self.delta_ring.drain(1024, None, false);
+            if drained.batch_id.is_some() {
+                let _ = self.delta_ring.drain(0, drained.batch_id, true);
+            }
+            drained.penalty_upserts
+        }
+    }
+
+    fn ban_failure(status: u16, message: &str) -> FailureReport {
+        FailureReport {
+            http_status: status,
+            error_class: ErrorClass::PermanentBan,
+            error_signature: Some("auth_dead".to_owned()),
+            error_message: Some(message.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    const ORG_NOT_ALLOWED: &str =
+        "OAuth authentication is currently not allowed for this organization.";
+
+    #[test]
+    fn claude_ban_wording_quarantines_and_a_good_recheck_restores_the_slot() {
+        let h = BanHarness::new(NodeType::ClaudeVm);
+        let t0 = 1_000_000;
+        h.fail(&ban_failure(403, ORG_NOT_ALLOWED), t0);
+        {
+            let st = h.node.inner.lock();
+            assert!(!st.permanent_unschedulable, "one 403 must not ban the slot");
+            assert_eq!(
+                st.node_cooldown_reason.as_deref(),
+                Some(BAN_SUSPECTED_REASON)
+            );
+            assert_eq!(st.node_cooldown_until_ms, t0 + BAN_SUSPECT_QUARANTINE_MS);
+            assert!(crate::admission::is_node_state_hard_unavailable(
+                &st,
+                None,
+                t0 + 1
+            ));
+        }
+        let ups = h.penalty_upserts();
+        assert_eq!(ups.len(), 1);
+        assert!(!ups[0].permanent);
+        assert_eq!(ups[0].reason.as_str(), BAN_SUSPECTED_REASON);
+
+        // Requests already in flight when the slot was quarantined fail the same way: no verdict.
+        h.fail(&ban_failure(403, ORG_NOT_ALLOWED), t0 + 10_000);
+        assert!(!h.node.inner.lock().permanent_unschedulable);
+
+        // The recheck after the quarantine succeeds: the suspicion is gone.
+        let recheck_at = t0 + BAN_SUSPECT_QUARANTINE_MS + 1;
+        record_healthy_recovery(
+            &h.lease.node_key,
+            &h.lease.model,
+            None,
+            false,
+            None,
+            &h.node,
+            &h.delta_ring,
+            recheck_at,
+        );
+        let st = h.node.inner.lock();
+        assert!(!st.permanent_unschedulable);
+        assert_eq!(st.node_cooldown_reason, None);
+        assert_eq!(st.node_cooldown_until_ms, 0);
+        assert!(!crate::admission::is_node_state_hard_unavailable(
+            &st, None, recheck_at
+        ));
+    }
+
+    #[test]
+    fn claude_ban_is_confirmed_when_the_recheck_fails_the_same_way() {
+        let h = BanHarness::new(NodeType::ClaudeVm);
+        let t0 = 1_000_000;
+        h.fail(
+            &ban_failure(403, "This organization has been disabled."),
+            t0,
+        );
+        let _ = h.penalty_upserts();
+        h.fail(
+            &ban_failure(403, "This organization has been disabled."),
+            t0 + BAN_SUSPECT_QUARANTINE_MS + 5_000,
+        );
+        assert!(h.node.inner.lock().permanent_unschedulable);
+        let ups = h.penalty_upserts();
+        assert!(
+            ups.iter()
+                .any(|p| p.permanent && p.reason.as_str() == "permanent_ban")
+        );
+    }
+
+    #[test]
+    fn claude_recheck_answered_with_quota_429_clears_the_suspicion() {
+        let h = BanHarness::new(NodeType::ClaudeVm);
+        let t0 = 1_000_000;
+        h.fail(&ban_failure(403, ORG_NOT_ALLOWED), t0);
+        let after = t0 + BAN_SUSPECT_QUARANTINE_MS + 1;
+        h.fail(
+            &FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::QuotaExhausted,
+                error_signature: Some("account_quota_exhausted".to_owned()),
+                retry_after_sec: Some(3_600),
+                ..Default::default()
+            },
+            after,
+        );
+        assert_ne!(
+            h.node.inner.lock().node_cooldown_reason.as_deref(),
+            Some(BAN_SUSPECTED_REASON)
+        );
+        // A later ban-looking 403 is a fresh suspicion, not a confirmation.
+        h.fail(&ban_failure(403, ORG_NOT_ALLOWED), after + 3_600_000 + 1);
+        let st = h.node.inner.lock();
+        assert!(!st.permanent_unschedulable);
+        assert_eq!(
+            st.node_cooldown_reason.as_deref(),
+            Some(BAN_SUSPECTED_REASON)
+        );
+    }
+
+    #[test]
+    fn explicit_revocation_and_gemini_bans_stay_immediate() {
+        let h = BanHarness::new(NodeType::ClaudeVm);
+        h.fail(
+            &ban_failure(
+                401,
+                "OAuth token has been revoked. Please obtain a new token.",
+            ),
+            1_000_000,
+        );
+        assert!(h.node.inner.lock().permanent_unschedulable);
+
+        let h = BanHarness::new(NodeType::ClaudeVm);
+        let mut f = ban_failure(401, "refresh failed");
+        f.error_signature = Some("oauth_revoked".to_owned());
+        h.fail(&f, 1_000_000);
+        assert!(h.node.inner.lock().permanent_unschedulable);
+
+        let h = BanHarness::new(NodeType::GeminiEnv);
+        h.fail(&ban_failure(403, "TOS_VIOLATION"), 1_000_000);
+        assert!(h.node.inner.lock().permanent_unschedulable);
+    }
 
     #[test]
     fn kernel_busy_records_repeated_failures_without_node_penalty() {

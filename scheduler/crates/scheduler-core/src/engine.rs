@@ -2639,7 +2639,10 @@ impl SchedulerEngine {
                             }));
                     if strict_no_probe
                         || (st.node_cooldown_until_ms > now
-                            && st.node_cooldown_reason.as_deref() == Some("auth_error"))
+                            && matches!(
+                                st.node_cooldown_reason.as_deref(),
+                                Some("auth_error") | Some(crate::health::BAN_SUSPECTED_REASON)
+                            ))
                         || st.probe_in_flight
                         || (st.last_probe_at_ms > 0
                             && now.saturating_sub(st.last_probe_at_ms)

@@ -520,6 +520,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_ban_wording_403_is_left_to_the_quarantine_instead_of_the_auth_dead_lock() {
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        let headers = HeaderMap::new();
+        let body = r#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#;
+        // Still classified as a ban, so the scheduler gets to quarantine and recheck it ...
+        let cls = classify_upstream_http_response(StatusCode::FORBIDDEN, &headers, Some(body), 0);
+        assert_eq!(cls.error_class, scheduler_proto::ErrorClass::PermanentBan);
+        // ... but the passive signal must not pin the slot unschedulable behind its back.
+        let _ = apply_upstream_response_telemetry(
+            &engine,
+            CompactString::const_new("claude_vm:vm1"),
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(body),
+        );
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        assert!(
+            vm1.schedulable,
+            "ban wording alone must not lock a Claude slot"
+        );
+    }
+
+    #[test]
     fn passive_auth_dead_401_locks_node_against_control_plane_overwrite() {
         let engine = sample_engine_with_claude_vm();
         engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);

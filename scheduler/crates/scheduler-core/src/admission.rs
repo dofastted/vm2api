@@ -397,7 +397,10 @@ pub(crate) fn is_node_state_hard_unavailable(
         return true;
     }
     if st.node_cooldown_until_ms > now_ms
-        && st.node_cooldown_reason.as_deref() == Some("auth_error")
+        && matches!(
+            st.node_cooldown_reason.as_deref(),
+            Some("auth_error") | Some(crate::health::BAN_SUSPECTED_REASON)
+        )
     {
         return true;
     }
@@ -1066,6 +1069,8 @@ pub fn classify_node_with_state(
             } else {
                 let unavail = if reason_str == "auth_error" {
                     UnavailableReason::AuthDead
+                } else if reason_str == crate::health::BAN_SUSPECTED_REASON {
+                    UnavailableReason::BanSuspected
                 } else {
                     UnavailableReason::HardFaultCooldown
                 };
@@ -1074,7 +1079,10 @@ pub fn classify_node_with_state(
                 cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
                 cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
                 cls.live_reason = Some("cooldown");
-                if unavail != UnavailableReason::AuthDead {
+                if !matches!(
+                    unavail,
+                    UnavailableReason::AuthDead | UnavailableReason::BanSuspected
+                ) {
                     cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
                     cls.probe_in_flight = st.probe_in_flight;
                     cls.last_probe_at_ms = st.last_probe_at_ms;

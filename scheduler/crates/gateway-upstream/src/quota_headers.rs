@@ -317,6 +317,13 @@ pub(crate) fn is_permanent_ban_text(text_lower: &str) -> bool {
         || is_google_permanent_ban_text(text_lower)
 }
 
+/// Ban wording without an explicit revocation. On a Claude slot this is only a suspicion: the
+/// scheduler quarantines the slot and rechecks it instead of banning it outright, so the passive
+/// `auth_dead` lock must not pin it down either.
+pub(crate) fn is_suspected_ban_text(text_lower: &str) -> bool {
+    is_permanent_ban_text(text_lower) && !is_grant_revoked(text_lower)
+}
+
 fn is_google_auth_dead_403(text_lower: &str) -> bool {
     is_google_permanent_ban_text(text_lower)
         || text_lower.contains("validation_required")
@@ -1101,7 +1108,14 @@ pub fn apply_upstream_response_telemetry(
     body_snippet: Option<&str>,
 ) -> Option<TelemetryBatchResponse> {
     let now_ms = engine.now_ms();
-    let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
+    let mut signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
+    if signals.auth_dead
+        && node_key.starts_with("claude_vm:")
+        && is_suspected_ban_text(&body_snippet.unwrap_or("").to_ascii_lowercase())
+    {
+        signals.auth_dead = false;
+        signals.auth_dead_reason = None;
+    }
 
     let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
         Some(100.0)

@@ -727,6 +727,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
             UnavailableReason::HardFaultCooldown,
             r#""hard_fault_cooldown""#,
         ),
+        (UnavailableReason::BanSuspected, r#""ban_suspected""#),
     ] {
         assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
         let decoded: UnavailableReason = serde_json::from_str(wire).unwrap();
