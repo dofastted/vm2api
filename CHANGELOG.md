@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.152 — 2026-12-10 · Gemini 默认联网搜索开关（默认开启）与 agy 1.5.27 双档位 / 图片生成对齐（#3842、#3847）
+
+本版收录两个已在 `dev` 上合入、但没有随上一版发出的 PR，都是另一个会话以维护者身份合入的，**我没有逐处手破它们**；下面写的是读 diff 和 PR 自带验收后的结论，已验证与未验证的分开写。
+
+- **Gemini 默认联网搜索（Google Search）开关，默认开启**（#3847，+474/−70，8 个文件）：
+  - 新增 `routing.gemini.default_google_search`（Node `routing-config.mjs`、Rust `resolve_gemini_default_google_search`、面板 Gemini 维护页的即时保存开关、`docs/gemini-maintenance.md` 同步），缺省为 `true`。
+  - **行为变化（默认开启即生效，升级后无需操作）**：经 CRAGGemini 通道（`TargetChannel::GeminiCrag`）的非 compact 请求，四种入站协议都会被追加 `{"googleSearch": {}}`（已有则去重）；调用方 `tool_choice: none` 或强制指定单个工具时不追加；与客户端自带的 `functionDeclarations` 并存。不想要的话在面板关掉，或 `PUT /api/panel/routing` 写 `gemini.default_google_search: false`。非 CRAGGemini 通道（直连、Google AI Plan）不注入。
+  - 我读 `gemini_native.rs` / `unified.rs` 的 diff 确认注入点只在 `GeminiCrag` 分支且读的是同一个路由配置；PR 自带 Rust 用例我只确认到覆盖四协议注入、与 `functionDeclarations` 并存与去重、非 CRAG 通道不注入（`tool_choice: none` / 强制单工具的例外分支有没有用例我没逐条核对）；前端并入既有 `gemini-install-pane.test.tsx`，不新增测试文件。
+- **agy 1.5.27 双档位（1.5.20 + 1.5.27）规格同步与 Option 2A 图片生成对齐**（#3842，+933/−91，13 个文件）：
+  - `src/config/agy-acp-spec.json` 与闭源 CRAGGemini `0.6.24` 逐字节对齐（`calibrated_agy_version: "1.5.27"`，`min_agy_version: "1.5.20"`）；Rust `p2_routes.rs` 与 Node `handle-images.mjs` 的图片接口补 OpenAI `size` → agy 7 种比例、`n` 夹到 1..4、规范化模型名；`gemini_native.rs` 流式 / 非流式解码多候选的 `inlineData` / `inline_data`，`nano-banana-*` 与 `*-image` / `imagen*` 一样去掉 `thinkingConfig`；`gemini_waf.rs` 对 1.5.27 的 `<cli_overrides>` 做去冲突；文档同步。
+  - 附带 12 条旧断言按 #3523（`craggemini_system_placement` 默认 `contents`）对齐，在 `gemini-prompt-normalizer.test.mjs` 里改，不新增文件。
+  - 本 PR 与闭源 `antigravity-cli-proxy` `0.6.24` 成对；**本版不改 `deploy/payload.json`，不钉选任何载荷**，所以这一版里与 0.6.24 内核配合的部分，要等载荷另行钉选才会在真实槽位里走到。
+- **验证**（合并后的 `origin/dev` `c02719ebc`）：GitHub `ci` / `rust` / `backend` / `web` 全部成功；本地没有为这两个 PR 单独跑；我为 #3849 做验证时，在含这两个 PR 的 `dev`（`c02719ebc`）加 #3849 的合并树上跑过 `npm run test:ci` 296/296，这只能说明这两个 PR 没有把核心集弄红。#3842、#3847 各自的 PR 验收（含 `cli-replay` 双版本 MITM E2E、各自的手破）是作者写的，我没有复跑。
+  - **没有验证**：真实 CRAGGemini `0.6.24` 与真实账号；`googleSearch` 与 `functionDeclarations` 同时出现时上游是否一律接受（PR 用例只断言请求体形状）；默认开启后对额度、响应里 grounding 字段与计费口径的影响；Node 22 容器复跑。
+
 ## 2.0.151 — 2026-12-10 · Codex 已有凭据再次导入不再因期望代次写死 0 而 `409 generation_conflict`（#3843，接管 #3839，Fixes #3833）
 
 - **Codex 凭据导入：调用方没传期望的 `credential_generation` 时先读内核当前代次**（#3843，接管 dofastted 的 #3839；原提交保留为祖先；我只多一个提交）：
