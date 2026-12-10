@@ -2,6 +2,7 @@
  * Codex hop from handle-protocol backed solely by Rust `kin-scheduler` (M3 / D4).
  * Claude convert/pool/CRS never runs here; OpenAI nodes are hard-locked to passthrough.
  */
+import { recordCodexOverloadAttempt } from './codex-overload-attempt.mjs'
 import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -730,8 +731,9 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
     if (onEvent) await onEvent(line)
   }
   const invoke = async (hopArgs) => {
+    const startedAt = Date.now()
     const res = await hop({ ...hopArgs, onEvent: wrapped })
-    if (onAttempt) onAttempt(res)
+    if (onAttempt) onAttempt(res, startedAt)
     return res
   }
   let result = await invoke(args)
@@ -852,6 +854,7 @@ export async function handleCodexProtocol({
   requestLog = null,
   lifecycleTracker = null,
   slotRegistry = null,
+  attemptsRepo = null,
   deps = null,
 }) {
   const effectiveLifecycleTracker = lifecycleTracker || deps?.lifecycleTracker || null
@@ -1452,7 +1455,19 @@ export async function handleCodexProtocol({
         : undefined
       const wsReplay =
         req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
-      const recordTimingAttempt = (attemptResult) => {
+      const recordTimingAttempt = (attemptResult, startedAt) => {
+        if (routing.notify?.enabled === true && routing.notify.events?.account_upstream_error_burst === true) {
+          recordCodexOverloadAttempt(attemptsRepo, attemptResult, {
+            requestId: liveRequestId,
+            attemptNo: codexTimingAttempts.length + 1,
+            startedAt,
+            ownerId: vm.owner_user_id || preCheck.owner?.userId,
+            usageAccountId: codexIdent.usageAccountId,
+            slotId: vm.id,
+            slotLabel: vm.name || codexIdent.slotCode,
+            model: outboundBody.model,
+          })
+        }
         const firstTextMs = Number.isFinite(attemptResult?.firstTokenAt)
           ? Math.max(0, attemptResult.firstTokenAt - requestStartedAt)
           : (attemptResult?.ttftMs ?? null)

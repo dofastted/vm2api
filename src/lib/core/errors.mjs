@@ -1023,6 +1023,12 @@ function sanitizeInterruptedAt(value) {
   return null
 }
 
+export function safeSlotAlias(value) {
+  const label = typeof value === 'string' ? value.trim() : ''
+  if (!label || !/^[\p{L}\p{N} _.-]{1,48}$/u.test(label)) return null
+  return sanitizeErrorSummary(label, 48) === label ? label : null
+}
+
 /**
  * Strictly allowlist and bound scalar diagnostic metadata persisted onto normal
  * `usage_logs` and `request_attempts` rows. Drops arbitrary/nested fields,
@@ -1063,6 +1069,8 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
     out.recovery_exhausted = src.recovery_exhausted
   }
 
+  const slotLabel = safeSlotAlias(src.slot_label)
+  if (slotLabel) out.slot_label = slotLabel
   const source = sanitizeErrorToken(src.source, 64)
   if (source) out.source = source
   const blockedBy = sanitizeErrorToken(src.blocked_by, 64)
