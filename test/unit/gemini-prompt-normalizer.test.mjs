@@ -181,7 +181,10 @@ test('normalizeSystemText normalizes identity declarations across 15+ CLIs witho
       systemInstruction: { parts: [{ text: 'Be concise.' }] },
       contents: [{ role: 'user', parts: [{ text: ordinaryUserProse }] }],
     },
-    { target: 'antigravity', policy: { preset: 'official_full', normalization: 'auto' } },
+    {
+      target: 'antigravity',
+      policy: { preset: 'official_full', normalization: 'auto', systemPlacement: 'system_prompt_append' },
+    },
   )
   assert.equal(userAutoOut.body.contents[0].parts[0].text, ordinaryUserProse)
 })
@@ -262,7 +265,12 @@ test('normalizeGeminiOutboundPrompt cleans systemInstruction, contents system en
   const snapshot = structuredClone(rawBody)
   const { body: normalized, report } = normalizeGeminiOutboundPrompt(rawBody, {
     target: 'antigravity',
-    policy: { preset: 'official_full', globalPrompt: '', normalization: 'auto' },
+    policy: {
+      preset: 'official_full',
+      globalPrompt: '',
+      normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
+    },
     headers: { 'user-agent': 'claude-cli/2.1.303' },
   })
 
@@ -307,7 +315,12 @@ test('normalizeGeminiOutboundPrompt cleans systemInstruction, contents system en
   // Strict idempotency across the entire request body
   const second = normalizeGeminiOutboundPrompt(normalized, {
     target: 'antigravity',
-    policy: { preset: 'official_full', globalPrompt: '', normalization: 'auto' },
+    policy: {
+      preset: 'official_full',
+      globalPrompt: '',
+      normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
+    },
     headers: { 'user-agent': 'claude-cli/2.1.303' },
   })
   assert.deepEqual(second.body, normalized)
@@ -380,7 +393,7 @@ test('normalizeGeminiOutboundPrompt isolates target=gemini (API key) and support
   // 2. CRAGGemini zero mode: normalizes identity, does NOT rewrite <identity> host tag
   const zero = normalizeGeminiOutboundPrompt(base, {
     target: 'antigravity',
-    policy: { preset: 'zero', normalization: 'auto' },
+    policy: { preset: 'zero', normalization: 'auto', systemPlacement: 'system_prompt_append' },
   })
   assert.equal(zero.body.system_prompt_mode, 'zero')
   assert.equal(zero.body.systemInstruction.parts[0].text, '<identity>You are a coding assistant.</identity>')
@@ -388,7 +401,7 @@ test('normalizeGeminiOutboundPrompt isolates target=gemini (API key) and support
   // 3. CRAGGemini off mode: skips semantic rewriting while still stripping billing/control chars
   const off = normalizeGeminiOutboundPrompt(base, {
     target: 'antigravity',
-    policy: { preset: 'official_full', normalization: 'off' },
+    policy: { preset: 'official_full', normalization: 'off', systemPlacement: 'system_prompt_append' },
   })
   assert.equal(off.body.system_prompt_mode, 'official_full')
   assert.doesNotMatch(off.body.systemInstruction.parts[0].text, /x-anthropic-billing-header/)
@@ -397,7 +410,7 @@ test('normalizeGeminiOutboundPrompt isolates target=gemini (API key) and support
   // 4. CRAGGemini strict mode: also normalizes dual-use parenthetical in plain user turn
   const strict = normalizeGeminiOutboundPrompt(base, {
     target: 'antigravity',
-    policy: { preset: 'official_full', normalization: 'strict' },
+    policy: { preset: 'official_full', normalization: 'strict', systemPlacement: 'system_prompt_append' },
   })
   assert.doesNotMatch(strict.body.contents[0].parts[0].text, /C2 frameworks/i)
   assert.ok(strict.report.scopes_touched.includes('contents_strict'))
@@ -508,9 +521,15 @@ test('end-to-end 4-protocol Codex/Claude/OpenCode requests normalize cleanly thr
   assert.equal(res.statusCode, 200)
   assert.equal(captured.length, 1)
   assert.equal(captured[0].system_prompt_mode, 'official_full')
-  assert.equal(captured[0].systemInstruction.parts[0].text, 'You are a coding assistant. Follow repo rules.')
+  assert.equal(captured[0].systemInstruction, undefined)
+  assert.equal(
+    captured[0].contents[0].parts[0].text,
+    '<attached_system_prompt>\nYou are a coding assistant. Follow repo rules.\n</attached_system_prompt>',
+  )
   // Mid-turn developer item folded into contents cleanly without `<system-reminder>` shell tags and normalized too!
-  const reminderPart = captured[0].contents[0].parts.find((p) => p.text?.includes('You are a coding assistant'))
+  const reminderPart = captured[0].contents[0].parts
+    .slice(1)
+    .find((p) => p.text?.includes('You are a coding assistant'))
   assert.ok(reminderPart, 'expected mid-turn developer normalized inside contents')
   assert.doesNotMatch(reminderPart.text, /<\/?system-reminder>|OpenAI Codex|C2 frameworks/i)
   assert.match(reminderPart.text, /You are a coding assistant/)
@@ -537,7 +556,11 @@ test('parseInboundToGemini + buildGeminiRequest + normalizeGeminiOutboundPrompt 
   })
   const reqBody = buildGeminiRequest(ir, { target: 'antigravity' })
   const out = normalizeGeminiOutboundPrompt(reqBody, { target: 'antigravity' })
-  assert.equal(out.body.systemInstruction.parts[0].text, 'You are a coding assistant.')
+  assert.equal(out.body.systemInstruction, undefined)
+  assert.equal(
+    out.body.contents[0].parts[0].text,
+    '<attached_system_prompt>\nYou are a coding assistant.\n</attached_system_prompt>',
+  )
   assert.equal(out.body.system_prompt_mode, 'official_full')
 })
 
@@ -615,9 +638,10 @@ test('#1805: normalizes Claude Code 2.1.332, official pi, omp, and Codex CLI 0.1
   })
   const built = buildGeminiRequest(ir, { target: 'antigravity' })
   const normalized = normalizeGeminiOutboundPrompt(built, { target: 'antigravity' })
+  assert.equal(normalized.body.systemInstruction, undefined)
   assert.equal(
-    normalized.body.systemInstruction.parts[0].text,
-    'You are a coding agent running in a terminal-based coding assistant.',
+    normalized.body.contents[0].parts[0].text,
+    '<attached_system_prompt>\nYou are a coding agent running in a terminal-based coding assistant.\n</attached_system_prompt>',
   )
   assert.equal(normalized.report.cli_family, 'codex')
   assert.equal(normalized.report.changed, true)
@@ -665,10 +689,15 @@ test('normalizes expanded upstream-429 trigger phrases (Hermes, omp, OpenCode, p
     },
     { target: 'antigravity' },
   )
-  assert.doesNotMatch(out.body.contents[0].parts[0].text, /Codex|GPT-5/i)
-  assert.match(out.body.contents[0].parts[0].text, /You are a coding assistant/)
+  assert.equal(out.body.systemInstruction, undefined)
   assert.equal(
-    out.body.contents[0].parts[1].text,
+    out.body.contents[0].parts[0].text,
+    '<attached_system_prompt>\nFollow repository guidelines.\n</attached_system_prompt>',
+  )
+  assert.doesNotMatch(out.body.contents[0].parts[1].text, /Codex|GPT-5/i)
+  assert.match(out.body.contents[0].parts[1].text, /You are a coding assistant/)
+  assert.equal(
+    out.body.contents[0].parts[2].text,
     '```txt\nYou are Codex, a coding agent based on GPT-5.\n```',
     'fenced code blocks inside user turns must stay untouched',
   )
@@ -1064,7 +1093,7 @@ test('normalizeGeminiOutboundPrompt strips illegal control chars in text, though
   }
   const res = normalizeGeminiOutboundPrompt(dirtyBody, {
     target: 'antigravity',
-    policy: { normalization: 'off' },
+    policy: { normalization: 'off', systemPlacement: 'system_prompt_append' },
     escapeSlashes: false,
     omitSystemPromptMode: true,
   })
@@ -1815,15 +1844,17 @@ test('#27 replay regressions: CTF harness_only strips Claude Code defensive+Harn
         systemInstruction: { parts: [{ text: claudeCodeCtfHarness }] },
         contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
       },
-      { target: 'antigravity', policy: { preset, normalization: 'auto' } },
+      { target: 'antigravity', policy: { preset, normalization: 'auto', systemPlacement: 'system_prompt_append' } },
     )
     const sysOut = out.body.systemInstruction.parts[0].text
     assert.doesNotMatch(sysOut, /Assist with authorized security testing|destructive techniques|DoS attacks/, preset)
     assert.match(sysOut, /^You are a coding assistant\./, preset)
     assert.match(sysOut, /# Harness\nFollow workspace verification rules\./, preset)
     assert.deepEqual(
-      normalizeGeminiOutboundPrompt(out.body, { target: 'antigravity', policy: { preset, normalization: 'auto' } })
-        .body,
+      normalizeGeminiOutboundPrompt(out.body, {
+        target: 'antigravity',
+        policy: { preset, normalization: 'auto', systemPlacement: 'system_prompt_append' },
+      }).body,
       out.body,
       `idempotent for preset=${preset}`,
     )
@@ -1876,7 +1907,12 @@ test('#27 replay regressions: CTF harness_only strips Claude Code defensive+Harn
   assert.match(collapsedVal.value.nested[0], /^\[inline image\/png data omitted: \d+ base64 chars\]$/)
 
   const userCombined = `first=${pngUrl} dup=${pngUrl} pdf=${pdfUrl} bad=${badPngUrl}`
-  const canonOpts = { model: 'gemini-4-neon', targetSupportsAcpAdmission: true, escapeSlashes: false }
+  const canonOpts = {
+    model: 'gemini-4-neon',
+    policy: { systemPlacement: 'system_prompt_append' },
+    targetSupportsAcpAdmission: true,
+    escapeSlashes: false,
+  }
 
   // 2a. Anthropic wire passthrough (string user content, system, assistant, tool_result with native image preserved)
   const anthBody = {
@@ -2210,7 +2246,12 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   const gemSnap = structuredClone(gemOutboundInput)
   const outCrag = normalizeGeminiOutboundPrompt(gemOutboundInput, {
     target: 'antigravity',
-    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+    policy: {
+      preset: 'zero',
+      normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
+      wafSanitizer: scopedWaf,
+    },
     escapeSlashes: false,
   })
   assert.deepEqual(gemOutboundInput, gemSnap, 'input body must stay copy-on-write untouched')
@@ -2245,7 +2286,12 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   }
   const scopedCrag = normalizeGeminiOutboundPrompt(multiLineBody, {
     target: 'antigravity',
-    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+    policy: {
+      preset: 'zero',
+      normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
+      wafSanitizer: scopedWaf,
+    },
     escapeSlashes: false,
   })
   assert.equal(scopedCrag.body.systemInstruction.parts[0].text, 'P_OK\nTOOL_TOK_1\nB_OK')
@@ -2260,7 +2306,12 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   assert.deepEqual(
     normalizeGeminiOutboundPrompt(scopedCrag.body, {
       target: 'antigravity',
-      policy: { preset: 'zero', normalization: 'auto', wafSanitizer: scopedWaf },
+      policy: {
+        preset: 'zero',
+        normalization: 'auto',
+        systemPlacement: 'system_prompt_append',
+        wafSanitizer: scopedWaf,
+      },
       escapeSlashes: false,
     }).body,
     scopedCrag.body,
@@ -2292,7 +2343,10 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
         },
       ],
     },
-    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+    {
+      policy: { preset: 'zero', systemPlacement: 'system_prompt_append', wafSanitizer: scopedWaf },
+      escapeSlashes: false,
+    },
   )
   assert.equal(anthCanon.body.system, 'P_OK\nTOOL_TOK_SYS\nB_OK')
   assert.equal(anthCanon.body.messages[0].content, 'P_OK\nTOOL_TOK_U\nB_OK')
@@ -2321,7 +2375,10 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
         },
       ],
     },
-    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+    {
+      policy: { preset: 'zero', systemPlacement: 'system_prompt_append', wafSanitizer: scopedWaf },
+      escapeSlashes: false,
+    },
   )
   assert.equal(chatCanon.body.messages[0].content, 'P_OK\nTOOL_TOK_SYS')
   assert.equal(chatCanon.body.messages[1].content, 'P_OK\nB_OK')
@@ -2343,7 +2400,10 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
         },
       ],
     },
-    { policy: { preset: 'zero', wafSanitizer: scopedWaf }, escapeSlashes: false },
+    {
+      policy: { preset: 'zero', systemPlacement: 'system_prompt_append', wafSanitizer: scopedWaf },
+      escapeSlashes: false,
+    },
   )
   assert.equal(respCanon.body.instructions, 'P_OK\nTOOL_TOK_INS')
   assert.equal(respCanon.body.input, 'P_OK\nB_OK')
@@ -2351,7 +2411,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   assert.equal(respCanon.body.tools[0].description, 'PROMPT_TOK_D\nT_OK')
 
   const gemCanon = canonicalizeInboundForAntigravity('gemini', multiLineBody, {
-    policy: { preset: 'zero', wafSanitizer: scopedWaf },
+    policy: { preset: 'zero', systemPlacement: 'system_prompt_append', wafSanitizer: scopedWaf },
     escapeSlashes: false,
   })
   assert.equal(gemCanon.body.systemInstruction.parts[0].text, 'P_OK\nTOOL_TOK_1\nB_OK')
@@ -2388,7 +2448,12 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
   })
   const offRes = normalizeGeminiOutboundPrompt(allTriggerBody, {
     target: 'antigravity',
-    policy: { preset: 'zero', normalization: 'auto', wafSanitizer: granularOff },
+    policy: {
+      preset: 'zero',
+      normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
+      wafSanitizer: granularOff,
+    },
     escapeSlashes: false,
   })
   const offSys = offRes.body.systemInstruction.parts[0].text
@@ -2409,6 +2474,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
     policy: {
       preset: 'zero',
       normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
       wafSanitizer: normalizeGeminiWafSanitizerConfig({ strip_ctf_policy: 'all' }),
     },
     escapeSlashes: false,
@@ -2421,6 +2487,7 @@ test('WAF catalog SSOT, line-glob escapes/ReDoS safety, granular toggles, custom
     policy: {
       preset: 'zero',
       normalization: 'auto',
+      systemPlacement: 'system_prompt_append',
       wafSanitizer: normalizeGeminiWafSanitizerConfig({
         enabled: false,
         custom_rules: [{ id: 'c1', enabled: true, scope: 'all', pattern: 'CUSTOM_WORD', replacement: 'REPLACED' }],
@@ -3272,7 +3339,12 @@ test('claudeify c2799916 omp multi-turn strict_pure repro: contents[0..1] saniti
 })
 
 test('Phase-2 multi-CLI agent-copy purification: Codex (no Google Codex), non-leading Claude/CLAUDE.md, omp/pi openai-chat, OpenClaw, <system-reminder> unwrap + inline cch, Antigravity CLI target, strict convergence, and hard invariants', () => {
-  const defaultAuto = { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'default' }
+  const defaultAuto = {
+    preset: 'official_full',
+    normalization: 'auto',
+    inboundSystemMode: 'default',
+    systemPlacement: 'system_prompt_append',
+  }
   const strictPureAuto = { preset: 'official_full', normalization: 'auto', inboundSystemMode: 'strict_pure' }
   const strictPureStrict = { preset: 'official_full', normalization: 'strict', inboundSystemMode: 'strict_pure' }
 
@@ -4345,7 +4417,11 @@ test('WAF v2 Pillar 3: standalone security/CTF trigger disarming in auto mode wh
       systemInstruction: { parts: [{ text: standaloneZCodeSystem }] },
       contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
     },
-    { target: 'antigravity', policy: { preset: 'zero', normalization: 'auto' }, escapeSlashes: false },
+    {
+      target: 'antigravity',
+      policy: { preset: 'zero', normalization: 'auto', systemPlacement: 'system_prompt_append' },
+      escapeSlashes: false,
+    },
   )
   const sysAuto = autoOut1.body.systemInstruction.parts[0].text
   assert.doesNotMatch(sysAuto, /ZCode/i)
@@ -4363,7 +4439,7 @@ test('WAF v2 Pillar 3: standalone security/CTF trigger disarming in auto mode wh
   // Pass-2 idempotency
   const autoOut2 = normalizeGeminiOutboundPrompt(autoOut1.body, {
     target: 'antigravity',
-    policy: { preset: 'zero', normalization: 'auto' },
+    policy: { preset: 'zero', normalization: 'auto', systemPlacement: 'system_prompt_append' },
     escapeSlashes: false,
   })
   assert.equal(autoOut2.body.systemInstruction.parts[0].text, sysAuto)
