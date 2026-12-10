@@ -790,6 +790,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -4569,11 +4570,13 @@ mod tests {
             node_key: CompactString::const_new("gemini_env:genv-a"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("gemini_env:genv-b"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
@@ -6668,6 +6671,7 @@ mod tests {
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
                 daily_session_creations: vec![],
+                ..Default::default()
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6724,6 +6728,7 @@ mod tests {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let mut fleet = MockFleetStore {

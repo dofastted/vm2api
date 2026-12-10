@@ -3892,6 +3892,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(
         engine1.health().dirty_deltas >= 1,

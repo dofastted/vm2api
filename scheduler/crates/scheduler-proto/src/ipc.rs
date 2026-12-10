@@ -286,6 +286,8 @@ pub struct BootstrapRequest {
     pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
     #[serde(default)]
     pub daily_session_creations: Vec<DailySessionCreationDto>,
+    #[serde(default)]
+    pub credential_health_states: Vec<PersistedCredentialHealthDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -439,6 +441,20 @@ pub struct QuotaHeaders {
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default)]
     pub resets_at_ms: Option<u64>,
+    #[serde(default)]
+    pub rejected_5h: bool,
+    #[serde(default)]
+    pub rejected_7d: bool,
+    #[serde(default)]
+    pub rejected_fable_7d: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_util_fable_7d_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_5h_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_7d_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_fable_7d_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -463,6 +479,16 @@ pub struct FailureReport {
     /// misclassify shared-IP edge errors across co-located slots as poison requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_id: Option<String>,
+    #[serde(default)]
+    pub wording_only_ban: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_reason: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(default)]
+    pub html_or_edge_403: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_exhausted_confirmed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -501,7 +527,7 @@ pub struct CommitResponse {
     pub lease_found: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReleaseRequest {
     pub lease_id: LeaseId,
     #[serde(default)]
@@ -528,6 +554,16 @@ pub struct ReleaseRequest {
     /// Optional egress exit identity (e.g. `proxy_id`) for failure releases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_id: Option<String>,
+    #[serde(default)]
+    pub wording_only_ban: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_reason: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(default)]
+    pub html_or_edge_403: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_exhausted_confirmed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -589,6 +625,10 @@ pub struct DrainResponse {
     pub sticky_reset_watermarks: Vec<StickyResetWatermarkDto>,
     #[serde(default)]
     pub daily_session_creations: Vec<DailySessionCreationDto>,
+    #[serde(default)]
+    pub credential_health_upserts: Vec<PersistedCredentialHealthDto>,
+    #[serde(default)]
+    pub credential_health_deletes: Vec<CredentialHealthDeleteKeyDto>,
     pub remaining: usize,
 }
 
@@ -633,13 +673,17 @@ pub struct StickyDeleteResponse {
     pub reset_watermarks: Vec<StickyResetWatermarkDto>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UnrestRequest {
     pub node_key: NodeKey,
     #[serde(default)]
     pub model_scope: Option<CompactString>,
     #[serde(default)]
     pub permanent_only: bool,
+    #[serde(default)]
+    pub clear_ban: bool,
+    #[serde(default)]
+    pub credential_replaced: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -750,6 +794,10 @@ pub struct LiveNodeSnapshot {
     pub main_pool: Option<MainPoolKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restriction_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_verdict: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_mode: Option<CredentialHealthMode>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -816,4 +864,156 @@ pub struct LiveSnapshotResponse {
     pub pools: Vec<LivePoolSnapshot>,
     #[serde(default)]
     pub main_pools: BTreeMap<MainPoolKind, MainPoolLiveSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_breakers: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCredentialHealthDto {
+    pub node_key: NodeKey,
+    pub node_type: NodeType,
+    pub node_id: CompactString,
+    pub channel: CompactString,
+    pub axis: CompactString,
+    pub scope_kind: CompactString,
+    pub scope_id: CompactString,
+    pub code: CompactString,
+    pub source: CompactString,
+    pub observed_at_ms: u64,
+    #[serde(default)]
+    pub until_ms: u64,
+    #[serde(default)]
+    pub confirm_deadline_ms: u64,
+    #[serde(default)]
+    pub history_json: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialHealthDeleteKeyDto {
+    pub node_key: NodeKey,
+    pub node_type: NodeType,
+    pub node_id: CompactString,
+    pub axis: CompactString,
+    pub scope_kind: CompactString,
+    pub scope_id: CompactString,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HealthObserveRequest {
+    pub node_key: NodeKey,
+    #[serde(default)]
+    pub channel: Option<CompactString>,
+    pub source: CompactString,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub error_code: Option<CompactString>,
+    #[serde(default)]
+    pub retry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub quota_scope_kind: Option<CompactString>,
+    #[serde(default)]
+    pub quota_scope_id: Option<CompactString>,
+    #[serde(default)]
+    pub wording_only_ban: bool,
+    #[serde(default)]
+    pub grant_dead: bool,
+    #[serde(default)]
+    pub codex_limited_until_ms: Option<u64>,
+    #[serde(default)]
+    pub eligibility: Option<CompactString>,
+    #[serde(default)]
+    pub upstream_reason: Option<CompactString>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub validation_url: Option<String>,
+    #[serde(default)]
+    pub appeal_url: Option<String>,
+    #[serde(default)]
+    pub html_or_edge_403: bool,
+    #[serde(default)]
+    pub quota_exhausted_confirmed: Option<bool>,
+    #[serde(default)]
+    pub raw_json: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthObserveResponse {
+    pub ok: bool,
+    pub accepted: usize,
+    pub mode: CredentialHealthMode,
+    pub breaker_tripped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HealthCredentialReplacedRequest {
+    pub node_key: NodeKey,
+    #[serde(default)]
+    pub channel: Option<CompactString>,
+    #[serde(default)]
+    pub source: Option<CompactString>,
+    #[serde(default)]
+    pub observed_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthCredentialReplacedResponse {
+    pub ok: bool,
+    pub cleared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HealthBreakerResetRequest {
+    pub platform: CompactString,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthBreakerResetResponse {
+    pub ok: bool,
+    pub platform: CompactString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthShadowDiffEntry {
+    pub observed_at_ms: u64,
+    pub node_key: NodeKey,
+    pub platform: CompactString,
+    pub legacy_schedulable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_reason: Option<CompactString>,
+    pub shadow_schedulability: CompactString,
+    pub shadow_credential: CompactString,
+    pub shadow_quarantined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_reason: Option<CompactString>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthShadowPlatformStats {
+    pub platform: CompactString,
+    pub mode: CredentialHealthMode,
+    pub observations: u64,
+    pub diffs: u64,
+    pub quarantined_nodes: usize,
+    pub breaker_tripped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthShadowReportResponse {
+    pub ok: bool,
+    pub platforms: Vec<HealthShadowPlatformStats>,
+    pub recent_diffs: Vec<HealthShadowDiffEntry>,
 }

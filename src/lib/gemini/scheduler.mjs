@@ -4675,7 +4675,7 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
     },
 
-    async clearRestriction(envId, { permanentOnly = false } = {}) {
+    async clearRestriction(envId, { permanentOnly = false, clearBan = false } = {}) {
       if (!envId) return { cleared: false }
       if (!permanentOnly) {
         slotPrefs?.clearUnschedulable?.(envId)
@@ -4683,7 +4683,11 @@ export function createGeminiScheduler({
       const rt = resolveSchedulerRuntime()
       const nodeKey = formatNodeKey('gemini_env', envId)
       if (rt?.unrestNode) {
-        const opts = permanentOnly ? { permanentOnly: true, clearDbPenalties: true } : { clearDbPenalties: true }
+        const opts = {
+          clearDbPenalties: true,
+          ...(permanentOnly ? { permanentOnly: true } : {}),
+          ...(clearBan ? { clearBan: true } : {}),
+        }
         try {
           await rt.unrestNode(nodeKey, opts)
         } catch {}

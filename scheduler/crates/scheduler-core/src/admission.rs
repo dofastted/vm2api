@@ -352,7 +352,9 @@ fn normalize_fraction(v: f64) -> f64 {
 
 fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.contains("auth")
+    if lower.contains("ban_suspected") {
+        UnavailableReason::BanSuspected
+    } else if lower.contains("auth")
         || lower.contains("oauth")
         || lower.contains("token")
         || lower.contains("credential")
@@ -1070,6 +1072,8 @@ pub fn classify_node_with_state(
             } else {
                 let unavail = if reason_str == "auth_error" {
                     UnavailableReason::AuthDead
+                } else if reason_str == "ban_suspected" {
+                    UnavailableReason::BanSuspected
                 } else {
                     UnavailableReason::HardFaultCooldown
                 };

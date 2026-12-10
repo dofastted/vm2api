@@ -683,6 +683,7 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));

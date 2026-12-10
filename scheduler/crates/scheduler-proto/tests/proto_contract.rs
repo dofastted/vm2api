@@ -295,6 +295,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -720,6 +721,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     for (variant, wire) in [
         (UnavailableReason::Disabled, r#""disabled""#),
         (UnavailableReason::PermanentBan, r#""permanent_ban""#),
+        (UnavailableReason::BanSuspected, r#""ban_suspected""#),
         (UnavailableReason::AuthDead, r#""auth_dead""#),
         (UnavailableReason::Offline, r#""offline""#),
         (UnavailableReason::ProxyNotReady, r#""proxy_not_ready""#),
@@ -1065,4 +1067,95 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
     assert_eq!(policy_val["prompt_mask_mode"], "on");
     let decoded_policy: ResolvedPromptPolicy = serde_json::from_value(policy_val).unwrap();
     assert_eq!(decoded_policy.prompt_mask_mode, PromptMaskMode::On);
+}
+
+#[test]
+fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
+    let default_policy = CredentialHealthPolicy::default();
+    assert_eq!(default_policy.claude, CredentialHealthMode::Off);
+    assert_eq!(default_policy.codex, CredentialHealthMode::Off);
+    assert_eq!(default_policy.gemini, CredentialHealthMode::Off);
+    assert_eq!(
+        default_policy.mode_for_node_type(NodeType::ClaudeVm),
+        CredentialHealthMode::Off
+    );
+    assert_eq!(
+        default_policy.mode_for_node_type(NodeType::ApiEndpoint),
+        CredentialHealthMode::Off
+    );
+
+    // Backward compat: ConfigSnapshot without `credential_health` deserializes to all-off
+    let snap: ConfigSnapshot = serde_json::from_str(r#"{"config_version":7}"#).unwrap();
+    assert_eq!(snap.credential_health, CredentialHealthPolicy::default());
+
+    let snap_shadow: ConfigSnapshot = serde_json::from_str(
+        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"enforce"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        snap_shadow.credential_health.claude,
+        CredentialHealthMode::Shadow
+    );
+    assert_eq!(
+        snap_shadow.credential_health.codex,
+        CredentialHealthMode::Enforce
+    );
+    assert_eq!(
+        snap_shadow.credential_health.gemini,
+        CredentialHealthMode::Off
+    );
+
+    // Backward compat: FailureReport & UnrestRequest omit new optional flags cleanly
+    let fr: FailureReport = serde_json::from_str(r#"{"http_status":403}"#).unwrap();
+    assert!(!fr.wording_only_ban);
+    assert_eq!(fr.upstream_reason, None);
+
+    let ur: UnrestRequest = serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    assert!(!ur.clear_ban);
+    assert!(!ur.credential_replaced);
+
+    // New persisted DTO & health observe round-trip
+    let dto = PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::const_new(""),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 301_000,
+        confirm_deadline_ms: 2_101_000,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        credential_health_states: vec![dto.clone()],
+        ..BootstrapRequest::default()
+    };
+    let decoded_boot: BootstrapRequest =
+        serde_json::from_str(&serde_json::to_string(&boot).unwrap()).unwrap();
+    assert_eq!(decoded_boot.credential_health_states, vec![dto.clone()]);
+
+    let del = CredentialHealthDeleteKeyDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+    };
+    let dr = DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto.clone()],
+        credential_health_deletes: vec![del.clone()],
+        ..DrainResponse::default()
+    };
+    let decoded_dr: DrainResponse =
+        serde_json::from_str(&serde_json::to_string(&dr).unwrap()).unwrap();
+    assert_eq!(decoded_dr.credential_health_upserts, vec![dto]);
+    assert_eq!(decoded_dr.credential_health_deletes, vec![del]);
 }

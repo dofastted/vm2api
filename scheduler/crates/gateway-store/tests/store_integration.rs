@@ -412,6 +412,22 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 preview TEXT,
                 reason TEXT
             );
+            CREATE TABLE IF NOT EXISTS scheduler_credential_health_states (
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                axis TEXT NOT NULL,
+                scope_kind TEXT NOT NULL DEFAULT 'account',
+                scope_id TEXT NOT NULL DEFAULT '',
+                channel TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL,
+                observed_at_ms BIGINT NOT NULL,
+                until_ms BIGINT NOT NULL DEFAULT 0,
+                confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
+                history_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
+            );
             "#,
         )
         .await
@@ -3589,6 +3605,77 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         store.load_daily_session_creations(0).await.unwrap(),
         vec![row_recent]
     );
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn credential_health_states_persist_drain_and_load_roundtrip() {
+    let Some(pg) = TestPg::open("cred_health").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::default(),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 10_000,
+        until_ms: 310_000,
+        confirm_deadline_ms: 2_110_000,
+        history_json: r#"[{"source":"inference","code":"ban_suspected","observed_at_ms":10000}]"#
+            .to_owned(),
+        updated_at_ms: 10_000,
+    };
+    let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+        code: CompactString::const_new("rate_limited"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 70_000,
+        confirm_deadline_ms: 0,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto_ban.clone(), dto_cap_expired.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
+
+    // At now=80_000, expired capacity is filtered while long-lived ban_suspected remains.
+    let loaded = store.load_credential_health_states(80_000).await.unwrap();
+    assert_eq!(loaded, vec![dto_ban.clone()]);
+
+    // Delete via DrainResponse removes row cleanly.
+    let del_batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: scheduler_proto::NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            axis: CompactString::const_new("credential"),
+            scope_kind: CompactString::const_new("account"),
+            scope_id: CompactString::default(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&del_batch).await.unwrap(), 1);
+    let after_del = store.load_credential_health_states(80_000).await.unwrap();
+    assert!(after_del.is_empty());
+
     drop(store);
     pg.cleanup().await;
 }

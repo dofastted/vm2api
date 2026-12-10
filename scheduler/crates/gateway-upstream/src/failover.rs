@@ -1007,6 +1007,7 @@ impl FailoverRunner {
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
                 return self.finish_with_last_or_error(
@@ -1067,6 +1068,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     self.emit_usage_log(UsageLogParams {
@@ -1119,6 +1121,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     return Err(GatewayError::Proto(err));
@@ -1135,6 +1138,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     self.emit_attempt_log(RequestAttemptRow {
                         request_id: ctx.request_id.to_string(),
@@ -1284,6 +1288,11 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: fable_cooldown_scope(class.reason.as_str()),
                     exit_id: exit_id.clone(),
+                    wording_only_ban: class.wording_only_ban,
+                    upstream_reason: class.upstream_reason.clone(),
+                    action_url: class.action_url.clone(),
+                    html_or_edge_403: class.html_or_edge_403,
+                    quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                 };
 
                 let upstream_err_type = extract_upstream_error_type(body_text.as_ref());
@@ -1660,6 +1669,7 @@ impl FailoverRunner {
                             quota_headers,
                             cooldown_scope: None,
                             exit_id: exit_id.clone(),
+                            ..Default::default()
                         };
                         match self
                             .advance_pre_commit_failure(
@@ -1788,6 +1798,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1989,6 +2000,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -3615,6 +3627,7 @@ async fn run_committed_stream_pump(
             quota_headers: meta.quota_headers,
             cooldown_scope: None,
             exit_id: guard.exit_id().map(str::to_owned),
+            ..Default::default()
         };
         let rel_outcome = if err.error_class() == ErrorClass::Timeout {
             ReleaseOutcome::Timeout

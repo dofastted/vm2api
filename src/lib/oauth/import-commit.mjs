@@ -587,6 +587,11 @@ export function createImportCommit(ctx) {
       }
       const clientSync = await syncClaudeClientCredentials(workerExec)
       if (!clientSync.ok) return clientSync
+      const rtForHealth =
+        typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+      void rtForHealth
+        ?.notifyCredentialReplaced?.(formatNodeKey('claude_vm', vmId), { source: 'refresh' })
+        .catch(() => {})
       if (existing.schedulable !== false) {
         try {
           const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
@@ -707,6 +712,8 @@ export function createImportCommit(ctx) {
     }
     const clientSync = await syncClaudeClientCredentials(workerExec)
     if (!clientSync.ok) return clientSync
+    const rtForHealth = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
+    void rtForHealth?.notifyCredentialReplaced?.(formatNodeKey('codex_vm', vmId), { source: 'refresh' }).catch(() => {})
     if (existing.schedulable !== false) {
       try {
         const rt = typeof ctx.getSchedulerRuntime === 'function' ? ctx.getSchedulerRuntime() : ctx.schedulerRuntime
