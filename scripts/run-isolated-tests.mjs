@@ -24,7 +24,7 @@
  * --concurrency=1: each of its files boots a whole gateway, and dozens booting
  * at once overrun the harness's 8s readiness wait.
  *
- * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<pid>-<random>/<n>, removed
+ * Temporary files. Each file gets its own TMPDIR, <tmp>/vt-<random>/<n>, removed
  * when the file ends, and the whole run directory goes when the run ends. The runner
  * holds an flock on <run directory>/.lock for its whole life (through a `flock … cat`
  * helper that exits when the runner's pipe closes, however the runner died). A runner
@@ -58,7 +58,17 @@
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -178,9 +188,8 @@ function groupRssMb(pgids) {
 
 // Live processes carrying VM2API_TEST_FILE=<tag> in their environment, zombies excluded.
 // Only our own processes' environments are readable, and only ours can carry the tag.
-// With prefix set, every tag under that run directory.
-function taggedProcesses(tag, { prefix = false } = {}) {
-  const needle = `\0VM2API_TEST_FILE=${tag}${prefix ? '' : '\0'}`
+function taggedProcesses(tag) {
+  const needle = `\0VM2API_TEST_FILE=${tag}\0`
   const found = []
   for (const pid of procPids() ?? []) {
     if (Number(pid) === process.pid) continue
@@ -198,8 +207,10 @@ function taggedProcesses(tag, { prefix = false } = {}) {
 // ── temporary directories ────────────────────────────────────────────────────────────
 // Short on purpose: tests put Unix sockets below it, and those paths are capped at 107 bytes.
 const outerTmp = os.tmpdir()
-const RUN_DIR = /^vt-\d+-[0-9a-f]{6}$/
-const runRoot = path.join(outerTmp, `vt-${process.pid}-${randomBytes(3).toString('hex')}`)
+// No pid in the name: it is not needed to tell a live run, and every byte counts here
+// (gemini-host keeps its socket paths under 96 bytes). The name is claimed by mkdir.
+const RUN_DIR = /^vt-[0-9a-f]{6}$/
+let runRoot
 
 // True only when the run directory's lock file exists and nobody holds it. No lock file,
 // no flock binary, or any other doubt: treat the runner as alive and leave it be.
@@ -237,8 +248,33 @@ async function holdRunLock() {
   })
 }
 
-// Directories of runners that were killed outright, and the test processes they left
-// running: nothing else removes them.
+// Test processes left by runners that were killed outright. Each is tagged with its TMPDIR,
+// <run directory>/<n>; it is an orphan when that run directory is gone or its lock is free.
+// Only processes in our own mount namespace count: for those "gone" means gone for them too,
+// whereas a run in a container with its own /tmp may still be live. A runner in a container
+// that sweeps a dead host run's directory cannot see the host's processes, so this does not
+// depend on the directory still being there.
+function sweepOrphanProcesses() {
+  let ownNs
+  try {
+    ownNs = readlinkSync('/proc/self/ns/mnt')
+  } catch {
+    return
+  }
+  for (const pid of procPids() ?? []) {
+    if (Number(pid) === process.pid) continue
+    try {
+      const tag = /(?:^|\0)VM2API_TEST_FILE=([^\0]*)/.exec(readFileSync(`/proc/${pid}/environ`, 'latin1'))?.[1]
+      if (!tag || !/\/vt-[0-9a-f]{6}\/\d+$/.test(tag)) continue
+      if (readlinkSync(`/proc/${pid}/ns/mnt`) !== ownNs) continue
+      const runDir = path.dirname(tag)
+      if (existsSync(runDir) && !runnerGone(runDir)) continue
+      process.kill(Number(pid), 'SIGKILL')
+    } catch {}
+  }
+}
+
+// Directories of runners that were killed outright: nothing else removes them.
 function sweepStaleRunRoots() {
   let names = []
   try {
@@ -253,11 +289,6 @@ function sweepStaleRunRoots() {
       continue
     }
     if (!runnerGone(full)) continue
-    for (const { pid } of taggedProcesses(`${full}/`, { prefix: true })) {
-      try {
-        process.kill(pid, 'SIGKILL')
-      } catch {}
-    }
     removeTree(full)
   }
 }
@@ -346,8 +377,18 @@ function strayContainers() {
   }
 }
 
+sweepOrphanProcesses()
 sweepStaleRunRoots()
-mkdirSync(runRoot, { recursive: true, mode: 0o700 })
+mkdirSync(outerTmp, { recursive: true })
+for (;;) {
+  runRoot = path.join(outerTmp, `vt-${randomBytes(3).toString('hex')}`)
+  try {
+    mkdirSync(runRoot, { mode: 0o700 })
+    break
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
+}
 if (!(await holdRunLock())) {
   console.error(`could not hold ${runRoot}/.lock (no flock?): a run killed outright will leave its directory behind`)
 }
