@@ -431,6 +431,12 @@ apply_slot_identity_binds() {
     if [ -w /proc/sys/kernel/hostname ]; then
       printf '%s\n' "$host_val" > /proc/sys/kernel/hostname
     fi
+    printf '%s\n' "$host_val" > "$RUN_KIN/hostname"
+    chown 0:0 "$RUN_KIN/hostname"
+    chmod 0644 "$RUN_KIN/hostname"
+    if [ -f /etc/hostname ] && [ ! -L /etc/hostname ]; then
+      bind_ro "$RUN_KIN/hostname" /etc/hostname
+    fi
   fi
 }
 
@@ -680,6 +686,7 @@ shutdown_guest() {
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true
+  umount /etc/hostname 2>/dev/null || true
   umount /etc/machine-id 2>/dev/null || true
   umount /var/lib/dbus/machine-id 2>/dev/null || true
   umount "$STATE_DIR" 2>/dev/null || true

@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.10-worker-cc337",
-  "crag_release": "payload-2026.12.10-crag-6.0.16",
+  "crag_release": "payload-2026.12.10-crag-6.0.17",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.16-crag-v2",
-      "size": 840144,
-      "sha256": "fb202f978963f439c44094bca5ba8a11b96a58b544222dd3f349f522e7e4c8cb"
+      "asset": "crag-v2-amd64-v6.0.17-crag-v2",
+      "size": 824512,
+      "sha256": "c74d71d95a144fceaa298986bd2855e927890e06ad81f71efc575ee4bf657d69"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.16-crag-v2.payload.enc",
-      "size": 9631924,
-      "sha256": "2d60f65ce838b5a5314d3bdf13afc5445827b927cb3c83b006b6a136b69e9a50"
+      "asset": "crag-v2-amd64-v6.0.17-crag-v2.payload.enc",
+      "size": 9626412,
+      "sha256": "7988fee9a5fc0a8dc99e96c5b46d5c871de46cf38fd9556ad7d82f22ee06b2f6"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.16-manifest.json",
-      "size": 3242,
-      "sha256": "25d51a10ce2a397a5290354aca9d5f97c044ebe8399c9e29848c875076ca518e"
+      "asset": "crag-v2-amd64-v6.0.17-manifest.json",
+      "size": 3311,
+      "sha256": "b47750568ced7fb39d45f1d6b21dafd74db69f2bc346e1ec5bddd6852f298eb5"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204051410,
-      "sha256": "72abf9c95523623d740db3b91bd8973a3375cc1d6906d1ea8d472e0ec5dc190f"
+      "size": 204040764,
+      "sha256": "2e562ab0724281289bd6e55925702aafb352ad7cb9bc02570d53e6498b45f237"
     }
   ]
 }
