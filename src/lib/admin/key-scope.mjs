@@ -13,6 +13,7 @@ import { getGeminiPolicyAliasMap } from '../protocol/gemini-model-policy.mjs'
 import { endpointMatchesModel, stripPrefix } from '../pool/api-scheduler.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
+import { poolAllowsModel } from '../protocol/pool-model-policy.mjs'
 import { keyAllowsCatalogModel, keyAllowsModel, parseKeyAllowedModels } from './key-models.mjs'
 import {
   PLATFORM_SCOPE,
@@ -243,7 +244,10 @@ export function keyAllowsVm(scope, vm) {
  * A named pool replaces the copied allowlist. An explicit platform list
  * clears a previously bound pool. Does not check that the VM or pool exists.
  */
-export function normalizeKeyScope(input = {}, { partial = false, current = null, isApi = false } = {}) {
+export function normalizeKeyScope(
+  input = {},
+  { partial = false, current = null, isApi = false, hasPoolBinding = false } = {},
+) {
   const hasType = input.group_type != null && input.group_type !== ''
   const hasVms = input.allowed_vms != null
   const hasPool = Object.prototype.hasOwnProperty.call(input, 'vm_pool_id')
@@ -292,7 +296,7 @@ export function normalizeKeyScope(input = {}, { partial = false, current = null,
   if (group_type === 'all' && effectiveTier !== 'resource') allowed_vms = []
   const allowTenantEmptyVms =
     effectiveTier === 'tenant' && Boolean(normalizeOwnerId(input.owner_id ?? current?.owner_id))
-  if (group_type !== 'all' && allowed_vms.length === 0 && !allowTenantEmptyVms && !mixedMode) {
+  if (group_type !== 'all' && allowed_vms.length === 0 && !allowTenantEmptyVms && !mixedMode && !hasPoolBinding) {
     throw Object.assign(new Error('选择 anthropic 或 openai 时至少勾选一台 VM'), { code: 'key_vms_required' })
   }
   return { group_type, allowed_vms, vm_pool_id: null }
@@ -966,6 +970,18 @@ export function resolvePoolAccessForKey({
       effectivePool: null,
     }
   }
+  const poolAllowedModels = Array.isArray(effectivePool.allowed_models) ? effectivePool.allowed_models : []
+  if (reqModel && poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, reqModel)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'pool_unavailable',
+      reason: 'pool_model_not_allowed',
+      message: `分组池 ${effectivePool.name || effectivePool.id} 不允许使用模型 ${reqModel}`,
+      originPool,
+      effectivePool: null,
+    }
+  }
 
   const effOwnerScope = ownerScope || (isMaster ? PLATFORM_SCOPE : ownerScopeFromApiKey(key, { apiKeyKind }))
   const allowUnprefixedGemini3p = !isMaster && normalizeGroupType(key?.group_type) === 'gemini'
@@ -1047,6 +1063,7 @@ export function resolvePoolAccessForKey({
     allowedGeminiEnvIds,
     allowedEndpointIds,
     allowedModels: keyAllowedModels,
+    poolAllowedModels,
     allowUnprefixedGemini3p,
   }
 }
@@ -1127,9 +1144,22 @@ export function filterModelsForPoolAccess(
   }
 
   const allowedModels = Array.isArray(poolAccess.allowedModels) ? poolAccess.allowedModels : []
+  const poolAllowedModels = Array.isArray(poolAccess.poolAllowedModels)
+    ? poolAccess.poolAllowedModels
+    : Array.isArray(poolAccess.effectivePool?.allowed_models)
+      ? poolAccess.effectivePool.allowed_models
+      : []
   if (poolAccess.legacy) {
-    if (!allowedModels.length) return catalog
-    return wrap(source.filter((item) => keyAllowsCatalogModel(allowedModels, modelIdOf(item))))
+    if (!allowedModels.length && !poolAllowedModels.length) return catalog
+    return wrap(
+      source.filter((item) => {
+        const id = modelIdOf(item)
+        if (!id) return false
+        if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+        if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
+        return true
+      }),
+    )
   }
 
   const members = Array.isArray(poolAccess.allowedMembers) ? poolAccess.allowedMembers : []
@@ -1145,6 +1175,7 @@ export function filterModelsForPoolAccess(
       const id = modelIdOf(item)
       if (!id) return false
       if (allowedModels.length > 0 && !keyAllowsCatalogModel(allowedModels, id)) return false
+      if (poolAllowedModels.length > 0 && !poolAllowsModel(poolAllowedModels, id)) return false
       return members.some((m) => memberServesModel(m, id, { vmById, geminiById, epById, allowUnprefixedGemini3p }))
     }),
   )

@@ -1,17 +1,27 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore, maskApiKey, publicKeyView } from '../../src/lib/admin/api-keys.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { maybeEncrypt } from '../../src/lib/db/secure.mjs'
 import {
   applyVmPool,
   assertVmScope,
+  filterModelsForPoolAccess,
   keyAllowsAgentSessions,
   keyAllowsVm,
   keyScopeFromRecord,
   keyScopeFromRequest,
   normalizeKeyScope,
+  resolvePoolAccessForKey,
   vmPoolDenial,
 } from '../../src/lib/admin/key-scope.mjs'
+import { classifyAnthropicModelTier, poolAllowsModel } from '../../src/lib/protocol/pool-model-policy.mjs'
+import { modelMatchesAllowlist } from '../../src/lib/pool/slot-model-gate.mjs'
 
 const claude = { id: 'vm-01', platform: 'anthropic' }
 const codex = { id: 'vm-02', platform: 'openai', family: 'codex' }
@@ -390,4 +400,100 @@ test('keyScopeFromRequest preserves resource and tenant permission_tier without 
     assert.equal(keyAllowsVm(tenantScope, claude), true)
     assert.equal(keyAllowsVm(tenantScope, codex), false)
   }
+})
+
+test('pool-model-policy and slot-model-gate satisfy shared golden fixture and anti-prefix checks', () => {
+  const fixturePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../fixtures/pool-model-allowlist-golden.json',
+  )
+  const golden = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
+
+  for (const tc of golden.tier_cases) {
+    assert.equal(classifyAnthropicModelTier(tc.model), tc.tier, `tier_case failed for ${tc.model}`)
+  }
+  for (const mc of golden.match_cases) {
+    assert.equal(
+      poolAllowsModel(mc.allowlist, mc.model),
+      mc.allowed,
+      `match_case failed for allowlist=${JSON.stringify(mc.allowlist)} model=${mc.model}`,
+    )
+  }
+
+  assert.equal(modelMatchesAllowlist('claude-sonnet-5', ['claude-sonnet-5']), true)
+  assert.equal(modelMatchesAllowlist('claude-sonnet-5-5', ['claude-sonnet-5']), false)
+  assert.equal(modelMatchesAllowlist('claude-opus-5-5', ['claude-opus-5']), false)
+  assert.equal(modelMatchesAllowlist('claude-fable-5-1', ['claude-fable-5']), false)
+  assert.equal(modelMatchesAllowlist('claude-fable-5-2', ['claude-fable-5']), false)
+  assert.equal(modelMatchesAllowlist('claude-opus-5.5', ['claude-opus-5-5']), true)
+})
+
+test('normalizeKeyScope permits hasPoolBinding without manual VMs, and resolvePoolAccessForKey + filterModelsForPoolAccess enforce pool allowed_models', async (t) => {
+  const customScope = normalizeKeyScope(
+    { group_type: 'anthropic', allowed_vms: [] },
+    { isApi: false, hasPoolBinding: true },
+  )
+  assert.deepEqual(customScope, { group_type: 'anthropic', allowed_vms: [], vm_pool_id: null })
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-model-gate-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'key_scope_pool_models' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const repo = new SchedulerPoolsRepo(testDb.db)
+  const pool = repo.insert({
+    name: 'Legacy Zero Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    allowed_models: ['@anthropic:legacy'],
+  })
+  repo.setMembers(pool.id, [{ node_type: 'claude_vm', node_id: 'vm-01', enabled: true }])
+
+  const vms = [{ id: 'vm-01', platform: 'anthropic' }]
+  const key = {
+    id: 'key-pool-1',
+    pool_binding_mode: 'strict_pool',
+    default_pool_id: pool.id,
+    allowed_pool_ids: [pool.id],
+    allowed_models: '[]',
+  }
+
+  const blocked = resolvePoolAccessForKey({
+    key,
+    poolsRepo: repo,
+    vms,
+    model: 'claude-opus-5-5',
+  })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.status, 403)
+  assert.equal(blocked.reason, 'pool_model_not_allowed')
+
+  const allowed = resolvePoolAccessForKey({
+    key,
+    poolsRepo: repo,
+    vms,
+    model: 'claude-haiku-4-5-20251001',
+  })
+  assert.equal(allowed.ok, true)
+  assert.deepEqual(allowed.poolAllowedModels, ['@anthropic:legacy'])
+
+  const filtered = filterModelsForPoolAccess(
+    {
+      data: [
+        { id: 'claude-opus-5-5' },
+        { id: 'claude-sonnet-5-5' },
+        { id: 'claude-haiku-4-5-20251001' },
+        { id: 'claude-sonnet-4-6' },
+        { id: 'claude-opus-5' },
+      ],
+    },
+    allowed,
+    { vms },
+  )
+  assert.deepEqual(
+    filtered.data.map((m) => m.id),
+    ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6', 'claude-opus-5'],
+  )
 })

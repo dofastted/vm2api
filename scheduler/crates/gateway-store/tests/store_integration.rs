@@ -3985,6 +3985,207 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         .unwrap();
     assert_eq!(v_all.members.len(), 2);
 
+    // 3. Migrated schema (031 allowed_models_json) hydrates pool allowed_models cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN allowed_models_json TEXT NOT NULL DEFAULT '[]';
+                 UPDATE scheduler_pools SET allowed_models_json = '[\"@anthropic:legacy\",\"claude-sonnet-4-6\"]' WHERE id = 'pool_pg_custom';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_models = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with allowed_models")
+        .expect("populated snapshot with allowed_models");
+    let custom_with_models = snap_with_models
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_models.allowed_models,
+        vec![
+            CompactString::const_new("@anthropic:legacy"),
+            CompactString::const_new("claude-sonnet-4-6")
+        ]
+    );
+
+    // 3b. Pre-032 fallback defaults prompt_mask_mode to Inherit and member override to None.
+    assert_eq!(
+        custom_with_models.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::Inherit
+    );
+    assert!(
+        custom_with_models
+            .members
+            .iter()
+            .all(|m| m.prompt_mask_override.is_none())
+    );
+
+    // 4. Migrated schema (032 prompt_mask_mode + member prompt_mask_override) roundtrips cleanly.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN prompt_mask_mode TEXT NOT NULL DEFAULT 'inherit';
+                 ALTER TABLE scheduler_pool_members ADD COLUMN prompt_mask_override TEXT;
+                 UPDATE scheduler_pools SET prompt_mask_mode = 'on' WHERE id = 'pool_pg_custom';
+                 UPDATE scheduler_pool_members SET prompt_mask_override = 'off' WHERE pool_id = 'pool_pg_custom' AND node_id = 'vm-topo-1';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_masks = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with prompt mask columns")
+        .expect("populated snapshot with prompt mask columns");
+    let custom_with_masks = snap_with_masks
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    assert_eq!(
+        custom_with_masks.prompt_mask_mode,
+        scheduler_proto::PromptMaskMode::On
+    );
+    let m_vm = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "vm-topo-1")
+        .unwrap();
+    let m_ep = custom_with_masks
+        .members
+        .iter()
+        .find(|m| m.node_id.as_str() == "ep-topo-1")
+        .unwrap();
+    assert_eq!(
+        m_vm.prompt_mask_override,
+        Some(scheduler_proto::PromptMaskMode::Off)
+    );
+    assert_eq!(m_ep.prompt_mask_override, None);
+
     drop(store);
+    pg.cleanup().await;
+}
+
+#[test]
+fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
+    use scheduler_proto::SystemPromptMode;
+
+    let def = resolve_global_prompt_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.mode, SystemPromptMode::Official);
+    assert_eq!(def.preset.as_str(), "official_full");
+
+    let zero = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "zero" }
+    }));
+    assert_eq!(zero.mode, SystemPromptMode::ZeroInject);
+    assert_eq!(zero.preset.as_str(), "zero");
+
+    let off = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_preset": "off", "crag_persona_preset": "official_full" }
+    }));
+    assert_eq!(off.mode, SystemPromptMode::Passthrough);
+    assert_eq!(off.preset.as_str(), "");
+
+    let custom = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "persona_inject": "custom" }
+    }));
+    assert_eq!(custom.mode, SystemPromptMode::Custom);
+    assert_eq!(custom.preset.as_str(), "custom");
+
+    let crag_official = resolve_global_prompt_policy_from_routing(&serde_json::json!({
+        "compatibility": { "crag_persona_preset": "official" }
+    }));
+    assert_eq!(crag_official.mode, SystemPromptMode::Official);
+    assert_eq!(crag_official.preset.as_str(), "official");
+}
+
+#[tokio::test]
+async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
+    let Some(pg) = TestPg::open("vm_mask_ov").await else {
+        return;
+    };
+    let dir = TempDir::new("vm-mask-ov");
+    let vms_dir = dir.path.join("vms");
+    fs::create_dir_all(&vms_dir).unwrap();
+    fs::write(
+        vms_dir.join("vm-ov-1.json"),
+        r#"{"id":"vm-ov-1","status":"active","schedulable":true,"claude":{"account_uuid":"acc-ov"}}"#,
+    )
+    .unwrap();
+
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                vm_id TEXT,
+                platform TEXT NOT NULL DEFAULT 'claude',
+                status TEXT NOT NULL DEFAULT 'active',
+                schedulable INTEGER NOT NULL DEFAULT 1,
+                extra TEXT NOT NULL DEFAULT '{}',
+                deleted_at TEXT
+            );
+            CREATE TABLE account_runtime (
+                account_id TEXT PRIMARY KEY,
+                vm_id TEXT NOT NULL,
+                model_states_json TEXT
+            );
+            CREATE TABLE vms (
+                id TEXT PRIMARY KEY,
+                vm_json TEXT NOT NULL DEFAULT '{}'
+            );
+            INSERT INTO accounts (id, vm_id, platform, status, schedulable)
+            VALUES ('acc-ov', 'vm-ov-1', 'claude', 'active', 1);
+            INSERT INTO vms (id, vm_json) VALUES ('vm-ov-1', '{}');
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        None,
+    )
+    .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_pre032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present pre-032");
+    assert_eq!(vm_pre032.prompt_mask_override, None);
+
+    // Migrate vms with 032 column and verify PG overlay + reload preservation.
+    client
+        .batch_execute(
+            r#"
+            ALTER TABLE vms ADD COLUMN prompt_mask_override TEXT;
+            UPDATE vms SET prompt_mask_override = 'off' WHERE id = 'vm-ov-1';
+            "#,
+        )
+        .await
+        .unwrap();
+
+    view.refresh_vm_runtime_states_from_db().await.unwrap();
+    let vm_post032 = view.get_vm("vm-ov-1").expect("vm-ov-1 present post-032");
+    assert_eq!(vm_post032.prompt_mask_override.as_deref(), Some("off"));
+
+    view.refresh_files_now();
+    let vm_after_disk = view.get_vm("vm-ov-1").unwrap();
+    assert_eq!(vm_after_disk.prompt_mask_override.as_deref(), Some("off"));
+
+    drop(client);
+    drop(view);
     pg.cleanup().await;
 }

@@ -3319,6 +3319,9 @@ export class SchedulerRuntime {
         weight_tier_override: m.weight_tier_override != null ? clampInt(m.weight_tier_override, 1, 10, 5) : null,
         sub_weight_override: m.sub_weight_override != null ? clampInt(m.sub_weight_override, 1, 1000, 10) : null,
         member_order: Number.isFinite(Number(m.member_order)) ? Number(m.member_order) : idx,
+        ...(m.prompt_mask_override === 'on' || m.prompt_mask_override === 'off'
+          ? { prompt_mask_override: m.prompt_mask_override }
+          : {}),
       }))
       const providerScope = normalizeProviderScope(p.provider_scope)
       const mainPool = mainPoolForProviderScope(providerScope)
@@ -3366,6 +3369,10 @@ export class SchedulerRuntime {
         ...(Array.isArray(p.required_runtime_capabilities)
           ? { required_runtime_capabilities: p.required_runtime_capabilities.map(String).filter(Boolean) }
           : {}),
+        ...(Array.isArray(p.allowed_models)
+          ? { allowed_models: p.allowed_models.map((item) => String(item || '').trim()).filter(Boolean) }
+          : {}),
+        prompt_mask_mode: p.prompt_mask_mode === 'on' || p.prompt_mask_mode === 'off' ? p.prompt_mask_mode : 'inherit',
         members: mappedMembers,
       }
       pools.push(poolCfg)

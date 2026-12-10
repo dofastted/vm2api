@@ -15,6 +15,8 @@ import {
   isPromptLockedProvider,
   normalizeIntraTierStrategy,
   normalizePoolPromptPreset,
+  normalizePromptMaskMode,
+  normalizePromptMaskOverride,
   normalizeProviderScope,
   normalizeOptionalIdleFirstWindowSeconds,
   POOL_LOCKED_DEFAULTS,
@@ -41,7 +43,15 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     }
   }
   const members = Array.isArray(raw.members)
-    ? (raw.members as SchedulerPoolMember[])
+    ? (raw.members as SchedulerPoolMember[]).map((m) => ({
+        ...m,
+        prompt_mask_override: normalizePromptMaskOverride(
+          m.prompt_mask_override
+        ),
+        slot_prompt_mask_override: normalizePromptMaskOverride(
+          m.slot_prompt_mask_override
+        ),
+      }))
     : undefined
   const vmIds = Array.isArray(raw.vm_ids) ? raw.vm_ids.map(String) : undefined
 
@@ -112,6 +122,25 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     jev_profile:
       (raw.jev_profile as SchedulerPool['jev_profile']) ||
       POOL_LOCKED_DEFAULTS.jev_profile,
+    required_runtime_capabilities: Array.isArray(
+      raw.required_runtime_capabilities
+    )
+      ? raw.required_runtime_capabilities
+          .map((item) => String(item).trim())
+          .filter(Boolean)
+      : undefined,
+    allowed_models: Array.isArray(raw.allowed_models)
+      ? [
+          ...new Set(
+            raw.allowed_models
+              .map((item) => String(item ?? '').trim())
+              .filter(Boolean)
+          ),
+        ]
+      : [],
+    prompt_mask_mode: locked
+      ? 'off'
+      : normalizePromptMaskMode(raw.prompt_mask_mode),
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
@@ -280,6 +309,18 @@ export async function unrestSchedulerNode(
     `/api/panel/scheduler/nodes/${encodeURIComponent(nodeKey)}/unrest`,
     { method: 'POST' }
   )
+}
+
+export async function resetDefaultPromptPools(): Promise<{
+  ok?: boolean
+  created_count?: number
+  reset_count?: number
+  preserved_count?: number
+}> {
+  return api('/api/panel/pools/presets/reset', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
 }
 
 export type StickyQueryParams = {
