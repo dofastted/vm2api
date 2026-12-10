@@ -7063,6 +7063,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: (idx as i32) + 1,
                 });
             }
