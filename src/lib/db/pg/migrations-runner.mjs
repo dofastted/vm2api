@@ -144,6 +144,12 @@ function parseConcurrentCreateIndex(stmt) {
   return { schema, name }
 }
 
+// The same CREATE INDEX built plainly. The keyword is removed from the statement itself,
+// after its leading comments: a comment above it may say CONCURRENTLY too (024, 026 do).
+function withoutConcurrently(stmt) {
+  return stripLeadingSqlComments(stmt).replace(/^(\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+)CONCURRENTLY\s+/i, '$1')
+}
+
 function quotePgIdent(ident) {
   return `"${String(ident).replace(/"/g, '""')}"`
 }
@@ -279,7 +285,7 @@ export async function applyPgMigrations(
                 }
               }
               try {
-                await client.query(idxTarget && lockScope === 'schema' ? stmt.replace(/\bCONCURRENTLY\s+/i, '') : stmt)
+                await client.query(idxTarget && lockScope === 'schema' ? withoutConcurrently(stmt) : stmt)
                 break
               } catch (err) {
                 if (effectiveLockTimeoutMs > 0 && isLockTimeoutError(err) && attempt < effectiveMaxLockRetries) {

@@ -90,10 +90,20 @@ export async function withPgTestSchema(
 // another half: suites that open a database per test spent minutes on it. A database
 // cloned from an already-migrated template takes well under 100ms. The template is named
 // after the migrations' contents, so a change to any of them builds a new one, once, under
-// an advisory lock shared by every test process on this server. Databases are named
-// t<pid>_..., and the first clone in a process drops those whose process is gone.
+// an advisory lock shared by every test process on this server; the newest few are kept
+// for other checkouts on other migrations, older ones dropped.
+//
+// Databases are named t_<owner>_..., where <owner> is random per test process, and the
+// process holds a session advisory lock named after it on a connection of its own for its
+// whole life. PostgreSQL drops that lock when the connection goes, however the process died,
+// so the first clone in a process drops every test database whose owner's lock is free.
+// A pid would not do: processes in a container and on the host cannot see each other's.
 const TEMPLATE_PREFIX = 'vm2api_tmpl_'
+const TEMPLATES_KEPT = 3
+const OWNER_LOCK_PREFIX = 'vm2api_test_db:'
+const owner = crypto.randomBytes(4).toString('hex')
 const templateReady = new Map()
+const ownerHeld = new Map()
 let sweptStale = false
 
 function migrationsDigest() {
@@ -114,13 +124,15 @@ function databaseUrl(baseUrl, database) {
   return u.toString()
 }
 
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return err?.code === 'EPERM'
-  }
+// The owner lock, held until this process exits. The connection must not keep the
+// process alive, and losing it later only exposes this process's databases to a sweep.
+async function holdOwnerLock(baseUrl) {
+  const keeper = new pg.Client({ connectionString: baseUrl })
+  keeper.on('error', () => {})
+  await keeper.connect()
+  await keeper.query('SELECT pg_advisory_lock(hashtext($1))', [`${OWNER_LOCK_PREFIX}${owner}`])
+  keeper.connection?.stream?.unref?.()
+  return true
 }
 
 async function withAdmin(baseUrl, fn) {
@@ -151,6 +163,7 @@ async function buildTemplate(baseUrl) {
       }
       // Marked only once complete; no connections, so clones never wait on one.
       await admin.query(`ALTER DATABASE "${name}" WITH IS_TEMPLATE true ALLOW_CONNECTIONS false`)
+      await pruneTemplates(admin, name)
     } finally {
       await admin.query('SELECT pg_advisory_unlock(hashtext($1))', [name]).catch(() => {})
     }
@@ -158,14 +171,34 @@ async function buildTemplate(baseUrl) {
   return name
 }
 
+// Keep the newest TEMPLATES_KEPT templates (pg_database oids only grow), drop the rest.
+// Best effort: a checkout still on a dropped one simply builds it again.
+async function pruneTemplates(admin, current) {
+  const res = await admin.query(
+    `SELECT datname FROM pg_database WHERE datname LIKE '${TEMPLATE_PREFIX}%' AND datname <> $1 ORDER BY oid DESC`,
+    [current],
+  )
+  for (const { datname } of res.rows.slice(TEMPLATES_KEPT - 1)) {
+    if (!/^vm2api_tmpl_[0-9a-f]+$/.test(datname)) continue
+    await admin.query(`ALTER DATABASE "${datname}" WITH IS_TEMPLATE false`).catch(() => {})
+    await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`).catch(() => {})
+  }
+}
+
 async function sweepStaleDatabases(admin) {
   if (sweptStale) return
   sweptStale = true
-  const res = await admin.query("SELECT datname FROM pg_database WHERE datname ~ '^t[0-9]+_'")
+  const res = await admin.query("SELECT datname FROM pg_database WHERE datname ~ '^t_[0-9a-f]{8}_'")
   for (const { datname } of res.rows) {
-    const pid = Number(/^t(\d+)_/.exec(datname)[1])
-    if (pid === process.pid || processAlive(pid)) continue
-    await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`).catch(() => {})
+    const key = `${OWNER_LOCK_PREFIX}${datname.slice(2, 10)}`
+    if (datname.slice(2, 10) === owner) continue
+    const got = await admin.query('SELECT pg_try_advisory_lock(hashtext($1)) AS got', [key])
+    if (!got.rows[0]?.got) continue
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`).catch(() => {})
+    } finally {
+      await admin.query('SELECT pg_advisory_unlock(hashtext($1))', [key]).catch(() => {})
+    }
   }
 }
 
@@ -179,12 +212,17 @@ export async function createPgTestDatabase({ baseUrl = getTestPgUrl(), prefix = 
       baseUrl,
       buildTemplate(baseUrl).catch(() => null),
     )
+  if (!ownerHeld.has(baseUrl))
+    ownerHeld.set(
+      baseUrl,
+      holdOwnerLock(baseUrl).catch(() => false),
+    )
   const template = await templateReady.get(baseUrl)
-  if (!template) return null
+  if (!template || !(await ownerHeld.get(baseUrl))) return null
   const safePrefix = String(prefix || 'vm2api_t')
     .replace(/[^a-zA-Z0-9_]/g, '_')
     .slice(0, 32)
-  const database = `t${process.pid}_${safePrefix}_${crypto.randomBytes(4).toString('hex')}`
+  const database = `t_${owner}_${safePrefix}_${crypto.randomBytes(4).toString('hex')}`
   await withAdmin(baseUrl, async (admin) => {
     await sweepStaleDatabases(admin)
     await admin.query(`CREATE DATABASE "${database}" TEMPLATE "${template}"`)
@@ -194,7 +232,7 @@ export async function createPgTestDatabase({ baseUrl = getTestPgUrl(), prefix = 
 
 export async function dropPgTestDatabase(database, { baseUrl = getTestPgUrl() } = {}) {
   if (!baseUrl || !database) return
-  if (!/^t\d+_[a-zA-Z0-9_]+$/.test(database)) throw new Error(`unsafe test database name: ${database}`)
+  if (!/^t_[0-9a-f]{8}_[a-zA-Z0-9_]+$/.test(database)) throw new Error(`unsafe test database name: ${database}`)
   await withAdmin(baseUrl, (admin) => admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`))
 }
 

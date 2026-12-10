@@ -788,7 +788,8 @@ test('a schema-scoped migration ignores the global lock, serializes its own sche
       // CREATE INDEX CONCURRENTLY would: nobody else can see this schema.
       fs.writeFileSync(
         path.join(tmpDir, '003_idx_notx.sql'),
-        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_scope_tbl_note ON scope_tbl (note);\n',
+        // A leading comment that names CONCURRENTLY too, as 024 and 026 have.
+        '-- Built CONCURRENTLY so writes go on.\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_scope_tbl_note ON scope_tbl (note);\n',
       )
       await holder.query('BEGIN')
       await holder.query('SELECT txid_current()')
