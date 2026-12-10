@@ -2838,17 +2838,30 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.equal(devices.findBan({ principal: 'user:9', sessionId: sid }), null, `${label} must not ban session`)
   }
 
-  // Google upstream 429 RESOURCE_EXHAUSTED does NOT rewrite to "上游不支持", and
-  // records a 10m Gemini-only refusal session ban (`upstream:gemini_429_refusal`) with fixed copy.
+  // Google upstream 429 RESOURCE_EXHAUSTED never rewrites to "上游不支持". Since #3825 the 429 stop-loss
+  // is off by default (`refusal_gemini_429_block_enabled`): the 429 passes through and nothing is banned.
+  const quota429 = async () => {
+    throw Object.assign(new Error('RESOURCE_EXHAUSTED'), {
+      status: 429,
+      upstreamStatus: 429,
+      code: 'gemini_quota_exhausted',
+    })
+  }
   {
+    const sidDefault = '22222222-2222-4222-8222-222222222428'
+    nextAction = quota429
+    const rDefault = await sendAnthropic(sidDefault, 'negative quota_429 default')
+    assert.equal(rDefault.statusCode, 429)
+    assert.doesNotMatch(rDefault.jsonBody().error?.message || '', /上游不支持/, 'quota_429 must not rewrite')
+    assert.equal(devices.findBan({ principal: 'user:9', sessionId: sidDefault }), null, 'default must not ban session')
+  }
+
+  // With the switch on, the same 429 records a 10m Gemini-only refusal session ban
+  // (`upstream:gemini_429_refusal`) and answers with fixed copy.
+  {
+    settingsMap.set('refusal_gemini_429_block_enabled', true)
     const sid429 = '22222222-2222-4222-8222-222222222429'
-    nextAction = async () => {
-      throw Object.assign(new Error('RESOURCE_EXHAUSTED'), {
-        status: 429,
-        upstreamStatus: 429,
-        code: 'gemini_quota_exhausted',
-      })
-    }
+    nextAction = quota429
     const r429 = await sendAnthropic(sid429, 'negative quota_429')
     assert.equal(r429.statusCode, 400)
     assert.equal(r429.jsonBody().error?.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
@@ -2859,6 +2872,7 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.ok(ban429.expires_at, 'quota_429 session ban must have 10m TTL')
     const ttlMs = Date.parse(ban429.expires_at) - Date.parse(ban429.first_seen_at)
     assert.ok(Math.abs(ttlMs - 10 * 60_000) < 5_000, `expected ~10m TTL, got ${ttlMs}ms`)
+    settingsMap.delete('refusal_gemini_429_block_enabled')
   }
 
   // Committed non-ACP stream errors (400 & 502) must NOT ban session or rewrite to "上游不支持".
