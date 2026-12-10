@@ -1072,6 +1072,28 @@ export function getSharedCodexKernelInfo(opts = {}) {
   }
 }
 
+export function resolveSharedCodexKernelTarget({
+  projectRoot,
+  getMode = getCodexKernelMode,
+  getInfo = getSharedCodexKernelInfo,
+} = {}) {
+  const mode = getMode()
+  const sharedInfo = getInfo({ projectRoot })
+  if (mode !== 'shared') return { mode, sharedInfo, target: null }
+  const sharedPaths = sharedCodexKernelPaths({ projectRoot })
+  const socketPath = sharedInfo?.socketPath || (fs.existsSync(sharedPaths.socketPath) ? sharedPaths.socketPath : null)
+  if (!socketPath) return { mode, sharedInfo, target: null }
+  return {
+    mode,
+    sharedInfo,
+    target: {
+      mode: 'shared',
+      socketPath,
+      tokenPath: sharedInfo?.tokenPath || sharedPaths.tokenPath,
+    },
+  }
+}
+
 export function getSharedCodexAccountGen(vmId) {
   const ref = String(vmId || '').trim()
   if (!ref) return null
@@ -1280,9 +1302,7 @@ export async function reconcileSharedCodexAccounts(vms = [], opts = {}) {
 /** Refs from `expectedRefs` that the shared kernel's live registry is missing. */
 export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
   const live = new Set(
-    (Array.isArray(listedAccounts) ? listedAccounts : [])
-      .map((row) => String(row?.ref || '').trim())
-      .filter(Boolean),
+    (Array.isArray(listedAccounts) ? listedAccounts : []).map((row) => String(row?.ref || '').trim()).filter(Boolean),
   )
   return (Array.isArray(expectedRefs) ? expectedRefs : [])
     .map((ref) => String(ref || '').trim())
@@ -1302,9 +1322,7 @@ export function missingSharedAccountRefs(expectedRefs, listedAccounts) {
 export async function reconcileSharedCodexAccountsVerified(vms = [], opts = {}) {
   const maxAttempts = Math.max(1, Number(opts.verifyAttempts ?? 3) || 1)
   const retryDelayMs = Math.max(0, Number(opts.verifyRetryDelayMs ?? 1_500) || 0)
-  const expectedRefs = (Array.isArray(vms) ? vms : [])
-    .map((vm) => String(vm?.id || '').trim())
-    .filter(Boolean)
+  const expectedRefs = (Array.isArray(vms) ? vms : []).map((vm) => String(vm?.id || '').trim()).filter(Boolean)
   let last = null
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     last = await reconcileSharedCodexAccounts(vms, opts)

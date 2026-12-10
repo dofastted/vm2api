@@ -316,6 +316,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,
@@ -1101,6 +1102,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1120,6 +1123,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1138,8 +1143,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 77 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 77);
+    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1147,7 +1152,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$77::text[]"));
+    assert!(usage_sql.contains("$78::text[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -1157,6 +1162,23 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         assert!(!drain.timed_out);
         assert_eq!(drain.usage_flushed, 4);
         assert_eq!(drain.debug_flushed, 0);
+        let client = pg.pool.get().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("ultra"));
+            assert_eq!(
+                row.get::<_, Option<String>>(1).as_deref(),
+                (i == 0).then_some("xhigh")
+            );
+        }
+        drop(client);
         pg.cleanup().await;
     }
 }

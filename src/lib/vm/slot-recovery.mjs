@@ -21,8 +21,13 @@ import {
   rustKernelHealth,
   toPublicKernelHealth,
 } from '../transport/rust-kernel-client.mjs'
-import { codexKernelHealth } from '../transport/codex-kernel-client.mjs'
-import { codexKernelTracked } from '../transport/codex-kernel-supervisor.mjs'
+import { codexKernelHealth, getSharedCodexAccountHealth, healthCodexKernel } from '../transport/codex-kernel-client.mjs'
+import {
+  codexKernelTracked,
+  getCodexKernelMode,
+  getSharedCodexKernelInfo,
+  resolveSharedCodexKernelTarget,
+} from '../transport/codex-kernel-supervisor.mjs'
 import {
   egressListening,
   ensureProxyEgress,
@@ -141,6 +146,11 @@ const DEFAULT_PROBES = Object.freeze({
   container: inspectSlotContainer,
   rustHealth: (exec) => rustKernelHealth(exec, { timeoutMs: HEALTH_TIMEOUT_MS }),
   codexHealth: (exec) => codexKernelHealth(exec, { timeoutMs: HEALTH_TIMEOUT_MS }),
+  codexSharedHealth: (target) => healthCodexKernel(target, { timeoutMs: HEALTH_TIMEOUT_MS }),
+  codexSharedAccountHealth: (target, vmId) =>
+    getSharedCodexAccountHealth(target, vmId, { timeoutMs: HEALTH_TIMEOUT_MS }),
+  codexMode: () => getCodexKernelMode(),
+  sharedCodexInfo: (opts) => getSharedCodexKernelInfo(opts),
   localEgress: (proxy) => localEgressStatus(proxy),
   socksEgress: (projectRoot, proxyId) => egressListening(projectRoot, proxyId),
   remoteEgress: async (vm) => {
@@ -284,10 +294,87 @@ async function identityCheck(vm, projectRoot, probes) {
   return check('identity', label, 'warn', 'legacy_vm_identity', '存量槽位尚未迁移至宿主机物理机特征档案')
 }
 
+async function sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal) {
+  const label = '推理内核'
+  const [health, accountHealth] = await Promise.all([
+    probes.codexSharedHealth(target),
+    probes.codexSharedAccountHealth(target, vm.id).catch(() => null),
+  ])
+  const pub = toPublicKernelHealth(health, 'codex')
+  if (!pub.reachable) {
+    const cause = health?.code === 'worker_timeout' ? '无应答（超时）' : `探测失败（${pub.error_code || 'unknown'}）`
+    return check('kernel', label, 'error', 'codex_kernel_down', `Codex 共享内核${cause}`, {
+      mode: 'shared',
+      error_code: health?.code || pub.error_code,
+      status: Number(health?.status) || null,
+    })
+  }
+  const accountStatus = Number(accountHealth?.status) || null
+  if (accountStatus === 404) {
+    if (!probes.codexTracked(vm.id)) {
+      return check('kernel', label, 'warn', 'codex_kernel_idle', 'Codex 槽位尚未注册到共享内核，下一次请求会自动拉起', {
+        mode: 'shared',
+        abi: sharedInfo?.abi ?? health?.abi ?? 2,
+      })
+    }
+    return check('kernel', label, 'error', 'codex_kernel_down', 'Codex 共享内核中未找到该槽位账号', {
+      mode: 'shared',
+      error_code: accountHealth?.code || 'account_not_found',
+      status: 404,
+    })
+  }
+  if (!accountHealth || accountStatus !== 200) {
+    const code = accountHealth?.code || (accountStatus ? `http_${accountStatus}` : 'account_health_failed')
+    return check('kernel', label, 'error', 'codex_kernel_down', `Codex 共享内核账号探测失败（${code}）`, {
+      mode: 'shared',
+      error_code: code,
+      status: accountStatus,
+    })
+  }
+  // `refreshing` is a normal, transient credential state (the kernel itself keeps `ok: true` and `state: ready`
+  // while it refreshes), so only the states the kernel counts as failing make the account unhealthy.
+  const credentialBad =
+    accountHealth.credential != null && accountHealth.credential !== 'ok' && accountHealth.credential !== 'refreshing'
+  const unhealthy =
+    accountHealth.ok === false ||
+    accountHealth.proxy_ok === false ||
+    credentialBad ||
+    (accountHealth.state != null && accountHealth.state !== 'ready')
+  if (unhealthy) {
+    const reason = internal && accountHealth.last_error ? `：${redactSecrets(accountHealth.last_error)}` : ''
+    const issues = []
+    if (credentialBad) issues.push(`凭证=${accountHealth.credential}`)
+    if (accountHealth.proxy_ok === false) issues.push('出口异常')
+    if (accountHealth.state && accountHealth.state !== 'ready') issues.push(`状态=${accountHealth.state}`)
+    const summary = issues.length ? issues.join('，') : '账号状态异常'
+    return check('kernel', label, 'error', 'codex_kernel_down', `Codex 共享内核账号异常（${summary}）${reason}`, {
+      mode: 'shared',
+      abi: sharedInfo?.abi ?? health?.abi ?? 2,
+      state: accountHealth.state ?? null,
+      credential: accountHealth.credential ?? null,
+      proxy_ok: accountHealth.proxy_ok ?? null,
+      ...(internal && accountHealth.last_error ? { last_error: redactSecrets(accountHealth.last_error) } : {}),
+    })
+  }
+  return check('kernel', label, 'ok', null, 'Codex 共享内核在线', {
+    mode: 'shared',
+    abi: sharedInfo?.abi ?? health?.abi ?? 2,
+    state: accountHealth.state ?? 'ready',
+  })
+}
+
 async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, internal) {
   const label = '推理内核'
   const exec = slotExec(projectRoot, vm)
   if (engine === 'codex') {
+    const { mode, sharedInfo, target } = resolveSharedCodexKernelTarget({
+      projectRoot,
+      getMode: probes.codexMode,
+      getInfo: probes.sharedCodexInfo,
+    })
+    if (mode === 'shared' && target) {
+      return sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal)
+    }
     const health = await probes.codexHealth(exec)
     const pub = toPublicKernelHealth(health, 'codex')
     if (pub.reachable) return check('kernel', label, 'ok', null, 'Codex 内核在线')
