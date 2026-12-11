@@ -53,6 +53,7 @@ import {
   lifecycleProviderLabel,
   lifecycleStatusMeta,
   lifecycleVmRouteId,
+  resolveActiveLifecycleHealth,
 } from './labels'
 import { LifecycleDetailSheet } from './lifecycle-detail-sheet'
 import {
@@ -482,29 +483,11 @@ function LedgerTable({
                   .join('\n')
                 const isDead =
                   item.status === 'revoked' || item.status === 'banned'
-                const liveStateKey =
-                  item.current_health_reason ||
-                  (item.status === 'active' &&
-                  item.last_state &&
-                  ![
-                    'active',
-                    'authorized',
-                    'online',
-                    'ready',
-                    'running',
-                    'ok',
-                  ].includes(item.last_state.toLowerCase())
-                    ? item.last_state
-                    : null)
-                const liveStateLabel = liveStateKey
-                  ? lifecycleEndReasonLabel(liveStateKey)
-                  : null
+                const activeHealth = resolveActiveLifecycleHealth(item)
+                const liveStateLabel = activeHealth.reasonLabel
                 const inlineReason = item.end_reason ? endLabel : liveStateLabel
                 const inlineDetail =
-                  item.end_detail ||
-                  item.current_health_detail ||
-                  item.last_detail ||
-                  null
+                  item.end_detail || activeHealth.detail || null
 
                 return (
                   <tr

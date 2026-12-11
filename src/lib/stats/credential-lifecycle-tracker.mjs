@@ -189,6 +189,129 @@ export function deriveCredentialKey({
   return null
 }
 
+const BENIGN_CREDENTIAL_HEALTH_STATES = new Set([
+  'valid',
+  'unknown',
+  'healthy',
+  'active',
+  'authorized',
+  'online',
+  'ready',
+  'running',
+  'ok',
+])
+
+function isBenignCredentialHealthState(value) {
+  const s = cleanStr(value)
+  return Boolean(s && BENIGN_CREDENTIAL_HEALTH_STATES.has(s.toLowerCase()))
+}
+
+/**
+ * Derive active live availability/health reason & detail for an active lifecycle entry
+ * without leaking healthy verdicts (`valid`/`unknown`) or stale slot errors onto
+ * healthy or already-ended records.
+ */
+export function deriveLiveLifecycleHealth({ item, env = null, pref = null, vm = null, liveNode = null } = {}) {
+  if (!item || typeof item !== 'object' || item.status !== 'active') return {}
+
+  const isGemini = item.provider === 'gemini' || String(item.slot_id || '').startsWith('gemini:')
+  const verdictFinding = Array.isArray(liveNode?.health_verdict?.findings) ? liveNode.health_verdict.findings[0] : null
+  const rawVerdictCredKind = cleanStr(liveNode?.health_verdict?.credential?.kind)
+  const verdictCredKind =
+    rawVerdictCredKind && !isBenignCredentialHealthState(rawVerdictCredKind) ? rawVerdictCredKind : null
+  const rawFindingCode = cleanStr(verdictFinding?.reason_code || verdictFinding?.code)
+  const verdictFindingCode = rawFindingCode && !isBenignCredentialHealthState(rawFindingCode) ? rawFindingCode : null
+  const verdictSummary = cleanStr(liveNode?.health_verdict?.summary)
+  const verdictFindingDetail = cleanStr(verdictFinding?.message || verdictFinding?.detail)
+
+  let currentAvailability = null
+  let rawReason = null
+  let rawDetail = null
+
+  if (isGemini) {
+    if (
+      pref?.schedulable === false ||
+      pref?.unschedulable ||
+      (env && env.auth_state && env.auth_state !== 'authorized') ||
+      liveNode?.availability_state === 'unavailable'
+    ) {
+      currentAvailability = 'unavailable'
+    } else if (liveNode?.restricted) {
+      currentAvailability = 'restricted'
+    } else if (env || liveNode) {
+      currentAvailability = 'available'
+    }
+
+    rawReason =
+      cleanStr(pref?.unschedulable_reason) ||
+      cleanStr(env?.unschedulable_reason) ||
+      (pref?.schedulable === false ? 'manual_off' : null) ||
+      (env?.auth_state && env.auth_state !== 'authorized' ? cleanStr(env.auth_state) : null) ||
+      cleanStr(env?.account?.eligibility) ||
+      cleanStr(liveNode?.unavailable_reasons?.[0]) ||
+      verdictCredKind ||
+      (currentAvailability && currentAvailability !== 'available' ? verdictFindingCode : null) ||
+      (currentAvailability !== 'available' && !isBenignCredentialHealthState(item.last_reason)
+        ? cleanStr(item.last_reason)
+        : null)
+
+    const reason = rawReason && !isBenignCredentialHealthState(rawReason) ? rawReason : null
+    if (currentAvailability !== 'available' || reason) {
+      rawDetail =
+        cleanStr(pref?.unschedulable_detail) ||
+        cleanStr(env?.unschedulable_detail) ||
+        (reason ? cleanStr(env?.account?.error_message) : null) ||
+        (env?.last_inference?.state === 'failed' && currentAvailability !== 'available'
+          ? cleanStr(env?.last_inference?.error_detail)
+          : null) ||
+        (reason || currentAvailability !== 'available' ? verdictFindingDetail || verdictSummary : null) ||
+        (currentAvailability !== 'available' ? cleanStr(item.last_detail) : null)
+    }
+
+    return {
+      ...(reason ? { current_health_reason: reason } : {}),
+      ...(rawDetail ? { current_health_detail: rawDetail } : {}),
+      ...(currentAvailability ? { current_availability: currentAvailability } : {}),
+    }
+  }
+
+  if (vm || liveNode) {
+    if (vm?.schedulable === false || vm?.unschedulable || liveNode?.availability_state === 'unavailable') {
+      currentAvailability = 'unavailable'
+    } else if (liveNode?.restricted) {
+      currentAvailability = 'restricted'
+    } else {
+      currentAvailability = 'available'
+    }
+  }
+
+  rawReason =
+    cleanStr(vm?.unschedulable?.reason) ||
+    cleanStr(vm?.schedule_off_reason) ||
+    (vm?.schedulable === false ? 'manual_off' : null) ||
+    cleanStr(liveNode?.unavailable_reasons?.[0]) ||
+    verdictCredKind ||
+    (currentAvailability && currentAvailability !== 'available' ? verdictFindingCode : null) ||
+    (currentAvailability !== 'available' && !isBenignCredentialHealthState(item.last_reason)
+      ? cleanStr(item.last_reason)
+      : null)
+
+  const reason = rawReason && !isBenignCredentialHealthState(rawReason) ? rawReason : null
+  if (currentAvailability !== 'available' || reason) {
+    rawDetail =
+      cleanStr(vm?.unschedulable?.detail) ||
+      (currentAvailability !== 'available' ? cleanStr(vm?.refresh_error) : null) ||
+      (reason || currentAvailability !== 'available' ? verdictFindingDetail || verdictSummary : null) ||
+      (currentAvailability !== 'available' ? cleanStr(item.last_detail) : null)
+  }
+
+  return {
+    ...(reason ? { current_health_reason: reason } : {}),
+    ...(rawDetail ? { current_health_detail: rawDetail } : {}),
+    ...(currentAvailability ? { current_availability: currentAvailability } : {}),
+  }
+}
+
 /**
  * Format a `credential_lifecycles` row into the exact public contract summary.
  * Computes live `active_ms` (including open `active_since`), `total_ms`,
@@ -837,6 +960,11 @@ export function createCredentialLifecycleTracker({
       if (cleanState && cleanState !== existing.last_state) {
         beforeMutate()
         existing.last_state = cleanState
+      }
+      if (isHealthy && (existing.last_reason || existing.last_detail)) {
+        beforeMutate()
+        existing.last_reason = null
+        existing.last_detail = null
       }
       if (isHealthy && !existing.active_since) {
         beforeMutate()

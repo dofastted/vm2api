@@ -3574,6 +3574,12 @@ fn resolve_pinned_node_key(
     fleet_store: &dyn gateway_store::FleetSnapshotStore,
 ) -> Option<NodeKey> {
     let raw = extract_pinned_vm_id(headers)?;
+    if let Some(rest) = raw.strip_prefix("gemini:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(CompactString::from(format!("gemini_env:{trimmed}")));
+        }
+    }
     if raw.contains(':') {
         return Some(CompactString::from(raw));
     }
@@ -18956,6 +18962,23 @@ mod tests {
         assert_eq!(
             node.unschedulable_reason.as_deref(),
             Some("verification_required")
+        );
+    }
+
+    #[test]
+    fn resolve_pinned_node_key_normalizes_gemini_colon_prefix() {
+        let fleet = StubFleetStore { vms: Vec::new() };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kin-vm", HeaderValue::from_static("gemini:gem-01"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-01"))
+        );
+
+        headers.insert("x-kin-pin-vm", HeaderValue::from_static("gem-02"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-02"))
         );
     }
 }

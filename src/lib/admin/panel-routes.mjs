@@ -380,7 +380,7 @@ import {
 } from '../vm/vm-package.mjs'
 import { createSlotInventoryRunner, handleSlotInventoryRoute } from './slot-inventory-runner.mjs'
 import { resolveMigratedVmName } from '../vm/slot-code.mjs'
-import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
+import { deriveCredentialKey, deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
 import { isNativeNodeVm, preflightNode, vmNodeId } from '../cluster/placement.mjs'
 import { stageFreshClaudeKernels } from '../cluster/remote-slot-files.mjs'
@@ -5247,12 +5247,10 @@ export function createPanelHandler(ctx) {
           } catch {}
           return rawItems.map((item) => {
             if (!item || typeof item !== 'object') return item
+            if (item.status !== 'active') return item
             const slotId = String(item.slot_id || '').trim()
             const isGemini = item.provider === 'gemini' || slotId.startsWith('gemini:')
             const envId = isGemini && slotId.startsWith('gemini:') ? slotId.slice('gemini:'.length) : slotId
-            let currentHealthReason = item.last_reason || null
-            let currentHealthDetail = item.last_detail || null
-            let currentAvailability = null
             if (isGemini) {
               const env = geminiById.get(envId) || null
               const pref = ctx.geminiSlotPrefs?.resolved?.(envId) || null
@@ -5260,85 +5258,20 @@ export function createPanelHandler(ctx) {
                 liveNodesByKey.get(formatNodeKey('gemini_env', envId)) ||
                 rt?.liveNodeState?.(formatNodeKey('gemini_env', envId)) ||
                 null
-              const verdictSummary = liveNode?.health_verdict?.summary || null
-              const verdictFinding = Array.isArray(liveNode?.health_verdict?.findings)
-                ? liveNode.health_verdict.findings[0]
-                : null
-              const reason =
-                pref?.unschedulable_reason ||
-                env?.unschedulable_reason ||
-                (pref?.schedulable === false ? 'manual_off' : null) ||
-                (env?.auth_state && env.auth_state !== 'authorized' ? env.auth_state : null) ||
-                env?.account?.eligibility ||
-                (liveNode?.unavailable_reasons?.[0] ?? null) ||
-                liveNode?.health_verdict?.credential?.kind ||
-                currentHealthReason
-              const detail =
-                pref?.unschedulable_detail ||
-                env?.unschedulable_detail ||
-                env?.account?.error_message ||
-                env?.last_inference?.error_detail ||
-                verdictFinding?.message ||
-                verdictFinding?.detail ||
-                verdictSummary ||
-                currentHealthDetail
-              if (item.status === 'active') {
-                if (
-                  pref?.schedulable === false ||
-                  pref?.unschedulable ||
-                  (env && env.auth_state && env.auth_state !== 'authorized') ||
-                  liveNode?.availability_state === 'unavailable'
-                ) {
-                  currentAvailability = 'unavailable'
-                } else if (liveNode?.restricted) {
-                  currentAvailability = 'restricted'
-                } else if (env || liveNode) {
-                  currentAvailability = 'available'
-                }
+              return {
+                ...item,
+                ...deriveLiveLifecycleHealth({ item, env, pref, liveNode }),
               }
-              currentHealthReason = reason || null
-              currentHealthDetail = detail || null
-            } else {
-              const vm = vmsById.get(slotId) || null
-              const nodeType = vm && isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
-              const liveNode =
-                liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
-                rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||
-                null
-              const verdictFinding = Array.isArray(liveNode?.health_verdict?.findings)
-                ? liveNode.health_verdict.findings[0]
-                : null
-              const reason =
-                vm?.unschedulable?.reason ||
-                vm?.schedule_off_reason ||
-                (vm?.schedulable === false ? 'manual_off' : null) ||
-                (liveNode?.unavailable_reasons?.[0] ?? null) ||
-                liveNode?.health_verdict?.credential?.kind ||
-                currentHealthReason
-              const detail =
-                vm?.unschedulable?.detail ||
-                vm?.refresh_error ||
-                verdictFinding?.message ||
-                verdictFinding?.detail ||
-                liveNode?.health_verdict?.summary ||
-                currentHealthDetail
-              if (item.status === 'active' && vm) {
-                if (vm.schedulable === false || vm.unschedulable || liveNode?.availability_state === 'unavailable') {
-                  currentAvailability = 'unavailable'
-                } else if (liveNode?.restricted) {
-                  currentAvailability = 'restricted'
-                } else {
-                  currentAvailability = 'available'
-                }
-              }
-              currentHealthReason = reason || null
-              currentHealthDetail = detail || null
             }
+            const vm = vmsById.get(slotId) || null
+            const nodeType = vm && isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
+            const liveNode =
+              liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
+              rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||
+              null
             return {
               ...item,
-              ...(currentHealthReason ? { current_health_reason: currentHealthReason } : {}),
-              ...(currentHealthDetail ? { current_health_detail: currentHealthDetail } : {}),
-              ...(currentAvailability ? { current_availability: currentAvailability } : {}),
+              ...deriveLiveLifecycleHealth({ item, vm, liveNode }),
             }
           })
         }

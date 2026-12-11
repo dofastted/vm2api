@@ -10,6 +10,7 @@ import {
   lifecycleEndReasonLabel,
   lifecycleLoadSourceLabel,
   lifecycleStatusMeta,
+  resolveActiveLifecycleHealth,
 } from '@/features/lifecycles/labels'
 
 function successRateText(req: number, ok: number): string {
@@ -167,6 +168,10 @@ export function CredentialLifecyclePanel({
   const isTerminalDead =
     lifecycle?.status === 'revoked' || lifecycle?.status === 'banned'
 
+  const activeHealth = lifecycle
+    ? resolveActiveLifecycleHealth(lifecycle)
+    : { reasonKey: null, reasonLabel: null, detail: null }
+
   return (
     <section
       data-credential-lifecycle-panel
@@ -251,11 +256,7 @@ export function CredentialLifecyclePanel({
             </div>
           ) : null}
         </div>
-      ) : lifecycle &&
-        (lifecycle.current_health_reason ||
-          lifecycle.current_health_detail ||
-          lifecycle.last_reason ||
-          lifecycle.last_detail) ? (
+      ) : lifecycle && (activeHealth.reasonLabel || activeHealth.detail) ? (
         <div
           className={cn(
             'rounded-lg border px-2.5 py-1.5 text-xs',
@@ -265,14 +266,11 @@ export function CredentialLifecyclePanel({
           )}
         >
           <div className='font-medium'>
-            当前状态：
-            {lifecycleEndReasonLabel(
-              lifecycle.current_health_reason || lifecycle.last_reason
-            )}
+            当前状态：{activeHealth.reasonLabel || '当前异常'}
           </div>
-          {lifecycle.current_health_detail || lifecycle.last_detail ? (
+          {activeHealth.detail ? (
             <div className='mt-0.5 font-mono text-[11px] break-all opacity-90'>
-              {lifecycle.current_health_detail || lifecycle.last_detail}
+              {activeHealth.detail}
             </div>
           ) : null}
         </div>
@@ -432,6 +430,7 @@ export function CredentialLifecyclePanel({
                   const itemOk = Number(item.success_requests || 0)
                   const itemMeta = lifecycleStatusMeta(item.status)
                   const itemTip = endDetailTooltip(item)
+
                   return (
                     <tr key={item.lifecycle_id}>
                       <td

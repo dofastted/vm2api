@@ -485,4 +485,41 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
       '403 VALIDATION_REQUIRED: verify account at Google'
     )
   })
+
+  it('does not render benign valid/unknown/ok states as errors on healthy active lifecycles', () => {
+    const healthyValidRecord: CredentialLifecycleSummary = {
+      lifecycle_id: 'lc-gem-healthy-valid',
+      credential_key: 'gemini:gem-03',
+      provider: 'gemini',
+      slot_id: 'gemini:gem-03',
+      slot_code: 'g-03',
+      email: 'gem03@example.com',
+      load_source: 'gemini_oauth_import',
+      status: 'active',
+      last_state: 'valid',
+      loaded_at: '2026-12-10T08:00:00Z',
+      requests: 8,
+      success_requests: 8,
+      error_requests: 0,
+      total_tokens: 800,
+      total_cost: 0.12,
+      current_availability: 'available',
+      current_health_reason: 'valid',
+    }
+    queryState.summary = SAMPLE_SUMMARY
+    queryState.lifecycles = [healthyValidRecord]
+
+    const pageHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <LifecyclesPage />
+      </QueryClientProvider>
+    )
+    expect(pageHtml).not.toContain('当前异常')
+    expect(pageHtml).not.toContain('>valid<')
+
+    const panelHtml = renderToStaticMarkup(
+      <CredentialLifecyclePanel lifecycle={healthyValidRecord} />
+    )
+    expect(panelHtml).not.toContain('当前状态：')
+  })
 })

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
@@ -37,9 +38,11 @@ function jsonResponder(res, status, payload) {
 
 test('Gemini panel API enriches list with usage/health/inflight and serves health + stats endpoints', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-panel-align-'))
-  const requestLog = new RequestLogStore({ dataDir, mode: 'normal' })
-  t.after(() => {
-    requestLog.db.close()
+  const testDb = await openTestDatabase({ dataDir, prefix: 'gemini_panel_align' })
+  const requestLog = new RequestLogStore({ dataDir, db: testDb.db, mode: 'normal' })
+  t.after(async () => {
+    await requestLog.close()
+    await testDb.close()
     fs.rmSync(dataDir, { recursive: true, force: true })
   })
 

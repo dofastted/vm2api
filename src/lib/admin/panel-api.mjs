@@ -98,6 +98,7 @@ import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
 import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
+import { deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
 import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
@@ -1312,7 +1313,23 @@ export async function buildVmDetail({
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
     dailySessionGate,
     slotIdentity: slotRegistry?.resolveSlotIdentity?.(id) || null,
-    credentialLifecycle: lcDetail ? lcDetail.credential_lifecycle : lifecycleTracker ? null : undefined,
+    credentialLifecycle: lcDetail
+      ? lcDetail.credential_lifecycle?.status === 'active'
+        ? {
+            ...lcDetail.credential_lifecycle,
+            ...deriveLiveLifecycleHealth({
+              item: lcDetail.credential_lifecycle,
+              vm: {
+                ...vm,
+                ...summary,
+              },
+              liveNode: liveNodesByKey.get(formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)) || null,
+            }),
+          }
+        : lcDetail.credential_lifecycle
+      : lifecycleTracker
+        ? null
+        : undefined,
     credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })

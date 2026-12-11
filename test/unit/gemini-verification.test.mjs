@@ -7,6 +7,7 @@ import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { projectGeminiQuotaAccount } from '../../src/lib/gemini/quota-admission.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 test('Gemini verification links remain available without changing paid-tier eligibility', () => {
@@ -555,4 +556,58 @@ test('test-chat directly tests policy-enabled Ultra models before cache refresh 
   assert.equal(envState.account.plan_id, 'g1-ultra-tier')
   assert.ok(lifecycleStateChanges.some((ev) => ev.isHealthy === true && ev.reason === 'test_chat_recovered'))
   assert.ok(syncReasons.includes('gemini_test_chat_refreshed'))
+
+  // Strict admin diagnostic pin allows probing newly policy-enabled Ultra models not yet in env.models
+  const dispatchedModels = []
+  const pinScheduler = createGeminiScheduler({
+    schedulerRuntime: createMockSchedulerRuntime({
+      nodes: [{ nodeKey: `gemini_env:${envId}`, nodeType: 'gemini_env', nodeId: envId, schedulable: true }],
+    }),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: envId,
+              name: 'test-env',
+              proxy_id: 'px-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              runtime_ready: true,
+              models_discovered: true,
+              models: ['gemini-2.5-pro'],
+              account: { state: 'ok', email: 'pin@example.com', quotas: [], credits: [] },
+            },
+          ],
+        }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    callHostStream: async (_op, payload) => {
+      dispatchedModels.push(payload.model)
+      return {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        async *[Symbol.asyncIterator]() {
+          yield Buffer.from(
+            `data: ${JSON.stringify({
+              candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+            })}\n\n`,
+          )
+        },
+        destroy() {},
+      }
+    },
+  })
+  await pinScheduler.stream({
+    model: 'gemini-4-argon',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    pinNodeKey: `gemini_env:${envId}`,
+    strictPin: true,
+    isAdminDiagnostic: true,
+  })
+  assert.equal(dispatchedModels.length, 1)
+  assert.match(dispatchedModels[0], /^gemini-4-argon(?:-(?:minimal|low|medium|high|xhigh))?$/)
 })
