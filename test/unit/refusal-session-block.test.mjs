@@ -1379,6 +1379,12 @@ test('blocked-session retries return gentle per-reason copy by default and switc
       '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
     )
     assert.match(resolveSessionBlockCopy({ reason: 'upstream:unable_to_respond' }).message, /已封锁当前会话/)
+    const deviceBlocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-5', defaultPolicy, {
+      sessionBlocked: false,
+      deviceBlocked: true,
+    })
+    assert.match(deviceBlocked.body.error.message, /Unable to Respond.*已封禁当前设备/)
+    assert.doesNotMatch(deviceBlocked.body.error.message, /已封锁当前会话|本次请求已拒绝/)
     // Every commercial preset follows the recorded punishment, and panel previews carry no raw placeholders.
     for (const preset of SESSION_BLOCK_COPY_PRESETS) {
       const presetPolicy = {
