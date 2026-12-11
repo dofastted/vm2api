@@ -84,6 +84,22 @@ def sample_x64_unpatched_seq() -> bytes:
     )
 
 
+def sample_x64_v2_unpatched_seq() -> bytes:
+    """agy 1.5.28+ handleAuthResult gate (no nop before call, updated stack spills)."""
+    return (
+        b"\x48\x85\xc9"
+        b"\x0f\x84\xc7\x01\x00\x00"
+        b"\x80\x79\x08\x00"
+        b"\x0f\x85\xbd\x01\x00\x00"
+        b"\x48\x89\xc8"
+        b"\xe8\xfa\x6b\xfa\xff"
+        b"\x48\x8b\x0c\x24"
+        b"\x48\x89\x8c\x24\x98\x00\x00\x00"
+        b"\x48\x8b\x4c\x24\x08"
+        b"\x48\x89\x4c\x24\x58"
+    )
+
+
 def sample_arm64_unpatched_seq() -> bytes:
     # cbnz x1, +0x10 (0xb5000081) ; cbz x0, +0x20 (0xb4000100)
     prefix = struct.pack("<II", 0xB5000081, 0xB4000100)
@@ -92,6 +108,20 @@ def sample_arm64_unpatched_seq() -> bytes:
         b"\x42\x01\x00\x37"
         b"\x10\x00\x00\x94"
         b"\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9\xe4\x97\x10\xa9\xe6\x9f\x11\xa9"
+    )
+    return prefix + body
+
+
+def sample_arm64_v2_unpatched_seq() -> bytes:
+    """agy 1.5.28+ arm64 handleAuthResult gate (str x0/x1 spills + mov x0,#16)."""
+    prefix = struct.pack("<II", 0xB50017E1, 0xB4000BA0)
+    body = (
+        b"\x02\x20\x40\x39"
+        b"\x62\x0b\x00\x37"
+        b"\x3c\xd6\xfe\x97"
+        b"\xe0\x4b\x00\xf9"
+        b"\xe1\x2b\x00\xf9"
+        b"\xe0\x03\x7c\xb2"
     )
     return prefix + body
 
@@ -164,6 +194,37 @@ class AgyCliPatchTests(unittest.TestCase):
             self.assertTrue(res["changed"])
             self.assertEqual(patcher.inspect_agy_patch(agy)["state"], "patched")
             self.assertFalse(Path(str(agy) + patcher.BAK).exists())
+
+    def test_agy_1_5_28_v2_x64_and_arm64_patch_idempotent_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agy_x64 = Path(tmp) / "agy-1.5.28-x64"
+            raw_x64 = build_elf64(0x3E, b"\x90" * 16 + sample_x64_v2_unpatched_seq() + b"\xc3")
+            agy_x64.write_bytes(raw_x64)
+
+            before = patcher.inspect_agy_patch(agy_x64)
+            self.assertEqual(before["state"], "unpatched")
+            self.assertEqual(before["arch"], "x64")
+            self.assertEqual(before["offset"], 0x1000 + 16 + 9)
+
+            res = patcher.patch_agy(agy_x64, create_backup=True)
+            self.assertTrue(res["changed"])
+            self.assertEqual(res["state"], "patched")
+            self.assertFalse(patcher.patch_agy(agy_x64, create_backup=True)["changed"])
+            self.assertEqual(patcher.inspect_agy_patch(agy_x64)["state"], "patched")
+            self.assertTrue(patcher.restore_agy(agy_x64)["restored"])
+            self.assertEqual(agy_x64.read_bytes(), raw_x64)
+
+            agy_arm = Path(tmp) / "agy-1.5.28-arm64"
+            raw_arm = build_elf64(0xB7, b"\x1f\x20\x03\xd5" * 4 + sample_arm64_v2_unpatched_seq())
+            agy_arm.write_bytes(raw_arm)
+
+            before_arm = patcher.inspect_agy_patch(agy_arm)
+            self.assertEqual(before_arm["state"], "unpatched")
+            self.assertEqual(before_arm["arch"], "arm64")
+            res_arm = patcher.patch_agy(agy_arm, create_backup=False)
+            self.assertTrue(res_arm["changed"])
+            self.assertEqual(patcher.inspect_agy_patch(agy_arm)["state"], "patched")
+            self.assertFalse(patcher.patch_agy(agy_arm, create_backup=False)["changed"])
 
     def test_rejects_non_executable_segment_ambiguous_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
