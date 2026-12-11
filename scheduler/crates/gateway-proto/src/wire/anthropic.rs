@@ -4267,6 +4267,7 @@ pub struct NativeAnthropicMessageResult {
     pub stop_reason: FlatStopReason,
     pub web_search_requests: u32,
     pub usage_iterations: Option<Vec<Value>>,
+    pub message_id: Option<String>,
 }
 
 fn classify_anthropic_stream_error_code(raw_code: &str) -> (u16, bool) {
@@ -4461,6 +4462,13 @@ fn build_native_message_result(
         .map(map_wire_stop_reason)
         .unwrap_or(FlatStopReason::EndTurn);
 
+    let message_id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let body_bytes = match (raw_bytes_if_unchanged, modified) {
         (Some(raw), false) => Bytes::copy_from_slice(raw),
         _ => Bytes::from(
@@ -4481,6 +4489,7 @@ fn build_native_message_result(
         stop_reason,
         web_search_requests,
         usage_iterations,
+        message_id,
     })
 }
 

@@ -907,6 +907,20 @@ impl CcNativeBuilder {
             None
         } else if ctx.slot_switched {
             Some(json!({ "previous_message_id": Value::Null }))
+        } else if let Some(existing) = draft
+            .passthrough()
+            .anthropic_diagnostics
+            .clone()
+            .filter(|d| !d.get("previous_message_id").is_none_or(Value::is_null))
+        {
+            Some(existing)
+        } else if let Some(prev_id) = ctx
+            .previous_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(json!({ "previous_message_id": prev_id }))
         } else if let Some(existing) = draft.passthrough().anthropic_diagnostics.clone() {
             Some(existing)
         } else {
@@ -4642,6 +4656,7 @@ pub struct ClaudeUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
+    last_message_id: Option<String>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
     saw_stream_activity: bool,
@@ -4671,6 +4686,10 @@ impl ClaudeUpstreamEventDecoder {
 
     pub fn usage_iterations(&self) -> Option<&[Value]> {
         self.last_usage_iterations.as_deref()
+    }
+
+    pub fn last_message_id(&self) -> Option<&str> {
+        self.last_message_id.as_deref()
     }
 
     fn capture_usage_service_tier(&mut self, usage_obj: &Map<String, Value>) {
@@ -4755,6 +4774,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                if !message_id.trim().is_empty() {
+                    self.last_message_id = Some(message_id.trim().to_owned());
+                }
                 let model = msg
                     .get("model")
                     .and_then(Value::as_str)
@@ -9090,5 +9112,37 @@ mod tests {
             e,
             FlatStreamEvent::Usage(u) if u.web_search_requests == Some(1) && u.output_tokens == Some(42)
         )));
+    }
+
+    #[test]
+    fn cc_native_builder_chains_previous_message_id_and_resets_on_slot_switch() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items = vec![FlatItem::user_text(0, "resume")];
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+
+        let mut ctx_resume = SlotContext::new(TargetChannel::CcNativeCrag, "vm-1");
+        ctx_resume.previous_message_id = Some("msg_turn1_abc".to_owned());
+        let out_resume = CcNativeBuilder
+            .fill_with_options(&draft, &ctx_resume, &CcNativeBuildOptions::default())
+            .unwrap();
+        assert_eq!(
+            out_resume.payload.diagnostics,
+            Some(json!({ "previous_message_id": "msg_turn1_abc" }))
+        );
+
+        let mut ctx_switched = ctx_resume.clone();
+        ctx_switched.slot_switched = true;
+        let out_switched = CcNativeBuilder
+            .fill_with_options(&draft, &ctx_switched, &CcNativeBuildOptions::default())
+            .unwrap();
+        assert_eq!(
+            out_switched.payload.diagnostics,
+            Some(json!({ "previous_message_id": null }))
+        );
     }
 }
