@@ -169,6 +169,12 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
   expect(html).toContain('宿主缺少可用的 kin-egress')
   expect(html).toContain('Antigravity 额度与使用分析')
 
+  const missingAgyHtml = showGemini(true, 'vm', 'oauth', {
+    payload_state: 'not_configured',
+    payload_issue: 'gemini_agy_missing',
+  })
+  expect(missingAgyHtml).toContain('缺少 Antigravity CLI（agy）')
+
   const apparmorHtml = showGemini(true, 'vm', 'oauth', {
     payload_state: 'installed',
     release_activated: true,

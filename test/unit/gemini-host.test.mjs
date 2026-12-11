@@ -509,6 +509,21 @@ test('reachable Gemini host reports lazy install without dependencies on an exis
   assert.equal(result.body.error.code, 'gemini_payload_invalid')
 })
 
+test('Gemini inventory and create preserve the missing agy payload code', async () => {
+  const code = 'gemini_agy_missing'
+  const run = setup((operation) => {
+    if (operation === 'list') return { payload_state: 'not_configured', payload_issue: code, environments: [] }
+    throw Object.assign(new Error(), { code })
+  })
+  const inventory = await run('GET', root)
+  assert.equal(inventory.body.data.payload_state, 'not_configured')
+  assert.equal(inventory.body.data.payload_issue, code)
+  const create = await run('POST', `${root}/environments`, { name: record.name, proxy_id: record.proxy_id })
+  assert.equal(create.status, 503)
+  assert.equal(create.body.error.code, code)
+  assert.match(create.body.error.message, /缺少 Antigravity CLI/)
+})
+
 test('Gemini host reports an unredeemed installation source separately from runtime', async () => {
   const run = setup(() => ({ payload_state: 'awaiting_redemption', release_activated: false, environments: [] }))
   assert.deepEqual((await run('GET', root)).body.data, {

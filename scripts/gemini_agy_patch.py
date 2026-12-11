@@ -6,7 +6,7 @@ executable segment of `agy` / `agy.exe` (x64 & arm64) using unique byte-signatur
 matching, pre/post SHA-256 verification, and fail-closed rollback on error.
 
 CLI usage:
-    python3 scripts/gemini_agy_patch.py status  --path <agy> [--require-patched] [--json]
+    python3 scripts/gemini_agy_patch.py status  --path <agy> [--require-patched] [--require-supported] [--json]
     python3 scripts/gemini_agy_patch.py patch   --path <agy> [--no-backup] [--json]
     python3 scripts/gemini_agy_patch.py restore --path <agy>
 """
@@ -24,6 +24,7 @@ import shutil
 import stat
 import struct
 import sys
+from types import MappingProxyType
 
 BAK = ".agybak"
 CHUNK_SIZE = 1 << 20
@@ -35,7 +36,28 @@ AGY_UNPATCHED_SHA256 = (
 AGY_PATCHED_SHA256 = (
     "bca88dab4d2b921d95e1228326631837ff468efef505088d9ab5dbb057f26157"
 )
-AGY_ALLOWED_SHA256S = frozenset({AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256})
+
+AGY_DEFAULT_VERSION = "1.5.27"
+AGY_SUPPORTED = MappingProxyType({
+    "1.5.27": MappingProxyType({
+        "version": "1.5.27",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.27-6126849739325440/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 110165050,
+        "archive_sha512": "10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be",
+        "binary_size": 323187688,
+        "unpatched_sha256": "fc82b2d1a2bd7e70eca6aca6e77094cc05026be44ded2de33019f5cb5749ae10",
+        "patched_sha256": "72d5d7901ee3c93adc996f674c8bd73e106e9e058d0086386314ee760796583f",
+    }),
+    "1.5.20": MappingProxyType({
+        "version": "1.5.20",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 103733851,
+        "archive_sha512": "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
+        "binary_size": 281662176,
+        "unpatched_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48",
+        "patched_sha256": "b3f82aa288fc50b956c2d629709e6467e97317aa462492620a6a9f84d1e57259",
+    }),
+})
 
 
 class SignatureNotFound(LookupError):
@@ -66,6 +88,44 @@ def file_sha256(path: Path | str) -> str:
         while chunk := stream.read(CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def classify_agy(path, sha256=None) -> dict:
+    """Classify a regular file by digest; an empty cached digest means hashing failed."""
+    result = dict(
+        present=False, executable=False, sha256=None, version=None, patched=None,
+        supported=False, default=False, issue="missing",
+    )
+    if path is None:
+        return result
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return result
+    except OSError:
+        return result
+    result["present"] = True
+    result["executable"] = os.access(path, os.X_OK)
+    try:
+        digest = file_sha256(path) if sha256 is None else sha256 or None
+    except FileNotFoundError:
+        return dict(result, present=False, executable=False)
+    except (OSError, ValueError):
+        digest = None
+    result["sha256"] = digest
+    for version, pin in AGY_SUPPORTED.items():
+        if digest in (pin["unpatched_sha256"], pin["patched_sha256"]):
+            result.update(
+                version=version, patched=digest == pin["patched_sha256"],
+                supported=True, default=version == AGY_DEFAULT_VERSION,
+            )
+            break
+    if not result["executable"]:
+        result["issue"] = "not_executable"
+    elif not result["supported"]:
+        result["issue"] = "unsupported"
+    else:
+        result["issue"] = None if result["patched"] else "unpatched"
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -504,13 +564,15 @@ def main(argv=None) -> int:
         help="For patch: do not write sibling .agybak backup file",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON result")
+    parser.add_argument("--require-supported", action="store_true", help="For status: require a supported digest")
     args = parser.parse_args(argv)
 
     target = args.path if args.path is not None else _default_agy_path()
     if args.action == "status":
         info = inspect_agy_patch(target)
+        classification = classify_agy(target) if args.json or args.require_supported else None
         if args.json:
-            print(json.dumps(info, separators=(",", ":")))
+            print(json.dumps({**info, **classification}, separators=(",", ":")))
         else:
             if info["state"] in ("patched", "unpatched"):
                 print(
@@ -518,6 +580,8 @@ def main(argv=None) -> int:
                 )
             else:
                 print(f"  [??] {info['state']}: {info['error']}")
+        if args.require_supported and not classification["supported"]:
+            return 1
         if info["state"] == "patched":
             return 0
         if info["state"] == "unpatched":
