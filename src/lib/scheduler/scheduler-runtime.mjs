@@ -66,7 +66,11 @@ import {
   stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { normalizeGeminiPoolStrategy, normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT, isTransientUnschedulableReason } from '../gemini/slot-prefs.mjs'
+import {
+  DEFAULT_GEMINI_WEIGHT,
+  geminiAccountBlockingErrorReason,
+  isTransientUnschedulableReason,
+} from '../gemini/slot-prefs.mjs'
 import {
   getGeminiPolicyAliasMap,
   isGeminiSeriesId,
@@ -882,7 +886,8 @@ function geminiUnschedulableReason(env) {
   if (env?.oauth_imported === true) return 'oauth_imported'
   if (env?.auth_state && env.auth_state !== 'authorized') return `auth_${env.auth_state}`
   if (env?.account && typeof env.account === 'object') {
-    if (env.account.state === 'reauth_required') return 'reauth_required'
+    const blockingErr = geminiAccountBlockingErrorReason(env.account)
+    if (blockingErr) return blockingErr
     const elig = typeof env.account.eligibility === 'string' ? env.account.eligibility.trim().toLowerCase() : ''
     if (elig === 'verification_required') return 'verification_required'
     if (elig === 'location_unsupported') return 'location_unsupported'
