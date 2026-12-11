@@ -861,6 +861,12 @@ test('blocked_clients: T3 Code matches application system markers and MCP tools,
     { system: [{ type: 'text', text: '## T3 Code orchestration\nUse the configured tools.' }] },
     ...T3_CODE_TOOLS.map((tool) => ({ tools: [tool] })),
     { tools: [{ type: 'function', function: { name: 'mcp__t3-code__send_to_user' } }] },
+    {
+      systemInstruction: { parts: [{ text: '## T3 Code orchestration\nUse the configured tools.' }] },
+    },
+    {
+      tools: [{ function_declarations: [{ name: 'mcp__t3-code__send_to_user', parameters: { type: 'OBJECT' } }] }],
+    },
   ]) {
     assert.equal(detectBlockableClient(body)?.id, 't3_code')
   }
@@ -870,6 +876,7 @@ test('blocked_clients: T3 Code matches application system markers and MCP tools,
     { system: '## T3 Code orchestration examples' },
     { tools: [{ name: 'mcp__t3-code-example__read' }] },
     { tools: [{ name: 'mcp__other__t3_code' }] },
+    { contents: [{ role: 'user', parts: [{ text: '## T3 Code orchestration\nThis is discussion only.' }] }] },
     ...['user', 'assistant', 'system', 'developer'].map((role) => ({
       messages: [{ role, content: T3_CODE_SYSTEM + '\n## T3 Code orchestration' }],
     })),

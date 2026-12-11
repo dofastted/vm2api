@@ -94,6 +94,8 @@ import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
+import { blockedClientFor } from '../identity/blocked-clients.mjs'
+import { ensureRedaction, maskJson } from '../redaction/runtime.mjs'
 import {
   DEFAULT_GEMINI_WEIGHT,
   createGeminiSlotPrefs,
@@ -8088,6 +8090,42 @@ export function createGeminiPublicHandler({
         return respondJson(status, protocolErrorBody(protocol, status, code, message))
       }
     }
+    const routingSnapshot = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig || {}
+    const blockedClient = blockedClientFor(body, routingSnapshot)
+    if (blockedClient) {
+      const message = `当前不支持 ${blockedClient.label} 客户端调用 Gemini 模型。`
+      logBag.error_code = 'client_blocked'
+      logBag.error_message = message
+      logBag.final_state = 'client_blocked'
+      logBag.attempt_count = 0
+      return respondJson(403, protocolErrorBody(protocol, 403, 'client_blocked', message, { client: blockedClient.id }))
+    }
+    let redaction = null
+    try {
+      const redactionState = await ensureRedaction(routingSnapshot, { projectRoot: cfg?.paths?.project })
+      if (redactionState.enabled) {
+        const principal = req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : '')
+        const redactionSession = extractGeminiSessionId(req, body, session?.[1])
+        redaction = {
+          principal,
+          session: redactionSession,
+          maxBodyBytes: redactionState.maxBodyBytes,
+        }
+        body = await maskJson(body, redaction)
+      }
+    } catch (error) {
+      const status = error?.status || 503
+      const code = String(error?.code || 'redaction_unavailable')
+      const message =
+        code === 'redaction_signed_history_requires_reset'
+          ? '检测到无法安全改写的已签名历史内容，请使用不含该历史的新上下文重试。'
+          : '请求内容清洗暂不可用，未发送上游。'
+      logBag.error_code = code
+      logBag.error_message = message
+      logBag.final_state = 'failed'
+      logBag.attempt_count = 0
+      return respondJson(status, protocolErrorBody(protocol, status, code, message, error?.details || null))
+    }
     if (activeLogCtx?.mode === 'debug' && logBag.inbound_body == null) {
       logBag.inbound_body = body
     }
@@ -9133,9 +9171,7 @@ export function createGeminiPublicHandler({
           (isSingleUserTurn && !isStatefulResponsesStore && (!hasClientTools || isMasterDiagnosticProbe))))
 
     try {
-      const promptPolicy = resolveCragGeminiPromptPolicy(
-        typeof getRoutingConfig === 'function' ? getRoutingConfig() : {},
-      )
+      const promptPolicy = resolveCragGeminiPromptPolicy(routingSnapshot)
       const builtTargetBodies = new Map()
       let lastIrPrefixCommit = null
       const turn = await scheduler.stream({

@@ -45,6 +45,8 @@ import {
 } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
+import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
+import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
 
 function makeMockGeminiRuntime({ now = () => Date.now(), quotaCooldownMs = 60_000, poolScheduler = null } = {}) {
   let seq = 0
@@ -273,6 +275,85 @@ function jsonResponder(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(payload))
 }
+
+test('Gemini T3 Code gate reads systemInstruction and function declarations before scheduling', async () => {
+  const handler = createGeminiPublicHandler({
+    json: jsonResponder,
+    readBody: async (req) => req.body,
+    scheduler: {},
+    getRoutingConfig: () => ({ compatibility: { blocked_clients: { t3_code: true } } }),
+  })
+  const res = makeRes()
+  await handler(
+    makeReq({
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      body: {
+        systemInstruction: { parts: [{ text: '## T3 Code orchestration' }] },
+        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+        tools: [{ function_declarations: [{ name: 'mcp__t3-code__send_to_user' }] }],
+      },
+    }),
+    res,
+  )
+  assert.equal(res.statusCode, 403)
+  assert.equal(res.jsonBody().error.details[0].reason, 'client_blocked')
+  assert.equal(res.jsonBody().error.details[0].metadata.client, 't3_code')
+})
+
+test('Gemini redaction masks inbound content before the scheduler and debug log', async () => {
+  const policy = normalizeRedaction({ enabled: true, secrets: true, personal: true, words: [], rules: [] })
+  const sensitive = 'sample.user@example.invalid'
+  let schedulerBody = null
+  let helperInput = null
+  const originalClient = {
+    mask: async ({ body }) => {
+      helperInput = body
+      const parsed = JSON.parse(body)
+      parsed.contents[0].parts[0].text = parsed.contents[0].parts[0].text.replace(sensitive, '{{R_EMAIL_sample}}')
+      return { body: JSON.stringify(parsed) }
+    },
+  }
+  publishRedactionForTests({
+    enabled: true,
+    ready: true,
+    policy,
+    client: originalClient,
+    maxBodyBytes: 1024 * 1024,
+    child: null,
+  })
+  try {
+    const handler = createGeminiPublicHandler({
+      json: jsonResponder,
+      readBody: async (req) => req.body,
+      scheduler: {
+        stream: async (options) => {
+          schedulerBody = options.rawInboundBody
+          const error = new Error('test stop after scheduler capture')
+          error.code = 'test_stop'
+          throw error
+        },
+      },
+      getRoutingConfig: () => ({ redaction: { enabled: true, secrets: true, personal: true, words: [], rules: [] } }),
+    })
+    const logBag = {}
+    await handler(
+      makeReq({
+        url: '/v1beta/models/gemini-4-neon:generateContent',
+        body: {
+          model: 'gemini-4-neon',
+          contents: [{ role: 'user', parts: [{ text: `contact ${sensitive}` }] }],
+        },
+      }),
+      makeRes(),
+      { logBag, logCtx: { mode: 'debug' } },
+    )
+    assert.match(helperInput, /sample\.user@example\.invalid/)
+    assert.doesNotMatch(JSON.stringify(schedulerBody), /sample\.user@example\.invalid/)
+    assert.doesNotMatch(JSON.stringify(logBag.inbound_body), /sample\.user@example\.invalid/)
+  } finally {
+    publishRedactionForTests(null)
+  }
+})
 
 function sseResponse(frames, { statusCode = 200, contentType = 'text/event-stream; charset=utf-8', delayMs = 0 } = {}) {
   const stream = new Readable({

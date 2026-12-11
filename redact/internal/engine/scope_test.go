@@ -67,6 +67,29 @@ func TestJSONKeepsToolID(t *testing.T) {
 	}
 }
 
+func TestGeminiPromptMasksEmailAndOptedInHomePath(t *testing.T) {
+	s, err := NewScope(key32(), "key-a", "gemini-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const email = "pi-check-12345@customer.dev"
+	const home = "/Users/alexander/Projects/demo"
+	body := []byte(`{"systemInstruction":{"parts":[{"text":"contact ` + email + `; repo ` + home + `"}]}}`)
+	masked, n, err := s.MaskBody(body, Options{
+		Personal: true,
+		Kinds:    map[string]bool{"home": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 2 || strings.Contains(string(masked), email) || strings.Contains(string(masked), home) {
+		t.Fatalf("Gemini prompt retained personal data: n=%d", n)
+	}
+	if restored := s.RestoreText(string(masked), false); !strings.Contains(restored, email) || !strings.Contains(restored, home) {
+		t.Fatal("same-scope restore did not recover the original prompt")
+	}
+}
+
 func TestSignedSecretRejects(t *testing.T) {
 	s, err := NewScope(key32(), "key-a", "s")
 	if err != nil {

@@ -67,24 +67,46 @@ export function blockedClientsFromRouting(routing) {
   return BLOCKABLE_CLIENTS.filter((client) => map[client.id] === true).map((client) => client.id)
 }
 
-/** The client's own system prompt, and nothing a user can author.
+/** The client's own system prompt and tool declarations, and nothing a user can author.
  *
- * Deliberately only the Anthropic `system` field. The gate above this only
- * checks that the *model* is Anthropic, and this gateway serves OpenAI-shaped
- * requests against Claude models too -- on that path a `role: 'system'` or
- * `'developer'` turn is caller-written conversation content, so reading it
- * would 403 a user who merely says "running inside OpenClaw" in a system
- * message, which is the one thing the header comment promises cannot happen.
- * Nothing real is lost: the clients this detects drive the official Claude
- * Code CLI, so they always arrive Anthropic-shaped with a true `system`.
+ * Read Anthropic `system` and Gemini `systemInstruction`, plus declared tool names.
+ * Caller-authored conversation content remains out of detection so a user merely
+ * mentioning a client cannot trigger the gate.
  */
 function systemTexts(body) {
-  return [...eachSystemText(body?.system)]
+  const out = [...eachSystemText(body?.system)]
+  // Gemini clients carry the same system prompt as `systemInstruction.parts[].text`.
+  // Read only that explicit system field; ordinary `contents` remain user-authored.
+  const visit = (value) => {
+    if (!value || typeof value !== 'object') return
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item)
+      return
+    }
+    if (typeof value.text === 'string') out.push(value.text)
+    for (const [key, child] of Object.entries(value)) {
+      if (key !== 'text') visit(child)
+    }
+  }
+  visit(body?.systemInstruction ?? body?.system_instruction)
+  return out
 }
 
 function toolNames(body) {
   const tools = Array.isArray(body?.tools) ? body.tools : []
-  return tools.map((tool) => tool?.name ?? tool?.function?.name).filter((name) => typeof name === 'string')
+  const names = []
+  for (const tool of tools) {
+    const direct = tool?.name ?? tool?.function?.name
+    if (typeof direct === 'string') names.push(direct)
+    for (const key of ['functionDeclarations', 'function_declarations']) {
+      const declarations = tool?.[key]
+      if (!Array.isArray(declarations)) continue
+      for (const declaration of declarations) {
+        if (typeof declaration?.name === 'string') names.push(declaration.name)
+      }
+    }
+  }
+  return names
 }
 
 function findBlockableClient(body, clients) {
