@@ -559,6 +559,55 @@ function geminiSchedSummary(vm: Vm): {
   }
 }
 
+function extractDetailText(val: unknown): string {
+  if (typeof val === 'string') return val.trim()
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    for (const k of ['message', 'detail', 'reason', 'error', 'summary']) {
+      if (typeof rec[k] === 'string' && rec[k].trim()) {
+        return rec[k].trim()
+      }
+    }
+  }
+  return ''
+}
+
+function unavailableReasonDetail(
+  vm: Vm,
+  baseText: string | null
+): string | null {
+  const cleanBase = baseText?.trim() || ''
+  const finding = vm.health_verdict?.findings?.[0]
+  const rawCandidates = [
+    extractDetailText(vm.unschedulable_detail),
+    vm.gemini?.disabled_reason,
+    vm.gemini?.last_error,
+    vm.gemini?.account?.error_message,
+    vm.gemini?.last_inference?.error_detail,
+    finding?.message,
+    vm.refresh_error,
+    vm.last_probe?.error,
+  ]
+  const detail =
+    rawCandidates
+      .map((s) => (typeof s === 'string' ? s.trim() : ''))
+      .find(
+        (s) =>
+          s.length > 0 &&
+          s !== '不可用' &&
+          s !== '账号不可用' &&
+          s.toLowerCase() !== 'unavailable'
+      ) || ''
+  if (!cleanBase || cleanBase === '不可用' || cleanBase === '账号不可用') {
+    return detail || cleanBase || null
+  }
+  if (!detail || detail === cleanBase || cleanBase.includes(detail)) {
+    return cleanBase
+  }
+  if (detail.includes(cleanBase)) return detail
+  return `${cleanBase} · ${detail}`
+}
+
 function SchedCell({ vm }: { vm: Vm }) {
   const perms = useVmPerms()
   const level = Number(vm.schedule_level)
@@ -581,18 +630,23 @@ function SchedCell({ vm }: { vm: Vm }) {
           : style.icon
   const geminiSummary = geminiSchedSummary(vm)
   const googleBadge = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
+  const baseUnavailable = manuallyOff
+    ? '手动关闭'
+    : vm.unschedulable_text || tone.text
   const reason = geminiSummary
     ? restricted && restrictLabel
       ? `受限 · ${restrictLabel}`
-      : geminiSummary.text
+      : label === '不可用'
+        ? unavailableReasonDetail(vm, geminiSummary.text)
+        : geminiSummary.text
     : restricted
       ? `受限 · ${restrictLabel || tone.text}`
       : label === '不可用'
-        ? manuallyOff
-          ? '手动关闭'
-          : vm.unschedulable_text || tone.text
+        ? unavailableReasonDetail(vm, baseUnavailable)
         : null
-  const reasonTitle = geminiSummary?.title ?? reason ?? undefined
+  const alwaysShowReason = label === '不可用'
+  const reasonTitle =
+    [reason, geminiSummary?.title].filter(Boolean).join('\n') || undefined
   return (
     <>
       <SchedulableSwitch {...vmSchedulableProps(vm)} />
@@ -672,8 +726,10 @@ function SchedCell({ vm }: { vm: Vm }) {
         <span
           data-secondary-status=''
           className={cn(
-            'max-w-[180px] min-w-0 flex-1 truncate',
-            SEC,
+            alwaysShowReason
+              ? 'max-w-[240px] min-w-0 flex-1 truncate font-medium'
+              : 'max-w-[180px] min-w-0 flex-1 truncate',
+            !alwaysShowReason && SEC,
             label === '不可用' && manuallyOff
               ? TERT
               : restricted

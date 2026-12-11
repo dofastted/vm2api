@@ -701,6 +701,90 @@ with tempfile.TemporaryDirectory(prefix="gemini-business-evidence-") as temporar
             "quota_group": "gemini-argon-wtu",
         }
 
+        # Pro -> Ultra tier upgrade (and force_pull_models=True) must re-pull via agy models
+        # or unlock newly returned upstream models instead of keeping frozen Pro call_models.
+        import copy as _copy
+        saved_upgrade = _copy.deepcopy(host.environments[OAUTH])
+        saved_egress = host.egress
+        pro_models = ["gemini-3.1-pro-low", "gemini-3.1-pro-high"]
+        ultra_models = [*pro_models, "gemini-4-argon-high", "claude-opus-4-6-thinking"]
+        host.environments[OAUTH]["call_models"] = pro_models.copy()
+        host.environments[OAUTH]["account"] = {
+            "state": "ok",
+            "plan": "Google AI Pro",
+            "plan_id": "g1-pro-tier",
+            "models": pro_models.copy(),
+            "models_source": "agy_models",
+            "model_catalog": [{"id": m, "provider": "google", "quota_group": "gemini"} for m in pro_models],
+            "quotas": [],
+        }
+        agy_ultra_run = _FakeModelsRun(ultra_models)
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
+            patch.object(impl, "profile_secrets", return_value=({"access_token": OAUTH_TOKEN}, b"{}")),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(host, "oauth_runtime_issue", return_value=None),
+            patch.object(
+                impl,
+                "read_account",
+                return_value={
+                    "state": "ok",
+                    "plan": "Google AI Ultra",
+                    "plan_id": "g1-ultra-tier",
+                    "models": [*pro_models, "gemini-4-argon-high"],
+                    "checked_at": fresh_ts,
+                    "data_at": fresh_ts,
+                },
+            ),
+            patch.object(impl, "Headless", return_value=agy_ultra_run) as headless_upgrade_mock,
+            patch.object(host, "_sync_profile_token"),
+        ):
+            host.egress = object()
+            upgraded = bound(host, "refresh", OAUTH)
+            assert headless_upgrade_mock.call_count == 1
+            assert upgraded["models"] == ultra_models, upgraded["models"]
+            assert host.environments[OAUTH]["call_models"] == ultra_models
+            assert host.environments[OAUTH]["account"]["plan_id"] == "g1-ultra-tier"
+
+        # When agy runtime is unavailable during tier upgrade, merge newly unlocked upstream models.
+        host.environments[OAUTH]["call_models"] = pro_models.copy()
+        host.environments[OAUTH]["account"] = {
+            "state": "ok",
+            "plan": "Google AI Pro",
+            "plan_id": "g1-pro-tier",
+            "models": pro_models.copy(),
+            "models_source": "agy_models",
+            "model_catalog": [{"id": m, "provider": "google", "quota_group": "gemini"} for m in pro_models],
+        }
+        with (
+            patch.object(impl, "now", return_value=fresh_ts),
+            patch.object(host, "_profile_token_state", return_value=(True, False)),
+            patch.object(host, "oauth_runtime_issue", return_value="missing"),
+            patch.object(
+                impl,
+                "read_account",
+                return_value={
+                    "state": "ok",
+                    "plan": "Google AI Ultra",
+                    "plan_id": "g1-ultra-tier",
+                    "models": [*pro_models, "gemini-4-argon-high", "gemini-pro-orchestrator-argon"],
+                    "model_catalog": [
+                        {"id": "gemini-4-argon-high", "provider": "google", "quota_group": "gemini-argon-wtu"},
+                        {"id": "gemini-pro-orchestrator-argon", "provider": "google", "quota_group": "gemini-argon-wtu"},
+                    ],
+                    "checked_at": fresh_ts,
+                    "data_at": fresh_ts,
+                },
+            ),
+        ):
+            fallback_upgraded = bound(host, "refresh", OAUTH)
+            assert "gemini-4-argon-high" in fallback_upgraded["models"]
+            assert "gemini-pro-orchestrator-argon" in fallback_upgraded["models"]
+            assert "gemini-4-argon-high" in host.environments[OAUTH]["call_models"]
+        host.egress = saved_egress
+        host.environments[OAUTH].update(saved_upgrade)
+        host.save()
+
         # Verify POST /usage-probe:
         # 1. Parses real #23 `agy -p /usage --output-format json` payload, persists canonical quota_groups,
         #    preserves existing quotas/models/business_evidence_generation, and syncs refreshed OAuth token.

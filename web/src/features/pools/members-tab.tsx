@@ -29,7 +29,7 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import { restrictReasonLabel } from '@/lib/vm-status'
+import { restrictReasonLabel, unavailableReasonLabel } from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -636,9 +636,30 @@ export function PoolMembersTab({
                           {isUnavailable ? (
                             <Badge
                               variant='destructive'
-                              className='text-[10px]'
+                              className='max-w-[260px] truncate text-[10px]'
+                              title={
+                                row.member.unavailable_reasons
+                                  ?.map(unavailableReasonLabel)
+                                  .join(' / ') ||
+                                row.member.unschedulable_reason ||
+                                row.cooldownReason ||
+                                undefined
+                              }
                             >
-                              不可用
+                              {(() => {
+                                const detail =
+                                  row.member.unschedulable_reason ||
+                                  (row.member.unavailable_reasons?.[0]
+                                    ? unavailableReasonLabel(
+                                        row.member.unavailable_reasons[0]
+                                      )
+                                    : '') ||
+                                  row.cooldownReason ||
+                                  ''
+                                return detail && detail !== '不可用'
+                                  ? `不可用 · ${detail}`
+                                  : '不可用'
+                              })()}
                             </Badge>
                           ) : null}
                           {row.conflict.level === 'warning' ? (

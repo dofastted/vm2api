@@ -182,8 +182,11 @@ export function useGeminiTestChat(resource: string) {
         active.current = null
       }
     },
-    onSettled: () =>
-      client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      void client.invalidateQueries({ queryKey: ['panel', 'vms'] })
+      void client.invalidateQueries({ queryKey: ['panel', 'vm'] })
+    },
   })
 
   function cancel() {
