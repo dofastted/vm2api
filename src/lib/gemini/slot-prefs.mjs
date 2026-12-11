@@ -119,6 +119,29 @@ export function isTransientUnschedulableReason(reason) {
   )
 }
 
+export const GEMINI_BLOCKING_ACCOUNT_ERROR_CODES = new Set([
+  'gemini_oauth_client_mismatch',
+  'gemini_oauth_required',
+  'gemini_auth_failed',
+])
+
+/**
+ * Resolve deterministic credential-level blocking reason from `environment.account`.
+ * Keeps transient transport/timeout errors (`gemini_proxy_error`, `gemini_inference_timeout`)
+ * schedulable while blocking broken OAuth credentials (`reauth_required`, `oauth_client_mismatch`).
+ */
+export function geminiAccountBlockingErrorReason(account) {
+  if (!account || typeof account !== 'object') return null
+  if (account.state === 'reauth_required') return 'reauth_required'
+  if (account.state === 'error') {
+    const code = typeof account.error_code === 'string' ? account.error_code.trim().toLowerCase() : ''
+    if (GEMINI_BLOCKING_ACCOUNT_ERROR_CODES.has(code)) {
+      return code === 'gemini_oauth_client_mismatch' ? 'oauth_client_mismatch' : 'reauth_required'
+    }
+  }
+  return null
+}
+
 function transientMarkExpired(unsched) {
   if (!unsched) return false
   return isTransientUnschedulableReason(unsched.reason)

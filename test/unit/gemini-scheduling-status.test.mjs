@@ -3608,6 +3608,54 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
   )
   assert.equal(slotPrefs.resolved('env-generic-inelig').unschedulable?.reason, 'ineligible')
   assert.equal(slotPrefs.resolved('env-generic-inelig').auto_stop, null)
+
+  // oauth_client_mismatch marks unschedulable (blocks routing without arming destructive auto_stop) and auto-recovers on ok check
+  reconcileGeminiAccountCheck(
+    'env-mismatch',
+    {
+      id: 'env-mismatch',
+      auth_state: 'authorized',
+      account: {
+        state: 'error',
+        error_code: 'gemini_oauth_client_mismatch',
+        error_message: 'Unauthorized',
+        http_status: 503,
+      },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper },
+  )
+  assert.equal(slotPrefs.resolved('env-mismatch').unschedulable?.reason, 'oauth_client_mismatch')
+  assert.equal(slotPrefs.resolved('env-mismatch').auto_stop, null)
+  reconcileGeminiAccountCheck(
+    'env-mismatch',
+    {
+      id: 'env-mismatch',
+      auth_state: 'authorized',
+      account: { state: 'ok', email: 'recovered@example.com' },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper, manual: false },
+  )
+  assert.equal(slotPrefs.resolved('env-mismatch').unschedulable, null)
+
+  // A blocking OAuth error code that is not a mismatch (e.g. a 401 on an authorized slot) reaches the scheduler's quota
+  // projection so routing stops, but it does not arm a slotPrefs restriction of its own.
+  const synced = []
+  reconcileGeminiAccountCheck(
+    'env-oauth-required',
+    {
+      id: 'env-oauth-required',
+      auth_state: 'authorized',
+      account: { state: 'error', error_code: 'gemini_oauth_required', http_status: 401 },
+    },
+    {
+      slotPrefs,
+      lifecycleTracker,
+      deadSlotReaper,
+      geminiScheduler: { syncAccountQuotaState: (id) => synced.push(id) },
+    },
+  )
+  assert.deepEqual(synced, ['env-oauth-required'])
+  assert.equal(slotPrefs.resolved('env-oauth-required').unschedulable, null)
 })
 
 test('proxy/transient faults remain retryable with zero node cooldown while confirmed upstream account faults still gate the account', () => {
@@ -3734,6 +3782,19 @@ test('proxy/transient faults remain retryable with zero node cooldown while conf
     quotas: [],
   })
   assert.equal(telemetry.length, beforeTransientCount, 'transient account check error must not mark node unschedulable')
+
+  // Deterministic OAuth faults reported by the account check do block, each with the reason of its own kind.
+  for (const [code, reason] of [
+    ['gemini_oauth_client_mismatch', 'oauth_client_mismatch'],
+    ['gemini_oauth_required', 'reauth_required'],
+    ['gemini_auth_failed', 'reauth_required'],
+  ]) {
+    const before = telemetry.length
+    sched.syncAccountQuotaState(`env-${code}`, { state: 'error', error_code: code, eligibility: null, quotas: [] })
+    assert.equal(telemetry.length, before + 1, `${code} must push its own telemetry`)
+    assert.equal(telemetry.at(-1)?.schedulable, false, code)
+    assert.equal(telemetry.at(-1)?.unschedulable_reason, reason, code)
+  }
 })
 
 test('Contract B/C regressions: syncAccountQuotaState respects slotPrefs, clearRestriction awaits unrest + legacy reset_circuit, syncConfigNow refreshes Rust, and direct-client unwraps upstream detail + external_scheduler_ssot_v1', async () => {
@@ -5744,6 +5805,18 @@ test('updateCachedEnvironments and listEnvironments keep unavailable Google cred
     { ...makeEnv('gem-auth-disabled'), auth_state: 'disabled' },
     { ...makeEnv('gem-stopped'), status: 'stopped' },
     { ...makeEnv('gem-reauth'), account: { state: 'reauth_required' } },
+    {
+      ...makeEnv('gem-client-mismatch'),
+      account: { state: 'error', error_code: 'gemini_oauth_client_mismatch', http_status: 503 },
+    },
+    {
+      ...makeEnv('gem-debounced-oauth'),
+      account: { state: 'error', error_code: 'gemini_oauth_required', http_status: 401 },
+    },
+    {
+      ...makeEnv('gem-transient-error'),
+      account: { state: 'error', error_code: 'gemini_proxy_error', http_status: 502 },
+    },
     { ...makeEnv('gem-verify'), account: { state: 'ok', eligibility: 'verification_required' } },
     { ...makeEnv('gem-ineligible'), account: { state: 'ok', eligibility: 'ineligible' } },
   ]
@@ -5783,6 +5856,11 @@ test('updateCachedEnvironments and listEnvironments keep unavailable Google cred
   assert.equal(listed.get('gem-auth-disabled').schedulable, false)
   assert.equal(listed.get('gem-stopped').schedulable, false)
   assert.equal(listed.get('gem-reauth').schedulable, false)
+  assert.equal(listed.get('gem-client-mismatch').schedulable, false)
+  assert.equal(listed.get('gem-client-mismatch').unschedulable_reason, 'oauth_client_mismatch')
+  assert.equal(listed.get('gem-debounced-oauth').schedulable, false)
+  assert.equal(listed.get('gem-debounced-oauth').unschedulable_reason, 'reauth_required')
+  assert.equal(listed.get('gem-transient-error').schedulable, true)
   assert.equal(listed.get('gem-verify').schedulable, false)
   assert.equal(listed.get('gem-ineligible').schedulable, false)
 

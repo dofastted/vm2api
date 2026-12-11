@@ -95,6 +95,7 @@ import { callGeminiHost, callGeminiHostStream } from './routes.mjs'
 import { DEFAULT_GEMINI_ROUTING, normalizeGeminiRouting, resolveMaterializeRemoteImages } from './routing-config.mjs'
 import {
   DEFAULT_GEMINI_WEIGHT,
+  geminiAccountBlockingErrorReason,
   isTransientUnschedulableReason,
   normalizeGoogleUpstreamReason,
   safeGoogleAppealUrl,
@@ -3870,13 +3871,14 @@ export function createGeminiScheduler({
     const account = environment?.account
     if (!account || typeof account !== 'object') return null
     if (account.state === 'reauth_required') return 'reauth_required'
+    const blockingErr = geminiAccountBlockingErrorReason(account)
     const eligibility = typeof account.eligibility === 'string' ? account.eligibility.trim().toLowerCase() : ''
     const isBlockingEligibility =
       eligibility === 'verification_required' ||
       eligibility === 'ineligible' ||
       eligibility === 'location_unsupported' ||
       account.ineligible === true
-    if (!isBlockingEligibility) return null
+    if (!blockingErr && !isBlockingEligibility) return null
     const lastInf = environment?.last_inference
     if (lastInf?.state === 'completed' && lastInf.finished_at && account.checked_at) {
       const checkedMs = Date.parse(account.checked_at)
@@ -3885,6 +3887,7 @@ export function createGeminiScheduler({
         return null
       }
     }
+    if (blockingErr) return blockingErr
     if (eligibility === 'verification_required') return 'verification_required'
     if (eligibility === 'location_unsupported') return 'location_unsupported'
     return 'account_ineligible'
@@ -4807,8 +4810,9 @@ export function createGeminiScheduler({
       const idx = lastEnvironments.findIndex((env) => env?.id === envId)
       const pref = slotPrefs?.resolved?.(envId) ?? null
       const prefBlocks = Boolean(pref && (pref.schedulable === false || pref.unschedulable != null))
+      const blockingErr = geminiAccountBlockingErrorReason(account)
       const blockingAccountFault =
-        account.state === 'reauth_required' ||
+        Boolean(blockingErr) ||
         account.eligibility === 'verification_required' ||
         account.eligibility === 'ineligible' ||
         account.eligibility === 'location_unsupported' ||
@@ -4818,15 +4822,14 @@ export function createGeminiScheduler({
       const envHealthy = cachedEnv ? cachedEnv.healthy !== false && cachedEnv.enabled !== false : true
       const effectiveSchedulable = Boolean(healthy && envHealthy && !prefBlocks)
       const blockingReason =
-        account.state === 'reauth_required'
-          ? 'reauth_required'
-          : account.eligibility === 'verification_required'
-            ? 'verification_required'
-            : account.eligibility === 'location_unsupported'
-              ? 'location_unsupported'
-              : account.eligibility === 'ineligible' || account.ineligible === true
-                ? 'account_ineligible'
-                : String(account.eligibility || account.state || 'reauth_required')
+        blockingErr ||
+        (account.eligibility === 'verification_required'
+          ? 'verification_required'
+          : account.eligibility === 'location_unsupported'
+            ? 'location_unsupported'
+            : account.eligibility === 'ineligible' || account.ineligible === true
+              ? 'account_ineligible'
+              : String(account.eligibility || account.state || 'reauth_required'))
       const effectiveReason = !healthy
         ? blockingReason
         : pref?.unschedulable_reason ||
