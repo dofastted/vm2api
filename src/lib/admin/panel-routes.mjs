@@ -286,7 +286,7 @@ import { parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { parseVmQuotaOverride } from '../pool/vm-quota-override.mjs'
 import { validateOpenAIQuotaPatch, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { validateQuotaRoutingPatch } from '../pool/pool-scheduler.mjs'
-import { validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
+import { codexUserAgentOverride, validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
 import { validateRedactionPatch } from '../redaction/policy.mjs'
 import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
@@ -899,6 +899,7 @@ async function commitImportedCodexVm({
       rotate: true,
       catalogClientVersion,
       codexKernelOps,
+      userAgent: codexUserAgentOverride(routingConfig) || undefined,
     })
   } catch {
     catalog = null
@@ -9943,6 +9944,7 @@ export function createPanelHandler(ctx) {
               const tok = await refreshCodexAccessToken({
                 refreshToken: account.refresh_token,
                 proxyUrl: slotProxy.proxyUrl,
+                userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
               })
               if (!tok.ok) {
                 return json(res, 502, {
@@ -10209,6 +10211,7 @@ export function createPanelHandler(ctx) {
               vm: existing,
               proxyPool,
               vmId: id,
+              userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
             })
             const committed = await commitImportedCodexVm({
               cfg,
@@ -10560,6 +10563,7 @@ export function createPanelHandler(ctx) {
               const result = await refreshCodexAccessToken({
                 refreshToken: liveRefreshToken,
                 proxyUrl: hostProxyUrlForVm(vm),
+                userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
               })
               if (!result?.ok) return result
               const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
@@ -11036,6 +11040,7 @@ export function createPanelHandler(ctx) {
             body?.catalogClientVersion ||
             ctx.routingConfig.codex?.catalog_client_version ||
             'auto',
+          userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
         })
         if (!result.ok) {
           const status =

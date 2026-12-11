@@ -151,7 +151,7 @@ import {
   TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
   normalizeToolResultPruneCacheMib,
 } from '../protocol/tool-result-prune-cache.mjs'
-import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
+import { codexUserAgentOverride, normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
@@ -1485,6 +1485,7 @@ export async function buildOpenaiQuotaRefresh({ cfg, id, rotate = true, routingC
     vmId: id,
     rotate,
     policy: normalizeCodexRouting(routingConfig.codex).quota,
+    userAgent: codexUserAgentOverride(routingConfig) || '',
   })
   if (!result.ok) return gptQuotaFail(result)
   return ok({
@@ -1500,6 +1501,7 @@ export async function buildOpenaiQuotaReset({ cfg, id, rotate = true, routingCon
     vmId: id,
     rotate,
     policy: normalizeCodexRouting(routingConfig.codex).quota,
+    userAgent: codexUserAgentOverride(routingConfig) || '',
   })
   if (!result.ok) return gptQuotaFail(result)
   return ok({
@@ -1709,6 +1711,7 @@ export async function buildProbeOne({
       vmId: id,
       rotate: true,
       policy: normalizeCodexRouting(routingConfig.codex).quota,
+      userAgent: codexUserAgentOverride(routingConfig) || '',
       slotRegistry,
       lifecycleTracker,
     })
