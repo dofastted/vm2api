@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import ssh2 from 'ssh2'
 import { ClusterManager, HEALTH_STALE_MS } from '../../src/lib/cluster/cluster-manager.mjs'
+import { resetHandoverForTests, setHandoverRole } from '../../src/lib/core/handover.mjs'
 import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
 import {
   acquireBridgeSlot,
@@ -402,6 +403,50 @@ test('alive() is false when the file at the path is a different socket that reus
   assert.equal(relay._isOurs(reused), false, 'same inode number, different file')
 })
 
+test('restart() on a relay that lost leadership refuses before touching its own socket', async (t) => {
+  const dir = tmpSocketDir(t)
+  let leader = true
+  const relay = new SocketRelay({
+    socketPath: path.join(dir, 'k.sock'),
+    remotePath: '/x',
+    getClient: () => null,
+    canBind: () => leader,
+  })
+  await relay.start()
+  t.after(() => relay.stop())
+  leader = false
+  await assert.rejects(() => relay.restart(), { code: 'relay_not_leader' })
+  assert.equal(relay.alive(), true, 'a denied restart must not have stopped the relay first')
+  assert.equal(await canConnect(relay.socketPath), true)
+})
+
+test('stop() leaves a path whose file only reuses our inode number', async (t) => {
+  const dir = tmpSocketDir(t)
+  const relay = new SocketRelay({ socketPath: path.join(dir, 'k.sock'), remotePath: '/x', getClient: () => null })
+  await relay.start()
+  const real = fs.lstatSync
+  // Same inode number and device, newer ctime: what a peer that unlinked our file and bound its own looks like.
+  t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+    const st = real.call(fs, target, ...rest)
+    if (target !== relay.socketPath) return st
+    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ctimeMs: st.ctimeMs + 1000 })
+  })
+  await relay.stop()
+  assert.equal(fs.existsSync(relay.socketPath), true, 'the file at the path was not ours to remove')
+})
+
+test("a ClusterManager's default canBind follows the blue/green role", (t) => {
+  t.after(() => resetHandoverForTests())
+  const manager = new ClusterManager({ repo: {}, dataDir: tmpSocketDir(t) })
+  assert.equal(manager._mayBind(), true)
+  setHandoverRole('draining')
+  assert.equal(manager._mayBind(), false)
+  setHandoverRole('standby')
+  assert.equal(manager._mayBind(), false)
+  setHandoverRole('leader')
+  assert.equal(manager._mayBind(), true)
+})
+
 test('dropSlotRelays on a draining controller leaves the slot socket directory to the leader', async (t) => {
   const dir = tmpSocketDir(t)
   const manager = Object.create(ClusterManager.prototype)
@@ -471,12 +516,44 @@ test('a draining controller reports a broken bridge but does not rebind it', asy
   await bridge.start()
   t.after(() => bridge.stop({ unlink: false }))
   bridge.canBind = () => manager._mayBind()
+  let restarts = 0
+  bridge.restart = async () => {
+    restarts += 1
+  }
   await orphanBridgePath(bridge.socketPath)
   await manager._checkHealth('n1')
   const docker = manager.health.get('n1').docker
   assert.equal(docker.ok, false)
   assert.equal(docker.stage, 'relay')
+  assert.equal(restarts, 0, 'the health check itself must not try to rebind when it is not the leader')
   assert.equal(fs.existsSync(bridge.socketPath), false, 'the path is left for the leader')
+})
+
+test('a draining controller still reports a lost relay as broken while the session pool is saturated', async (t) => {
+  const { client } = await loopback(t, { http: true })
+  const manager = managerFor(client)
+  manager.socketDir = tmpSocketDir(t)
+  manager.canBind = () => false
+  const bridge = new SocketRelay({
+    socketPath: manager.bridgeSocketPath('n1'),
+    remotePath: DOCKER,
+    docker: true,
+    getClient: () => client,
+  })
+  manager.bridges.set('n1', bridge)
+  await bridge.start()
+  t.after(() => bridge.stop({ unlink: false }))
+  bridge.canBind = () => manager._mayBind()
+  await orphanBridgePath(bridge.socketPath)
+  const held = []
+  for (let i = 0; i < MAX_LONG_BRIDGE_SESSIONS; i += 1) held.push(await acquireBridgeSlot(client, { long: true }))
+  t.after(() => {
+    for (const release of held) release()
+  })
+  await manager._checkHealth('n1')
+  const docker = manager.health.get('n1').docker
+  assert.equal(docker.ok, false, 'busy only excuses a relay that still holds its path')
+  assert.equal(docker.relay?.busy, undefined)
 })
 
 test('stop() after a start denied to a non-leader leaves the leader socket in place', async (t) => {
