@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.181 — 2026-12-12 · 固定官方模式下，第三方 Claude Code 的 hook 上下文与语言设置不再被整块丢掉（#3996）、蓝绿切换读库失败时不再带空状态晋升（#3980）、agy 1.5.28 补丁特征与授权指纹补全（#3995，接管 #3919）、AFO 创建测试恢复（#3975，只改测试）
+
+本版按用户 12-12 要求尽快发出 #3996，并带上之后合入 `dev` 的 #3975、#3980、#3995。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置；Gemini 宿主刷新维护 bundle（`prepare-gemini`）后才会用上 #3995 的 `gemini-host.py` 与补丁工具改动。
+
+- **固定官方模式下，经网关转发的 Claude Code 只去掉 `# Environment`，hook 上下文、语言、日期等其余 system 内容改为移进 user 轮**（#3996，dofastted）：
+  - 改前：固定官方模式（`official` / `official_full`）下，非官方流量的 role=system 文本块只要命中 Claude Code 的环境指纹，就整块丢弃。Claude Code 2.1.337 把 SessionStart / UserPromptSubmit hook 的 additionalContext、`# Language`、日期、`# Advisor Tool` 和 `# Environment` 放在同一个 text block 里，所以 hook 注入的上下文和语言设置都到不了上游。
+  - 改后：新增 `thirdPartyRelocatableText`，只切掉官方 `# Environment` 节和紧随的 `You are powered by the model named …` 行，并逐节去掉官方样板；其余内容照旧以 `<system-reminder>` 移进前一个 user 轮。一个块里只有环境节和样板时，仍然整块丢弃。`partitionSystem`、`extractThirdPartySystemMessages`、`dedupAndRelocateSystemForFixedOfficial` 三处共用这一个函数。官方流量（`officialTraffic=true`）、onlyForeign、persona 模板和 cli-hop 的行为不变。
+  - 验证：`third-party-system` 26/26；`api-backend` 50/50，其中新增的 `official_full` 端到端用例在纯 dev 源码上失败（hook 内容没到 user 轮），在本版通过；`npm run test:ci` 通过。66 个关联文件里有 13 个带失败，在 dev 源码上用同样条件对照，失败的文件和 79 个失败用例逐条相同。手破 8 处，全部拦下。另读了 crag-standalone 6.0.20 的源码，确认 CRAG 不会再删掉移进 user 轮的这些内容。**未验证**：没有在 `ph24` 上用真实的 Claude Code 2.1.337 经网关跑一轮，看上游实际收到的请求体。
+- **蓝绿切换时，standby 读调度库失败就不晋升，不再带着空状态接管流量**（#3980，DNAlec）：
+  - 改前：standby 收到 SIGUSR2 后要从 PG 读 5 张调度表（粘性绑定、节点惩罚、重置水位、VM 每日会话创建数、凭据健康）。读失败会被 `.unwrap_or_default()` 吞成空集，standby 照样晋升为 Leader。
+  - 改后：`hydrate_scheduler_state_from_store` 改为返回 `Result`，5 张表全部读完才改引擎，任一张失败就带表名告警并返回错误。SIGUSR2 路径最多尝试 3 次（间隔 50ms、150ms），仍失败就释放 data_dir flock、保持 Standby、不通知 Node；之后由 `bg-deploy.sh` 原有的“40 秒内没有 `standby-activated` 就重启旧实例”分支接手。缺表仍按空集处理，正常升级不会被误中止。启动时的读库仍是尽力而为，只多一条错误告警。
+  - 验证：`cargo +1.86.0 fmt --check`、`clippy -p gateway-bin --all-targets -- -D warnings` 通过；`cargo +1.86.0 test -p gateway-bin` 全过，含新增的中止用例。手破 7 处拦下 4 处，**存活 3 处**：去掉重试；只吞粘性绑定表的错误；只吞凭据健康表的错误。新用例用的是关闭的端口，5 张表同时失败，所以分不出有没有重试，也分不出单表错误有没有各自传出。**未验证**：没有跑真实的 `bg-deploy.sh`；没有测数据库挂住（不是拒绝连接）时，3 次尝试加连接池超时会不会超过 40 秒窗口，超过时会走上面的重启旧实例分支。告警里的表名少了 `scheduler_` 前缀，只影响日志文字。
+- **agy 1.5.28 的补丁特征；载荷文件原地替换后，授权状态缓存立即失效**（#3995，接管 #3919，dofastted）：
+  - 改前：官方 agy 1.5.28 改了 `handleAuthResult` → `IneligibilityFromResult` 调用点的尾部布局，补丁工具在它上面报 `no matching gate signature`。`gemini-host.py` 的授权状态指纹不含 `craggemini`、`craggemini.payload.enc`、`crag-license-public.pem`，这三个文件被原地替换后，缓存的授权状态最多 30 秒不失效。
+  - 改后：`scripts/gemini_agy_patch.py` 加上 1.5.28 的 x64 / arm64 特征；指纹加上这三个文件的 stat。1.5.28 **不进**钉选表，安装和重装仍只用 1.5.27 / 1.5.20，闭源内核也不认 1.5.28 的摘要。
+  - 验证：`test:ci` 303/303；37 个关联 Node 文件里 4 个带失败，与 dev 基线逐项相同；21 个 Python 脚本退出码与基线相同。用真实官方二进制验证了三件事：1.5.27 / 1.5.20 的归档 SHA-512 与钉选表一致；dev 和本版各跑一次钉选安装，补丁后的 SHA-256 都等于钉选表；1.5.28 的 x64 / arm64 在 dev 上补丁失败，在本版上补丁成功、重复补丁结果不变、`restore` 后与原文件逐字节一致。手破 7 处：补丁特征 4 处被拦下；指纹 3 处首轮全部存活，补了 1 个用例后都被拦下。**未验证**：没有在真实 Gemini 宿主上部署，也没有测量缓存实际失效需要多久。
+- **只改测试：AFO 入口创建 crag-debian13 不会落到免费内核，这条守卫恢复有效**（#3975，dofastted）：
+  - 改前：`afo-runway.test.mjs` 在 dev 上 9 例只过 2 例（`ProxyPool` 找不到已打开的 PG18 单例），AFO 入口这一侧长期没有有效守卫。
+  - 改后：夹具给 `ProxyPool` 传一个桩库，并新增 2 个用例固定以下行为：CRAG 准入拒绝时仍落在 `crag` 数据面，返回 200，槽位 `stopped` 并带 `start_error`；没有 KVM 时可以回退到 docker，但内核和数据面仍是 CRAG；显式指定 `runtime_type=kvm` 而 KVM 不可用时返回 409 `kvm_unavailable`。不改运行时代码。
+  - 验证：11/11 通过（dev 上 2/9）；对 `panel-routes.mjs` 的创建路径手破 9 处，全部拦下。另外，读代码发现 `POST /vms/package` 整包导入的 CRAG 槽不会自动绑订阅，会停在 `license_required`。本版没有改它，等用户决定。
+
 ## 2.0.180 — 2026-12-12 · 修 v2.0.179 的 VM 详情接口崩溃（#3979）、Gemini agy 固定为 1.5.27 并逐项校验摘要（#3992，接管 #3988）、宿主无 bwrap 时维护线程不再崩溃（#3987）
 
 本版把用户 12-12 点名的 #3987、#3988 一起发出，并带上 #3979：它修的是 v2.0.179 里 #3964 引入的真实崩溃，不想让这个崩溃再多留一版。**升级后需要做的事**：新增 PG 迁移 `035_credential_lifecycle_last_health.sql`（两列可空 TEXT，启动时自动应用）；Gemini 宿主要刷新维护 bundle（`prepare-gemini`）才会用上新的 agy 固定逻辑与维护诊断。
