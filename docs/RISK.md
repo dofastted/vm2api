@@ -31,6 +31,7 @@
 - 默认第 1 次封设备 10 分钟，第 2 次封 10 分钟，第 3 次永久（`[10, 10, 0]`）。违规会话从首次命中起持续封锁，直到管理员解除。拦下重试不增加违规次数。定时封禁到期后保留次数；历史永久封禁不自动解封。
 - 「前置 → 拒答与封禁」可选择常用时长和工具，必要时自定义。阶梯时长非递减（允许相等），最终为永久；同一策略可添加多个精确工具名。高级短语只补充明确拒答，不将 `API Error`、`400 错误`、`session` 等通用词直接当成违规证据。
 - **封禁会话返回文案与商用 400 警告（默认关闭）**：上游明确返回 Flag Session（`upstream:flagged_session`）、API Error Refusal（`upstream:api_error_refusal`）、Unable to Respond（`upstream:unable_to_respond`）以及 Gemini 上游不支持导致的 10 分钟会话封锁（`gemini_upstream_unsupported`，覆盖真实上游 `400/404/413/422` 与内置工具拒绝，当次触发与后续前置拦截文案保持一致）后，均按触发原因返回对应的温和提示文案；可在独立页面「风险审计 → 封禁文案」（`/risk?view=copy`）开启「启用商用 400 警告文案」（`risk_audit.commercial_400_notice_enabled`，默认 `false`）并从 5 组预设文案（`commercial_warn` / `gentle` / `concise` / `support` / `bilingual`）中选择风格与实时预览。
+- Unable to Respond 与 API Error Refusal 文案只描述本次实际记录的处置：记录了会话封锁写「已封锁当前会话」，记录了设备封禁写「已封禁当前设备」，两者都有写「已封禁当前会话和设备」；什么都没记录时（例如关闭了违规会话封锁）写「本次请求已拒绝」，不再声称会话已被封锁。状态码与 `details` 不变；面板预览按「已封锁当前会话」展示。
 
 ## 放行与指标
 

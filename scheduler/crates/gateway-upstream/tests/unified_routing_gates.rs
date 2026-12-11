@@ -1110,7 +1110,7 @@ mod pre_first_frame_failure_exits {
                 let runner = make_runner(Arc::clone(&engine), fleet);
                 let body = Bytes::from(
                     serde_json::to_vec(&json!({
-                        "model": "claude-sonnet-4-6",
+                        "model": "anti-claude-sonnet-4-6",
                         "max_tokens": 32,
                         "stream": stream,
                         "messages": [{ "role": "user", "content": "hi" }]

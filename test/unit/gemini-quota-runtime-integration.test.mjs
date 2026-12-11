@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { closeDatabase, createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { buildApiKeyScope, createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
@@ -126,7 +126,7 @@ test('real scheduler projection supplies only quota/catalog metadata and M3 obse
   assert.equal(projected.email, undefined)
   assert.deepEqual(projected.model_catalog, env.account.model_catalog)
   await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'gemini_quota_exhausted' })
-  const claude = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+  const claude = await runtime.acquireNode(params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true }))
   await runtime.releaseLease(claude.lease_id, 'ok')
   env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
   await refresh()
@@ -205,7 +205,7 @@ for (const operation of ['acquire', 'switch', 'stream']) {
     if (operation === 'stream') assert.equal(result.error.attemptCount, 0)
     // No node-wide cooldown or leaked capacity: a different bucket can acquire immediately.
     const available = await runtime.acquireNode(
-      params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
+      params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
     )
     await runtime.releaseLease(available.lease_id, 'ok')
     if (operation !== 'stream') {
@@ -302,7 +302,7 @@ for (const status of [502, 409]) {
       },
     )
     assert.equal(calls(), 1)
-    const other = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+    const other = await runtime.acquireNode(params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true }))
     await runtime.releaseLease(other.lease_id, 'ok')
     env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
     await refresh()
@@ -405,7 +405,7 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     })
     await rejectQuota({ apiKeyScope: supplied })
     assert.deepEqual(supplied.allowed_node_keys, ['gemini_env:empty'])
-    await expectNode({ model: 'ag-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
+    await expectNode({ model: 'anti-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
     // Telemetry updates propagate without rebuilding config: both regular and prebuilt scopes see new quota.
     envs = envs.map((env) => ({ ...env, account: { quota_groups: [{ windows: [bucket()] }] } }))
     await runtime.pushTelemetryNow()
@@ -555,13 +555,13 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   assert.ok(restA.modelCooldowns.some((m) => m.model_scope === 'group:gemini'))
   assert.equal(restA.liveNode?.node_key, 'gemini_env:env-a')
 
-  // 2. Sibling 3P model (`ag-claude-sonnet-4-6-high`, group:3p) on env-a MUST remain immediately schedulable!
+  // 2. Sibling 3P model (`anti-claude-sonnet-4-6-high`, group:3p) on env-a MUST remain immediately schedulable!
   const claudeOnA = await runtime.acquireNode({
     originPoolId: '__virtual_gemini__',
     apiKeyKind: 'master',
     nodeTypes: ['gemini_env'],
     allowedNodeKeys: ['gemini_env:env-a'],
-    model: 'ag-claude-sonnet-4-6-high',
+    model: 'anti-claude-sonnet-4-6-high',
     sessionId: crypto.randomUUID(),
     noQueue: true,
   })
@@ -643,7 +643,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   )
 
   // Direct Rust acquire on `gemini-4-hydrogen-high` against cooled env-b MUST fail with gemini_quota_exhausted
-  // (strict_no_probe blocks half-open probeOne on hard quota_exhausted), while `ag-claude-sonnet-4-6-high` succeeds!
+  // (strict_no_probe blocks half-open probeOne on hard quota_exhausted), while `anti-claude-sonnet-4-6-high` succeeds!
   await assert.rejects(
     runtime.acquireNode({
       originPoolId: '__virtual_gemini__',
@@ -661,7 +661,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
     apiKeyKind: 'master',
     nodeTypes: ['gemini_env'],
     allowedNodeKeys: ['gemini_env:env-b'],
-    model: 'ag-claude-sonnet-4-6-high',
+    model: 'anti-claude-sonnet-4-6-high',
     sessionId: crypto.randomUUID(),
     noQueue: true,
   })
@@ -732,7 +732,8 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
 
 test('real M3 scopes 429 clearSessionStickiness to the failing pool without clearing identical session IDs in another pool', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-429-pool-sticky-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
+  const testDb = await openTestDatabase({ prefix: 'gemini_429_pool_sticky' })
+  const db = testDb.db
   const repo = new SchedulerPoolsRepo(db)
 
   const makeEnv = (id) => ({
@@ -828,7 +829,7 @@ test('real M3 scopes 429 clearSessionStickiness to the failing pool without clea
   scheduler.setSchedulerRuntime(runtime)
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    closeDatabase(db)
+    await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   await runtime.start({ waitMs: 5000, startLoops: false })

@@ -6156,8 +6156,10 @@ export function isGeminiCompactModel(model) {
   const slashIdx = trimmed.lastIndexOf('/')
   let bare = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase()
   if (bare.endsWith('[1m]')) bare = bare.slice(0, -4)
+  if (bare.startsWith('ag-claude-') || bare.startsWith('antigravity-claude-')) return false
   return (
     bare.startsWith('gemini-') ||
+    bare.startsWith('anti-claude-') ||
     bare.startsWith('ag-') ||
     bare.startsWith('antigravity-') ||
     bare === 'nano-banana-2' ||

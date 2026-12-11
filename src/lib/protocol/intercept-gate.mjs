@@ -757,7 +757,10 @@ export function recordUpstream400SessionBlock({
     })
     return null
   }
-  if (policy?.session_block_enabled === false) {
+  if (
+    policy?.session_block_enabled === false ||
+    (verdict.category !== 'policy_refusal' && policy?.upstream_400_block_enabled === false)
+  ) {
     mergeLogErrorDetails(logBag, {
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
@@ -846,7 +849,10 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
     }
   }
   let ban = null
-  if (policy?.session_block_enabled === false) {
+  if (
+    policy?.session_block_enabled === false ||
+    (verdict.category !== 'policy_refusal' && policy?.upstream_400_block_enabled === false)
+  ) {
     mergeLogErrorDetails(logBag, {
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
@@ -1141,6 +1147,8 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
   if (
     policy?.risk_audit?.commercial_400_notice_enabled === true ||
     reason === 'upstream:api_error_refusal' ||
+    // Copy depends on what was actually recorded: with session blocking off, nothing is blocked.
+    reason === 'upstream:unable_to_respond' ||
     isGemini429Reason(reason)
   ) {
     const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
@@ -1157,11 +1165,9 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
   const message =
     reason === 'upstream:flagged_session'
       ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
-      : reason === 'upstream:unable_to_respond'
-        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
-        : reason === 'upstream:configured_policy'
-          ? '上游因内容策略拒绝了此请求，请勿重试。'
-          : '上游因使用政策拒绝了此请求，请勿重试。'
+      : reason === 'upstream:configured_policy'
+        ? '上游因内容策略拒绝了此请求，请勿重试。'
+        : '上游因使用政策拒绝了此请求，请勿重试。'
   return makeRefusalGuardError({
     requestId,
     message,

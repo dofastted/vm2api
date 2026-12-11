@@ -805,6 +805,7 @@ function buildEnrichedMember(
   if (member.node_type === 'claude_vm' || member.node_type === 'codex_vm') {
     const vm = vmById.get(member.node_id) || null
     const acct = vm && accountQuota && accountSnap ? panel.findAccount(accountQuota, vm, accountSnap) : null
+    const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
     const nowMs = Date.now()
     const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
     const liveReset7dMs = liveNode?.quota_reset_7d_at_ms ?? null
@@ -816,7 +817,7 @@ function buildEnrichedMember(
             ...(manualLevel !== undefined ? { manualLevel } : {}),
             resetAt: resolveVmWeeklyResetAt({
               vm,
-              unified: acct?.unified || vm?.unified || {},
+              unified,
               liveReset7dMs,
               now: nowMs,
             }),

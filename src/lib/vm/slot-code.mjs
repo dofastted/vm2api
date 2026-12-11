@@ -237,9 +237,31 @@ export function createSlotIdentityRegistry({
   const bySlotId = new Map()
   /** @type {Map<string, object>} */
   const byRawId = new Map()
+  // Ids the table did not have, remembered briefly: Gemini lookups try several spellings of an id and
+  // the first usually misses, and every miss was a blocking database round trip on the main thread.
+  // A row written here clears its ids at once; one written by another controller shows within the TTL.
+  /** @type {Map<string, number>} */
+  const missedUntil = new Map()
+  const MISS_TTL_MS = 30_000
+  const MISS_MAX = 20_000
+
+  function recentlyMissed(kind, key) {
+    const until = missedUntil.get(`${kind}:${key}`)
+    if (until === undefined) return false
+    if (until > Date.now()) return true
+    missedUntil.delete(`${kind}:${key}`)
+    return false
+  }
+
+  function rememberMiss(kind, key) {
+    if (missedUntil.size >= MISS_MAX) missedUntil.clear()
+    missedUntil.set(`${kind}:${key}`, Date.now() + MISS_TTL_MS)
+  }
 
   function cacheRow(row) {
     if (!row) return null
+    missedUntil.delete(`s:${row.slot_id}`)
+    missedUntil.delete(`r:${row.raw_id}`)
     bySlotId.set(row.slot_id, row)
     const prevRaw = byRawId.get(row.raw_id)
     if (!prevRaw || row.active || !prevRaw.active || row.updated_at >= prevRaw.updated_at) {
@@ -251,6 +273,7 @@ export function createSlotIdentityRegistry({
   function reload() {
     bySlotId.clear()
     byRawId.clear()
+    missedUntil.clear()
     for (const row of repo.list()) {
       cacheRow(row)
     }
@@ -281,7 +304,9 @@ export function createSlotIdentityRegistry({
     if (!key) return null
     const cached = bySlotId.get(key)
     if (cached) return cached
+    if (recentlyMissed('s', key)) return null
     const row = repo.get(key)
+    if (!row) rememberMiss('s', key)
     return row ? cacheRow(row) : null
   }
 
@@ -290,7 +315,9 @@ export function createSlotIdentityRegistry({
     if (!key) return null
     const cached = byRawId.get(key)
     if (cached) return cached
+    if (recentlyMissed('r', key)) return null
     const row = repo.getByRawId(key)
+    if (!row) rememberMiss('r', key)
     return row ? cacheRow(row) : null
   }
 

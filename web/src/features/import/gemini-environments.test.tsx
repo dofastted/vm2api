@@ -1184,8 +1184,8 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   expect(html).toContain('gemini-4-neon、gemini-3-flash')
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
-  expect(html).toContain('ag-claude-sonnet-4-6')
-  expect(html).not.toContain('ag-claude-sonnet-4-6-high')
+  expect(html).toContain('anti-claude-sonnet-4-6')
+  expect(html).not.toContain('anti-claude-sonnet-4-6-high')
 
   // AntigravityUsage per-model quota view folds Google tiered models and reflects exhaustion
   client.setQueryData(['panel', 'gemini-environments'], {
