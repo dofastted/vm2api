@@ -771,7 +771,7 @@ test('SchedulerRuntime enforces quota.guard_large_cold in GATE_DRAINING and retu
   await multiRt.releaseLease(openLease.lease_id, 'ok')
 })
 
-test('SchedulerRuntime forwards pool.session_affinity_first to keep or move sticky pin on spillover commit', async (t) => {
+test('SchedulerRuntime forwards pool.session_affinity_first and keeps the home pin during a busy stand-in', async (t) => {
   const routing = { pool: { session_affinity_first: false } }
   const { rt, state } = await bootQuotaRuntime(t, {
     vms: [
@@ -825,7 +825,7 @@ test('SchedulerRuntime forwards pool.session_affinity_first to keep or move stic
   assert.equal(backHome.stood_in, false)
   await rt.releaseLease(backHome.lease_id, 'ok')
 
-  // With session_affinity_first=true (or omitted default), committing on spillover moves pin to vm-2.
+  // A transient busy spill is a temporary stand-in in both modes, so commit keeps the home pin on vm-1.
   delete state.routing.pool.session_affinity_first
   const hold2 = await rt.acquireNode({
     requestId: 'aff-hold-2',
@@ -855,7 +855,7 @@ test('SchedulerRuntime forwards pool.session_affinity_first to keep or move stic
     model: 'claude-opus-4-6',
     sessionId: sid,
   })
-  assert.equal(followedHome.selected_node.node_id, 'vm-2')
+  assert.equal(followedHome.selected_node.node_id, 'vm-1')
   assert.equal(followedHome.explain?.affinity?.why, 'session_hit')
   await rt.releaseLease(followedHome.lease_id, 'ok')
 })
