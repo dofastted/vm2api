@@ -1729,7 +1729,10 @@ function geminiModelFamilyKey(model) {
     .toLowerCase()
     .replace(/^models\//, '')
   if (!raw) return 'gemini'
-  if (raw.startsWith('gemini') || raw.startsWith('ag-') || raw.includes('gemini')) return 'gemini'
+  if (raw.startsWith('ag-claude-') || raw.startsWith('antigravity-claude-')) return raw
+  if (raw.startsWith('gemini') || raw.startsWith('anti-claude-') || raw.startsWith('ag-') || raw.includes('gemini')) {
+    return 'gemini'
+  }
   return raw.replace(/-(?:minimal|low|medium|high|max|thinking|preview|latest)$/i, '') || 'gemini'
 }
 

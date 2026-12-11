@@ -515,7 +515,7 @@ describe('Gemini account presentation', () => {
     ).not.toBeNull()
   })
 
-  it('groups Antigravity models into Google Gemini vs ag- prefixed folded Anthropic and OpenAI', () => {
+  it('groups Antigravity models into Google Gemini vs anti- prefixed folded Anthropic and ag- prefixed OpenAI', () => {
     const groups = groupGeminiModels(
       [
         'claude-sonnet-4-6-high',
@@ -557,14 +557,14 @@ describe('Gemini account presentation', () => {
     expect(groups[1].models).toEqual([
       {
         rawId: 'claude-sonnet-4-6',
-        publicId: 'ag-claude-sonnet-4-6',
+        publicId: 'anti-claude-sonnet-4-6',
         provider: 'anthropic',
         quotaGroup: '3p',
         efforts: ['low', 'high'],
       },
       {
         rawId: 'claude-opus-4-6',
-        publicId: 'ag-claude-opus-4-6',
+        publicId: 'anti-claude-opus-4-6',
         provider: 'anthropic',
         quotaGroup: '3p',
         efforts: [],
@@ -952,8 +952,8 @@ it('promotes authorized slot with fresh available/partial quota to available and
   expect(avail.models.map((m) => m.publicId)).toEqual([
     'gemini-4-neon',
     'gemini-3-flash',
-    'ag-claude-sonnet-4-6',
-    'ag-claude-opus-4-6',
+    'anti-claude-sonnet-4-6',
+    'anti-claude-opus-4-6',
   ])
   expect(avail.models[0]).toMatchObject({
     exhausted: true,

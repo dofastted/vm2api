@@ -1100,7 +1100,10 @@ pub fn is_gemini_scope_model(model: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    stripped.starts_with("gemini-") || stripped.starts_with("ag-") || stripped == "nano-banana-2"
+    stripped.starts_with("gemini-")
+        || stripped.starts_with("anti-claude-")
+        || (stripped.starts_with("ag-") && !stripped.starts_with("ag-claude-"))
+        || stripped == "nano-banana-2"
 }
 
 /// True when a Gemini upstream response is a real HTTP 429 (`isGeminiUpstream429` parity).
@@ -1330,7 +1333,8 @@ pub fn gemini_model_family_key(model: &str) -> String {
     let raw = raw.strip_prefix("models/").unwrap_or(&raw);
     if raw.is_empty()
         || raw.starts_with("gemini")
-        || raw.starts_with("ag-")
+        || raw.starts_with("anti-claude-")
+        || (raw.starts_with("ag-") && !raw.starts_with("ag-claude-"))
         || raw.contains("gemini")
     {
         return "gemini".to_owned();
@@ -2815,7 +2819,10 @@ mod tests {
             PreDispatchDecision::Allow
         ));
 
-        for gem_model in ["gemini-3-pro", "ag-claude-sonnet-4-6"] {
+        assert!(!is_gemini_scope_model("ag-claude-sonnet-4-6"));
+        assert!(is_gemini_scope_model("anti-claude-sonnet-4-6"));
+
+        for gem_model in ["gemini-3-pro", "anti-claude-sonnet-4-6"] {
             let mut gem_in = base_input(&key, "hello google");
             gem_in.model = CompactString::new(gem_model);
             gem_in

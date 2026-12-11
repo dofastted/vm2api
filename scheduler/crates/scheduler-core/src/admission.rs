@@ -350,6 +350,29 @@ fn normalize_fraction(v: f64) -> f64 {
     f.clamp(0.0, 1.0)
 }
 
+fn native_node_matches_request(
+    node: &BackendNodeConfig,
+    req: &AcquireRequest,
+) -> Result<(), String> {
+    let model = req.model.trim();
+    if model.is_empty() || model == "*" || req.model_family == ModelFamily::Other {
+        return Ok(());
+    }
+    let expected = match node.node_type {
+        NodeType::ClaudeVm => ModelFamily::Claude,
+        NodeType::CodexVm => ModelFamily::Openai,
+        NodeType::GeminiEnv => ModelFamily::Gemini,
+        NodeType::ApiEndpoint => return Ok(()),
+    };
+    if req.model_family != expected {
+        return Err(format!(
+            "native_node_family_mismatch:{:?}!={:?}",
+            node.node_type, req.model_family
+        ));
+    }
+    Ok(())
+}
+
 fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
     if lower.contains("ban_suspected") {
@@ -361,10 +384,15 @@ fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
         || lower.contains("401")
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
     {
         UnavailableReason::AuthDead
     } else if lower.contains("ban")
         || lower.contains("ineligible")
+        || lower.contains("location_unsupported")
+        || lower.contains("client_unsupported")
         || lower.contains("organization_disabled")
         || lower.contains("account_disabled")
     {
@@ -383,6 +411,12 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
     lower.contains("ban")
         || lower.contains("auth")
         || lower.contains("oauth_revoked")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
         || lower.contains("offline")
 }
 
@@ -1642,6 +1676,18 @@ pub fn filter_members_detailed<'a>(
                         "model '{}' not in pool '{}' allowed_models",
                         req.model, pool.id
                     ),
+                });
+            }
+            continue;
+        }
+
+        if let Err(detail) = native_node_matches_request(node, req) {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::CapabilityMismatch,
+                    detail,
                 });
             }
             continue;

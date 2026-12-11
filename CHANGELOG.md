@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.0.170 — 2026-12-11 · Gemini 账号级阻断（`verification_required` 等）在 Node 与 Rust 准入硬锁定、Antigravity Claude 模型前缀改为 `anti-claude-*`（旧 `ag-claude-*` 与裸 `claude-*` 不再进入 Antigravity）、调度器原生节点家族隔离；修复 v2.0.167 起池成员接口 400（#3928、#3934）
+
+- **修复 v2.0.167 起的回归：池成员接口返回 400**（#3928 顺带修复）：
+  - 改前：#3909（随 v2.0.167 发出，提交 `6ab9a5538`）改 `scheduler-pools-routes.mjs` 时误删了 `const unified` 的声明，但 `buildEnrichedMember` 后面仍引用 `unified['5h']` / `unified['7d']`，每次富化池成员都抛 `ReferenceError`，被处理函数吞成 HTTP 400。v2.0.167、v2.0.168、v2.0.169 都带着这个缺陷。我在 #3928 合入前后的 `origin/dev` 上实测：`scheduler-m1b-pools-api.test.mjs` 合入前 9/14（5 例返回 400），合入后 14/14。
+  - 改后：恢复 `const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})`。
+- **Gemini 账号级阻断硬锁定**（#3928）：
+  - 改前：需要 `verification_required` / `VALIDATION_REQUIRED` 的 Google 账号，可能被控制面遥测覆写重新变回可调度；HTTP 200 SSE 里“预提交”阶段的这类错误不会即时写入数据面锁定。
+  - 改后：Node 与 Rust 的准入 / 健康引擎，以及 HTTP 200 SSE 预提交失败路径（PR 自述 3 处，我没有逐处核对），对 `verification_required`、`verify_account`、`validation_required`、`location_unsupported`、`client_unsupported` 硬锁定，不再被控制面遥测覆写，并支持 `observe_health` 与冷启动水合时持久化恢复。作者在 PR 里对 `node_state.rs` 的匹配做了手破，对应用例 `verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites` 被拦下。
+- **Antigravity Claude 模型改名与原生节点家族隔离（破坏性，请对外沟通）**（#3928）：
+  - 对外模型名：Google / Antigravity 的 Claude 模型由 `ag-claude-*` 改为 `anti-claude-*`（例如 `anti-claude-sonnet-4-6`），`ag-gpt-*` 不变。价格解析把 `anti-claude-*` 还原成 `claude-*` 查价（有单测）。
+  - 旧名被拒绝：`ag-claude-*`、`antigravity-claude-*`，以及 gemini 作用域密钥 / Google 池里的裸 `claude-*`，不再解析到 Antigravity（`key-scope.mjs`、模型目录、`gemini/routes.mjs`、Rust 路由与准入都改成拒绝）。此前裸 `claude-*` 会路由到 `gemini_env`（Antigravity）。
+  - 迁移：`GEMINI_SEED_VERSION` 5 → 6；对种子版本小于 6 的已存模型策略，把 `ag-claude-*` 键改成 `anti-claude-*`（已存在同名新键则不覆盖），模型策略与 Web 展示同步更新；历史日志里的旧 `ag-claude-*` 仍照常显示。
+  - 调度器原生节点家族隔离：Rust 准入新增 `ClaudeVm ↔ Claude`、`CodexVm ↔ Openai`、`GeminiEnv ↔ Gemini` 的家族匹配，不匹配的节点以 `CapabilityMismatch` 排除；`ModelFamily::Other` 与 `ApiEndpoint` 不受限。`anti-claude-*`、`ag-gpt-*`、`nano-banana-2`、`gemini-*` 都归 Gemini 家族路由到 `GeminiEnv`（`gateway-upstream` 有用例）。
+  - 影响提示：升级后，仍在用 `ag-claude-*` 或在 gemini 作用域密钥上用裸 `claude-*` 去调 Antigravity Claude 的客户端会被拒绝，需要改用 `anti-claude-*`。**密钥自己保存的模型白名单**里如果有 `ag-claude-*` 条目，我没有在代码里找到对应的迁移（只迁移了模型策略），这些条目匹配不到新名字，需要管理员手动改成 `anti-claude-*`；这一点我没有在实例上实测。
+- **测试基线**（#3928、#3934）：#3928 把 3 个仍用已移除 SQLite 接口的历史测试迁到 PG18 的 `openTestDatabase`，并补齐 #3825 / #3101 的开关配置；#3934 补上 `gemini-host.test.mjs` 里 “only explicit platform SOCKS5…” 一例对 `health_mode`、`health_verdict`、`model_cooldowns` 三个新字段的期望，只改一个测试文件 3 行。
+- **验证**（合并提交 `17422c1eb`，v2.0.169 之上仅 #3928、#3934；#3928 合入时 PR 上没有独立的人工评审，下面是合并后复核）：
+  - GitHub Actions 在 #3928 合并提交 `6932aa6d4` 上：`ci`、`rust`（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked`）、`backend`、`web` 全部通过；#3934 头上 `ci`、`backend` 通过。
+  - 本地（`kin-scheduler` 用含 #3928 的树重新编译）：`npm run test:ci` 在 #3928 之后的 dev 上跑 3 次，2 次 302/302，1 次 301/302（`api-channel-routing.test.mjs` 失败 1 例，我保留失败现场不足、无法复现：同文件单跑 3 次 50/50，#3928 之前的树 `test:ci` 跑 2 次 302/302，原因未定位）；#3928 的 15 个关联测试文件与 `gemini-foundation` 61/61、`key-scope` 13/13 全绿；`gemini-host.test.mjs` 在 dev 基线 56/57，加上 #3934 后 57/57。
+  - 手破 6 项：2 项被拦下（模型策略种子迁移不执行、迁移丢行而不是改名）；3 项存活——`key-scope` 里“旧 `ag-claude-*` 白名单项不再通过”、`key-scope` 里“`ag-claude-*` 归 `unknown` 家族”、模型目录里“旧 `ag-claude-*` 不再解析”：我用 18 个关联测试文件各跑一遍仍全绿；前两项读代码判断去掉后对旧前缀输入的返回值会变，说明没有用旧前缀输入断言“被拒绝”的用例，第三项与其后的 `provider !== 'anthropic'` 过滤重叠，可能是冗余防线，我没有再区分；1 项锚点未匹配，没有计入。
+  - 已知缺口：上述“旧前缀被拒绝”恰是本版最显眼的破坏性规则，却没有用例守着；Rust 原生节点家族隔离我只读了 diff 与作者的两项手破，没有自己构造 OpenAI 家族请求走 `GeminiEnv` 的用例（`ag-gpt-*` 由上面提到的路由用例覆盖）。
+  - 未验证：真实 Antigravity / Google 流量与 `ph24`；Web 端模型展示的实际渲染（`web` 由 CI 覆盖）；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.169 — 2026-12-11 · Rust 网关 `vms/` 目录监听改为非递归、notify 注册移出请求路径（#3925），并钉选 CRAG `6.0.20` 修复压缩请求保留 `tool_reference` 的上游 400（#3930，修 #3880）
 
 - **`gateway-store` 运行时视图：`vms/` 只做非递归监听，watch 注册不再卡请求线程**（#3925）：

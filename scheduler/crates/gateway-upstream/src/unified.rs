@@ -148,8 +148,9 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptMaskMode, PromptPolicySource,
-    ProviderScope, QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
+    ModelFamily, NodeKey, NodeTelemetryUpdate, NodeType, PoolBindingMode, PoolId, PromptMaskMode,
+    PromptPolicySource, ProviderScope, QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy,
+    SystemPromptMode, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1778,7 +1779,11 @@ pub fn classify_model_family_and_virtual_pool(
         }
         return None;
     }
+    if bare.starts_with("ag-claude-") || bare.starts_with("antigravity-claude-") {
+        return None;
+    }
     if bare.starts_with("gemini-")
+        || bare.starts_with("anti-claude-")
         || bare.starts_with("ag-")
         || bare.starts_with("antigravity-")
         || bare == "nano-banana-2"
@@ -2257,6 +2262,34 @@ pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: 
     false
 }
 
+#[inline]
+fn strip_gemini_or_anti_prefix(s: &str) -> &str {
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    } else if let Some(rest) = s
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("ag-"))
+        .and_then(|_| s.get(3..))
+    {
+        if !rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    }
+    s
+}
+
 /// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
 /// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
 pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
@@ -2267,9 +2300,7 @@ pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
-        s = &s[3..];
-    }
+    s = strip_gemini_or_anti_prefix(s);
     let lower = s.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -2301,9 +2332,7 @@ pub(crate) fn resolve_gemini_model_group(
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
-        s = &s[3..];
-    }
+    s = strip_gemini_or_anti_prefix(s);
     let cleaned = s.trim().to_ascii_lowercase();
     if cleaned.is_empty() {
         return None;
@@ -2459,7 +2488,7 @@ pub fn classify_model_family_for_request(
     routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
     let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
-    if matches!(base.0, ModelFamily::Claude | ModelFamily::Openai)
+    if base.0 == ModelFamily::Openai
         && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
     {
         return Some((ModelFamily::Gemini, "__virtual_gemini__"));
@@ -2524,6 +2553,8 @@ struct PendingAttemptFailure {
     action_url: Option<String>,
     html_or_edge_403: bool,
     quota_exhausted_confirmed: Option<bool>,
+    auth_dead: bool,
+    auth_dead_reason: Option<CompactString>,
 }
 
 impl PendingAttemptFailure {
@@ -2579,6 +2610,27 @@ impl PendingAttemptFailure {
                 _ => ErrorClass::Server5xx,
             }
         };
+        let is_verify = crate::quota_headers::is_identity_verification_required(&combined);
+        let is_loc = combined.contains("location_unsupported")
+            || combined.contains("unsupported location")
+            || combined.contains("unsupported_region");
+        let auth_dead = is_verify
+            || is_loc
+            || (matches!(
+                error_class,
+                ErrorClass::AuthError | ErrorClass::PermanentBan
+            ) && !wording_only_ban);
+        let auth_dead_reason = if !auth_dead {
+            None
+        } else if is_verify {
+            Some(CompactString::const_new("verification_required"))
+        } else if is_loc {
+            Some(CompactString::const_new("location_unsupported"))
+        } else if error_class == ErrorClass::PermanentBan {
+            Some(CompactString::const_new("permanent_ban"))
+        } else {
+            Some(CompactString::const_new("auth_dead"))
+        };
         Self {
             canonical,
             error_class,
@@ -2591,6 +2643,8 @@ impl PendingAttemptFailure {
             action_url,
             html_or_edge_403,
             quota_exhausted_confirmed: None,
+            auth_dead,
+            auth_dead_reason,
         }
     }
 
@@ -2610,6 +2664,25 @@ impl PendingAttemptFailure {
         let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
             || is_gemini_individual_quota_text(&canonical.message))
         .then(|| CompactString::const_new("*"));
+        let msg_lower = canonical.message.to_ascii_lowercase();
+        let auth_dead_reason = if class.auth_dead {
+            if class.reason == "gemini_account_verification_required"
+                || class.upstream_reason.as_deref() == Some("VALIDATION_REQUIRED")
+                || crate::quota_headers::is_identity_verification_required(&msg_lower)
+            {
+                Some(CompactString::const_new("verification_required"))
+            } else if class.reason == "gemini_location_unsupported"
+                || class.upstream_reason.as_deref() == Some("UNSUPPORTED_REGION")
+            {
+                Some(CompactString::const_new("location_unsupported"))
+            } else if class.error_class == ErrorClass::PermanentBan {
+                Some(CompactString::const_new("permanent_ban"))
+            } else {
+                Some(CompactString::const_new("auth_dead"))
+            }
+        } else {
+            None
+        };
         Self {
             canonical,
             error_class: class.error_class,
@@ -2622,6 +2695,8 @@ impl PendingAttemptFailure {
             action_url: class.action_url,
             html_or_edge_403: class.html_or_edge_403,
             quota_exhausted_confirmed: class.quota_exhausted_confirmed,
+            auth_dead: class.auth_dead,
+            auth_dead_reason,
         }
     }
 
@@ -2642,6 +2717,32 @@ impl PendingAttemptFailure {
             quota_exhausted_confirmed: self.quota_exhausted_confirmed,
         }
     }
+}
+
+fn push_pre_commit_auth_dead_telemetry(
+    engine: &SchedulerEngine,
+    node_key: &NodeKey,
+    pending: &PendingAttemptFailure,
+) {
+    if !pending.auth_dead {
+        return;
+    }
+    let reason = pending
+        .auth_dead_reason
+        .clone()
+        .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    engine.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: node_key.clone(),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(reason)),
+                ..Default::default()
+            }],
+        },
+    );
 }
 
 fn release_active_lease_with_failure(
@@ -5543,7 +5644,12 @@ impl FailoverRunner {
         let gemini_ban_model = if model_family == ModelFamily::Gemini
             && !is_gemini_scope_model(&facts.requested_model)
         {
-            format!("ag-{}", facts.requested_model.trim())
+            let trimmed = facts.requested_model.trim();
+            if trimmed.to_ascii_lowercase().starts_with("claude-") {
+                format!("anti-{trimmed}")
+            } else {
+                format!("ag-{trimmed}")
+            }
         } else {
             facts.requested_model.clone()
         };
@@ -6445,6 +6551,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(Some(503), None, "upstream", None);
                             match resolve_unified_pre_commit_failure(
@@ -6963,6 +7071,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(None, None, "transport", None);
                             match resolve_unified_pre_commit_failure(
@@ -7446,6 +7556,8 @@ impl FailoverRunner {
                         action_url: class.action_url.clone(),
                         html_or_edge_403: class.html_or_edge_403,
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
+                        auth_dead: false,
+                        auth_dead_reason: None,
                     };
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
@@ -7949,6 +8061,11 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 );
+                                push_pre_commit_auth_dead_telemetry(
+                                    self.engine(),
+                                    &node.node_key,
+                                    &pending,
+                                );
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
@@ -8311,6 +8428,11 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                             };
+                            push_pre_commit_auth_dead_telemetry(
+                                self.engine(),
+                                &node.node_key,
+                                &pending,
+                            );
                             let attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
                                 None,
@@ -8538,6 +8660,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
@@ -9096,6 +9220,11 @@ impl FailoverRunner {
                                         true,
                                     )
                                 };
+                                push_pre_commit_auth_dead_telemetry(
+                                    self.engine(),
+                                    &node.node_key,
+                                    &pending,
+                                );
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
@@ -13673,6 +13802,8 @@ mod tests {
             action_url: None,
             html_or_edge_403: false,
             quota_exhausted_confirmed: None,
+            auth_dead: false,
+            auth_dead_reason: None,
         };
         let fail_ctx = UnifiedAttemptLogCtx {
             log_sink: &log_sink_dyn,
@@ -18430,5 +18561,92 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "Invalid signature in thinking block"
         ));
+    }
+
+    #[test]
+    fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
+        let g1 = scheduler_proto::BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g_sse"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g_sse"),
+            provider: scheduler_proto::Provider::Google,
+            protocol: Some(CompactString::const_new("google")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: scheduler_proto::NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let eng = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        eng.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-sse"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![g1],
+                pools: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+        let pending = PendingAttemptFailure::from_gemini_canonical(
+            CanonicalStreamError {
+                code: CompactString::const_new("gemini_account_verification_required"),
+                message: "The selected upstream account requires verification.".to_owned(),
+                status: 403,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            None,
+        );
+        assert!(pending.auth_dead);
+        assert_eq!(
+            pending.auth_dead_reason.as_deref(),
+            Some("verification_required")
+        );
+        assert_eq!(pending.error_class, ErrorClass::AuthError);
+
+        push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+
+        // Even if stale ControlPlane telemetry tries to re-enable, dataplane lock holds!
+        eng.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g_sse"),
+                    schedulable: Some(true),
+                    unschedulable_reason: Some(None),
+                    ..Default::default()
+                }],
+            },
+        );
+        let node = eng
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == "gemini_env:g_sse")
+            .unwrap();
+        assert!(!node.schedulable);
+        assert_eq!(
+            node.unschedulable_reason.as_deref(),
+            Some("verification_required")
+        );
     }
 }

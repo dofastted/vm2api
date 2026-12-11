@@ -201,11 +201,11 @@ describe('Google Gemini model row', () => {
     expect(imageHtml).toMatch(/disabled=""[^>]*>/)
   })
 
-  it('renders Antigravity 3P badge on ag-claude-* rows and Google 3P toggle card state', () => {
+  it('renders Antigravity 3P badge on anti-claude-* rows and Google 3P toggle card state', () => {
     const agClaudeHtml = renderToStaticMarkup(
       <ModelRow
         model={{
-          id: 'ag-claude-opus-4-6',
+          id: 'anti-claude-opus-4-6',
           display_name: 'Claude Opus 4.6',
           family: 'claude',
           enabled: true,
@@ -239,7 +239,7 @@ describe('Google Gemini model row', () => {
     expect(agClaudeHtml).toContain('Claude Opus 4.6')
     expect(agClaudeHtml).toContain('Antigravity 3P')
     expect(agClaudeHtml).toContain(
-      'Antigravity 第三方模型（ag- 前缀与原生 Claude / GPT 池隔离）'
+      'Antigravity 第三方模型（anti- 前缀与原生 Claude 池隔离）'
     )
 
     const enabledToggleHtml = renderToStaticMarkup(
@@ -248,7 +248,7 @@ describe('Google Gemini model row', () => {
     expect(enabledToggleHtml).toContain('id="gemini-allow-third-party"')
     expect(enabledToggleHtml).toContain('aria-checked="true"')
     expect(enabledToggleHtml).toContain(
-      '允许 Antigravity 第三方模型（ag-claude-* / ag-gpt-*）'
+      '允许 Antigravity 第三方模型（anti-claude-* / ag-gpt-*）'
     )
 
     const disabledToggleHtml = renderToStaticMarkup(

@@ -887,7 +887,7 @@ test('canonicalizeInboundForAntigravity converts thinking/effort, tool schemas/c
   const haikuRes = canonicalizeInboundForAntigravity(
     'anthropic',
     {
-      model: 'ag-claude-haiku-4-5',
+      model: 'anti-claude-haiku-4-5',
       max_tokens: 2048,
       thinking: { type: 'adaptive' },
       output_config: { effort: 'high' },

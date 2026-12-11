@@ -2401,6 +2401,7 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
         refusal_guard_enabled: true,
         refusal_device_block_enabled: true,
         refusal_session_block_enabled: true,
+        refusal_gemini_429_block_enabled: true,
         risk_audit_policy: {
           ban_steps: [10, 10, 0],
           blocked_tools: [],
@@ -2592,9 +2593,9 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
       assert.equal(resSameSess.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
       assert.equal(streamAttempts.length, 1, 'blocked session must not reach scheduler on Gemini model')
 
-      // (b) Same session requesting Antigravity ag-claude-* on Google channel -> ALSO blocked at pre-dispatch!
+      // (b) Same session requesting Antigravity anti-claude-* on Google channel -> ALSO blocked at pre-dispatch!
       const resSameSessAgClaude = await runUnifiedPreDispatch({
-        inbound: { model: 'ag-claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+        inbound: { model: 'anti-claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
         headers: { 'x-session-id': explicitSid },
         identity: { principal: 'key:key-gem-429', deviceId: explicitDev, sessionId: explicitSid },
         policy,

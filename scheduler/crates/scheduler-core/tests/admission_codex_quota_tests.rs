@@ -301,7 +301,7 @@ fn gemini_nodes_ignore_node_wide_quota_util_so_other_model_groups_stay_schedulab
         nodes: vec![node.clone()],
         ..Default::default()
     });
-    let req = make_req("ag-claude-sonnet-4-6-high", ModelFamily::Claude);
+    let req = make_req("anti-claude-sonnet-4-6-high", ModelFamily::Gemini);
     let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
     seed_node(
         &nodes,
@@ -1217,7 +1217,7 @@ async fn gemini_native_model_group_quotas_cooldowns_3p_bypass_and_no_probe_one()
     let r_3p = eng
         .acquire(gem_req(
             "tp1",
-            "ag-claude-sonnet-4-6",
+            "anti-claude-sonnet-4-6",
             "gemini-pro",
             true,
             vec![],
@@ -2474,4 +2474,154 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         eng.acquire(mk_req("r_stop", "s_cont", true)).await.is_err(),
         "exhaustion_guard_stop must block all requests even when block_on_5h=false"
     );
+}
+
+#[tokio::test]
+async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::*;
+
+    let g1 = BackendNodeConfig {
+        node_key: CompactString::const_new("gemini_env:g1"),
+        node_type: NodeType::GeminiEnv,
+        node_id: CompactString::const_new("g1"),
+        provider: Provider::Google,
+        protocol: Some(CompactString::const_new("google")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            max_primary_sessions: None,
+            max_subagents_per_session: None,
+            max_rpm: None,
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+    let m1 = PoolMemberConfig {
+        node_key: g1.node_key.clone(),
+        node_type: NodeType::GeminiEnv,
+        node_id: g1.node_id.clone(),
+        enabled: true,
+        member_role: MemberRole::Active,
+        weight_tier_override: None,
+        sub_weight_override: None,
+        prompt_mask_override: None,
+        member_order: 0,
+    };
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_g"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![g1],
+            ..Default::default()
+        },
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            schedulable: Some(true),
+            proxy_ready: Some(true),
+            crag_license_ok: Some(true),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let mk_req = |rid: &str, model: &str, family: ModelFamily, sid: &str| AcquireRequest {
+        request_id: CompactString::from(rid),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("ep_g"),
+        min_config_version: 1,
+        origin_pool_id: CompactString::const_new("__virtual_gemini__"),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: CompactString::const_new("k1"),
+            pool_binding_mode: PoolBindingMode::LegacyScope,
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+            ..Default::default()
+        },
+        model: CompactString::from(model),
+        model_family: family,
+        protocol: CompactString::const_new("anthropic"),
+        machine_id: None,
+        session_id: CompactString::from(sid),
+        legacy_session_id: None,
+        session_id_source: Some(CompactString::const_new("metadata")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: true,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    let bare_claude = mk_req(
+        "req_bare_claude_in_gpool",
+        "claude-sonnet-4-6",
+        ModelFamily::Claude,
+        "sess_c",
+    );
+    let err = eng
+        .acquire(bare_claude)
+        .await
+        .expect_err("ModelFamily::Claude must never admit GeminiEnv");
+    match err {
+        ScheduleError::PoolExhausted { explain, .. } => {
+            assert!(
+                explain.excluded.iter().any(|e| {
+                    e.node == "gemini_env:g1" && e.reason == ExcludeReason::CapabilityMismatch
+                }),
+                "expected CapabilityMismatch exclusion, got {:?}",
+                explain.excluded
+            );
+        }
+        other => panic!("expected PoolExhausted, got {other:?}"),
+    }
+
+    let anti_claude = mk_req(
+        "req_anti_claude_in_gpool",
+        "anti-claude-sonnet-4-6",
+        ModelFamily::Gemini,
+        "sess_a",
+    );
+    let lease = eng
+        .acquire(anti_claude)
+        .await
+        .expect("anti-claude-* with ModelFamily::Gemini must admit GeminiEnv");
+    assert_eq!(lease.selected_node.node_key, "gemini_env:g1");
 }
