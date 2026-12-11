@@ -3206,3 +3206,24 @@ test('pre-dispatch isolates stateless Gemini 429 session blocks across shared [0
     assert.equal(preB.action, 'allow', 'unrelated session B with shared system prompts must not be blocked by A')
   })
 })
+
+test('refusal_upstream_400_block_enabled off stops non-policy upstream 400 session blocks but keeps refusal blocks', () => {
+  const headers = { 'x-claude-code-session-id': SESSION }
+  const toolPair = { status: 400, body: { error: { type: 'invalid_request_error', message: 'invalid tool_use_id' } } }
+  const refusal = {
+    status: 400,
+    body: { error: { type: 'invalid_request_error', message: 'Output blocked by content filtering policy (Usage Policy)' } },
+  }
+  const run = (result, policy) => {
+    const calls = []
+    const logBag = {}
+    const devices = { blockSession: (_id, opts) => (calls.push(opts.reason), { expires_at: new Date().toISOString() }) }
+    recordUpstream400SessionBlock({ inbound: req('x'), headers, result, policy, devices, logBag })
+    return { calls, action: logBag.error_details?.upstream_400_action }
+  }
+  const defaults = { enabled: false, session_block_enabled: true }
+  assert.equal(run(toolPair, defaults).action, 'session_10m')
+  const off = { ...defaults, upstream_400_block_enabled: false }
+  assert.deepEqual(run(toolPair, off), { calls: [], action: 'skipped' })
+  assert.equal(run(refusal, off).action, 'session_10m')
+})

@@ -28,6 +28,9 @@ const REFUSAL_GUARD_MESSAGE: &str =
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
 const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
 pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = 10 * 60_000;
+/// Switch for the 10-minute session block on non-policy upstream 400s (default on), separate
+/// from `refusal_session_block_enabled` so refusal blocking can stay on while this is off.
+pub const UPSTREAM_400_BLOCK_SETTING: &str = "refusal_upstream_400_block_enabled";
 pub const UPSTREAM_400_SESSION_REASON: &str = "upstream_400";
 
 /// Classification result for an upstream HTTP 400/403/422 refusal or poisoned-session error,
@@ -874,6 +877,10 @@ impl UnifiedPreDispatchGate {
             setting_flag(&snapshot.settings, "refusal_device_block_enabled", true);
         let session_block_enabled =
             setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
+        // Non-policy upstream 400s (bad structure, unknown) say nothing about the conversation's
+        // content; operators can turn their session block off while keeping refusal blocking.
+        let upstream_400_block_enabled = session_block_enabled
+            && setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
 
         let mut recorded: Option<BanRecord> = None;
@@ -931,7 +938,7 @@ impl UnifiedPreDispatchGate {
                     }
                 }
             }
-        } else if session_block_enabled {
+        } else if upstream_400_block_enabled {
             if let Some(sid) = principal
                 .session_id
                 .as_deref()
@@ -3203,7 +3210,15 @@ mod tests {
         }
 
         let store = Arc::new(RecordingRiskStore {
-            snapshot: Arc::new(RefusalPolicySnapshot::default()),
+            snapshot: Arc::new(RefusalPolicySnapshot {
+                settings: [(
+                    UPSTREAM_400_BLOCK_SETTING.to_owned(),
+                    serde_json::Value::Bool(false),
+                )]
+                .into_iter()
+                .collect(),
+                ..RefusalPolicySnapshot::default()
+            }),
             violations: RwLock::new(Vec::new()),
             session_bans: RwLock::new(HashMap::new()),
         });
@@ -3243,6 +3258,21 @@ mod tests {
             .unwrap();
         assert!(skipped.is_none());
         assert!(store.violations.read().unwrap().is_empty());
+
+        // With the 400 switch off, a non-policy blockable 400 (broken tool pairing) blocks nothing.
+        let not_opted_in = gate
+            .record_upstream_400_refusal_or_session_ban(
+                &principal,
+                "req-tool-pair",
+                400,
+                Some("invalid_request_error"),
+                "unexpected tool_use_id found in tool_result blocks",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(not_opted_in.is_none());
+        assert!(store.session_bans.read().unwrap().is_empty());
 
         // Real policy refusal writes both violation & session ban and clears ban_cache immediately.
         let written = gate
