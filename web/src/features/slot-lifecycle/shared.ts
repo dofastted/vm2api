@@ -115,6 +115,8 @@ export type ReconcileReport = {
     autofix: Record<string, boolean>
     fixed: Record<string, number> | null
     fixes_skipped: string | null
+    rounds?: number
+    fixed_total?: Record<string, number>
   }
 }
 

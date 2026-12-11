@@ -28,7 +28,9 @@ quoted in code comments (`§2`, `§4.4`, `§10-11` …) refer to that document.
 
 Everything else is fixed in code: judge every minute, at most 10 rechecks per tick, refresh_failing
 checked at most once per slot every 6 hours; retire lease 120 s, executor every 15 s, 50 attempts;
-reconcile every 5 minutes; archive kept 180 days and at most 2 GiB.
+reconcile every 5 minutes, and again at once while a switched-on class has a confirmed backlog held back
+by its per-scan limit (A2, A2_full, C2, H1: 100 a scan, 1000 an hour; A1, B4, D1, D3: 10 a scan, 60 an
+hour; at most 30 rounds in a row); archive kept 180 days and at most 2 GiB.
 
 Turn an autofix class on only after at least 3 real cases of it were checked by hand. Keep
 `auto_retire` off until the panel's recheck / overturned counts show the judge is right.
@@ -78,7 +80,7 @@ All admin-only, under `/api/panel`:
 | POST | `/lifecycle/retire` | `{ids, dry_run}` (dry run by default) |
 | GET | `/lifecycle/archived` | archive records and usage |
 | GET | `/lifecycle/reconcile[?run=1]` | last report / start a scan |
-| POST | `/lifecycle/reconcile/fix` | `{classes, dry_run}` (dry run by default; confirmed items only) |
+| POST | `/lifecycle/reconcile/fix` | `{classes, dry_run}` (dry run by default; confirmed items only; drains the backlog, 202 if still running after 20 s) |
 | POST | `/lifecycle/breaker/reset` | |
 | POST | `/lifecycle/judge/run` | start a judge tick (202; result in stats) |
 | POST | `/vms/:id/retire/cancel` | cancel a retire before teardown |

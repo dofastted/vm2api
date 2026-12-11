@@ -13,7 +13,11 @@
  *   - the slot (or proxy) still in the orphan state when the fix runs (read again, not taken
  *     from the report);
  *   - a sane scan: slots were read, and not far fewer than in the previous scan.
- * At most 10 fixes per class per scan; a backlog drains over several scans.
+ * Limits by risk (§5.3): classes that only touch this host's files or in-process state (A2, A2_full, C2, H1)
+ * fix up to 100 per scan and 1000 an hour; classes that touch exits, DB rows or remote slots (A1, B4, D1,
+ * D3) 10 per scan and 60 an hour. While a switched-on class still has confirmed items held back by the
+ * per-scan limit, the next scan starts at once (a backlog drains in minutes, not hours); every round reads
+ * the inventory again and checks each item again, so a quick round never confirms anything sooner.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -25,6 +29,12 @@ const FIRST_TICK_MS = 60_000
 export const CONFIRM_SCANS = 2
 export const CONFIRM_SPAN_MS = 10 * 60_000
 export const FIX_PER_CLASS_PER_SCAN = 10
+const LOW_RISK = new Set(['A2', 'A2_full', 'C2', 'H1'])
+export const fixLimitPerScan = (c) => (LOW_RISK.has(c) ? 100 : FIX_PER_CLASS_PER_SCAN)
+export const fixLimitPerHour = (c) => (LOW_RISK.has(c) ? 1000 : 60)
+/** Rounds in one drain (periodic or operator); each round is a full scan. */
+export const DRAIN_MAX_ROUNDS = 30
+const HOUR_MS = 60 * 60_000
 /**
  * §10-4: first batch A1, C2, D1; second batch A2 (+ A2_full, the residue of deleted proxies), B4, D3, H1.
  * E2 (Rust nodes without a slot) needs a forget-node call in the Rust scheduler and stays report-only.
@@ -280,7 +290,7 @@ export function createSlotReconciler(deps) {
     H1: () => typeof pruneArchives === 'function',
   }
 
-  async function fix(report, autofix) {
+  async function fix(report, autofix, fixedThisHour = {}) {
     const dbRowIds = new Set(
       report.items.filter((it) => it.check === 'E1' && it.kind === 'db_row_without_file').map((it) => it.id),
     )
@@ -298,8 +308,9 @@ export function createSlotReconciler(deps) {
       // D1 counts slots, not rows: one delete takes every row of the slot.
       const used =
         it.check === 'D1' ? ctx.removedRows.size : done[it.check] + (it.check === 'A2_full' ? residue.length : 0)
-      if (used >= FIX_PER_CLASS_PER_SCAN && !(it.check === 'D1' && ctx.removedRows.has(it.id))) {
-        it.fix_deferred = 'per_scan_limit'
+      const hourLeft = fixLimitPerHour(it.check) - (fixedThisHour[it.check] || 0)
+      if (used >= Math.min(fixLimitPerScan(it.check), hourLeft) && !(it.check === 'D1' && ctx.removedRows.has(it.id))) {
+        it.fix_deferred = used >= hourLeft ? 'hourly_limit' : 'per_scan_limit'
         continue
       }
       // The residue of deleted proxies is cleared in one pass against a fresh scan, below.
@@ -380,7 +391,13 @@ export function createSlotReconciler(deps) {
       ? Object.fromEntries(classes.filter((c) => AUTOFIX_CLASSES.includes(c)).map((c) => [c, true]))
       : settings().autofix
     const unsafe = scanUnsafe(report, prev)
-    const fixed = unsafe ? null : await fix(report, autofix)
+    const fixLog = (prev.fix_log || []).filter((e) => startedAt - e.at < HOUR_MS)
+    const fixedThisHour = {}
+    for (const e of fixLog)
+      for (const [c, n] of Object.entries(e.fixed || {})) fixedThisHour[c] = (fixedThisHour[c] || 0) + n
+    const fixed = unsafe ? null : await fix(report, autofix, fixedThisHour)
+    const fixedSome = Object.fromEntries(Object.entries(fixed || {}).filter(([, n]) => n > 0))
+    state.fix_log = Object.keys(fixedSome).length ? [...fixLog, { at: startedAt, fixed: fixedSome }] : fixLog
     if (unsafe) for (const it of report.items) it.fixable = fixableItem(it) && (wired[it.check]?.() ?? true)
     announce(fresh)
     report.reconcile = {
@@ -401,8 +418,45 @@ export function createSlotReconciler(deps) {
     return report
   }
 
+  /** Classes still holding confirmed items back only because of the per-scan limit. */
+  const backlog = (report) =>
+    report?.items
+      ? [...new Set(report.items.filter((it) => it.fix_deferred === 'per_scan_limit').map((it) => it.check))]
+      : []
+
+  /**
+   * One scan, then more at once while a fixed class still has a held-back backlog (and the last round
+   * fixed something, leadership holds, the breaker is closed). The report keeps the totals of the drain.
+   */
+  async function drain(opts = {}) {
+    const total = {}
+    let report = null
+    let rounds = 0
+    while (rounds < DRAIN_MAX_ROUNDS) {
+      report = await reconcileOnce(opts)
+      rounds++
+      const fixed = report?.reconcile?.fixed
+      if (!fixed) break
+      let any = false
+      for (const [c, n] of Object.entries(fixed)) {
+        if (!n) continue
+        total[c] = (total[c] || 0) + n
+        any = true
+      }
+      if (!any || !backlog(report).length || !isLeader() || paused()) break
+      log.info?.(`[slot-reconcile] backlog in ${backlog(report).join(',')}; scanning again (round ${rounds + 1})`)
+    }
+    if (report?.reconcile && rounds > 1) {
+      report.reconcile.rounds = rounds
+      report.reconcile.fixed_total = Object.fromEntries(AUTOFIX_CLASSES.map((c) => [c, total[c] || 0]))
+      if (isLeader()) runner.save(report)
+      lastTick = { ...lastTick, rounds, fixed_total: report.reconcile.fixed_total }
+    }
+    return report
+  }
+
   const loop = createLeaderLoop({
-    run: reconcileOnce,
+    run: drain,
     intervalMs: RECONCILE_INTERVAL_MS,
     firstDelayMs: FIRST_TICK_MS,
     isLeader,

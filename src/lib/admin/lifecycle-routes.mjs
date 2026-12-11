@@ -249,7 +249,11 @@ export function createLifecycleRoutes(env) {
       }
       if (judge.breakerTripped())
         return json(res, 409, { ok: false, error: { code: 'lifecycle_breaker', message: '熔断中，先复位再修复' } })
-      const report = await reconciler.runNow({ classes })
+      // Drains the confirmed backlog of these classes (several scans when the per-scan limit holds some
+      // back). A long drain goes on in the background; its totals show in the report.
+      const run = reconciler.runNow({ classes })
+      const report = await Promise.race([run, new Promise((r) => setTimeout(() => r(undefined), 20_000).unref?.())])
+      if (report === undefined) return json(res, 202, panel.ok({ dry_run: false, started: true }))
       return json(res, 200, panel.ok({ dry_run: false, reconcile: report?.reconcile || null }))
     }
     if (req.method === 'POST' && p === '/api/panel/lifecycle/breaker/reset') {

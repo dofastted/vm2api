@@ -190,18 +190,72 @@ test('C2: watchdog state of a slot that is gone is found in-process and forgotte
   assert.deepEqual(h.calls.forget, ['cf-held'])
 })
 
-test('at most 10 fixes per class per scan; the rest wait for the next scan', async (t) => {
+test('a held-back backlog drains at once in more scans; a slot that shows up meanwhile is not confirmed sooner', async (t) => {
   const ids = Array.from({ length: FIX_PER_CLASS_PER_SCAN + 3 }, (_, i) => `cf-${i}`)
-  const h = harness({
-    items: () => ids.map((id) => ({ check: 'D1', id, table: 'account_runtime' })),
+  let h = null
+  h = harness({
+    // Rows a fix removed are gone from the next scan; a new orphan appears once fixing has started.
+    items: () =>
+      [...ids, ...(h?.calls.rows.length ? ['cf-new'] : [])]
+        .filter((id) => !h?.calls.rows.includes(id))
+        .map((id) => ({ check: 'D1', id, table: 'account_runtime' })),
     autofix: { D1: true },
   })
   t.after(h.cleanup)
   await h.reconciler.runNow()
   h.advance(CONFIRM_SPAN_MS)
   await h.reconciler.runNow()
-  assert.equal(h.calls.rows.length, FIX_PER_CLASS_PER_SCAN)
-  assert.equal(h.last().items.filter((i) => i.fix_deferred === 'per_scan_limit').length, 3)
+  assert.deepEqual(h.calls.rows, ids, 'all 13: 10 in the first round, 3 in the next')
+  assert.equal(h.calls.runs, 3, 'one scan to see them, two rounds to fix them')
+  const r = h.last()
+  assert.equal(r.reconcile.rounds, 2)
+  assert.equal(r.reconcile.fixed_total.D1, ids.length)
+  const fresh = r.items.find((i) => i.id === 'cf-new')
+  assert.equal(fresh.confirmed, false)
+  assert.ok(!fresh.fixed)
+})
+
+test('low-risk classes fix up to 100 a scan', async (t) => {
+  const tracked = Array.from({ length: 130 }, (_, i) => `cf-${i}`)
+  const forgotten = []
+  const h = harness({
+    items: () => [],
+    autofix: { C2: true },
+    extra: {
+      watchdog: {
+        trackedIds: () => tracked.filter((id) => !forgotten.includes(id)),
+        forget: (id) => forgotten.push(id),
+      },
+    },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.equal(forgotten.length, 130)
+  assert.deepEqual([h.last().reconcile.rounds, h.calls.runs], [2, 3], '100, then 30')
+})
+
+test('high-risk classes stop at 60 an hour, then go on after the hour', async (t) => {
+  const ids = Array.from({ length: 70 }, (_, i) => `cf-${i}`)
+  let h = null
+  h = harness({
+    items: () =>
+      ids.filter((id) => !h?.calls.rows.includes(id)).map((id) => ({ check: 'D1', id, table: 'account_runtime' })),
+    autofix: { D1: true },
+  })
+  t.after(h.cleanup)
+  await h.reconciler.runNow()
+  h.advance(CONFIRM_SPAN_MS)
+  await h.reconciler.runNow()
+  assert.equal(h.calls.rows.length, 60)
+  assert.equal(h.last().items.filter((i) => i.fix_deferred === 'hourly_limit').length, 10)
+  h.advance(30 * MIN)
+  await h.reconciler.runNow()
+  assert.equal(h.calls.rows.length, 60, 'still within the hour')
+  h.advance(31 * MIN)
+  await h.reconciler.runNow()
+  assert.equal(h.calls.rows.length, 70)
 })
 
 test('no fixes when the scan read no slots or far fewer than last time', async (t) => {

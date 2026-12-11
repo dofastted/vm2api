@@ -40,18 +40,33 @@ export function ReconcileTab() {
   })
   const fix = useMutation({
     mutationFn: (check: string) =>
-      api<{ reconcile: { fixed: Record<string, number> | null } }>(
-        '/api/panel/lifecycle/reconcile/fix',
-        {
-          method: 'POST',
-          body: JSON.stringify({ classes: [check], dry_run: false }),
-        }
-      ),
+      api<{
+        started?: boolean
+        reconcile?: {
+          fixed: Record<string, number> | null
+          fixed_total?: Record<string, number>
+          rounds?: number
+        } | null
+      }>('/api/panel/lifecycle/reconcile/fix', {
+        method: 'POST',
+        body: JSON.stringify({ classes: [check], dry_run: false }),
+      }),
     onSuccess: (d, check) => {
-      toast.success(`${check} 修复 ${d.reconcile?.fixed?.[check] ?? 0} 项`)
-      void qc.invalidateQueries({
-        queryKey: ['panel', 'slot-lifecycle', 'reconcile'],
-      })
+      const refresh = () =>
+        void qc.invalidateQueries({
+          queryKey: ['panel', 'slot-lifecycle', 'reconcile'],
+        })
+      if (d.started) {
+        toast.success(`${check} 还在清理，结果稍后见上次对账`)
+        setTimeout(refresh, 30_000)
+      } else {
+        const rc = d.reconcile
+        const n = rc?.fixed_total?.[check] ?? rc?.fixed?.[check] ?? 0
+        toast.success(
+          `${check} 修复 ${n} 项${rc?.rounds && rc.rounds > 1 ? `（${rc.rounds} 轮）` : ''}`
+        )
+      }
+      refresh()
     },
     onError: (e) => toast.error(errMessage(e)),
   })
@@ -69,6 +84,7 @@ export function ReconcileTab() {
         <span className='text-muted-foreground'>
           {rc ? `上次对账 ${fmtAgo(rc.at)}` : '尚未对账'}
           {rc?.fixes_skipped ? `（本轮不修：${rc.fixes_skipped}）` : ''}
+          {rc?.rounds && rc.rounds > 1 ? `（连续 ${rc.rounds} 轮清积压）` : ''}
         </span>
         <Button
           size='sm'
@@ -102,13 +118,13 @@ export function ReconcileTab() {
                     onClick={() => {
                       if (
                         window.confirm(
-                          `修复 ${check} 中已连续两次确认的 ${ready} 项（每次最多 10 项）？`
+                          `清完 ${check} 中已连续两次确认的 ${ready} 项？每轮修复前都会重新扫描、逐项再核对一次`
                         )
                       )
                         fix.mutate(check)
                     }}
                   >
-                    修复已确认的 {ready} 项
+                    清完已确认的 {ready} 项
                   </Button>
                 ) : null}
               </div>
