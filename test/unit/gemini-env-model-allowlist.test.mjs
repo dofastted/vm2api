@@ -37,6 +37,9 @@ test('only an environment missing a Google model another one serves gets an allo
   for (const id of ['gemini-4-neon', 'gemini-4-neon-high', 'gemini-4-carbon']) assert.equal(starter.has(id), false, id)
   const disabled = new Set(lists.get('disabled'))
   assert.ok(disabled.has('gemini-4-hydrogen'))
+  // A blocked slug must not stay in the list: kin-scheduler matches allowlists by prefix, so
+  // `gemini-4-neon-disabled` would admit `gemini-4-neon`.
+  for (const id of disabled) assert.equal(/-disabled$|^tab_/.test(id), false, id)
   assert.equal(disabled.has('gemini-4-neon'), false)
   assert.ok(lists.get('from-account').includes('gemini-4-hydrogen'))
 })
@@ -68,7 +71,10 @@ test('real kin-scheduler never places neon/carbon on a hydrogen-only account; te
     models,
     account: {},
   })
-  let envs = [env('starter', [...HYDROGEN]), env('full', [...HYDROGEN, ...NEON, ...CARBON, ...CLAUDE_3P])]
+  let envs = [
+    env('starter', [...HYDROGEN, 'gemini-4-neon-disabled', 'gemini-4-carbon-disabled', 'tab_flash_lite_preview']),
+    env('full', [...HYDROGEN, ...NEON, ...CARBON, ...CLAUDE_3P]),
+  ]
   const runtime = createSchedulerRuntime({
     getDb: () => null,
     getVms: () => [],
@@ -137,7 +143,7 @@ test('real kin-scheduler never places neon/carbon on a hydrogen-only account; te
     await runtime.syncConfigNow('test_catalog_grew')
     await expectNode('gemini-4-neon', 'starter', noFull)
     // Catalog shrinks: telemetry alone, without a config resync, closes the gate again.
-    envs = [env('starter', [...HYDROGEN]), envs[1]]
+    envs = [env('starter', [...HYDROGEN, 'gemini-4-neon-disabled']), envs[1]]
     await runtime.pushTelemetryNow()
     await assert.rejects(raw('gemini-4-neon', noFull), (error) => error.code === 'pool_exhausted')
     await expectNode('gemini-4-hydrogen', 'starter', noFull)

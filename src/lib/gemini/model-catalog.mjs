@@ -646,7 +646,7 @@ export function collapseAntigravityModels(
  * and the attempt stops without trying another account.
  *
  * Only an environment whose catalog lacks a Google model that another environment serves
- * gets an allowlist: every raw id it lists, the public ids those collapse into, and the
+ * gets an allowlist: every usable raw id it lists (blocked `*-disabled` / `tab_*` slugs dropped), the public ids those collapse into, and the
  * aliases that resolve to them. Every other environment (and one with no catalog yet) stays
  * a wildcard, so model names the catalog does not spell (aliases, prefixes) keep routing
  * exactly as before; at worst they skip the restricted accounts.
@@ -658,7 +658,16 @@ export function geminiEnvModelAllowlists(envs) {
     const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
     if (!id) continue
     const raw = Array.isArray(env?.models) ? env.models : Array.isArray(env?.account?.models) ? env.account.models : []
-    const models = [...new Set(raw.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()))]
+    // Blocked slugs (`gemini-4-neon-disabled`, `tab_*`) never serve anything, and kin-scheduler's
+    // prefix-safe allowlist match would read `gemini-4-neon-disabled` as covering `gemini-4-neon`.
+    const models = [
+      ...new Set(
+        raw
+          .filter((m) => typeof m === 'string' && m.trim())
+          .map((m) => m.trim())
+          .filter((m) => !isBlockedUpstreamGeminiModel(m)),
+      ),
+    ]
     if (!models.length) continue
     const collapsed = collapseAntigravityModels(models, { catalogIndex: indexAccountModelCatalog(env?.account) })
     const googlePublic = new Set()
