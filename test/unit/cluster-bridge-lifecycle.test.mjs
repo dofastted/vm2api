@@ -10,7 +10,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import ssh2 from 'ssh2'
 import { ClusterManager, HEALTH_STALE_MS } from '../../src/lib/cluster/cluster-manager.mjs'
 import { SocketRelay } from '../../src/lib/cluster/socket-relay.mjs'
-import { connectUnixSocket, execCollect, SshLink } from '../../src/lib/cluster/ssh-link.mjs'
+import {
+  acquireBridgeSlot,
+  connectUnixSocket,
+  execCollect,
+  MAX_LONG_BRIDGE_SESSIONS,
+  SshLink,
+} from '../../src/lib/cluster/ssh-link.mjs'
 
 const { Client, Server } = ssh2
 const DOCKER = '/var/run/docker.sock'
@@ -532,6 +538,39 @@ test('a bridge that is still ours is not restarted when the ping fails upstream 
   const docker = manager.health.get('n1').docker
   assert.equal(docker.ok, false)
   assert.equal(docker.stage, 'relay')
+  assert.equal(restarts, 0)
+  assert.equal(bridge.alive(), true)
+})
+
+test('a saturated SSH session pool makes the bridge busy, not the node broken, and nothing is restarted', async (t) => {
+  const { client } = await loopback(t, { http: true })
+  const manager = managerFor(client)
+  manager.socketDir = tmpSocketDir(t)
+  manager.canBind = () => true
+  const bridge = new SocketRelay({
+    socketPath: manager.bridgeSocketPath('n1'),
+    remotePath: DOCKER,
+    docker: true,
+    getClient: () => client,
+    canBind: () => manager._mayBind(),
+  })
+  manager.bridges.set('n1', bridge)
+  await bridge.start()
+  t.after(() => bridge.stop())
+  let restarts = 0
+  bridge.restart = async () => {
+    restarts += 1
+  }
+  // Five long-lived streams (the relay's quota) are open, as with five live docker/agent relays.
+  const held = []
+  for (let i = 0; i < MAX_LONG_BRIDGE_SESSIONS; i += 1) held.push(await acquireBridgeSlot(client, { long: true }))
+  t.after(() => {
+    for (const release of held) release()
+  })
+  await manager._checkHealth('n1')
+  const docker = manager.health.get('n1').docker
+  assert.equal(docker.ok, true, 'the daemon answered and the relay still holds its path')
+  assert.equal(docker.relay?.busy, true)
   assert.equal(restarts, 0)
   assert.equal(bridge.alive(), true)
 })

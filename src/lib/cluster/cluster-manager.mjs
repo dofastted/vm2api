@@ -49,6 +49,7 @@ import {
   forwardOut,
   connectUnixSocket,
   unixTransportOf,
+  bridgeLongSaturated,
   privateKeyProblem,
   READY_TIMEOUT_MS,
   SshLink,
@@ -435,6 +436,17 @@ export class ClusterManager {
           this.logger.warn(`[cluster] docker bridge ${id} rebound`)
         }
       } catch (err) {
+        // Our relay still holds its path and the daemon answered over SSH; the ping only waited behind
+        // long-lived streams. That is a busy node, not a broken one: keep it placeable.
+        if (!relayUnbound(bridge, err) && bridgeLongSaturated(client)) {
+          return {
+            ok: true,
+            error: null,
+            transport: unixTransportOf(client),
+            containers,
+            relay: { busy: true, error: err.message },
+          }
+        }
         return {
           ok: false,
           error: `Docker CLI 中继不可用：${err.message}`,
