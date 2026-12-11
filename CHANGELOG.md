@@ -1,5 +1,115 @@
 # Changelog
 
+## 2.0.174 — 2026-12-11 · Rust 数据面：账号侧上游失败换号且不再把上游原文回显给客户端（#3950，接管 #3945）；新增“非政策类上游 400 封会话”开关，并修正它在生产里读不到
+
+- **账号侧上游失败换号，对外统一措辞**（#3945 panjinhe，接管为 #3950）：
+  - 改前：Claude 预首帧 SSE 的 `authentication_error` / `permission_error` 经 `from_canonical` 后不可重试，不会换号；换号预算用尽或没有其它账号时，`write_error_as` 会把最后那个账号的上游原文原样返回给客户端（例如 Gemini 的 “Verify your account to continue.”、“license invalid”、Claude 的 “OAuth access token has been revoked.”、“This request would exceed your account's rate limit.”）。
+  - 改后：封禁 / 鉴权失效 / 429 / 额度耗尽被视为账号侧失败，强制可重试（换号继续）；会话家节点对限流与额度耗尽同样让出家节点（与封禁、鉴权失效一致）。最终对客户端返回统一的 503 `pool_unavailable`（“号池当前没有可用账号”）或 429 `pool_rate_limited`（“号池账号均被上游限流，稍后再试”），`crag_license_denied` 同样改写为 503；上游原文仍进使用日志与失败报告。Google AI Plan 自己的按模型限额文案（网关自己的措辞）原样透出。
+  - 影响提示：**只有一个账号的部署**遇到封禁 / 验证类失败时，客户端看到的是“号池当前没有可用账号”而不是上游原文，要看原因需查使用日志。
+  - **接管时收窄**（机器人评审 P1，成立）：明确的内容政策拒绝（usage policy / content filter / unable to respond，复用已有的 `classify_upstream_400_error` 判据）即使以 403 `permission_error` 到达，也不强制换号、不改写原文，保持请求级处理；其它账号侧情形（封禁、鉴权失效、限流、额度、组织停用、账单 400）按作者设计不变。
+- **新增开关 `refusal_upstream_400_block_enabled`（默认开，行为不变）**：关闭后“非政策类上游 400（结构错误、未知错误等）封会话 10 分钟”不再触发，政策拒绝仍受 `refusal_session_block_enabled` 控制；Rust 数据面、Node 的 `recordUpstream400SessionBlock` 与 Gemini 路径都认它，`PUT /api/panel/refusal-guards` 接受 `upstream_400_block_enabled`。
+  - **接管时修了一个让开关不生效的缺陷**（机器人评审 P2，成立）：生产里读取风控策略的两个加载器（Rust `risk_store.rs` 的 `REFUSAL_POLICY_SETTING_KEYS`、Node `unified-pre-dispatch.mjs` 的同名列表）只认固定的 7 个键，新键不在其中，面板里关掉后读到的永远是缺省 `true`；已加入两个列表，并各补一条走生产加载器的用例（Rust 真实 PG、Node 不带 settings 句柄的异步读取器）。
+- **验证**（合并提交，v2.0.173 之上仅 #3950；验证基线 `origin/dev` `b0600fe16`）：
+  - Rust：`cargo fmt --check`、`clippy -p gateway-risk -p gateway-upstream -p gateway-store -p gateway-bin --all-targets -- -D warnings` 通过；这四个包 `cargo test` 377 通过 0 失败（含真实 PG 的 `store_integration`）。Node：`npm run test:ci` 302/302；`refusal-session-block` 29/29、`jev-intercept` 76/76、`gemini-request-log` 62/62、`outbound-log-envelope` 47/47、`gemini-scheduling-status` 35/35、`scheduler-m1b-pool-prompt` 10/10。
+  - 手破 12 项（作者改动 6 项、接管改动 6 项）全部被拦下；其中作者改动里“家节点分支条件改回只看封禁 / 鉴权失效”原先存活（没有用例走到家节点的失败处理），接管时补了直接调用 `resolve_unified_pre_commit_failure_inner` 的用例；接管改动里“政策判定恒为真”原先存活（非 400 状态下分类器只会对政策拒绝返回结果，两者等价），补了账单 400 用例后被拦下。
+  - 未验证：真实 Anthropic / Gemini 上游返回政策类 403 的正文（收窄依据是已有分类器，不是线上抓取）；作者自述该改动已在其生产（afo-runway 2.0.166）自 12-11 13:27 UTC 起运行，未核实；`ph24`；Node 22 容器复跑；全量 `node --test test/unit` 与 `cargo test --workspace`。
+
+## 2.0.173 — 2026-12-11 · “Unable to Respond”拒答文案按实际处置如实表述，并救活 `jev-intercept` 整文件测试（#3946，接管 #3923）
+
+- **“Unable to Respond”拒答文案跟随实际处置**（#3946，在 karmaxteq 的 #3923 之上接管并补测试）：
+  - 改前：上游返回 “Unable to Respond” 时，对外错误信息与各商用预设里的文案写死“已封锁当前会话”。会话封锁开关关闭、或只封了设备时，客户端仍被告知“会话已封锁”，与实际记录的处置不符。
+  - 改后：文案里的 `{punishment}` 由实际记录的处置决定：封了会话为“已封锁当前会话”、封了设备为“已封禁当前设备”、都没封为“本次请求已拒绝”；`upstreamRiskClientError` 对 `upstream:unable_to_respond` 走同一个文案解析器，预设预览按“封锁会话”渲染。调用点 `handle-protocol.mjs` 与 `handle-codex.mjs` 传入的是 `logBag._riskPunishment`，处置在 `observeUpstreamRisk` 阶段就已写入，早于文案生成。
+  - 影响提示：对外的拒答措辞变化；依赖这句固定文案做字符串匹配的客户端会受影响。网关的封锁行为本身没有改变。
+- **测试：`jev-intercept.test.mjs` 恢复运行**：该文件自 12-09 退役 SQLite 起因 `createDatabase` 已不存在而整文件加载失败（0/1），作者把它迁到 PG 测试库，76 个用例重新运行；本版另补 1 条“只封设备”的文案断言。
+- **验证**（合并提交，v2.0.172 之上仅 #3946；验证基线 `origin/dev` `719a10589`）：
+  - `npm run test:ci` 302/302；`refusal-session-block` 27/27、`jev-intercept` 76/76（dev 基线 0/1）、`jev-account-scope` 13/13、`jev-strip-reminders` 4/4、`gemini-scheduling-status` 35/35、`scheduler-m1b-pool-prompt` 10/10。
+  - 手破 5 项（网关不再走文案解析、解析器忽略实际处置、丢设备封禁一支、预设预览留占位符、首个预设仍硬编码“已封锁”）：作者头上 4 项被拦下、**设备封禁一项存活**，补测试后 5/5 被拦下。
+  - 与纯 dev 同样失败的 4 个文件（`distill-detect`、`refusal-guard`、`usage-profile`、`request-redis-opt` 各 0/1，同属 `createDatabase` 已不存在的退役夹具）未动，另案处理。
+  - 未验证：真实上游触发 Unable to Respond 的会话；`ph24`；Node 22 容器复跑；全量 `node --test test/unit`。
+
+## 2.0.172 — 2026-12-11 · 槽位身份查询记住“表里没有”的 id，省掉主线程同步 PG 往返（#3941，接管 #3938）；Gemini host 响应上限由 512 KiB 提到 8 MiB，修复环境数超过约 51 个后的 `gemini_host_protocol_error`（#3929）
+
+- **槽位身份注册表：记住查不到的 id，省掉主线程同步 PG 往返**（#3941，在 #3938 之上接管并补测试）：
+  - 改前：`createSlotIdentityRegistry` 只缓存查到的行，查不到的 id 每次都回库；Gemini 查身份（`slotIdentityOf`、`listEnvironments`、遥测 `pushTelemetryNow`）会先按槽 id 查一次必然落空的 env id，于是每个 env、每一轮都多一次阻塞主线程的同步 PG 往返。作者在生产（2.0.166）60 秒 CPU profile 里记录的数据：同步 PG 往返 `_rpc` 自身占 8.4%，挂上本改动后降到 5.3%（作者自述，我没有核实）。
+  - 改后：`getBySlotId` / `getByRawId` 查不到时把这个 id 记 30 秒；本进程写入经 `cacheRow` 立即清掉；`reload()` 清空；最多记 20000 个，超过就清空。
+  - 影响提示：别的控制器（蓝绿重叠期）写入的新行，最多 30 秒后才在本进程可见（作者在 PR 里写明的取舍）。本进程内所有写 `slot_identities` 的路径我都读过，都经过 `cacheRow`；同步 PG 层出错时是抛异常，不会被当成“查不到”缓存 30 秒。
+- **Gemini host 响应上限 512 KiB → 8 MiB**（#3929）：
+  - 改前：`host-client.mjs` 与 `routes.mjs` 各有一份 512 KiB 字面量；host 里有约 51 个以上 Gemini 环境时，列表响应（作者实测 527,343–541,641 字节）超限，`GET /api/panel/gemini`、`POST /list`、调度器目录刷新与用量探测都返回 `gemini_host_protocol_error`。
+  - 改后：上限为导出常量 `GEMINI_HOST_MAX_RESPONSE_BYTES = 8 MiB`，两处共用；超过 8 MiB 仍报 `gemini_host_protocol_error`。按每个环境约 10 KB 线性外推，约能撑 800 个环境。
+- **验证**（合并提交，v2.0.171 之上仅 #3941、#3929；验证基线 `origin/dev` `ace28fbff`）：
+  - #3941：`npm run test:ci` 302/302；11 个 impact 关联文件加 `gemini-scheduling-status`、`slot-recovery` 与纯 dev 逐文件一致；手破：作者原用例 5 项只拦下 2 项，补 3 条用例后，30 秒过期、20000 上限两项被拦下；“本进程写入清负缓存”与“读取先看缓存”是互相冗余的两条防线，单独去掉任一条行为不变（等价变异），同时去掉两条被拦下 2/2。
+  - #3929：`npm run test:ci` 302/302；`gemini-host` 58/58；33 个 impact 关联文件在本头与纯 dev 上各 28 通过、5 失败且是同样 5 个（`convert-stream`、`gemini-native-eligibility`、`gemini-native-tool-contract`、`gemini-panel-vm-align`、`scheduler-m1a-jev-unified`，都不在 `test:ci` 里，dev 上早就是红的；只比较了文件级退出码）；手破 4/4 拦下。
+  - 未验证：真实控制面上的 CPU profile 复现；有 50 个以上环境的真实 host；Python host 一侧的响应上限；Node 22 容器复跑；全量 `node --test test/unit`。
+
+## 2.0.171 — 2026-12-11 · Gemini OAuth：只有签发令牌的 client 返回的 `invalid_grant` 才判凭据吊销；死 OAuth 错误码与客户端错配按 `error_code` 阻断调度（#3905，取代 #3902）
+
+- **Gemini OAuth 失效判定：只认签发令牌的 client，并按 `error_code` 阻断**（#3905，在 #3902 之上接管并补测试）：
+  - 改前：`refresh_oauth_token` 依次尝试多个 OAuth client；任何一个 client 先返回 `400/401 invalid_grant`，这条结论就在后续 client 的结果面前“粘住”，最终一律是 `reauth_required / grant_revoked`。12-09 加入的跨 client 回退的前提是“某个 client 回 `invalid_grant` 不代表令牌被吊销，也可能只是令牌不属于它”。没有记录签发 client 时（新导入的 RT、旧存档），非签发方的 `invalid_grant` 之后只要签发方遇到 502 / 429（或配置错误的 `unauthorized_client`），整号就会被误判成“凭据已吊销、需要重新授权”，连带被标记不可调度。同一组回复在 dev 上是 `error / transient`、`error / rate_limited`，#3902 原版是 `reauth_required / grant_revoked`。
+  - 改后：只有“签发令牌的 client”（记录下来的 `oauth_client_id`）返回的 `invalid_grant` 才粘住；其余 client 的 `invalid_grant` 只是“继续回退”，结果由最后一次回复分类（与 dev 一致）。同时保留 #3902 的其余改动：`invalid_grant` 不再被备选 client 的 `unauthorized_client` 盖掉；`gemini_oauth_client_mismatch` 不再算瞬态；调度器与面板视图把 `gemini_oauth_client_mismatch`、`gemini_oauth_required`、`gemini_auth_failed` 三个错误码当作阻断原因，账号按不可调度处理。
+  - 影响提示：升级后，带这三个错误码的 Gemini 账号不再被当作瞬态反复重试，会在调度器与面板里显示为不可调度，直到重新授权或校准客户端；没有记录签发 client 的账号遇到“非签发方 `invalid_grant`、签发方限流/502”时，不再被误判为吊销。
+  - 与 #3928 的合并：#3928（v2.0.170）同一时间改了 `gemini/scheduler.mjs` 里“阻断原因”的三处，我在接管分支上解了冲突，两边语义都保留（先 `blockingErr`，再 `verification_required` / `location_unsupported` / `account_ineligible`）。
+- **验证**（本 PR 头 `dba4cf264` 是把 `origin/dev` `17422c1eb`——v2.0.169 之上有 #3928、#3934——合入接管分支的合并提交；`kin-scheduler` 用该树重新编译，因为 #3928 改了 Rust 准入）：
+  - `node --check`、`biome format`、`py_compile` 通过；6 个 Python 脚本退出码 0；`npm run test:ci` 13 文件 302/302；25 个关联测试文件在本头与纯 `origin/dev` 上逐文件对照，结果逐项一致（`gemini-verification` 5/5 比基线多 1 例，是本 PR 新增）；GitHub Actions 在本头上 `ci`、`backend` 通过。
+  - 唯一与基线相同的失败（不是本版引入）：`gemini-native-eligibility.test.mjs` 0/1。
+  - 手破：“只认签发方”5/5 拦下；#3902 原有 17 处中 15 处拦下（其中 `runtime reason ignores blockingErr` 在换成 `scheduler-m3-runtime` 用例后拦下）；对我解冲突时拼出的三处新代码另做的 6 项里 3 项（`blockingErr` 触发 / 优先返回 / 同步原因里优先）拦下。
+  - 已知缺口：① 把 `gemini_oauth_client_mismatch` 放回瞬态集合——显式守卫在场时是等价变异；② `refresh_account` 回退到旧账号时不清除过期 `error_kind`——只影响面板错误分类展示，没补用例；③ #3928 加的 `location_unsupported` 三处规则（是否算阻断资格、原因不并入 `account_ineligible`、同步原因分支）在纯 `origin/dev` 上同样没有用例守着，本版没有补，也不是本版引入。
+  - 未验证：真实 Google OAuth 令牌端点——“非签发 client 是否真的会回 `invalid_grant`”只有 12-09 提交的设计前提，没有线上抓包；`ph24` 与真实 `gemini-host`；Node 22 容器复跑；全量 `node --test test/unit`。`credential_health` 默认 `enforce`（#3904）下，`gemini_oauth_client_mismatch` 仍上报 `grant_dead: true`，但 Rust 的 Gemini 适配器不读该字段，目前无影响；语义上不准确，未改。
+
+## 2.0.170 — 2026-12-11 · Gemini 账号级阻断（`verification_required` 等）在 Node 与 Rust 准入硬锁定、Antigravity Claude 模型前缀改为 `anti-claude-*`（旧 `ag-claude-*` 与裸 `claude-*` 不再进入 Antigravity）、调度器原生节点家族隔离；修复 v2.0.167 起池成员接口 400（#3928、#3934）
+
+- **修复 v2.0.167 起的回归：池成员接口返回 400**（#3928 顺带修复）：
+  - 改前：#3909（随 v2.0.167 发出，提交 `6ab9a5538`）改 `scheduler-pools-routes.mjs` 时误删了 `const unified` 的声明，但 `buildEnrichedMember` 后面仍引用 `unified['5h']` / `unified['7d']`，每次富化池成员都抛 `ReferenceError`，被处理函数吞成 HTTP 400。v2.0.167、v2.0.168、v2.0.169 都带着这个缺陷。我在 #3928 合入前后的 `origin/dev` 上实测：`scheduler-m1b-pools-api.test.mjs` 合入前 9/14（5 例返回 400），合入后 14/14。
+  - 改后：恢复 `const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})`。
+- **Gemini 账号级阻断硬锁定**（#3928）：
+  - 改前：需要 `verification_required` / `VALIDATION_REQUIRED` 的 Google 账号，可能被控制面遥测覆写重新变回可调度；HTTP 200 SSE 里“预提交”阶段的这类错误不会即时写入数据面锁定。
+  - 改后：Node 与 Rust 的准入 / 健康引擎，以及 HTTP 200 SSE 预提交失败路径（PR 自述 3 处，我没有逐处核对），对 `verification_required`、`verify_account`、`validation_required`、`location_unsupported`、`client_unsupported` 硬锁定，不再被控制面遥测覆写，并支持 `observe_health` 与冷启动水合时持久化恢复。作者在 PR 里对 `node_state.rs` 的匹配做了手破，对应用例 `verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites` 被拦下。
+- **Antigravity Claude 模型改名与原生节点家族隔离（破坏性，请对外沟通）**（#3928）：
+  - 对外模型名：Google / Antigravity 的 Claude 模型由 `ag-claude-*` 改为 `anti-claude-*`（例如 `anti-claude-sonnet-4-6`），`ag-gpt-*` 不变。价格解析把 `anti-claude-*` 还原成 `claude-*` 查价（有单测）。
+  - 旧名被拒绝：`ag-claude-*`、`antigravity-claude-*`，以及 gemini 作用域密钥 / Google 池里的裸 `claude-*`，不再解析到 Antigravity（`key-scope.mjs`、模型目录、`gemini/routes.mjs`、Rust 路由与准入都改成拒绝）。此前裸 `claude-*` 会路由到 `gemini_env`（Antigravity）。
+  - 迁移：`GEMINI_SEED_VERSION` 5 → 6；对种子版本小于 6 的已存模型策略，把 `ag-claude-*` 键改成 `anti-claude-*`（已存在同名新键则不覆盖），模型策略与 Web 展示同步更新；历史日志里的旧 `ag-claude-*` 仍照常显示。
+  - 调度器原生节点家族隔离：Rust 准入新增 `ClaudeVm ↔ Claude`、`CodexVm ↔ Openai`、`GeminiEnv ↔ Gemini` 的家族匹配，不匹配的节点以 `CapabilityMismatch` 排除；`ModelFamily::Other` 与 `ApiEndpoint` 不受限。`anti-claude-*`、`ag-gpt-*`、`nano-banana-2`、`gemini-*` 都归 Gemini 家族路由到 `GeminiEnv`（`gateway-upstream` 有用例）。
+  - 影响提示：升级后，仍在用 `ag-claude-*` 或在 gemini 作用域密钥上用裸 `claude-*` 去调 Antigravity Claude 的客户端会被拒绝，需要改用 `anti-claude-*`。**密钥自己保存的模型白名单**里如果有 `ag-claude-*` 条目，我没有在代码里找到对应的迁移（只迁移了模型策略），这些条目匹配不到新名字，需要管理员手动改成 `anti-claude-*`；这一点我没有在实例上实测。
+- **测试基线**（#3928、#3934）：#3928 把 3 个仍用已移除 SQLite 接口的历史测试迁到 PG18 的 `openTestDatabase`，并补齐 #3825 / #3101 的开关配置；#3934 补上 `gemini-host.test.mjs` 里 “only explicit platform SOCKS5…” 一例对 `health_mode`、`health_verdict`、`model_cooldowns` 三个新字段的期望，只改一个测试文件 3 行。
+- **验证**（合并提交 `17422c1eb`，v2.0.169 之上仅 #3928、#3934；#3928 合入时 PR 上没有独立的人工评审，下面是合并后复核）：
+  - GitHub Actions 在 #3928 合并提交 `6932aa6d4` 上：`ci`、`rust`（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked`）、`backend`、`web` 全部通过；#3934 头上 `ci`、`backend` 通过。
+  - 本地（`kin-scheduler` 用含 #3928 的树重新编译）：`npm run test:ci` 在 #3928 之后的 dev 上跑 3 次，2 次 302/302，1 次 301/302（`api-channel-routing.test.mjs` 失败 1 例，我保留失败现场不足、无法复现：同文件单跑 3 次 50/50，#3928 之前的树 `test:ci` 跑 2 次 302/302，原因未定位）；#3928 的 15 个关联测试文件与 `gemini-foundation` 61/61、`key-scope` 13/13 全绿；`gemini-host.test.mjs` 在 dev 基线 56/57，加上 #3934 后 57/57。
+  - 手破 6 项：2 项被拦下（模型策略种子迁移不执行、迁移丢行而不是改名）；3 项存活——`key-scope` 里“旧 `ag-claude-*` 白名单项不再通过”、`key-scope` 里“`ag-claude-*` 归 `unknown` 家族”、模型目录里“旧 `ag-claude-*` 不再解析”：我用 18 个关联测试文件各跑一遍仍全绿；前两项读代码判断去掉后对旧前缀输入的返回值会变，说明没有用旧前缀输入断言“被拒绝”的用例，第三项与其后的 `provider !== 'anthropic'` 过滤重叠，可能是冗余防线，我没有再区分；1 项锚点未匹配，没有计入。
+  - 已知缺口：上述“旧前缀被拒绝”恰是本版最显眼的破坏性规则，却没有用例守着；Rust 原生节点家族隔离我只读了 diff 与作者的两项手破，没有自己构造 OpenAI 家族请求走 `GeminiEnv` 的用例（`ag-gpt-*` 由上面提到的路由用例覆盖）。
+  - 未验证：真实 Antigravity / Google 流量与 `ph24`；Web 端模型展示的实际渲染（`web` 由 CI 覆盖）；Node 22 容器复跑；全量 `node --test test/unit`。
+
+## 2.0.169 — 2026-12-11 · Rust 网关 `vms/` 目录监听改为非递归、notify 注册移出请求路径（#3925），并钉选 CRAG `6.0.20` 修复压缩请求保留 `tool_reference` 的上游 400（#3930，修 #3880）
+
+- **`gateway-store` 运行时视图：`vms/` 只做非递归监听，watch 注册不再卡请求线程**（#3925）：
+  - 改前：`RuntimeViewStore::start_watcher` 对 `vms/` 用 `RecursiveMode::Recursive`，生产 `/opt/vm2api/vms` 有约 13 万个子目录，inotify 为每个目录建一个 watch，`notify-rs` 线程 CPU 打满；`read_file_cached` 在请求热路径同步调用 `watch_parent_dir`，持 `watched_dirs` 锁等 notify 线程回执，Tokio worker 被堵在 `futex_do_wait`；`handle_fs_event` 对 `vms/` 下任意嵌套事件（日志、`.tmp`、子目录）都置 `vms_touched`，在 notify 线程上把最多 1024 个缓存文件整批 `stat` 一遍。三者叠加就是 12-09 试切 Rust 网关时 `:8787` 与 `scheduler.sock` 假死的原因（作者的定位）。
+  - 改后：`vms/` 只监听顶层（`NonRecursive`）；凭据目录仍按“被缓存文件的父目录”逐个 `NonRecursive` 注册，数量只与缓存文件数相关。`watch_parent_dir` 只把父目录放进待注册队列就返回，真正的 `watch()` 由 `spawn_blocking`（没有 runtime 时同步）里的 `register_pending_watches` 完成，调用 `watch()` 时不持有 `watched_dirs` 锁；注册完成前由既有的 mtime 轮询兜底（默认 2 秒）。`handle_fs_event` 只处理三类事件：routing 文件、`vms/` 顶层的 VM 记录文件、已缓存文件本身，其余路径一律忽略，`vms_touched` 全量重扫整段删除。
+  - 影响提示：`vms/` 下整个目录被删除或整体替换时，对应缓存条目改由 2 秒 mtime 轮询回收（此前由事件立即触发）；被缓存文件自身的原地写入与 `tmp + rename` 覆盖仍由事件即时刷新。
+- **钉选 CRAG `6.0.20` 延续发布载荷**（#3930，修 #3880）：
+  - 把 `deploy/payload.json` 的 CRAG 条目、`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES`（`6.0.20（推荐）`，`6.0.18` 降为候选）、协议黄金基线 `scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json` 与 `gateway-proto/src/tests.rs` 的锁定断言从 `6.0.18` 更新为 `payload-2026.12.11-crag-6.0.20`（内置官方 Claude Code `2.1.337`，签发公钥与 payload 密钥不变，零轮换）。作者在 PR 里列的内核侧改动：`6.0.19` 透传 `diagnostics.previous_message_id`（`dofastted/crag#93`），`6.0.20` 修复压缩 / sideQuery 请求省略工具声明却保留 `tool_reference` 导致上游 `400`（`dofastted/crag#94`，对应 #3880）。
+  - 影响提示：`install.sh` 的 `SYNC_WRAP` 默认开启，默认升级会把活跃的 CRAG 槽同步到钉选版本，也就是 `6.0.20`；要回退，把钉选改回 `payload-2026.12.11-crag-6.0.18`。
+- **验证 #3925**（合并提交 `3b2425b78`，只改 `scheduler/crates/gateway-store/src/runtime_view.rs`）：
+  - GitHub Actions 在 PR 头上：`ci`、`rust` 通过（`cargo fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`）；作者在合并树上跑 `cargo test -p gateway-store`：lib 44/44、`store_integration` 24/24，并对 3 项核心行为手破（改回递归监听、改回全量重扫、改回请求路径同步注册）全部被新增用例拦下。
+  - 我在 `origin/dev` 上读了完整 diff（没发现缺陷），并另做 4 项手破：2 项被拦下（`vms/` 改回递归监听、待注册队列从不排空）；2 项存活——去掉“目录不存在则跳过”的判断（等价变异：对不存在的目录 `watch()` 本来就返回错误）、注册成功后不记入 `watched_dirs`（真缺口：功能不变，但同一目录每次读取都会重新排队并重复注册，没有用例断言“只注册一次”）。
+  - 未验证：没有部署到 `ph24`，没有用 13 万目录的真实 `vms/` 复现 CPU 与 `scheduler.sock` 超时；没有在 `ph24` 开启 `KIN_GATEWAY_ENABLED=1` 复测；冷未命中时的同步 `fs::read_to_string` 未改；依赖方 `gateway-bin` / `gateway-upstream` 的测试都是 `enable_watcher: false`，不经过本次改动；本地没有重跑 Rust workspace 全量（以 GitHub Actions 为准）；Node 22 容器复跑。
+- **验证 #3930**（合并提交 `c3cb9d20b`）：
+  - 我用 GitHub 对 `payload-2026.12.11-crag-6.0.20` 各资产给出的大小与 SHA-256，核对 `deploy/payload.json` 里绑定该发布的 11 个条目，11/11 逐项一致；在最新 `origin/dev` 上 `install-payload.test.mjs` 5/5、`kernel-catalog.test.mjs` 50/50、`outbound-parity.test.mjs` 15/15。
+  - 未验证：6.0.20 内核本身没有在任何一种运行环境（Docker 槽、KVM 客机、custom-os 客机）里实跑；摘要与单测只证明“发出去的就是编出来的”，证明不了“编出来的是对的”。#3880 的修复没有用真实压缩请求复现验证。这是作者（维护者）的钉选决定，这里只记事实。
+
+## 2.0.168 — 2026-12-11 · 校准无效 thinking 签名（预发剥离 + `400 Invalid signature in thinking` 同槽重试一次）并在 `--resume` 会话间串联 `diagnostics.previous_message_id`（#3918）
+
+- **校准无效 thinking 签名，并在上游报错时同槽重试一次**（#3918）：
+  - 改前：`gateway-sanitize`（`anthropic.rs`）只在会话换槽或被净化（`slot_switched` / `session_purified` / `needs_signature_strip`）时才剥离“没有来源记录”的 `thinking.signature`；主槽上没换槽时，伪造或格式不对的签名（例如 `forged_foreign_sig_xyz`）原样发给上游，上游回 `400 Invalid signature in thinking block`，直接透给调用方。
+  - 改后：对“没有来源记录”的 `thinking.signature` 与 `redacted_thinking.data`，只有形如标准 base64（去空白后长度 ≥ 24、是 4 的倍数、末尾 `=` 不超过 2 个、其余只含字母数字与 `+` `/`）才保留，否则在发出前剥离；有来源记录且与目标账号一致的签名照旧保留，记录属于别的账号的照旧剥离。`gateway-upstream`（`unified.rs`）在 `CcNativeCrag` / `CcNativeShm` / `ApiDirect(Anthropic)` 上遇到 `400` 且正文含 `invalid signature in thinking` 时，把本次尝试的 `needs_signature_strip` 置真，在同一个槽位重试一次（`thinking_sig_retried`），不换槽、不往外抛 400。
+  - 影响提示：升级后，请求里带“格式不像 base64 的、且没有记录来源”的 thinking 块会被预先剥离（此前原样发出）；上游若把某个合法签名判无效，会在同槽多一次往返。
+- **`--resume` 会话串联 `diagnostics.previous_message_id`**（#3918）：
+  - `SlotContext` 新增 `previous_message_id`；`gateway-platform`（`cc_native.rs`）在入站没有非空 `diagnostics.previous_message_id`、且本次没换槽时，把它写进上游 `diagnostics`；换槽时写 `null`。
+  - 上游 `message.id` 由 `StreamOutcome.message_id`（`sse.rs`）、`NativeAnthropicMessageResult.message_id`（`wire/anthropic.rs`）与 `ClaudeUpstreamEventDecoder::last_message_id`（`cc_native.rs`）带出；`unified.rs` 新增进程内缓存 `SESSION_LAST_MESSAGE_IDS`（键为 `(session_key, account_id, slot_id)`，上限 8192 条，满了淘汰一半），在 4 条 Anthropic 成功路径记录，只记以 `msg_` 开头的 ID，官方辅助请求与 `count_tokens` 不记也不读。
+  - 影响提示：缓存只在进程内，重启或蓝绿切换后的第一轮不带 `previous_message_id`；只有同一 `(会话, 账号, 槽位)` 才会串联。
+- **验证**（合并提交 `fd6a7dd1d`，v2.0.167 之上仅此一个未发布合并）：
+  - GitHub Actions 在该提交上：`ci`、`rust` 通过（`rust` 即 `cargo fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`）。
+  - 本地在 `origin/dev` 上对 `gateway-sanitize` 手破 5 项：2 项被新增用例拦下（去掉“无来源签名的合理性检查”、让已知来源的签名也被剥离），3 项存活——`redacted_thinking` 的放行条件、“长度是 4 的倍数”、“字符集”这三条规则没有各自的反例（用例里的伪造签名长 22 个字符、含 `_`，被“长度 ≥ 24”先拦下了）。
+  - 已知缺口：`unified.rs` 里的接线——400 同槽重试的 `continue`、`previous_message_id` 的读取与 4 条成功路径的记录——没有用例，只有 `record` / `lookup` 两个函数、400 检测函数与 `cc_native.rs` 构造器（含换槽写 `null`）的单测。
+  - 未验证：真实上游对非标准 base64 签名与 `previous_message_id` 的行为；`ph24` 线上观察；Node 22 容器复跑；本地没有重跑 Rust 全量（以 GitHub Actions 为准）；本版不涉及 Node、`web/`、Go `worker/` 与 `deploy/payload.json`。
+
 ## 2.0.167 — 2026-12-11 · 补齐 Anthropic `web_search` 流式/非流式 1:1 保真、钉选 CRAG `6.0.18` 与调度器/蓝绿/租约稳定性修复（#3913、#3911、#3910、#3909、#3908）
 
 - **补齐 Anthropic `web_search` 流式与非流式 1:1 保真**（#3913）：

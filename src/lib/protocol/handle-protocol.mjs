@@ -1785,9 +1785,7 @@ export function createHandleProtocol(deps) {
           protocol === 'google.gemini' ||
           isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         const groupMismatch =
-          (prePlatform.ok &&
-            inboundGroupType !== prePlatform.platform &&
-            !(protocol === 'anthropic.messages' && inboundGroupType === 'gemini')) ||
+          (prePlatform.ok && inboundGroupType !== prePlatform.platform) ||
           (isGeminiRouted && inboundGroupType !== 'gemini' && rawInboundBackend !== 'api')
         if (groupMismatch) {
           stats.errors++
@@ -1809,7 +1807,12 @@ export function createHandleProtocol(deps) {
 
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
-    if (protocol === 'anthropic.messages' && req.apiKeyRecord?.group_type === 'gemini') {
+    // Unprefixed `claude-*` is never allowed onto Antigravity/Gemini.
+    if (
+      protocol === 'anthropic.messages' &&
+      req.apiKeyRecord?.group_type === 'gemini' &&
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+    ) {
       const buyerGemScope = resolveAfoBuyerScopeForReq(req)
       const bypassOwnerScope = buyerGemScope
         ? buyerGemScope.geminiOwnerScope
@@ -2020,9 +2023,7 @@ export function createHandleProtocol(deps) {
     // After the Desktop sign-in probe, which runs no model.
     if (!keyModelChecked && rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
     const earlyGateChannel =
-      protocol === 'google.gemini' ||
-      req.apiKeyRecord?.group_type === 'gemini' ||
-      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+      protocol === 'google.gemini' || isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         ? 'gemini'
         : detectInboundPlatform(inbound?.model).platform === 'openai'
           ? 'openai'

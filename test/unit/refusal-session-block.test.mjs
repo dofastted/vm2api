@@ -53,7 +53,8 @@ import {
   runProtocolIntercept,
   upstreamRiskClientError,
 } from '../../src/lib/protocol/intercept-gate.mjs'
-import { runUnifiedPreDispatch } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
+import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
+import { readRuntimeRefusalPolicyAsync, runUnifiedPreDispatch } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
 const SESSION = '2a3dcf96-1acf-47e6-b905-6ad739f8a010'
 
@@ -1362,6 +1363,53 @@ test('blocked-session retries return gentle per-reason copy by default and switc
     // Immediate upstreamRiskClientError also honors commercial_400_notice_enabled.
     const immediateDefault = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-1', defaultPolicy)
     assert.match(immediateDefault.body.error.message, /Unable to Respond/)
+    // Unable to Respond copy only claims a block that was actually recorded.
+    const notBlocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-3', defaultPolicy, {
+      sessionBlocked: false,
+      deviceBlocked: false,
+    })
+    assert.match(notBlocked.body.error.message, /Unable to Respond.*本次请求已拒绝/)
+    assert.doesNotMatch(notBlocked.body.error.message, /已封(?:禁|锁).*(?:会话|设备)/)
+    assert.deepEqual(notBlocked.body.error.details, { blocked_by: 'upstream', retryable: false })
+    const blocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-4', defaultPolicy, {
+      sessionBlocked: true,
+      deviceBlocked: false,
+    })
+    assert.equal(
+      blocked.body.error.message,
+      '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+    )
+    assert.match(resolveSessionBlockCopy({ reason: 'upstream:unable_to_respond' }).message, /已封锁当前会话/)
+    const deviceBlocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-5', defaultPolicy, {
+      sessionBlocked: false,
+      deviceBlocked: true,
+    })
+    assert.match(deviceBlocked.body.error.message, /Unable to Respond.*已封禁当前设备/)
+    assert.doesNotMatch(deviceBlocked.body.error.message, /已封锁当前会话|本次请求已拒绝/)
+    // Every commercial preset follows the recorded punishment, and panel previews carry no raw placeholders.
+    for (const preset of SESSION_BLOCK_COPY_PRESETS) {
+      const presetPolicy = {
+        ...defaultPolicy,
+        risk_audit: {
+          ...defaultPolicy.risk_audit,
+          commercial_400_notice_enabled: true,
+          commercial_400_preset: preset.id,
+        },
+      }
+      const free = upstreamRiskClientError('upstream:unable_to_respond', `req-free-${preset.id}`, presetPolicy, {
+        sessionBlocked: false,
+        deviceBlocked: false,
+      })
+      assert.match(free.body.error.message, /本次请求已拒绝/, preset.id)
+      assert.doesNotMatch(free.body.error.message, /封锁|封禁|has been blocked|\{punishment/, preset.id)
+      const held = upstreamRiskClientError('upstream:unable_to_respond', `req-held-${preset.id}`, presetPolicy, {
+        sessionBlocked: true,
+        deviceBlocked: false,
+      })
+      assert.match(held.body.error.message, /已封锁当前会话/, preset.id)
+      assert.doesNotMatch(preset.messages.unable_to_respond, /\{punishment/, `${preset.id} preview`)
+      assert.match(preset.messages.unable_to_respond, /已封锁当前会话/, `${preset.id} preview`)
+    }
     const immediateCommercial = upstreamRiskClientError('upstream:flagged_session', 'req-imm-2', commercialPolicy)
     assert.match(immediateCommercial.body.error.message, /自动化检测系统/)
     assert.equal(immediateCommercial.errorDetails.copy_preset, 'commercial_warn')
@@ -2401,6 +2449,8 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
         refusal_guard_enabled: true,
         refusal_device_block_enabled: true,
         refusal_session_block_enabled: true,
+        // The Gemini 429 session ban is opt-in since #3825.
+        refusal_gemini_429_block_enabled: true,
         risk_audit_policy: {
           ban_steps: [10, 10, 0],
           blocked_tools: [],
@@ -2592,9 +2642,9 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
       assert.equal(resSameSess.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
       assert.equal(streamAttempts.length, 1, 'blocked session must not reach scheduler on Gemini model')
 
-      // (b) Same session requesting Antigravity ag-claude-* on Google channel -> ALSO blocked at pre-dispatch!
+      // (b) Same session requesting Antigravity anti-claude-* on Google channel -> ALSO blocked at pre-dispatch!
       const resSameSessAgClaude = await runUnifiedPreDispatch({
-        inbound: { model: 'ag-claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
+        inbound: { model: 'anti-claude-sonnet-4-6', messages: [{ role: 'user', content: 'hi' }] },
         headers: { 'x-session-id': explicitSid },
         identity: { principal: 'key:key-gem-429', deviceId: explicitDev, sessionId: explicitSid },
         policy,
@@ -3156,4 +3206,35 @@ test('pre-dispatch isolates stateless Gemini 429 session blocks across shared [0
     })
     assert.equal(preB.action, 'allow', 'unrelated session B with shared system prompts must not be blocked by A')
   })
+})
+
+test('refusal_upstream_400_block_enabled off stops non-policy upstream 400 session blocks but keeps refusal blocks', () => {
+  const headers = { 'x-claude-code-session-id': SESSION }
+  const toolPair = { status: 400, body: { error: { type: 'invalid_request_error', message: 'invalid tool_use_id' } } }
+  const refusal = {
+    status: 400,
+    body: {
+      error: { type: 'invalid_request_error', message: 'Output blocked by content filtering policy (Usage Policy)' },
+    },
+  }
+  const run = (result, policy) => {
+    const calls = []
+    const logBag = {}
+    const devices = { blockSession: (_id, opts) => (calls.push(opts.reason), { expires_at: new Date().toISOString() }) }
+    recordUpstream400SessionBlock({ inbound: req('x'), headers, result, policy, devices, logBag })
+    return { calls, action: logBag.error_details?.upstream_400_action }
+  }
+  const defaults = { enabled: false, session_block_enabled: true }
+  assert.equal(run(toolPair, defaults).action, 'session_10m')
+  const off = { ...defaults, upstream_400_block_enabled: false }
+  assert.deepEqual(run(toolPair, off), { calls: [], action: 'skipped' })
+  assert.equal(run(refusal, off).action, 'session_10m')
+})
+
+test('the production async policy reader carries the upstream-400 switch saved in settings', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'refusal_400_switch' })
+  t.after(close)
+  // No settings handle: this is the path the gateway takes, and it only reads the keys it lists.
+  new SettingsRepo(db).set('refusal_upstream_400_block_enabled', false)
+  assert.equal((await readRuntimeRefusalPolicyAsync(null, { db })).upstream_400_block_enabled, false)
 })

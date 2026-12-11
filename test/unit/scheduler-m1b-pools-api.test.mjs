@@ -912,7 +912,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
       { node_type: 'codex_vm', node_id: 'vm-codex-1' },
     ])
 
-    // 1. ag-* is classified as 'gemini': VM-only pool must NOT match ag-claude-*; gemini_env matches raw upstream slug
+    // 1. anti-claude-* is classified as 'gemini': VM-only pool must NOT match anti-claude-*; gemini_env matches raw upstream slug
     const allKey = h.apiKeyStore.create({ name: 'all-key', group_type: 'all' })
     h.repo.setKeyBindings(allKey.id, [vmPool.id, gemPool.id], {
       defaultPoolId: vmPool.id,
@@ -924,7 +924,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     const vmAgDenied = resolvePoolAccessForKey({
       key: allKeyRec,
       requestedPoolId: vmPool.id,
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       vms: SAMPLE_VMS,
     })
@@ -934,7 +934,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     const gemAgAllowed = resolvePoolAccessForKey({
       key: allKeyRec,
       requestedPoolId: gemPool.id,
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       geminiEnvs: agGeminiEnvs,
     })
@@ -952,20 +952,38 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     assert.equal(allKeyBareClaudeDenied.ok, false)
     assert.equal(allKeyBareClaudeDenied.reason, 'empty_intersection')
 
-    // Dedicated group_type='gemini' key CAN route bare claude-* (Antigravity 3P) through gemini_env
+    // Dedicated group_type='gemini' key MUST NOT route bare claude-* or legacy ag-claude-*; must use anti-claude-*
     const gemOnlyKey = h.apiKeyStore.create({ name: 'gem-only-key', group_type: 'gemini' })
     h.repo.setKeyBindings(gemOnlyKey.id, [gemPool.id], { defaultPoolId: gemPool.id, bindingMode: 'strict_pool' })
     h.apiKeyStore.reload()
     const gemOnlyRec = h.apiKeyStore.getById(gemOnlyKey.id)
 
-    const gemBareClaudeOk = resolvePoolAccessForKey({
+    const gemBareClaudeDenied = resolvePoolAccessForKey({
       key: gemOnlyRec,
       model: 'claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       geminiEnvs: agGeminiEnvs,
     })
-    assert.equal(gemBareClaudeOk.ok, true)
-    assert.deepEqual(gemBareClaudeOk.allowedGeminiEnvIds, ['gem-ag-1'])
+    assert.equal(gemBareClaudeDenied.ok, false)
+    assert.equal(gemBareClaudeDenied.reason, 'empty_intersection')
+
+    const gemLegacyAgClaudeDenied = resolvePoolAccessForKey({
+      key: gemOnlyRec,
+      model: 'ag-claude-sonnet-4-6-high',
+      poolsRepo: h.repo,
+      geminiEnvs: agGeminiEnvs,
+    })
+    assert.equal(gemLegacyAgClaudeDenied.ok, false)
+    assert.equal(gemLegacyAgClaudeDenied.reason, 'empty_intersection')
+
+    const gemAntiClaudeOk = resolvePoolAccessForKey({
+      key: gemOnlyRec,
+      model: 'anti-claude-sonnet-4-6-high',
+      poolsRepo: h.repo,
+      geminiEnvs: agGeminiEnvs,
+    })
+    assert.equal(gemAntiClaudeOk.ok, true)
+    assert.deepEqual(gemAntiClaudeOk.allowedGeminiEnvIds, ['gem-ag-1'])
 
     // 2. api_endpoint: supports m.name (ApiEndpointsRepo shape), ep.prefix, and official kind='claude'/'openai' catalogs
     const apiEndpoints = [

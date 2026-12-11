@@ -2580,7 +2580,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
     release_ok(&eng, &pro_next.lease_id);
 
     let sibling_model = eng
-        .acquire(gem_req("sib_1", "ag-claude-sonnet-4-5", "sess_sib1"))
+        .acquire(gem_req("sib_1", "anti-claude-sonnet-4-5", "sess_sib1"))
         .await
         .unwrap();
     assert_eq!(
@@ -2629,7 +2629,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").3, 2);
 
     let pre3 = eng
-        .acquire(gem_req("pre_3", "ag-claude-sonnet-4-5", "sess_pre3"))
+        .acquire(gem_req("pre_3", "anti-claude-sonnet-4-5", "sess_pre3"))
         .await
         .unwrap();
     assert_eq!(pre3.selected_node.node_key, "gemini_env:g1");
@@ -2883,7 +2883,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
 
     // 3 consecutive pre-commit timeouts arrive while `healthy_stream` is still streaming in flight:
     // MUST remain model-scoped (zero whole-node cooldown on g1)!
-    for (idx, model) in ["gemini-2.5-pro", "ag-claude-opus-4-6", "gemini-3-pro"]
+    for (idx, model) in ["gemini-2.5-pro", "anti-claude-opus-4-6", "gemini-3-pro"]
         .into_iter()
         .enumerate()
     {
@@ -4152,9 +4152,9 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
         drained.penalty_upserts
     );
 
-    // 2. 3P model (`ag-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
+    // 2. 3P model (`anti-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
     let l_3p = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .expect("3p quota group must not be blocked by group:gemini quota_exhausted");
     assert_eq!(l_3p.selected_node.node_key, "gemini_env:g1");
@@ -4224,7 +4224,7 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
 
     // 1. A third-party model exhausts the weekly `3p` bucket ("Individual quota reached", ~72h reset).
     let l1 = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
@@ -4363,7 +4363,7 @@ async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_coo
 
     // 2. 3P request is unaffected (routes normally, not ProbeOne).
     let l_3p = eng
-        .acquire(gem_req("rl_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("rl_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
@@ -6012,4 +6012,71 @@ async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable_request() 
         "expected a group:fable penalty delete, got {:?}",
         second.penalty_deletes
     );
+}
+
+#[tokio::test]
+async fn verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 4, 8);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(scheduler_proto::MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+    eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("verification_required"))),
+                ..Default::default()
+            }],
+        },
+    );
+
+    // ControlPlane sync attempts to flip `schedulable = true` back -> DataPlane lock must hold!
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            }],
+        },
+    );
+
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert!(!g1_live.schedulable);
+    assert_eq!(
+        g1_live.unschedulable_reason.as_deref(),
+        Some("verification_required")
+    );
+
+    let mut gem_req = req("req_vr", "__virtual_gemini__", "gemini-2.5-pro", "sess_vr");
+    gem_req.model_family = ModelFamily::Gemini;
+    gem_req.protocol = CompactString::const_new("gemini");
+    gem_req.no_queue = true;
+    assert!(eng.acquire(gem_req).await.is_err());
 }
