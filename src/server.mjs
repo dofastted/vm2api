@@ -60,6 +60,7 @@ import {
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
 import {
+  apiKeyFromQuery,
   extractApiKey,
   timingSafeEqualStr,
   createRateLimiter,
@@ -1563,7 +1564,7 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
     return false
   }
   // Master env API key — unlimited admin unless KIN_RATE_CAP is explicitly configured
-  if (timingSafeEqualStr(token, cfg.api_key)) {
+  if (timingSafeEqualStr(token, cfg.api_key) && !(token === req.presentedApiKey && apiKeyFromQuery(req))) {
     if (cfg.limits.rate_capacity_explicit && !allowRate(token)) {
       return rejectAuth(
         req,
@@ -1701,7 +1702,7 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
     })
     return false
   }
-  if (timingSafeEqualStr(token, cfg.api_key)) {
+  if (timingSafeEqualStr(token, cfg.api_key) && !(token === req.presentedApiKey && apiKeyFromQuery(req))) {
     if (cfg.limits.rate_capacity_explicit && !allowRate(token)) {
       return rejectAuth(
         req,

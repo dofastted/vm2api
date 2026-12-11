@@ -68,6 +68,13 @@ export function hashPassword(password) {
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`
 }
 
+let dummyHash = null
+/** Hash work for a username that does not exist, so response time does not reveal which names do. */
+function burnPasswordCheck(password) {
+  dummyHash ||= hashPassword('vm2api-no-such-user')
+  verifyPassword(password, dummyHash)
+}
+
 export function verifyPassword(password, stored) {
   const parts = String(stored || '').split('$')
   if (parts[0] !== 'scrypt' || parts.length !== 6) return false
@@ -254,7 +261,10 @@ export class PanelUserStore {
 
   authenticate(username, password) {
     const rec = this.repo.getByUsername(username)
-    if (!rec || rec.enabled === false) return null
+    if (!rec || rec.enabled === false) {
+      burnPasswordCheck(password)
+      return null
+    }
     if (!verifyPassword(password, rec.password_hash)) return null
     const touched = this.repo.touchLastLogin(rec.id, nowIso())
     if (!touched || touched.enabled === false) return null
@@ -263,7 +273,10 @@ export class PanelUserStore {
 
   async authenticateAsync(username, password) {
     const rec = await this.repo.getByUsernameAsync(username)
-    if (!rec || rec.enabled === false) return null
+    if (!rec || rec.enabled === false) {
+      burnPasswordCheck(password)
+      return null
+    }
     if (!verifyPassword(password, rec.password_hash)) return null
     const touched = await this.repo.touchLastLoginAsync(rec.id, nowIso())
     if (!touched || touched.enabled === false) return null

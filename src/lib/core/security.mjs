@@ -60,6 +60,17 @@ export function extractApiKey(req) {
   return ''
 }
 
+/**
+ * True when the presented API key could only have come from the `?key=` query string (no key header).
+ * The master key is refused there: URLs end up in proxy and access logs.
+ */
+export function apiKeyFromQuery(req) {
+  const auth = req?.headers?.authorization
+  if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) return false
+  if (req?.headers?.['x-api-key'] || req?.headers?.['x-goog-api-key']) return false
+  return true
+}
+
 const MAX_RATE_LIMIT_BUCKETS = 10_000
 
 /** Simple token bucket per key; non-positive capacity or refill disables throttling. */
@@ -1358,6 +1369,46 @@ function parseCookie(header) {
     if (k) out[k] = decodeCookieValue(v)
   }
   return out
+}
+
+/**
+ * CSRF guard for panel writes authenticated only by the session cookie (SameSite=Lax lets sibling
+ * subdomains through). A state-changing request must not be cross-site or same-site-but-cross-origin:
+ * Sec-Fetch-Site, when sent, must be same-origin/none, and an Origin header, when sent, must match the
+ * request Host or VM2API_PANEL_ALLOWED_ORIGINS. Bearer / x-panel-token / API-key callers are not
+ * affected: a browser cannot attach those cross-origin without CORS.
+ * Returns null when allowed, else a short reason.
+ */
+export function panelCookieCsrfViolation(req, env = process.env) {
+  const method = String(req?.method || 'GET').toUpperCase()
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return null
+  const h = req?.headers || {}
+  const auth = String(h.authorization || '')
+  if (auth.toLowerCase().startsWith('bearer ')) return null
+  if (h['x-panel-token'] || h['x-api-key'] || h['x-goog-api-key']) return null
+  const cookies = parseCookie(h.cookie)
+  if (!cookies.kin_panel_token && !cookies.kin_console_token) return null
+  const site = String(h['sec-fetch-site'] || '').toLowerCase()
+  if (site && site !== 'same-origin' && site !== 'none') return `sec-fetch-site=${site}`
+  const origin = String(h.origin || '').trim()
+  if (!origin || origin === 'null') return origin === 'null' ? 'origin=null' : null
+  let originHost = ''
+  try {
+    originHost = new URL(origin).host.toLowerCase()
+  } catch {
+    return 'origin=invalid'
+  }
+  const host = String(h['x-forwarded-host'] || h.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase()
+  if (host && originHost === host) return null
+  const allowed = String(env?.VM2API_PANEL_ALLOWED_ORIGINS || '')
+    .split(/[\s,]+/)
+    .map((s) => s.trim().toLowerCase().replace(/\/+$/, ''))
+    .filter(Boolean)
+  if (allowed.includes(origin.toLowerCase().replace(/\/+$/, ''))) return null
+  return `origin=${originHost}`
 }
 
 /** Extract panel session token: Bearer → x-panel-token → Cookie */

@@ -12,8 +12,12 @@ import {
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { createPanelLoginLimiter, loginClientIp } from './panel-login-limit.mjs'
+
+const panelLoginLimiter = createPanelLoginLimiter()
 import {
   verifyPanelLogin,
+  panelCookieCsrfViolation,
   createPanelSessionAsync,
   extractPanelToken,
   panelSessionCookie,
@@ -2905,10 +2909,21 @@ export function createPanelHandler(ctx) {
       const body = await readBody(req, 4096)
       const username = body.username || body.user || body.u || ''
       const password = body.password || body.pass || body.p || ''
+      const loginIp = loginClientIp(req)
+      const throttled = panelLoginLimiter.check(loginIp, username)
+      if (throttled) {
+        if (typeof res.setHeader === 'function') res.setHeader('Retry-After', String(throttled.retryAfterSec))
+        return json(res, 429, {
+          ok: false,
+          error: { message: '登录失败次数过多，请稍后再试', code: 'login_throttled', type: 'auth' },
+        })
+      }
       const authed = verifyPanelLogin(username, password)
       if (!authed) {
+        panelLoginLimiter.fail(loginIp, username)
         return json(res, 401, { ok: false, error: { message: '用户名或密码错误', type: 'auth' } })
       }
+      panelLoginLimiter.succeed(loginIp, username)
       let needsCode = false
       try {
         needsCode = isTwoFactorEnabled(authed.username)
@@ -3029,6 +3044,13 @@ export function createPanelHandler(ctx) {
               status: 403,
             }).body,
           )
+        }
+        const csrf = panelCookieCsrfViolation(req)
+        if (csrf) {
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'cross_origin_write', message: 'Cross-origin panel write refused', type: 'permission' },
+          })
         }
       }
       if (req.method === 'GET' && p === '/api/panel/me') {
@@ -4153,14 +4175,17 @@ export function createPanelHandler(ctx) {
           const proxyUrl = Object.prototype.hasOwnProperty.call(body || {}, 'proxy_id')
             ? resolveConsoleProxyUrl(proxyPool, body.proxy_id)
             : saved?.proxy_url || body?.proxy_url
+          // A saved key (and its headers) only ever goes to its own saved base URL.
+          const bodyBase = String(body?.base_url || '').trim()
+          const savedSecrets = saved && (!bodyBase || bodyBase === String(saved.base_url || '').trim()) ? saved : null
           const result = await fetchUpstreamModels({
             cfg,
             kind: body?.kind,
             protocol: body?.protocol || saved?.protocol,
-            base_url: body?.base_url || saved?.base_url,
-            api_key: body?.api_key || saved?.api_key,
+            base_url: bodyBase || saved?.base_url,
+            api_key: body?.api_key || savedSecrets?.api_key,
             proxy_url: proxyUrl,
-            headers: body?.headers ?? saved?.headers,
+            headers: body?.headers ?? savedSecrets?.headers,
             auth_scheme: body?.auth_scheme || body?.authScheme || saved?.auth_scheme,
             forward: ctx.forwardApi,
           })
@@ -11547,7 +11572,9 @@ export function createPanelHandler(ctx) {
         const baseUrl = String(body?.base_url || current.base_url || '').trim()
         const typedKey = String(body?.api_key || '').trim()
         const stored = readJevConfig((key, fallback) => new SettingsRepo().get(key, fallback))
-        const apiKey = typedKey || stored.api_keys[0] || ''
+        // The stored key only ever goes to the stored base URL: a caller-supplied base_url must bring its own key.
+        const sameBase = !String(body?.base_url || '').trim() || baseUrl === String(current.base_url || '').trim()
+        const apiKey = typedKey || (sameBase ? stored.api_keys[0] : '') || ''
         try {
           const listed = await listDecisionModels(baseUrl, apiKey, Number(body?.timeout_ms) || current.timeout_ms)
           return json(res, 200, panel.ok({ models: listed.models, url: listed.url }))

@@ -5696,7 +5696,8 @@ export function createHandleProtocol(deps) {
     const clientBody = hidePersonaUsageOnMessage(maskedPoolBody, personaHideTokens, cacheTtl)
     if (protocol === 'anthropic.messages') {
       output = { ...clientBody }
-      if (String(req.headers['x-kin-debug'] || '') === '1') {
+      // Slot/account ids are operator data: only the master key may ask for them.
+      if (req.apiKeyKind === 'master' && String(req.headers['x-kin-debug'] || '') === '1') {
         output.kin = {
           vm_id: result.vmId,
           account_id: result.accountId,
