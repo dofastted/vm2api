@@ -640,6 +640,41 @@ test('a caller cannot turn on body_policy through headers or body (#1321)', asyn
   assert.ok(wire.includes('x-anthropic-billing-header'))
 })
 
+test('official_full keeps a third-party CC 2.1.337 role=system turn except its # Environment section', async () => {
+  // Real 2.1.337 shape: hook context, language, date and tool notes share one block with # Environment.
+  const turn = [
+    'SessionStart hook additional context: HOOKCTX-4242',
+    '# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /tmp/kcs-caller-cwd\n - Platform: linux\n - Shell: bash',
+    'You are powered by the model named Haiku 5.5. The exact model ID is claude-haiku-5-5.',
+    '# Language\nAlways respond in Chinese.',
+    '<total_tokens>15000000 tokens left</total_tokens>',
+    'UserPromptSubmit hook additional context: UPSCTX-5353',
+    "Today's date is 2026-12-12.",
+    '# Advisor Tool\n\nYou have access to an `advisor` tool.',
+  ].join('\n\n')
+  const { response, outbound } = await apiBackendHop({
+    body: {
+      model: 'claude-haiku-4-5',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'ok?' }] },
+        { role: 'system', content: [{ type: 'text', text: turn }], output_config: { effort: 'medium' } },
+      ],
+    },
+  })
+  assert.equal(response.status, 200)
+  const shape = JSON.stringify(outbound.messages)
+  assert.equal(
+    outbound.messages.some((m) => m.role === 'system'),
+    false,
+    shape,
+  )
+  const userText = JSON.stringify(outbound.messages.filter((m) => m.role === 'user'))
+  for (const kept of ['HOOKCTX-4242', 'UPSCTX-5353', '# Language', "Today's date is 2026-12-12.", '# Advisor Tool']) {
+    assert.ok(userText.includes(kept), `${kept} must reach the user turn: ${shape}`)
+  }
+  assert.equal(JSON.stringify(outbound).includes('/tmp/kcs-caller-cwd'), false, 'caller # Environment is dropped')
+})
+
 test('OAuth cli-hop applies the resolved Protocol custom persona template', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-persona-'))
   const routingFile = path.join(root, 'routing.json')

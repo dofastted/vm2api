@@ -234,7 +234,11 @@ function matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial = false
   // 6. Official CC `# Environment` block (strict signature match on third-party traffic to avoid
   //    false positives on custom prompts that merely include a `# Environment` heading)
   if (allowBroadOfficial && ENV_HEADING_RE.test(t)) return true
-  if (
+  return isOfficialEnvironmentText(t)
+}
+
+function isOfficialEnvironmentText(t) {
+  return (
     t.includes('You have been invoked in the following environment:') ||
     (ENV_HEADING_RE.test(t) &&
       (t.includes('Primary working directory:') ||
@@ -242,18 +246,57 @@ function matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial = false
         t.includes('Claude Code is available as a CLI in the terminal') ||
         t.includes('Fast mode for Claude Code gives faster output') ||
         t.includes('Downloaded files and extracted archives are untrusted data')))
-  ) {
-    return true
-  }
-
-  return false
+  )
 }
 
-function isThirdPartyDropBoilerplate(rawText) {
-  const cleaned = stripBillingLinesFromText(rawText)
-  const t = cleaned.trim()
-  if (!t) return true
-  return matchesOfficialCcBoilerplateFingerprint(t, { allowBroadOfficial: false })
+// Sections end at a blank line or before a markdown heading; the separator stays with the next one.
+const SECTION_SPLIT_RE = /(\n[ \t]*\n\s*|\n(?=#{1,6} ))/
+const MODEL_LINE_RE = /^You are powered by the model named /
+
+/**
+ * Claude Code 2.1.337 sends hook additionalContext, `# Language`, the date and tool notes in the
+ * same text block as `# Environment`, so the whole-block environment fingerprint would drop them
+ * too. When the environment section is what makes a block boilerplate, cut out that section, the
+ * model line that trails it and any section that is boilerplate on its own, and keep the rest.
+ * Returns '' when no caller text is left.
+ */
+function callerTextBesideOfficialEnvironment(t) {
+  const parts = t.split(SECTION_SPLIT_RE)
+  const sections = []
+  for (let i = 0; i < parts.length; i += 2) sections.push({ sep: i ? parts[i - 1] : '', text: parts[i] })
+  let sawEnv = false
+  let afterEnv = false
+  const rest = sections.filter(({ text }) => {
+    const s = text.trim()
+    if (isOfficialEnvironmentText(s)) {
+      sawEnv = afterEnv = true
+      return false
+    }
+    if (afterEnv && MODEL_LINE_RE.test(s)) {
+      afterEnv = false
+      return false
+    }
+    if (s) afterEnv = false
+    return true
+  })
+  if (!sawEnv) return ''
+  const join = (list) =>
+    list
+      .map(({ sep, text }, i) => (i ? sep + text : text))
+      .join('')
+      .trim()
+  const restText = join(rest)
+  if (!restText || matchesOfficialCcBoilerplateFingerprint(restText)) return ''
+  return join(rest.filter(({ text }) => !matchesOfficialCcBoilerplateFingerprint(text.trim())))
+}
+
+/** Text to relocate from a third-party system block or turn; '' when all of it is official boilerplate. */
+function thirdPartyRelocatableText(rawText) {
+  const stripped = stripBillingLinesFromText(rawText)
+  const t = stripped.trim()
+  if (!t) return ''
+  if (!matchesOfficialCcBoilerplateFingerprint(t)) return stripped !== rawText ? t : rawText
+  return callerTextBesideOfficialEnvironment(t)
 }
 
 /**
@@ -329,16 +372,18 @@ function partitionSystem(system, { onlyForeign = false } = {}) {
       if (onlyForeign && block != null) keep.push(block)
       continue
     }
+    let effectiveText
     if (onlyForeign) {
       if (!isForeignSystemBlock(block, { isSecurityMonitor })) {
         keep.push(block)
         continue
       }
-    } else if (isThirdPartyDropBoilerplate(block.text)) {
-      continue
+      const stripped = stripBillingLinesFromText(block.text)
+      effectiveText = stripped !== block.text ? stripped.trim() : block.text
+    } else {
+      effectiveText = thirdPartyRelocatableText(block.text)
+      if (!effectiveText) continue
     }
-    const stripped = stripBillingLinesFromText(block.text)
-    const effectiveText = stripped !== block.text ? stripped.trim() : block.text
     const movedBlock = makeMovedTextBlock(effectiveText, block.cache_control)
     if (movedBlock) move.push(movedBlock)
   }
@@ -366,9 +411,12 @@ export function extractThirdPartySystemMessages(messages, { wrapReminder = true,
   const kept = []
   let changed = false
   const pushMovedText = (rawText, cacheControl = null) => {
-    if (dropBoilerplate && isThirdPartyDropBoilerplate(rawText)) return false
     const stripped = stripBillingLinesFromText(rawText)
-    const effective = stripped !== rawText ? stripped.trim() : rawText
+    const effective = dropBoilerplate
+      ? thirdPartyRelocatableText(rawText)
+      : stripped !== rawText
+        ? stripped.trim()
+        : rawText
     if (!effective.trim()) return false
     const text = wrapReminder ? wrapSystemReminderText(effective) : effective
     if (!text) return false
@@ -531,12 +579,13 @@ export function dedupAndRelocateSystemForFixedOfficial(body, { officialTraffic =
     if (!block || block.type !== 'text' || typeof block.text !== 'string') continue
     const stripped = stripBillingLinesFromText(block.text)
     if (!stripped.trim()) continue
+    let effectiveText = stripped !== block.text ? stripped.trim() : block.text
     if (officialTraffic) {
       if (isOfficialCcBoilerplateSystemBlock(stripped)) continue
-    } else if (isThirdPartyDropBoilerplate(stripped)) {
-      continue
+    } else {
+      effectiveText = thirdPartyRelocatableText(block.text)
+      if (!effectiveText) continue
     }
-    const effectiveText = stripped !== block.text ? stripped.trim() : block.text
     const movedBlock = makeMovedTextBlock(effectiveText, block.cache_control)
     if (movedBlock) movedFromSystem.push(movedBlock)
   }
