@@ -2313,6 +2313,8 @@ export function reconcileGeminiAccountCheck(
         provider: 'gemini',
         isHealthy: false,
         state: 'oauth_client_mismatch',
+        reason: 'oauth_client_mismatch',
+        detail: endDetail,
       })
     } catch {}
     void healthRt
@@ -2392,6 +2394,8 @@ export function reconcileGeminiAccountCheck(
           provider: 'gemini',
           isHealthy: false,
           state: eligibility,
+          reason: eligibility,
+          detail: account?.error_message || account?.error_code || upstreamReason || eligibility,
         })
       } catch {}
       void healthRt
@@ -3504,32 +3508,56 @@ export function createGeminiPanelHandler({
       clearTimeout(timeoutTimer)
       run.deadline = now() + PANEL_TEST_RUN_TTL_MS
       if (!run.cancelled && run.state === 'completed') {
-        void (async () => {
-          let stateChanged = false
+        const recoveryWork = (async () => {
           try {
-            const clearedRes = await callHost('clear-eligibility', { id: envId, verified: true }).catch(() => null)
-            if (clearedRes?.cleared) stateChanged = true
+            await callHost('clear-eligibility', { id: envId, verified: true }).catch(() => null)
           } catch {}
           try {
+            const prefSnap = slotPrefs.get?.(envId) ?? slotPrefs.resolved(envId) ?? null
             const prevUnsched = slotPrefs.resolved(envId)?.unschedulable ?? null
-            if (prevUnsched && AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS.has(prevUnsched.reason)) {
-              cancelPendingGeminiAutoStop(envId, {
-                actor: 'system',
-                reason: 'test_chat_recovered',
-                clear: true,
-              })
+            const hadAutoStopCompleted = prefSnap?.auto_stop?.state === 'completed'
+            cancelPendingGeminiAutoStop(envId, {
+              actor: 'system',
+              reason: 'test_chat_recovered',
+              clear: true,
+            })
+            if (prevUnsched) {
               slotPrefs.clearUnschedulable(envId)
-              stateChanged = true
+            }
+            if (prefSnap?.schedulable === false && (prevUnsched || hadAutoStopCompleted)) {
+              slotPrefs.patch(envId, { schedulable: true, unschedulable: null })
             }
           } catch {}
           try {
-            await geminiScheduler?.clearRestriction?.(envId)
+            await geminiScheduler?.clearRestriction?.(envId, { clearBan: true })
           } catch {}
-          if (stateChanged) {
-            geminiScheduler?.invalidateCatalogCache?.()
-            await triggerSchedulerSync('gemini_test_chat_recovered').catch(() => {})
-          }
+          try {
+            const healthRt =
+              (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
+            await healthRt
+              ?.observeCredentialHealth?.({
+                node_key: formatNodeKey('gemini_env', envId),
+                source: 'test_chat',
+                http_status: 200,
+              })
+              .catch(() => {})
+          } catch {}
+          try {
+            lifecycleTracker?.onCredentialStateChange?.({
+              slotId: canonicalSlotId(envId, 'gemini'),
+              provider: 'gemini',
+              isHealthy: true,
+              state: 'authorized',
+              reason: 'test_chat_recovered',
+              actor: 'system',
+            })
+          } catch {}
+          invalidateInventoryCache(envId)
+          geminiScheduler?.invalidateCatalogCache?.()
+          await triggerSchedulerSync('gemini_test_chat_recovered').catch(() => {})
         })()
+        run._recoveryPromise = recoveryWork
+        void recoveryWork
       }
     }
 
@@ -6167,6 +6195,80 @@ export function createGeminiPanelHandler({
         const localRun = panelTestRuns.get(id)
         if (localRun && localRun.id === runId) {
           if (req.method === 'GET') {
+            if (localRun.state === 'completed' && !localRun.cancelled) {
+              if (localRun._recoveryPromise) {
+                await Promise.race([
+                  localRun._recoveryPromise.catch(() => {}),
+                  new Promise((resolve) => {
+                    const t = setTimeout(resolve, 6_000)
+                    t.unref?.()
+                  }),
+                ])
+              }
+              if (!localRun._refreshOnCompletePromise) {
+                localRun._refreshOnCompletePromise = (async () => {
+                  try {
+                    const envNow = await callHost('get', { id }).catch(() => null)
+                    if (!envNow || typeof envNow !== 'object' || envNow.auth_state !== 'authorized') return
+                    const ownerUserId = envOwnerOf(id)
+                    let refreshed = null
+                    if (envNow.proxy_id) {
+                      const pool = proxyPool()
+                      const proxyUrl = proxyFor(pool, envNow.proxy_id, { ownerUserId })
+                      const egressOptions = proxyEgressOptionsFor(pool, envNow.proxy_id, { ownerUserId })
+                      refreshed = await callHost('refresh', {
+                        id,
+                        proxy_id: envNow.proxy_id,
+                        proxy_url: proxyUrl,
+                        ...(egressOptions ? { egress_options: egressOptions } : {}),
+                        force_pull_models: true,
+                      }).catch(() => null)
+                    }
+                    const latestEnv = refreshed && typeof refreshed === 'object' && refreshed.id ? refreshed : envNow
+                    if (latestEnv === refreshed) {
+                      reconcileGeminiAccountCheck(id, latestEnv, {
+                        slotPrefs,
+                        geminiScheduler,
+                        slotRegistry,
+                        lifecycleTracker,
+                        deadSlotReaper,
+                        getRoutingConfig,
+                        getSchedulerRuntime,
+                        ownerUserId,
+                        manual: true,
+                      })
+                    }
+                    const healthy = isGeminiEnvCredentialHealthy(latestEnv)
+                    if (
+                      healthy &&
+                      lifecycleTracker &&
+                      !lifecycleTracker.getSlotLifecycleSummary?.(canonicalSlotId(id, 'gemini')) &&
+                      typeof lifecycleTracker.onCredentialLoaded === 'function'
+                    ) {
+                      syncGeminiSlotAndLifecycle(latestEnv, {
+                        loaded: true,
+                        ownerUserId,
+                        loadSource: 'test_chat_recovered',
+                        actor: 'system',
+                      })
+                    } else {
+                      syncGeminiSlotAndLifecycle(latestEnv, { loaded: healthy, ownerUserId, actor: 'system' })
+                    }
+                    syncDiscoveredAgySlotModels(latestEnv)
+                    invalidateInventoryCache(id)
+                    geminiScheduler?.invalidateCatalogCache?.()
+                    await triggerSchedulerSync('gemini_test_chat_refreshed').catch(() => {})
+                  } catch {}
+                })()
+              }
+              await Promise.race([
+                localRun._refreshOnCompletePromise.catch(() => {}),
+                new Promise((resolve) => {
+                  const t = setTimeout(resolve, 10_000)
+                  t.unref?.()
+                }),
+              ])
+            }
             return ok(
               runView({
                 state: localRun.state,
@@ -6418,16 +6520,33 @@ export function createGeminiPanelHandler({
               availableTiers: modelEffortInfo?.supported_efforts?.length ? modelEffortInfo.supported_efforts : null,
             })
           : null
-        const resolved = rawEnvModels.length
-          ? resolveUpstreamModel(model, rawEnvModels, {
-              allowUnprefixedNonGemini: true,
-              catalogIndex: envCatalogIdx,
-              requestedEffort,
-              defaultEffort,
-              thinkingDisabled: thinkingDisabledReq,
-              aliasMap: getGeminiPolicyAliasMap(activeModelPolicy),
-            })
-          : null
+        const policyTargetId = usePolicyModel ? modelBaseId : model
+        const canDirectPolicyProbe =
+          !isBlockedUpstreamGeminiModel(model) &&
+          (isGeminiModelEnabled(activeModelPolicy, model, { effort: requestedEffort }) ||
+            isGeminiModelEnabled(activeModelPolicy, policyTargetId, { effort: requestedEffort }) ||
+            isGeminiCatalogModelEnabled(activeModelPolicy, policyTargetId))
+        const resolved =
+          (rawEnvModels.length
+            ? resolveUpstreamModel(model, rawEnvModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: envCatalogIdx,
+                requestedEffort,
+                defaultEffort,
+                thinkingDisabled: thinkingDisabledReq,
+                aliasMap: getGeminiPolicyAliasMap(activeModelPolicy),
+              })
+            : null) ||
+          (canDirectPolicyProbe
+            ? resolveUpstreamModel(model, [model], {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: envCatalogIdx,
+                requestedEffort,
+                defaultEffort,
+                thinkingDisabled: thinkingDisabledReq,
+                aliasMap: getGeminiPolicyAliasMap(activeModelPolicy),
+              })
+            : null)
         const loopbackTarget = resolveTestChatLoopback()
         if (!loopbackTarget) {
           throw hostError('gemini_loopback_unavailable', 503)

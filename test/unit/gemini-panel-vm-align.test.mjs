@@ -8,6 +8,7 @@ import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
 function makeReq(method, url) {
   const req = new EventEmitter()
@@ -464,4 +465,148 @@ test('Gemini panel DELETE requests deferOnFailure, surfaces reclaim_pending, fai
   assert.equal(resApiKey.status, 200)
   assert.deepEqual(deletedIds, [apiKeyEnv.id])
   assert.deepEqual(resApiKey.body.data, { deleted: true, seat_released: false })
+})
+
+test('SchedulerRuntime.liveNodeState preserves health_mode and health_verdict through GET /api/panel/gemini', async (t) => {
+  const settingsMap = new Map()
+  const slotPrefs = createGeminiSlotPrefs({
+    settingsRepo: {
+      get: (k, f) => (settingsMap.has(k) ? settingsMap.get(k) : f),
+      set: (k, v) => settingsMap.set(k, v),
+    },
+  })
+  const geminiOwnersRepo = { getOwner: () => null, setOwner: () => {}, remove: () => {} }
+  const panelUsers = { getById: () => null }
+  const verdict = {
+    credential: { kind: 'suspected_ban' },
+    capacity: [],
+    path: { kind: 'healthy' },
+    quarantined: true,
+    operator_pause: null,
+    findings: [
+      {
+        axis: 'credential',
+        code: 'ban_suspected',
+        scope: { kind: 'account' },
+        channel: 'gemini_host',
+        source: 'inference',
+        strikes: { count: 1, threshold: 2 },
+      },
+    ],
+  }
+  const envs = [
+    {
+      id: 'gem-health-01',
+      name: 'Gemini Health 01',
+      proxy_id: 'px-01',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      schedulable: true,
+      runtime_ready: true,
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      account: { state: 'ok', email: 'gh1@example.com', quotas: [], credits: [] },
+    },
+    {
+      id: 'gem-health-legacy',
+      name: 'Gemini Legacy',
+      proxy_id: 'px-01',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      schedulable: true,
+      runtime_ready: true,
+      models_discovered: true,
+      models: ['gemini-2.5-pro'],
+      account: { state: 'ok', email: 'gh2@example.com', quotas: [], credits: [] },
+    },
+  ]
+  const fakeClient = {
+    stopped: false,
+    isStandby: false,
+    async start() {
+      return { ok: true }
+    },
+    async stop() {},
+    async syncConfig({ config_version }) {
+      return { ok: true, applied: true, config_version }
+    },
+    async liveSnapshot() {
+      return {
+        ok: true,
+        nodes: [
+          {
+            node_key: 'gemini_env:gem-health-01',
+            main_pool: 'google',
+            availability_state: 'unavailable',
+            restricted: false,
+            unavailable_reasons: ['ban_suspected'],
+            schedulable: false,
+            health_mode: 'enforce',
+            health_verdict: verdict,
+          },
+          {
+            node_key: 'gemini_env:gem-health-legacy',
+            main_pool: 'google',
+            availability_state: 'available',
+            restricted: false,
+            schedulable: true,
+          },
+        ],
+      }
+    },
+    async pushTelemetry() {
+      return { ok: true, updated: 0 }
+    },
+  }
+  const schedulerRuntime = createSchedulerRuntime({
+    client: fakeClient,
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+  })
+  t.after(async () => {
+    await schedulerRuntime.shutdown({ drain: false, stopProcess: false })
+  })
+  await schedulerRuntime.start({ waitMs: 1000, startLoops: false })
+  await schedulerRuntime.fetchLiveSnapshot({ force: true })
+
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-01', enabled: true, status: 'ok', owner_user_id: null }] }),
+    getProxyByIdWithAuth: () => ({ url: 'socks5://192.0.2.10:1080' }),
+  }
+  const poolScheduler = { inflight: new Map() }
+  const geminiScheduler = createGeminiScheduler({
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    poolScheduler,
+    schedulerRuntime,
+    geminiOwnersRepo,
+    slotPrefs,
+  })
+  const handler = createGeminiPanelHandler({
+    json: jsonResponder,
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    poolScheduler: () => poolScheduler,
+    geminiOwnersRepo,
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler,
+    panelUsers,
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+  })
+
+  const res = makeRes()
+  await handler(makeReq('GET', '/api/panel/gemini'), res, '/api/panel/gemini')
+  assert.equal(res.status, 200)
+  const byId = new Map(res.body.data.environments.map((e) => [e.id, e]))
+  assert.equal(byId.get('gem-health-01').health_mode, 'enforce')
+  assert.deepEqual(byId.get('gem-health-01').health_verdict, verdict)
+  assert.equal(byId.get('gem-health-legacy').health_mode, null)
+  assert.equal(byId.get('gem-health-legacy').health_verdict, null)
 })

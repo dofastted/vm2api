@@ -234,6 +234,9 @@ export function formatLifecycleSummary(row, nowMs = Date.now()) {
     load_source: cleanStr(row.load_source),
     actor: cleanStr(row.actor),
     status: cleanStr(row.status) || 'active',
+    last_state: cleanStr(row.last_state),
+    last_reason: cleanStr(row.last_reason),
+    last_detail: cleanStr(row.last_detail),
     loaded_at: String(row.loaded_at),
     first_used_at: cleanStr(row.first_used_at),
     last_used_at: cleanStr(row.last_used_at),
@@ -1001,9 +1004,16 @@ export function createCredentialLifecycleTracker({
         row.active_since = atIso
       }
       if (nextState) row.last_state = nextState
+      row.last_reason = null
+      row.last_detail = null
     } else {
       settleActiveWindow(row, atIso)
       if (nextState) row.last_state = nextState
+      const cleanReason = cleanStr(reason)
+      const cleanDetail = cleanStr(detail)
+      if (cleanReason) row.last_reason = cleanReason
+      else if (nextState) row.last_reason = nextState
+      if (cleanDetail) row.last_detail = cleanDetail
     }
 
     row.updated_at = atIso

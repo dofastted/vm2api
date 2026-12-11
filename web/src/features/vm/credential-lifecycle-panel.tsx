@@ -251,6 +251,31 @@ export function CredentialLifecyclePanel({
             </div>
           ) : null}
         </div>
+      ) : lifecycle &&
+        (lifecycle.current_health_reason ||
+          lifecycle.current_health_detail ||
+          lifecycle.last_reason ||
+          lifecycle.last_detail) ? (
+        <div
+          className={cn(
+            'rounded-lg border px-2.5 py-1.5 text-xs',
+            lifecycle.current_availability === 'unavailable'
+              ? 'border-[color:var(--status-bad)]/30 bg-[color:var(--status-bad-bg)] text-[color:var(--status-bad)]'
+              : 'border-border/60 bg-muted/35 text-muted-foreground'
+          )}
+        >
+          <div className='font-medium'>
+            当前状态：
+            {lifecycleEndReasonLabel(
+              lifecycle.current_health_reason || lifecycle.last_reason
+            )}
+          </div>
+          {lifecycle.current_health_detail || lifecycle.last_detail ? (
+            <div className='mt-0.5 font-mono text-[11px] break-all opacity-90'>
+              {lifecycle.current_health_detail || lifecycle.last_detail}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {lifecycle ? (

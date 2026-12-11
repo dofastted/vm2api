@@ -5220,24 +5220,148 @@ export function createPanelHandler(ctx) {
           limit,
           offset,
         }
+        const enrichLifecycles = async (rawItems) => {
+          if (!Array.isArray(rawItems) || !rawItems.length) return []
+          let vmsById = new Map()
+          try {
+            const list = listVms(cfg.paths.project)
+            if (Array.isArray(list)) {
+              vmsById = new Map(list.filter((v) => v?.id).map((v) => [v.id, v]))
+            }
+          } catch {}
+          let geminiById = new Map()
+          try {
+            const envs =
+              typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+            if (Array.isArray(envs)) {
+              geminiById = new Map(envs.filter((e) => e?.id).map((e) => [e.id, e]))
+            }
+          } catch {}
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime || null
+          let liveNodesByKey = new Map()
+          try {
+            const liveSnap = typeof rt?.liveSnapshot === 'function' ? await rt.liveSnapshot().catch(() => null) : null
+            if (Array.isArray(liveSnap?.nodes)) {
+              liveNodesByKey = new Map(liveSnap.nodes.filter((n) => n?.node_key).map((n) => [n.node_key, n]))
+            }
+          } catch {}
+          return rawItems.map((item) => {
+            if (!item || typeof item !== 'object') return item
+            const slotId = String(item.slot_id || '').trim()
+            const isGemini = item.provider === 'gemini' || slotId.startsWith('gemini:')
+            const envId = isGemini && slotId.startsWith('gemini:') ? slotId.slice('gemini:'.length) : slotId
+            let currentHealthReason = item.last_reason || null
+            let currentHealthDetail = item.last_detail || null
+            let currentAvailability = null
+            if (isGemini) {
+              const env = geminiById.get(envId) || null
+              const pref = ctx.geminiSlotPrefs?.resolved?.(envId) || null
+              const liveNode =
+                liveNodesByKey.get(formatNodeKey('gemini_env', envId)) ||
+                rt?.liveNodeState?.(formatNodeKey('gemini_env', envId)) ||
+                null
+              const verdictSummary = liveNode?.health_verdict?.summary || null
+              const verdictFinding = Array.isArray(liveNode?.health_verdict?.findings)
+                ? liveNode.health_verdict.findings[0]
+                : null
+              const reason =
+                pref?.unschedulable_reason ||
+                env?.unschedulable_reason ||
+                (pref?.schedulable === false ? 'manual_off' : null) ||
+                (env?.auth_state && env.auth_state !== 'authorized' ? env.auth_state : null) ||
+                env?.account?.eligibility ||
+                (liveNode?.unavailable_reasons?.[0] ?? null) ||
+                liveNode?.health_verdict?.credential?.kind ||
+                currentHealthReason
+              const detail =
+                pref?.unschedulable_detail ||
+                env?.unschedulable_detail ||
+                env?.account?.error_message ||
+                env?.last_inference?.error_detail ||
+                verdictFinding?.message ||
+                verdictFinding?.detail ||
+                verdictSummary ||
+                currentHealthDetail
+              if (item.status === 'active') {
+                if (
+                  pref?.schedulable === false ||
+                  pref?.unschedulable ||
+                  (env && env.auth_state && env.auth_state !== 'authorized') ||
+                  liveNode?.availability_state === 'unavailable'
+                ) {
+                  currentAvailability = 'unavailable'
+                } else if (liveNode?.restricted) {
+                  currentAvailability = 'restricted'
+                } else if (env || liveNode) {
+                  currentAvailability = 'available'
+                }
+              }
+              currentHealthReason = reason || null
+              currentHealthDetail = detail || null
+            } else {
+              const vm = vmsById.get(slotId) || null
+              const nodeType = vm && isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
+              const liveNode =
+                liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
+                rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||
+                null
+              const verdictFinding = Array.isArray(liveNode?.health_verdict?.findings)
+                ? liveNode.health_verdict.findings[0]
+                : null
+              const reason =
+                vm?.unschedulable?.reason ||
+                vm?.schedule_off_reason ||
+                (vm?.schedulable === false ? 'manual_off' : null) ||
+                (liveNode?.unavailable_reasons?.[0] ?? null) ||
+                liveNode?.health_verdict?.credential?.kind ||
+                currentHealthReason
+              const detail =
+                vm?.unschedulable?.detail ||
+                vm?.refresh_error ||
+                verdictFinding?.message ||
+                verdictFinding?.detail ||
+                liveNode?.health_verdict?.summary ||
+                currentHealthDetail
+              if (item.status === 'active' && vm) {
+                if (vm.schedulable === false || vm.unschedulable || liveNode?.availability_state === 'unavailable') {
+                  currentAvailability = 'unavailable'
+                } else if (liveNode?.restricted) {
+                  currentAvailability = 'restricted'
+                } else {
+                  currentAvailability = 'available'
+                }
+              }
+              currentHealthReason = reason || null
+              currentHealthDetail = detail || null
+            }
+            return {
+              ...item,
+              ...(currentHealthReason ? { current_health_reason: currentHealthReason } : {}),
+              ...(currentHealthDetail ? { current_health_detail: currentHealthDetail } : {}),
+              ...(currentAvailability ? { current_availability: currentAvailability } : {}),
+            }
+          })
+        }
         if (includeSummary && typeof lifecycleTracker.queryLifecyclesWithSummaryAsync === 'function') {
           const resList = await lifecycleTracker.queryLifecyclesWithSummaryAsync(filters)
+          const enrichedItems = await enrichLifecycles(resList?.items || [])
           return json(
             res,
             200,
             panel.ok({
-              lifecycles: resList?.items || [],
+              lifecycles: enrichedItems,
               total: Number(resList?.total || 0),
               summary: resList?.summary || createEmptyLifecycleSummary(),
             }),
           )
         }
         const resList = await lifecycleTracker.listLifecyclesAsync(filters)
+        const enrichedItems = await enrichLifecycles(resList?.items || [])
         return json(
           res,
           200,
           panel.ok({
-            lifecycles: resList?.items || [],
+            lifecycles: enrichedItems,
             total: Number(resList?.total || 0),
             ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
           }),
@@ -7153,6 +7277,45 @@ export function createPanelHandler(ctx) {
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })
+        if (result?.ok) {
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          const hasUnrest = typeof rt?.unrestNode === 'function'
+          const vm = getVm(cfg.paths.project, id)
+          if (vm) {
+            try {
+              panel.clearVmCooldown({
+                cfg,
+                accountQuota,
+                poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
+                id,
+                clearBan: true,
+                skipRuntimeUnrest: hasUnrest,
+              })
+            } catch {}
+            const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id)
+            if (hasUnrest) {
+              await rt.unrestNode(nodeKey, { clearBan: true }).catch(() => {})
+            }
+            await rt
+              ?.observeCredentialHealth?.({
+                node_key: nodeKey,
+                source: 'test_chat',
+                http_status: 200,
+              })
+              .catch(() => {})
+            try {
+              lifecycleTracker?.onCredentialStateChange?.({
+                slotId: id,
+                provider: isCodexVm(vm) ? 'openai' : 'anthropic',
+                isHealthy: true,
+                state: 'active',
+                reason: 'test_chat_recovered',
+                actor: 'system',
+              })
+            } catch {}
+          }
+        }
         return json(res, 200, panel.ok(result))
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/count-tokens$/.test(p)) {

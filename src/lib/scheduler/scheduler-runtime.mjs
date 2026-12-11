@@ -2314,6 +2314,8 @@ export class SchedulerRuntime {
         max_concurrency: Number(node.max_concurrency) || 0,
         max_sessions: Number(node.max_sessions) || 0,
         sessions: Array.isArray(node.sessions) ? node.sessions : [],
+        health_mode: node.health_mode ?? null,
+        health_verdict: node.health_verdict ?? null,
         source: 'rust-live',
       }
     }

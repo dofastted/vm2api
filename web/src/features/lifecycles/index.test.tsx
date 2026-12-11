@@ -441,4 +441,48 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
     )
     expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('POST')
   })
+
+  it('renders concrete end_detail and active live unavailable details inline without requiring hover', () => {
+    const activeBlockedRecord: CredentialLifecycleSummary = {
+      lifecycle_id: 'lc-gem-active-blocked',
+      credential_key: 'gemini:gem-02',
+      provider: 'gemini',
+      slot_id: 'gemini:gem-02',
+      slot_code: 'g-02',
+      email: 'gem02@example.com',
+      load_source: 'gemini_oauth_import',
+      status: 'active',
+      loaded_at: '2026-12-10T08:00:00Z',
+      requests: 12,
+      success_requests: 10,
+      error_requests: 2,
+      total_tokens: 1200,
+      total_cost: 0.42,
+      current_availability: 'unavailable',
+      current_health_reason: 'verification_required',
+      current_health_detail:
+        '403 VALIDATION_REQUIRED: verify account at Google',
+    }
+    queryState.summary = SAMPLE_SUMMARY
+    queryState.lifecycles = [SAMPLE_BANNED_RECORD, activeBlockedRecord]
+
+    const pageHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <LifecyclesPage />
+      </QueryClientProvider>
+    )
+    expect(pageHtml).toContain('upstream 403 organization has been disabled')
+    expect(pageHtml).toContain('需 Google 账号验证')
+    expect(pageHtml).toContain(
+      '403 VALIDATION_REQUIRED: verify account at Google'
+    )
+
+    const panelHtml = renderToStaticMarkup(
+      <CredentialLifecyclePanel lifecycle={activeBlockedRecord} />
+    )
+    expect(panelHtml).toContain('当前状态：需 Google 账号验证')
+    expect(panelHtml).toContain(
+      '403 VALIDATION_REQUIRED: verify account at Google'
+    )
+  })
 })
