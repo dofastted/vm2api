@@ -6,7 +6,7 @@ executable segment of `agy` / `agy.exe` (x64 & arm64) using unique byte-signatur
 matching, pre/post SHA-256 verification, and fail-closed rollback on error.
 
 CLI usage:
-    python3 scripts/gemini_agy_patch.py status  --path <agy> [--require-patched] [--require-supported] [--json]
+    python3 scripts/gemini_agy_patch.py status  --path <agy> [--require-patched] [--json]
     python3 scripts/gemini_agy_patch.py patch   --path <agy> [--no-backup] [--json]
     python3 scripts/gemini_agy_patch.py restore --path <agy>
 """
@@ -94,7 +94,7 @@ def classify_agy(path, sha256=None) -> dict:
     """Classify a regular file by digest; an empty cached digest means hashing failed."""
     result = dict(
         present=False, executable=False, sha256=None, version=None, patched=None,
-        supported=False, default=False, issue="missing",
+        supported=False, issue="missing",
     )
     if path is None:
         return result
@@ -116,7 +116,7 @@ def classify_agy(path, sha256=None) -> dict:
         if digest in (pin["unpatched_sha256"], pin["patched_sha256"]):
             result.update(
                 version=version, patched=digest == pin["patched_sha256"],
-                supported=True, default=version == AGY_DEFAULT_VERSION,
+                supported=True,
             )
             break
     if not result["executable"]:
@@ -564,15 +564,13 @@ def main(argv=None) -> int:
         help="For patch: do not write sibling .agybak backup file",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON result")
-    parser.add_argument("--require-supported", action="store_true", help="For status: require a supported digest")
     args = parser.parse_args(argv)
 
     target = args.path if args.path is not None else _default_agy_path()
     if args.action == "status":
         info = inspect_agy_patch(target)
-        classification = classify_agy(target) if args.json or args.require_supported else None
         if args.json:
-            print(json.dumps({**info, **classification}, separators=(",", ":")))
+            print(json.dumps(info, separators=(",", ":")))
         else:
             if info["state"] in ("patched", "unpatched"):
                 print(
@@ -580,8 +578,6 @@ def main(argv=None) -> int:
                 )
             else:
                 print(f"  [??] {info['state']}: {info['error']}")
-        if args.require_supported and not classification["supported"]:
-            return 1
         if info["state"] == "patched":
             return 0
         if info["state"] == "unpatched":

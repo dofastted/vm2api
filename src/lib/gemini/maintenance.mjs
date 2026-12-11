@@ -114,34 +114,6 @@ function snapshotView(raw, { controlPlaneVersion = null } = {}) {
   const label = (value) => (typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(value) ? value : null)
   const timestamp = (value) =>
     typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value)) ? value : null
-  const rawAgy = raw.agy
-  let agy
-  if (rawAgy !== undefined) {
-    if (
-      !rawAgy ||
-      (rawAgy.version !== null && !label(rawAgy.version)) ||
-      !['ok', 'unpatched', 'unsupported', 'missing', 'not_executable'].includes(rawAgy.state) ||
-      (rawAgy.patched !== null && typeof rawAgy.patched !== 'boolean') ||
-      typeof rawAgy.supported !== 'boolean' ||
-      typeof rawAgy.default !== 'boolean' ||
-      !Array.isArray(rawAgy.supported_versions) ||
-      rawAgy.supported_versions.length > 8 ||
-      !rawAgy.supported_versions.every((version) => label(version)) ||
-      !label(rawAgy.default_version) ||
-      (rawAgy.recommended_cli_version !== null && !label(rawAgy.recommended_cli_version))
-    )
-      throw failure('gemini_maintenance_protocol_error')
-    agy = {
-      version: rawAgy.version,
-      state: rawAgy.state,
-      patched: rawAgy.patched,
-      supported: rawAgy.supported,
-      default: rawAgy.default,
-      supported_versions: rawAgy.supported_versions,
-      default_version: rawAgy.default_version,
-      recommended_cli_version: rawAgy.recommended_cli_version,
-    }
-  }
   let job = null
   if (raw.job != null) {
     if (
@@ -176,7 +148,6 @@ function snapshotView(raw, { controlPlaneVersion = null } = {}) {
       activation_required: raw.payload.activation_required === true,
       issue: codeOf(raw.payload.issue),
     },
-    ...(agy ? { agy } : {}),
     releases: raw.releases.map((release) => {
       if (!label(release.id) || !label(release.version) || !label(release.cli_version))
         throw failure('gemini_maintenance_protocol_error')
@@ -276,21 +247,13 @@ export function createGeminiMaintenanceHandler({
         !body ||
         Array.isArray(body) ||
         typeof body !== 'object' ||
-        Object.keys(body).some((key) => !['action', 'release_id', 'cli_version'].includes(key)) ||
+        Object.keys(body).some((key) => !['action', 'release_id'].includes(key)) ||
         !ACTIONS.has(body.action) ||
         (body.release_id !== undefined &&
-          (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id))) ||
-        (body.cli_version !== undefined &&
-          (body.action !== 'update_cli' ||
-            body.release_id !== undefined ||
-            typeof body.cli_version !== 'string' ||
-            !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(body.cli_version)))
+          (typeof body.release_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(body.release_id)))
       )
         return fail(400, 'gemini_maintenance_invalid_request')
-      if (
-        body.cli_version === undefined &&
-        ['install', 'repair', 'update_cli', 'update_native'].includes(body.action)
-      ) {
+      if (['install', 'repair', 'update_cli', 'update_native'].includes(body.action)) {
         try {
           await getDownloadBroker(projectRoot, 'craggemini', { subscription })
         } catch (error) {

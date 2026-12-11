@@ -39,7 +39,6 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
-    AGY_SUPPORTED,
     AGY_UNPATCHED_SHA256,
     classify_agy,
     file_sha256 as agy_file_sha256,
@@ -7268,7 +7267,6 @@ class Host:
         )
         return {
             "mode": "sharded" if use_sharded else "per_account",
-            "agy": self.agy_status(),
             "accounts_per_daemon": per_daemon,
             "daemon_fault_isolation": bool(
                 self.runtime_policy.get("daemon_fault_isolation", True)
@@ -7605,9 +7603,8 @@ class Host:
             return None
         agy_path = payload / "agy"
         try:
-            check_root_owned(agy_path)
             info = os.stat(agy_path, follow_symlinks=False)
-        except (OSError, RuntimeError):
+        except OSError:
             return None
         stat_key = (
             info.st_dev,
@@ -7620,7 +7617,7 @@ class Host:
         if cached is not None and cached[0] == stat_key:
             return cached[1]
         version = None
-        if stat.S_ISREG(info.st_mode) and os.access(agy_path, os.X_OK):
+        if os.access(agy_path, os.X_OK):
             try:
                 with agy_path.open("rb") as fh:
                     is_elf = fh.read(4) == b"\x7fELF"
@@ -7637,7 +7634,7 @@ class Host:
                         cand = raw[0].strip() if raw else ""
                         if re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", cand):
                             version = cand
-            except (OSError, UnicodeError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError):
                 version = None
         self._agy_version_cache = (stat_key, version)
         return version
@@ -7645,27 +7642,6 @@ class Host:
     def agy_patch_status(self):
         _, patch_info = self._inspect_installed_agy()
         return patch_info
-
-    def agy_status(self):
-        payload = getattr(self, "payload", None)
-        digest, _ = self._inspect_installed_agy()
-        status = classify_agy(
-            Path(payload) / "agy" if payload is not None else None, sha256=digest or ""
-        )
-        if status["issue"] == "unsupported":
-            self._log_agy_patch_status()
-        version = status["version"]
-        if version is None and status["executable"]:
-            version = self.installed_agy_version()
-        return {
-            "version": version,
-            "state": status["issue"] or "ok",
-            "patched": status["patched"],
-            "supported": status["supported"],
-            "default": status["default"],
-            "supported_versions": list(AGY_SUPPORTED),
-            "default_version": AGY_DEFAULT_VERSION,
-        }
 
     def _log_agy_patch_status(self):
         digest, patch_info = self._inspect_installed_agy()
@@ -7681,7 +7657,7 @@ class Host:
         ):
             print(
                 "WARNING: Gemini 内核按摘要严格匹配，不受支持的 agy 推理时会被拒绝；"
-                f"请在设置 → Gemini 维护切换到受支持版本（默认 {AGY_DEFAULT_VERSION}）",
+                f"请在宿主机运行 prepare-gemini，将自动换为已验证版本（默认 {AGY_DEFAULT_VERSION}）",
                 file=sys.stderr,
             )
         elif state == "patched":
@@ -11792,7 +11768,7 @@ class Host:
                 self._agy_min_ver_warned_key = warn_key
                 print(
                     f"WARNING: Gemini agy CLI {warn_key[0]} is below minimum supported version {warn_key[1]}; "
-                    f"请在设置 → Gemini 维护切换到受支持版本（默认 {AGY_DEFAULT_VERSION}）",
+                    f"请在宿主机运行 prepare-gemini，将自动换为已验证版本（默认 {AGY_DEFAULT_VERSION}）",
                     file=sys.stderr,
                 )
         return {
@@ -12724,7 +12700,6 @@ class Host:
         if operation == "list":
             self.inspect_payload()
             return {
-                "agy": self.agy_status(),
                 "payload_state": self.payload_state,
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,

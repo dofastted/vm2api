@@ -32,9 +32,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from gemini_agy_patch import (
-    AGY_DEFAULT_VERSION,
     AGY_PATCHED_SHA256,
-    AGY_SUPPORTED,
     AGY_UNPATCHED_SHA256,
     classify_agy,
     file_sha256,
@@ -846,11 +844,9 @@ class Maintenance:
             raise fail("local_payload_source_required", 409)
         raise fail("unknown_release", 400)
 
-    def start_job(self, action, release_id, cli_version=None):
-        if (
-            action not in ACTIONS
-            or (release_id is not None and action not in RELEASE_ACTIONS)
-            or (cli_version is not None and action != "update_cli")
+    def start_job(self, action, release_id):
+        if action not in ACTIONS or (
+            release_id is not None and action not in RELEASE_ACTIONS
         ):
             raise fail("invalid_action", 400)
         if release_id is not None:
@@ -869,7 +865,7 @@ class Maintenance:
             }
             admitted = self.job.copy()
             worker = threading.Thread(
-                target=self.run_job, args=(action, release_id, cli_version), daemon=True
+                target=self.run_job, args=(action, release_id), daemon=True
             )
             worker.start()
         snapshot = self.snapshot()
@@ -881,7 +877,7 @@ class Maintenance:
         with self.guard:
             self.job["phase"] = phase
 
-    def run_job(self, action, release_id, cli_version=None):
+    def run_job(self, action, release_id):
         code = None
         try:
             with self.maintenance_lock(exclusive=action != "diagnose"):
@@ -896,7 +892,7 @@ class Maintenance:
                         self.finish_transaction()
                         info = self.service.info()
                         self.service.ensure_idle(info)
-                    self.operate(action, release_id, info, cli_version)
+                    self.operate(action, release_id, info)
         except Failure as error:
             code = error.code
         except Exception:
@@ -1026,11 +1022,7 @@ class Maintenance:
         elif agy["issue"] == "unsupported":
             check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
         else:
-            check(
-                "agy_version",
-                "pass",
-                None if agy["default"] else "gemini_maintenance_agy_nondefault",
-            )
+            check("agy_version", "pass", None)
         check(
             "pinned_egress",
             "pass" if egress_ok else "warning" if egress_ok is None else "fail",
@@ -1098,16 +1090,6 @@ class Maintenance:
             "install_dir": str(self.install),
             "service": {"installed": installed, "active": active},
             "payload": payload,
-            "agy": {
-                "version": agy["version"],
-                "state": agy["issue"] or "ok",
-                "patched": agy["patched"],
-                "supported": agy["supported"],
-                "default": agy["default"],
-                "supported_versions": list(AGY_SUPPORTED),
-                "default_version": AGY_DEFAULT_VERSION,
-                "recommended_cli_version": None if agy["default"] else AGY_DEFAULT_VERSION,
-            },
             "releases": (
                 [
                     {
@@ -2481,7 +2463,7 @@ class Maintenance:
                 ):
                     raise fail("unsupported_service_config")
 
-    def operate(self, action, release_id, service_info, cli_version=None):
+    def operate(self, action, release_id, service_info):
         if (service_info.get("FragmentPath") or str(self.unit)) != str(self.unit):
             # Do not restart or reinterpret a unit loaded from another path.
             raise fail("unsupported_service_config")
@@ -2549,49 +2531,6 @@ class Maintenance:
                     self.prepare_apparmor(service_info, previous_unit)
                 target_unit = previous_unit
                 new_activation = read_optional(self.backup / "before/activation", 1024)
-            elif action == "update_cli" and cli_version is not None:
-                if current is None:
-                    raise fail("update_requires_valid_payload", 409)
-                if not self.crag_bundle:
-                    raise fail("cli_incompatible", 409)
-                agy = classify_agy(self.current / "agy")
-                if agy["version"] == cli_version and agy["issue"] is None:
-                    return
-                self.phase("fetching")
-                source = self.transaction / "source"
-                root_dir(source, 0o700)
-                fetcher = self.bundle / "scripts/fetch-default-gemini.py"
-                require_root(fetcher, stat.S_ISREG)
-                staged_agy = source / "agy"
-                command(
-                    [
-                        "/usr/bin/python3",
-                        "-I",
-                        str(fetcher),
-                        "--agy-only",
-                        "--agy-version",
-                        cli_version,
-                        "--dest",
-                        str(staged_agy),
-                    ],
-                    600,
-                    "fetch_failed",
-                )
-                self.phase("verifying")
-                candidate = self.transaction / "payload"
-                self.verify(
-                    self.current,
-                    current["key"],
-                    current["verifier_root"],
-                    dest=candidate,
-                )
-                require_root(staged_agy, stat.S_ISREG)
-                staged_agy.chmod(0o755)
-                os.replace(staged_agy, candidate / "agy")
-                source.rmdir()
-                self.verify(candidate, current["key"], self.bundle)
-                preserve_runtime = False
-                verifier_root = self.bundle
             elif action in {"update_cli", "update_native"}:
                 if current is None:
                     raise fail("update_requires_valid_payload", 409)
@@ -3008,19 +2947,11 @@ class ControlHandler(socketserver.BaseRequestHandler):
             if data:
                 raise fail("invalid_request", 400)
             return 200, self.server.maintenance.snapshot()
-        if "action" not in data or data.keys() - {"action", "release_id", "cli_version"}:
+        if set(data) not in ({"action"}, {"action", "release_id"}):
             raise fail("invalid_request", 400)
         action = data["action"]
         if not isinstance(action, str) or action not in ACTIONS:
             raise fail("invalid_action", 400)
-        cli_version = data.get("cli_version")
-        if "cli_version" in data and (
-            action != "update_cli"
-            or "release_id" in data
-            or not isinstance(cli_version, str)
-            or cli_version not in AGY_SUPPORTED
-        ):
-            raise fail("invalid_cli_version", 400)
         release = data.get("release_id")
         if "release_id" in data and (
             action not in RELEASE_ACTIONS
@@ -3028,7 +2959,7 @@ class ControlHandler(socketserver.BaseRequestHandler):
             or not IDENTIFIER.fullmatch(release)
         ):
             raise fail("invalid_release", 400)
-        return 202, self.server.maintenance.start_job(action, release, cli_version)
+        return 202, self.server.maintenance.start_job(action, release)
 
     def handle(self):
         try:

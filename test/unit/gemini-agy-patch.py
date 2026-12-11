@@ -162,7 +162,7 @@ class AgyCliPatchTests(unittest.TestCase):
                     self.assertEqual(patcher.classify_agy(path, sha256=pin["patched_sha256"]), {
                         "present": False, "executable": False, "sha256": None,
                         "version": None, "patched": None, "supported": False,
-                        "default": False, "issue": "missing",
+                        "issue": "missing",
                     })
 
     def test_classify_agy_uses_digest_and_cached_digest_without_running_it(self):
@@ -185,7 +185,7 @@ class AgyCliPatchTests(unittest.TestCase):
                         self.assertEqual(patcher.classify_agy(agy, sha256=digest), {
                             "present": True, "executable": True, "sha256": digest,
                             "version": version, "patched": patched, "supported": version is not None,
-                            "default": version == default, "issue": issue,
+                            "issue": issue,
                         })
             self.assertEqual(patcher.classify_agy(agy)["sha256"], hashlib.sha256(b"fixture").hexdigest())
             with patch.object(patcher, "file_sha256", side_effect=PermissionError()):
@@ -197,28 +197,6 @@ class AgyCliPatchTests(unittest.TestCase):
             self.assertEqual(status["issue"], "not_executable")
             self.assertFalse(status["executable"])
             self.assertTrue(status["supported"])
-
-    def test_status_cli_json_supported_and_legacy_require_patched(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            agy = Path(tmp) / "agy"
-            agy.write_bytes(build_elf64(0x3E, sample_x64_unpatched_seq()))
-            agy.chmod(0o755)
-            args = ["status", "--path", str(agy)]
-            unpatched = patcher.file_sha256(agy)
-            output = io.StringIO()
-            with redirect_stdout(output):
-                self.assertEqual(patcher.main([*args, "--json"]), 0)
-            self.assertEqual(json.loads(output.getvalue()), {
-                **patcher.inspect_agy_patch(agy), **patcher.classify_agy(agy),
-            })
-            pin = dict(patcher.AGY_SUPPORTED[patcher.AGY_DEFAULT_VERSION], unpatched_sha256=unpatched)
-            with patch.object(patcher, "AGY_SUPPORTED", {pin["version"]: pin}), redirect_stdout(io.StringIO()):
-                self.assertEqual(patcher.main([*args, "--require-supported"]), 0)
-                self.assertEqual(patcher.main([*args, "--require-patched", "--require-supported"]), 1)
-            patcher.patch_agy(agy, create_backup=False)
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(patcher.main([*args, "--require-patched"]), 0)
-                self.assertNotEqual(patcher.main([*args, "--require-supported"]), 0)
 
     def test_x64_elf_patch_idempotent_backup_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -486,110 +464,23 @@ class AgyCliPatchTests(unittest.TestCase):
                 host.inspect_payload()
                 self.assertEqual(host.payload_issue, "gemini_payload_incomplete")
 
-    def test_host_list_and_daemon_status_report_unsupported_without_blocking(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            host = host_mod.Host.__new__(host_mod.Host)
-            host.payload = Path(tmp)
-            host.public_key = host.payload / "crag-license-public.pem"
-            host.lock = threading.RLock()
-            host.verified_payload = None
-            host.runtime_policy = {}
-            host.environments = {}
-            host.daemon_shards = {}
-            host.native_sessions = {}
-            for name in host_mod.CRAG_PAYLOAD_FILES:
-                (host.payload / name).write_bytes(b"fixture")
-            agy = host.payload / "agy"
-            agy.chmod(0o755)
-            (host.payload / "craggemini").chmod(0o755)
-            output = io.StringIO()
-            with (
-                patch.object(host, "is_crag_encrypted_payload", return_value=True),
-                patch.object(host_mod, "read_root_file", return_value=b"fixture"),
-                patch.object(host_mod, "check_root_owned"),
-                patch.object(host, "verify_payload", return_value="0.1.0"),
-                patch.object(host, "oauth_runtime_issue", return_value=None),
-                patch.object(host, "installed_agy_version", return_value="1.5.29"),
-                patch.object(host_mod, "agy_file_sha256", wraps=host_mod.agy_file_sha256) as digest,
-                patch.object(gemini_agy_patch, "file_sha256", side_effect=AssertionError("host must pass cached SHA-256")),
-                redirect_stderr(output),
-            ):
-                expected = {
-                    "version": "1.5.29", "state": "unsupported", "patched": None,
-                    "supported": False, "default": False, "default_version": "1.5.27",
-                    "supported_versions": ["1.5.27", "1.5.20"],
-                }
-                self.assertEqual(host.payload_config()[:2], (host.payload, True))
-                listed = host.request("list", {})
-                self.assertEqual(listed["payload_state"], "installed")
-                self.assertEqual(listed["agy"], expected)
-                self.assertEqual(host.request("daemon-status", {})["agy"], expected)
-                self.assertEqual(digest.call_count, 1)
-                self.assertEqual(output.getvalue().count("WARNING:"), 1)
-                self.assertIn("按摘要严格匹配", output.getvalue())
-                self.assertIn("推理时会被拒绝", output.getvalue())
-                self.assertIn("设置 → Gemini 维护", output.getvalue())
-                self.assertIn("默认 1.5.27", output.getvalue())
-                agy.write_bytes(b"new fixture")
-                host.request("daemon-status", {})
-                self.assertEqual(digest.call_count, 2)
-                self.assertEqual(output.getvalue().count("WARNING:"), 2)
-
-    def test_host_agy_status_prefers_digest_version_to_runtime_version(self):
+    def test_host_logs_unsupported_agy_once_per_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = host_mod.Host.__new__(host_mod.Host)
             host.payload = Path(tmp)
             agy = host.payload / "agy"
             agy.write_bytes(b"fixture")
             agy.chmod(0o755)
-            pin = patcher.AGY_SUPPORTED["1.5.20"]
-            with (
-                patch.object(host, "_inspect_installed_agy", return_value=(pin["patched_sha256"], {})),
-                patch.object(host, "installed_agy_version", side_effect=AssertionError("matched digest")),
-            ):
-                status = host.agy_status()
-                self.assertEqual((status["state"], status["version"]), ("ok", "1.5.20"))
-                self.assertTrue(status["patched"])
-                self.assertTrue(status["supported"])
-                self.assertFalse(status["default"])
-
-    def test_host_does_not_execute_untrusted_agy_for_version(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            host = host_mod.Host.__new__(host_mod.Host)
-            host.payload = Path(tmp)
-            agy = host.payload / "agy"
-            agy.write_bytes(b"\x7fELF fixture")
-            agy.chmod(0o755)
-            probe = Mock(returncode=0, stdout="1.5.29\n")
-            with patch.object(host_mod.subprocess, "run", return_value=probe) as run:
-                with patch.object(host_mod, "check_root_owned", side_effect=RuntimeError("untrusted agy")):
-                    self.assertIsNone(host.installed_agy_version())
-                    run.assert_not_called()
-                with patch.object(host_mod, "check_root_owned"):
-                    self.assertEqual(host.installed_agy_version(), "1.5.29")
-                    run.assert_called_once()
-
-    def test_host_version_probe_tolerates_non_utf8_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            host = host_mod.Host.__new__(host_mod.Host)
-            host.payload = Path(tmp)
-            agy = host.payload / "agy"
-            agy.write_bytes(b"\x7fELF fixture")
-            agy.chmod(0o755)
-            with (
-                patch.object(host_mod, "check_root_owned"),
-                patch.object(host_mod.subprocess, "run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")),
-            ):
-                self.assertIsNone(host.installed_agy_version())
-
-    def test_host_version_probe_does_not_open_nonregular_agy(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            host = host_mod.Host.__new__(host_mod.Host)
-            host.payload = Path(tmp)
-            (host.payload / "agy").mkdir(mode=0o755)
-            with patch.object(host_mod, "check_root_owned"), patch.object(Path, "open") as opened:
-                self.assertIsNone(host.installed_agy_version())
-                opened.assert_not_called()
+            output = io.StringIO()
+            with patch.object(host_mod, "check_root_owned"), redirect_stderr(output):
+                host._log_agy_patch_status()
+                host._log_agy_patch_status()
+                self.assertEqual(output.getvalue().count("WARNING:"), 1)
+                for text in ("按摘要严格匹配", "推理时会被拒绝", "prepare-gemini", "默认 1.5.27"):
+                    self.assertIn(text, output.getvalue())
+                agy.write_bytes(b"new fixture")
+                host._log_agy_patch_status()
+                self.assertEqual(output.getvalue().count("WARNING:"), 2)
 
     def test_host_below_minimum_still_reports_compatibility_and_points_to_maintenance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -619,8 +510,7 @@ class AgyCliPatchTests(unittest.TestCase):
             self.assertEqual(result["protocol_capabilities"], {
                 "agy_version": "1.5.9", "min_agy_version": "1.5.20", "agy_version_compatible": False,
             })
-            self.assertIn("设置 → Gemini 维护", output.getvalue())
-            self.assertNotIn("--agy-only", output.getvalue())
+            self.assertIn("prepare-gemini", output.getvalue())
 
 
 if __name__ == "__main__":

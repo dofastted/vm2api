@@ -42,7 +42,6 @@ import {
   classifyMaintenanceSubmitError,
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
-  geminiAgyAdvice,
   geminiCheckLabels,
   geminiMaintenanceCodeLabel,
   geminiPayloadLabels,
@@ -66,13 +65,6 @@ const payloadLabels: Record<string, string> = {
 }
 
 const checkStates = { pass: '通过', fail: '失败', warning: '警告' } as const
-const agyStateLabels = {
-  ok: '受支持',
-  unpatched: '未应用资格补丁',
-  unsupported: '不受支持',
-  missing: '缺失',
-  not_executable: '不可执行',
-} as const
 const jobStates = {
   running: '运行中',
   completed: '已完成',
@@ -86,15 +78,6 @@ const restartCopy =
 type Confirmation = {
   request: MaintenanceRequest
   target: string | null
-}
-
-function requiresDownloadAuthorization(request: MaintenanceRequest) {
-  return (
-    request.cli_version === undefined &&
-    ['install', 'repair', 'update_cli', 'update_native'].includes(
-      request.action
-    )
-  )
 }
 
 function Code({ value }: { value: string }) {
@@ -294,14 +277,12 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
           <dt className='text-muted-foreground'>当前 CRAGGemini 版本</dt>
           <dd className='font-mono break-all'>{payload.version ?? '未报告'}</dd>
         </div>
-        {!snapshot.agy ? (
-          <div>
-            <dt className='text-muted-foreground'>当前 Antigravity CLI 版本</dt>
-            <dd className='font-mono break-all'>
-              {payload.cli_version ?? '未报告'}
-            </dd>
-          </div>
-        ) : null}
+        <div>
+          <dt className='text-muted-foreground'>当前 Antigravity CLI 版本</dt>
+          <dd className='font-mono break-all'>
+            {payload.cli_version ?? '未报告'}
+          </dd>
+        </div>
         {showBundleRow ? (
           <div className='sm:col-span-2'>
             <dt className='text-muted-foreground'>当前宿主维护组件版本</dt>
@@ -668,10 +649,6 @@ export function GeminiInstallPane({
   const [releaseId, setReleaseId] = useState('')
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const snapshot = status.data?.available ? status.data : undefined
-  const agy = snapshot?.agy
-  const agyAdvice = geminiAgyAdvice(agy)
-  const agyTargets =
-    agyAdvice?.targets.filter((target) => target !== agy?.version) ?? []
   const unavailable = status.data?.available === false ? status.data : undefined
   const jobId = snapshot?.job?.id
   const jobStatus = snapshot?.job?.status
@@ -718,7 +695,13 @@ export function GeminiInstallPane({
 
   function start(request: MaintenanceRequest) {
     if (blocked || client.isMutating({ mutationKey })) return
-    if (requiresDownloadAuthorization(request) && !downloadAllowed) return
+    if (
+      ['install', 'repair', 'update_cli', 'update_native'].includes(
+        request.action
+      ) &&
+      !downloadAllowed
+    )
+      return
     setConfirm(null)
     submit.mutate(request)
   }
@@ -729,7 +712,13 @@ export function GeminiInstallPane({
   ) {
     return (event: MouseEvent<HTMLButtonElement>) => {
       returnFocus.current = event.currentTarget
-      if (requiresDownloadAuthorization(request) && !downloadAllowed) return
+      if (
+        ['install', 'repair', 'update_cli', 'update_native'].includes(
+          request.action
+        ) &&
+        !downloadAllowed
+      )
+        return
       setConfirm({ request, target })
     }
   }
@@ -737,9 +726,6 @@ export function GeminiInstallPane({
   const confirmedRelease = releases.find(
     ({ id }) => id === confirm?.request.release_id
   )
-  const confirmLabel = confirm?.request.cli_version
-    ? '切换 Antigravity CLI'
-    : confirm && maintenanceActionLabels[confirm.request.action]
   const confirmDisabled =
     blocked ||
     !snapshot ||
@@ -747,8 +733,7 @@ export function GeminiInstallPane({
     (confirm?.request.action === 'rollback' &&
       (!snapshot.rollback.available ||
         snapshot.rollback.version !== confirm.target)) ||
-    (((confirm?.request.action === 'update_cli' &&
-      confirm.request.cli_version === undefined) ||
+    ((confirm?.request.action === 'update_cli' ||
       confirm?.request.action === 'update_native') &&
       !hasInstalledPayload)
 
@@ -859,53 +844,6 @@ export function GeminiInstallPane({
           </CardHeader>
           <CardContent className='min-w-0 space-y-4 px-4 sm:px-6'>
             <HostStatus snapshot={snapshot} />
-            {agy ? (
-              <div className='min-w-0 space-y-2 border-t pt-4'>
-                <h3 className='text-sm font-medium'>Antigravity CLI</h3>
-                <p className='flex flex-wrap items-center gap-2 text-sm'>
-                  <span className='text-muted-foreground'>当前版本</span>
-                  <span className='font-mono break-all'>
-                    {agy.version ?? '未报告'}
-                  </span>
-                  <Badge
-                    variant={
-                      agyAdvice?.tone === 'danger' ? 'destructive' : 'outline'
-                    }
-                  >
-                    {agyStateLabels[agy.state]}
-                  </Badge>
-                </p>
-                {agyAdvice ? (
-                  <Alert
-                    role={agyAdvice.tone === 'info' ? 'status' : 'alert'}
-                    variant={
-                      agyAdvice.tone === 'danger' ? 'destructive' : 'default'
-                    }
-                  >
-                    <AlertDescription>{agyAdvice.message}</AlertDescription>
-                  </Alert>
-                ) : null}
-                {agyTargets.length ? (
-                  <div className='flex flex-wrap gap-2'>
-                    {agyTargets.map((target) => (
-                      <Button
-                        key={target}
-                        type='button'
-                        size='sm'
-                        variant='outline'
-                        disabled={blocked}
-                        onClick={confirmAction(
-                          { action: 'update_cli', cli_version: target },
-                          target
-                        )}
-                      >
-                        切换到 {target}
-                      </Button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
             <div className='flex flex-wrap gap-2'>
               <Button
                 type='button'
@@ -1075,7 +1013,9 @@ export function GeminiInstallPane({
         >
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirmLabel ? `${confirmLabel}？` : '确认维护操作'}
+              {confirm
+                ? `${maintenanceActionLabels[confirm.request.action]}？`
+                : '确认维护操作'}
             </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className='space-y-2 [overflow-wrap:anywhere]'>
@@ -1094,7 +1034,9 @@ export function GeminiInstallPane({
               disabled={confirmDisabled}
               onClick={() => confirm && start(confirm.request)}
             >
-              {confirmLabel ?? '确认'}
+              {confirm
+                ? maintenanceActionLabels[confirm.request.action]
+                : '确认'}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

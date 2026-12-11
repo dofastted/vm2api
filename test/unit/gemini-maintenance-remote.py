@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 import hashlib
 import importlib.util
-import io
 import json
 from pathlib import Path
 import tempfile
@@ -241,83 +240,39 @@ def test_agy_snapshot_checks_and_stat_cache():
         semantic = gm.classify_agy.__globals__
         agy = daemon.current / "agy"
 
-        def expect(label, check_state, code, state, version=None, patched=None):
+        def expect(label, check_state, code):
             status = daemon.snapshot()
             check = next(item for item in status["checks"] if item["id"] == "agy_version")
             assert (check["state"], check["code"]) == (check_state, code), (label, check)
-            assert status["agy"] == {
-                "version": version, "state": state, "patched": patched,
-                "supported": version is not None, "default": version == "1.5.27",
-                "supported_versions": ["1.5.27", "1.5.20"], "default_version": "1.5.27",
-                "recommended_cli_version": None if version == "1.5.27" else "1.5.27",
-            }, (label, status["agy"])
             assert len(json.dumps(status).encode("ascii")) < gm.SNAPSHOT_LIMIT
 
         with (
             patch.object(gm, "require_root", side_effect=lambda path, kind: path.lstat()),
             patch.dict(semantic, {"AGY_SUPPORTED": pins, "file_sha256": Mock(wraps=gm.file_sha256)}),
         ):
-            expect("uninstalled", "warning", "gemini_payload_not_installed", "missing")
+            expect("uninstalled", "warning", "gemini_payload_not_installed")
             daemon.current.mkdir()
             missing = "gemini_maintenance_agy_missing"
-            expect("missing", "fail", missing, "missing")
+            expect("missing", "fail", missing)
             agy.write_bytes(b"unknown executable")
             agy.chmod(0o755)
-            expect("unsupported", "warning", "gemini_maintenance_agy_unsupported", "unsupported")
+            expect("unsupported", "warning", "gemini_maintenance_agy_unsupported")
             agy.write_bytes(b"1.5.20 patched")
-            nondefault = "gemini_maintenance_agy_nondefault"
-            expect("fallback", "pass", nondefault, "ok", "1.5.20", True)
+            expect("fallback", "pass", None)
             agy.write_bytes(b"1.5.27 unpatched")
-            expect("unpatched default", "pass", None, "unpatched", "1.5.27", False)
+            expect("unpatched default", "pass", None)
             agy.write_bytes(b"1.5.27 patched")
-            expect("default", "pass", None, "ok", "1.5.27", True)
-            expect("cache hit", "pass", None, "ok", "1.5.27", True)
+            expect("default", "pass", None)
+            expect("cache hit", "pass", None)
             assert semantic["file_sha256"].call_count == 4, "cache hit rehashed agy"
             agy.chmod(0o644)
-            expect("not executable", "fail", missing, "not_executable", "1.5.27", True)
+            expect("not executable", "fail", missing)
             assert semantic["file_sha256"].call_count == 5, "mode change did not invalidate cache"
             agy.unlink()
-            expect("removed", "fail", missing, "missing")
+            expect("removed", "fail", missing)
 
 
-def test_agy_cli_version_http_validation():
-    gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
-    worker = Mock(return_value={"job": {"id": "fixture"}})
-    server = SimpleNamespace(gid=0, maintenance=SimpleNamespace(start_job=worker))
-    for label, body, error in (
-        ("target", {"action": "update_cli", "cli_version": "1.5.27"}, None),
-        ("fallback target", {"action": "update_cli", "cli_version": "1.5.20"}, None),
-        ("legacy release", {"action": "update_cli", "release_id": "release"}, None),
-        ("no target", {"action": "update_cli"}, None),
-        ("release conflict", {"action": "update_cli", "cli_version": "1.5.27", "release_id": "release"}, "invalid_cli_version"),
-        ("wrong action", {"action": "update_native", "cli_version": "1.5.27"}, "invalid_cli_version"),
-        ("non-string", {"action": "update_cli", "cli_version": 1527}, "invalid_cli_version"),
-        ("unhashable version", {"action": "update_cli", "cli_version": []}, "invalid_cli_version"),
-        ("null", {"action": "update_cli", "cli_version": None}, "invalid_cli_version"),
-        ("unknown version", {"action": "update_cli", "cli_version": "1.5.29"}, "invalid_cli_version"),
-        ("extra key", {"action": "update_cli", "cli_version": "1.5.27", "url": "unused"}, "invalid_request"),
-    ):
-        worker.reset_mock()
-        raw = json.dumps(body).encode("ascii")
-        request = (
-            f"POST /jobs HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\n\r\n"
-        ).encode("ascii") + raw
-        connection = Mock()
-        connection.recv.side_effect = io.BytesIO(request).read
-        with patch.object(gm, "allowed_peer", return_value=True):
-            gm.ControlHandler(connection, None, server)
-        headers, data = connection.sendall.call_args.args[0].split(b"\r\n\r\n", 1)
-        status = int(headers.split(b" ", 2)[1])
-        data = json.loads(data)
-        if error is None:
-            assert (status, data) == (202, worker.return_value), (label, data)
-            worker.assert_called_once_with(body["action"], body.get("release_id"), body.get("cli_version"))
-        else:
-            assert (status, data) == (400, {"code": f"gemini_maintenance_{error}"}), (label, data)
-            worker.assert_not_called()
-
-
-def test_agy_job_target_and_cache_lifetime():
+def test_agy_cache_lifetime():
     gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
     daemon = gm.Maintenance.__new__(gm.Maintenance)
     daemon.guard, daemon.job = threading.Lock(), None
@@ -328,17 +283,11 @@ def test_agy_job_target_and_cache_lifetime():
     daemon.operate = Mock()
     daemon.inspect = Mock()
     daemon.agy_version_cache = ("stat", "classification")
-    try:
-        daemon.start_job("update_native", None, "1.5.27")
-    except gm.Failure as error:
-        assert (error.status, error.code) == (400, "gemini_maintenance_invalid_action")
-    else:
-        raise AssertionError("start_job accepted a CLI version for update_native")
     with patch.object(gm.threading, "Thread") as thread:
-        daemon.start_job("update_cli", None, "1.5.27")
+        daemon.start_job("update_cli", None)
         worker = thread.call_args.kwargs
     worker["target"](*worker["args"])
-    daemon.operate.assert_called_once_with("update_cli", None, daemon.service.info.return_value, "1.5.27")
+    daemon.operate.assert_called_once_with("update_cli", None, daemon.service.info.return_value)
     assert daemon.job["status"] == "completed"
     assert daemon.agy_version_cache is None, "update did not clear the classification cache"
     cached = daemon.agy_version_cache = ("stat", "classification")
@@ -353,6 +302,5 @@ if __name__ == "__main__":
     test_crag_default_public_key_recognition_and_pinned_agy_reuse()
     test_quiesce_idle_pools_allows_slow_multi_shard_shutdown()
     test_agy_snapshot_checks_and_stat_cache()
-    test_agy_cli_version_http_validation()
-    test_agy_job_target_and_cache_lifetime()
+    test_agy_cache_lifetime()
     print("gemini-maintenance remote release, quiesce and agy maintenance verified")
