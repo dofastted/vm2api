@@ -477,3 +477,5 @@ prepare_gemini_host v2.0.139 image required
   assert.ok(legacyFetched.includes('src/lib/admin/artifact-grant.mjs'), legacyFetched)
   assert.ok(!legacyFetched.includes('src/lib/gemini/artifact-grant.mjs'), legacyFetched)
 })
+
+// ci-baseline-probe: temporary no-op to make CI run this file on origin/dev; this branch is deleted right after the run.
