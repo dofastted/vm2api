@@ -22,32 +22,47 @@ pub async fn hydrate_scheduler_state_from_store(
     engine: &SchedulerEngine,
     store: &SchedulerPersistenceStore,
     context: &str,
-) -> (usize, usize, usize) {
+) -> Result<(usize, usize, usize), gateway_store::StoreError> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let stickies = store
-        .load_active_sticky_bindings(now_ms)
-        .await
-        .unwrap_or_default();
-    let penalties = store
-        .load_active_node_penalties(now_ms)
-        .await
-        .unwrap_or_default();
-    let watermarks = store
-        .load_reset_watermarks(now_ms)
-        .await
-        .unwrap_or_default();
+    let stickies = match store.load_active_sticky_bindings(now_ms).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(context, table = "scheduler_sticky_bindings", error = %e, "failed to load scheduler state table from DB");
+            return Err(e);
+        }
+    };
+    let penalties = match store.load_active_node_penalties(now_ms).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(context, table = "scheduler_node_penalties", error = %e, "failed to load scheduler state table from DB");
+            return Err(e);
+        }
+    };
+    let watermarks = match store.load_reset_watermarks(now_ms).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(context, table = "settings/reset_watermarks", error = %e, "failed to load scheduler state table from DB");
+            return Err(e);
+        }
+    };
     let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
-    let daily_creations = store
-        .load_daily_session_creations(daily_since_ms)
-        .await
-        .unwrap_or_default();
-    let health_states = store
-        .load_credential_health_states(now_ms)
-        .await
-        .unwrap_or_default();
+    let daily_creations = match store.load_daily_session_creations(daily_since_ms).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(context, table = "vm_daily_session_creations", error = %e, "failed to load scheduler state table from DB");
+            return Err(e);
+        }
+    };
+    let health_states = match store.load_credential_health_states(now_ms).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(context, table = "credential_health_states", error = %e, "failed to load scheduler state table from DB");
+            return Err(e);
+        }
+    };
     let (s_cnt, p_cnt) = if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty()
     {
         let counts = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
@@ -81,7 +96,7 @@ pub async fn hydrate_scheduler_state_from_store(
             "hydrated credential health states from DB"
         );
     }
-    (s_cnt, p_cnt, d_cnt)
+    Ok((s_cnt, p_cnt, d_cnt))
 }
 
 /// Drain pending `DirtyDeltaRing` batches from `SchedulerEngine` and persist them durably
@@ -609,7 +624,33 @@ impl HandoverCoordinator {
         }
         if let Some(eng) = engine {
             if let Some(store) = scheduler_store {
-                let _ = hydrate_scheduler_state_from_store(eng, store, "SIGUSR2").await;
+                const BACKOFFS_MS: [u64; 2] = [50, 150];
+                let mut attempt = 0usize;
+                loop {
+                    match hydrate_scheduler_state_from_store(eng, store, "SIGUSR2").await {
+                        Ok(_) => break,
+                        Err(e) if attempt < BACKOFFS_MS.len() => {
+                            let delay_ms = BACKOFFS_MS[attempt];
+                            attempt += 1;
+                            warn!(
+                                attempt,
+                                delay_ms,
+                                error = %e,
+                                "SIGUSR2 scheduler state hydration failed; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        Err(e) => {
+                            warn!(
+                                error = %e,
+                                "failed to hydrate scheduler state from DB on SIGUSR2; aborting standby promotion"
+                            );
+                            #[cfg(unix)]
+                            let _ = self.unlock_bootstrap_fd();
+                            return false;
+                        }
+                    }
+                }
             }
             eng.set_role(Role::Leader);
         }
@@ -1116,5 +1157,65 @@ mod tests {
                     .await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sigusr2_aborts_promotion_when_postgres_hydration_fails() {
+        use gateway_store::{StoreDatabase, build_pg_pool};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let url = format!("postgresql://vm2api:testpass@127.0.0.1:{port}/vm2api?connect_timeout=1");
+        let pool = build_pg_pool(&url, 1).expect("build pg pool for closed port");
+        let store = Arc::new(SchedulerPersistenceStore::new(StoreDatabase::Postgres(
+            pool,
+        )));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-hydrate-fail-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_role(Role::Standby);
+
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
+        let promoted = coord
+            .handle_sigusr2_with_persistence(None, Some(&engine), Some(&store))
+            .await;
+
+        assert!(
+            !promoted,
+            "SIGUSR2 must abort promotion when DB hydration fails"
+        );
+        assert_eq!(engine.role(), Role::Standby);
+        assert_eq!(coord.role(), GatewayRole::Standby);
+
+        #[cfg(unix)]
+        {
+            let other = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                tmp.clone(),
+                true,
+                100,
+            );
+            let fd = other.ensure_lock_fd().expect("open lock dir fd");
+            HandoverCoordinator::flock_retry_eintr(fd, libc::LOCK_EX | libc::LOCK_NB)
+                .expect("exclusive data_dir flock must be released on aborted promotion");
+            let _ = other.unlock_bootstrap_fd();
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
