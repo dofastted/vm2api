@@ -279,6 +279,25 @@ impl SlotSwitchCause {
     }
 }
 
+/// Why a live L1 session stick was escaped (R7, sub2api `shouldEscapeStickyAccount`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickyEscapeReason {
+    /// TTFT EWMA strictly above `sticky_escape_ttft_ms`.
+    Ttft,
+    /// Error-rate EWMA strictly above `sticky_escape_error_rate`.
+    ErrorRate,
+}
+
+impl StickyEscapeReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ttft => "ttft",
+            Self::ErrorRate => "error_rate",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntraTierStrategy {

@@ -69,6 +69,25 @@ pub fn default_sticky_wait_timeout_ms() -> u64 {
     DEFAULT_STICKY_WAIT_TIMEOUT_MS
 }
 
+/// R7 (design §4.2 / §12-3): sticky escape is on by default (sub2api `sticky_escape_enabled`).
+pub fn default_sticky_escape_enabled() -> bool {
+    true
+}
+
+/// R7: escape an L1 stick whose TTFT EWMA is above this (sub2api `sticky_escape_ttft_ms`).
+pub const DEFAULT_STICKY_ESCAPE_TTFT_MS: u64 = 15_000;
+
+pub fn default_sticky_escape_ttft_ms() -> u64 {
+    DEFAULT_STICKY_ESCAPE_TTFT_MS
+}
+
+/// R7: escape an L1 stick whose error-rate EWMA is above this (sub2api `sticky_escape_error_rate`).
+pub const DEFAULT_STICKY_ESCAPE_ERROR_RATE: f64 = 0.5;
+
+pub fn default_sticky_escape_error_rate() -> f64 {
+    DEFAULT_STICKY_ESCAPE_ERROR_RATE
+}
+
 fn default_machine_ttl_seconds() -> u64 {
     604_800 // 7 days
 }
@@ -623,6 +642,16 @@ pub struct PoolConfig {
     /// Slot-switch queue lane wait timeout (StickyWait).
     #[serde(default = "default_sticky_wait_timeout_ms")]
     pub sticky_wait_timeout_ms: u64,
+    /// R7: leave a live L1 stick when its node's quality EWMA crosses a threshold.
+    /// `Strict` overflow pools never escape.
+    #[serde(default = "default_sticky_escape_enabled")]
+    pub sticky_escape_enabled: bool,
+    /// R7: TTFT EWMA threshold (ms); escape when the EWMA is strictly above it.
+    #[serde(default = "default_sticky_escape_ttft_ms")]
+    pub sticky_escape_ttft_ms: u64,
+    /// R7: error-rate EWMA threshold (0..=1); escape when the EWMA is strictly above it.
+    #[serde(default = "default_sticky_escape_error_rate")]
+    pub sticky_escape_error_rate: f64,
     #[serde(default = "default_true")]
     pub machine_sticky_enabled: bool,
     #[serde(default = "default_machine_ttl_seconds")]
@@ -699,6 +728,9 @@ impl Default for PoolConfig {
             slot_switch_enqueue_buffer_ms: default_slot_switch_enqueue_buffer_ms(),
             sticky_max_waiting: default_sticky_max_waiting(),
             sticky_wait_timeout_ms: default_sticky_wait_timeout_ms(),
+            sticky_escape_enabled: default_sticky_escape_enabled(),
+            sticky_escape_ttft_ms: default_sticky_escape_ttft_ms(),
+            sticky_escape_error_rate: default_sticky_escape_error_rate(),
             machine_sticky_enabled: true,
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,

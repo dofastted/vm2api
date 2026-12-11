@@ -23,6 +23,7 @@ use crate::pool_queue::{
     AdmissionTicket, AdmissionTicketGuard, CooldownWakeupHeap, DepthCounter, PoolQueueTable,
     ReservedSlot, TicketPriority,
 };
+use crate::quality_stats::{self, NodeQuality, QualityStats};
 use crate::session_gate::{GateHoldGuard, SessionGateTable};
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank::{self, SwrrRound, TierBucketKey};
@@ -46,9 +47,9 @@ use scheduler_proto::{
     ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
-    StickyDeleteKeyDto, StickyDeleteResponse, StickyListResponse, StickyQuery,
-    StickyResetWatermarkDto, StickyScopeKind, SwitchRequest, TelemetryBatchRequest,
-    TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
+    StickyDeleteKeyDto, StickyDeleteResponse, StickyEscapeExplain, StickyEscapeReason,
+    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -59,6 +60,12 @@ use tokio::sync::{Notify, broadcast, oneshot};
 
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
+
+/// R8 (design §4.1 stage 8, sub2api `openAIAccountSelectionProbeLimit`): one scheduling decision
+/// probes (tries to reserve a seat on) at most this many distinct nodes. Re-trying a node that
+/// was already probed (e.g. the LRU-evict pass) does not consume budget. Once spent, the rest
+/// of the candidates count as "no candidate this round" and the request queues or exhausts.
+pub const SELECTION_PROBE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug)]
 struct LatestSessionStick {
@@ -79,6 +86,33 @@ struct WaitablePoolPlan {
     machine_home_key: Option<NodeKey>,
     borrow_session_pin: bool,
     wait_ms: u64,
+}
+
+/// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
+#[derive(Default)]
+struct SelectionProbeBudget {
+    probed: SmallVec<[NodeKey; 8]>,
+    exhausted: bool,
+}
+
+impl SelectionProbeBudget {
+    /// `true` when `node_key` may be probed: it was already probed in this decision, or the
+    /// budget still has room for one more distinct node.
+    fn admit(&mut self, node_key: &NodeKey) -> bool {
+        if self.probed.contains(node_key) {
+            return true;
+        }
+        if self.probed.len() >= SELECTION_PROBE_LIMIT {
+            self.exhausted = true;
+            return false;
+        }
+        self.probed.push(node_key.clone());
+        true
+    }
+
+    fn used(&self) -> usize {
+        self.probed.len()
+    }
 }
 
 /// RAII rollback guard ensuring an `AtomicNodeFast` CAS `in_flight` increment is
@@ -383,6 +417,8 @@ pub struct SchedulerEngine {
     /// Nodes carrying an R1 transient ban (any phase); swept by `reap_expired` (R2).
     transient_bans: DashMap<NodeKey, ()>,
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
+    /// R7 per-node quality EWMA (memory only, Leader only; cleared on role change).
+    quality: QualityStats,
     daily_ledger: DailySessionLedger,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
@@ -432,6 +468,7 @@ impl SchedulerEngine {
             cooldown_wakeups: Arc::new(CooldownWakeupHeap::new()),
             transient_bans: DashMap::new(),
             pool_last_probe_at_ms: DashMap::new(),
+            quality: QualityStats::new(),
             daily_ledger: DailySessionLedger::new(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -459,7 +496,24 @@ impl SchedulerEngine {
     /// Returns the previous role.
     pub fn set_role(&self, role: Role) -> Role {
         let mut guard = self.role.lock();
-        std::mem::replace(&mut *guard, role)
+        let prev = std::mem::replace(&mut *guard, role);
+        if prev != role {
+            // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
+            self.quality.clear();
+        }
+        prev
+    }
+
+    /// R7: in-memory quality EWMA for `node_key` (`None` until it reported an attempt).
+    pub fn node_quality(&self, node_key: &str) -> Option<NodeQuality> {
+        self.quality.snapshot(node_key)
+    }
+
+    /// R7: record one finished attempt. Only the Leader maintains the EWMA.
+    fn record_quality(&self, node_key: &NodeKey, success: bool, ttft_ms: Option<u64>) {
+        if self.role() == Role::Leader {
+            self.quality.report(node_key, success, ttft_ms);
+        }
     }
 
     /// Notification handle woken whenever an admin mutation (`unrest` / `delete_sticky`) records
@@ -1501,7 +1555,7 @@ impl SchedulerEngine {
             .collect();
         let mut orphans_reaped = 0usize;
         for lid in orphan_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None, None) {
                 orphans_reaped += 1;
             }
         }
@@ -2509,6 +2563,10 @@ impl SchedulerEngine {
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
         let node_fault = !health::is_request_fault(eff_class, req.failure.http_status);
+        if node_fault {
+            // R7: the failed attempt counts against the old node's quality EWMA.
+            self.record_quality(&old_lease.node_key, false, None);
+        }
         if node_fault && !old_lease.strict_session_overflow && !old_lease.is_ephemeral_probe {
             self.unbind_lease_sticks_on_fault(&old_lease, now);
         }
@@ -2654,6 +2712,38 @@ impl SchedulerEngine {
             entered_at_ms,
             dispatchable_at_ms: entered_at_ms.saturating_add(buffer_ms),
         }
+    }
+
+    /// R7: record a sticky escape and, unless this ticket is already a slot switch, send it
+    /// through the R5 enqueue buffer as `SlotSwitchCause::StickyEscape`. The L1 stick has
+    /// already been released (`release_l1_for_switch`) before the buffer starts.
+    async fn note_sticky_escape(
+        &self,
+        pool: &PoolConfig,
+        req: &AcquireRequest,
+        esc: StickyEscapeExplain,
+        dry_run: bool,
+        is_slot_switch: &mut bool,
+        explain: &mut DecisionExplain,
+    ) {
+        if !dry_run {
+            tracing::info!(
+                request_id = %req.request_id,
+                node_key = %esc.node,
+                reason = esc.reason.as_str(),
+                error_rate = esc.error_rate,
+                ttft_ms = ?esc.ttft_ms,
+                "sticky escape: released L1 session stick, switching slot"
+            );
+            if !*is_slot_switch {
+                explain.slot_switch = Some(
+                    self.enter_slot_switch(pool, SlotSwitchCause::StickyEscape)
+                        .await,
+                );
+                *is_slot_switch = true;
+            }
+        }
+        explain.sticky_escape = Some(esc);
     }
 
     /// Slot-switch tickets currently waiting in `pool_id`'s switch lane (R5).
@@ -2830,6 +2920,27 @@ impl SchedulerEngine {
 
     fn unbind_pool_sticks_for_node(&self, pool_id: &PoolId, node_key: &NodeKey) {
         self.unbind_sticks_matching(Some(pool_id), node_key);
+    }
+
+    /// Voluntarily move a session off its L1 node (429-sink / standby migration, R7 sticky
+    /// escape): release ONLY the L1 session stick and its held seat, and bump the session reset
+    /// watermark so the next slot runs the full slot-switch sanitize. L2 machine sticks stay
+    /// until they expire (R3).
+    fn release_l1_for_switch(
+        &self,
+        s_key: &ScopedSessionKey,
+        node_key: &NodeKey,
+        stick_generation: u64,
+        now: u64,
+    ) {
+        self.unbind_session_stick_preserving_prior(s_key, node_key);
+        self.remove_node_held_seat(node_key, s_key);
+        if !s_key.session_id.is_empty() {
+            let mut bumped = BTreeMap::new();
+            let scope_key = CompactString::from(format!("session:{}", s_key.session_id));
+            self.bump_reset_watermark(&scope_key, stick_generation.max(1), now, &mut bumped);
+            self.prune_reset_watermarks(now);
+        }
     }
 
     fn unbind_session_stick_preserving_prior(
@@ -3111,7 +3222,8 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
         slot_switch: Option<SlotSwitchExplain>,
     ) -> Result<AcquireResponse, ScheduleError> {
-        let is_slot_switch = slot_switch.is_some();
+        let mut is_slot_switch = slot_switch.is_some();
+        let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
             &req.request_id,
             snap.config_version(),
@@ -3325,7 +3437,17 @@ impl SchedulerEngine {
                         .and_then(|p| admitted.iter().find(|c| c.node_key == *p))
                     {
                         if let Some(slot) = self.try_reserve_candidate(
-                            snap, cur_pool, cand, req, &s_key, true, true, false, dry_run, now,
+                            &mut probe_budget,
+                            snap,
+                            cur_pool,
+                            cand,
+                            req,
+                            &s_key,
+                            true,
+                            true,
+                            false,
+                            dry_run,
+                            now,
                         ) {
                             explain
                                 .set_affinity(AffinityWhy::EphemeralFollowSession, &cand.node_key);
@@ -3379,33 +3501,49 @@ impl SchedulerEngine {
                                         && p.restricted_band == 0
                                         && p.metrics.has_free_slot()
                                 });
-                            if migrate_off_429_sink || migrate_off_standby {
+                            // R7: quality escape (voluntary, checked before trying the L1 node,
+                            // like sub2api) unless an existing migration already leaves it.
+                            let quality_escape = if migrate_off_429_sink || migrate_off_standby {
+                                None
+                            } else {
+                                quality_sticky_escape(
+                                    cur_pool,
+                                    req,
+                                    cand,
+                                    &admitted,
+                                    &spill_exclude,
+                                    self.quality.snapshot(&cand.node_key),
+                                )
+                            };
+                            if migrate_off_429_sink
+                                || migrate_off_standby
+                                || quality_escape.is_some()
+                            {
                                 if !dry_run {
-                                    self.unbind_session_stick_preserving_prior(
+                                    self.release_l1_for_switch(
                                         &s_key,
                                         &cand.node_key,
+                                        stick.generation,
+                                        now,
                                     );
-                                    self.remove_node_held_seat(&cand.node_key, &s_key);
-                                    if !s_key.session_id.is_empty() {
-                                        let mut bumped = BTreeMap::new();
-                                        let scope_key = CompactString::from(format!(
-                                            "session:{}",
-                                            s_key.session_id
-                                        ));
-                                        self.bump_reset_watermark(
-                                            &scope_key,
-                                            stick.generation.max(1),
-                                            now,
-                                            &mut bumped,
-                                        );
-                                        self.prune_reset_watermarks(now);
-                                    }
                                 }
                                 skip_machine_stage = true;
                                 spill_exclude.push(cand.node_key.clone());
                                 explain.note(AffinityWhy::SessionNodeUnavailable, &cand.node_key);
+                                if let Some(esc) = quality_escape {
+                                    self.note_sticky_escape(
+                                        cur_pool,
+                                        req,
+                                        esc,
+                                        dry_run,
+                                        &mut is_slot_switch,
+                                        &mut explain,
+                                    )
+                                    .await;
+                                }
                             } else {
                                 if let Some(slot) = self.try_reserve_candidate(
+                                    &mut probe_budget,
                                     snap,
                                     cur_pool,
                                     cand,
@@ -3563,8 +3701,17 @@ impl SchedulerEngine {
                                         .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                     {
                                         if let Some(slot) = self.try_reserve_candidate(
-                                            snap, cur_pool, stand_cand, req, &s_key, true, true,
-                                            true, dry_run, now,
+                                            &mut probe_budget,
+                                            snap,
+                                            cur_pool,
+                                            stand_cand,
+                                            req,
+                                            &s_key,
+                                            true,
+                                            true,
+                                            true,
+                                            dry_run,
+                                            now,
                                         ) {
                                             explain.set_affinity(
                                                 AffinityWhy::SessionStandInHit,
@@ -3630,8 +3777,17 @@ impl SchedulerEngine {
                                     .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                 {
                                     if let Some(slot) = self.try_reserve_candidate(
-                                        snap, cur_pool, cand, req, &s_key, true, true, true,
-                                        dry_run, now,
+                                        &mut probe_budget,
+                                        snap,
+                                        cur_pool,
+                                        cand,
+                                        req,
+                                        &s_key,
+                                        true,
+                                        true,
+                                        true,
+                                        dry_run,
+                                        now,
                                     ) {
                                         explain.set_affinity(
                                             AffinityWhy::SessionStandInHit,
@@ -3681,7 +3837,16 @@ impl SchedulerEngine {
                         if let Some(p_node_key) = parent_node_key {
                             if let Some(cand) = admitted.iter().find(|c| c.node_key == p_node_key) {
                                 if let Some(slot) = self.try_reserve_candidate(
-                                    snap, cur_pool, cand, req, &s_key, false, true, true, dry_run,
+                                    &mut probe_budget,
+                                    snap,
+                                    cur_pool,
+                                    cand,
+                                    req,
+                                    &s_key,
+                                    false,
+                                    true,
+                                    true,
+                                    dry_run,
                                     now,
                                 ) {
                                     explain.set_affinity(
@@ -3832,6 +3997,7 @@ impl SchedulerEngine {
                             };
 
                             if let Some(slot) = self.try_reserve_candidate(
+                                &mut probe_budget,
                                 snap,
                                 cur_pool,
                                 cand,
@@ -4036,6 +4202,15 @@ impl SchedulerEngine {
                 continue;
             }
 
+            if probe_budget.exhausted {
+                tracing::info!(
+                    request_id = %req.request_id,
+                    probed = probe_budget.used(),
+                    limit = SELECTION_PROBE_LIMIT,
+                    "selection probe budget exhausted; remaining candidates count as none this round"
+                );
+            }
+
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             if !waitable_pools.is_empty() {
@@ -4087,6 +4262,7 @@ impl SchedulerEngine {
     #[allow(clippy::too_many_arguments)]
     fn try_reserve_candidate(
         &self,
+        budget: &mut SelectionProbeBudget,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
         cand: &AdmittedCandidate<'_>,
@@ -4098,6 +4274,9 @@ impl SchedulerEngine {
         dry_run: bool,
         now: u64,
     ) -> Option<ReservedSlot> {
+        if !budget.admit(&cand.node_key) {
+            return None;
+        }
         let rt = cand
             .node_rt
             .clone()
@@ -5766,7 +5945,8 @@ impl SchedulerEngine {
             None
         };
 
-        let released = self.release_lease_internal(&req.lease_id, req.outcome, failure.as_ref());
+        let released =
+            self.release_lease_internal(&req.lease_id, req.outcome, failure.as_ref(), req.ttft_ms);
         ReleaseResponse { ok: true, released }
     }
 
@@ -5821,6 +6001,7 @@ impl SchedulerEngine {
         lease_id: &str,
         outcome: ReleaseOutcome,
         failure: Option<&FailureReport>,
+        ttft_ms: Option<u64>,
     ) -> bool {
         let Some((_, lease)) = self.leases.remove(lease_id) else {
             return false;
@@ -5845,6 +6026,7 @@ impl SchedulerEngine {
         // Step 1: Health / sticky attribution BEFORE triggering handoff so any newly applied
         // cooldown/429-sink is immediately respected by woken waiters!
         if outcome == ReleaseOutcome::Ok {
+            self.record_quality(&lease.node_key, true, ttft_ms);
             if let Some(rt) = self.nodes.get(&lease.node_key) {
                 let _ = health::record_healthy_recovery(
                     &lease.node_key,
@@ -5910,7 +6092,15 @@ impl SchedulerEngine {
             if outcome != ReleaseOutcome::Aborted && !is_post_commit_timeout {
                 if let Some(f) = failure {
                     let failure_snap = self.config.load();
-                    self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
+                    let verdict =
+                        self.apply_failure_with_health(&lease, f, failure_snap.as_ref(), now);
+                    // R7: only failures attributed to the node count against its quality
+                    // (request faults and cross-node poison requests do not).
+                    if matches!(verdict, FailureVerdict::Recorded)
+                        && !health::is_request_fault(health::infer_error_class(f), f.http_status)
+                    {
+                        self.record_quality(&lease.node_key, false, ttft_ms);
+                    }
                     self.schedule_node_wakeup_if_needed(&lease.node_key, now);
                     if self.is_node_hard_unavailable(
                         &lease.node_key,
@@ -6257,7 +6447,7 @@ impl SchedulerEngine {
 
         let mut reaped = 0usize;
         for lid in expired_lease_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None) {
                 reaped += 1;
                 self.expired_leases_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -6787,6 +6977,68 @@ impl Drop for PoolProbeClaimGuard {
 /// The session's pinned node was excluded only because it cannot serve this
 /// model: either the caller reported it as model-gated, or Rust admission
 /// dropped it for a model reason (and for nothing else).
+/// `(restricted_band, member_role, weight_tier)` priority group key in ranking order
+/// (smaller sorts first, see `tier_rank::rank_candidates_with_context`).
+#[inline]
+fn priority_group_key(c: &AdmittedCandidate<'_>) -> (u8, u8, std::cmp::Reverse<u16>) {
+    (
+        c.restricted_band,
+        tier_rank::role_ordinal(c.member_role),
+        std::cmp::Reverse(c.effective_weight_tier),
+    )
+}
+
+/// R7 escape route: another admitted, non-probe candidate with a free slot right now, in the
+/// L1 node's priority group or a better one (P4: quality must never move a session to a
+/// lower tier).
+fn sticky_escape_route_exists(
+    cand: &AdmittedCandidate<'_>,
+    admitted: &[AdmittedCandidate<'_>],
+    spill_exclude: &[NodeKey],
+) -> bool {
+    let home_group = priority_group_key(cand);
+    admitted.iter().any(|p| {
+        p.node_key != cand.node_key
+            && !spill_exclude.contains(&p.node_key)
+            && !p.is_probe_one
+            && !p.is_ban_probe
+            && p.metrics.has_free_slot()
+            && priority_group_key(p) <= home_group
+    })
+}
+
+fn sticky_escape_explain(
+    node_key: &NodeKey,
+    reason: StickyEscapeReason,
+    quality: Option<&NodeQuality>,
+) -> StickyEscapeExplain {
+    StickyEscapeExplain {
+        node: node_key.clone(),
+        reason,
+        error_rate: quality.map_or(0.0, |q| q.error_rate),
+        ttft_ms: quality.and_then(NodeQuality::ttft_ms_rounded),
+    }
+}
+
+/// R7 quality escape (TTFT / error-rate EWMA) for a live L1 hit on `cand`. Voluntary, like the
+/// standby migration: never mid-tool-loop, never in `Strict` overflow pools, and only when a
+/// free slot exists in the same or a better priority group.
+fn quality_sticky_escape(
+    pool: &PoolConfig,
+    req: &AcquireRequest,
+    cand: &AdmittedCandidate<'_>,
+    admitted: &[AdmittedCandidate<'_>],
+    spill_exclude: &[NodeKey],
+    quality: Option<NodeQuality>,
+) -> Option<StickyEscapeExplain> {
+    if req.is_tool_continuation || pool.session_overflow_policy == SessionOverflowPolicy::Strict {
+        return None;
+    }
+    let reason = quality_stats::quality_escape_reason(quality.as_ref(), pool)?;
+    sticky_escape_route_exists(cand, admitted, spill_exclude)
+        .then(|| sticky_escape_explain(&cand.node_key, reason, quality.as_ref()))
+}
+
 fn pinned_node_model_gated(
     req: &AcquireRequest,
     explain: &DecisionExplain,

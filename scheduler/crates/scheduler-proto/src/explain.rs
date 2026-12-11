@@ -161,6 +161,9 @@ pub struct DecisionExplain {
     /// Present only when this decision served a slot-switch ticket (R4/R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_switch: Option<SlotSwitchExplain>,
+    /// Present only when the request's live L1 stick was escaped (R7, design §4.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_escape: Option<StickyEscapeExplain>,
 }
 
 /// Slot-switch ticket timing (engine clock): the ticket entered at `entered_at_ms` and only
@@ -171,6 +174,18 @@ pub struct SlotSwitchExplain {
     pub buffer_ms: u64,
     pub entered_at_ms: u64,
     pub dispatchable_at_ms: u64,
+}
+
+/// The escaped L1 node and the in-memory quality EWMA it was judged on (R7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StickyEscapeExplain {
+    pub node: NodeKey,
+    pub reason: StickyEscapeReason,
+    /// Error-rate EWMA (0..=1) at decision time.
+    pub error_rate: f64,
+    /// TTFT EWMA (ms) at decision time; absent until the node reported a first TTFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
 }
 
 impl DecisionExplain {
@@ -204,6 +219,7 @@ impl DecisionExplain {
             excluded: Vec::new(),
             decide_us: 0,
             slot_switch: None,
+            sticky_escape: None,
         }
     }
 

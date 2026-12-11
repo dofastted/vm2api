@@ -7157,3 +7157,66 @@ async fn new_session_headroom_applies_to_every_intra_tier_strategy_but_keeps_l2_
     );
     release_ok(&eng, &r1.lease_id);
 }
+
+/// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses
+/// (`max_subagents_per_session = 0` is only checked when reserving), plus one Tier-5 node that
+/// takes the subagent request.
+fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
+    let mut nodes = Vec::new();
+    let mut members = Vec::new();
+    for i in 0..deny {
+        let key = format!("claude_vm:deny{i:02}");
+        let id = format!("deny{i:02}");
+        let mut n = node_cfg(&key, &id, 10, 10, 4, 4);
+        n.capacity.max_subagents_per_session = Some(0);
+        nodes.push(n);
+        members.push(member(&key, &id, MemberRole::Active, i as i32 + 1));
+    }
+    nodes.push(node_cfg("claude_vm:ok", "ok", 5, 10, 4, 4));
+    members.push(member("claude_vm:ok", "ok", MemberRole::Active, 1_000));
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_budget"),
+        unbound_idle_first_window_seconds: 0,
+        members,
+        ..Default::default()
+    };
+    boot_pool(EngineOptions::default(), pool, nodes, vec![])
+}
+
+fn subagent_req(rid: &str) -> AcquireRequest {
+    let mut r = req(
+        rid,
+        "p_budget",
+        "claude-sonnet-4-6",
+        &format!("child-{rid}"),
+    );
+    r.parent_session_id = Some(CompactString::const_new("parent-x"));
+    r.no_queue = true;
+    r
+}
+
+#[tokio::test]
+async fn selection_probe_budget_caps_at_64() {
+    assert_eq!(scheduler_core::engine::SELECTION_PROBE_LIMIT, 64);
+
+    // 63 refusing nodes + the Tier-5 node = 64 distinct probes: still inside the budget, even
+    // though the LRU-evict pass re-probes all 63 (re-probes do not consume budget).
+    let eng = probe_budget_engine(63);
+    let ok = eng.acquire(subagent_req("b63")).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    release_ok(&eng, &ok.lease_id);
+
+    // 64 refusing nodes spend the whole budget: the 65th candidate is "no candidate this
+    // round", so the request exhausts instead of probing further.
+    let eng = probe_budget_engine(64);
+    match eng.acquire(subagent_req("b64")).await {
+        Err(ScheduleError::PoolExhausted { .. }) => {}
+        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+    }
+    // Same pool without the refusing nodes in the way: the Tier-5 node is reservable.
+    let mut direct = subagent_req("b64-direct");
+    direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
+    let ok = eng.acquire(direct).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    release_ok(&eng, &ok.lease_id);
+}

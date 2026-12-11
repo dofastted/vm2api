@@ -7092,3 +7092,491 @@ async fn pool_allowed_models_golden_fixture_and_scheduler_enforcement() {
         &req_denied_static,
     ));
 }
+
+// ---------------------------------------------------------------------------------------------
+// R7 sticky escape on the in-memory quality EWMA (design §4.2 / §12-3, sub2api thresholds).
+// ---------------------------------------------------------------------------------------------
+
+fn release_ok_with_ttft(engine: &SchedulerEngine, lease_id: &str, ttft_ms: u64) {
+    engine.release(ReleaseRequest {
+        lease_id: CompactString::from(lease_id),
+        outcome: ReleaseOutcome::Ok,
+        ttft_ms: Some(ttft_ms),
+        ..Default::default()
+    });
+}
+
+/// Node-attributed failure that only sinks the node (no ban, no cooldown): the L1 node stays
+/// admitted, so the escape decision is driven by the EWMA alone.
+fn release_transport_failure(engine: &SchedulerEngine, lease_id: &str) {
+    engine.release(ReleaseRequest {
+        lease_id: CompactString::from(lease_id),
+        outcome: ReleaseOutcome::Error,
+        error_class: Some(ErrorClass::Transport),
+        retry_after_sec: Some(0),
+        ..Default::default()
+    });
+}
+
+fn escape_pool(id: &str, nodes: &[(&str, &str)]) -> PoolConfig {
+    PoolConfig {
+        id: CompactString::from(id),
+        unbound_idle_first_window_seconds: 0,
+        slot_switch_enqueue_buffer_ms: 40,
+        members: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (key, nid))| member_cfg(key, NodeType::ClaudeVm, nid, i as i32 + 1))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn escape_node(key: &str, id: &str, tier: u16) -> BackendNodeConfig {
+    node_cfg(key, NodeType::ClaudeVm, id, Provider::Anthropic, tier, 4, 4)
+}
+
+fn boot_escape_engine(pools: Vec<PoolConfig>, nodes: Vec<BackendNodeConfig>) -> SchedulerEngine {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools,
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    eng
+}
+
+/// Turn 1 of `sid` pinned onto `home` (L1 + L2 for `mid`), released with `ttft_ms`.
+async fn pin_session_with_ttft(
+    eng: &SchedulerEngine,
+    pool: &str,
+    home: &str,
+    sid: &str,
+    mid: Option<&str>,
+    ttft_ms: Option<u64>,
+) {
+    let mut r = base_req(
+        &format!("{sid}-t1"),
+        pool,
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        sid,
+        mid,
+    );
+    r.api_key_scope.allowed_node_keys = vec![CompactString::from(home)];
+    let t1 = eng.acquire(r).await.unwrap();
+    assert_eq!(t1.selected_node.node_key, home);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    match ttft_ms {
+        Some(ms) => release_ok_with_ttft(eng, &t1.lease_id, ms),
+        None => release_ok(eng, &t1.lease_id),
+    }
+}
+
+#[tokio::test]
+async fn sticky_escape_on_ttft_ewma() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_ttft",
+            &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+        )],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    pin_session_with_ttft(
+        &eng,
+        "pool_ttft",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(15_000),
+    )
+    .await;
+
+    // EWMA == threshold (15000ms) is not "strictly above": the session stays home.
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t2.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(t2.explain.sticky_escape.is_none());
+    assert!(t2.explain.slot_switch.is_none());
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    // 0.2 * 40000 + 0.8 * 15000 = 20000ms > 15000ms.
+    release_ok_with_ttft(&eng, &t2.lease_id, 40_000);
+    let q = eng.node_quality("claude_vm:vm1").unwrap();
+    assert!((q.ttft_ms.unwrap() - 20_000.0).abs() < 1e-6);
+    assert_eq!(q.error_rate, 0.0);
+
+    let started = std::time::Instant::now();
+    let t3 = eng
+        .acquire(base_req(
+            "s1-t3",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(
+        t3.explain.sticky_escape,
+        Some(StickyEscapeExplain {
+            node: CompactString::const_new("claude_vm:vm1"),
+            reason: StickyEscapeReason::Ttft,
+            error_rate: 0.0,
+            ttft_ms: Some(20_000),
+        })
+    );
+    // R4/R5: the escape is a slot switch and waits out the enqueue buffer.
+    let sw = t3
+        .explain
+        .slot_switch
+        .clone()
+        .expect("escape must be a slot switch");
+    assert_eq!(sw.cause, SlotSwitchCause::StickyEscape);
+    assert_eq!(sw.buffer_ms, 40);
+    assert_eq!(sw.dispatchable_at_ms, sw.entered_at_ms + 40);
+    assert!(started.elapsed() >= Duration::from_millis(40));
+    // The prior home is reported so the gateway runs the slot-switch sanitize; the pin is
+    // released, not borrowed (no stand-in).
+    assert_eq!(t3.prior_node_key.as_deref(), Some("claude_vm:vm1"));
+    assert!(!t3.stood_in);
+    assert!(!t3.keep_session_pin);
+    // The L1 stick was released at escape time (before the new slot commits).
+    let released = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert!(
+        released.bindings.is_empty(),
+        "escape must release L1 before the switch: {:?}",
+        released.bindings
+    );
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+
+    // Only L1 moved; the live L2 device stick stays on vm1 until it expires (R3).
+    let ss = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(ss.bindings.len(), 1);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm2");
+    let ms = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m1")),
+        ..Default::default()
+    });
+    assert_eq!(ms.bindings.len(), 1);
+    assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // The next turn is an ordinary L1 hit on the new home.
+    let t4 = eng
+        .acquire(base_req(
+            "s1-t4",
+            "pool_ttft",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t4.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(t4.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(t4.explain.sticky_escape.is_none());
+    release_ok(&eng, &t4.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_on_error_rate() {
+    let eng = boot_escape_engine(
+        vec![escape_pool(
+            "pool_err",
+            &[("claude_vm:vm3", "vm3"), ("claude_vm:vm4", "vm4")],
+        )],
+        vec![
+            escape_node("claude_vm:vm3", "vm3", 8),
+            escape_node("claude_vm:vm4", "vm4", 8),
+        ],
+    );
+    pin_session_with_ttft(&eng, "pool_err", "claude_vm:vm3", "s1", None, None).await;
+
+    // Three node-attributed failures from OTHER sessions on vm3 (release path).
+    let only_vm3 = |rid: &str, sid: &str| {
+        let mut r = base_req(
+            rid,
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            sid,
+            None,
+        );
+        r.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm3")];
+        r
+    };
+    for i in 0..3 {
+        let l = eng
+            .acquire(only_vm3(&format!("x{i}"), &format!("other-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(l.selected_node.node_key, "claude_vm:vm3");
+        release_transport_failure(&eng, &l.lease_id);
+    }
+    // A request fault is the client's, not the node's: it must not count.
+    let rf = eng.acquire(only_vm3("rf", "other-rf")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: rf.lease_id.clone(),
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(400),
+        error_class: Some(ErrorClass::RequestProtocol),
+        ..Default::default()
+    });
+    // 0.2, 0.36, 0.488: not above 0.5 yet -> a dry-run keeps s1 home.
+    let q = eng.node_quality("claude_vm:vm3").unwrap();
+    assert!((q.error_rate - 0.488).abs() < 1e-9, "got {}", q.error_rate);
+    assert_eq!(q.samples, 4);
+    let dry = eng
+        .explain(base_req(
+            "s1-dry",
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        dry.selected_node.unwrap().node_key,
+        "claude_vm:vm3",
+        "0.488 must not escape"
+    );
+    assert!(dry.explain.sticky_escape.is_none());
+
+    // Fourth failure through `/schedule/switch` (Try Loop path): 0.5904 > 0.5.
+    let x = eng.acquire(only_vm3("x3", "other-3")).await.unwrap();
+    let mut next = base_req(
+        "x3",
+        "pool_err",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "other-3",
+        None,
+    );
+    next.attempt_no = 2;
+    next.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm4")];
+    let switched = eng
+        .switch(SwitchRequest {
+            release_lease_id: x.lease_id.clone(),
+            failure: FailureReport {
+                error_class: ErrorClass::Transport,
+                retry_after_sec: Some(0),
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm4");
+    release_ok(&eng, &switched.lease_id);
+    let q = eng.node_quality("claude_vm:vm3").unwrap();
+    assert!((q.error_rate - 0.5904).abs() < 1e-9, "got {}", q.error_rate);
+    assert_eq!(q.ttft_ms, None);
+
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_err",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm4");
+    let esc = t2.explain.sticky_escape.clone().unwrap();
+    assert_eq!(esc.node, "claude_vm:vm3");
+    assert_eq!(esc.reason, StickyEscapeReason::ErrorRate);
+    assert!((esc.error_rate - 0.5904).abs() < 1e-9);
+    assert_eq!(esc.ttft_ms, None);
+    assert_eq!(
+        t2.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::StickyEscape)
+    );
+    assert_eq!(t2.prior_node_key.as_deref(), Some("claude_vm:vm3"));
+    release_ok(&eng, &t2.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_strict_and_disabled() {
+    let mut strict = escape_pool(
+        "p_strict",
+        &[("claude_vm:s1", "s1"), ("claude_vm:s2", "s2")],
+    );
+    strict.session_overflow_policy = SessionOverflowPolicy::Strict;
+    let mut off = escape_pool("p_off", &[("claude_vm:o1", "o1"), ("claude_vm:o2", "o2")]);
+    off.sticky_escape_enabled = false;
+    let eng = boot_escape_engine(
+        vec![
+            escape_pool("p_tier", &[("claude_vm:hi", "hi"), ("claude_vm:lo", "lo")]),
+            escape_pool("p_tool", &[("claude_vm:t1", "t1"), ("claude_vm:t2", "t2")]),
+            strict,
+            off,
+        ],
+        vec![
+            escape_node("claude_vm:hi", "hi", 9),
+            escape_node("claude_vm:lo", "lo", 5),
+            escape_node("claude_vm:t1", "t1", 8),
+            escape_node("claude_vm:t2", "t2", 8),
+            escape_node("claude_vm:s1", "s1", 8),
+            escape_node("claude_vm:s2", "s2", 8),
+            escape_node("claude_vm:o1", "o1", 8),
+            escape_node("claude_vm:o2", "o2", 8),
+        ],
+    );
+    for (pool, home, sid) in [
+        ("p_tier", "claude_vm:hi", "sess-tier"),
+        ("p_tool", "claude_vm:t1", "sess-tool"),
+        ("p_strict", "claude_vm:s1", "sess-strict"),
+        ("p_off", "claude_vm:o1", "sess-off"),
+    ] {
+        pin_session_with_ttft(&eng, pool, home, sid, None, Some(30_000)).await;
+        assert!(eng.node_quality(home).unwrap().ttft_ms.unwrap() > 15_000.0);
+    }
+
+    let turn = |rid: &str, pool: &str, sid: &str| {
+        base_req(rid, pool, "claude-sonnet-4", ModelFamily::Claude, sid, None)
+    };
+    let stays = |resp: &AcquireResponse, home: &str| {
+        assert_eq!(resp.selected_node.node_key, home);
+        assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
+        assert!(resp.explain.sticky_escape.is_none());
+        assert!(resp.explain.slot_switch.is_none());
+    };
+
+    // P4: the only free peer is a lower weight tier -> quality never pushes the session down.
+    let r = eng
+        .acquire(turn("tier-t2", "p_tier", "sess-tier"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:hi");
+    release_ok(&eng, &r.lease_id);
+
+    // Mid-tool-loop continuation stays home; the next fresh user turn escapes.
+    let mut tool = turn("tool-t2", "p_tool", "sess-tool");
+    tool.is_tool_continuation = true;
+    let r = eng.acquire(tool).await.unwrap();
+    stays(&r, "claude_vm:t1");
+    release_ok(&eng, &r.lease_id);
+    // `/explain` reports the escape but is read-only: no L1 release, no buffer.
+    let dry = eng
+        .explain(turn("tool-dry", "p_tool", "sess-tool"))
+        .await
+        .unwrap();
+    assert_eq!(dry.selected_node.unwrap().node_key, "claude_vm:t2");
+    assert_eq!(
+        dry.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    assert!(dry.explain.slot_switch.is_none());
+    let r = eng
+        .acquire(turn("tool-t3", "p_tool", "sess-tool"))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:t2");
+    assert_eq!(
+        r.explain.sticky_escape.as_ref().map(|e| e.reason),
+        Some(StickyEscapeReason::Ttft)
+    );
+    release_ok(&eng, &r.lease_id);
+
+    // `Strict` overflow pools and pools with escape disabled keep the L1 stick.
+    let r = eng
+        .acquire(turn("strict-t2", "p_strict", "sess-strict"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:s1");
+    release_ok(&eng, &r.lease_id);
+    let r = eng
+        .acquire(turn("off-t2", "p_off", "sess-off"))
+        .await
+        .unwrap();
+    stays(&r, "claude_vm:o1");
+    release_ok(&eng, &r.lease_id);
+}
+
+#[tokio::test]
+async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change() {
+    let eng = boot_escape_engine(
+        vec![escape_pool("p_role", &[("claude_vm:r1", "r1")])],
+        vec![escape_node("claude_vm:r1", "r1", 8)],
+    );
+    let acquire_release = |rid: &'static str| {
+        let eng = &eng;
+        async move {
+            let l = eng
+                .acquire(base_req(
+                    rid,
+                    "p_role",
+                    "claude-sonnet-4",
+                    ModelFamily::Claude,
+                    rid,
+                    None,
+                ))
+                .await
+                .unwrap();
+            release_ok_with_ttft(eng, &l.lease_id, 30_000);
+        }
+    };
+
+    acquire_release("lead-1").await;
+    assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
+
+    // A demoted (standby) engine neither keeps nor maintains the EWMA.
+    assert_eq!(eng.set_role(Role::Standby), Role::Leader);
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+    acquire_release("standby-1").await;
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+
+    // A new Leader term starts from zero.
+    assert_eq!(eng.set_role(Role::Leader), Role::Standby);
+    assert!(eng.node_quality("claude_vm:r1").is_none());
+    acquire_release("lead-2").await;
+    let q = eng.node_quality("claude_vm:r1").unwrap();
+    assert_eq!(q.samples, 1);
+    assert_eq!(q.ttft_ms, Some(30_000.0));
+
+    // Re-asserting the same role is not a term change.
+    assert_eq!(eng.set_role(Role::Leader), Role::Leader);
+    assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
+}

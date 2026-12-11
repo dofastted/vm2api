@@ -11,6 +11,7 @@ pub mod idle_first;
 pub mod lease;
 pub mod node_state;
 pub mod pool_queue;
+pub mod quality_stats;
 pub mod session_gate;
 pub mod snapshot;
 pub mod tier_rank;
