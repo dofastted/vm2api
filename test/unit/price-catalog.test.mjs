@@ -296,6 +296,21 @@ test('validatePrice fills optional cache writes', () => {
   assert.equal(gExplicit.price.cache_1h, 0.5)
 })
 
+test('Gemini 4 builtin list rates are flat and match the models.dev numbers', () => {
+  const expected = {
+    'gemini-4-neon': [3, 15, 0.15],
+    'gemini-4-argon': [4, 20, 0.2],
+    'gemini-4-hydrogen': [1.5, 7.5, 0.075],
+    'gemini-4-carbon': [4, 20, 0.2],
+  }
+  for (const [id, [input, output, cacheRead]] of Object.entries(expected)) {
+    const { source, price } = resolvePrice(id)
+    assert.equal(source, 'builtin', id)
+    assert.deepEqual([price.input, price.output, price.cache_read], [input, output, cacheRead], id)
+    assert.equal(price.tiers, undefined, id)
+  }
+})
+
 test('Gemini cache writes bill at 1× input in the builtin and models.dev layers', async () => {
   const builtin = resolvePrice('gemini-4-hydrogen')
   assert.equal(builtin.source, 'builtin')
