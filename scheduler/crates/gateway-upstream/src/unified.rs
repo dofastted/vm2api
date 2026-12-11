@@ -145,6 +145,7 @@ use gateway_store::{
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
+use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
     ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptMaskMode, PromptPolicySource,
@@ -191,6 +192,16 @@ impl UnifiedInflightGuard {
             .mark_inflight(self.request_id.as_str(), &self.meta);
     }
 
+    fn snapshot_meta(&self) -> Option<(Arc<dyn LogSink>, CompactString, InflightMeta)> {
+        (!self.cleared).then(|| {
+            (
+                Arc::clone(&self.log_sink),
+                self.request_id.clone(),
+                self.meta.clone(),
+            )
+        })
+    }
+
     fn clear_now(&mut self) {
         if !self.cleared {
             self.cleared = true;
@@ -202,6 +213,55 @@ impl UnifiedInflightGuard {
 impl Drop for UnifiedInflightGuard {
     fn drop(&mut self) {
         self.clear_now();
+    }
+}
+
+/// RAII background heartbeat keeping an acquired scheduler lease AND Redis `live:req:{id}` TTL
+/// alive across long pre-TTFB waits (up to 600s) and non-streaming upstream body reads.
+struct ActiveLeaseHeartbeatGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ActiveLeaseHeartbeatGuard {
+    fn spawn(
+        engine: Arc<SchedulerEngine>,
+        lease_id: scheduler_proto::LeaseId,
+        inflight_refresh: Option<(Arc<dyn LogSink>, CompactString, InflightMeta)>,
+    ) -> Self {
+        let interval_dur = stream_lease_heartbeat_interval(engine.lease_ttl_ms());
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let resp = engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![lease_id.clone()],
+                });
+                if resp.renewed == 0 {
+                    break;
+                }
+                if let Some((ref sink, ref req_id, ref meta)) = inflight_refresh {
+                    sink.mark_inflight(req_id.as_str(), meta);
+                }
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for ActiveLeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -2154,6 +2214,14 @@ pub(crate) fn keep_pin_on_model_gate_enabled(routing_raw: &Value) -> bool {
         .and_then(|p| p.get("keep_pin_on_model_gate"))
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("session_affinity_first"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
@@ -5742,6 +5810,7 @@ impl FailoverRunner {
             None
         };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
             if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
                 estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
@@ -5944,7 +6013,7 @@ impl FailoverRunner {
                 keep_pin_on_model_gate,
                 model_gated_node_keys,
                 skip_session_gate,
-                session_affinity_first: true,
+                session_affinity_first,
                 continuing_node_keys,
                 quota_group: gemini_quota_group.clone(),
                 is_large_cold: anthropic_is_large_cold,
@@ -6150,6 +6219,16 @@ impl FailoverRunner {
                             .map(CompactString::from)
                     });
                 m.attempt_count = attempt_idx as u32;
+            });
+            // Keep scheduler lease + Redis `live:req:{id}` alive across long pre-TTFB waits
+            // (up to 600s) and non-streaming upstream body reads; automatically aborts on drop
+            // or before handing off to a streaming pump.
+            let mut lease_heartbeat_guard = active_lease.as_ref().map(|(guard, _)| {
+                ActiveLeaseHeartbeatGuard::spawn(
+                    Arc::clone(self.engine()),
+                    guard.lease_id().clone(),
+                    inflight_guard.snapshot_meta(),
+                )
             });
             let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
                 && direct_continuation_binding
@@ -7501,6 +7580,9 @@ impl FailoverRunner {
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                     }
+                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                        hb.stop();
+                    }
                     if let Some((guard, _)) = active_lease.take() {
                         let _ = guard.commit();
                         let _ = guard.release_ok(None, None, quota_hdrs);
@@ -7658,6 +7740,9 @@ impl FailoverRunner {
                                             self.engine().now_ms(),
                                             None,
                                         );
+                                }
+                                if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                    hb.stop();
                                 }
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard.commit();
@@ -7875,6 +7960,9 @@ impl FailoverRunner {
                                         self.engine().now_ms(),
                                         None,
                                     );
+                            }
+                            if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                hb.stop();
                             }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
@@ -8440,6 +8528,9 @@ impl FailoverRunner {
                                 .unwrap()
                                 .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                         }
+                        if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                            hb.stop();
+                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
@@ -8970,6 +9061,9 @@ impl FailoverRunner {
                             .lock()
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
+                    }
+                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                        hb.stop();
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     let _ = lease_guard.commit();
@@ -18033,5 +18127,123 @@ mod tests {
         let billed = state.into_billed_usage();
         assert_eq!(billed.input_tokens, Some(160));
         assert_eq!(billed.output_tokens, Some(40));
+    }
+
+    #[tokio::test]
+    async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_expiry() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+            MemberRole, ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolConfig, PoolId,
+            PoolMemberConfig, Role,
+        };
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions {
+            lease_ttl_ms: 120,
+            ..EngineOptions::default()
+        }));
+        let pool = PoolConfig {
+            id: PoolId::const_new("p_hb"),
+            members: vec![PoolMemberConfig {
+                node_key: NodeKey::from("claude_vm:vm1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            ..Default::default()
+        };
+        let node: BackendNodeConfig = serde_json::from_value(json!({
+            "node_key": "claude_vm:vm1",
+            "node_type": "claude_vm",
+            "node_id": "vm1",
+            "provider": "anthropic",
+            "enabled": true,
+            "weight_tier": 8,
+            "sub_weight": 10,
+            "capacity": {
+                "max_concurrency": 1,
+                "max_sessions": 1
+            }
+        }))
+        .unwrap();
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep_hb"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![pool],
+                nodes: vec![node],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let acq = eng
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req_hb_1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep_hb"),
+                min_config_version: 0,
+                origin_pool_id: PoolId::const_new("p_hb"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("k1"),
+                    pool_binding_mode: PoolBindingMode::LegacyScope,
+                    default_pool_id: Some(PoolId::const_new("p_hb")),
+                    allowed_pool_ids: vec![PoolId::const_new("p_hb")],
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess_hb_1"),
+                legacy_session_id: None,
+                session_id_source: Some(CompactString::const_new("header")),
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: vec![],
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: vec![],
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: vec![],
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .unwrap();
+
+        let mut hb_guard =
+            ActiveLeaseHeartbeatGuard::spawn(Arc::clone(&eng), acq.lease_id.clone(), None);
+        // Sleep longer than 2x lease_ttl_ms (280ms > 120ms) while running reap_expired()
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(
+                eng.reap_expired(),
+                0,
+                "active lease must NOT be prematurely reaped while pre-TTFB heartbeat is running"
+            );
+            assert_eq!(eng.node_inflight("claude_vm:vm1"), 1);
+        }
+        hb_guard.stop();
+
+        // After heartbeat stops and TTL elapses, reap_expired reclaims the lease cleanly.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(eng.reap_expired(), 1);
+        assert_eq!(eng.node_inflight("claude_vm:vm1"), 0);
     }
 }
