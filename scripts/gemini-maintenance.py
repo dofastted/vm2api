@@ -1259,7 +1259,7 @@ class Maintenance:
 
     def _host_path(self, relative):
         root = getattr(self, "host_root", Path("/"))
-        return root / relative.lstrip("/")
+        return root / os.fspath(relative).lstrip("/")
 
     def _read_sys_text(self, relative, limit=64):
         path = self._host_path(relative)
