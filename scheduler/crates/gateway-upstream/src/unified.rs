@@ -1406,6 +1406,13 @@ impl AnyUpstreamDecoder {
         }
     }
 
+    fn last_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Anthropic(d) => d.last_message_id(),
+            _ => None,
+        }
+    }
+
     fn gemini_provider_result_meta(&self) -> Option<&GeminiProviderResultMeta> {
         match self {
             Self::Gemini(d) => Some(d.provider_result_meta()),
@@ -6307,6 +6314,20 @@ impl FailoverRunner {
                 virtual_cwd,
                 persona_preset: resolved_persona_preset,
                 model_override: api_model_override.map(|s| s.to_string()),
+                previous_message_id: if !is_official_aux
+                    && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                    && !sticky_switched
+                {
+                    facts.session_key.as_deref().and_then(|sk| {
+                        lookup_session_last_message_id(
+                            sk,
+                            account_id.as_str(),
+                            node.node_id.as_str(),
+                        )
+                    })
+                } else {
+                    None
+                },
             };
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
@@ -6345,6 +6366,7 @@ impl FailoverRunner {
             let mut codex_schema_retried = false;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
+            let mut thinking_sig_retried = false;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
             let max_sub_key_retries = ep_rec
                 .as_ref()
@@ -6391,6 +6413,7 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
+                slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                     if let Some(ref ep) = ep_rec {
                         let picked = self.api_direct_client().select_sub_key(
@@ -7083,6 +7106,20 @@ impl FailoverRunner {
                         }
                     }
 
+                    // Anthropic `400 Invalid signature in thinking block` -> strip unrecorded
+                    // thinking signatures and retry once on the same slot!
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag
+                            | TargetChannel::CcNativeShm
+                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                    ) && !thinking_sig_retried
+                        && is_invalid_thinking_signature_400(up_status, &err_text)
+                    {
+                        thinking_sig_retried = true;
+                        continue;
+                    }
+
                     // Codex `Unsatisfiable schema` -> 30m TTL `UnfitFeatureCache` + immediate `strict: false` retry!
                     if target_channel == TargetChannel::CodexOAuth
                         && !codex_schema_retried
@@ -7748,6 +7785,21 @@ impl FailoverRunner {
                                     let _ = guard.commit();
                                     let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
+                                if !is_official_aux
+                                    && ctx.endpoint_kind
+                                        != InboundEndpointKind::AnthropicCountTokens
+                                {
+                                    if let (Some(sk), Some(mid)) =
+                                        (facts.session_key.as_deref(), native.message_id.as_deref())
+                                    {
+                                        record_session_last_message_id(
+                                            sk,
+                                            slot_ctx.account_id.as_str(),
+                                            slot_ctx.slot_id.as_str(),
+                                            mid,
+                                        );
+                                    }
+                                }
                                 if native.stop_reason == FlatStopReason::Refusal {
                                     let risk_principal = RiskPrincipal {
                                         api_key_id: Some(ctx.api_key.id.clone()),
@@ -7967,6 +8019,19 @@ impl FailoverRunner {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
                                 let _ = guard.release_ok(None, None, quota_hdrs);
+                            }
+                            if !is_official_aux
+                                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                                && !collected.message_id.is_empty()
+                            {
+                                if let Some(sk) = facts.session_key.as_deref() {
+                                    record_session_last_message_id(
+                                        sk,
+                                        slot_ctx.account_id.as_str(),
+                                        slot_ctx.slot_id.as_str(),
+                                        collected.message_id.as_str(),
+                                    );
+                                }
                             }
 
                             if inbound_proto == WireProtocol::OpenAiResponses
@@ -8562,6 +8627,10 @@ impl FailoverRunner {
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let jev_state_clone = jev_state.clone();
                         let client_session_clone = effective_client_session_id.clone();
+                        let resume_session_key_clone = (!is_official_aux
+                            && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
+                            .then(|| facts.session_key.clone())
+                            .flatten();
                         let scheduler_session_clone =
                             effective_pre_session_id.as_ref().map(|s| s.to_string());
                         let outbound_session_clone = attempt_outbound_session_id.clone();
@@ -8815,6 +8884,17 @@ impl FailoverRunner {
                                     None,
                                 );
                             } else {
+                                if let (Some(sk), Some(mid)) = (
+                                    resume_session_key_clone.as_deref(),
+                                    outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                                ) {
+                                    record_session_last_message_id(
+                                        sk,
+                                        &acct_id_str,
+                                        &slot_id_str,
+                                        mid,
+                                    );
+                                }
                                 let _ = lease_guard.release_ok(None, None, quota_hdrs);
                             }
 
@@ -9128,6 +9208,10 @@ impl FailoverRunner {
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let jev_state_clone = jev_state.clone();
                     let client_session_clone = facts.session_key.clone();
+                    let resume_session_key_clone = (!is_official_aux
+                        && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
+                        .then(|| facts.session_key.clone())
+                        .flatten();
                     let scheduler_session_clone =
                         effective_pre_session_id.as_ref().map(|s| s.to_string());
                     let outbound_session_clone = attempt_outbound_session_id.clone();
@@ -9535,6 +9619,12 @@ impl FailoverRunner {
                                 None,
                             );
                         } else {
+                            if let (Some(sk), Some(mid)) = (
+                                resume_session_key_clone.as_deref(),
+                                decoder.last_message_id(),
+                            ) {
+                                record_session_last_message_id(sk, &acct_id_str, &slot_id_str, mid);
+                            }
                             let _ = lease_guard.release_ok(None, None, quota_hdrs);
                         }
 
@@ -12209,6 +12299,68 @@ async fn record_usage_and_billing_standalone(
         ..RequestAttemptRow::default()
     });
     log_sink.enqueue_usage(usage_row);
+}
+
+const MAX_SESSION_LAST_MESSAGE_IDS: usize = 8192;
+type SessionLastMsgIdMap =
+    std::sync::Mutex<std::collections::HashMap<(String, String, String), String>>;
+static SESSION_LAST_MESSAGE_IDS: std::sync::OnceLock<SessionLastMsgIdMap> =
+    std::sync::OnceLock::new();
+
+fn session_last_message_id_map() -> &'static SessionLastMsgIdMap {
+    SESSION_LAST_MESSAGE_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_session_last_message_id(
+    session_key: &str,
+    account_id: &str,
+    slot_id: &str,
+    message_id: &str,
+) {
+    let sk = session_key.trim();
+    let mid = message_id.trim();
+    if sk.is_empty() || mid.is_empty() || !mid.starts_with("msg_") {
+        return;
+    }
+    if let Ok(mut guard) = session_last_message_id_map().lock() {
+        if guard.len() >= MAX_SESSION_LAST_MESSAGE_IDS {
+            let to_remove: Vec<_> = guard
+                .keys()
+                .take(MAX_SESSION_LAST_MESSAGE_IDS / 2)
+                .cloned()
+                .collect();
+            for k in to_remove {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            (sk.to_owned(), account_id.to_owned(), slot_id.to_owned()),
+            mid.to_owned(),
+        );
+    }
+}
+
+fn lookup_session_last_message_id(
+    session_key: &str,
+    account_id: &str,
+    slot_id: &str,
+) -> Option<String> {
+    let sk = session_key.trim();
+    if sk.is_empty() {
+        return None;
+    }
+    session_last_message_id_map().lock().ok().and_then(|guard| {
+        guard
+            .get(&(sk.to_owned(), account_id.to_owned(), slot_id.to_owned()))
+            .cloned()
+    })
+}
+
+fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && body_text
+            .to_ascii_lowercase()
+            .contains("invalid signature in thinking")
 }
 
 #[cfg(test)]
@@ -18245,5 +18397,38 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert_eq!(eng.reap_expired(), 1);
         assert_eq!(eng.node_inflight("claude_vm:vm1"), 0);
+    }
+
+    #[test]
+    fn session_last_message_id_chains_same_slot_and_isolates_cross_slot() {
+        let sk = "sess_resume_chain_unit_1";
+        assert_eq!(lookup_session_last_message_id(sk, "acc-a", "vm-1"), None);
+        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn1");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            Some("msg_turn1")
+        );
+        assert_eq!(lookup_session_last_message_id(sk, "acc-b", "vm-2"), None);
+        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn2");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            Some("msg_turn2")
+        );
+    }
+
+    #[test]
+    fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
+        assert!(is_invalid_thinking_signature_400(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_400(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"cache_control exceeds four breakpoints"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_400(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Invalid signature in thinking block"
+        ));
     }
 }
