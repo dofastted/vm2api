@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.178 — 2026-12-12 · 配额守卫：“未命中缓存”的水位线改为随在途请求回收，不再因 4096 上限被挤掉（#3969）
+
+- **已验证缓存读的未命中水位线，只在作用域里还有更早的在途请求时保留**（#3969，DNAlec）：
+  - 改前：`VerifiedQuotaReads` 用一个上限 4096、先进先出淘汰的 Map 记“未命中缓存”的水位线（该请求的发出时间）。大量不同会话同时未命中时水位线会被挤出；之后一个更早开始、更晚返回的“命中”请求就能把过期的已验证缓存证据写回去，大冷启动守卫因此少估算未缓存量。
+  - 改后：`begin` / `finish` 在 `handle-protocol.mjs` 里围着 failover 运行（`finish` 在 `finally` 里，抛错与提前返回路径也会回收）；水位线只在同一作用域里还有“更早或同时开始、尚未结束”的请求时才保留，请求结束时按最早的在途请求剪掉不再需要的水位线。不再有 4096 上限。`remember` 从 `acceptAssistantHop` 之后挪进 `try` 里，我核对了 `finalizeAssembledAssistantHop` 只改 `ok` / `terminalState`，不改 `finalState`、`usage`、`accountId`，且 `responseSent` 只出现在 `policy_block`，所以前后等价。
+  - 影响提示：只影响大冷启动守卫（`quota.guard_large_cold` 开启且有公开会话）在高并发下的边缘排序；阈值与 `uncachedTokens` 判断不变。
+- **验证**（合并提交，v2.0.177 之上仅 #3969；验证基线 `origin/dev` `7d35f0cac`）：
+  - `npm run test:ci` 302/302；`cache-prefix` 34/34；`refusal-session-block` 29/29、`api-channel-routing` 50/50、`error-class` 31/31、`crag-v4-protocol-invariants` 8/8、`health-probe` 44/44、`gemini-request-log` 62/62、`outbound-log-envelope` 47/47，与 dev 基线逐项一致；`native-handoff`、`convert-stream`、`persona-outbound-contract`、`key-model-allowlist`、`handle-codex-reliability` 在 dev 基线上就有同样的失败，`quota-critical-band` 整文件因 `createDatabase` 已不存在而加载失败。
+  - 手破 11 项：3 项被拦下，**5 项存活**（`finish` 不剪水位线、请求自己算作更早的在途请求、`finish` 不从在途表删除自己、空表不清理、无更早在途请求时不删旧水位线）——我判断这 5 项在真实调用序列下只影响内存回收、不影响可观察结果，类里没有暴露大小，没法用行为断言；`handle-protocol` 里去掉 `begin` / `remember` / `finish` 任一处没有测试会红（dev 上本来就没有测试经 `handleProtocol` 走到“已验证缓存读”路径，不是本 PR 引入的缺口）。
+  - 未验证：真实多会话并发流量；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.177 — 2026-12-12 · 集群：蓝绿切换后排空中的控制器不再删掉新 leader 的中继 socket；健康检查不再因会话池被占满就把节点判为不健康（#3963，接管 #3921）
 
 - **排空中的控制器不再碰 leader 的中继 socket**（#3921 panjinhe，接管为 #3963）：

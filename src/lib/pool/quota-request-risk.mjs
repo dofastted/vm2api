@@ -153,15 +153,43 @@ function quotaPrefixDigest(body, count) {
   return hash.digest('hex')
 }
 
-// A miss watermark is just the dispatch time of the newest verified request that did not show a large
-// cache read. It lives outside the evidence LRU so a flood of misses cannot push usable warm evidence
-// out of it. No expiry is needed: a watermark only rejects requests dispatched no later than itself, and
-// those are already past the five-minute lifetime (and rejected by the ttl check) once it would expire.
-const MAX_MISS_WATERMARKS = 4096
-
 export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
   #misses = new Map()
+  #missKeysByScope = new Map()
+  #pendingByScope = new Map()
+
+  begin(request) {
+    if (!request?.readScope) return
+    let pending = this.#pendingByScope.get(request.readScope)
+    if (!pending) {
+      pending = new Map()
+      this.#pendingByScope.set(request.readScope, pending)
+    }
+    pending.set(request, request.startedAt)
+  }
+
+  finish(request) {
+    if (!request?.readScope) return
+    const pending = this.#pendingByScope.get(request.readScope)
+    pending?.delete(request)
+    let minPendingAt = Infinity
+    if (pending) {
+      for (const startedAt of pending.values()) minPendingAt = Math.min(minPendingAt, startedAt)
+    }
+    if (pending && pending.size === 0) this.#pendingByScope.delete(request.readScope)
+
+    const keys = this.#missKeysByScope.get(request.readScope)
+    if (!keys) return
+    for (const key of keys) {
+      const missAt = this.#misses.get(key)
+      if (missAt < minPendingAt) {
+        this.#misses.delete(key)
+        keys.delete(key)
+      }
+    }
+    if (keys.size === 0) this.#missKeysByScope.delete(request.readScope)
+  }
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
@@ -188,11 +216,26 @@ export class VerifiedQuotaReads {
       !Number.isFinite(read) ||
       read < largeColdThresholdOf(quota)
     ) {
-      // Keep the newest miss's dispatch time so an older in-flight hit cannot restore stale evidence.
+      // Keep a miss only while an older or same-time request in this scope can still complete with a hit.
       this.#reads.delete(key)
-      this.#misses.delete(key)
-      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
-      this.#misses.set(key, request.startedAt)
+      const pending = this.#pendingByScope.get(request.readScope)
+      const hasOlderPending =
+        pending &&
+        [...pending].some(([candidate, startedAt]) => candidate !== request && startedAt <= request.startedAt)
+      if (hasOlderPending) {
+        this.#misses.set(key, request.startedAt)
+        let keys = this.#missKeysByScope.get(request.readScope)
+        if (!keys) {
+          keys = new Set()
+          this.#missKeysByScope.set(request.readScope, keys)
+        }
+        keys.add(key)
+      } else {
+        this.#misses.delete(key)
+        const keys = this.#missKeysByScope.get(request.readScope)
+        keys?.delete(key)
+        if (keys?.size === 0) this.#missKeysByScope.delete(request.readScope)
+      }
       return
     }
     // Count the previous final message (often a tool result) again on the next
