@@ -3,7 +3,7 @@
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
 ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
 
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
 RUN npm install -g pnpm@10
 WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
@@ -11,7 +11,7 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS helpers
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
 COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
@@ -40,13 +40,13 @@ RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-
   && cp target/release/kin-gateway /out/kin-gateway \
   && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
   && rm -rf /var/lib/apt/lists/*

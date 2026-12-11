@@ -3782,7 +3782,8 @@ class Agy:
             "/dev/tty",
             "--",
         ]
-        if self.profile is not None:
+        use_terminal_exec = getattr(self, "use_terminal_exec", self.profile is not None)
+        if use_terminal_exec:
             argv += ["/usr/bin/python3", "-I", "-c", TERMINAL_EXEC]
         argv += ["/opt/agy", "--mode", "plan"]
         def _fork_pty():
@@ -3793,7 +3794,7 @@ class Agy:
                     fcntl.ioctl(
                         0, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0)
                     )
-                    if self.profile is not None:
+                    if use_terminal_exec:
                         with open(os.devnull, "wb") as quiet:
                             os.dup2(quiet.fileno(), 2)
                     os.execvpe(argv[0], argv, SYSTEM_ENV)
@@ -6316,167 +6317,8 @@ class ResidentTestChatRun:
                 self._invocation = None
 
 
-class Login(Agy):
-    def __init__(self, host, environment, proxy_url, *, egress_options=None):
-        self.deadline = time.monotonic() + AUTH_TTL
-        self.sent = False
-        self.state = None
-        self.buffer = b""
-        self.token_seen_at = None
-        super().__init__(host, environment, proxy_url, egress_options=egress_options)
-
-    @staticmethod
-    def _format_exit_reason(exit_status):
-        if not isinstance(exit_status, dict):
-            return None
-        if "exit_code" in exit_status:
-            return f"exit_code={exit_status['exit_code']}"
-        if "signal" in exit_status:
-            return f"signal={exit_status['signal']}"
-        return None
-
-    def _wait_exit_status(self, timeout=0.2):
-        status = self.poll_exit_status()
-        if status is not None or not self.pid:
-            return status
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            time.sleep(0.01)
-            status = self.poll_exit_status()
-            if status is not None:
-                return status
-        return None
-
-    def _classify_early_exit(self, exit_status):
-        # Never expose or log self.buffer / PTY output.
-        reason = self._format_exit_reason(exit_status) or "exited"
-        probe = getattr(self.host, "probe_sandbox", None)
-        sandbox_issue = probe(force=True) if callable(probe) else None
-        if sandbox_issue in SANDBOX_ERROR_CODES:
-            return Failure(503, sandbox_issue, stage="sandbox_denied", reason=reason)
-        return Failure(503, stage="cli_early_exit", reason=reason)
-
-    def read(self, timeout):
-        if not self.alive():
-            exit_status = self.poll_exit_status()
-            raise Failure(
-                503, reason=self._format_exit_reason(exit_status) or "exited"
-            )
-        if select.select([self.terminal], [], [], timeout)[0]:
-            try:
-                data = os.read(self.terminal, 16384)
-            except BlockingIOError:
-                return
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                data = b""
-            if not data:
-                exit_status = self._wait_exit_status(0.2)
-                raise Failure(
-                    409, reason=self._format_exit_reason(exit_status) or "exited"
-                )
-            self.buffer = (self.buffer + data)[-65536:]
-
-    def challenge(self):
-        selected = False
-        deadline = time.monotonic() + 8
-        try:
-            while time.monotonic() < deadline:
-                self.read(0.1)
-                if not selected and b"> 1. Google OAuth" in self.buffer:
-                    os.write(self.terminal, b"\r")
-                    selected = True
-                match = AUTH_LINK.search(self.buffer)
-                if selected and match:
-                    url = match.group(1).decode("ascii")
-                    self.state = parse_qs(urlsplit(url).query).get("state", [None])[0]
-                    return {
-                        "attempt_id": self.attempt,
-                        "url": url,
-                    }
-        except Failure as err:
-            if err.stage is not None:
-                raise
-            exit_status = self._wait_exit_status(0.2)
-            if exit_status is not None or not self.alive():
-                raise self._classify_early_exit(exit_status) from err
-            raise Failure(
-                err.status, err.code, stage="challenge_wait", reason=err.reason
-            ) from err
-        except OSError as err:
-            exit_status = self._wait_exit_status(0.2)
-            if exit_status is not None or not self.alive():
-                raise self._classify_early_exit(exit_status) from err
-            raise Failure(503, stage="challenge_wait", reason="os_error") from err
-        exit_status = self.poll_exit_status()
-        if exit_status is not None or not self.alive():
-            raise self._classify_early_exit(exit_status)
-        raise Failure(503, stage="challenge_wait", reason="timeout")
-
-    def submit(self, code, state, proxy_url):
-        if (
-            self.sent
-            or not CODE.fullmatch(code)
-            or (
-                state is not None
-                and (not self.state or not secrets.compare_digest(self.state, state))
-            )
-            or not secrets.compare_digest(
-                self.proxy_hash, hashlib.sha256(proxy_url.encode()).digest()
-            )
-        ):
-            raise Failure(409)
-        self.buffer = b""
-        written = os.write(self.terminal, code.encode("ascii") + b"\r")
-        if written != len(code) + 1:
-            raise Failure(503)
-        self.sent = True
-
-    def _project_cache_ready(self):
-        cache_file = (
-            self.directory
-            / "home"
-            / ".gemini"
-            / "antigravity-cli"
-            / "cache"
-            / "default_project_id.txt"
-        )
-        try:
-            fd = os.open(cache_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid:
-                    return False
-                return bool(stream.read(256).strip())
-        except OSError:
-            return False
-
-    def finished(self):
-        if self.sent and profile_secrets(self.directory, self.uid):
-            now_mono = time.monotonic()
-            if self.token_seen_at is None:
-                self.token_seen_at = now_mono
-            try:
-                self.read(0)
-            except Failure:
-                return True
-            elapsed = now_mono - self.token_seen_at
-            # Let agy finish its official post-login initialization sequence
-            # (loadCodeAssist, fetchAvailableModels, FetchConfig/experiments, cache flush)
-            # before gracefully terminating it. Never cut it off on .config/antigravity,
-            # which agy already creates before OAuth login starts.
-            if (
-                not self.alive()
-                or elapsed >= AUTH_SETTLE_SECONDS
-                or (elapsed >= AUTH_MIN_SETTLE_SECONDS and self._project_cache_ready())
-            ):
-                return True
-            return False
-        self.read(0)
-        if self.sent and AUTH_FAILURE.search(self.buffer):
-            raise Failure(409)
-        return False
+DISPLAY_OSC8 = re.compile(r"\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\|\x9c)")
+DISPLAY_CONTROL = re.compile(DISPLAY_CSI.pattern + r"|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\|\x9c)")
 
 
 class Display:
@@ -6484,12 +6326,35 @@ class Display:
         self.decode = codecs.getincrementaldecoder("utf-8")("ignore")
         self.state = "text"
         self.csi = ""
+        self.osc = ""
         self.tail = ""
 
-    def screen(self, raw, credentials, startup_replies=None):
+    def screen(self, raw, credentials, startup_replies=None, *, allow_oauth=False):
         out = []
         for char in self.decode.decode(raw):
-            if self.state in ("string", "string-escape"):
+            if self.state == "osc-check":
+                if char == "8":
+                    self.osc += char
+                    self.state = "osc8"
+                elif char in "\x07\x9c":
+                    self.osc = ""
+                    self.state = "text"
+                elif char == "\x1b":
+                    self.osc = ""
+                    self.state = "string-escape"
+                else:
+                    self.osc = ""
+                    self.state = "string"
+            elif self.state == "osc8":
+                self.osc += char
+                if char in "\x07\x9c" or (char == "\\" and self.osc.endswith("\x1b\\")):
+                    out.append(self.osc)
+                    self.osc = ""
+                    self.state = "text"
+                elif len(self.osc) > 4200:
+                    self.osc = ""
+                    self.state = "string"
+            elif self.state in ("string", "string-escape"):
                 if char in "\x07\x9c" or self.state == "string-escape" and char == "\\":
                     self.state = "text"
                 else:
@@ -6498,6 +6363,9 @@ class Display:
                 if char == "[":
                     self.csi = "\x1b["
                     self.state = "csi"
+                elif char == "]" and allow_oauth:
+                    self.osc = "\x1b]"
+                    self.state = "osc-check"
                 elif char in "]P_^X":
                     self.state = "string"
                 else:
@@ -6526,10 +6394,10 @@ class Display:
                 out.append(char)
 
         text = self.tail + "".join(out)
-        plain = DISPLAY_CSI.sub("", text)
+        plain = DISPLAY_CONTROL.sub("", text)
         keep = 0
-        markers = credentials + OAUTH_OUTPUT
-        if startup_replies is not None:
+        markers = credentials if allow_oauth else (credentials + OAUTH_OUTPUT)
+        if not allow_oauth and startup_replies is not None:
             # After startup the same menu text can come from a prompt or model.
             markers += (OAUTH_MENU,)
         for marker in markers:
@@ -6548,7 +6416,7 @@ class Display:
         split = len(text)
         if keep:
             split = len(plain) - keep
-            for match in DISPLAY_CSI.finditer(text):
+            for match in DISPLAY_CONTROL.finditer(text):
                 if match.start() > split:
                     break
                 split += len(match[0])
@@ -6580,23 +6448,110 @@ class Terminal(Agy):
         profile,
         size,
         session_id,
-        credentials,
+        credentials=(),
         *,
         egress_options=None,
+        login=False,
     ):
         self.session_id = session_id
         self.size = size
+        self.login = bool(login)
+        self.use_terminal_exec = True
+        self.login_committed = False
+        self._token_seen_at = None
+        self._oauth_menu_selected = False
+        self._plain_tail = ""
+        self._eof = False
+        self._dead_since = None
         self.display = Display()
         self.input = bytearray()
         self.output = bytearray()
-        self.credentials = credentials
+        self.credentials = tuple(credentials or ())
         super().__init__(host, environment, proxy_url, profile, size, egress_options=egress_options)
         try:
             self.await_start()
         except BaseException:
             self.close()
             raise
-        self.deadline = time.monotonic() + TERMINAL_TTL
+        self.deadline = time.monotonic() + (AUTH_TTL if self.login else TERMINAL_TTL)
+
+    @staticmethod
+    def _format_exit_reason(exit_status):
+        if not isinstance(exit_status, dict):
+            return None
+        if "exit_code" in exit_status:
+            return f"exit_code={exit_status['exit_code']}"
+        if "signal" in exit_status:
+            return f"signal={exit_status['signal']}"
+        return None
+
+    def _wait_exit_status(self, timeout=0.2):
+        status = self.poll_exit_status()
+        if status is not None or not self.pid:
+            return status
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.poll_exit_status()
+            if status is not None:
+                return status
+        return None
+
+    def _classify_early_exit(self, exit_status):
+        reason = self._format_exit_reason(exit_status) or "exited"
+        probe = getattr(self.host, "probe_sandbox", None)
+        sandbox_issue = probe(force=True) if callable(probe) else None
+        if sandbox_issue in SANDBOX_ERROR_CODES:
+            return Failure(503, sandbox_issue, stage="sandbox_denied", reason=reason)
+        return Failure(503, stage="cli_early_exit", reason=reason)
+
+    def _maybe_select_oauth_menu(self, rendered_bytes):
+        if not self.login or self._oauth_menu_selected or not rendered_bytes:
+            return
+        plain = DISPLAY_CONTROL.sub("", rendered_bytes.decode("utf-8", errors="ignore"))
+        self._plain_tail = (self._plain_tail + plain)[-2048:]
+        if OAUTH_MENU in self._plain_tail:
+            self.input += b"\r"
+            self._oauth_menu_selected = True
+            self.flush_input()
+
+    def _project_cache_ready(self):
+        cache_file = (
+            self.directory
+            / "home"
+            / ".gemini"
+            / "antigravity-cli"
+            / "cache"
+            / "default_project_id.txt"
+        )
+        try:
+            fd = os.open(cache_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid:
+                    return False
+                return bool(stream.read(256).strip())
+        except OSError:
+            return False
+
+    def login_ready(self):
+        if not self.login or self.login_committed:
+            return False
+        current = profile_secrets(self.directory, self.uid)
+        if not current:
+            self._token_seen_at = None
+            return False
+        self.credentials = tuple(dict.fromkeys(current + self.credentials))[:12]
+        now_mono = time.monotonic()
+        if self._token_seen_at is None:
+            self._token_seen_at = now_mono
+        elapsed = now_mono - self._token_seen_at
+        return (
+            self._eof
+            or not self.alive()
+            or elapsed >= AUTH_SETTLE_SECONDS
+            or (elapsed >= AUTH_MIN_SETTLE_SECONDS and self._project_cache_ready())
+        )
 
     def await_start(self):
         deadline = time.monotonic() + 8
@@ -6606,6 +6561,8 @@ class Terminal(Agy):
         pending = b""
         while time.monotonic() < deadline:
             if not self.alive():
+                if self.login:
+                    raise self._classify_early_exit(self._wait_exit_status(0.2))
                 raise Failure(503)
             self.flush_input()
             if ready_at is not None and painted and time.monotonic() >= ready_at:
@@ -6619,7 +6576,14 @@ class Terminal(Agy):
                 raw = os.read(self.terminal, 4096)
             except BlockingIOError:
                 continue
+            except OSError as err:
+                if err.errno == errno.EIO:
+                    raw = b""
+                else:
+                    raise
             if not raw:
+                if self.login:
+                    raise self._classify_early_exit(self._wait_exit_status(0.2))
                 raise Failure(503)
             if ready_at is None:
                 pending += raw
@@ -6629,16 +6593,29 @@ class Terminal(Agy):
                     continue
                 # Catch exec/loader failures immediately after sandbox setup.
                 ready_at = time.monotonic() + 0.5
-            rendered = self.display.screen(raw, self.credentials, startup_replies)
+            rendered = self.display.screen(
+                raw, self.credentials, startup_replies, allow_oauth=self.login
+            )
             self.input += startup_replies[None]
             startup_replies[None] = b""
+            self._maybe_select_oauth_menu(rendered)
             painted = painted or bool(
-                DISPLAY_CSI.sub("", rendered.decode("utf-8")).strip()
+                DISPLAY_CONTROL.sub("", rendered.decode("utf-8")).strip()
             )
             self.output += rendered
+        if self.login:
+            exit_status = self.poll_exit_status()
+            if exit_status is not None or not self.alive():
+                raise self._classify_early_exit(exit_status)
+            raise Failure(503, stage="challenge_wait", reason="timeout")
         raise Failure(503)
 
     def live_profile(self):
+        if self.login:
+            current = profile_secrets(self.directory, self.uid)
+            if current:
+                self.credentials = tuple(dict.fromkeys(current + self.credentials))[:12]
+            return not self.login_committed
         current = profile_secrets(self.profile, self.uid)
         if not current:
             return False
@@ -6647,41 +6624,61 @@ class Terminal(Agy):
         return True
 
     def relay(self, new_input, size):
-        if not self.alive() or not self.live_profile():
+        if not self.login and (not self.alive() or not self.live_profile()):
             raise Failure(409)
+        if self.login and not self.live_profile():
+            raise Failure(409)
+        if self.login and not self.alive() and getattr(self, "_dead_since", None) is None:
+            self._dead_since = time.monotonic()
         if len(self.input) + len(new_input) > TERMINAL_INPUT * 4:
             raise Failure(429, "gemini_terminal_conflict")
-        if size and size != self.size:
+        if size and size != self.size and not self._eof and self.terminal is not None:
             fcntl.ioctl(
                 self.terminal,
                 termios.TIOCSWINSZ,
                 struct.pack("HHHH", size[1], size[0], 0, 0),
             )
             self.size = size
-            self.deadline = time.monotonic() + TERMINAL_TTL
-        if new_input:
+            self.deadline = time.monotonic() + (AUTH_TTL if self.login else TERMINAL_TTL)
+        if new_input and not self._eof:
             self.input += new_input
-            self.deadline = time.monotonic() + TERMINAL_TTL
-        self.flush_input()
-        if len(self.output) < TERMINAL_READ:
+            self.deadline = time.monotonic() + (AUTH_TTL if self.login else TERMINAL_TTL)
+        if not self._eof:
+            self.flush_input()
+        if not self._eof and len(self.output) < TERMINAL_READ:
             try:
                 raw = os.read(self.terminal, TERMINAL_READ)
             except BlockingIOError:
                 raw = None
+            except OSError as err:
+                if err.errno == errno.EIO:
+                    raw = b""
+                else:
+                    raise
             if raw == b"":
-                raise Failure(409)
+                self._eof = True
             if raw:
-                self.output += self.display.screen(raw, self.credentials)
+                rendered = self.display.screen(
+                    raw, self.credentials, allow_oauth=self.login
+                )
+                self._maybe_select_oauth_menu(rendered)
+                self.output += rendered
+        if self._eof and not self.output and not (self.login and profile_secrets(self.directory, self.uid)):
+            raise Failure(409)
         chunk = self.output[:TERMINAL_READ]
         del self.output[:TERMINAL_READ]
         return base64.b64encode(chunk).decode("ascii")
 
     def flush_input(self):
-        if self.input:
+        if self.input and not self._eof and self.terminal is not None:
             try:
                 del self.input[: os.write(self.terminal, self.input)]
             except BlockingIOError:
                 pass
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                self._eof = True
 
 
 class Host:
@@ -6716,7 +6713,6 @@ class Host:
         self.policy_file = self.directory / "runtime-policy.json"
         self.lock = threading.RLock()
         self._spawner = _Spawner()
-        self.pending = {}
         self.terminals = {}
         self.runs = {}
         self.native_sessions = {}
@@ -8031,11 +8027,6 @@ class Host:
         finally:
             os.close(lock)
 
-    def cancel(self, identifier):
-        if identifier in self.pending:
-            self.pending[identifier].close()
-            del self.pending[identifier]
-
     def stop_terminal(self, identifier):
         terminal = self.terminals.pop(identifier, None)
         if terminal:
@@ -8500,7 +8491,7 @@ class Host:
         if (env.get("account") or {}).get("eligibility") in BLOCKING_ACCOUNT_ELIGIBILITIES:
             return False
         identifier = env["id"]
-        if identifier in self.terminals or identifier in self.pending:
+        if identifier in self.terminals:
             return False
         if getattr(self, "payload_state", None) != "installed" or self.oauth_runtime_issue() is not None:
             return False
@@ -9018,7 +9009,6 @@ class Host:
                         or cur.get("auth_state") != "authorized"
                         or self.running(identifier)
                         or identifier in self.terminals
-                        or identifier in self.pending
                     ):
                         return
                     target_env = cur
@@ -9042,7 +9032,6 @@ class Host:
                         or not (cur.get("call_models") or (cur.get("account") or {}).get("models"))
                         or self.running(identifier)
                         or identifier in self.terminals
-                        or identifier in self.pending
                         or getattr(self, "payload_state", None) != "installed"
                         or self.oauth_runtime_issue() is not None
                     ):
@@ -9361,7 +9350,6 @@ class Host:
             run_active
             or infer_busy
             or identifier in self.terminals
-            or identifier in self.pending
         ):
             raise Failure(409, "gemini_operation_busy")
         uid = self.env_uid(env)
@@ -10128,7 +10116,6 @@ class Host:
         if (
             self.running(identifier)
             or identifier in self.terminals
-            or identifier in self.pending
             or bool(self.active_infers.get(identifier))
         ):
             raise Failure(409, "gemini_operation_busy")
@@ -10231,7 +10218,6 @@ class Host:
             body.get("previous_proxy_id") != env["proxy_id"]
             or self.running(identifier)
             or identifier in self.terminals
-            or identifier in self.pending
         ):
             raise Failure(409, "gemini_operation_busy")
         new_egress_key = egress_fingerprint(proxy_url, egress_opts)
@@ -10270,6 +10256,53 @@ class Host:
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
         return self.view(env)
 
+    def commit_login_terminal(self, identifier, terminal):
+        env = self.environments[identifier]
+        if not profile_secrets(terminal.directory, self.env_uid(env)):
+            raise Failure(409)
+        old_profile = env.get("profile")
+        imported = env.pop("oauth_imported", False)
+        completed_proxy_url = terminal.proxy_url
+        completed_egress_opts = getattr(terminal, "egress_options", None)
+        self._remove_account_from_shard(identifier)
+        terminal.login_committed = True
+        terminal.close(preserve=True)
+        self.terminals.pop(identifier, None)
+        profile_dir = self.directory / identifier / terminal.attempt
+        install_id = env_installation_id(env)
+        if install_id:
+            try:
+                _write_agy_installation_ids(
+                    profile_dir / "home",
+                    self.env_uid(env),
+                    install_id,
+                    anchor_dir=profile_dir,
+                )
+            except OSError as err:
+                shutil.rmtree(profile_dir, ignore_errors=True)
+                raise Failure(503) from err
+        env.update(auth_state="authorized", profile=terminal.attempt)
+        self.touch_environment(env)
+        getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+        getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+        getattr(self, "_warm_backoff", {}).pop(identifier, None)
+        getattr(self, "_provision_next_at", {}).pop(identifier, None)
+        self._clear_token_refresh_backoff_locked(identifier)
+        env.pop("account", None)
+        env.pop("call_models", None)
+        self.save()
+        if imported:
+            (self.directory / identifier / "oauth-import.json").unlink(missing_ok=True)
+        if old_profile and old_profile != terminal.attempt:
+            shutil.rmtree(self.directory / identifier / old_profile, ignore_errors=True)
+        self._remember_runtime_proxy(env, completed_proxy_url, completed_egress_opts)
+        if completed_proxy_url:
+            self._schedule_provision_locked(
+                identifier, completed_proxy_url, completed_egress_opts
+            )
+            self._schedule_warm_locked(identifier, force=True)
+        return env
+
     def terminal_request(self, operation, env, body):
         identifier = env["id"]
         session_id = body.get("session_id")
@@ -10299,6 +10332,14 @@ class Host:
             if time.monotonic() < terminal.deadline:
                 try:
                     output = terminal.relay(data, size)
+                    if terminal.login and terminal.login_ready():
+                        updated_env = self.commit_login_terminal(identifier, terminal)
+                        return {
+                            "data": output,
+                            "closed": True,
+                            "login_complete": True,
+                            "environment": self.view(updated_env),
+                        }
                     return {"data": output, "closed": False}
                 except Failure as error:
                     if error.status != 409:
@@ -10308,36 +10349,49 @@ class Host:
             self.stop_terminal(identifier)
             return closed
 
+        login = bool(body.get("login"))
         if (
             terminal
-            or identifier in self.pending
             or self.running(identifier)
             or any(other.session_id == session_id for other in self.terminals.values())
         ):
             raise Failure(409, "gemini_terminal_conflict")
-        if (
-            env.get("auth_method", "oauth") != "oauth"
-            or env["auth_state"] != "authorized"
-            or not env.get("profile")
-        ):
+        if env.get("auth_method", "oauth") != "oauth":
             raise Failure(409, TERMINAL_OAUTH)
-        profile = self.directory / identifier / env["profile"]
-        credentials = profile_secrets(profile, self.env_uid(env))
-        if not credentials:
-            raise Failure(409, TERMINAL_OAUTH)
+        if login:
+            profile = None
+            credentials = ()
+        else:
+            if env["auth_state"] != "authorized" or not env.get("profile"):
+                raise Failure(409, TERMINAL_OAUTH)
+            profile = self.directory / identifier / env["profile"]
+            credentials = profile_secrets(profile, self.env_uid(env))
+            if not credentials:
+                raise Failure(409, TERMINAL_OAUTH)
         if body.get("proxy_id") != env["proxy_id"]:
             raise Failure(409, "gemini_terminal_conflict")
         proxy_url = body.get("proxy_url")
         proxy_config(proxy_url)
+        if login and "proxy_sha256" in body:
+            verify_proxy_sha256(body, proxy_url)
+        if login:
+            self._observe_egress_ip(env, body)
         egress_opts = normalize_egress_options(body.get("egress_options"))
         size = terminal_size(body, required=True)
-        self.ensure_payload()
+        if login:
+            self.ensure_oauth_runtime()
+        else:
+            self.ensure_payload()
         self._remember_runtime_proxy(env, proxy_url, egress_opts)
+        self.stop_run(identifier)
         self.stop_native_session(identifier)
+        if login:
+            self._remove_account_from_shard(identifier)
         try:
-            issue = self.oauth_runtime_issue()
-            if issue:
-                raise Failure(503, issue)
+            if not login:
+                issue = self.oauth_runtime_issue()
+                if issue:
+                    raise Failure(503, issue)
             self.terminals[identifier] = Terminal(
                 self,
                 env,
@@ -10346,16 +10400,60 @@ class Host:
                 size,
                 session_id,
                 credentials,
+                login=login,
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
         except Failure as error:
-            if error.code == TERMINAL_OAUTH:
+            if not login and error.code == TERMINAL_OAUTH:
                 env["auth_state"] = "reauth_required"
                 self.touch_environment(env)
                 self.save()
                 raise
+            if login:
+                stage = error.stage if error.stage in AUTH_FAILURE_STAGES else None
+                code = (
+                    error.code
+                    if error.code in SANDBOX_ERROR_CODES
+                    else "gemini_authorization_unavailable"
+                )
+                if isinstance(error.reason, str) and SAFE_AUTH_REASON.fullmatch(error.reason):
+                    reason_kind = error.reason
+                else:
+                    cause = getattr(error, "__cause__", None) or error
+                    if isinstance(cause, subprocess.TimeoutExpired):
+                        reason_kind = "timeout"
+                    elif isinstance(cause, subprocess.CalledProcessError) and isinstance(
+                        cause.returncode, int
+                    ):
+                        reason_kind = f"exit_code={cause.returncode}"
+                    elif isinstance(cause, OSError):
+                        reason_kind = "os_error"
+                    else:
+                        reason_kind = "failed"
+                stage_text = f" stage={stage}" if stage else ""
+                print(
+                    f"Gemini CLI authorization did not start{stage_text} reason={reason_kind}",
+                    file=sys.stderr,
+                )
+                raise Failure(503, code, stage=stage) from error
             raise Failure(503, "gemini_terminal_unavailable") from error
         except (OSError, subprocess.SubprocessError) as error:
+            if login:
+                reason_kind = (
+                    "timeout"
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else f"exit_code={error.returncode}"
+                    if isinstance(error, subprocess.CalledProcessError)
+                    and isinstance(error.returncode, int)
+                    else "os_error"
+                    if isinstance(error, OSError)
+                    else "failed"
+                )
+                print(
+                    f"Gemini CLI authorization did not start reason={reason_kind}",
+                    file=sys.stderr,
+                )
+                raise Failure(503, "gemini_authorization_unavailable") from error
             raise Failure(503, "gemini_terminal_unavailable") from error
         return {"ok": True}
 
@@ -10373,7 +10471,6 @@ class Host:
                 (self.stop_run, self.runs),
                 (self.stop_native_session, self.native_sessions),
                 (self.stop_terminal, self.terminals),
-                (self.cancel, self.pending),
             ):
                 for identifier in list(active):
                     try:
@@ -10445,7 +10542,7 @@ class Host:
                 self.stop_run(identifier)
             else:
                 self.update_run(entry)
-        if self.terminals or self.pending or self.runs or self.native_sessions:
+        if self.terminals or self.runs or self.native_sessions:
             try:
                 self.ensure_payload(legacy_install=False)
             except Failure:
@@ -10457,14 +10554,21 @@ class Host:
                     self.stop_native_session(identifier)
                 for identifier in list(self.terminals):
                     self.stop_terminal(identifier)
-                for identifier in list(self.pending):
-                    self.cancel(identifier)
-                    env = self.environments[identifier]
-                    env["auth_state"] = "reauth_required"
-                    self.touch_environment(env)
-                    self.save()
                 return
         for identifier, terminal in list(self.terminals.items()):
+            if (
+                terminal.login
+                and not terminal.alive()
+                and time.monotonic() < terminal.deadline
+            ):
+                if profile_secrets(terminal.directory, terminal.uid):
+                    continue
+                dead_since = getattr(terminal, "_dead_since", None)
+                if dead_since is None:
+                    terminal._dead_since = now_mono
+                    continue
+                if not getattr(terminal, "_eof", False) and (now_mono - dead_since) < 2.0:
+                    continue
             if (
                 time.monotonic() >= terminal.deadline
                 or not terminal.alive()
@@ -10476,59 +10580,6 @@ class Host:
                     terminal.flush_input()
                 except OSError:
                     self.stop_terminal(identifier)
-        for identifier, login in list(self.pending.items()):
-            env = self.environments[identifier]
-            completed_proxy_url = None
-            completed_egress_opts = None
-            try:
-                if time.monotonic() > login.deadline:
-                    raise Failure(409)
-                if not login.finished():
-                    continue
-                old_profile = env.get("profile")
-                imported = env.pop("oauth_imported", False)
-                completed_proxy_url = login.proxy_url
-                completed_egress_opts = getattr(login, "egress_options", None)
-                login.close(preserve=True)
-                install_id = env_installation_id(env)
-                if install_id:
-                    profile_dir = self.directory / identifier / login.attempt
-                    try:
-                        _write_agy_installation_ids(
-                            profile_dir / "home",
-                            self.env_uid(env),
-                            install_id,
-                            anchor_dir=profile_dir,
-                        )
-                    except OSError as err:
-                        raise Failure(503) from err
-                env.update(auth_state="authorized", profile=login.attempt)
-                self.touch_environment(env)
-                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-                env.pop("account", None)
-                env.pop("call_models", None)
-                self.save()
-                if imported:
-                    (self.directory / identifier / "oauth-import.json").unlink(
-                        missing_ok=True
-                    )
-                del self.pending[identifier]
-                if old_profile:
-                    shutil.rmtree(self.directory / identifier / old_profile)
-                self._remember_runtime_proxy(env, login.proxy_url, completed_egress_opts)
-            except Failure:
-                self.cancel(identifier)
-                env["auth_state"] = "reauth_required"
-                self.touch_environment(env)
-                self.save()
-                continue
-            if completed_proxy_url:
-                self._post_auth_provision(
-                    env,
-                    completed_proxy_url,
-                    **({"egress_options": completed_egress_opts} if completed_egress_opts else {}),
-                )
-                self._schedule_warm_locked(identifier, force=True)
         for identifier in list(self.environments):
             if identifier not in self.native_sessions:
                 self._schedule_warm_locked(identifier)
@@ -11216,11 +11267,20 @@ class Host:
         return profile_id
 
     def refresh_account(
-        self, env, proxy_url, *, auto_pull_models=True, egress_options=None, periodic=False
+        self,
+        env,
+        proxy_url,
+        *,
+        auto_pull_models=True,
+        egress_options=None,
+        periodic=False,
+        force_pull_models=False,
     ):
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
+        tier_changed = False
+        agy_refreshed = False
         if env.get("auth_method") == "api_key":
             api_key = json.loads((directory / "credential.json").read_bytes())[
                 "api_key"
@@ -11244,7 +11304,6 @@ class Host:
                     and self.oauth_runtime_issue() is None
                     and not self.running(env["id"])
                     and env["id"] not in self.terminals
-                    and env["id"] not in self.pending
                 )
             agy_refreshed = False
             agy_non_auth_error = False
@@ -11323,10 +11382,32 @@ class Host:
                     account = confirm
                 else:
                     account = {**account, **confirm}
+            prev_account_snap = (
+                env.get("account") if isinstance(env.get("account"), dict) else {}
+            )
+            prev_plan_id = prev_account_snap.get("plan_id")
+            prev_plan = prev_account_snap.get("plan")
+            prev_elig_snap = prev_account_snap.get("eligibility")
+            next_plan_id = account.get("plan_id") if isinstance(account, dict) else None
+            next_plan = account.get("plan") if isinstance(account, dict) else None
+            tier_changed = bool(
+                (next_plan_id and next_plan_id != prev_plan_id)
+                or (next_plan and next_plan != prev_plan)
+            )
+            eligibility_recovered = bool(
+                prev_elig_snap in BLOCKING_ACCOUNT_ELIGIBILITIES
+                and isinstance(account, dict)
+                and not account.get("eligibility")
+            )
             if (
                 account.get("state") in ("ok", "partial")
                 and auto_pull_models
-                and not env.get("call_models")
+                and (
+                    not env.get("call_models")
+                    or force_pull_models
+                    or tier_changed
+                    or eligibility_recovered
+                )
                 and not agy_refreshed
                 and can_run_agy
             ):
@@ -11334,6 +11415,7 @@ class Host:
                     self.pull_models(
                         env, proxy_url, allow_reauth_probe=True, **pull_kwargs
                     )
+                    agy_refreshed = True
                 except (
                     Failure,
                     OSError,
@@ -11459,18 +11541,38 @@ class Host:
                 prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
                 if prev_account.get("models_source") == "agy_models" and env.get("call_models"):
                     if isinstance(account.get("models"), list):
-                        # `agy models` stays authoritative for text models; image-output
-                        # models follow this upstream catalog read.
-                        env["call_models"] = [
-                            m for m in env["call_models"] if not _is_image_output_model(m)
-                        ] + _upstream_image_models(account)
+                        if not agy_refreshed and (tier_changed or force_pull_models):
+                            existing_models = set(env["call_models"])
+                            newly_unlocked = [
+                                m
+                                for m in account["models"]
+                                if isinstance(m, str)
+                                and MODEL.fullmatch(m)
+                                and m not in existing_models
+                            ]
+                            if newly_unlocked:
+                                env["call_models"] = list(env["call_models"]) + newly_unlocked
+                        else:
+                            # `agy models` stays authoritative for text models; image-output
+                            # models follow this upstream catalog read.
+                            env["call_models"] = [
+                                m for m in env["call_models"] if not _is_image_output_model(m)
+                            ] + _upstream_image_models(account)
                     account["models"] = list(env["call_models"])
                     account["models_source"] = "agy_models"
-                    if (
-                        isinstance(prev_account.get("model_catalog"), list)
-                        and prev_account["model_catalog"]
+                    merged_catalog = []
+                    seen_cat_ids = set()
+                    for src_cat in (
+                        (account.get("model_catalog") if not agy_refreshed and (tier_changed or force_pull_models) else None),
+                        prev_account.get("model_catalog"),
                     ):
-                        account["model_catalog"] = list(prev_account["model_catalog"])
+                        if isinstance(src_cat, list):
+                            for entry in src_cat:
+                                if isinstance(entry, dict) and entry.get("id") and entry["id"] not in seen_cat_ids:
+                                    seen_cat_ids.add(entry["id"])
+                                    merged_catalog.append(entry)
+                    if merged_catalog:
+                        account["model_catalog"] = merged_catalog
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
@@ -12323,7 +12425,7 @@ class Host:
         if proxy_changed and (
             not ID.fullmatch(target_proxy_id)
             or body.get("previous_proxy_id") != env["proxy_id"]
-            or identifier in self.pending
+            or identifier in self.terminals
         ):
             raise Failure(409, "gemini_operation_busy")
         target_platform = env_computer_platform(body.get("computer_profile")) or env_computer_platform(env)
@@ -12358,7 +12460,6 @@ class Host:
         token_doc = refresh_result["token_doc"]
         directory = self.directory / identifier
         old_profile = env.get("profile")
-        self.cancel(identifier)
         self.stop_run(identifier)
         self.stop_native_session(identifier)
         self._remove_account_from_shard(identifier)
@@ -12534,8 +12635,7 @@ class Host:
         if operation == "maintenance-status":
             return {
                 "busy": bool(
-                    self.pending
-                    or self.terminals
+                    self.terminals
                     or any(self.active_infers.values())
                     or any(self.running(key) for key in self.runs)
                 )
@@ -12545,8 +12645,7 @@ class Host:
             return {"ok": issue is None, "code": issue}
         if operation == "maintenance-quiesce":
             if (
-                self.pending
-                or self.terminals
+                self.terminals
                 or any(self.active_infers.values())
                 or any(self.running(key) for key in self.runs)
             ):
@@ -12977,7 +13076,6 @@ class Host:
             if (
                 run_active
                 or identifier in self.terminals
-                or identifier in self.pending
             ):
                 raise Failure(409, "gemini_operation_busy")
             if env_concurrency(env) != raw_concurrency:
@@ -13053,7 +13151,6 @@ class Host:
             self._remove_account_from_shard(identifier)
             self._clear_runtime_proxy(identifier)
             self.stop_terminal(identifier)
-            self.cancel(identifier)
             self.recover_network(self.directory / identifier, env["slot"])
             if env.get("profile"):
                 profile = self.directory / identifier / env.pop("profile")
@@ -13078,7 +13175,6 @@ class Host:
             self._remove_account_from_shard(identifier)
             self._clear_runtime_proxy(identifier)
             self.stop_terminal(identifier)
-            self.cancel(identifier)
             self.recover_network(self.directory / identifier, env["slot"])
             env["auth_state"] = "disabled"
             self.touch_environment(env)
@@ -13146,6 +13242,7 @@ class Host:
                 env,
                 proxy_url,
                 periodic=bool(body.get("periodic")),
+                force_pull_models=bool(body.get("force_pull_models")),
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
         if env.get("auth_method", "oauth") != "oauth":
@@ -13157,84 +13254,6 @@ class Host:
                 body,
                 egress_options=egress_opts,
             )
-        if operation == "authorize":
-            if identifier in self.terminals or self.running(identifier):
-                raise Failure(409, "gemini_terminal_conflict")
-            self.ensure_oauth_runtime()
-            self.cancel(identifier)
-            self.stop_run(identifier)
-            self.stop_native_session(identifier)
-            env["auth_state"] = "authorizing"
-            self.touch_environment(env)
-            self.save()
-            try:
-                login = Login(
-                    self,
-                    env,
-                    proxy_url,
-                    **({"egress_options": egress_opts} if egress_opts else {}),
-                )
-                self.pending[identifier] = login
-                return login.challenge()
-            except (Failure, OSError, subprocess.SubprocessError) as error:
-                self.cancel(identifier)
-                env["auth_state"] = "reauth_required"
-                self.touch_environment(env)
-                self.save()
-                stage = (
-                    error.stage
-                    if isinstance(error, Failure) and error.stage in AUTH_FAILURE_STAGES
-                    else None
-                )
-                code = (
-                    error.code
-                    if isinstance(error, Failure) and error.code in SANDBOX_ERROR_CODES
-                    else "gemini_authorization_unavailable"
-                )
-                if (
-                    isinstance(error, Failure)
-                    and isinstance(error.reason, str)
-                    and SAFE_AUTH_REASON.fullmatch(error.reason)
-                ):
-                    reason_kind = error.reason
-                else:
-                    cause = getattr(error, "__cause__", None) or error
-                    if isinstance(cause, subprocess.TimeoutExpired):
-                        reason_kind = "timeout"
-                    elif isinstance(cause, subprocess.CalledProcessError) and isinstance(
-                        cause.returncode, int
-                    ):
-                        reason_kind = f"exit_code={cause.returncode}"
-                    elif isinstance(cause, OSError):
-                        reason_kind = "os_error"
-                    else:
-                        reason_kind = "failed"
-                stage_text = f" stage={stage}" if stage else ""
-                print(
-                    f"Gemini CLI authorization did not start{stage_text} reason={reason_kind}",
-                    file=sys.stderr,
-                )
-                raise Failure(503, code, stage=stage) from error
-        if operation == "complete":
-            self.ensure_payload(legacy_install=False)
-            login = self.pending.get(identifier)
-            code = body.get("code")
-            state = body.get("state")
-            if (
-                not login
-                or body.get("attempt_id") != login.attempt
-                or not isinstance(code, str)
-                or (
-                    state is not None
-                    and (
-                        not isinstance(state, str)
-                        or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", state)
-                    )
-                )
-            ):
-                raise Failure(409)
-            login.submit(code, state, proxy_url)
-            return self.view(env)
         raise Failure(404)
 
     @staticmethod
@@ -14296,9 +14315,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "get",
                 "credential-json",
                 "create",
-                "authorize",
                 "authorize-rt",
-                "complete",
                 "refresh",
                 "clear-eligibility",
                 "token-refresh",
@@ -14369,14 +14386,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                 and error.status == 503
                 and error.stage in AUTH_FAILURE_STAGES
             ):
-                effective_code = (
-                    "gemini_authorization_unavailable"
-                    if operation == "authorize"
-                    else "gemini_egress_setup_failed"
-                )
-            if operation != "authorize" and (
-                error.status >= 500 or error.stage in AUTH_FAILURE_STAGES
-            ):
+                effective_code = "gemini_egress_setup_failed"
+            if error.status >= 500 or error.stage in AUTH_FAILURE_STAGES:
                 safe_op = (
                     operation
                     if isinstance(operation, str)

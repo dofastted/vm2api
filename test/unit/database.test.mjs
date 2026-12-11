@@ -262,8 +262,21 @@ test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt
     assert.equal(lc1Same.email, 'u1-renamed@example.com')
 
     // 2. State transitions accumulate active_ms accurately (60s healthy -> 120s unhealthy -> 60s healthy = 120s active)
-    tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: false, state: 'cooldown', at: t1 })
-    tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: true, state: 'ok', at: t2 })
+    const cooled = tracker.onCredentialStateChange({
+      slotId: 'vm-01',
+      isHealthy: false,
+      state: 'cooldown',
+      reason: 'rate_limited_429',
+      detail: 'upstream 429 cooldown',
+      at: t1,
+    })
+    assert.equal(cooled.last_state, 'cooldown')
+    assert.equal(cooled.last_reason, 'rate_limited_429')
+    assert.equal(cooled.last_detail, 'upstream 429 cooldown')
+    const recovered = tracker.onCredentialStateChange({ slotId: 'vm-01', isHealthy: true, state: 'ok', at: t2 })
+    assert.equal(recovered.last_state, 'ok')
+    assert.equal(recovered.last_reason, null)
+    assert.equal(recovered.last_detail, null)
     tracker.onCredentialRefresh({ slotId: 'vm-01', ok: true, at: t2 })
     tracker.onCredentialRefresh({ slotId: 'vm-01', ok: false, at: t2 })
 
