@@ -78,7 +78,7 @@ mv "$fixture/source" "$fixture/held-source"
 request create "$create" | python3 -c 'import json,sys; assert json.load(sys.stdin)["code"] == "gemini_payload_source_missing"'
 mv "$fixture/held-source" "$fixture/source"
 mv "$fixture/source/agy" "$fixture/held-agy"
-request create "$create" | python3 -c 'import json,sys; assert json.load(sys.stdin)["code"] == "gemini_payload_incomplete"'
+request create "$create" | python3 -c 'import json,sys; assert json.load(sys.stdin)["code"] == "gemini_agy_missing"'
 mv "$fixture/held-agy" "$fixture/source/agy"
 printf '%064d' 0 > "$fixture/source/manifest.sig"
 request create "$create" | python3 -c 'import json,sys; assert json.load(sys.stdin)["code"] == "gemini_payload_invalid"'

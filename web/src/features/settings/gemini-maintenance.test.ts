@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { maintenanceQueryOptions } from './gemini-maintenance'
+import {
+  geminiCheckLabels,
+  geminiMaintenanceCodeLabel,
+  maintenanceQueryOptions,
+} from './gemini-maintenance'
 
 const apiMock = vi.hoisted(() => vi.fn())
 
@@ -64,5 +68,17 @@ describe('maintenanceQueryOptions', () => {
 
   it('does not poll maintenance status in background tabs', () => {
     expect(maintenanceQueryOptions.refetchIntervalInBackground).toBe(false)
+  })
+})
+
+describe('agy version check labels', () => {
+  it('names the check and explains each failing code', () => {
+    expect(geminiCheckLabels.agy_version).toBe('Antigravity CLI 版本')
+    expect(
+      geminiMaintenanceCodeLabel('gemini_maintenance_agy_missing')
+    ).toContain('修复安装')
+    expect(
+      geminiMaintenanceCodeLabel('gemini_maintenance_agy_unsupported')
+    ).toContain('prepare-gemini')
   })
 })

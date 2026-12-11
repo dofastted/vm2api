@@ -104,6 +104,9 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 1. 在内核仓库（`antigravity-cli-proxy`）运行 `python3 scripts/calibrate-agy.py --fetch-latest --patch-script /path/to/vm2api/scripts/gemini_agy_patch.py --emit-rust`（或 `--agy-bin <path>`），自动校验官方清单 SHA-512、解析 `.gopclntab` 与 Go `abi.Type` 偏移、验证 4 字节资格补丁唯一命中并生成新版本 `AgyHooksProfile`。
 2. 保留旧 Profile（严格按 SHA-256 fail-closed 匹配）并更新内核 `src/acp_spec.json`，在 `vm2api` 侧执行 `node scripts/sync-agy-acp-spec.mjs --from-kernel <kernel>/src/acp_spec.json` 保持逐字节一致。
 3. 使用 `cli-replay` 双版本 MITM 黄金基线（`--agy-version <old>` 与 `--agy-version <new>`）验收文本、工具、MCP 与生图（`/v1/images/{generations,edits}` 及 Gemini `responseModalities: ["IMAGE"]`）零回归后，再续签发布载荷。
+4. 把新版本加入 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED`：官方下载地址、归档大小与 SHA-512、二进制大小、补丁前后 SHA-256。SHA-256 一律以内核登记值为准，并用仓库补丁工具对官方归档实际打一次补丁复算，不一致就停下，不要凭记忆填值；是否改 `AGY_DEFAULT_VERSION` 另行决定。维护诊断、安装与修复都从这张表取值；`fetch-default-gemini.py` 只接受表内版本，不会拉取官方最新版。仅有补丁特征（`GATES`）而内核未登记摘要的版本，宿主只会提醒、推理时被内核拒绝，不算受支持。
+
+宿主缺少 `agy` 文件时返回 `gemini_agy_missing`（硬停，面板指向「修复安装」）；`agy` 存在但摘要不在受支持表内时只在宿主日志里提醒，不拦截创建环境。
 
 可选 PostgreSQL 18 热态存储加速：当宿主机已部署 PostgreSQL 18（`server_version_num >= 180000`）时，可在 root 所有、`0600` 权限的 `/etc/vm2api/gemini-postgres.env`（或 `vm2api-gemini.service` 服务环境变量）中配置 `CRAGGEMINI_PG_URL="postgresql://..."`（兼容别名 `VM2API_GEMINI_PG_URL`）及可选 `CRAGGEMINI_PG_NAMESPACE`。宿主服务在宿主网络命名空间启动受 `SO_PEERCRED` UID 校验保护的只读挂载 Unix socket 桥（`/run/kin/crag-pg/.s.PGSQL.5432`），使运行于隔离 `vm2agy<slot>` 命名空间的 `craggemini` 安全访问 PostgreSQL 18（利用 `UNLOGGED` 热表、原生 `uuidv7()`、`RETURNING OLD.*, NEW.*` 与异步微批回写加速会话粘性、思考签名缓存、冷却状态与回合回执，且不经过外部 SOCKS5 代理）；一次性启动凭据在拉起前即刻解绑销毁，不对 `bwrap` 命令行、`agy` 子进程、错误响应或日志暴露数据库凭据。未配置或目标库暂不可达时，内核无缝回退本地状态存储，不阻断服务启动。
 

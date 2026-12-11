@@ -1031,6 +1031,8 @@ export function createCredentialLifecycleTracker({
       active_since: isHealthy ? loadedIso : null,
       active_ms: 0,
       last_state: cleanState,
+      last_reason: null,
+      last_detail: null,
       refresh_count: 0,
       refresh_fail_count: 0,
       last_refreshed_at: null,
@@ -1137,11 +1139,13 @@ export function createCredentialLifecycleTracker({
     } else {
       settleActiveWindow(row, atIso)
       if (nextState) row.last_state = nextState
+      const prevReason = row.last_reason
       const cleanReason = cleanStr(reason)
-      const cleanDetail = cleanStr(detail)
+      const cleanDetail = sanitizeLifecycleDetail(detail)
       if (cleanReason) row.last_reason = cleanReason
       else if (nextState) row.last_reason = nextState
       if (cleanDetail) row.last_detail = cleanDetail
+      else if (row.last_reason !== prevReason) row.last_detail = null
     }
 
     row.updated_at = atIso
