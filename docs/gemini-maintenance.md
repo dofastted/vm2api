@@ -20,6 +20,10 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 - **安装运行环境**：通过已初始化的维护服务执行固定安装动作，不接收浏览器提供的命令或目录。
 - **修复安装 / 恢复推理环境**：修复可验证的宿主输入并启动 Gemini 服务；apt 宿主缺少运行工具时，只安装固定的 nodejs/python3/iproute2/nftables/util-linux/bubblewrap/curl/kbd 包。非 apt 宿主需先按诊断补齐工具。不重启控制面、不换绑代理、不修改 Google 资格或全局转发策略。完成后选择已有环境，在下方拉取模型并显式发送一次短文本试聊。
 - **仅更新 CLI**：只允许与所选签名清单及已安装原生组件相容的 CLI。不能任意执行 `agy update` 或把最新官方 CLI 直接覆盖到受信路径。
+- **切换 Antigravity CLI（agy）**：只能在受支持的 agy 版本之间切换，默认并固定 1.5.27，1.5.20 为回退档。受支持版本的下载地址、归档大小与 SHA-512、补丁前后 SHA-256 都钉在 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED`（闭源内核按 SHA-256 严格匹配，未登记的 agy 推理时一律被拒绝），不会拉取官方最新版。切换在维护事务里完成：下载固定地址、校验归档与补丁前后摘要、原子替换后重启；任一步失败都保留原文件。该动作只访问 Google 官方固定地址，**不需要云下载授权**，订阅过期的宿主也能修复 agy。「回滚上一版」会把 agy 连同切换前的载荷一起恢复。已装受支持版本的宿主不会被自动迁移。
+  - agy 文件缺失：硬停（宿主返回 `gemini_agy_missing`，面板指向「修复安装」）。
+  - agy 存在但摘要不在受支持表内：只提醒，不拦截创建环境，但内核会在推理时按摘要拒绝，面板给出切换按钮。
+  - 受支持但不是默认版本（如 1.5.20）：仅建议切换到默认版本。
 - **更新 CRAGGemini / 回滚上一版**：当前不再提供公开发版载荷目录，版本更新需通过 `--gemini-payload-source DIR` 提供本地签名载荷。维护服务仍支持本地载荷的诊断、修复、恢复和回滚；缺少发版目录时，发版更新返回 `gemini_maintenance_local_payload_source_required`，不会下载载荷。
 - **默认联网搜索（Google Search）**：即时保存的全局开关（对应 `PUT /api/panel/routing` 中的 `gemini.default_google_search`，默认开启）。开启后，经由 CRAGGemini 通道的任意入站协议请求（Gemini 原生、Anthropic Messages、OpenAI Chat、OpenAI Responses，含已携带客户端工具的请求）均默认追加 `{"googleSearch": {}}`（自动去重），从而激活原生 `search_web` 联网搜索；仅跳过 `compact` 压缩回合与 `tool_choice: none` / 指定单个强制工具的请求，不影响 Gemini API Direct 或 Google AI Plan 通道。
 
@@ -35,8 +39,8 @@ Docker 部署需使用更新后的 Compose 配置，将 `/run/vm2api-gemini-main
 
 ## 管理 API
 
-- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。
-- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。
+- `GET /api/panel/gemini/maintenance`：维护服务可用性、安装目录、当前 CLI/原生版本、兼容目录、诊断结果及最近任务。`agy` 块按摘要给出当前 agy 的版本与状态（`ok`/`unpatched`/`unsupported`/`missing`/`not_executable`）、是否受支持/默认、受支持版本表、默认版本与推荐版本；旧版宿主维护组件没有该块时省略。
+- `POST /api/panel/gemini/maintenance/jobs`：`{action, release_id?}`。版本更新使用页面列出的精确 release_id；其他操作不提交目录或命令。切换 agy 使用 `{"action": "update_cli", "cli_version": "1.5.27"}`：`cli_version` 必须在受支持表内，只能与 `update_cli` 同用，不能与 `release_id` 同用，否则返回 `gemini_maintenance_invalid_cli_version`（HTTP 400）。
 
 响应使用面板 `{ok,data}` 包装。不可用状态会区分权限、bootstrap、超时和传输失败；提交任务失败不能当作安装成功。维护结果不包含子进程原始 stdout/stderr、Google 凭据或兑换码。
 

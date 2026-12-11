@@ -1,3 +1,4 @@
+import type { ComponentProps, MouseEvent, ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, test, vi } from 'vitest'
@@ -15,10 +16,78 @@ import {
   GEMINI_INSTALL_COMMAND,
   GEMINI_LOCAL_PREPARE_COMMAND,
   maintenanceQueryOptions,
+  type MaintenanceAgy,
   type MaintenanceSnapshot,
   type MaintenanceStatus,
 } from './gemini-maintenance'
 import { routingQueryOptions } from './queries'
+
+type ButtonProps = ComponentProps<
+  typeof import('@/components/ui/button').Button
+>
+
+const interaction = vi.hoisted(() => ({
+  values: null as unknown[] | null,
+  cursor: 0,
+  buttons: [] as ButtonProps[],
+  api: vi.fn(),
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const react = await importOriginal<typeof import('react')>()
+  return {
+    ...react,
+    useState: (initial: unknown) => {
+      const values = interaction.values
+      if (!values) return react.useState(initial)
+      const index = interaction.cursor++
+      if (index >= values.length)
+        values[index] = typeof initial === 'function' ? initial() : initial
+      return [
+        values[index],
+        (next: unknown) => {
+          values[index] = next
+        },
+      ]
+    },
+  }
+})
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('@/components/ui/button')>()
+  return {
+    ...original,
+    Button: (props: ButtonProps) => {
+      if (interaction.values) interaction.buttons.push(props)
+      return <original.Button {...props} />
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => {
+  const passthrough = ({ children }: { children: ReactNode }) => <>{children}</>
+  return {
+    AlertDialog: ({
+      open,
+      children,
+    }: {
+      open: boolean
+      children: ReactNode
+    }) => (open ? <>{children}</> : null),
+    AlertDialogContent: passthrough,
+    AlertDialogDescription: passthrough,
+    AlertDialogFooter: passthrough,
+    AlertDialogHeader: passthrough,
+    AlertDialogTitle: passthrough,
+    AlertDialogCancel: passthrough,
+  }
+})
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: interaction.api,
+}))
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
@@ -46,9 +115,12 @@ function baseSnapshot(
   }
 }
 
-function renderStatus(status: MaintenanceStatus) {
+function renderStatus(status: MaintenanceStatus, downloadAllowed = false) {
   const client = new QueryClient()
   client.setQueryData(maintenanceQueryOptions.queryKey, status)
+  client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
+    products: { craggemini: { download_available: downloadAllowed } },
+  })
   client.setQueryData(['panel', 'gemini-environments'], {
     available: true,
     environments: [],
@@ -63,6 +135,170 @@ function renderStatus(status: MaintenanceStatus) {
     client.clear()
   }
 }
+
+describe('Antigravity CLI maintenance', () => {
+  const agy: MaintenanceAgy = {
+    version: '1.5.20',
+    state: 'ok',
+    patched: true,
+    supported: true,
+    default: false,
+    supported_versions: ['1.5.27', '1.5.20'],
+    default_version: '1.5.27',
+    recommended_cli_version: '1.5.27',
+  }
+
+  test('shows the digest-reported version and suggests a switch even without cloud download access', () => {
+    const html = renderStatus(baseSnapshot({ agy }))
+    expect(html).toContain('>Antigravity CLI</h3>')
+    expect(html).toContain('>1.5.20</span>')
+    expect(html).toContain('>受支持</span>')
+    expect(html).not.toContain('>1.5.9</dd>')
+    expect(html).toMatch(
+      /role="status"[^>]*><div[^>]*>当前为受支持的 1\.5\.20，建议切换到固定版本 1\.5\.27/
+    )
+    expect(html).toMatch(
+      /<button(?![^>]* disabled="")[^>]*><span[^>]*>切换到 1\.5\.27<\/span><\/button>/
+    )
+  })
+
+  test('warns that inference rejects an unsupported digest and omits the currently reported target', () => {
+    const unsupported = {
+      ...agy,
+      state: 'unsupported',
+      patched: null,
+      supported: false,
+    } as const
+    const html = renderStatus(
+      baseSnapshot({ agy: { ...unsupported, version: '1.5.29' } })
+    )
+    expect(html).toMatch(
+      /role="alert"[^>]*><div[^>]*>[^<]*内核按摘要严格匹配，推理时会被拒绝/
+    )
+    expect(html).toContain('切换到 1.5.27')
+    expect(html).toContain('切换到 1.5.20')
+    const sameVersion = renderStatus(baseSnapshot({ agy: unsupported }))
+    expect(sameVersion).toContain('切换到 1.5.27')
+    expect(sameVersion).not.toContain('切换到 1.5.20')
+  })
+
+  test('guides missing agy to the existing repair action but does not offer a version switch', () => {
+    const html = renderStatus(
+      baseSnapshot({
+        agy: {
+          ...agy,
+          version: null,
+          state: 'missing',
+          patched: null,
+          supported: false,
+        },
+      }),
+      true
+    )
+    expect(html).toContain('>缺失</span>')
+    expect(html).toMatch(
+      /role="alert"[^>]*text-destructive[^>]*><div[^>]*>宿主缺少 Antigravity CLI（agy），请点「修复安装」/
+    )
+    expect(html).toMatch(
+      /<button(?![^>]* disabled="")[^>]*><span[^>]*>修复安装<\/span><\/button>/
+    )
+    expect(html).not.toContain('切换到 1.5.')
+  })
+
+  test('shows no advice at the default and preserves the legacy version row without agy', () => {
+    const fixed = renderStatus(
+      baseSnapshot({
+        agy: {
+          ...agy,
+          version: '1.5.27',
+          default: true,
+          recommended_cli_version: null,
+        },
+      })
+    )
+    expect(fixed).toContain('>1.5.27</span>')
+    expect(fixed).not.toContain('切换到 1.5.')
+    const legacy = renderStatus(baseSnapshot())
+    expect(legacy).toContain('当前 Antigravity CLI 版本')
+    expect(legacy).not.toContain('>Antigravity CLI</h3>')
+  })
+
+  test('disables the agy switch while a maintenance job is running', () => {
+    const html = renderStatus(
+      baseSnapshot({
+        agy,
+        job: {
+          id: 'repair-job',
+          action: 'repair',
+          status: 'running',
+          phase: 'verifying',
+          error_code: null,
+          started_at: '2026-11-22T09:00:00Z',
+          finished_at: null,
+        },
+      })
+    )
+    expect(html).toMatch(
+      /<button[^>]* disabled=""[^>]*><span[^>]*>切换到 1\.5\.27<\/span><\/button>/
+    )
+  })
+
+  test('opens the existing confirmation and submits an agy switch without download access only after confirming', async () => {
+    const initial = baseSnapshot({ agy })
+    const snapshot = {
+      ...initial,
+      payload: { ...initial.payload, state: 'unverified' },
+    }
+    const event = { currentTarget: {} } as MouseEvent<HTMLButtonElement>
+    interaction.values = []
+    interaction.api.mockResolvedValue({
+      ...snapshot,
+      job: { action: 'update_cli' },
+    })
+    try {
+      interaction.cursor = 0
+      renderStatus(snapshot)
+      const trigger = interaction.buttons.find(
+        ({ children }) =>
+          Array.isArray(children) && children.join('') === '切换到 1.5.27'
+      )
+      expect(trigger?.disabled).toBe(false)
+      expect(trigger?.onClick).toBeTypeOf('function')
+      trigger?.onClick?.(event)
+      expect(interaction.api).not.toHaveBeenCalled()
+
+      interaction.cursor = 0
+      interaction.buttons.length = 0
+      const dialog = renderStatus(snapshot)
+      expect(dialog).toContain('切换 Antigravity CLI？')
+      expect(dialog).toContain('目标：1.5.27')
+      expect(dialog).toContain('可能启动或重启 Gemini 服务')
+      const accept = interaction.buttons.find(
+        ({ children }) => children === '切换 Antigravity CLI'
+      )
+      expect(accept?.disabled).toBe(false)
+      expect(accept?.onClick).toBeTypeOf('function')
+      accept?.onClick?.(event)
+
+      await vi.waitFor(() =>
+        expect(interaction.api).toHaveBeenCalledExactlyOnceWith(
+          '/api/panel/gemini/maintenance/jobs',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'update_cli',
+              cli_version: '1.5.27',
+            }),
+          }
+        )
+      )
+    } finally {
+      interaction.values = null
+      interaction.buttons.length = 0
+      interaction.api.mockReset()
+    }
+  })
+})
 
 function renderWithPhase(phase: string) {
   return renderStatus(

@@ -46,6 +46,16 @@ const running = {
   started_at: '2026-11-22T00:00:00Z',
   finished_at: null,
 }
+const agy = {
+  version: '1.5.20',
+  state: 'ok',
+  patched: true,
+  supported: true,
+  default: false,
+  supported_versions: ['1.5.27', '1.5.20'],
+  default_version: '1.5.27',
+  recommended_cli_version: '1.5.27',
+}
 const response = { setHeader() {} }
 const json = (_res, status, body) => ({ status, body })
 
@@ -128,6 +138,50 @@ test('a real maintenance socket receives only the fixed operation and returns sa
     else process.env.KIN_GEMINI_MAINTENANCE_SOCKET = previous
     await new Promise((resolve) => server.close(resolve))
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('status whitelists agy fields, nullable labels and legacy snapshots', async (t) => {
+  const readStatus = (snapshot) =>
+    createGeminiMaintenanceHandler({ json, callMaintenance: async () => snapshot })({ method: 'GET' }, response, root)
+
+  const status = await readStatus({ ...base, agy: { ...agy, private_path: '/run/private' } })
+  assert.equal(status.status, 200)
+  assert.deepEqual(status.body.data.agy, agy)
+
+  const unknown = { ...agy, version: null, state: 'missing', patched: null, supported: false }
+  const missing = await readStatus({ ...base, agy: unknown })
+  assert.equal(missing.status, 200)
+  assert.deepEqual(missing.body.data.agy, unknown)
+
+  const fixed = { ...agy, version: '1.5.27', default: true, recommended_cli_version: null }
+  const defaultStatus = await readStatus({ ...base, agy: fixed })
+  assert.equal(defaultStatus.status, 200)
+  assert.deepEqual(defaultStatus.body.data.agy, fixed)
+
+  const legacy = await readStatus(base)
+  assert.equal(legacy.status, 200)
+  assert.equal(Object.hasOwn(legacy.body.data, 'agy'), false)
+
+  const invalid = [
+    ['block type', null],
+    ['version', { ...agy, version: '/private' }],
+    ['state', { ...agy, state: 'unknown' }],
+    ['patched', { ...agy, patched: 'true' }],
+    ['supported', { ...agy, supported: 1 }],
+    ['default', { ...agy, default: null }],
+    ['supported_versions type', { ...agy, supported_versions: '1.5.27' }],
+    ['supported_versions length', { ...agy, supported_versions: Array(9).fill('1.5.27') }],
+    ['supported_versions element', { ...agy, supported_versions: ['1.5.27', '/private'] }],
+    ['default_version', { ...agy, default_version: null }],
+    ['recommended_cli_version', { ...agy, recommended_cli_version: '/private' }],
+  ]
+  for (const [field, value] of invalid) {
+    await t.test(`rejects invalid agy ${field}`, async () => {
+      const result = await readStatus({ ...base, agy: value })
+      assert.equal(result.status, 503)
+      assert.equal(result.body.error.code, 'gemini_maintenance_protocol_error')
+    })
   }
 })
 
@@ -344,10 +398,12 @@ test('outdated or pre-versioned host maintenance bundles emit gemini_host_bundle
 
 test('CRAGGemini install/update actions require cloud download authorization while local recovery stays open', async () => {
   const seen = []
+  let brokerCalls = 0
   const handler = createGeminiMaintenanceHandler({
     json,
     readBody: async (req) => req.body,
     getDownloadBroker: async () => {
+      brokerCalls++
       throw Object.assign(new Error('gemini_purchase_required'), {
         code: 'gemini_purchase_required',
         status: 403,
@@ -363,12 +419,68 @@ test('CRAGGemini install/update actions require cloud download authorization whi
     assert.equal(denied.status, 403)
     assert.equal(denied.body.error.code, 'gemini_purchase_required')
   }
+  assert.equal(brokerCalls, 4)
   assert.equal(seen.length, 0)
   for (const action of ['diagnose', 'recover', 'rollback']) {
     const allowed = await handler({ method: 'POST', body: { action } }, response, root + '/jobs')
     assert.equal(allowed.status, 200)
   }
   assert.equal(seen.length, 3)
+  const switchAgy = { action: 'update_cli', cli_version: '1.5.27' }
+  const allowed = await handler({ method: 'POST', body: switchAgy }, response, root + '/jobs')
+  assert.equal(allowed.status, 200)
+  assert.deepEqual(seen.at(-1), ['jobs', switchAgy])
+  assert.equal(brokerCalls, 4)
+})
+
+test('cli_version only accepts a numeric dotted version on update_cli without release_id', async (t) => {
+  const calls = []
+  const handler = createGeminiMaintenanceHandler({
+    json,
+    readBody: async (req) => req.body,
+    getDownloadBroker: async () => calls.push('broker'),
+    callMaintenance: async () => {
+      calls.push('daemon')
+      return base
+    },
+  })
+  const valid = { action: 'update_cli', cli_version: '1.5.27' }
+  const invalid = [
+    ['with release_id', { ...valid, release_id: 'valid-release' }],
+    ['with another action', { ...valid, action: 'repair' }],
+    ['as a non-string', { ...valid, cli_version: ['1.5.27'] }],
+    ['with the wrong format', { ...valid, cli_version: '1.5.2727' }],
+  ]
+  for (const [reason, body] of invalid) {
+    await t.test(`rejects cli_version ${reason}`, async () => {
+      const result = await handler({ method: 'POST', body }, response, root + '/jobs')
+      assert.equal(result.status, 400)
+      assert.equal(result.body.error.code, 'gemini_maintenance_invalid_request')
+    })
+  }
+  assert.deepEqual(calls, [])
+})
+
+test('a well-formed but unsupported cli_version preserves the daemon 400 and prefixed error', async () => {
+  const body = { action: 'update_cli', cli_version: '1.5.29' }
+  const handler = createGeminiMaintenanceHandler({
+    json,
+    readBody: async (_req, limit) => {
+      assert.equal(limit, 2048)
+      return body
+    },
+    callMaintenance: async (operation, request) => {
+      assert.equal(operation, 'jobs')
+      assert.deepEqual(request, body)
+      throw Object.assign(new Error('invalid_cli_version'), {
+        status: 400,
+        code: 'gemini_maintenance_invalid_cli_version',
+      })
+    },
+  })
+  const result = await handler({ method: 'POST' }, response, root + '/jobs')
+  assert.equal(result.status, 400)
+  assert.equal(result.body.error.code, 'gemini_maintenance_invalid_cli_version')
 })
 
 test('validateArtifactGrantResponse enforces Ed25519 signature, product, TTL, and broker origin', () => {
