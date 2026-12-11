@@ -2156,6 +2156,14 @@ pub(crate) fn keep_pin_on_model_gate_enabled(routing_raw: &Value) -> bool {
         == Some(true)
 }
 
+pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("session_affinity_first"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
     let r = reason.to_ascii_lowercase();
     if matches!(
@@ -5742,6 +5750,7 @@ impl FailoverRunner {
             None
         };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
             if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
                 estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
@@ -5944,7 +5953,7 @@ impl FailoverRunner {
                 keep_pin_on_model_gate,
                 model_gated_node_keys,
                 skip_session_gate,
-                session_affinity_first: true,
+                session_affinity_first,
                 continuing_node_keys,
                 quota_group: gemini_quota_group.clone(),
                 is_large_cold: anthropic_is_large_cold,
