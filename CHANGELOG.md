@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.0.179 — 2026-12-12 · Gemini 授权改为 agy 终端登录、控制面升级到 Node 24，另含 Gemini 测试后恢复、按账号目录限模型、custom-erofs 槽停机提速与清理脚本（#3964、#3978、#3981、#3986、#3973、#3982、#3984）
+
+- **Gemini 授权改为面板里的 `agy` 终端登录；`POST .../authorization` 下线**（#3981、#3986，dofastted）：
+  - 改前：Gemini Google OAuth 由 `gemini-host.py` 在后台跑 `Login(Agy)`，面板经 `POST` / `PUT /api/panel/gemini/environments/:id/authorization`（`authorize` / `complete`）发起和完成授权，看不到登录过程的输出。
+  - 改后：面板打开沙箱里的 `agy --mode plan` 交互终端（`terminal-ticket` 带 `login: true`，经 WebSocket 连接），自动选择 Google OAuth 并取出授权链接；用户把回调链接或授权码粘回终端后，由 `commit_login_terminal` 落盘，再异步初始化模型与账户。`authorize` / `complete` 两条服务路径删除。
+  - 影响提示：**对外接口有变化**。`POST /api/panel/gemini/environments/:id/authorization` 现在返回 404；`PUT` 只做 RT 或凭据 JSON 的重新授权，两者都不带时返回 400。`/api/integration/v1/gemini/environments/:id/authorization` 仍原样转给面板路由，集成调用方同样受影响；#3986 已把 `docs/INTEGRATION_API.md` 的 `credentials:write` 说明与这两行路由改成新行为（`POST` 404、`PUT` 无 Refresh Token 时 `400 gemini_oauth_import_invalid`）。`src/lib/afo/gemini-mock.mjs` 的 mock 兼容分支保留。
+- **Gemini 槽测试对话成功后完整恢复调度，账号升级后重拉模型；面板直接显示不可用原因**（#3964，dofastted；并入未合的 #3866、#3944）：
+  - 改前：固定到某个槽的诊断请求（`x-kin-vm` + 诊断 UA）会被冷却或闸门跳过，或者被池级 `503 pool_unavailable` 盖住该槽真实的上游错误；测试对话成功后不清除冷却、不可调度标记、Rust 侧限制与健康记录；账号从 Pro 升到 Ultra 后，新解锁的模型不会重新拉取；VM 列表“权重”列的不可用原因只在鼠标悬停时显示。
+  - 改后：固定槽的诊断请求只对该槽绕过冷却与闸门、不转移到别的节点，错误按该槽真实的上游错误返回；`x-kin-vm: gemini:<id>` 规整为 `gemini_env:<id>`。`POST /api/panel/gemini/environments/:id/test-chat` 在宿主模型列表刷新前，也能直接测策略里已启用、未屏蔽的模型（停用或未知的模型仍返回 `409 gemini_model_unavailable`）。测试成功后清除阻断、取消 `auto_stop`、清除 Rust 侧限制（`clearBan`）、记录健康 200 并同步调度器；只有槽带着不可调度标记、或自动停止已经完成时，才把 `schedulable: false` 改回可调度。轮询到测试完成前，先让宿主强制重拉 `agy models`（`force_pull_models` / `tier_changed` / `eligibility_recovered`）再同步槽的模型。`POST /api/panel/vms/:id/test-chat` 成功后同样恢复。`/api/panel/credentials/lifecycles` 新增 `current_health_reason` / `current_health_detail` / `current_availability`，健康的凭据不再带着过期的历史错误；生命周期页、凭据生命周期面板、池成员页与 VM 列表“权重”列直接显示不可用原因。
+  - 影响提示：测试对话成功会清掉该槽的冷却与 Rust 侧限制；真实账号从 Pro 升到 Ultra 后的模型同步只用宿主与 HTTP 的模拟验证过。
+- **Gemini 节点按自己账号的模型目录限制可接的模型**（#3974 panjinhe，接管为 #3978）：
+  - 改前：Rust 网关直接向 kin-scheduler 取节点，没有控制面那层按账号模型目录的预筛，会把 `gemini-4-neon` / `gemini-4-carbon` 请求派给只有 hydrogen 的账号，worker 回 404 且不换号（作者统计一个生产池 40 小时约 380 次）。
+  - 改后：控制面给“目录里缺少别的账号提供的 Google 模型”的 Gemini 节点生成 `model_allowlist`（原始 id、折叠后的公开 id 与指向它们的别名，过滤被屏蔽的 `-disabled` / `tab_*`），随节点配置与每次遥测发给 kin-scheduler；目录完整或没有目录的节点不受限制，第三方（Claude）模型的缺口不计入。
+  - 影响提示：遥测里的空列表 `[]` 会替换节点配置里的旧列表；只改控制面（`model-catalog.mjs`、`scheduler-runtime.mjs`），没有改 Rust 代码。
+- **custom-erofs KVM 槽停止时直接让客机 init 关机，不再白等 25 秒**（#3973，dofastted；#2783）：
+  - 改前：`kin-kvm-entry` 收到 SIGTERM 后只发 QMP `system_powerdown`，再等满 `KIN_KVM_POWERDOWN_WAIT_SEC`（默认 25 秒）才 `quit`。custom-erofs 客机的 PID 1 `kin-guest-init` 只接 `TERM INT PWR`，镜像里没有程序处理 ACPI 电源键事件，所以每次停止或重启这类槽都白等 25 秒后被强关，状态盘没有走 `shutdown_guest` 的 sync 与卸载。
+  - 改后：新增 `guest_term_init`：仅当 `KIN_KVM_MODE=custom-erofs` 时，经 `kin-guest-exec` 在客机里 `kill -TERM 1`（`timeout` 默认 5 秒，`KIN_KVM_GUEST_TERM_TIMEOUT_SEC` 可调），成功就不再发 ACPI 事件；失败、超时、工具缺失或客机 sshd 未起时，回到原来的 `system_powerdown` + 等待 + `quit`。`legacy`（systemd 客机）不变。
+  - 影响提示：只改 `kin-kvm` 镜像里的入口脚本。推送到 `main` 后由 `guest-images.yml` 重建镜像，已在运行的槽要等槽重建后才用上。建议先在 `ph24` 重建一台 custom-erofs 槽，确认停止日志出现 `SIGTERM: guest init asked to shut down`、且不再有等满 25 秒后的 QMP `quit`，再换其余槽。回滚：把 `kin-kvm` 镜像退回上一个 tag。
+- **控制面升级到 Node 24 LTS，并升级 JS / Web / Go 依赖；载荷改钉 `payload-2026.12.10-worker-deps-cc337`**（#3863 dofastted，接管为 #3982）：
+  - 改前：控制面镜像、CI 与发版流水线用 Node 22，`worker/` 与 Go 构建用 1.25；`deploy/payload.json` 钉 `payload-2026.12.10-worker-cc337`。
+  - 改后：`Dockerfile` 的 web 构建、载荷拉取与运行时三个阶段，以及 `deploy/Dockerfile.arm64-control`（带摘要）都换成 `node:24-bookworm-slim`；`test.yml` / `release.yml` 用 Node 24；Go 构建镜像与 CI 换到 1.26（`worker/go.mod` 为 `go 1.26.0`，`golang.org/x/*` 升级）；`ioredis` `^6.1.1`、`ws` `^8.23.2`，`web` 升级到 `react` 19.3.1、`vite` 8.2.6 等。`release` 改为 `payload-2026.12.10-worker-deps-cc337`，重钉 `kin-oauth-auth`、`kin-worker`、`kin-egress`、`kin-slot-gate`、`cli-node`（`2.1.337`），`deploy/arm64-cli.json` 的 `cli_sha256` 同步；CRAG 仍为 `6.0.20`，`crag_release` 不变。
+  - 影响提示：控制面容器的 Node 大版本从 22 变为 24，新镜像构建时按 `payload.json` 带上这 5 个新二进制。没有在 `ph24` 或任何真实安装上升级过这批二进制，Docker 槽、KVM 客机、custom-os 客机都没有运行证据；`arm64-native-cli` 作业被跳过，`arm64-cli.json` 的新摘要只与 `payload.json` 互相一致，未经 ARM64 构建验证。回退：把 `payload.json` 的 `release` 与 5 个条目钉回 `payload-2026.12.10-worker-cc337`。
+- **新增工作树与 Rust 编译缓存清理脚本**（#3984，dofastted）：
+  - 改前：工作树靠手动逐个回收，能否删除要自己查 PR 状态、工作区与未推送提交；Rust 编译缓存没有统一的检查入口。
+  - 改后：`node scripts/wt-gc.mjs` 列出全部工作树及去留理由，加 `--apply` 才回收；只回收 PR 已合并（或 HEAD 已在 `origin/dev`）、工作区干净、没有未推送提交、闲置超过 6 小时且不是 AFO 的工作树，用不带 `--force` 的 `git worktree remove`，另一侧（WSL / Windows）登记的交给那一侧的 git，远端分支只在加 `--delete-remote` 时删除。`bash scripts/rust-cache-gc.sh` 报告磁盘与 `mbx` 缓存占用，加 `--apply` 才调用 `mbx gc`，有 `cargo` / `rustc` 进程时拒绝执行。用法写在 `docs/DEVELOPMENT.md`。
+  - 影响提示：开发用脚本，会随 `scripts/` 进入镜像，但运行时不调用。
+- **验证**（合并提交，v2.0.178 之上为 #3964、#3978、#3981、#3973、#3982、#3984、#3986；验证基线 `origin/dev` `caf68ada6`）：
+  - 合入后 `dev` 的推送 CI：`da58834c6`（含 #3982 及之前全部）`backend`、`web`、`rust`、`go`、`pg-redis-integration` 全部通过；`983cc7c81`（再加 #3984）`backend` 通过，其余按改动范围跳过；`caf68ada6`（#3986）只改文档。
+  - 各 PR 合并前的验证（详见各自验收评论）：#3964 Rust `fmt` / `clippy` / `test`、`web` `test:ci` 144/144 与构建、关联 Node 与 Python 测试通过，手破 3 项被拦下。#3978 `test:ci` 302/302、`scheduler-m3-runtime` 30/30，手破 11/11 被拦下。#3981 `test:ci` 302/302，16 个关联 Node 文件与 14 个 Gemini Python 测试与 dev 基线一致；合并方没有做独立手破，只沿用作者 1 项（授权链接 `state` 校验）。#3973 `test:ci` 302/302，引用 KVM 入口的 23 个测试文件与基线对照只有 `kvm-runtime` 多 1 例；手破沿用作者 8 项，合并方未复跑。#3982 载荷 24 个条目的大小与摘要逐个对 GitHub 发布核对、5 个重钉资产本地重算一致；手破 3 项存活 1 项（`release` 标签改回旧值没有测试拦下，属已有缺口）。#3984 Node 24 与 Node 22.23.5 各 8/8，手破 8/8 被拦下。
+  - 未验证：`ph24` 部署与金丝雀；真实宿主机上的 `agy` 终端 Google OAuth 与浏览器 `xterm.js`；真实账号 Pro→Ultra 升级后的模型同步；真机 KVM 停止；新载荷二进制在 Docker 槽 / KVM 客机 / custom-os 客机上的运行；ARM64；全量 `node --test test/unit`。
+
 ## 2.0.178 — 2026-12-12 · 配额守卫：“未命中缓存”的水位线改为随在途请求回收，不再因 4096 上限被挤掉（#3969）
 
 - **已验证缓存读的未命中水位线，只在作用域里还有更早的在途请求时保留**（#3969，DNAlec）：
