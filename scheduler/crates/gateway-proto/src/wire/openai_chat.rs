@@ -1799,6 +1799,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             | FlatStreamEvent::ThinkingSignature { .. }
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::TextSignature { .. }
+            | FlatStreamEvent::TextCitation { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. } => {}
             FlatStreamEvent::ThinkingDelta { text, .. } => {
