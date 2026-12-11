@@ -5241,7 +5241,12 @@ export function createPanelHandler(ctx) {
           const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime || null
           let liveNodesByKey = new Map()
           try {
-            const liveSnap = typeof rt?.liveSnapshot === 'function' ? await rt.liveSnapshot().catch(() => null) : null
+            const liveSnap =
+              typeof rt?.fetchLiveSnapshot === 'function'
+                ? await rt.fetchLiveSnapshot().catch(() => null)
+                : typeof rt?.liveSnapshot === 'function'
+                  ? await rt.liveSnapshot().catch(() => null)
+                  : null
             if (Array.isArray(liveSnap?.nodes)) {
               liveNodesByKey = new Map(liveSnap.nodes.filter((n) => n?.node_key).map((n) => [n.node_key, n]))
             }
@@ -5265,7 +5270,7 @@ export function createPanelHandler(ctx) {
               }
             }
             const vm = vmsById.get(slotId) || null
-            const nodeType = vm && isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
+            const nodeType = (vm && isCodexVm(vm)) || (!vm && item.provider === 'openai') ? 'codex_vm' : 'claude_vm'
             const liveNode =
               liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
               rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||

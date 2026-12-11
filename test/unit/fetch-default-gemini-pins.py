@@ -14,14 +14,18 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
+from contextlib import chdir, contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = spec_from_file_location("fetch_default_gemini", ROOT / "scripts/fetch-default-gemini.py")
 impl = module_from_spec(spec)
 spec.loader.exec_module(impl)
+import gemini_agy_patch
 
 MANIFEST = ROOT / "deploy/payload.json"
 RELEASE_PREFIX = "https://dl.vm2api.org/v1/download/craggemini/linux-amd64/"
@@ -155,9 +159,11 @@ class _FakeHttpResponse(io.BytesIO):
 class _FakeOpener:
     def __init__(self, assets_by_url):
         self.assets_by_url = assets_by_url
+        self.requests = []
 
     def open(self, request, timeout=60):
         url = request.full_url if hasattr(request, "full_url") else str(request)
+        self.requests.append(url)
         if url not in self.assets_by_url:
             raise RuntimeError(f"unexpected URL requested: {url}")
         return _FakeHttpResponse(self.assets_by_url[url])
@@ -167,7 +173,40 @@ def _sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pem", agy_bytes=b"test-agy-bin"):
+def _agy_fixture(version, raw=None):
+    raw = raw if raw is not None else f"fixture-agy-{version}".encode()
+    patched = raw + b"-patched"
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        member = tarfile.TarInfo("antigravity")
+        member.size = len(raw)
+        archive.addfile(member, io.BytesIO(raw))
+    data = buffer.getvalue()
+    pin = {
+        **impl.AGY_SUPPORTED[version],
+        "archive_size": len(data),
+        "archive_sha512": hashlib.sha512(data).hexdigest(),
+        "binary_size": len(raw),
+        "unpatched_sha256": _sha256_hex(raw),
+        "patched_sha256": _sha256_hex(patched),
+    }
+    return pin, data, raw, patched
+
+
+@contextmanager
+def _using_pins(*pins):
+    table = {pin["version"]: pin for pin in pins}
+    with patch.object(impl, "AGY_SUPPORTED", table), patch.object(gemini_agy_patch, "AGY_SUPPORTED", table):
+        yield
+
+
+def _patch_fixture(path):
+    raw = path.read_bytes()
+    if not raw.endswith(b"-patched"):
+        path.write_bytes(raw + b"-patched")
+
+
+def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pem", agy_bytes=b"test-agy-bin", agy_version=None):
     tag = "payload-2026.11.24-gemini-0.4.7"
     release_url = RELEASE_PREFIX + tag
     members = {
@@ -197,9 +236,9 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
     }
     pubkey_pin = {"size": len(pubkey_bytes), "sha256": _sha256_hex(pubkey_bytes)}
 
-    orig_agy_sha = impl.AGY_BINARY_SHA256
-    impl.AGY_BINARY_SHA256 = _sha256_hex(agy_bytes)
-    try:
+    pin, _, _, patched = _agy_fixture("1.5.20", agy_bytes)
+    default_pin, archive, _, default_patched = _agy_fixture("1.5.27")
+    with _using_pins(default_pin, pin):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             parent = root / "private"
@@ -210,6 +249,8 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
             os.chmod(reuse_agy, 0o644)
             dest = parent / "staged"
             verified_calls = []
+            local = root / "agy.tar.gz"
+            local.write_bytes(archive)
 
             def _verify(stage, version):
                 verified_calls.append((sorted(p.name for p in stage.iterdir()), version))
@@ -219,12 +260,15 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
                 tag,
                 pubkey_pin,
                 reuse_agy=reuse_agy,
+                agy_version=agy_version,
+                agy_archive=local,
                 opener=_FakeOpener(assets_by_url),
                 verify=_verify,
+                patch_agy=_patch_fixture,
             )
+            expected = default_patched if agy_version == "1.5.27" else patched
+            assert (dest / "agy").read_bytes() == expected
             return result, sorted(p.name for p in dest.iterdir()), verified_calls
-    finally:
-        impl.AGY_BINARY_SHA256 = orig_agy_sha
 
 
 def test_prepare_remote_tag_accepts_manifest_without_self_digest():
@@ -234,6 +278,11 @@ def test_prepare_remote_tag_accepts_manifest_without_self_digest():
     expected_files = sorted([*impl.NATIVE_ASSETS, "agy"])
     assert files == expected_files, files
     assert verified == [(expected_files, "0.4.7")], verified
+
+
+def test_prepare_remote_tag_matches_explicit_version_or_installs_local_archive():
+    for version in ("1.5.20", "1.5.27"):
+        _run_remote_tag_case(agy_version=version)
 
 
 def test_prepare_remote_tag_rejects_missing_member_digest():
@@ -269,108 +318,201 @@ def test_prepare_remote_tag_rejects_mismatched_pubkey_or_invalid_agy():
     assert version2 == "0.4.7" and "agy" in files2
 
 
-def test_resolve_latest_agy_manifest_and_upgrade_in_place():
-    """Dynamic agy updater validates manifest URL/SHA-512 and atomically upgrades + patches agy."""
-    import tarfile
-
-    agy_bin = b"fake-agy-1.5.20-payload"
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
-        info = tarfile.TarInfo(name="antigravity")
-        info.size = len(agy_bin)
-        tf.addfile(info, io.BytesIO(agy_bin))
-    tar_bytes = tar_buf.getvalue()
-    sha512_hex = hashlib.sha512(tar_bytes).hexdigest()
-    archive_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
-    manifest_bytes = json.dumps(
-        {"version": "1.5.20", "url": archive_url, "sha512": sha512_hex}
-    ).encode("utf-8")
-
-    # Untrusted host in manifest must fail closed.
-    bad_manifest = json.dumps(
-        {"version": "1.5.20", "url": "https://evil.example/cli_linux_x64.tar.gz", "sha512": sha512_hex}
-    ).encode("utf-8")
-    try:
-        impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: bad_manifest}))
-    except RuntimeError as error:
-        assert "untrusted agy archive URL" in str(error), str(error)
-    else:
-        raise AssertionError("resolve_latest_agy_manifest accepted untrusted host")
-
-    # Happy path: upgrade_agy_in_place downloads, verifies SHA-512, extracts, patches, and replaces atomically.
-    with tempfile.TemporaryDirectory() as tmp:
+def test_install_pinned_agy_defaults_and_only_fetches_pinned_url():
+    pin, archive, _, patched = _agy_fixture("1.5.27")
+    opener = _FakeOpener({pin["url"]: archive})
+    with _using_pins(pin), tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "agy"
-        dest.write_bytes(b"old-agy-1.5.9")
-        patched_paths = []
-        opener = _FakeOpener({impl.AGY_MANIFEST_URL: manifest_bytes, archive_url: tar_bytes})
-        ver, changed = impl.upgrade_agy_in_place(
-            dest,
-            opener=opener,
-            patch_agy=lambda p: patched_paths.append(p.name) or {"changed": True, "state": "patched"},
-        )
-        assert ver == "1.5.20" and changed is True
-        assert dest.read_bytes() == agy_bin
-        assert patched_paths == ["agy"]
+        dest.write_bytes(b"old agy")
+        assert impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture) == "1.5.27"
+        assert dest.read_bytes() == patched
+        assert dest.stat().st_mode & 0o777 == 0o755
+        assert opener.requests == [pin["url"]]
+        assert list(dest.parent.iterdir()) == [dest]
 
 
-def test_agy_manifest_url_checks_each_reject_on_their_own():
-    """Every rule in the agy archive URL allowlist must reject independently (#2328 review)."""
-    good = (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
-    )
+def test_pinned_agy_download_retries_transient_failure_with_same_url():
+    pin, archive, _, patched = _agy_fixture("1.5.27")
 
-    def resolve(url):
-        body = json.dumps({"version": "1.5.20", "url": url, "sha512": "a" * 128}).encode("utf-8")
-        return impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: body}))
+    class RetryOpener(_FakeOpener):
+        def open(self, request, timeout=60):
+            if not self.requests:
+                self.requests.append(request.full_url)
+                raise ConnectionResetError("test connection reset")
+            return super().open(request, timeout)
 
-    assert resolve(good)["url"] == good
-    # Each variant violates exactly one rule, so removing any single check must fail this test.
-    variants = {
-        "host": good.replace("storage.googleapis.com", "evil.example"),
-        "scheme": good.replace("https://", "http://"),
-        "username": good.replace("https://", "https://user@"),
-        "password": good.replace("https://", "https://:pw@"),
-        "port": good.replace("storage.googleapis.com", "storage.googleapis.com:8443"),
-        "query": good + "?x=1",
-        "fragment": good + "#x",
-        "prefix": good.replace("/antigravity-public/antigravity-cli/", "/antigravity-public/other/"),
-        "suffix": good.replace("cli_linux_x64.tar.gz", "cli_linux_x64.zip"),
-        "traversal": good.replace("/1.5.20-1/", "/../1.5.20-1/"),
-    }
-    for label, url in variants.items():
+    opener = RetryOpener({pin["url"]: archive})
+    with _using_pins(pin), tempfile.TemporaryDirectory() as tmp, patch.object(impl, "_retry_sleep"):
+        dest = Path(tmp) / "agy"
+        impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture)
+        assert dest.read_bytes() == patched
+        assert opener.requests == [pin["url"], pin["url"]]
+
+
+def test_agy_only_cli_uses_requested_version_and_offline_archive():
+    default_pin, _, _, _ = _agy_fixture("1.5.27")
+    pin, archive, _, patched = _agy_fixture("1.5.20")
+    with _using_pins(default_pin, pin), tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "agy"
+        local = Path(tmp) / "agy.tar.gz"
+        local.write_bytes(archive)
+        argv = [str(impl.__file__), "--agy-only", "--dest", str(dest), "--agy-version", "1.5.20", "--agy-archive", str(local)]
+        install = impl.install_pinned_agy
+
+        def install_fixture(*args, **kwargs):
+            return install(*args, **kwargs, patch_agy=_patch_fixture)
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(impl, "install_pinned_agy", side_effect=install_fixture),
+            patch.object(impl, "build_opener", side_effect=AssertionError("offline install opened network")),
+        ):
+            old_umask = os.umask(0o077)
+            try:
+                assert impl.main() == 0
+            finally:
+                os.umask(old_umask)
+        assert dest.read_bytes() == patched
+        assert local.read_bytes() == archive
+
+
+def test_agy_only_cli_choices_reject_unlisted_version_before_install():
+    argv = [str(impl.__file__), "--agy-only", "--dest", "/unused-agy", "--agy-version", "1.5.29"]
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(impl, "install_pinned_agy", side_effect=AssertionError("must reject in argparse")),
+    ):
         try:
-            resolve(url)
-        except RuntimeError as error:
-            assert "untrusted agy archive URL" in str(error), (label, str(error))
+            impl.main()
+        except SystemExit as error:
+            assert error.code == 2
         else:
-            raise AssertionError(f"agy manifest URL accepted despite bad {label}: {url}")
+            raise AssertionError("--agy-version accepted an unlisted version")
 
 
-def test_agy_archive_download_fails_closed_on_sha512_mismatch():
-    """A tampered archive must be rejected and must not be left on disk (#2328 review)."""
-    url = (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
-    )
-    tampered = b"not-the-archive-the-manifest-described"
-    manifest = {"version": "1.5.20", "url": url, "sha512": hashlib.sha512(b"the real archive").hexdigest()}
-    with tempfile.TemporaryDirectory() as tmp:
-        dest = Path(tmp) / "cli_linux_x64.tar.gz"
+def test_payload_cli_passes_agy_options_to_all_prepare_paths():
+    pinned_tag = "payload-2030.01.02-gemini-9.8.7"
+    remote_tag = "payload-2030.01.02-gemini-9.8.8"
+    base_args = [
+        str(impl.__file__), "--manifest", str(MANIFEST), "--dest", "/unused-payload",
+        "--reuse-agy", "/unused-agy", "--agy-version", "1.5.20", "--agy-archive", "/unused.tar.gz",
+    ]
+    old_umask = os.umask(0o077)
+    try:
+        for pins, extra, is_remote in (
+            ({"tag": pinned_tag, "version": "9.8.7"}, [], False),
+            ({"tag": pinned_tag, "version": "9.8.7"}, ["--tag", remote_tag], True),
+            (None, [], True),
+        ):
+            with (
+                patch.object(sys, "argv", [*base_args, *extra]),
+                patch.object(impl, "resolve_artifact_auth", return_value=(impl.DEFAULT_BROKER_URL, "fixture-token")),
+                patch.object(impl, "read_pubkey_pin", return_value={}),
+                patch.object(impl, "read_pins", return_value=pins),
+                patch.object(impl, "resolve_latest_broker_tag", return_value=remote_tag),
+                patch.object(impl, "prepare") as prepare,
+                patch.object(impl, "prepare_remote_tag", return_value="9.8.8") as prepare_remote,
+            ):
+                assert impl.main() == 0
+                prepare_path = prepare_remote if is_remote else prepare
+                prepare_path.assert_called_once()
+                assert prepare_path.call_args.kwargs == {
+                    "reuse_agy": Path("/unused-agy"), "agy_version": "1.5.20", "agy_archive": Path("/unused.tar.gz"),
+                    "broker_url": impl.DEFAULT_BROKER_URL, "auth_token": "fixture-token",
+                }
+    finally:
+        os.umask(old_umask)
+
+
+def test_install_pinned_agy_rejects_unregistered_version_and_invalid_dest():
+    pin, archive, _, patched = _agy_fixture("1.5.27")
+    with _using_pins(pin), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dest = root / "agy"
+        dest.write_bytes(patched)
+        (root / "sub").mkdir()
+        opener = _FakeOpener({pin["url"]: archive})
+        with chdir(root):
+            for target, version, message in (
+                (dest, "1.5.29", "unsupported agy version"),
+                (Path("relative-agy"), None, "absolute file path"),
+                (root / "sub" / ".." / "agy", None, "absolute file path"),
+                (root / "missing" / "agy", None, "No such file"),
+            ):
+                try:
+                    impl.install_pinned_agy(target, version, opener=opener, patch_agy=_patch_fixture)
+                except (ValueError, FileNotFoundError) as error:
+                    assert message in str(error), str(error)
+                else:
+                    raise AssertionError(f"invalid install accepted: {target}, {version}")
+        assert not opener.requests
+        assert dest.read_bytes() == patched
+
+
+def _assert_install_rejects_pin_change(changes, message, *, offline):
+    pin, archive, _, _ = _agy_fixture("1.5.27")
+    changed = {**pin, **changes(pin)}
+    with _using_pins(changed), tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dest = root / "agy"
+        dest.write_bytes(b"untouched original")
+        dest.chmod(0o711)
+        local = root / "agy.tar.gz"
+        local.write_bytes(archive)
+        before = dest.stat()
+        opener = _FakeOpener({pin["url"]: archive} if not offline else {})
         try:
-            impl.download_agy_archive(_FakeOpener({url: tampered}), manifest, dest)
-        except RuntimeError as error:
-            assert "SHA-512 does not match" in str(error), str(error)
+            impl.install_pinned_agy(dest, archive=local if offline else None, opener=opener, patch_agy=_patch_fixture)
+        except (RuntimeError, ValueError) as error:
+            assert message in str(error), str(error)
         else:
-            raise AssertionError("agy archive with the wrong SHA-512 was accepted")
-        assert not dest.exists()
+            raise AssertionError(f"pin mismatch accepted: {message}, offline={offline}")
+        after = dest.stat()
+        assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (before.st_ino, before.st_mode, before.st_mtime_ns)
+        assert dest.read_bytes() == b"untouched original"
+        assert local.read_bytes() == archive
+        assert set(root.iterdir()) == {dest, local}
 
 
-def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
-    """Pinned prepare() reuses a matching local agy binary instead of re-downloading 99MB."""
+def test_agy_archive_size_mismatch_preserves_dest():
+    for offline in (False, True):
+        _assert_install_rejects_pin_change(lambda pin: {"archive_size": pin["archive_size"] + 1}, "archive size", offline=offline)
+
+
+def test_agy_archive_sha512_mismatch_preserves_dest():
+    for offline in (False, True):
+        _assert_install_rejects_pin_change(lambda pin: {"archive_sha512": "0" * 128}, "archive SHA-512", offline=offline)
+
+
+def test_agy_unpatched_digest_mismatch_preserves_dest():
+    _assert_install_rejects_pin_change(lambda pin: {"unpatched_sha256": "0" * 64}, "unpatched agy SHA-256", offline=True)
+
+
+def test_agy_patched_digest_mismatch_preserves_dest():
+    _assert_install_rejects_pin_change(lambda pin: {"patched_sha256": "0" * 64}, "patched agy SHA-256", offline=True)
+
+
+def test_agy_version_probe_mismatch_preserves_dest():
+    pin, archive, _, _ = _agy_fixture("1.5.27")
+    opener = _FakeOpener({pin["url"]: archive})
+    with (
+        _using_pins(pin), tempfile.TemporaryDirectory() as tmp,
+        patch.object(impl, "detect_agy_version", return_value="1.5.20"),
+    ):
+        dest = Path(tmp) / "agy"
+        dest.write_bytes(b"old agy")
+        try:
+            impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture)
+        except RuntimeError as error:
+            assert "does not match pin" in str(error), str(error)
+        else:
+            raise AssertionError("accepted an agy with a conflicting version probe")
+        assert dest.read_bytes() == b"old agy"
+
+
+def test_prepare_pinned_reuses_only_supported_matching_agy():
     tag = "payload-2026.11.26-gemini-0.4.13"
     release_url = RELEASE_PREFIX + tag
-    agy_bytes = b"verified-pinned-agy-binary"
     native_bytes = {
         "craggemini": b"craggemini-bin",
         "craggemini.payload.enc": b"encrypted-payload",
@@ -388,49 +530,44 @@ def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
         },
     }
     assets_by_url = {f"{release_url}/{name}": raw for name, raw in native_bytes.items()}
-    orig_agy_sha = impl.AGY_BINARY_SHA256
-    impl.AGY_BINARY_SHA256 = _sha256_hex(agy_bytes)
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            parent = root / "private"
-            parent.mkdir(mode=0o700)
-            os.chmod(parent, 0o700)
-            reuse_agy = root / "existing-agy"
-            reuse_agy.write_bytes(agy_bytes)
-            os.chmod(reuse_agy, 0o644)
-            dest = parent / "pinned-dest"
-            verified = []
-            impl.prepare(
-                dest,
-                pins,
-                reuse_agy=reuse_agy,
-                opener=_FakeOpener(assets_by_url),
-                verify=lambda stage, ver: verified.append(
-                    (sorted(p.name for p in stage.iterdir()), ver)
-                ),
-            )
-            assert (dest / "agy").read_bytes() == agy_bytes
-            assert verified == [(sorted([*impl.NATIVE_ASSETS, "agy"]), "0.4.13")]
-    finally:
-        impl.AGY_BINARY_SHA256 = orig_agy_sha
+    pin, archive, raw, patched = _agy_fixture("1.5.20")
+    default_pin, default_archive, _, default_patched = _agy_fixture("1.5.27")
+    cases = (
+        (None, raw, 0o644, patched, None),
+        (None, patched, 0o644, patched, None),
+        ("1.5.20", raw, 0o644, patched, None),
+        ("1.5.27", raw, 0o644, default_patched, default_pin["url"]),
+        ("1.5.20", b"unsupported", 0o644, patched, pin["url"]),
+        (None, b"unsupported", 0o644, default_patched, default_pin["url"]),
+        (None, raw, 0o666, default_patched, default_pin["url"]),
+    )
+    with _using_pins(default_pin, pin):
+        for requested, source, mode, expected, download_url in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                reuse_agy = root / "existing-agy"
+                reuse_agy.write_bytes(source)
+                os.chmod(reuse_agy, mode)
+                dest = root / "pinned-dest"
+                opener = _FakeOpener({
+                    **assets_by_url, pin["url"]: archive, default_pin["url"]: default_archive,
+                })
+                verified = []
+                impl.prepare(
+                    dest, pins, reuse_agy=reuse_agy, agy_version=requested, opener=opener,
+                    verify=lambda stage, ver: verified.append((sorted(p.name for p in stage.iterdir()), ver)),
+                    patch_agy=_patch_fixture,
+                )
+                assert reuse_agy.read_bytes() == source
+                assert (dest / "agy").read_bytes() == expected, (requested, download_url)
+                assert verified == [(sorted([*impl.NATIVE_ASSETS, "agy"]), "0.4.13")]
+                downloaded = [url for url in opener.requests if url.startswith("https://storage.googleapis.com/")]
+                assert downloaded == ([download_url] if download_url else [])
 
 
 def test_prepare_downloaded_agy_cache_can_be_reused_offline():
     """A fresh default cache must pass the next prepare without any downloads."""
-    import tarfile
-
-    agy_bytes = b"downloaded-agy-fixture"
-    archive_buffer = io.BytesIO()
-    with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
-        member = tarfile.TarInfo("antigravity")
-        member.size = len(agy_bytes)
-        archive.addfile(member, io.BytesIO(agy_bytes))
-    archive_bytes = archive_buffer.getvalue()
-    archive_url = (
-        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
-        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
-    )
+    pin, archive_bytes, _, patched = _agy_fixture("1.5.27")
     release_url = RELEASE_PREFIX + "payload-2026.11.30-gemini-0.5.7"
     native_bytes = {name: name.encode("ascii") for name in impl.NATIVE_ASSETS}
     pins = {
@@ -442,25 +579,20 @@ def test_prepare_downloaded_agy_cache_can_be_reused_offline():
         },
     }
     assets_by_url = {f"{release_url}/{name}": raw for name, raw in native_bytes.items()}
-    assets_by_url[archive_url] = archive_bytes
-    assets_by_url[impl.AGY_MANIFEST_URL] = json.dumps({
-        "version": "1.5.20",
-        "url": archive_url,
-        "sha512": hashlib.sha512(archive_bytes).hexdigest(),
-    }).encode("utf-8")
+    assets_by_url[pin["url"]] = archive_bytes
     verified = []
 
     def verify(stage, version):
-        assert (stage / "agy").read_bytes() == agy_bytes
+        assert (stage / "agy").read_bytes() == patched
         verified.append(version)
 
     # Match the CLI's private creation mask. Signature validation is stubbed;
     # download digests, extraction, permissions and cached validation are real.
     old_umask = os.umask(0o077)
     try:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _using_pins(pin), tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "cache"
-            impl.prepare(dest, pins, opener=_FakeOpener(assets_by_url), verify=verify)
+            impl.prepare(dest, pins, opener=_FakeOpener(assets_by_url), verify=verify, patch_agy=_patch_fixture)
             assert os.access(dest / "agy", os.X_OK)
             impl.prepare(dest, pins, opener=_FakeOpener({}), verify=verify)
             assert verified == ["0.5.7", "0.5.7"]
@@ -525,7 +657,8 @@ def test_download_retries_transient_error_but_not_digest_mismatch():
         impl.DOWNLOAD_RETRY_DELAYS = orig_delays
 
 
-for name, case in sorted(globals().items()):
-    if name.startswith("test_"):
-        case()
-print(f"fetch-default-gemini: {sum(name.startswith('test_') for name in globals())} tests passed")
+if __name__ == "__main__":
+    for name, case in sorted(globals().items()):
+        if name.startswith("test_"):
+            case()
+    print(f"fetch-default-gemini: {sum(name.startswith('test_') for name in globals())} tests passed")
