@@ -105,6 +105,7 @@ import {
 } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec, stopSlot } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
+import { reconcileRebindEgressStaleHolds } from './lib/vm/proxy-egress-guard.mjs'
 import { releaseKernelInstallSafetyHold, resumePendingKernelInstalls } from './lib/vm/kernel-install.mjs'
 import { createUsageProbeMonitor, normalizeUsageProbeConfig } from './lib/oauth/usage-probe-monitor.mjs'
 import { createWarmupMonitor } from './lib/pool/warmup-monitor.mjs'
@@ -3480,6 +3481,25 @@ server.listen(cfg.port, cfg.host, () => {
       const timer = setInterval(warmCatalog, 5 * 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       warmCatalog()
+    }
+    // A rebind that left a slot's container on its old egress network holds the slot out of the pool
+    // until the container follows the bound proxy again; nothing else re-checks that hold.
+    if (process.env.KIN_CRS_MOCK !== '1') {
+      const reconcileEgressStaleHolds = () => {
+        try {
+          const lifted = reconcileRebindEgressStaleHolds(cfg.paths.project)
+          if (lifted.length) {
+            console.warn(
+              `[egress-guard] ${lifted.join(', ')} back on the bound egress network; stale-egress hold lifted`,
+            )
+          }
+        } catch {
+          console.warn('[egress-guard] stale-egress hold reconcile deferred')
+        }
+      }
+      const timer = setInterval(reconcileEgressStaleHolds, 30_000).unref()
+      onLeaderStop(() => clearInterval(timer))
+      reconcileEgressStaleHolds()
     }
     // Installation intent is durable; reconnecting nodes must not depend on a lost HTTP callback.
     if (process.env.KIN_CRS_MOCK !== '1') {
