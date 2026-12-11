@@ -18,7 +18,7 @@ export const geminiCheckLabels: Record<string, string> = {
   host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
   agy_patch: 'Antigravity CLI 资格补丁',
-  agy_version: 'Antigravity CLI 最低版本',
+  agy_version: 'Antigravity CLI 版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
@@ -117,6 +117,15 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '尚未完成 Antigravity CLI（agy）资格补丁检查',
   gemini_maintenance_agy_patch_failed:
     '应用 Antigravity CLI（agy）资格补丁失败，原文件未改动',
+  gemini_agy_missing: '宿主缺少 Antigravity CLI（agy），请点「修复安装」',
+  gemini_maintenance_agy_missing:
+    '宿主缺少可执行的 Antigravity CLI（agy），请点「修复安装」',
+  gemini_maintenance_agy_unsupported:
+    '当前 agy 版本不在受支持名单内，内核按摘要严格匹配，推理时会被拒绝；请切换到受支持版本',
+  gemini_maintenance_agy_nondefault:
+    '当前为受支持的非默认版本，建议切换到固定的默认版本',
+  gemini_maintenance_invalid_cli_version:
+    '所选 Antigravity CLI（agy）版本不受支持',
   gemini_maintenance_ipv4_forwarding_disabled:
     '宿主机未开启 IPv4 转发（net.ipv4.ip_forward=0）',
   gemini_sandbox_apparmor_restricted:
@@ -347,11 +356,17 @@ export const maintenanceActionLabels = {
 type MaintenanceAction = keyof typeof maintenanceActionLabels
 
 export type MaintenanceRequest =
-  | { action: 'update_cli' | 'update_native'; release_id: string }
-  | { action: 'install'; release_id?: string }
+  | {
+      action: 'update_cli' | 'update_native'
+      release_id: string
+      cli_version?: never
+    }
+  | { action: 'update_cli'; cli_version: string; release_id?: never }
+  | { action: 'install'; release_id?: string; cli_version?: never }
   | {
       action: 'diagnose' | 'repair' | 'recover' | 'rollback'
       release_id?: never
+      cli_version?: never
     }
 
 export type MaintenanceRelease = {
@@ -360,6 +375,63 @@ export type MaintenanceRelease = {
   cli_version: string
   installed: boolean
   compatible: boolean
+}
+
+export type MaintenanceAgy = {
+  version: string | null
+  state: 'ok' | 'unpatched' | 'unsupported' | 'missing' | 'not_executable'
+  patched: boolean | null
+  supported: boolean
+  default: boolean
+  supported_versions: string[]
+  default_version: string
+  recommended_cli_version: string | null
+}
+
+export function geminiAgyAdvice(agy?: MaintenanceAgy): {
+  tone: 'ok' | 'info' | 'warning' | 'danger'
+  message: string
+  targets: string[]
+} | null {
+  if (!agy) return null
+  switch (agy.state) {
+    case 'ok':
+      if (agy.default) return null
+      return {
+        tone: 'info',
+        message: `当前为受支持的 ${agy.version}，建议切换到固定版本 ${agy.default_version}`,
+        targets: [agy.default_version],
+      }
+    case 'unpatched':
+      return {
+        tone: 'warning',
+        message:
+          '当前 Antigravity CLI（agy）尚未应用资格补丁，请点「修复安装」',
+        targets: [],
+      }
+    case 'unsupported':
+      return {
+        tone: 'warning',
+        message: `当前 agy 版本不在受支持名单（${agy.supported_versions.join(' / ')}），内核按摘要严格匹配，推理时会被拒绝；请切换到受支持版本`,
+        targets: [...agy.supported_versions].sort(
+          (left, right) =>
+            Number(right === agy.default_version) -
+            Number(left === agy.default_version)
+        ),
+      }
+    case 'missing':
+      return {
+        tone: 'danger',
+        message: MAINTENANCE_ERROR_LABELS.gemini_agy_missing,
+        targets: [],
+      }
+    case 'not_executable':
+      return {
+        tone: 'danger',
+        message: '宿主的 Antigravity CLI（agy）不可执行，请点「修复安装」',
+        targets: [],
+      }
+  }
 }
 
 export type MaintenanceSnapshot = {
@@ -373,6 +445,7 @@ export type MaintenanceSnapshot = {
     activation_required: boolean
     issue: string | null
   }
+  agy?: MaintenanceAgy
   releases: MaintenanceRelease[]
   rollback: { available: boolean; version: string | null }
   checks: {
@@ -453,10 +526,17 @@ export const maintenanceQueryOptions = queryOptions({
 export async function startMaintenance({
   action,
   release_id,
+  cli_version,
 }: MaintenanceRequest) {
   const snapshot = await api<MaintenanceSnapshot>(`${ROOT}/jobs`, {
     method: 'POST',
-    body: JSON.stringify(release_id ? { action, release_id } : { action }),
+    body: JSON.stringify(
+      cli_version !== undefined
+        ? { action, cli_version }
+        : release_id
+          ? { action, release_id }
+          : { action }
+    ),
   })
   if (
     snapshot?.available !== true ||
