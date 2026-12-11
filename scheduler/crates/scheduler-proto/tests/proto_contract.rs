@@ -1070,26 +1070,26 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
 }
 
 #[test]
-fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
+fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
     let default_policy = CredentialHealthPolicy::default();
-    assert_eq!(default_policy.claude, CredentialHealthMode::Off);
-    assert_eq!(default_policy.codex, CredentialHealthMode::Off);
-    assert_eq!(default_policy.gemini, CredentialHealthMode::Off);
+    assert_eq!(default_policy.claude, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.codex, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.gemini, CredentialHealthMode::Enforce);
     assert_eq!(
         default_policy.mode_for_node_type(NodeType::ClaudeVm),
-        CredentialHealthMode::Off
+        CredentialHealthMode::Enforce
     );
     assert_eq!(
         default_policy.mode_for_node_type(NodeType::ApiEndpoint),
         CredentialHealthMode::Off
     );
 
-    // Backward compat: ConfigSnapshot without `credential_health` deserializes to all-off
+    // Backward compat: ConfigSnapshot without `credential_health` deserializes to default-enforce
     let snap: ConfigSnapshot = serde_json::from_str(r#"{"config_version":7}"#).unwrap();
     assert_eq!(snap.credential_health, CredentialHealthPolicy::default());
 
     let snap_shadow: ConfigSnapshot = serde_json::from_str(
-        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"enforce"}}"#,
+        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"off"}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -1098,11 +1098,11 @@ fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
     );
     assert_eq!(
         snap_shadow.credential_health.codex,
-        CredentialHealthMode::Enforce
+        CredentialHealthMode::Off
     );
     assert_eq!(
         snap_shadow.credential_health.gemini,
-        CredentialHealthMode::Off
+        CredentialHealthMode::Enforce
     );
 
     // Backward compat: FailureReport & UnrestRequest omit new optional flags cleanly
@@ -1158,4 +1158,94 @@ fn credential_health_policy_defaults_off_and_ipc_contracts_roundtrip() {
         serde_json::from_str(&serde_json::to_string(&dr).unwrap()).unwrap();
     assert_eq!(decoded_dr.credential_health_upserts, vec![dto]);
     assert_eq!(decoded_dr.credential_health_deletes, vec![del]);
+}
+
+#[test]
+fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat() {
+    let now = 1_800_000_000_000u64;
+    let day = AUTO_WEIGHT_TIER_DAY_MS;
+    let mut node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Auto7dReset,
+        weight_tier: 1,
+        auto_weight_tier: Some(1),
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig::default(),
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+
+    // Live reset overrides stale static auto_weight_tier=1
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 7);
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + day - 1), now),
+        7
+    );
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + day), now), 6);
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + 3 * day), now),
+        4
+    );
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + 6 * day), now),
+        1
+    );
+    // Elapsed reset drops back to 1
+    assert_eq!(node.effective_base_weight_tier_at(Some(now), now), 1);
+    assert_eq!(node.effective_base_weight_tier_at(Some(now - 1), now), 1);
+    // Absent live reset falls back to pre-computed auto_weight_tier
+    node.auto_weight_tier = Some(5);
+    assert_eq!(node.effective_base_weight_tier_at(None, now), 5);
+    // Manual mode ignores live 7d reset
+    node.weight_tier_mode = WeightTierMode::Manual;
+    node.weight_tier = 1;
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 1);
+
+    // LiveNodeSnapshot remains backward-compatible when quota_reset_7d_at_ms is omitted
+    let legacy_live: LiveNodeSnapshot = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "node_type": "claude_vm",
+            "node_id": "vm1",
+            "enabled": true,
+            "schedulable": true,
+            "unschedulable_reason": null,
+            "in_flight": 0,
+            "external_in_flight": 0,
+            "effective_in_flight": 0,
+            "max_concurrency": 4,
+            "active_sessions": 0,
+            "max_sessions": 4,
+            "active_primary_sessions": 0,
+            "max_primary_sessions": 0,
+            "sessions": [],
+            "weight_tier": 5,
+            "sub_weight": 10,
+            "quota_util_5h_pct": 0.0,
+            "quota_util_7d_pct": 0.0,
+            "sink_seq": 0,
+            "consecutive_failures": 0,
+            "probe_in_flight": false,
+            "permanent_unschedulable": false,
+            "permanent_reason": null,
+            "node_cooldown_until_ms": 0,
+            "cooldown_left_ms": 0,
+            "node_cooldown_reason": null,
+            "active_model_cooldowns": 0
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_live.quota_reset_7d_at_ms, None);
 }

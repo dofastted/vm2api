@@ -51,9 +51,25 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.11-crag-6.0.20',
+    label:
+      '6.0.20（推荐）支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换',
+    size: 204042582,
+    manifestSha256: '73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92',
+    sha256: '55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5',
+  },
+  {
+    tag: 'payload-2026.12.11-crag-6.0.18',
+    label:
+      '6.0.18 锁定 CC 2.1.337 出站与遥测对齐基线（#89）并修复 auth-service 回环 X-Real-IP 限流（#90），继承独立 KVM 客体实时 SSOT，密钥零轮换',
+    size: 204038253,
+    manifestSha256: 'e55bc843d6a824caf9bbafba0901db4bc11e15ef8fa760691064bed34f59368b',
+    sha256: '8d0eb8bc8d987ff3b4a259316f533302070a01695fe867a03831b82ce5418046',
+  },
+  {
     tag: 'payload-2026.12.10-crag-6.0.17',
     label:
-      '6.0.17（推荐）独立 KVM 客体实时采集真实 OS/Kernel/Distro/Hostname 作为 SSOT（消除 ubuntu/6.1.0-31-amd64/apt 伪造并免疫陈旧 credentials machineProfile），暴露 env_projection 遥测状态，密钥零轮换',
+      '6.0.17 独立 KVM 客体实时采集真实 OS/Kernel/Distro/Hostname 作为 SSOT（消除 ubuntu/6.1.0-31-amd64/apt 伪造并免疫陈旧 credentials machineProfile），暴露 env_projection 遥测状态，密钥零轮换',
     size: 204040764,
     manifestSha256: 'b47750568ced7fb39d45f1d6b21dafd74db69f2bc346e1ec5bddd6852f298eb5',
     sha256: '2e562ab0724281289bd6e55925702aafb352ad7cb9bc02570d53e6498b45f237',

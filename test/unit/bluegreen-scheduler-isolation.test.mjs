@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -19,6 +21,7 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const COMPOSE_BG = path.join(ROOT, 'deploy/bluegreen/compose.bluegreen.yml')
+const BG_DEPLOY_SH = path.join(ROOT, 'deploy/bluegreen/bg-deploy.sh')
 
 function parseBluegreenEnvironment(yamlText) {
   const lines = yamlText.split(/\r?\n/)
@@ -63,10 +66,11 @@ function interpolateComposeValue(template, vars) {
   })
 }
 
-function renderColorEnv(rawEnv, color, port) {
+function renderColorEnv(rawEnv, color, port, nodeInternalPort = port + 10000) {
   const vars = {
     BG_COLOR: color,
     BG_PORT: String(port),
+    BG_NODE_INTERNAL_PORT: String(nodeInternalPort),
     BG_NAME: 'vm2api',
     BG_DRAIN_MS: '3600000',
   }
@@ -118,7 +122,7 @@ test('compose.bluegreen.yml isolates KIN_SCHEDULER_* paths and image-bin per col
   const rawEnv = parseBluegreenEnvironment(fs.readFileSync(COMPOSE_BG, 'utf8'))
 
   assert.equal(rawEnv.KIN_BG_COLOR, '${BG_COLOR}')
-  assert.equal(rawEnv.KIN_NODE_INTERNAL_PORT, '1${BG_PORT}')
+  assert.equal(rawEnv.KIN_NODE_INTERNAL_PORT, '${BG_NODE_INTERNAL_PORT:?run deploy/bluegreen/bg-deploy.sh}')
   assert.equal(rawEnv.KIN_SCHEDULER_BIN, '/opt/vm2api/image-bin/kin-scheduler')
   assert.equal(rawEnv.KIN_SCHEDULER_SOCK, '/opt/vm2api/data/run/scheduler-${BG_COLOR}.sock')
   assert.equal(rawEnv.KIN_SCHEDULER_TOKEN_FILE, '/opt/vm2api/data/run/scheduler-${BG_COLOR}.token')
@@ -409,5 +413,88 @@ srv.listen(sock, () => fs.writeFileSync(capPath, cap, { mode: 0o600 }))
     }
     publishRedactionForTests(null)
     fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('bg-deploy.sh node_internal_port avoids u16 overflow and collisions on 4-digit, 5-digit, and high ports', () => {
+  const bgText = fs.readFileSync(BG_DEPLOY_SH, 'utf8')
+  const portFnStart = bgText.indexOf('port() {')
+  const portFnEnd = bgText.indexOf('cname() {', portFnStart)
+  const otherFnMatch = bgText.match(/^other\(\) \{.*\}$/m)
+  assert.ok(portFnStart >= 0 && portFnEnd > portFnStart && otherFnMatch, 'node_internal_port helper must exist')
+  const snippet = `${otherFnMatch[0]}\n${bgText.slice(portFnStart, portFnEnd)}\n`
+
+  for (const [bluePort, greenPort, expectedBlue, expectedGreen] of [
+    [8788, 8789, 18788, 18789],
+    [18788, 18789, 28788, 28789],
+    [58788, 58789, 48788, 48789],
+  ]) {
+    const res = spawnSync(
+      'bash',
+      ['-euo', 'pipefail', '-c', `${snippet}echo "$(node_internal_port blue) $(node_internal_port green)"`],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, BG_BLUE_PORT: String(bluePort), BG_GREEN_PORT: String(greenPort) },
+      },
+    )
+    assert.equal(res.status, 0, res.stderr)
+    const [bInternal, gInternal] = res.stdout.trim().split(/\s+/).map(Number)
+    assert.equal(bInternal, expectedBlue)
+    assert.equal(gInternal, expectedGreen)
+    for (const p of [bInternal, gInternal]) {
+      assert.ok(p >= 1024 && p <= 65535, `port ${p} must fit valid u16`)
+      assert.notEqual(p, bluePort)
+      assert.notEqual(p, greenPort)
+    }
+    assert.notEqual(bInternal, gInternal)
+  }
+})
+
+test('bg-deploy.sh ready_for_traffic waits until embedded Node stops returning 502 in gateway mode', async () => {
+  const bgText = fs.readFileSync(BG_DEPLOY_SH, 'utf8')
+  const portFn = bgText.match(/^port\(\) \{.*\}$/m)?.[0]
+  const healthzStart = bgText.indexOf('healthz() {')
+  const healthzEnd = bgText.indexOf('role() {', healthzStart)
+  assert.ok(portFn && healthzStart >= 0 && healthzEnd > healthzStart, 'ready_for_traffic helper must exist')
+  const snippet = `${portFn}\n${bgText.slice(healthzStart, healthzEnd)}\n`
+
+  let panelStatus = 502
+  const server = http.createServer((req, res) => {
+    if (req.url === '/healthz') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+      return
+    }
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true,"dataplane_mode":"all"}')
+      return
+    }
+    if (req.url === '/api/panel/version') {
+      res.writeHead(panelStatus, { 'content-type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  try {
+    const runProbe = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn('bash', ['-euo', 'pipefail', '-c', `${snippet}ready_for_traffic blue`], {
+          env: { ...process.env, BG_HOST: '127.0.0.1', BG_BLUE_PORT: String(port), BG_GREEN_PORT: String(port + 1) },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        child.on('error', reject)
+        child.on('close', (code) => resolve(code))
+      })
+
+    assert.notEqual(await runProbe(), 0, 'gateway mode must reject 502 while embedded Node is starting')
+    panelStatus = 401
+    assert.equal(await runProbe(), 0, 'gateway mode must pass once embedded Node answers 401')
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
   }
 })

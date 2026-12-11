@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.10-worker-cc337",
-  "crag_release": "payload-2026.12.10-crag-6.0.17",
+  "crag_release": "payload-2026.12.11-crag-6.0.20",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.17-crag-v2",
-      "size": 824512,
-      "sha256": "c74d71d95a144fceaa298986bd2855e927890e06ad81f71efc575ee4bf657d69"
+      "asset": "crag-v2-amd64-v6.0.20-crag-v2",
+      "size": 824496,
+      "sha256": "f6e7c0eec94a44e038ab8ece7db70ecca94e2d7732d35ef9853499690d16b662"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.17-crag-v2.payload.enc",
-      "size": 9626412,
-      "sha256": "7988fee9a5fc0a8dc99e96c5b46d5c871de46cf38fd9556ad7d82f22ee06b2f6"
+      "asset": "crag-v2-amd64-v6.0.20-crag-v2.payload.enc",
+      "size": 9627836,
+      "sha256": "0635199265cb7255bdabff6104b8d8574e1ed5574b37442f416453b2443c87f5"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.17-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.20-manifest.json",
       "size": 3311,
-      "sha256": "b47750568ced7fb39d45f1d6b21dafd74db69f2bc346e1ec5bddd6852f298eb5"
+      "sha256": "73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204040764,
-      "sha256": "2e562ab0724281289bd6e55925702aafb352ad7cb9bc02570d53e6498b45f237"
+      "size": 204042582,
+      "sha256": "55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5"
     }
   ]
 }

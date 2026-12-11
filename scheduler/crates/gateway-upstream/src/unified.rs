@@ -145,10 +145,12 @@ use gateway_store::{
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
+use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ClientSystemPolicy, ErrorClass, FailureReport, HeartbeatRequest,
-    ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolId, PromptMaskMode, PromptPolicySource,
-    ProviderScope, QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy, SystemPromptMode,
+    ModelFamily, NodeKey, NodeTelemetryUpdate, NodeType, PoolBindingMode, PoolId, PromptMaskMode,
+    PromptPolicySource, ProviderScope, QuotaHeaders, ReleaseOutcome, ResolvedPromptPolicy,
+    SystemPromptMode, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -191,6 +193,16 @@ impl UnifiedInflightGuard {
             .mark_inflight(self.request_id.as_str(), &self.meta);
     }
 
+    fn snapshot_meta(&self) -> Option<(Arc<dyn LogSink>, CompactString, InflightMeta)> {
+        (!self.cleared).then(|| {
+            (
+                Arc::clone(&self.log_sink),
+                self.request_id.clone(),
+                self.meta.clone(),
+            )
+        })
+    }
+
     fn clear_now(&mut self) {
         if !self.cleared {
             self.cleared = true;
@@ -202,6 +214,55 @@ impl UnifiedInflightGuard {
 impl Drop for UnifiedInflightGuard {
     fn drop(&mut self) {
         self.clear_now();
+    }
+}
+
+/// RAII background heartbeat keeping an acquired scheduler lease AND Redis `live:req:{id}` TTL
+/// alive across long pre-TTFB waits (up to 600s) and non-streaming upstream body reads.
+struct ActiveLeaseHeartbeatGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ActiveLeaseHeartbeatGuard {
+    fn spawn(
+        engine: Arc<SchedulerEngine>,
+        lease_id: scheduler_proto::LeaseId,
+        inflight_refresh: Option<(Arc<dyn LogSink>, CompactString, InflightMeta)>,
+    ) -> Self {
+        let interval_dur = stream_lease_heartbeat_interval(engine.lease_ttl_ms());
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let resp = engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![lease_id.clone()],
+                });
+                if resp.renewed == 0 {
+                    break;
+                }
+                if let Some((ref sink, ref req_id, ref meta)) = inflight_refresh {
+                    sink.mark_inflight(req_id.as_str(), meta);
+                }
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for ActiveLeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1346,6 +1407,13 @@ impl AnyUpstreamDecoder {
         }
     }
 
+    fn last_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Anthropic(d) => d.last_message_id(),
+            _ => None,
+        }
+    }
+
     fn gemini_provider_result_meta(&self) -> Option<&GeminiProviderResultMeta> {
         match self {
             Self::Gemini(d) => Some(d.provider_result_meta()),
@@ -1711,7 +1779,11 @@ pub fn classify_model_family_and_virtual_pool(
         }
         return None;
     }
+    if bare.starts_with("ag-claude-") || bare.starts_with("antigravity-claude-") {
+        return None;
+    }
     if bare.starts_with("gemini-")
+        || bare.starts_with("anti-claude-")
         || bare.starts_with("ag-")
         || bare.starts_with("antigravity-")
         || bare == "nano-banana-2"
@@ -2156,6 +2228,14 @@ pub(crate) fn keep_pin_on_model_gate_enabled(routing_raw: &Value) -> bool {
         == Some(true)
 }
 
+pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("session_affinity_first"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
     let r = reason.to_ascii_lowercase();
     if matches!(
@@ -2182,6 +2262,34 @@ pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: 
     false
 }
 
+#[inline]
+fn strip_gemini_or_anti_prefix(s: &str) -> &str {
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    } else if let Some(rest) = s
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("ag-"))
+        .and_then(|_| s.get(3..))
+    {
+        if !rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    }
+    s
+}
+
 /// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
 /// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
 pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
@@ -2192,9 +2300,7 @@ pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
-        s = &s[3..];
-    }
+    s = strip_gemini_or_anti_prefix(s);
     let lower = s.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -2226,9 +2332,7 @@ pub(crate) fn resolve_gemini_model_group(
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
-        s = &s[3..];
-    }
+    s = strip_gemini_or_anti_prefix(s);
     let cleaned = s.trim().to_ascii_lowercase();
     if cleaned.is_empty() {
         return None;
@@ -2384,7 +2488,7 @@ pub fn classify_model_family_for_request(
     routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
     let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
-    if matches!(base.0, ModelFamily::Claude | ModelFamily::Openai)
+    if base.0 == ModelFamily::Openai
         && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
     {
         return Some((ModelFamily::Gemini, "__virtual_gemini__"));
@@ -2449,6 +2553,8 @@ struct PendingAttemptFailure {
     action_url: Option<String>,
     html_or_edge_403: bool,
     quota_exhausted_confirmed: Option<bool>,
+    auth_dead: bool,
+    auth_dead_reason: Option<CompactString>,
 }
 
 impl PendingAttemptFailure {
@@ -2504,6 +2610,27 @@ impl PendingAttemptFailure {
                 _ => ErrorClass::Server5xx,
             }
         };
+        let is_verify = crate::quota_headers::is_identity_verification_required(&combined);
+        let is_loc = combined.contains("location_unsupported")
+            || combined.contains("unsupported location")
+            || combined.contains("unsupported_region");
+        let auth_dead = is_verify
+            || is_loc
+            || (matches!(
+                error_class,
+                ErrorClass::AuthError | ErrorClass::PermanentBan
+            ) && !wording_only_ban);
+        let auth_dead_reason = if !auth_dead {
+            None
+        } else if is_verify {
+            Some(CompactString::const_new("verification_required"))
+        } else if is_loc {
+            Some(CompactString::const_new("location_unsupported"))
+        } else if error_class == ErrorClass::PermanentBan {
+            Some(CompactString::const_new("permanent_ban"))
+        } else {
+            Some(CompactString::const_new("auth_dead"))
+        };
         Self {
             canonical,
             error_class,
@@ -2516,6 +2643,8 @@ impl PendingAttemptFailure {
             action_url,
             html_or_edge_403,
             quota_exhausted_confirmed: None,
+            auth_dead,
+            auth_dead_reason,
         }
     }
 
@@ -2535,6 +2664,25 @@ impl PendingAttemptFailure {
         let cooldown_scope = (class.error_class == ErrorClass::QuotaExhausted
             || is_gemini_individual_quota_text(&canonical.message))
         .then(|| CompactString::const_new("*"));
+        let msg_lower = canonical.message.to_ascii_lowercase();
+        let auth_dead_reason = if class.auth_dead {
+            if class.reason == "gemini_account_verification_required"
+                || class.upstream_reason.as_deref() == Some("VALIDATION_REQUIRED")
+                || crate::quota_headers::is_identity_verification_required(&msg_lower)
+            {
+                Some(CompactString::const_new("verification_required"))
+            } else if class.reason == "gemini_location_unsupported"
+                || class.upstream_reason.as_deref() == Some("UNSUPPORTED_REGION")
+            {
+                Some(CompactString::const_new("location_unsupported"))
+            } else if class.error_class == ErrorClass::PermanentBan {
+                Some(CompactString::const_new("permanent_ban"))
+            } else {
+                Some(CompactString::const_new("auth_dead"))
+            }
+        } else {
+            None
+        };
         Self {
             canonical,
             error_class: class.error_class,
@@ -2547,6 +2695,8 @@ impl PendingAttemptFailure {
             action_url: class.action_url,
             html_or_edge_403: class.html_or_edge_403,
             quota_exhausted_confirmed: class.quota_exhausted_confirmed,
+            auth_dead: class.auth_dead,
+            auth_dead_reason,
         }
     }
 
@@ -2567,6 +2717,32 @@ impl PendingAttemptFailure {
             quota_exhausted_confirmed: self.quota_exhausted_confirmed,
         }
     }
+}
+
+fn push_pre_commit_auth_dead_telemetry(
+    engine: &SchedulerEngine,
+    node_key: &NodeKey,
+    pending: &PendingAttemptFailure,
+) {
+    if !pending.auth_dead {
+        return;
+    }
+    let reason = pending
+        .auth_dead_reason
+        .clone()
+        .unwrap_or_else(|| CompactString::const_new("auth_dead"));
+    engine.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: node_key.clone(),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(reason)),
+                ..Default::default()
+            }],
+        },
+    );
 }
 
 fn release_active_lease_with_failure(
@@ -5468,7 +5644,12 @@ impl FailoverRunner {
         let gemini_ban_model = if model_family == ModelFamily::Gemini
             && !is_gemini_scope_model(&facts.requested_model)
         {
-            format!("ag-{}", facts.requested_model.trim())
+            let trimmed = facts.requested_model.trim();
+            if trimmed.to_ascii_lowercase().starts_with("claude-") {
+                format!("anti-{trimmed}")
+            } else {
+                format!("ag-{trimmed}")
+            }
         } else {
             facts.requested_model.clone()
         };
@@ -5742,6 +5923,7 @@ impl FailoverRunner {
             None
         };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
             if model_family == ModelFamily::Claude && !is_anthropic_count_tokens {
                 estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw)
@@ -5944,7 +6126,7 @@ impl FailoverRunner {
                 keep_pin_on_model_gate,
                 model_gated_node_keys,
                 skip_session_gate,
-                session_affinity_first: true,
+                session_affinity_first,
                 continuing_node_keys,
                 quota_group: gemini_quota_group.clone(),
                 is_large_cold: anthropic_is_large_cold,
@@ -6151,6 +6333,16 @@ impl FailoverRunner {
                     });
                 m.attempt_count = attempt_idx as u32;
             });
+            // Keep scheduler lease + Redis `live:req:{id}` alive across long pre-TTFB waits
+            // (up to 600s) and non-streaming upstream body reads; automatically aborts on drop
+            // or before handing off to a streaming pump.
+            let mut lease_heartbeat_guard = active_lease.as_ref().map(|(guard, _)| {
+                ActiveLeaseHeartbeatGuard::spawn(
+                    Arc::clone(self.engine()),
+                    guard.lease_id().clone(),
+                    inflight_guard.snapshot_meta(),
+                )
+            });
             let continuation_account_changed = target_channel == TargetChannel::GeminiCrag
                 && direct_continuation_binding
                     .as_ref()
@@ -6228,6 +6420,20 @@ impl FailoverRunner {
                 virtual_cwd,
                 persona_preset: resolved_persona_preset,
                 model_override: api_model_override.map(|s| s.to_string()),
+                previous_message_id: if !is_official_aux
+                    && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                    && !sticky_switched
+                {
+                    facts.session_key.as_deref().and_then(|sk| {
+                        lookup_session_last_message_id(
+                            sk,
+                            account_id.as_str(),
+                            node.node_id.as_str(),
+                        )
+                    })
+                } else {
+                    None
+                },
             };
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
@@ -6266,6 +6472,7 @@ impl FailoverRunner {
             let mut codex_schema_retried = false;
             let mut auto_fallback_to_crag_used = false;
             let mut beta_strip_retries = 0u8;
+            let mut thinking_sig_retried = false;
             let mut excluded_sub_keys: HashSet<String> = HashSet::new();
             let max_sub_key_retries = ep_rec
                 .as_ref()
@@ -6312,6 +6519,7 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
+                slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                     if let Some(ref ep) = ep_rec {
                         let picked = self.api_direct_client().select_sub_key(
@@ -6343,6 +6551,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(Some(503), None, "upstream", None);
                             match resolve_unified_pre_commit_failure(
@@ -6861,6 +7071,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(None, None, "transport", None);
                             match resolve_unified_pre_commit_failure(
@@ -7002,6 +7214,20 @@ impl FailoverRunner {
                             beta_strip_retries += 1;
                             continue;
                         }
+                    }
+
+                    // Anthropic `400 Invalid signature in thinking block` -> strip unrecorded
+                    // thinking signatures and retry once on the same slot!
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag
+                            | TargetChannel::CcNativeShm
+                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                    ) && !thinking_sig_retried
+                        && is_invalid_thinking_signature_400(up_status, &err_text)
+                    {
+                        thinking_sig_retried = true;
+                        continue;
                     }
 
                     // Codex `Unsatisfiable schema` -> 30m TTL `UnfitFeatureCache` + immediate `strict: false` retry!
@@ -7330,6 +7556,8 @@ impl FailoverRunner {
                         action_url: class.action_url.clone(),
                         html_or_edge_403: class.html_or_edge_403,
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
+                        auth_dead: false,
+                        auth_dead_reason: None,
                     };
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
@@ -7501,6 +7729,9 @@ impl FailoverRunner {
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                     }
+                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                        hb.stop();
+                    }
                     if let Some((guard, _)) = active_lease.take() {
                         let _ = guard.commit();
                         let _ = guard.release_ok(None, None, quota_hdrs);
@@ -7659,9 +7890,27 @@ impl FailoverRunner {
                                             None,
                                         );
                                 }
+                                if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                    hb.stop();
+                                }
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard.commit();
                                     let _ = guard.release_ok(None, None, quota_hdrs);
+                                }
+                                if !is_official_aux
+                                    && ctx.endpoint_kind
+                                        != InboundEndpointKind::AnthropicCountTokens
+                                {
+                                    if let (Some(sk), Some(mid)) =
+                                        (facts.session_key.as_deref(), native.message_id.as_deref())
+                                    {
+                                        record_session_last_message_id(
+                                            sk,
+                                            slot_ctx.account_id.as_str(),
+                                            slot_ctx.slot_id.as_str(),
+                                            mid,
+                                        );
+                                    }
                                 }
                                 if native.stop_reason == FlatStopReason::Refusal {
                                     let risk_principal = RiskPrincipal {
@@ -7812,6 +8061,11 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 );
+                                push_pre_commit_auth_dead_telemetry(
+                                    self.engine(),
+                                    &node.node_key,
+                                    &pending,
+                                );
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
@@ -7876,9 +8130,25 @@ impl FailoverRunner {
                                         None,
                                     );
                             }
+                            if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                hb.stop();
+                            }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
                                 let _ = guard.release_ok(None, None, quota_hdrs);
+                            }
+                            if !is_official_aux
+                                && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+                                && !collected.message_id.is_empty()
+                            {
+                                if let Some(sk) = facts.session_key.as_deref() {
+                                    record_session_last_message_id(
+                                        sk,
+                                        slot_ctx.account_id.as_str(),
+                                        slot_ctx.slot_id.as_str(),
+                                        collected.message_id.as_str(),
+                                    );
+                                }
                             }
 
                             if inbound_proto == WireProtocol::OpenAiResponses
@@ -8158,6 +8428,11 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                             };
+                            push_pre_commit_auth_dead_telemetry(
+                                self.engine(),
+                                &node.node_key,
+                                &pending,
+                            );
                             let attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
                                 None,
@@ -8385,6 +8660,8 @@ impl FailoverRunner {
                                 action_url: None,
                                 html_or_edge_403: false,
                                 quota_exhausted_confirmed: None,
+                                auth_dead: false,
+                                auth_dead_reason: None,
                             };
                             let attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
@@ -8440,6 +8717,9 @@ impl FailoverRunner {
                                 .unwrap()
                                 .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                         }
+                        if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                            hb.stop();
+                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
@@ -8471,6 +8751,10 @@ impl FailoverRunner {
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let jev_state_clone = jev_state.clone();
                         let client_session_clone = effective_client_session_id.clone();
+                        let resume_session_key_clone = (!is_official_aux
+                            && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
+                            .then(|| facts.session_key.clone())
+                            .flatten();
                         let scheduler_session_clone =
                             effective_pre_session_id.as_ref().map(|s| s.to_string());
                         let outbound_session_clone = attempt_outbound_session_id.clone();
@@ -8724,6 +9008,17 @@ impl FailoverRunner {
                                     None,
                                 );
                             } else {
+                                if let (Some(sk), Some(mid)) = (
+                                    resume_session_key_clone.as_deref(),
+                                    outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+                                ) {
+                                    record_session_last_message_id(
+                                        sk,
+                                        &acct_id_str,
+                                        &slot_id_str,
+                                        mid,
+                                    );
+                                }
                                 let _ = lease_guard.release_ok(None, None, quota_hdrs);
                             }
 
@@ -8925,6 +9220,11 @@ impl FailoverRunner {
                                         true,
                                     )
                                 };
+                                push_pre_commit_auth_dead_telemetry(
+                                    self.engine(),
+                                    &node.node_key,
+                                    &pending,
+                                );
                                 let attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
@@ -8970,6 +9270,9 @@ impl FailoverRunner {
                             .lock()
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
+                    }
+                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                        hb.stop();
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     let _ = lease_guard.commit();
@@ -9034,6 +9337,10 @@ impl FailoverRunner {
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let jev_state_clone = jev_state.clone();
                     let client_session_clone = facts.session_key.clone();
+                    let resume_session_key_clone = (!is_official_aux
+                        && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
+                        .then(|| facts.session_key.clone())
+                        .flatten();
                     let scheduler_session_clone =
                         effective_pre_session_id.as_ref().map(|s| s.to_string());
                     let outbound_session_clone = attempt_outbound_session_id.clone();
@@ -9441,6 +9748,12 @@ impl FailoverRunner {
                                 None,
                             );
                         } else {
+                            if let (Some(sk), Some(mid)) = (
+                                resume_session_key_clone.as_deref(),
+                                decoder.last_message_id(),
+                            ) {
+                                record_session_last_message_id(sk, &acct_id_str, &slot_id_str, mid);
+                            }
                             let _ = lease_guard.release_ok(None, None, quota_hdrs);
                         }
 
@@ -12117,6 +12430,68 @@ async fn record_usage_and_billing_standalone(
     log_sink.enqueue_usage(usage_row);
 }
 
+const MAX_SESSION_LAST_MESSAGE_IDS: usize = 8192;
+type SessionLastMsgIdMap =
+    std::sync::Mutex<std::collections::HashMap<(String, String, String), String>>;
+static SESSION_LAST_MESSAGE_IDS: std::sync::OnceLock<SessionLastMsgIdMap> =
+    std::sync::OnceLock::new();
+
+fn session_last_message_id_map() -> &'static SessionLastMsgIdMap {
+    SESSION_LAST_MESSAGE_IDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_session_last_message_id(
+    session_key: &str,
+    account_id: &str,
+    slot_id: &str,
+    message_id: &str,
+) {
+    let sk = session_key.trim();
+    let mid = message_id.trim();
+    if sk.is_empty() || mid.is_empty() || !mid.starts_with("msg_") {
+        return;
+    }
+    if let Ok(mut guard) = session_last_message_id_map().lock() {
+        if guard.len() >= MAX_SESSION_LAST_MESSAGE_IDS {
+            let to_remove: Vec<_> = guard
+                .keys()
+                .take(MAX_SESSION_LAST_MESSAGE_IDS / 2)
+                .cloned()
+                .collect();
+            for k in to_remove {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            (sk.to_owned(), account_id.to_owned(), slot_id.to_owned()),
+            mid.to_owned(),
+        );
+    }
+}
+
+fn lookup_session_last_message_id(
+    session_key: &str,
+    account_id: &str,
+    slot_id: &str,
+) -> Option<String> {
+    let sk = session_key.trim();
+    if sk.is_empty() {
+        return None;
+    }
+    session_last_message_id_map().lock().ok().and_then(|guard| {
+        guard
+            .get(&(sk.to_owned(), account_id.to_owned(), slot_id.to_owned()))
+            .cloned()
+    })
+}
+
+fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && body_text
+            .to_ascii_lowercase()
+            .contains("invalid signature in thinking")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13427,6 +13802,8 @@ mod tests {
             action_url: None,
             html_or_edge_403: false,
             quota_exhausted_confirmed: None,
+            auth_dead: false,
+            auth_dead_reason: None,
         };
         let fail_ctx = UnifiedAttemptLogCtx {
             log_sink: &log_sink_dyn,
@@ -18033,5 +18410,243 @@ mod tests {
         let billed = state.into_billed_usage();
         assert_eq!(billed.input_tokens, Some(160));
         assert_eq!(billed.output_tokens, Some(40));
+    }
+
+    #[tokio::test]
+    async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_expiry() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot,
+            MemberRole, ModelFamily, NodeKey, NodeType, PoolBindingMode, PoolConfig, PoolId,
+            PoolMemberConfig, Role,
+        };
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions {
+            lease_ttl_ms: 120,
+            ..EngineOptions::default()
+        }));
+        let pool = PoolConfig {
+            id: PoolId::const_new("p_hb"),
+            members: vec![PoolMemberConfig {
+                node_key: NodeKey::from("claude_vm:vm1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            ..Default::default()
+        };
+        let node: BackendNodeConfig = serde_json::from_value(json!({
+            "node_key": "claude_vm:vm1",
+            "node_type": "claude_vm",
+            "node_id": "vm1",
+            "provider": "anthropic",
+            "enabled": true,
+            "weight_tier": 8,
+            "sub_weight": 10,
+            "capacity": {
+                "max_concurrency": 1,
+                "max_sessions": 1
+            }
+        }))
+        .unwrap();
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep_hb"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![pool],
+                nodes: vec![node],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let acq = eng
+            .acquire(AcquireRequest {
+                request_id: CompactString::const_new("req_hb_1"),
+                attempt_no: 1,
+                controller_epoch: CompactString::const_new("ep_hb"),
+                min_config_version: 0,
+                origin_pool_id: PoolId::const_new("p_hb"),
+                jev_downgrade_pool_id: None,
+                api_key_scope: ApiKeyScope {
+                    api_key_id: CompactString::const_new("k1"),
+                    pool_binding_mode: PoolBindingMode::LegacyScope,
+                    default_pool_id: Some(PoolId::const_new("p_hb")),
+                    allowed_pool_ids: vec![PoolId::const_new("p_hb")],
+                    ..Default::default()
+                },
+                model: CompactString::const_new("claude-sonnet-4-6"),
+                model_family: ModelFamily::Claude,
+                protocol: CompactString::const_new("anthropic"),
+                machine_id: None,
+                session_id: CompactString::const_new("sess_hb_1"),
+                legacy_session_id: None,
+                session_id_source: Some(CompactString::const_new("header")),
+                parent_session_id: None,
+                is_ephemeral_probe: false,
+                no_queue: true,
+                is_admin_diagnostic: false,
+                pin_node_key: None,
+                exclude_nodes: vec![],
+                keep_pin_on_model_gate: false,
+                model_gated_node_keys: vec![],
+                skip_session_gate: false,
+                session_affinity_first: true,
+                continuing_node_keys: vec![],
+                quota_group: None,
+                is_large_cold: false,
+                estimated_uncached_tokens: None,
+                is_fable_model: false,
+                model_group: None,
+                bypass_model_group_quota: false,
+            })
+            .await
+            .unwrap();
+
+        let mut hb_guard =
+            ActiveLeaseHeartbeatGuard::spawn(Arc::clone(&eng), acq.lease_id.clone(), None);
+        // Sleep longer than 2x lease_ttl_ms (280ms > 120ms) while running reap_expired()
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(
+                eng.reap_expired(),
+                0,
+                "active lease must NOT be prematurely reaped while pre-TTFB heartbeat is running"
+            );
+            assert_eq!(eng.node_inflight("claude_vm:vm1"), 1);
+        }
+        hb_guard.stop();
+
+        // After heartbeat stops and TTL elapses, reap_expired reclaims the lease cleanly.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(eng.reap_expired(), 1);
+        assert_eq!(eng.node_inflight("claude_vm:vm1"), 0);
+    }
+
+    #[test]
+    fn session_last_message_id_chains_same_slot_and_isolates_cross_slot() {
+        let sk = "sess_resume_chain_unit_1";
+        assert_eq!(lookup_session_last_message_id(sk, "acc-a", "vm-1"), None);
+        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn1");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            Some("msg_turn1")
+        );
+        assert_eq!(lookup_session_last_message_id(sk, "acc-b", "vm-2"), None);
+        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn2");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            Some("msg_turn2")
+        );
+    }
+
+    #[test]
+    fn invalid_thinking_signature_400_detector_matches_anthropic_error() {
+        assert!(is_invalid_thinking_signature_400(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_400(
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"cache_control exceeds four breakpoints"}}"#
+        ));
+        assert!(!is_invalid_thinking_signature_400(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Invalid signature in thinking block"
+        ));
+    }
+
+    #[test]
+    fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
+        let g1 = scheduler_proto::BackendNodeConfig {
+            node_key: CompactString::const_new("gemini_env:g_sse"),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("g_sse"),
+            provider: scheduler_proto::Provider::Google,
+            protocol: Some(CompactString::const_new("google")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: scheduler_proto::NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let eng = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        eng.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-sse"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![g1],
+                pools: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+        let pending = PendingAttemptFailure::from_gemini_canonical(
+            CanonicalStreamError {
+                code: CompactString::const_new("gemini_account_verification_required"),
+                message: "The selected upstream account requires verification.".to_owned(),
+                status: 403,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            None,
+        );
+        assert!(pending.auth_dead);
+        assert_eq!(
+            pending.auth_dead_reason.as_deref(),
+            Some("verification_required")
+        );
+        assert_eq!(pending.error_class, ErrorClass::AuthError);
+
+        push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+
+        // Even if stale ControlPlane telemetry tries to re-enable, dataplane lock holds!
+        eng.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g_sse"),
+                    schedulable: Some(true),
+                    unschedulable_reason: Some(None),
+                    ..Default::default()
+                }],
+            },
+        );
+        let node = eng
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == "gemini_env:g_sse")
+            .unwrap();
+        assert!(!node.schedulable);
+        assert_eq!(
+            node.unschedulable_reason.as_deref(),
+            Some("verification_required")
+        );
     }
 }

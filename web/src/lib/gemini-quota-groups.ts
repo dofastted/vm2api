@@ -101,7 +101,7 @@ export function shortGeminiModelName(modelId: string): string {
     .trim()
     .replace(/^models\//i, '')
     .replace(/^publishers\/google\//i, '')
-    .replace(/^ag-/i, '')
+    .replace(/^(?:anti-(?=claude-)|ag-)/i, '')
 }
 
 /**

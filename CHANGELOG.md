@@ -1,5 +1,61 @@
 # Changelog
 
+## 2.0.169 — 2026-12-11 · Rust 网关 `vms/` 目录监听改为非递归、notify 注册移出请求路径（#3925），并钉选 CRAG `6.0.20` 修复压缩请求保留 `tool_reference` 的上游 400（#3930，修 #3880）
+
+- **`gateway-store` 运行时视图：`vms/` 只做非递归监听，watch 注册不再卡请求线程**（#3925）：
+  - 改前：`RuntimeViewStore::start_watcher` 对 `vms/` 用 `RecursiveMode::Recursive`，生产 `/opt/vm2api/vms` 有约 13 万个子目录，inotify 为每个目录建一个 watch，`notify-rs` 线程 CPU 打满；`read_file_cached` 在请求热路径同步调用 `watch_parent_dir`，持 `watched_dirs` 锁等 notify 线程回执，Tokio worker 被堵在 `futex_do_wait`；`handle_fs_event` 对 `vms/` 下任意嵌套事件（日志、`.tmp`、子目录）都置 `vms_touched`，在 notify 线程上把最多 1024 个缓存文件整批 `stat` 一遍。三者叠加就是 12-09 试切 Rust 网关时 `:8787` 与 `scheduler.sock` 假死的原因（作者的定位）。
+  - 改后：`vms/` 只监听顶层（`NonRecursive`）；凭据目录仍按“被缓存文件的父目录”逐个 `NonRecursive` 注册，数量只与缓存文件数相关。`watch_parent_dir` 只把父目录放进待注册队列就返回，真正的 `watch()` 由 `spawn_blocking`（没有 runtime 时同步）里的 `register_pending_watches` 完成，调用 `watch()` 时不持有 `watched_dirs` 锁；注册完成前由既有的 mtime 轮询兜底（默认 2 秒）。`handle_fs_event` 只处理三类事件：routing 文件、`vms/` 顶层的 VM 记录文件、已缓存文件本身，其余路径一律忽略，`vms_touched` 全量重扫整段删除。
+  - 影响提示：`vms/` 下整个目录被删除或整体替换时，对应缓存条目改由 2 秒 mtime 轮询回收（此前由事件立即触发）；被缓存文件自身的原地写入与 `tmp + rename` 覆盖仍由事件即时刷新。
+- **钉选 CRAG `6.0.20` 延续发布载荷**（#3930，修 #3880）：
+  - 把 `deploy/payload.json` 的 CRAG 条目、`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES`（`6.0.20（推荐）`，`6.0.18` 降为候选）、协议黄金基线 `scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json` 与 `gateway-proto/src/tests.rs` 的锁定断言从 `6.0.18` 更新为 `payload-2026.12.11-crag-6.0.20`（内置官方 Claude Code `2.1.337`，签发公钥与 payload 密钥不变，零轮换）。作者在 PR 里列的内核侧改动：`6.0.19` 透传 `diagnostics.previous_message_id`（`dofastted/crag#93`），`6.0.20` 修复压缩 / sideQuery 请求省略工具声明却保留 `tool_reference` 导致上游 `400`（`dofastted/crag#94`，对应 #3880）。
+  - 影响提示：`install.sh` 的 `SYNC_WRAP` 默认开启，默认升级会把活跃的 CRAG 槽同步到钉选版本，也就是 `6.0.20`；要回退，把钉选改回 `payload-2026.12.11-crag-6.0.18`。
+- **验证 #3925**（合并提交 `3b2425b78`，只改 `scheduler/crates/gateway-store/src/runtime_view.rs`）：
+  - GitHub Actions 在 PR 头上：`ci`、`rust` 通过（`cargo fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`）；作者在合并树上跑 `cargo test -p gateway-store`：lib 44/44、`store_integration` 24/24，并对 3 项核心行为手破（改回递归监听、改回全量重扫、改回请求路径同步注册）全部被新增用例拦下。
+  - 我在 `origin/dev` 上读了完整 diff（没发现缺陷），并另做 4 项手破：2 项被拦下（`vms/` 改回递归监听、待注册队列从不排空）；2 项存活——去掉“目录不存在则跳过”的判断（等价变异：对不存在的目录 `watch()` 本来就返回错误）、注册成功后不记入 `watched_dirs`（真缺口：功能不变，但同一目录每次读取都会重新排队并重复注册，没有用例断言“只注册一次”）。
+  - 未验证：没有部署到 `ph24`，没有用 13 万目录的真实 `vms/` 复现 CPU 与 `scheduler.sock` 超时；没有在 `ph24` 开启 `KIN_GATEWAY_ENABLED=1` 复测；冷未命中时的同步 `fs::read_to_string` 未改；依赖方 `gateway-bin` / `gateway-upstream` 的测试都是 `enable_watcher: false`，不经过本次改动；本地没有重跑 Rust workspace 全量（以 GitHub Actions 为准）；Node 22 容器复跑。
+- **验证 #3930**（合并提交 `c3cb9d20b`）：
+  - 我用 GitHub 对 `payload-2026.12.11-crag-6.0.20` 各资产给出的大小与 SHA-256，核对 `deploy/payload.json` 里绑定该发布的 11 个条目，11/11 逐项一致；在最新 `origin/dev` 上 `install-payload.test.mjs` 5/5、`kernel-catalog.test.mjs` 50/50、`outbound-parity.test.mjs` 15/15。
+  - 未验证：6.0.20 内核本身没有在任何一种运行环境（Docker 槽、KVM 客机、custom-os 客机）里实跑；摘要与单测只证明“发出去的就是编出来的”，证明不了“编出来的是对的”。#3880 的修复没有用真实压缩请求复现验证。这是作者（维护者）的钉选决定，这里只记事实。
+
+## 2.0.168 — 2026-12-11 · 校准无效 thinking 签名（预发剥离 + `400 Invalid signature in thinking` 同槽重试一次）并在 `--resume` 会话间串联 `diagnostics.previous_message_id`（#3918）
+
+- **校准无效 thinking 签名，并在上游报错时同槽重试一次**（#3918）：
+  - 改前：`gateway-sanitize`（`anthropic.rs`）只在会话换槽或被净化（`slot_switched` / `session_purified` / `needs_signature_strip`）时才剥离“没有来源记录”的 `thinking.signature`；主槽上没换槽时，伪造或格式不对的签名（例如 `forged_foreign_sig_xyz`）原样发给上游，上游回 `400 Invalid signature in thinking block`，直接透给调用方。
+  - 改后：对“没有来源记录”的 `thinking.signature` 与 `redacted_thinking.data`，只有形如标准 base64（去空白后长度 ≥ 24、是 4 的倍数、末尾 `=` 不超过 2 个、其余只含字母数字与 `+` `/`）才保留，否则在发出前剥离；有来源记录且与目标账号一致的签名照旧保留，记录属于别的账号的照旧剥离。`gateway-upstream`（`unified.rs`）在 `CcNativeCrag` / `CcNativeShm` / `ApiDirect(Anthropic)` 上遇到 `400` 且正文含 `invalid signature in thinking` 时，把本次尝试的 `needs_signature_strip` 置真，在同一个槽位重试一次（`thinking_sig_retried`），不换槽、不往外抛 400。
+  - 影响提示：升级后，请求里带“格式不像 base64 的、且没有记录来源”的 thinking 块会被预先剥离（此前原样发出）；上游若把某个合法签名判无效，会在同槽多一次往返。
+- **`--resume` 会话串联 `diagnostics.previous_message_id`**（#3918）：
+  - `SlotContext` 新增 `previous_message_id`；`gateway-platform`（`cc_native.rs`）在入站没有非空 `diagnostics.previous_message_id`、且本次没换槽时，把它写进上游 `diagnostics`；换槽时写 `null`。
+  - 上游 `message.id` 由 `StreamOutcome.message_id`（`sse.rs`）、`NativeAnthropicMessageResult.message_id`（`wire/anthropic.rs`）与 `ClaudeUpstreamEventDecoder::last_message_id`（`cc_native.rs`）带出；`unified.rs` 新增进程内缓存 `SESSION_LAST_MESSAGE_IDS`（键为 `(session_key, account_id, slot_id)`，上限 8192 条，满了淘汰一半），在 4 条 Anthropic 成功路径记录，只记以 `msg_` 开头的 ID，官方辅助请求与 `count_tokens` 不记也不读。
+  - 影响提示：缓存只在进程内，重启或蓝绿切换后的第一轮不带 `previous_message_id`；只有同一 `(会话, 账号, 槽位)` 才会串联。
+- **验证**（合并提交 `fd6a7dd1d`，v2.0.167 之上仅此一个未发布合并）：
+  - GitHub Actions 在该提交上：`ci`、`rust` 通过（`rust` 即 `cargo fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`）。
+  - 本地在 `origin/dev` 上对 `gateway-sanitize` 手破 5 项：2 项被新增用例拦下（去掉“无来源签名的合理性检查”、让已知来源的签名也被剥离），3 项存活——`redacted_thinking` 的放行条件、“长度是 4 的倍数”、“字符集”这三条规则没有各自的反例（用例里的伪造签名长 22 个字符、含 `_`，被“长度 ≥ 24”先拦下了）。
+  - 已知缺口：`unified.rs` 里的接线——400 同槽重试的 `continue`、`previous_message_id` 的读取与 4 条成功路径的记录——没有用例，只有 `record` / `lookup` 两个函数、400 检测函数与 `cc_native.rs` 构造器（含换槽写 `null`）的单测。
+  - 未验证：真实上游对非标准 base64 签名与 `previous_message_id` 的行为；`ph24` 线上观察；Node 22 容器复跑；本地没有重跑 Rust 全量（以 GitHub Actions 为准）；本版不涉及 Node、`web/`、Go `worker/` 与 `deploy/payload.json`。
+
+## 2.0.167 — 2026-12-11 · 补齐 Anthropic `web_search` 流式/非流式 1:1 保真、钉选 CRAG `6.0.18` 与调度器/蓝绿/租约稳定性修复（#3913、#3911、#3910、#3909、#3908）
+
+- **补齐 Anthropic `web_search` 流式与非流式 1:1 保真**（#3913）：
+  - `gateway-platform` (`cc_native.rs`)、`gateway-ir` (`stream.rs`) 与 `gateway-proto` (`wire/anthropic.rs`) 完整保留 `web_search_tool_result`（含 `tool_use_id` 与 `encrypted_content`）、`citations_delta` / `text.citations[]` 以及 `usage.server_tool_use.web_search_requests`，对齐官方流式与非流式结构。
+- **钉选 CRAG `6.0.18` 延续发布载荷**（#3911）：
+  - 将 `deploy/payload.json`、`src/lib/admin/kernel-catalog.mjs` 与协议黄金基线更新为 `payload-2026.12.11-crag-6.0.18`（Claude Code `2.1.337`，密钥零轮换）。
+- **调度器、Gateway 租约与蓝绿切换稳定性修复**（#3910、#3909、#3908）：
+  - 在长 pre-TTFB 等待期间保持调度租约与 inflight TTL 心跳存活（#3910）。
+  - 修复 5h/7d 阻断关闭时仍遵守 `exhaustion_guard`、同步实时 7d 自动权重并读取 `session_affinity_first`（#3909）。
+  - 修复蓝绿切换时 Node 内部端口 `u16` 溢出并等待内嵌 Node 就绪（#3908）。
+
+## 2.0.166 — 2026-12-11 · 默认开启 Rust 三平台凭据健康管理（`enforce`）、补齐面板热切换与 CC 2.1.337 / PG18 单测基线（#3904、#3903、#3901）
+
+- **默认开启 Rust 三平台凭据健康管理（`enforce`）并打通面板配置热更新与回滚**（#3904）：
+  - `scheduler/crates/scheduler-proto/src/config.rs` / `scheduler/crates/gateway-store/src/scheduler_persistence.rs`：将 `CredentialHealthMode` 默认变体从 `Off` 切换为 `Enforce`（`ApiEndpoint` 保持 `Off`），并在 `load_config_snapshot` 中通过 `resolve_credential_health_policy_from_routing` 规整 `routing.json` 的 `credential_health`（显式 `off` / `shadow` 优先，缺省与未知值回落 `Enforce`）。
+  - `src/lib/scheduler/scheduler-runtime.mjs` / `src/lib/admin/routing-runtime.mjs` / `src/lib/admin/panel-routes.mjs` / `src/lib/admin/panel-api.mjs` / `src/config/routing.json`：将 `normalizeCredentialHealthPolicy` 缺省调整为 `'enforce'`，新增 `validateCredentialHealthRoutingPatch`（非法平台/模式返回 `400 invalid_credential_health`），并在 `loadRoutingConfig`、`persistRoutingPatch`、`applyValidatedRoutingPatch`、`buildRouting` 与默认 `src/config/routing.json` 全链路对齐三平台 `enforce` 缺省及 `notifySchedulerConfigChanged('credential_health_changed')` 热同步（支持 `PUT /api/panel/routing` / `PUT /admin/routing` 热切回 `shadow` / `off`）。
+  - **行为变化**：未显式声明 `credential_health` 的存量实例升级后即默认以 `enforce` 运行；`ControlPlane` 上报的恢复信号受 Rust `health_tracker.can_accept_control_plane_enable` 守卫约束。
+- **测试基线恢复与协议奇偶校准**（#3903、#3901）：
+  - #3903：将离线停摆的 `panel-vm-create.test.mjs`（25/25）与 `proxy-pool-bind.test.mjs`（31/31）迁移至 `openTestDatabase({ global: true, prefix })`（PG18），补齐 `await pool.flush()` 与 SOCKS5 版本/方法字节手破反例。
+  - #3901：锁定 Claude Code `2.1.337` + CRAG `6.0.17` + KVM SSOT 黄金基线及 `gateway-proto` / `outbound-parity.test.mjs` 协议奇偶断言。
+- **验证**（#3904 合入基线 `af15c108b`）：
+  - Rust：`cargo +1.86.0 fmt --check`、`clippy --workspace --all-targets -- -D warnings` 与 `cargo +1.86.0 test --workspace --locked`（PG18 + Redis 8）全部通过；Node：`node --check`、`biome`、`npm run test:ci`（13/13）及 `scheduler-m3-runtime`（27/27）、`routing-runtime-load`（38/38）等 6 项关联单测全部通过；Rust `CredentialHealthMode` 与 Node `normalizeCredentialHealthPolicy` 双端手破验证均真实失败后恢复通过。
+
 ## 2.0.165 — 2026-12-11 · 蓝绿切换时调度引擎角色跟随 handover、被提升的网关从 PG 重新载入调度状态，嵌入模式下 Node 不再直写 PG（#3898，接管 #3897）
 
 - **蓝绿切换时调度引擎角色与网关 handover 角色同步**（#3898，接管 #3897；作者提交保留为祖先，我只多一个只加测试的提交；**调度 / 蓝绿切换的行为变化，所以单独发版**）：

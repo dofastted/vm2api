@@ -302,6 +302,11 @@ pub(crate) fn is_credit_balance_error(text_lower: &str) -> bool {
 
 pub(crate) fn is_identity_verification_required(text_lower: &str) -> bool {
     text_lower.contains("identity verification is required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("validation_required")
 }
 
 pub(crate) fn is_openai_unauthorized_detail(raw: &str) -> bool {
@@ -492,7 +497,12 @@ pub(crate) fn is_wording_only_ban_text(text_lower: &str) -> bool {
 }
 
 pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<CompactString> {
-    if text_lower.contains("validation_required") {
+    if text_lower.contains("validation_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+    {
         Some(CompactString::const_new("VALIDATION_REQUIRED"))
     } else if text_lower.contains("tos_violation")
         || text_lower.contains("account_tos_disabled")
@@ -504,7 +514,10 @@ pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<Com
         || text_lower.contains("account_suspended")
     {
         Some(CompactString::const_new("ACCOUNT_SUSPENDED"))
-    } else if text_lower.contains("unsupported_region") {
+    } else if text_lower.contains("unsupported_region")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("unsupported location")
+    {
         Some(CompactString::const_new("UNSUPPORTED_REGION"))
     } else if text_lower.contains("unsupported_client") {
         Some(CompactString::const_new("UNSUPPORTED_CLIENT"))
@@ -524,6 +537,10 @@ fn is_google_auth_dead_403(text_lower: &str) -> bool {
         || text_lower.contains("validation_required")
         || text_lower.contains("gemini_account_verification_required")
         || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("unsupported location")
         || text_lower.contains("reauth_required")
         || text_lower.contains("permission_denied")
 }
@@ -635,7 +652,17 @@ pub fn parse_passive_upstream_signals(
                 || text_lower.contains("invalid x-api-key")
                 || text_lower.contains("invalid api key")));
     let (auth_dead, auth_dead_reason) = if auth_dead_hit {
-        (true, Some(CompactString::const_new("auth_dead")))
+        let reason = if is_identity_verification_required(&text_lower) {
+            CompactString::const_new("verification_required")
+        } else if text_lower.contains("location_unsupported")
+            || text_lower.contains("unsupported location")
+            || text_lower.contains("unsupported_region")
+        {
+            CompactString::const_new("location_unsupported")
+        } else {
+            CompactString::const_new("auth_dead")
+        };
+        (true, Some(reason))
     } else {
         (false, None)
     };
@@ -1042,6 +1069,8 @@ fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_account_verification_required")
         || text_lower.contains("validation_required")
         || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
         || text_lower.contains("reauth_required")
         || text_lower.contains("gemini_location_unsupported")
         || text_lower.contains("user location is not supported")
@@ -1157,13 +1186,23 @@ pub fn classify_gemini_upstream_response(
     }
 
     if is_gemini_auth_switch_text(&text_lower) {
+        let reason = if is_identity_verification_required(&text_lower) {
+            CompactString::const_new("gemini_account_verification_required")
+        } else if text_lower.contains("location_unsupported")
+            || text_lower.contains("unsupported location")
+            || text_lower.contains("unsupported_region")
+        {
+            CompactString::const_new("gemini_location_unsupported")
+        } else {
+            CompactString::const_new("gemini_auth_failed")
+        };
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason: CompactString::const_new("gemini_auth_failed"),
+            reason,
             retry_after_sec,
             wording_only_ban: false,
             upstream_reason: extract_structured_upstream_reason(&text_lower),
@@ -1952,6 +1991,36 @@ mod tests {
         assert_eq!(
             g403.action_url.as_deref(),
             Some("https://accounts.google.com/signin/continue?sarp=1")
+        );
+
+        // Selected upstream account requires verification -> verification_required + VALIDATION_REQUIRED
+        let req_verify_body = r#"{"error":{"code":"gemini_account_verification_required","message":"The selected upstream account requires verification."}}"#;
+        let gverify = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(req_verify_body),
+            0,
+        );
+        assert_eq!(gverify.error_class, ErrorClass::AuthError);
+        assert!(gverify.auth_dead);
+        assert_eq!(
+            gverify.reason.as_str(),
+            "gemini_account_verification_required"
+        );
+        assert_eq!(
+            gverify.upstream_reason.as_deref(),
+            Some("VALIDATION_REQUIRED")
+        );
+        let passive_verify = parse_passive_upstream_signals(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(req_verify_body),
+            0,
+        );
+        assert!(passive_verify.auth_dead);
+        assert_eq!(
+            passive_verify.auth_dead_reason.as_deref(),
+            Some("verification_required")
         );
     }
 }

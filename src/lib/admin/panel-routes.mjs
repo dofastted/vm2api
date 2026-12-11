@@ -3,7 +3,7 @@
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
-import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
+import { formatNodeKey, validateCredentialHealthRoutingPatch } from '../scheduler/scheduler-runtime.mjs'
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
   previewAnthropicBrandSanitizer,
@@ -2611,6 +2611,7 @@ export function createPanelHandler(ctx) {
       validateAnthropicRoutingPatch(body)
       validateQuotaRoutingPatch(body, ctx.routingConfig?.quota)
       validateLoggingRoutingPatch(body, ctx.routingConfig?.logging)
+      validateCredentialHealthRoutingPatch(body)
       validateRedactionPatch(body)
     } catch (error) {
       if (error instanceof TypeError || error instanceof RangeError || error?.status === 400) {
@@ -2707,6 +2708,9 @@ export function createPanelHandler(ctx) {
           },
         },
       }
+    }
+    if (body?.credential_health !== undefined) {
+      notifySchedulerConfigChanged('credential_health_changed')
     }
     notifySchedulerTelemetry()
     return { ok: true, applied, publicEngineRuntime }

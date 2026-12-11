@@ -237,6 +237,9 @@ pub struct SlotContext {
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
     pub model_override: Option<String>,
+    /// Optional previous Anthropic `message.id` (`msg_...`) for `--resume` / multi-turn `diagnostics.previous_message_id`.
+    #[serde(default)]
+    pub previous_message_id: Option<String>,
 }
 
 impl Default for SlotContext {
@@ -259,6 +262,7 @@ impl Default for SlotContext {
             virtual_cwd: None,
             persona_preset: None,
             model_override: None,
+            previous_message_id: None,
         }
     }
 }

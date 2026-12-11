@@ -1886,7 +1886,7 @@ mod tests {
             (
                 "/v1/messages",
                 "sk-reqid-gem",
-                r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"anti-claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
             ),
         ] {
             let resp = app_fallback

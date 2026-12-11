@@ -97,6 +97,7 @@ pub struct AtomicNodeFast {
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
+    pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
 }
@@ -119,6 +120,7 @@ impl Default for AtomicNodeFast {
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
+            quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
         }
@@ -196,6 +198,12 @@ impl AtomicNodeFast {
         (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
             && eff_max > 0
             && in_f.saturating_add(ext) < eff_max
+    }
+
+    #[inline]
+    pub fn live_quota_reset_7d_at_ms(&self) -> Option<u64> {
+        let ms = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+        (ms > 0).then_some(ms)
     }
 
     #[inline]
@@ -482,6 +490,8 @@ impl NodeMutable {
             (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
         );
+        fast.quota_reset_7d_at_ms
+            .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         let max_recent = self
@@ -1067,6 +1077,16 @@ impl NodeRuntimeState {
         Self::default()
     }
 
+    #[inline]
+    pub fn live_quota_reset_7d_at_ms(&self) -> Option<u64> {
+        let (_, _, _, flags) = self.fast.load_packed();
+        if (flags & FLAG_COLD_INSPECT) != 0 {
+            self.inner.lock().quota_reset_7d_at_ms
+        } else {
+            self.fast.live_quota_reset_7d_at_ms()
+        }
+    }
+
     pub fn apply_telemetry_synced(&self, upd: &NodeTelemetryUpdate) -> bool {
         self.apply_telemetry_scoped_synced(upd, false, TelemetrySource::Full)
     }
@@ -1254,6 +1274,12 @@ pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
         || lower.contains("hard_fault")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
 }
 
 fn is_quota_park_reason(reason: Option<&str>) -> bool {

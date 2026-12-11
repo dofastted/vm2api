@@ -7705,6 +7705,9 @@ function findCatalogModel(models, requestedId, { allowUnprefixedNonGemini = fals
   if (exact) return exact
   const activePolicy = getGeminiModelPolicy()
   const aliasMap = getGeminiPolicyAliasMap(activePolicy)
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-') || /^claude-/i.test(raw)) {
+    return null
+  }
   if (!allowUnprefixedNonGemini && !isAntigravityRoutedModel(raw) && !Object.hasOwn(aliasMap, wantLower)) {
     return null
   }

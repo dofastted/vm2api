@@ -266,6 +266,17 @@ impl TopologyOverlayState {
 
 type SnapshotEvictions = (SmallVec<[NodeKey; 8]>, SmallVec<[(PoolId, NodeKey); 8]>);
 
+fn user_action_unschedulable_reason(action: credential_health::UserAction) -> &'static str {
+    match action {
+        credential_health::UserAction::Reauth => "reauth_required",
+        credential_health::UserAction::VerifyAccount => "verification_required",
+        credential_health::UserAction::ChangeLocation => "location_unsupported",
+        credential_health::UserAction::ChangeClient => "client_unsupported",
+        credential_health::UserAction::CheckEligibility => "account_ineligible",
+        credential_health::UserAction::NewCredential => "auth_dead",
+    }
+}
+
 fn compute_snapshot_evictions(
     cur: &IndexedSnapshot,
     indexed: &IndexedSnapshot,
@@ -441,18 +452,72 @@ impl SchedulerEngine {
             .unwrap_or(CredentialHealthMode::Off)
     }
 
+    fn apply_credential_lock(&self, node_key: &str, reason: &'static str) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            st.schedulable = false;
+            st.dataplane_locked_unschedulable = true;
+            st.unschedulable_reason = Some(CompactString::const_new(reason));
+            st.sync_fast(&rt.fast);
+        }
+    }
+
+    fn apply_health_verdict_to_node(
+        &self,
+        node_key: &str,
+        verdict: &credential_health::Verdict,
+    ) -> Option<&'static str> {
+        let reason = match verdict.credential {
+            credential_health::CredentialState::NeedsUserAction { action } => {
+                user_action_unschedulable_reason(action)
+            }
+            credential_health::CredentialState::Revoked => "oauth_revoked",
+            credential_health::CredentialState::Banned => "permanent_ban",
+            _ => return None,
+        };
+        self.apply_credential_lock(node_key, reason);
+        Some(reason)
+    }
+
     pub fn hydrate_credential_health_states(
         &self,
         states: &[PersistedCredentialHealthDto],
     ) -> usize {
-        self.health_tracker.hydrate(states, self.now_ms())
+        let now = self.now_ms();
+        let hydrated = self.health_tracker.hydrate(states, now);
+        if hydrated > 0 {
+            let snap = self.config.load();
+            let mut seen = HashSet::new();
+            for dto in states {
+                if !seen.insert(dto.node_key.as_str()) {
+                    continue;
+                }
+                if snap.raw.credential_health.mode_for_node_type(dto.node_type)
+                    != CredentialHealthMode::Enforce
+                {
+                    continue;
+                }
+                if let Some(v) = self.health_tracker.verdict_for(dto.node_key.as_str(), now) {
+                    self.apply_health_verdict_to_node(dto.node_key.as_str(), &v);
+                }
+            }
+        }
+        hydrated
     }
 
     pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
         let now = self.now_ms();
         let snap = self.config.load();
-        self.health_tracker
-            .observe_request(&req, &snap.raw, &self.delta_ring, now)
+        let resp = self
+            .health_tracker
+            .observe_request(&req, &snap.raw, &self.delta_ring, now);
+        if resp.mode == CredentialHealthMode::Enforce && resp.accepted > 0 && !resp.breaker_tripped
+        {
+            if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
+                self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
+            }
+        }
+        resp
     }
 
     pub fn credential_replaced(
@@ -683,19 +748,16 @@ impl SchedulerEngine {
                         );
                         return FailureVerdict::Recorded;
                     }
-                    credential_health::CredentialState::NeedsUserAction { .. }
+                    credential_health::CredentialState::NeedsUserAction { action }
                         if matches!(
                             eff_class,
                             ErrorClass::PermanentBan | ErrorClass::AuthError
                         ) =>
                     {
-                        if let Some(rt) = self.nodes.get(&lease.node_key) {
-                            let mut st = rt.inner.lock();
-                            st.schedulable = false;
-                            st.dataplane_locked_unschedulable = true;
-                            st.unschedulable_reason = Some(CompactString::const_new("auth_dead"));
-                            st.sync_fast(&rt.fast);
-                        }
+                        self.apply_credential_lock(
+                            &lease.node_key,
+                            user_action_unschedulable_reason(action),
+                        );
                         self.events.emit(
                             SchedulerEventKind::NodeCooldown,
                             Some(lease.resolved_pool_id.clone()),
@@ -3385,9 +3447,10 @@ impl SchedulerEngine {
             None
         };
 
+        let live_reset_7d_at_ms = rt.live_quota_reset_7d_at_ms();
         let effective_weight_tier = member
             .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier())
+            .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now))
             .clamp(1, 10);
         let sub_weight = member
             .sub_weight_override
@@ -5249,7 +5312,6 @@ impl SchedulerEngine {
             .map(|cfg| {
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
-                let weight_tier = cfg.effective_base_weight_tier().clamp(1, 10);
                 let effective_sub_weight = cfg.sub_weight.clamp(1, 1000);
                 let sub_weight = effective_sub_weight.min(u16::MAX as u32) as u16;
                 let main_pool = cfg.resolved_main_pool();
@@ -5270,6 +5332,9 @@ impl SchedulerEngine {
                     .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
+                    let weight_tier = cfg
+                        .effective_base_weight_tier_at(st.quota_reset_7d_at_ms, now)
+                        .clamp(1, 10);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -5365,6 +5430,7 @@ impl SchedulerEngine {
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
+                        quota_reset_7d_at_ms: st.quota_reset_7d_at_ms,
                         sink_seq: st.sink_seq,
                         consecutive_failures: st.consecutive_failures,
                         probe_in_flight: st.probe_in_flight,
@@ -5386,6 +5452,7 @@ impl SchedulerEngine {
                         health_mode: Some(health_mode),
                     }
                 } else {
+                    let weight_tier = cfg.effective_base_weight_tier_at(None, now).clamp(1, 10);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -5421,6 +5488,7 @@ impl SchedulerEngine {
                         sub_weight,
                         quota_util_5h_pct: 0.0,
                         quota_util_7d_pct: 0.0,
+                        quota_reset_7d_at_ms: None,
                         sink_seq: 0,
                         consecutive_failures: 0,
                         probe_in_flight: false,

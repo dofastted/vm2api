@@ -350,6 +350,29 @@ fn normalize_fraction(v: f64) -> f64 {
     f.clamp(0.0, 1.0)
 }
 
+fn native_node_matches_request(
+    node: &BackendNodeConfig,
+    req: &AcquireRequest,
+) -> Result<(), String> {
+    let model = req.model.trim();
+    if model.is_empty() || model == "*" || req.model_family == ModelFamily::Other {
+        return Ok(());
+    }
+    let expected = match node.node_type {
+        NodeType::ClaudeVm => ModelFamily::Claude,
+        NodeType::CodexVm => ModelFamily::Openai,
+        NodeType::GeminiEnv => ModelFamily::Gemini,
+        NodeType::ApiEndpoint => return Ok(()),
+    };
+    if req.model_family != expected {
+        return Err(format!(
+            "native_node_family_mismatch:{:?}!={:?}",
+            node.node_type, req.model_family
+        ));
+    }
+    Ok(())
+}
+
 fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
     if lower.contains("ban_suspected") {
@@ -361,10 +384,15 @@ fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
         || lower.contains("401")
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
     {
         UnavailableReason::AuthDead
     } else if lower.contains("ban")
         || lower.contains("ineligible")
+        || lower.contains("location_unsupported")
+        || lower.contains("client_unsupported")
         || lower.contains("organization_disabled")
         || lower.contains("account_disabled")
     {
@@ -383,6 +411,12 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
     lower.contains("ban")
         || lower.contains("auth")
         || lower.contains("oauth_revoked")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
         || lower.contains("offline")
 }
 
@@ -508,10 +542,7 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
                     (eff.block_5h, u5, eff.lim_5h),
                     (eff.block_7d, u7, eff.lim_7d),
                 ] {
-                    if !enabled {
-                        continue;
-                    }
-                    if lim > 0.0 && u > 0.0 {
+                    if enabled && lim > 0.0 && u > 0.0 {
                         let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
                         if u + eps >= drain_line {
                             return true;
@@ -595,24 +626,23 @@ fn evaluate_anthropic_gates(
             st.and_then(|s| s.quota_reset_7d_at_ms),
         ),
     ] {
-        if !enabled {
-            continue;
-        }
-        if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
-            hard_quota_gated = true;
-            if let Some(r) = reset_at {
-                out.note_until(r, now_ms);
-            }
-        } else if lim > 0.0 {
-            if u + eps >= lim {
-                past_limit_new_sess_blocked = true;
+        if enabled {
+            if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
+                hard_quota_gated = true;
                 if let Some(r) = reset_at {
                     out.note_until(r, now_ms);
                 }
-            }
-            let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
-            if u > 0.0 && u + eps >= drain_line {
-                in_draining_band = true;
+            } else if lim > 0.0 {
+                if u + eps >= lim {
+                    past_limit_new_sess_blocked = true;
+                    if let Some(r) = reset_at {
+                        out.note_until(r, now_ms);
+                    }
+                }
+                let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
+                if u > 0.0 && u + eps >= drain_line {
+                    in_draining_band = true;
+                }
             }
         }
         if policy.quota.exhaustion_guard {
@@ -1651,6 +1681,18 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
+        if let Err(detail) = native_node_matches_request(node, req) {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::CapabilityMismatch,
+                    detail,
+                });
+            }
+            continue;
+        }
+
         // Protocol compatibility on ApiEndpoint nodes (fail-closed on mismatch)
         if let Err(detail) = api_endpoint_matches_request(node, req) {
             if collect_explain {
@@ -1680,9 +1722,22 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
+        let node_rt = compiled_opt
+            .and_then(|ci| {
+                ci.members
+                    .iter()
+                    .find(|cm| cm.member_idx == member_idx)
+                    .and_then(|cm| cm.node_rt.clone())
+            })
+            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        let live_reset_7d_at_ms = node_rt
+            .as_deref()
+            .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
         let effective_weight_tier = member
             .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier())
+            .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
             .clamp(1, 10);
         let sub_weight = member
             .sub_weight_override
@@ -1703,16 +1758,6 @@ pub fn filter_members_detailed<'a>(
         let continuing_own_session = own_continuing_node == Some(&node.node_key)
             || ledger_continuing
             || req.continuing_node_keys.contains(&node.node_key);
-
-        let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
-            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
-            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
         let (cls, metrics) = classify_node(
             snap,
@@ -2289,18 +2334,21 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         };
     };
 
+    let rt = snap
+        .get_node_rt(&node.node_key)
+        .cloned()
+        .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+    let live_reset_7d_at_ms = rt
+        .as_deref()
+        .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
     let effective_weight_tier = member
         .weight_tier_override
-        .unwrap_or_else(|| node.effective_base_weight_tier())
+        .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
         .clamp(1, 10);
     let sub_weight = member
         .sub_weight_override
         .unwrap_or(node.sub_weight)
         .clamp(1, 1000);
-    let rt = snap
-        .get_node_rt(&node.node_key)
-        .cloned()
-        .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
     let (cls, metrics) = classify_node(
         snap,

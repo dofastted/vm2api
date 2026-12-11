@@ -1670,7 +1670,10 @@ mod tests {
             .find(|n| n.node_key == "gemini_env:g1")
             .unwrap();
         assert!(!gnode2.schedulable);
-        assert_eq!(gnode2.unschedulable_reason.as_deref(), Some("auth_dead"));
+        assert_eq!(
+            gnode2.unschedulable_reason.as_deref(),
+            Some("verification_required")
+        );
         assert!(!gnode2.permanent_unschedulable);
         assert_eq!(
             gnode2.health_verdict.as_ref().unwrap()["findings"][0]["action_url"],
@@ -1703,5 +1706,140 @@ mod tests {
             cnode.health_verdict.as_ref().unwrap()["capacity"][0]["scope"]["id"],
             "claude-fable-5"
         );
+    }
+
+    #[tokio::test]
+    async fn observe_health_and_hydration_lock_verification_required_against_control_plane_overwrite()
+     {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let g1 = test_node("g_verify", NodeType::GeminiEnv, Provider::Google);
+        let gpool = PoolConfig {
+            id: PoolId::from("__virtual_gemini__"),
+            slug: CompactString::const_new("virtual-gemini"),
+            name: CompactString::const_new("Google"),
+            main_pool: Some(MainPoolKind::Google),
+            provider_scope: ProviderScope::Google,
+            members: vec![PoolMemberConfig {
+                node_key: g1.node_key.clone(),
+                node_type: NodeType::GeminiEnv,
+                node_id: g1.node_id.clone(),
+                enabled: true,
+                member_role: Default::default(),
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            ..Default::default()
+        };
+        let policy = CredentialHealthPolicy {
+            gemini: CredentialHealthMode::Enforce,
+            ..Default::default()
+        };
+        let init_tel = vec![NodeTelemetryUpdate {
+            node_key: g1.node_key.clone(),
+            schedulable: Some(true),
+            proxy_ready: Some(true),
+            crag_license_ok: Some(true),
+            ..Default::default()
+        }];
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![g1.clone()],
+                pools: vec![gpool.clone()],
+                credential_health: policy,
+                ..Default::default()
+            },
+            initial_telemetry: init_tel.clone(),
+            ..Default::default()
+        });
+        engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+        let resp = engine.observe_health(HealthObserveRequest {
+            node_key: NodeKey::from("gemini_env:g_verify"),
+            source: CompactString::const_new("inference"),
+            http_status: Some(403),
+            error_code: Some(CompactString::const_new(
+                "gemini_account_verification_required",
+            )),
+            eligibility: Some(CompactString::const_new("verification_required")),
+            upstream_reason: Some(CompactString::const_new("VALIDATION_REQUIRED")),
+            ..Default::default()
+        });
+        assert_eq!(resp.accepted, 1);
+
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: NodeKey::from("gemini_env:g_verify"),
+                    schedulable: Some(true),
+                    unschedulable_reason: Some(None),
+                    ..Default::default()
+                }],
+            },
+        );
+
+        let snap = engine.live_snapshot();
+        let node = snap
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:g_verify")
+            .unwrap();
+        assert!(!node.schedulable);
+        assert_eq!(
+            node.unschedulable_reason.as_deref(),
+            Some("verification_required")
+        );
+
+        let mut acq = acq_req("verify-lock");
+        acq.origin_pool_id = PoolId::from("__virtual_gemini__");
+        acq.api_key_scope.allowed_pool_ids = vec![PoolId::from("__virtual_gemini__")];
+        acq.model = CompactString::const_new("gemini-2.5-pro");
+        acq.model_family = scheduler_proto::ModelFamily::Gemini;
+        acq.protocol = CompactString::const_new("gemini");
+        assert!(engine.acquire(acq.clone()).await.is_err());
+
+        // Hydrating a fresh engine with the persisted delta must also lock `g_verify` immediately.
+        let persisted = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_upserts;
+        assert!(!persisted.is_empty());
+        let engine2 = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+        let raw_snap = engine.config_snapshot().raw.clone();
+        engine2.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: raw_snap.nodes.clone(),
+                pools: raw_snap.pools.clone(),
+                credential_health: policy,
+                ..Default::default()
+            },
+            initial_telemetry: init_tel,
+            ..Default::default()
+        });
+        assert!(engine2.hydrate_credential_health_states(&persisted) > 0);
+        let node2 = engine2
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == "gemini_env:g_verify")
+            .unwrap();
+        assert!(!node2.schedulable);
+        assert_eq!(
+            node2.unschedulable_reason.as_deref(),
+            Some("verification_required")
+        );
+        assert!(engine2.acquire(acq).await.is_err());
     }
 }

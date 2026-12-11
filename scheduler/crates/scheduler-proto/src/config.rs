@@ -492,9 +492,9 @@ pub struct ActiveHoursWindow {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialHealthMode {
-    #[default]
     Off,
     Shadow,
+    #[default]
     Enforce,
 }
 
@@ -768,6 +768,8 @@ pub struct BackendNodeConfig {
     pub account_session_key: Option<CompactString>,
 }
 
+pub const AUTO_WEIGHT_TIER_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 impl BackendNodeConfig {
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
@@ -778,6 +780,32 @@ impl BackendNodeConfig {
             WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
         };
         raw.clamp(1, 10)
+    }
+
+    /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
+    /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
+    /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
+    /// Falls back to pre-computed `auto_weight_tier` / `weight_tier` when no live reset is known.
+    pub fn effective_base_weight_tier_at(
+        &self,
+        live_reset_7d_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> u16 {
+        match self.weight_tier_mode {
+            WeightTierMode::Manual => self.weight_tier.clamp(1, 10),
+            WeightTierMode::Auto7dReset => {
+                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&ms| ms > 0) {
+                    if reset_ms > now_ms {
+                        let full_days_remaining = (reset_ms - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
+                        return 7u64.saturating_sub(full_days_remaining).clamp(1, 7) as u16;
+                    }
+                    return 1;
+                }
+                self.auto_weight_tier
+                    .unwrap_or(self.weight_tier)
+                    .clamp(1, 10)
+            }
+        }
     }
 
     pub fn is_anthropic_prompt_eligible(&self) -> bool {

@@ -3828,6 +3828,45 @@ export function createGeminiScheduler({
 
   const GEMINI_HARD_DOWN_STATUSES = new Set(['stopped', 'dead', 'error', 'disabled'])
 
+  const lastPushedSchedulableSig = new Map()
+
+  function pushChangedGeminiSchedulableTelemetry(envs) {
+    const rt = resolveSchedulerRuntime()
+    if (!rt) return
+    const updates = []
+    const seen = new Set()
+    for (const env of envs || []) {
+      const envId = String(env?.id || '').trim()
+      if (!envId) continue
+      seen.add(envId)
+      const blockingReason = geminiAccountBlockingFault(env)
+      const nextSched = blockingReason ? false : env?.schedulable !== false
+      const nextReason = blockingReason || (env?.schedulable === false ? String(env?.unschedulable_reason || '') : '')
+      const sig = `${nextSched ? '1' : '0'}:${nextReason}`
+      const prevSig = lastPushedSchedulableSig.get(envId)
+      if (prevSig === sig) continue
+      lastPushedSchedulableSig.set(envId, sig)
+      if (!prevSig && nextSched) continue
+      updates.push({
+        node_key: formatNodeKey('gemini_env', envId),
+        schedulable: nextSched,
+        unschedulable_reason: nextSched ? null : nextReason || 'unschedulable',
+      })
+    }
+    for (const prevId of [...lastPushedSchedulableSig.keys()]) {
+      if (!seen.has(prevId)) lastPushedSchedulableSig.delete(prevId)
+    }
+    if (!updates.length) return
+    if (rt.enqueueTelemetry) {
+      try {
+        rt.enqueueTelemetry(updates)
+      } catch {}
+    }
+    if (typeof rt.pushTelemetryNow === 'function') {
+      void rt.pushTelemetryNow(updates).catch(() => {})
+    }
+  }
+
   function geminiAccountBlockingFault(environment) {
     const account = environment?.account
     if (!account || typeof account !== 'object') return null
@@ -3835,7 +3874,10 @@ export function createGeminiScheduler({
     const blockingErr = geminiAccountBlockingErrorReason(account)
     const eligibility = typeof account.eligibility === 'string' ? account.eligibility.trim().toLowerCase() : ''
     const isBlockingEligibility =
-      eligibility === 'verification_required' || eligibility === 'ineligible' || account.ineligible === true
+      eligibility === 'verification_required' ||
+      eligibility === 'ineligible' ||
+      eligibility === 'location_unsupported' ||
+      account.ineligible === true
     if (!blockingErr && !isBlockingEligibility) return null
     const lastInf = environment?.last_inference
     if (lastInf?.state === 'completed' && lastInf.finished_at && account.checked_at) {
@@ -3846,7 +3888,9 @@ export function createGeminiScheduler({
       }
     }
     if (blockingErr) return blockingErr
-    return eligibility === 'verification_required' ? 'verification_required' : 'account_ineligible'
+    if (eligibility === 'verification_required') return 'verification_required'
+    if (eligibility === 'location_unsupported') return 'location_unsupported'
+    return 'account_ineligible'
   }
 
   function hasDeterministicUnschedulable(pref) {
@@ -4038,6 +4082,7 @@ export function createGeminiScheduler({
     lastEnvironments = next
     resolveSchedulerRuntime()?.invalidateGeminiEnvsCache?.()
     pushChangedGeminiQuotaTelemetry(next)
+    pushChangedGeminiSchedulableTelemetry(next)
   }
 
   async function fetchHostList({ force = false } = {}) {
@@ -4411,26 +4456,33 @@ export function createGeminiScheduler({
       const poolPolicy = currentPolicy().pool
       const defaultMaxSessions = poolPolicy.max_sessions_per_account ?? poolPolicy.max_concurrency_per_account
       if (lastEnvironments.length === 0) {
-        lastEnvironments = accounts.map(({ account }) => ({
-          id: account.id,
-          name: account.name || null,
-          email: account.email || null,
-          owner_user_id: envOwnerOf(account.id),
-          auth_method: account.auth_method || 'oauth',
-          plan: account.plan || account.account?.plan || null,
-          plan_id: account.plan_id || account.account?.plan_id || null,
-          schedule_level: account.schedule_level ?? 5,
-          weight: account.weight ?? DEFAULT_GEMINI_WEIGHT,
-          max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
-          max_sessions: account.max_sessions ?? defaultMaxSessions ?? DEFAULT_CONCURRENCY,
-          models: account.models || [],
-          account: projectGeminiQuotaAccount(account),
-          enabled: true,
-          healthy: true,
-          schedulable: true,
-          proxy_ready: true,
-          license_ok: true,
-        }))
+        lastEnvironments = accounts.map(({ account }) => {
+          const blockingFault = geminiAccountBlockingFault({
+            account,
+            last_inference: account.last_inference,
+          })
+          return {
+            id: account.id,
+            name: account.name || null,
+            email: account.email || null,
+            owner_user_id: envOwnerOf(account.id),
+            auth_method: account.auth_method || 'oauth',
+            plan: account.plan || account.account?.plan || null,
+            plan_id: account.plan_id || account.account?.plan_id || null,
+            schedule_level: account.schedule_level ?? 5,
+            weight: account.weight ?? DEFAULT_GEMINI_WEIGHT,
+            max_concurrency: account.max_concurrency ?? DEFAULT_CONCURRENCY,
+            max_sessions: account.max_sessions ?? defaultMaxSessions ?? DEFAULT_CONCURRENCY,
+            models: account.models || [],
+            account: projectGeminiQuotaAccount(account),
+            enabled: true,
+            healthy: !blockingFault,
+            schedulable: !blockingFault,
+            ...(blockingFault ? { unschedulable_reason: blockingFault } : {}),
+            proxy_ready: true,
+            license_ok: true,
+          }
+        })
       }
       if (typeof rt.syncConfigNow === 'function') {
         await rt.syncConfigNow('gemini_env_discovery')
@@ -4763,6 +4815,7 @@ export function createGeminiScheduler({
         Boolean(blockingErr) ||
         account.eligibility === 'verification_required' ||
         account.eligibility === 'ineligible' ||
+        account.eligibility === 'location_unsupported' ||
         account.ineligible === true
       const healthy = !blockingAccountFault && (account.state === 'ok' || account.state === 'partial')
       const cachedEnv = idx >= 0 ? lastEnvironments[idx] : null
@@ -4772,9 +4825,11 @@ export function createGeminiScheduler({
         blockingErr ||
         (account.eligibility === 'verification_required'
           ? 'verification_required'
-          : account.eligibility === 'ineligible' || account.ineligible === true
-            ? 'account_ineligible'
-            : String(account.eligibility || account.state || 'reauth_required'))
+          : account.eligibility === 'location_unsupported'
+            ? 'location_unsupported'
+            : account.eligibility === 'ineligible' || account.ineligible === true
+              ? 'account_ineligible'
+              : String(account.eligibility || account.state || 'reauth_required'))
       const effectiveReason = !healthy
         ? blockingReason
         : pref?.unschedulable_reason ||
@@ -4916,6 +4971,7 @@ export function createGeminiScheduler({
         const pref = slotPrefs?.resolved?.(environment.id) ?? null
         if (!includeUnschedulable && pref && (pref.schedulable === false || hasDeterministicUnschedulable(pref)))
           continue
+        if (!includeUnschedulable && geminiAccountBlockingFault(environment)) continue
         if (resolveProxy) {
           try {
             resolveProxy(environment.proxy_id, envOwner)
@@ -5602,7 +5658,7 @@ export function createGeminiScheduler({
         const resolvedRef = dispatchAccounts[0]?.resolved || null
         const resolvedUpstreamKey = String(resolvedRef?.upstreamModel || resolvedRef?.publicId || '')
           .replace(/^models\//i, '')
-          .replace(/^ag-/i, '')
+          .replace(/^(?:anti-(?=claude-)|ag-(?!claude-))/i, '')
           .trim()
           .toLowerCase()
         const anyPerModelQuota = dispatchAccounts.some(
@@ -5611,7 +5667,7 @@ export function createGeminiScheduler({
             account.quotas.some((q) => {
               const qk = String(q?.model || '')
                 .replace(/^models\//i, '')
-                .replace(/^ag-/i, '')
+                .replace(/^(?:anti-(?=claude-)|ag-(?!claude-))/i, '')
                 .trim()
                 .toLowerCase()
               return qk === resolvedUpstreamKey

@@ -18,11 +18,11 @@ use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
     BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
-    DailySessionCreationDto, DrainResponse, GlobalPromptPolicy, IntraTierStrategy, JevProfile,
-    MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodePenaltyDto, NodeType,
-    PersistedCredentialHealthDto, PoolConfig, PoolId, PoolMemberConfig, PoolRole, PromptMaskMode,
-    Provider, ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
-    StickyScopeKind, SystemPromptMode, WeightTierMode,
+    CredentialHealthMode, CredentialHealthPolicy, DailySessionCreationDto, DrainResponse,
+    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
+    NodeCapacityConfig, NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId,
+    PoolMemberConfig, PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy,
+    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1719,6 +1719,7 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let global_prompt_policy = resolve_global_prompt_policy_from_routing(&routing_snap.raw);
+        let credential_health = resolve_credential_health_policy_from_routing(&routing_snap.raw);
 
         Ok(Some(ConfigSnapshot {
             config_version: 0,
@@ -1728,7 +1729,7 @@ impl SchedulerPersistenceStore {
             nodes,
             codex_quota: Default::default(),
             anthropic_quota: None,
-            credential_health: Default::default(),
+            credential_health,
         }))
     }
 }
@@ -1883,6 +1884,31 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
         preset: CompactString::const_new("official_full"),
         text: String::new(),
         client_system_policy: ClientSystemPolicy::PrependPool,
+    }
+}
+
+/// Mirror `normalizeCredentialHealthPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
+/// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
+/// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
+pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
+    let raw = routing.get("credential_health").and_then(Value::as_object);
+    let parse_mode = |key: &str| -> CredentialHealthMode {
+        match raw
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("off") => CredentialHealthMode::Off,
+            Some("shadow") => CredentialHealthMode::Shadow,
+            _ => CredentialHealthMode::Enforce,
+        }
+    };
+    CredentialHealthPolicy {
+        claude: parse_mode("claude"),
+        codex: parse_mode("codex"),
+        gemini: parse_mode("gemini"),
     }
 }
 
