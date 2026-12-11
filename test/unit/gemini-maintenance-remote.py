@@ -1,7 +1,14 @@
 """Unit tests for CRAGGemini remote release resolution and idle pool quiesce."""
 
+from contextlib import nullcontext
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -203,9 +210,97 @@ def test_quiesce_idle_pools_allows_slow_multi_shard_shutdown():
             thread.join(timeout=2)
 
 
+def test_agy_snapshot_checks_and_stat_cache():
+    gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
+    pins = {
+        version: {
+            f"{state}_sha256": hashlib.sha256(f"{version} {state}".encode()).hexdigest()
+            for state in ("unpatched", "patched")
+        }
+        for version in ("1.5.27", "1.5.20")
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        daemon = gm.Maintenance.__new__(gm.Maintenance)
+        daemon.install, daemon.unit, daemon.current = root, root / "unit", root / "current"
+        daemon.pending, daemon.backup = root / "pending", root / "backup"
+        daemon.release, daemon.job, daemon.agy_patch_status = None, None, None
+        daemon.agy_version_cache = None
+        daemon.crag_bundle, daemon.egress_ok = True, True
+        daemon.guard = threading.Lock()
+        daemon.inspect_later = lambda: None
+        daemon.service = SimpleNamespace(info=lambda: {})
+        daemon.bundle_version = daemon.control_plane_version = lambda: None
+        daemon.assess_sandbox = lambda *args, **kwargs: ("pass", None)
+        daemon.payload_status = lambda pending: {
+            "state": "installed" if daemon.current.exists() else "not_configured",
+            "version": "0.6.0", "cli_version": "99.0.0", "issue": None,
+            "activation_required": False,
+        }
+        semantic = gm.classify_agy.__globals__
+        agy = daemon.current / "agy"
+
+        def expect(label, check_state, code):
+            status = daemon.snapshot()
+            check = next(item for item in status["checks"] if item["id"] == "agy_version")
+            assert (check["state"], check["code"]) == (check_state, code), (label, check)
+            assert len(json.dumps(status).encode("ascii")) < gm.SNAPSHOT_LIMIT
+
+        with (
+            patch.object(gm, "require_root", side_effect=lambda path, kind: path.lstat()),
+            patch.dict(semantic, {"AGY_SUPPORTED": pins, "file_sha256": Mock(wraps=gm.file_sha256)}),
+        ):
+            expect("uninstalled", "warning", "gemini_payload_not_installed")
+            daemon.current.mkdir()
+            missing = "gemini_maintenance_agy_missing"
+            expect("missing", "fail", missing)
+            agy.write_bytes(b"unknown executable")
+            agy.chmod(0o755)
+            expect("unsupported", "warning", "gemini_maintenance_agy_unsupported")
+            agy.write_bytes(b"1.5.20 patched")
+            expect("fallback", "pass", None)
+            agy.write_bytes(b"1.5.27 unpatched")
+            expect("unpatched default", "pass", None)
+            agy.write_bytes(b"1.5.27 patched")
+            expect("default", "pass", None)
+            expect("cache hit", "pass", None)
+            assert semantic["file_sha256"].call_count == 4, "cache hit rehashed agy"
+            agy.chmod(0o644)
+            expect("not executable", "fail", missing)
+            assert semantic["file_sha256"].call_count == 5, "mode change did not invalidate cache"
+            agy.unlink()
+            expect("removed", "fail", missing)
+
+
+def test_agy_cache_lifetime():
+    gm = load_module("gemini_maintenance", "scripts/gemini-maintenance.py")
+    daemon = gm.Maintenance.__new__(gm.Maintenance)
+    daemon.guard, daemon.job = threading.Lock(), None
+    daemon.snapshot = lambda: {"job": daemon.job.copy()}
+    daemon.maintenance_lock = lambda **kwargs: nullcontext()
+    daemon.pending = Path(__file__) / "pending"
+    daemon.service = Mock()
+    daemon.operate = Mock()
+    daemon.inspect = Mock()
+    daemon.agy_version_cache = ("stat", "classification")
+    with patch.object(gm.threading, "Thread") as thread:
+        daemon.start_job("update_cli", None)
+        worker = thread.call_args.kwargs
+    worker["target"](*worker["args"])
+    daemon.operate.assert_called_once_with("update_cli", None, daemon.service.info.return_value)
+    assert daemon.job["status"] == "completed"
+    assert daemon.agy_version_cache is None, "update did not clear the classification cache"
+    cached = daemon.agy_version_cache = ("stat", "classification")
+    daemon.run_job("diagnose", None)
+    daemon.inspect.assert_called_once_with(force_sandbox=True)
+    assert daemon.agy_version_cache is cached, "diagnose cleared the classification cache"
+
+
 if __name__ == "__main__":
     test_maintenance_remote_release_resolution_and_version_ordering()
     test_host_maintenance_quiesce_stops_only_idle_resident_pools()
     test_crag_default_public_key_recognition_and_pinned_agy_reuse()
     test_quiesce_idle_pools_allows_slow_multi_shard_shutdown()
-    print("gemini-maintenance remote release and quiesce verified")
+    test_agy_snapshot_checks_and_stat_cache()
+    test_agy_cache_lifetime()
+    print("gemini-maintenance remote release, quiesce and agy maintenance verified")

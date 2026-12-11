@@ -318,6 +318,7 @@ const HOST_INFRASTRUCTURE_CODES = new Set([
 const PAYLOAD_ISSUES = new Set([
   'gemini_public_key_missing',
   'gemini_payload_source_missing',
+  'gemini_agy_missing',
   'gemini_payload_incomplete',
   'gemini_payload_invalid',
   'gemini_payload_not_installed',
@@ -363,6 +364,7 @@ const HOST_ERRORS = {
   gemini_payload_not_configured: [503, '未找到 Gemini 签名载荷或发行公钥，请先配置宿主安装源'],
   gemini_public_key_missing: [503, '缺少 Gemini 发行公钥，请从可信渠道安装'],
   gemini_payload_source_missing: [503, '缺少 Gemini 签名载荷，请配置已解包的安装源'],
+  gemini_agy_missing: [503, '缺少 Antigravity CLI（agy），请在 Gemini 维护中安装受支持版本'],
   gemini_payload_incomplete: [503, 'Gemini 签名载荷不完整，请检查 agy、CRAGGemini 和清单文件'],
   gemini_payload_invalid: [503, 'Gemini 载荷安装或校验失败，请检查宿主服务日志'],
   gemini_payload_not_installed: [503, '请先在宿主机安装 Gemini 签名载荷，再兑换内核'],

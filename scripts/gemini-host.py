@@ -38,9 +38,9 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from gemini_agy_patch import (
-    AGY_ALLOWED_SHA256S,
-    AGY_PATCHED_SHA256,
+    AGY_DEFAULT_VERSION,
     AGY_UNPATCHED_SHA256,
+    classify_agy,
     file_sha256 as agy_file_sha256,
     inspect_agy_patch,
 )
@@ -7466,6 +7466,8 @@ class Host:
         source = self.payload if installed else self.payload_source
         if source is None or not source.is_dir():
             raise Failure(503, "gemini_payload_source_missing")
+        if not (source / "agy").is_file():
+            raise Failure(503, "gemini_agy_missing")
         encrypted = self.is_crag_encrypted_payload(source)
         members = CRAG_PAYLOAD_FILES if encrypted else PAYLOAD_FILES
         if any(not (source / name).is_file() for name in members):
@@ -7642,14 +7644,23 @@ class Host:
         return patch_info
 
     def _log_agy_patch_status(self):
-        _, patch_info = self._inspect_installed_agy()
+        digest, patch_info = self._inspect_installed_agy()
         cache = getattr(self, "_agy_inspect_cache", None)
         log_key = (cache[0] if cache is not None else None, patch_info["state"])
         if getattr(self, "_agy_patch_logged_key", None) == log_key:
             return
         self._agy_patch_logged_key = log_key
         state = patch_info["state"]
-        if state == "patched":
+        if (
+            cache is not None
+            and classify_agy(self.payload / "agy", sha256=digest or "")["issue"] == "unsupported"
+        ):
+            print(
+                "WARNING: Gemini 内核按摘要严格匹配，不受支持的 agy 推理时会被拒绝；"
+                f"请在宿主机运行 prepare-gemini，将自动换为已验证版本（默认 {AGY_DEFAULT_VERSION}）",
+                file=sys.stderr,
+            )
+        elif state == "patched":
             print(
                 f"Gemini agy CLI eligibility patch verified (patched @ 0x{patch_info['offset']:x})",
                 file=sys.stderr,
@@ -7738,6 +7749,7 @@ class Host:
             if code
             in (
                 "gemini_payload_source_missing",
+                "gemini_agy_missing",
                 "gemini_payload_incomplete",
                 "gemini_public_key_missing",
                 "gemini_payload_not_installed",
@@ -11756,7 +11768,7 @@ class Host:
                 self._agy_min_ver_warned_key = warn_key
                 print(
                     f"WARNING: Gemini agy CLI {warn_key[0]} is below minimum supported version {warn_key[1]}; "
-                    "upgrade via fetch-default-gemini.py --agy-only or maintenance update",
+                    f"请在宿主机运行 prepare-gemini，将自动换为已验证版本（默认 {AGY_DEFAULT_VERSION}）",
                     file=sys.stderr,
                 )
         return {
