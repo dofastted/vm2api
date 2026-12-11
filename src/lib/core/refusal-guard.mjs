@@ -27,6 +27,8 @@ export const REFUSAL_SIMILARITY_VALUE_SETTING = 'refusal_similarity'
 export const REFUSAL_DEVICE_BLOCK_SETTING = 'refusal_device_block_enabled'
 export const REFUSAL_SESSION_BLOCK_SETTING = 'refusal_session_block_enabled'
 export const REFUSAL_GEMINI_429_BLOCK_SETTING = 'refusal_gemini_429_block_enabled'
+/** Block the session 10 minutes on non-policy upstream 400s (bad structure, unknown); default on. */
+export const REFUSAL_UPSTREAM_400_BLOCK_SETTING = 'refusal_upstream_400_block_enabled'
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 export const RISK_AUDIT_SETTING = 'risk_audit_policy'
 export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
@@ -1986,6 +1988,7 @@ export function refusalGuardPolicy(readSetting) {
     session_block_enabled: flagOn(read(REFUSAL_SESSION_BLOCK_SETTING, true)),
     // Google/Gemini 429 stop-loss & 10-minute session ban defaults to OFF.
     gemini_429_block_enabled: flagOnDefaultOff(read(REFUSAL_GEMINI_429_BLOCK_SETTING, false)),
+    upstream_400_block_enabled: flagOn(read(REFUSAL_UPSTREAM_400_BLOCK_SETTING, true)),
   }
 }
 
@@ -2082,6 +2085,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (Object.hasOwn(body, 'gemini_429_block_enabled') && typeof body.gemini_429_block_enabled !== 'boolean') {
     problems.push('gemini_429_block_enabled 必须是布尔')
   }
+  if (Object.hasOwn(body, 'upstream_400_block_enabled') && typeof body.upstream_400_block_enabled !== 'boolean') {
+    problems.push('upstream_400_block_enabled 必须是布尔')
+  }
   if (Object.hasOwn(body, 'similarity') && normalizeRefusalSimilarity(body.similarity) == null) {
     problems.push('similarity 只能是 80、85、90、95')
   }
@@ -2098,6 +2104,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   }
   if (typeof body.gemini_429_block_enabled === 'boolean') {
     settings.set(REFUSAL_GEMINI_429_BLOCK_SETTING, body.gemini_429_block_enabled)
+  }
+  if (typeof body.upstream_400_block_enabled === 'boolean') {
+    settings.set(REFUSAL_UPSTREAM_400_BLOCK_SETTING, body.upstream_400_block_enabled)
   }
   if (Object.hasOwn(body, 'similarity')) {
     settings.set(REFUSAL_SIMILARITY_VALUE_SETTING, normalizeRefusalSimilarity(body.similarity))

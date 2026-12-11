@@ -2540,6 +2540,22 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
+/// Same wording as `CLIENT_POOL_*_MESSAGE` in `src/lib/core/errors.mjs`.
+const CLIENT_POOL_UNAVAILABLE_MESSAGE: &str = "号池当前没有可用账号";
+const CLIENT_POOL_RATE_LIMITED_MESSAGE: &str = "号池账号均被上游限流，稍后再试";
+
+/// Failures that describe the selected account rather than the request: switch accounts, and
+/// never show the upstream text to the client.
+fn is_account_side_failure_class(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::PermanentBan
+            | ErrorClass::AuthError
+            | ErrorClass::RateLimit429
+            | ErrorClass::QuotaExhausted
+    )
+}
+
 #[derive(Clone, Debug)]
 struct PendingAttemptFailure {
     canonical: CanonicalStreamError,
@@ -2559,7 +2575,7 @@ struct PendingAttemptFailure {
 
 impl PendingAttemptFailure {
     fn from_canonical(
-        canonical: CanonicalStreamError,
+        mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
         retry_same_account: bool,
     ) -> Self {
@@ -2631,6 +2647,11 @@ impl PendingAttemptFailure {
         } else {
             Some(CompactString::const_new("auth_dead"))
         };
+        // A pre-first-frame SSE `authentication_error`/`permission_error` arrives non-retryable,
+        // but it describes this account, not the request: another account can still serve it.
+        if is_account_side_failure_class(error_class) {
+            canonical.retryable = true;
+        }
         Self {
             canonical,
             error_class,
@@ -2698,6 +2719,41 @@ impl PendingAttemptFailure {
             auth_dead: class.auth_dead,
             auth_dead_reason,
         }
+    }
+
+    /// What the client sees when this failure ends the request. Account-side failures (ban,
+    /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
+    /// accounts, not the request, so the client gets a generic pool error; the upstream text stays
+    /// in usage logs and failure reports.
+    fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
+        let c = &self.canonical;
+        // The Google AI Plan per-model limits carry the gateway's own wording (which model, when it
+        // resets, switch models), not the account's upstream text, and it is actionable.
+        if matches!(
+            c.code.as_str(),
+            "google_ai_plan_rate_limit" | "google_ai_plan_daily_limit"
+        ) {
+            return std::borrow::Cow::Borrowed(c);
+        }
+        let (status, code, message) = if matches!(
+            self.error_class,
+            ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted
+        ) {
+            (429, "pool_rate_limited", CLIENT_POOL_RATE_LIMITED_MESSAGE)
+        } else if is_account_side_failure_class(self.error_class)
+            || c.code.as_str() == "crag_license_denied"
+        {
+            (503, "pool_unavailable", CLIENT_POOL_UNAVAILABLE_MESSAGE)
+        } else {
+            return std::borrow::Cow::Borrowed(c);
+        };
+        std::borrow::Cow::Owned(CanonicalStreamError {
+            code: CompactString::const_new(code),
+            message: message.to_owned(),
+            status,
+            retryable: c.retryable,
+            is_context_length_exceeded: false,
+        })
     }
 
     fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
@@ -2893,17 +2949,12 @@ async fn resolve_unified_pre_commit_failure_inner(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
-    if is_home_node
-        && !matches!(
-            pending.error_class,
-            ErrorClass::PermanentBan | ErrorClass::AuthError
-        )
-    {
+    if is_home_node && !is_account_side_failure_class(pending.error_class) {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
             return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
                 inbound_proto,
-                &pending.canonical,
+                &pending.client_canonical(),
             ));
         }
         if is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str())) {
@@ -2950,7 +3001,7 @@ async fn resolve_unified_pre_commit_failure_inner(
         release_active_lease_with_failure(active_lease, pending, exit_id);
         return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
             inbound_proto,
-            &pending.canonical,
+            &pending.client_canonical(),
         ));
     }
 
@@ -2959,7 +3010,10 @@ async fn resolve_unified_pre_commit_failure_inner(
     }
 
     release_active_lease_with_failure(active_lease, pending, exit_id);
-    UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(inbound_proto, &pending.canonical))
+    UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
+        inbound_proto,
+        &pending.client_canonical(),
+    ))
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
@@ -6166,7 +6220,7 @@ impl FailoverRunner {
                         if let Some(fail) = last_attempt_failure.take() {
                             return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                 inbound_proto,
-                                &fail.canonical,
+                                &fail.client_canonical(),
                             )));
                         }
                         self.record_schedule_rejection(
@@ -9918,7 +9972,7 @@ impl FailoverRunner {
         release_active_lease_with_failure(&mut active_lease, &final_failure, exit_id);
         Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
             inbound_proto,
-            &final_failure.canonical,
+            &final_failure.client_canonical(),
         )))
     }
 
@@ -16904,6 +16958,79 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn account_side_failures_switch_accounts_and_hide_upstream_text() {
+        let mk = |status: u16, code: &str, message: &str| CanonicalStreamError {
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            status,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        // A pre-first-frame SSE auth error arrives non-retryable; it is about the account.
+        let revoked = PendingAttemptFailure::from_canonical(
+            mk(
+                401,
+                "authentication_error",
+                "OAuth access token has been revoked.",
+            ),
+            None,
+            false,
+        );
+        assert!(revoked.canonical.retryable);
+        let shown = revoked.client_canonical();
+        assert_eq!(shown.status, 503);
+        assert_eq!(shown.code.as_str(), "pool_unavailable");
+        assert_eq!(shown.message, CLIENT_POOL_UNAVAILABLE_MESSAGE);
+        // The raw text is still what failure reports carry.
+        assert!(revoked.canonical.message.contains("revoked"));
+
+        let limited = PendingAttemptFailure::from_canonical(
+            mk(
+                429,
+                "rate_limit_error",
+                "This request would exceed your account's rate limit. Please try again later.",
+            ),
+            None,
+            false,
+        );
+        assert!(limited.canonical.retryable);
+        let shown = limited.client_canonical();
+        assert_eq!(shown.status, 429);
+        assert_eq!(shown.message, CLIENT_POOL_RATE_LIMITED_MESSAGE);
+
+        let gemini_verify = PendingAttemptFailure::from_gemini_canonical(
+            mk(403, "permission_denied", "Verify your account to continue."),
+            None,
+        );
+        assert_eq!(gemini_verify.client_canonical().status, 503);
+        assert!(!gemini_verify.client_canonical().message.contains("Verify"));
+
+        let license = PendingAttemptFailure {
+            canonical: mk(403, "crag_license_denied", "license_invalid"),
+            ..PendingAttemptFailure::from_canonical(mk(403, "x", "y"), None, false)
+        };
+        assert_eq!(license.client_canonical().status, 503);
+
+        // Request-side failures pass through untouched.
+        let bad_request = PendingAttemptFailure::from_canonical(
+            mk(400, "invalid_request_error", "messages: field required"),
+            None,
+            false,
+        );
+        assert!(!bad_request.canonical.retryable);
+        assert_eq!(
+            bad_request.client_canonical().message,
+            "messages: field required"
+        );
+        let overloaded = PendingAttemptFailure::from_canonical(
+            mk(529, "overloaded_error", "Overloaded"),
+            None,
+            false,
+        );
+        assert_eq!(overloaded.client_canonical().message, "Overloaded");
     }
 
     #[test]
