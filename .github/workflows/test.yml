@@ -152,7 +152,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
@@ -160,7 +160,7 @@ jobs:
       - uses: actions/setup-go@v7
         if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/egress.test.mjs')
         with:
-          go-version: '1.25.x'
+          go-version: '1.26.x'
           cache-dependency-path: worker/go.sum
       - uses: dtolnay/rust-toolchain@1.86.0
         if: needs.changes.outputs.backend == 'true' || inputs.full
@@ -273,7 +273,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25.x'
+          go-version: '1.26.x'
           cache-dependency-path: |
             worker/go.sum
             api-kernel/go.sum
@@ -308,7 +308,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: pnpm/action-setup@v6
         with:
           version: 10
@@ -391,7 +391,7 @@ jobs:
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
