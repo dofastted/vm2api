@@ -14,7 +14,7 @@ import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
 import { disableTwoFactor, disableTwoFactorAsync } from '../core/panel-2fa.mjs'
 
-export const PANEL_ROLES = ['admin', 'super', 'user']
+export const PANEL_ROLES = ['admin', 'super', 'user', 'gemini_viewer']
 
 const SCRYPT_N = 16384
 const SCRYPT_R = 8

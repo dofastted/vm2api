@@ -1,6 +1,6 @@
 import type { AfoBackendMode, AfoModeConfig } from '@/features/afo/types'
 
-export type PanelRole = 'admin' | 'super' | 'user'
+export type PanelRole = 'admin' | 'super' | 'user' | 'gemini_viewer'
 
 export type MeResponse = {
   user: string

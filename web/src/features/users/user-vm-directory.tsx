@@ -37,6 +37,7 @@ const ROLE_LABELS: Record<PanelRole, string> = {
   admin: '管理员',
   super: '运维',
   user: '租户',
+  gemini_viewer: 'Gemini 只读客户',
 }
 
 function vmState(vm: UserVmEntry): { dot: string; label: string } {

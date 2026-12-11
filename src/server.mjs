@@ -1547,6 +1547,14 @@ function requireAuth(req, res, { keyGate = true, buyer = false, optionalBuyer = 
     req.panelRole = subject.role
     req.panelUserId = subject.userId
     req.panelVmCreateQuota = subject.vmCreateQuota
+    // The external Gemini viewer may read its audit page only: no protocol or admin calls.
+    if (subject.role === 'gemini_viewer' && !String(req.url || '').startsWith('/api/panel/')) {
+      return rejectAuth(
+        req,
+        res,
+        makeError({ type: ErrorType.PERMISSION, code: 'forbidden', message: 'Forbidden', status: 403 }),
+      )
+    }
     if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true
@@ -1686,6 +1694,14 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
     req.panelRole = subject.role
     req.panelUserId = subject.userId
     req.panelVmCreateQuota = subject.vmCreateQuota
+    // The external Gemini viewer may read its audit page only: no protocol or admin calls.
+    if (subject.role === 'gemini_viewer' && !String(req.url || '').startsWith('/api/panel/')) {
+      return rejectAuth(
+        req,
+        res,
+        makeError({ type: ErrorType.PERMISSION, code: 'forbidden', message: 'Forbidden', status: 403 }),
+      )
+    }
     if (buyer) req.panelBuyerOwner = sessionBuyerOwner(session, rec, configuredAdmin)
     if (!buyer) {
       req._authVerified = true

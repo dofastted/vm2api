@@ -18,6 +18,7 @@ import {
   Server,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react'
 import type { NavGroup, SidebarData } from '../types'
@@ -31,6 +32,7 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '总览', url: '/overview', icon: LayoutDashboard },
       { title: '统计', url: '/statistics', icon: ChartColumn },
       { title: '日志', url: '/logs', icon: ScrollText },
+      { title: 'Gemini 审计', url: '/gemini-audit', icon: ShieldCheck },
     ],
   },
   {

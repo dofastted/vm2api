@@ -192,6 +192,7 @@ import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from '.
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
+import { GEMINI_VIEWER_BINDINGS_KEY, createGeminiViewerHandler, isGeminiViewerPath } from './gemini-viewer.mjs'
 import { INTEGRATION_DELEGATED, INTEGRATION_TOKEN_ID, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import {
@@ -1240,6 +1241,38 @@ export function createPanelHandler(ctx) {
             apiKey: ctx.cfg.api_key,
           }
         : null,
+  })
+  // Read-only Gemini audit for external customers (role gemini_viewer); see gemini-viewer.mjs.
+  const geminiViewer = createGeminiViewerHandler({
+    pg: () => true,
+    query: async (sql, params) => {
+      const pool = getPgPool()
+      return pool ? (await pool.query(sql, params))?.rows || [] : []
+    },
+    // The admin inventory, captured in-process and projected by the viewer module.
+    loadEnvironments: async () => {
+      let captured = null
+      const sink = {
+        setHeader() {},
+        getHeader() {},
+        removeHeader() {},
+        headersSent: false,
+        _integrationJson: (_res, status, payload) => {
+          captured = { status, payload }
+          return true
+        },
+      }
+      await geminiPanel({ method: 'GET', url: '/api/panel/gemini', headers: {} }, sink, '/api/panel/gemini')
+      const data = captured?.payload?.data || captured?.payload || {}
+      return Array.isArray(data.environments) ? data.environments : []
+    },
+    getBindings: () => new SettingsRepo().getAsync(GEMINI_VIEWER_BINDINGS_KEY, {}),
+    setBindings: async (value) => {
+      const repo = new SettingsRepo()
+      if (typeof repo.setAsync === 'function') await repo.setAsync(GEMINI_VIEWER_BINDINGS_KEY, value)
+      else repo.set(GEMINI_VIEWER_BINDINGS_KEY, value)
+    },
+    readBody,
   })
   // A checkout can change under a live Node process; report its boot version.
   const runningVersion = readLocalVersion(ctx.cfg?.paths?.project)
@@ -3100,6 +3133,9 @@ export function createPanelHandler(ctx) {
             status: 403,
           }).body,
         )
+      }
+      if (isGeminiViewerPath(p)) {
+        return geminiViewer(req, res, url, panelIdentity(req), json)
       }
       if (p === '/api/panel/artifacts' || p.startsWith('/api/panel/artifacts/')) {
         return handleArtifactDownload(req, res, p)

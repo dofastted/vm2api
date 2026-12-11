@@ -1,4 +1,5 @@
 import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
+import { GEMINI_VIEWER_ROLE, geminiViewerRouteAllowed, isGeminiViewerPath } from './gemini-viewer.mjs'
 
 /**
  * Panel RBAC.
@@ -6,6 +7,8 @@ import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
  *   admin  — full console + user management
  *   super  — overview / cluster / logs / statistics + VM page (schedule only)
  *   user   — tenant: vm (view, no reauth) / keys / billing / logs / statistics
+ *   gemini_viewer — external customer, read-only: the Gemini audit page and
+ *            nothing else (no Claude data, no other panel route); see gemini-viewer.mjs
  */
 
 export const PANEL_VIEWS = [
@@ -30,17 +33,20 @@ export const PANEL_VIEWS = [
   'wrap',
   'billing',
   'crag-subscription',
+  'gemini-audit',
 ]
 
 const ROLE_VIEWS = {
   user: ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
   super: ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'],
+  [GEMINI_VIEWER_ROLE]: ['gemini-audit'],
   admin: PANEL_VIEWS.slice(),
 }
 
 const ROLE_CAPS = {
   user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
   super: ['panel.read', 'vm.read', 'vm.schedule'],
+  [GEMINI_VIEWER_ROLE]: ['panel.read'],
   admin: ['*'],
 }
 
@@ -48,7 +54,7 @@ export function normalizePanelRole(role) {
   const r = String(role || '')
     .trim()
     .toLowerCase()
-  if (r === 'admin' || r === 'super' || r === 'user') return r
+  if (r === 'admin' || r === 'super' || r === 'user' || r === GEMINI_VIEWER_ROLE) return r
   return 'user'
 }
 
@@ -225,9 +231,19 @@ function isUserAllowed(method, path) {
 
 export function authorizePanelRoute(method, path, role) {
   const r = normalizePanelRole(role)
-  if (r === 'admin') return { ok: true, role: r }
   const m = String(method || 'GET').toUpperCase()
   const p = String(path || '')
+  // The Gemini audit routes carry their own allowlist; the viewer role gets nothing else.
+  if (isGeminiViewerPath(p)) {
+    return geminiViewerRouteAllowed(m, p, r)
+      ? { ok: true, role: r }
+      : { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
+  if (r === GEMINI_VIEWER_ROLE) {
+    if (p === '/api/panel/onboarding' && (m === 'GET' || m === 'PUT')) return { ok: true, role: r }
+    return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
+  if (r === 'admin') return { ok: true, role: r }
 
   const shopRoute = cragShopRoute(m, p) ?? geminiCragShopRoute(m, p)
   if (shopRoute === 'apply-renewal') return { ok: false, role: r, code: 'forbidden', message: 'Forbidden' }

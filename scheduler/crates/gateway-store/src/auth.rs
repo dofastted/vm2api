@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MASTER_API_KEY_ID: &str = "__master__";
 pub const PANEL_SESSION_KEY_PREFIX: &str = "__panel:";
 pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
+/// Panel role that may only use the Node audit page (`src/lib/admin/gemini-viewer.mjs`).
+pub const PANEL_READ_ONLY_ROLE: &str = "gemini_viewer";
 
 /// Returns `true` for synthetic non-DB authentication records (Master Key or Panel sessions)
 /// that must never write billing deltas into the `api_keys` table.
@@ -673,6 +675,11 @@ fn resolve_active_panel_session_subject(
             .filter(|s| !s.is_empty())
             .or(entry_role)
             .unwrap_or("user");
+        // The external Gemini viewer only reads its audit page (Node panel); it never
+        // authenticates protocol or Rust panel routes.
+        if role.eq_ignore_ascii_case(PANEL_READ_ONLY_ROLE) {
+            return None;
+        }
         return Some(ResolvedPanelSubject {
             user: user.to_owned(),
             role: role.to_owned(),
@@ -3445,6 +3452,16 @@ mod master_panel_auth_tests {
                 user: "alice".to_owned(),
                 role: "user".to_owned(),
             })
+        );
+        // The read-only Gemini viewer never authenticates in the gateway.
+        let viewer = PanelUserRow {
+            id: "u_alice".to_owned(),
+            role: Some("gemini_viewer".to_owned()),
+            status: Some("active".to_owned()),
+        };
+        assert!(
+            resolve_active_panel_session_subject(&alice_entry, Some(&viewer), &no_env_admin)
+                .is_none()
         );
         // buyer.id acts as bound_id when user_id is absent.
         let buyer_entry = PanelSessionEntry {

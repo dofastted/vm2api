@@ -22,6 +22,7 @@ export type ViewId =
   | 'settings'
   | 'users'
   | 'wrap'
+  | 'gemini-audit'
 
 export const VIEW_TITLES: Record<ViewId, string> = {
   overview: '总览',
@@ -45,6 +46,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   settings: '设置',
   users: '用户',
   wrap: '内核',
+  'gemini-audit': 'Gemini 号池审计',
 }
 
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
@@ -52,6 +54,8 @@ export const VIEW_DESCRIPTIONS: Partial<Record<ViewId, string>> = {
   overview: '集群健康、账号可用性与近 1 小时服务质量',
   statistics: '今日与历史的请求、费用、Token 和缓存；租户可按每台可用 VM 查看',
   logs: '逐条请求记录，支持筛选、导出与查看详情',
+  'gemini-audit':
+    'Gemini 号的状态与额度，以及你的每条请求由哪个号服务、上游返回的模型',
 }
 
 type AuthenticatedPath<T = keyof FileRoutesById> =
@@ -94,6 +98,7 @@ export const ROUTE_VIEWS = {
   '/wrap': 'wrap',
   '/database': 'database',
   '/users': 'users',
+  '/gemini-audit': 'gemini-audit',
 } as const satisfies Record<AuthenticatedPath, ViewId | null>
 
 /** `undefined` = not a console page (left to the not-found route). */
