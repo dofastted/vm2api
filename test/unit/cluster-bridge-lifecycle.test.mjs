@@ -472,3 +472,66 @@ test('a draining controller reports a broken bridge but does not rebind it', asy
   assert.equal(docker.stage, 'relay')
   assert.equal(fs.existsSync(bridge.socketPath), false, 'the path is left for the leader')
 })
+
+test('stop() after a start denied to a non-leader leaves the leader socket in place', async (t) => {
+  const dir = tmpSocketDir(t)
+  const socketPath = path.join(dir, 'kernel.sock')
+  const leader = net.createServer()
+  await new Promise((resolve) => leader.listen(socketPath, resolve))
+  t.after(() => new Promise((resolve) => leader.close(resolve)))
+  const draining = new SocketRelay({ socketPath, remotePath: '/x', getClient: () => null, canBind: () => false })
+  await assert.rejects(() => draining.start(), { code: 'relay_not_leader' })
+  await draining.stop()
+  assert.equal(fs.existsSync(socketPath), true)
+  assert.equal(await canConnect(socketPath), true)
+})
+
+test('ensureSlotRelays on a draining controller leaves the leader slot sockets in place', async (t) => {
+  const manager = Object.create(ClusterManager.prototype)
+  manager.canBind = () => false
+  manager.slotRelays = new Map()
+  manager.links = new Map([['n1', { state: 'ready', client: null }]])
+  manager.socketDir = tmpSocketDir(t)
+  const paths = manager.slotRelayPaths('n1', 'vm-new')
+  const leaders = []
+  for (const p of [paths.kernel, paths.worker]) {
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    const server = net.createServer()
+    await new Promise((resolve) => server.listen(p, resolve))
+    leaders.push(server)
+  }
+  t.after(() => Promise.all(leaders.map((s) => new Promise((resolve) => s.close(resolve)))))
+  await assert.rejects(() => manager.ensureSlotRelays('n1', 'vm-new'), { code: 'relay_not_leader' })
+  assert.equal(manager.slotRelays.has('vm-new'), false)
+  assert.equal(await canConnect(paths.kernel), true)
+  assert.equal(await canConnect(paths.worker), true)
+})
+
+test('a bridge that is still ours is not restarted when the ping fails upstream (no cutting live relays)', async (t) => {
+  const { client } = await loopback(t, { http: true })
+  const manager = managerFor(client)
+  manager.socketDir = tmpSocketDir(t)
+  manager.canBind = () => true
+  // Local listener is ours and alive; the relay just cannot get an upstream session (as when the SSH
+  // session pool is saturated), so the ping fails without the path being lost.
+  const bridge = new SocketRelay({
+    socketPath: manager.bridgeSocketPath('n1'),
+    remotePath: DOCKER,
+    docker: true,
+    getClient: () => null,
+    canBind: () => manager._mayBind(),
+  })
+  manager.bridges.set('n1', bridge)
+  await bridge.start()
+  t.after(() => bridge.stop())
+  let restarts = 0
+  bridge.restart = async () => {
+    restarts += 1
+  }
+  await manager._checkHealth('n1')
+  const docker = manager.health.get('n1').docker
+  assert.equal(docker.ok, false)
+  assert.equal(docker.stage, 'relay')
+  assert.equal(restarts, 0)
+  assert.equal(bridge.alive(), true)
+})

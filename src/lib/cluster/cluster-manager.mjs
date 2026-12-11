@@ -127,6 +127,13 @@ export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
   }
 }
 
+/** The relay itself is gone from its path: not ours any more, or nobody listening on it. */
+function relayUnbound(bridge, err) {
+  if (!bridge.alive()) return true
+  const code = err?.code || err?.cause?.code
+  return code === 'ECONNREFUSED' || code === 'ENOENT'
+}
+
 export class ClusterManager {
   /**
    * @param {{ repo: import('../db/repos/cluster-nodes-repo.mjs').ClusterNodesRepo, dataDir: string, socketDir?: string, vmsOnNode?: (nodeId: string) => { id: string }[], logger?: Console }} opts
@@ -416,10 +423,12 @@ export class ClusterManager {
         try {
           await pingBridge()
         } catch (first) {
-          // The daemon answered over SSH just above, so a failing local socket is our relay, not the node:
-          // a path stolen or orphaned across a blue/green switch, or a listener that died. Rebind it here
-          // (leader only) instead of waiting for an operator or the next deploy.
-          if (!this._mayBind()) throw first
+          // The daemon answered over SSH just above. A local socket that is not ours or has no listener is
+          // our relay, not the node: a path stolen or orphaned across a blue/green switch, or a listener
+          // that died. Rebind it here (leader only) instead of waiting for an operator or the next deploy.
+          // Anything else (a timeout while the SSH session pool is saturated, say) is reported only:
+          // restarting would cut every healthy connection the relay is carrying.
+          if (!this._mayBind() || !relayUnbound(bridge, first)) throw first
           this.logger.warn(`[cluster] docker bridge ${id} unusable (${first.code || first.message}); rebinding`)
           await bridge.restart()
           await pingBridge()
@@ -1098,7 +1107,9 @@ export class ClusterManager {
       await entry.ready
     } catch (err) {
       if (this.slotRelays.get(vmId) === entry) this.slotRelays.delete(vmId)
-      await Promise.all([entry.kernel.stop().catch(() => {}), entry.worker.stop().catch(() => {})])
+      // Denied as non-leader, the paths are the leader's: close nothing of theirs, unlink nothing.
+      const unlink = this._mayBind()
+      await Promise.all([entry.kernel.stop({ unlink }).catch(() => {}), entry.worker.stop({ unlink }).catch(() => {})])
       throw err
     }
     return paths

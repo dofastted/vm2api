@@ -230,6 +230,7 @@ export class SocketRelay {
    */
   async stop({ unlink = true } = {}) {
     const server = this.server
+    const wasListening = this.listening
     this.server = null
     this.listening = false
     for (const sock of this.active) sock.destroy()
@@ -242,6 +243,14 @@ export class SocketRelay {
     const bound = this._bound
     this._boundIno = null
     this._bound = null
+    if (!bound && boundIno == null) {
+      // Never bound (a start denied to a non-leader, or a listen that failed): whatever is at the
+      // path belongs to someone else, so never unlink it. Only a listener of ours that came up without
+      // a recorded identity is closed.
+      if (server && wasListening) await new Promise((resolve) => server.close(() => resolve()))
+      else server?.unref?.()
+      return
+    }
     let current = null
     try {
       current = fs.lstatSync(this.socketPath)
@@ -249,9 +258,9 @@ export class SocketRelay {
     const ours = (st) => {
       if (!st) return false
       if (bound) return st.ino === bound.ino && st.dev === bound.dev && st.ctimeMs === bound.ctimeMs
-      return boundIno == null || st.ino === boundIno
+      return st.ino === boundIno
     }
-    if ((bound || boundIno != null) && current && !ours(current)) {
+    if (current && !ours(current)) {
       // Successor already bound a new inode at `socketPath`; `server.close()` in libuv
       // unlinks by filename, so leave the old fd unref'd without touching successor's socket.
       server?.unref?.()
