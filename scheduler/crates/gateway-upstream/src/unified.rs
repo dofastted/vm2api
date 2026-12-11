@@ -2544,6 +2544,19 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 const CLIENT_POOL_UNAVAILABLE_MESSAGE: &str = "号池当前没有可用账号";
 const CLIENT_POOL_RATE_LIMITED_MESSAGE: &str = "号池账号均被上游限流，稍后再试";
 
+/// An explicit upstream content-policy refusal (usage policy, content filter, "unable to
+/// respond") judges the prompt, not the account. It keeps its request-level handling even when
+/// it arrives with a 403 that the status-only classifier files under `AuthError`.
+fn is_explicit_policy_refusal(canonical: &CanonicalStreamError) -> bool {
+    gateway_risk::pre_dispatch::classify_upstream_400_error(
+        canonical.status,
+        Some(canonical.code.as_str()),
+        canonical.message.as_str(),
+        None,
+    )
+    .is_some_and(|verdict| verdict.is_policy_refusal)
+}
+
 /// Failures that describe the selected account rather than the request: switch accounts, and
 /// never show the upstream text to the client.
 fn is_account_side_failure_class(class: ErrorClass) -> bool {
@@ -2649,7 +2662,7 @@ impl PendingAttemptFailure {
         };
         // A pre-first-frame SSE `authentication_error`/`permission_error` arrives non-retryable,
         // but it describes this account, not the request: another account can still serve it.
-        if is_account_side_failure_class(error_class) {
+        if is_account_side_failure_class(error_class) && !is_explicit_policy_refusal(&canonical) {
             canonical.retryable = true;
         }
         Self {
@@ -2727,6 +2740,9 @@ impl PendingAttemptFailure {
     /// in usage logs and failure reports.
     fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
+        if is_explicit_policy_refusal(c) {
+            return std::borrow::Cow::Borrowed(c);
+        }
         // The Google AI Plan per-model limits carry the gateway's own wording (which model, when it
         // resets, switch models), not the account's upstream text, and it is actionable.
         if matches!(
@@ -17031,6 +17047,136 @@ mod tests {
             false,
         );
         assert_eq!(overloaded.client_canonical().message, "Overloaded");
+
+        // An explicit content-policy refusal judges the prompt, not the account: even when it arrives as a
+        // 403 `permission_error` (status-only `AuthError`), it must not fail over to other accounts and the
+        // client keeps seeing the refusal text.
+        let policy_refusal = PendingAttemptFailure::from_canonical(
+            mk(
+                403,
+                "permission_error",
+                "Output blocked by content filtering policy (Usage Policy)",
+            ),
+            None,
+            false,
+        );
+        assert!(!policy_refusal.canonical.retryable);
+        assert_eq!(policy_refusal.client_canonical().status, 403);
+        assert!(
+            policy_refusal
+                .client_canonical()
+                .message
+                .contains("content filtering policy")
+        );
+        // Only the policy wording protects it: the same 403 code without it is still account-side.
+        let plain_403 = PendingAttemptFailure::from_canonical(
+            mk(
+                403,
+                "permission_error",
+                "Your account is not allowed to use this model.",
+            ),
+            None,
+            false,
+        );
+        assert!(plain_403.canonical.retryable);
+        assert_eq!(plain_403.client_canonical().status, 503);
+        // A disabled organization is an account fault too.
+        let disabled_org = PendingAttemptFailure::from_canonical(
+            mk(
+                403,
+                "permission_error",
+                "This organization has been disabled.",
+            ),
+            None,
+            false,
+        );
+        assert!(disabled_org.canonical.retryable);
+        assert_eq!(disabled_org.client_canonical().status, 503);
+        // A 400 that the refusal classifier labels (billing, not policy) is account-side as well: only a
+        // policy verdict opts out, not any verdict.
+        let no_credit = PendingAttemptFailure::from_canonical(
+            mk(
+                400,
+                "invalid_request_error",
+                "Your credit balance is too low to access the Anthropic API.",
+            ),
+            None,
+            false,
+        );
+        assert!(no_credit.canonical.retryable);
+        assert_eq!(no_credit.client_canonical().status, 503);
+    }
+
+    #[tokio::test]
+    async fn session_home_node_gives_up_the_home_on_every_account_side_failure() {
+        async fn home_action(
+            pending: PendingAttemptFailure,
+            cfg: &FailoverConfig,
+        ) -> UnifiedAttemptFailureAction {
+            let mut retries = 0usize;
+            let mut lease = None;
+            let now = Instant::now();
+            resolve_unified_pre_commit_failure_inner(
+                &pending,
+                true,
+                false,
+                0,
+                1,
+                1,
+                4,
+                1,
+                4,
+                now,
+                now + Duration::from_secs(30),
+                cfg,
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::Anthropic,
+            )
+            .await
+        }
+        let mk = |status: u16, code: &str, message: &str| CanonicalStreamError {
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            status,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let cfg = FailoverConfig::default();
+        // A rate-limited or revoked home account is left for another one, like a banned one.
+        for (status, code, message) in [
+            (
+                429,
+                "rate_limit_error",
+                "This request would exceed your rate limit.",
+            ),
+            (
+                401,
+                "authentication_error",
+                "OAuth access token has been revoked.",
+            ),
+        ] {
+            let pending =
+                PendingAttemptFailure::from_canonical(mk(status, code, message), None, false);
+            assert!(
+                matches!(
+                    home_action(pending, &cfg).await,
+                    UnifiedAttemptFailureAction::SwitchToNextNode
+                ),
+                "{status} on the home node must switch accounts"
+            );
+        }
+        // A request-side 400 is returned to the client as is.
+        let bad_request = PendingAttemptFailure::from_canonical(
+            mk(400, "invalid_request_error", "messages: field required"),
+            None,
+            false,
+        );
+        assert!(matches!(
+            home_action(bad_request, &cfg).await,
+            UnifiedAttemptFailureAction::ReturnImmediate(_)
+        ));
     }
 
     #[test]
