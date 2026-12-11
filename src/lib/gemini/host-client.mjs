@@ -3,7 +3,7 @@
  *
  * Host Unix socket contract:
  *   - Default socket: `process.env.KIN_GEMINI_HOST_SOCKET ?? '/run/vm2api-gemini/control.sock'`
- *   - HTTP POST `/<operation>` with JSON body & JSON response (<= 512 KiB).
+ *   - HTTP POST `/<operation>` with JSON body & JSON response (<= GEMINI_HOST_MAX_RESPONSE_BYTES).
  *   - `usageProbe`: POST `/usage-probe`
  *     Request:  { id: string, proxy_url?: string, egress_options?: object, timeout_ms?: number }
  *     Response: { ok?: boolean, id?: string, source?: string, quota_groups?: array, groups?: array, ... }
@@ -32,7 +32,7 @@ export function hostConnectRetryDelaysMs(env = process.env) {
   return parts.every((part) => /^\d+$/.test(part)) ? parts.map(Number) : DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS
 }
 
-const MAX_RESPONSE_BYTES = 512 * 1024
+export const GEMINI_HOST_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 const SOCKET_ERRORS = new Map([
   ['ENOENT', 'gemini_host_unavailable'],
   ['ECONNREFUSED', 'gemini_host_unavailable'],
@@ -152,7 +152,7 @@ export function callGeminiHostOp(operation, payload = {}, options = {}) {
               let total = 0
               for await (const chunk of response) {
                 total += chunk.length
-                if (total > MAX_RESPONSE_BYTES) throw hostError('gemini_host_protocol_error', 502)
+                if (total > GEMINI_HOST_MAX_RESPONSE_BYTES) throw hostError('gemini_host_protocol_error', 502)
                 chunks.push(chunk)
               }
               const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
