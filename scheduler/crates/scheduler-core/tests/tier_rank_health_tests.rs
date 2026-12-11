@@ -1,4 +1,5 @@
 use compact_str::CompactString;
+use scheduler_core::node_state::TransientBanHold;
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use scheduler_proto::*;
 use std::collections::HashMap;
@@ -1128,11 +1129,13 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
     assert_eq!(err.code(), ErrorCode::PoisonAbort);
     assert_eq!(err.http_status_code(), 422);
 
-    // BOTH n1 and n2 MUST have their cooldowns & failure counts rolled back to 0!
+    // BOTH n1 and n2 MUST have their cooldowns, 30s transient bans & failure counts rolled back!
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").0, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").3, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n2").0, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n2").3, 0);
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2"), (0, None, None));
 
     // And queued R2 MUST wake immediately because PoisonAbort dropped GateHoldGuard!
     let r_follow = tokio::time::timeout(Duration::from_secs(1), h_r2)
@@ -2230,7 +2233,8 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
             vec![],
         );
-        // 1st pre-commit timeout applies model-scoped cooldown + sink (not whole-node cooldown yet).
+        // 1st pre-commit timeout applies a model-scoped cooldown only (no sink, no 30s node ban,
+        // ted's Q3 = B; not a whole-node cooldown yet).
         let lease = eng
             .acquire(req("timeout-1", "p1", "m", "s1"))
             .await
@@ -2255,7 +2259,8 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             before_model.0, 0,
             "1st pre-commit timeout stays model-scoped"
         );
-        assert!(before_model.1 > 0 && before_model.3 == 1);
+        assert!(before_model.1 == 0 && before_model.3 == 1);
+        assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").0, 0);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
 
         let probe_m = eng
@@ -2280,7 +2285,9 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
 
-        // Fresh engine for whole-node cooldown probe check (3 consecutive pre-commit timeouts).
+        // Fresh engine for the whole-node cooldown probeOne check. A node-level timeout escalation
+        // now also bans the node for 30s (Unavailable, never probeOne-eligible, design §13.2), so
+        // the probe-able whole-node cooldown is driven by a Transport fault (cooldown + sink).
         let eng_node = boot_pool(
             EngineOptions::default(),
             PoolConfig {
@@ -2292,34 +2299,28 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
             vec![],
         );
-        for idx in 1..=3 {
-            let l = eng_node
-                .acquire(req(
-                    &format!("timeout-{idx}"),
-                    "p1",
-                    &format!("m{idx}"),
-                    "s1",
-                ))
-                .await
-                .unwrap();
-            eng_node.release(ReleaseRequest {
-                lease_id: l.lease_id,
-                outcome: ReleaseOutcome::Timeout,
-                http_status: Some(504),
-                error_class: Some(ErrorClass::Timeout),
-                error_signature: None,
-                error_message: None,
-                retry_after_sec: None,
-                ttft_ms: None,
-                tokens_used: None,
-                quota_headers: None,
-                cooldown_scope: None,
-                exit_id: None,
-                ..Default::default()
-            });
-        }
+        let l = eng_node
+            .acquire(req("transport-1", "p1", "m1", "s1"))
+            .await
+            .unwrap();
+        eng_node.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+            ..Default::default()
+        });
         let before = eng_node.node_health_snapshot("claude_vm:n1");
-        assert!(before.0 > 0, "3 consecutive timeouts cool the whole node");
+        assert!(before.0 > 0, "a transport fault cools the whole node");
+        assert_eq!(eng_node.transient_ban_snapshot("claude_vm:n1").0, 0);
 
         let probe = eng_node
             .acquire(req(&format!("probe-{i}"), "p1", "m", "s1"))
@@ -2410,6 +2411,8 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
     // 2. Ratchet decay on normal traffic: ratchet `n2` up to step 3 via 1s cooldowns, let the 1s
     //    cooldown expire naturally (so normal traffic acquires `n2` with `is_probe_one == false`),
     //    and confirm `commit()`/`release(Ok)` resets `node_cooldown_step` back to 0 (30s, not 300s)!
+    //    The ratchet is driven by Transport faults: a 5xx now also bans the node for a fixed 30s,
+    //    which would outlast the 1s cooldown this step relies on.
     for idx in 0..3 {
         let mut pin = gem_req(&format!("step_{idx}"), &format!("ss_{idx}"));
         pin.is_admin_diagnostic = true;
@@ -2418,9 +2421,9 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         eng.release(ReleaseRequest {
             lease_id: l.lease_id,
             outcome: ReleaseOutcome::Error,
-            http_status: Some(500),
-            error_class: Some(ErrorClass::Server5xx),
-            error_signature: None,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
             error_message: Some("transient".to_owned()),
             retry_after_sec: Some(1),
             ttft_ms: None,
@@ -2540,8 +2543,9 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         .unwrap();
     assert_eq!(g1_live.active_model_cooldowns, 0);
 
-    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown + sink on `g1`,
-    //    WITHOUT locking `g1` across other models (`ag-claude-sonnet-4-5`) or all 64 slots!
+    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown on `g1` (no sink,
+    //    no 30s node ban since ted's Q3 = B), WITHOUT locking `g1` across other models
+    //    (`ag-claude-sonnet-4-5`) or all 64 slots!
     let pre1 = eng
         .acquire(gem_req("pre_1", "gemini-2.5-pro", "sess_pre1"))
         .await
@@ -2564,7 +2568,15 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
     });
     let h1 = eng.node_health_snapshot("gemini_env:g1");
     assert_eq!(h1.0, 0, "1st pre-commit timeout must NOT lock entire node");
-    assert!(h1.1 > 0, "1st pre-commit timeout must demote sink_seq");
+    assert_eq!(
+        h1.1, 0,
+        "model-level pre-commit timeout no longer sinks the node"
+    );
+    assert_eq!(
+        eng.transient_ban_snapshot("gemini_env:g1").0,
+        0,
+        "model-level pre-commit timeout must NOT start the 30s node ban"
+    );
     assert_eq!(h1.3, 1);
 
     // Same model steers to `g2` (`ModelCooldown`), while sibling model `ag-claude-sonnet-4-5` STILL uses tier-9 `g1`!
@@ -2657,6 +2669,11 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         "3rd consecutive pre-commit timeout must escalate to whole-node cooldown"
     );
     assert_eq!(h3.3, 3);
+    let ban3 = eng.transient_ban_snapshot("gemini_env:g1");
+    assert!(
+        ban3.0 > 0 && ban3.1 == Some(TransientBanCause::Timeout),
+        "node-level escalation bans the whole node for 30s: {ban3:?}"
+    );
 
     let after_esc = eng
         .acquire(gem_req("sib_after", "gemini-2.0-flash", "sess_after"))
@@ -2921,6 +2938,16 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         0,
         "must NOT escalate to whole-node cooldown while a committed healthy request is in flight"
     );
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:g1").1,
+        0,
+        "model-level pre-commit timeouts no longer sink the node"
+    );
+    assert_eq!(
+        eng.transient_ban_snapshot("gemini_env:g1").0,
+        0,
+        "model-level pre-commit timeouts must NOT start the 30s node ban"
+    );
     let sib_still_open = eng
         .acquire(gem_req("sib_open", "gemini-2.0-flash", "s_sib_open"))
         .await
@@ -2974,27 +3001,37 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         eng.node_health_snapshot("gemini_env:g1").0 > 0,
         "3 consecutive pre-commit timeouts with zero committed_in_flight must escalate to node cooldown"
     );
+    assert!(
+        eng.transient_ban_snapshot("gemini_env:g1").0 > 0,
+        "node-level escalation bans g1 for 30s"
+    );
 
-    // 2. Cool g2 as well (so both g1 and g2 are cooled), mark soonest-cooled g1 `kernel_busy = true`:
-    //    `probeOne` must skip `kernel_busy` g1 and probe free g2 instead of failing with PoolExhausted!
-    for idx in 0..3 {
-        let l = eng
-            .acquire(gem_req(
-                &format!("cool_g2_{idx}"),
-                &format!("g2_m_{idx}"),
-                &format!("s_g2_{idx}"),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(l.selected_node.node_key, "gemini_env:g2");
+    // 2. probeOne vs kernel_busy. A 30s transient ban is Unavailable and never probeOne-eligible
+    //    (design §13.2), so this half drives probe-able node cooldowns with Transport faults
+    //    (cooldown + sink, no ban) after clearing g1's escalation: cool g1 (soonest) and g2, mark
+    //    g1 `kernel_busy = true`: `probeOne` must skip `kernel_busy` g1 and probe free g2 instead
+    //    of failing with PoolExhausted!
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:g1"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: false,
+        credential_replaced: false,
+    });
+    for (node, retry_after) in [("gemini_env:g1", 30), ("gemini_env:g2", 60)] {
+        let mut pin = gem_req(&format!("cool_{node}"), "g_m", &format!("s_cool_{node}"));
+        pin.is_admin_diagnostic = true;
+        pin.pin_node_key = Some(CompactString::from(node));
+        let l = eng.acquire(pin).await.unwrap();
+        assert_eq!(l.selected_node.node_key, node);
         eng.release(ReleaseRequest {
             lease_id: l.lease_id,
-            outcome: ReleaseOutcome::Timeout,
-            http_status: Some(504),
-            error_class: Some(ErrorClass::Timeout),
-            error_signature: Some("gemini_inference_timeout".to_owned()),
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
             error_message: None,
-            retry_after_sec: Some(60),
+            retry_after_sec: Some(retry_after),
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
@@ -4488,7 +4525,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
 }
 
 #[tokio::test]
-async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket_2() {
+async fn server5xx_zero_retry_after_bans_node_30s_while_transport_still_sinks_to_bucket_2() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 8, 16);
     g1.node_type = NodeType::GeminiEnv;
     g1.provider = Provider::Google;
@@ -4543,22 +4580,31 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         cd_until, 0,
         "retry_after_sec=0 must not stamp an expired node cooldown"
     );
-    assert!(
-        sink_seq > 0,
-        "Server5xx with retry_after_sec=0 MUST bump sink_seq"
-    );
+    assert_eq!(sink_seq, 0, "Server5xx bans instead of sinking (§12-1)");
     assert_eq!(fails, 1);
+    let (ban_until, ban_cause, _) = eng.transient_ban_snapshot("gemini_env:g1");
+    assert!(
+        ban_until >= scheduler_core::now_ms() + 29_000,
+        "Server5xx with retry_after_sec=0 MUST still ban the node for 30s"
+    );
+    assert_eq!(ban_cause, Some(TransientBanCause::Server5xx));
 
-    // Subsequent requests MUST prefer healthy g2 (sub_bucket 0) over sunk g1 (sub_bucket 2).
+    // Subsequent requests MUST go to healthy g2; banned g1 is Unavailable (not ranked at all).
     for i in 0..4 {
         let next = eng
             .acquire(gem_req(&format!("s5_next_{i}"), &format!("sn_{i}")))
             .await
             .unwrap();
         assert_eq!(next.selected_node.node_key, "gemini_env:g2");
-        assert_eq!(next.explain.order[0].sub_bucket, 0);
-        assert_eq!(next.explain.order[1].sub_bucket, 2);
-        assert!(next.explain.order[1].sunk);
+        assert!(next.explain.order.iter().all(|o| o.node != "gemini_env:g1"));
+        assert!(
+            next.explain
+                .excluded
+                .iter()
+                .any(|e| e.node == "gemini_env:g1"
+                    && e.reason == ExcludeReason::NodeCooldown
+                    && e.detail.starts_with("transient_ban(cause=server_5xx"))
+        );
         release_ok(&eng, &next.lease_id);
     }
 
@@ -6084,4 +6130,694 @@ async fn verification_required_dataplane_lock_survives_control_plane_telemetry_o
     gem_req.protocol = CompactString::const_new("gemini");
     gem_req.no_queue = true;
     assert!(eng.acquire(gem_req).await.is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// R1 / R2: 30s transient ban for Timeout / Server5xx and its recovery-gated expiry
+// (design §12-1 / §13.2; ted's Q1 = B half-open probe, Q2, Q3 = B).
+// ---------------------------------------------------------------------------------------------
+
+const BAN_T0: u64 = 1_800_000_000_000;
+
+/// Two same-tier Claude nodes (`n1`, `n2`) in `p_ban` with a manual clock; no queueing so an
+/// excluded node shows up as an immediate decision.
+fn boot_ban_engine(
+    mode: CredentialHealthMode,
+) -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_ban"),
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                members: vec![
+                    member("claude_vm:n1", "n1", MemberRole::Active, 1),
+                    member("claude_vm:n2", "n2", MemberRole::Active, 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg("claude_vm:n1", "n1", 8, 10, 4, 8),
+                node_cfg("claude_vm:n2", "n2", 8, 10, 4, 8),
+            ],
+            credential_health: CredentialHealthPolicy {
+                claude: mode,
+                codex: mode,
+                gemini: mode,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    (eng, clock)
+}
+
+/// Admin-diagnostic request pinned to `node` (bypasses the ban, used to seed failures).
+fn ban_pin_req(rid: &str, model: &str, node: &str) -> AcquireRequest {
+    let mut r = req(rid, "p_ban", model, &format!("s_{rid}"));
+    r.is_admin_diagnostic = true;
+    r.pin_node_key = Some(CompactString::from(node));
+    r
+}
+
+fn ban_req(rid: &str) -> AcquireRequest {
+    req(rid, "p_ban", "claude-sonnet-4", &format!("s_{rid}"))
+}
+
+fn release_err(
+    eng: &SchedulerEngine,
+    lid: &str,
+    class: ErrorClass,
+    status: u16,
+    retry_after_sec: Option<u64>,
+) {
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lid),
+        outcome: if class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        },
+        http_status: Some(status),
+        error_class: Some(class),
+        error_signature: None,
+        error_message: None,
+        retry_after_sec,
+        ..Default::default()
+    });
+}
+
+async fn seed_failure(
+    eng: &SchedulerEngine,
+    rid: &str,
+    model: &str,
+    node: &str,
+    class: ErrorClass,
+    status: u16,
+    retry_after_sec: Option<u64>,
+) {
+    let l = eng.acquire(ban_pin_req(rid, model, node)).await.unwrap();
+    assert_eq!(l.selected_node.node_key, node);
+    release_err(eng, &l.lease_id, class, status, retry_after_sec);
+}
+
+fn excluded_detail(acq: &AcquireResponse, node: &str) -> Option<String> {
+    acq.explain
+        .excluded
+        .iter()
+        .find(|e| e.node == node)
+        .map(|e| e.detail.clone())
+}
+
+/// Escalate `n1` to a node-level timeout ban: 3 consecutive pre-commit timeouts (Q3 = B: the
+/// first two stay model-scoped with no ban).
+async fn escalate_timeout_ban(eng: &SchedulerEngine) {
+    for idx in 1..=3 {
+        seed_failure(
+            eng,
+            &format!("to{idx}"),
+            &format!("m{idx}"),
+            "claude_vm:n1",
+            ErrorClass::Timeout,
+            504,
+            None,
+        )
+        .await;
+        let banned = eng.transient_ban_snapshot("claude_vm:n1").0 != 0;
+        assert_eq!(
+            banned,
+            idx == 3,
+            "only the node-level escalation bans (idx={idx})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn timeout_bans_node_30s_then_unbans_only_when_recovery_clear() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    escalate_timeout_ban(&eng).await;
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 30_000, Some(TransientBanCause::Timeout), None)
+    );
+
+    // Inside the window n1 is Unavailable: traffic goes to n2 and n1 is never ranked.
+    let a = eng.acquire(ban_req("a")).await.unwrap();
+    assert_eq!(a.selected_node.node_key, "claude_vm:n2");
+    assert!(a.explain.order.iter().all(|o| o.node != "claude_vm:n1"));
+    assert!(
+        excluded_detail(&a, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("transient_ban(cause=timeout,left_ms=30000"))
+    );
+    release_ok(&eng, &a.lease_id);
+
+    clock.set(BAN_T0 + 29_999);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").2, None);
+
+    // Window over, but credential-health still holds the Account-scoped `upstream_timeout`
+    // finding (`Recovery::Probe`): NOT released, the node turns half-open.
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let (until, _, hold) = eng.transient_ban_snapshot("claude_vm:n1");
+    assert_eq!(
+        until,
+        BAN_T0 + 30_000,
+        "the ban is not released while a probe is pending"
+    );
+    assert_eq!(hold, Some(TransientBanHold::HalfOpen));
+
+    // Even with healthy n2 in the same tier, one real request probes n1 (ranked first in its
+    // own group); a successful first byte releases the ban.
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n1");
+    eng.commit(CommitRequest {
+        lease_id: probe.lease_id.clone(),
+    });
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (0, None, None),
+        "probe success releases the ban"
+    );
+    // The committed success also cleared the credential-health path finding, so the next ban
+    // (a 5xx, which leaves no finding) is released as soon as its 30s window ends.
+    release_ok(&eng, &probe.lease_id);
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").0,
+        BAN_T0 + 60_000
+    );
+    clock.set(BAN_T0 + 60_000);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    let after = eng.acquire(ban_req("after")).await.unwrap();
+    assert!(after.explain.order.iter().any(|o| o.node == "claude_vm:n1"));
+    release_ok(&eng, &after.lease_id);
+}
+
+/// Bring `n1` to a half-open ban at `BAN_T0 + 30_000` (enforce, timeout escalation).
+async fn half_open_n1(eng: &SchedulerEngine, clock: &scheduler_core::ManualClock) {
+    escalate_timeout_ban(eng).await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+}
+
+#[tokio::test]
+async fn half_open_probe_admits_one_request_at_a_time_and_waits_1s_between_probes() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+
+    // Concurrent requests: exactly one probes n1, the rest go to n2.
+    let p1 = eng.acquire(ban_req("p1")).await.unwrap();
+    assert_eq!(p1.selected_node.node_key, "claude_vm:n1");
+    for i in 0..3 {
+        let other = eng.acquire(ban_req(&format!("c{i}"))).await.unwrap();
+        assert_eq!(other.selected_node.node_key, "claude_vm:n2");
+        assert!(
+            excluded_detail(&other, "claude_vm:n1")
+                .is_some_and(|d| d.contains("half_open,probe_in_flight")),
+            "{:?}",
+            other.explain.excluded
+        );
+        release_ok(&eng, &other.lease_id);
+    }
+
+    // A probe still in flight after the 1s spacing has passed keeps the node closed.
+    clock.set(BAN_T0 + 31_500);
+    let slow = eng.acquire(ban_req("slow")).await.unwrap();
+    assert_eq!(slow.selected_node.node_key, "claude_vm:n2");
+    assert!(excluded_detail(&slow, "claude_vm:n1").is_some_and(|d| d.contains("probe_in_flight")));
+    release_ok(&eng, &slow.lease_id);
+
+    // The probe ends inconclusively (aborted): the next probe may go (>= 1s since the last).
+    eng.release(ReleaseRequest {
+        lease_id: p1.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    let p2 = eng.acquire(ban_req("p2")).await.unwrap();
+    assert_eq!(p2.selected_node.node_key, "claude_vm:n1");
+    eng.release(ReleaseRequest {
+        lease_id: p2.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    // ... but never sooner than 1s after the previous probe started.
+    clock.set(BAN_T0 + 32_499);
+    let early = eng.acquire(ban_req("early")).await.unwrap();
+    assert_eq!(early.selected_node.node_key, "claude_vm:n2");
+    assert!(
+        excluded_detail(&early, "claude_vm:n1")
+            .is_some_and(|d| d.contains("half_open,probe_throttled_ms=1"))
+    );
+    release_ok(&eng, &early.lease_id);
+
+    clock.set(BAN_T0 + 32_500);
+    let p3 = eng.acquire(ban_req("p3")).await.unwrap();
+    assert_eq!(p3.selected_node.node_key, "claude_vm:n1");
+    eng.commit(CommitRequest {
+        lease_id: p3.lease_id.clone(),
+    });
+    release_ok(&eng, &p3.lease_id);
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+#[tokio::test]
+async fn half_open_probe_failure_rebans_node_30s() {
+    // (a) A Transport probe failure re-bans (Transport alone would only sink).
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+    let p = eng.acquire(ban_req("pa")).await.unwrap();
+    assert_eq!(p.selected_node.node_key, "claude_vm:n1");
+    release_err(&eng, &p.lease_id, ErrorClass::Transport, 502, Some(0));
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 60_000, Some(TransientBanCause::Timeout), None),
+        "a failed probe bans the node for another 30s"
+    );
+    let next = eng.acquire(ban_req("na")).await.unwrap();
+    assert_eq!(next.selected_node.node_key, "claude_vm:n2");
+    release_ok(&eng, &next.lease_id);
+
+    // (b) A pre-commit Timeout probe failure re-bans even while a committed healthy stream is in
+    //     flight on the node (Q3's model-level staging does not apply to the probe). The stream
+    //     is opened first; a model-level timeout leaves the Account probe finding, a 5xx bans.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let stream = eng
+        .acquire(ban_pin_req("stream", "m_stream", "claude_vm:n1"))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: stream.lease_id.clone(),
+    });
+    seed_failure(
+        &eng,
+        "to_b",
+        "m_t",
+        "claude_vm:n1",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").0, 0);
+    seed_failure(
+        &eng,
+        "s5_b",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    let p = eng.acquire(ban_req("pb")).await.unwrap();
+    assert_eq!(p.selected_node.node_key, "claude_vm:n1");
+    release_err(&eng, &p.lease_id, ErrorClass::Timeout, 504, None);
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 60_000, Some(TransientBanCause::Server5xx), None)
+    );
+    release_ok(&eng, &stream.lease_id);
+}
+
+#[tokio::test]
+async fn server5xx_ban_expiry_keeps_unavailable_while_cooldown_or_probe_pending() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    // n1: 5xx with Retry-After 90s -> 30s ban + 90s node cooldown, no credential finding.
+    seed_failure(
+        &eng,
+        "s5a",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    // n2: one model-level timeout (Account `upstream_timeout` finding, no ban), then a 5xx ban.
+    seed_failure(
+        &eng,
+        "to_b",
+        "m_t",
+        "claude_vm:n2",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2").0, 0);
+    seed_failure(
+        &eng,
+        "s5b",
+        "m",
+        "claude_vm:n2",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    for n in ["claude_vm:n1", "claude_vm:n2"] {
+        assert_eq!(
+            eng.transient_ban_snapshot(n),
+            (BAN_T0 + 30_000, Some(TransientBanCause::Server5xx), None)
+        );
+    }
+
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    // n1: no finding -> ban released, but its own 90s cooldown keeps it Unavailable.
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    // n2: probe pending -> half-open (not released).
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n2").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n2");
+    assert!(
+        excluded_detail(&probe, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("cooldown_left_ms=60000")),
+        "{:?}",
+        probe.explain.excluded
+    );
+    // While the single probe is in flight n2 takes nothing else; the only other route is the
+    // pre-existing all-cooled probeOne onto n1's plain cooldown (the ban there is released).
+    let second = eng.acquire(ban_req("second")).await.unwrap();
+    assert_eq!(second.selected_node.node_key, "claude_vm:n1");
+    assert_eq!(second.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    assert!(
+        excluded_detail(&second, "claude_vm:n2").is_some_and(|d| d.contains("probe_in_flight"))
+    );
+    for lid in [probe.lease_id, second.lease_id] {
+        eng.release(ReleaseRequest {
+            lease_id: lid,
+            outcome: ReleaseOutcome::Aborted,
+            ..Default::default()
+        });
+    }
+
+    clock.set(BAN_T0 + 90_000);
+    eng.reap_expired();
+    let n1_ok = eng.acquire(ban_req("n1_ok")).await.unwrap();
+    assert!(n1_ok.explain.order.iter().any(|o| o.node == "claude_vm:n1"));
+    assert!(excluded_detail(&n1_ok, "claude_vm:n1").is_none());
+    release_ok(&eng, &n1_ok.lease_id);
+}
+
+#[tokio::test]
+async fn ban_expiry_with_user_action_recovery_stays_banned() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    // Two leases on n1: a 5xx bans it, then a verification-required failure records an
+    // Account-scoped `Recovery::UserAction` finding.
+    let a = eng
+        .acquire(ban_pin_req("a", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    let b = eng
+        .acquire(ban_pin_req("b", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    release_err(&eng, &a.lease_id, ErrorClass::Server5xx, 502, Some(0));
+    eng.release(ReleaseRequest {
+        lease_id: b.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("verification_required".to_owned()),
+        error_message: Some("account verification required".to_owned()),
+        ..Default::default()
+    });
+
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (
+            BAN_T0 + 30_000,
+            Some(TransientBanCause::Server5xx),
+            Some(TransientBanHold::Held("user_action"))
+        )
+    );
+    // Re-evaluated on every sweep, but never released while the user action is pending.
+    clock.set(BAN_T0 + 300_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::Held("user_action"))
+    );
+    let r = eng.acquire(ban_req("r")).await.unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:n2");
+    assert!(excluded_detail(&r, "claude_vm:n1").is_some());
+    release_ok(&eng, &r.lease_id);
+
+    // A refresh alone cannot clear the quarantined user-action finding; replacing the credential
+    // (the user action) is what lifts it, together with the ban.
+    eng.observe_health(HealthObserveRequest {
+        node_key: CompactString::const_new("claude_vm:n1"),
+        channel: None,
+        source: CompactString::const_new("refresh"),
+        observed_at_ms: None,
+        http_status: Some(200),
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 301_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::Held("user_action"))
+    );
+    eng.credential_replaced(HealthCredentialReplacedRequest {
+        node_key: CompactString::const_new("claude_vm:n1"),
+        channel: None,
+        source: None,
+        observed_at_ms: None,
+    });
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+#[tokio::test]
+async fn half_open_ban_is_released_by_sweep_once_another_success_clears_the_probe_finding() {
+    // The sweep re-evaluates expired bans every tick: a half-open node whose `Recovery::Probe`
+    // finding is cleared by a committed success that is NOT the probe (a stream that started
+    // before the ban) is released on the next sweep without waiting for a probe.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let stream = eng
+        .acquire(ban_pin_req("stream", "m_stream", "claude_vm:n1"))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: stream.lease_id.clone(),
+    });
+    seed_failure(
+        &eng,
+        "to",
+        "m_t",
+        "claude_vm:n1",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    release_ok(&eng, &stream.lease_id);
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen),
+        "a non-probe success does not release the ban by itself"
+    );
+    clock.set(BAN_T0 + 31_000);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+#[tokio::test]
+async fn ban_expiry_in_off_mode_uses_scheduler_cooldown_fallback() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Off);
+    // off: no credential-health probe, so a timeout escalation is released at expiry.
+    escalate_timeout_ban(&eng).await;
+    // 5xx with Retry-After 90s on n2: the ban waits for the node cooldown, then releases.
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n2",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    // Resolved through the cooldown wakeup heap alone (armed at the ban's own expiry).
+    clock.set(BAN_T0 + 30_000);
+    eng.process_due_cooldown_wakeups();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n2"),
+        (BAN_T0 + 90_000, Some(TransientBanCause::Server5xx), None),
+        "off/shadow fallback keeps the ban until the node cooldown ends"
+    );
+    clock.set(BAN_T0 + 90_000);
+    eng.process_due_cooldown_wakeups();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2"), (0, None, None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn half_open_probe_is_exclusive_under_concurrent_acquires() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let eng = Arc::clone(&eng);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.acquire(ban_req(&format!("cc{i}"))).await
+        }));
+    }
+    let mut on_n1 = 0;
+    for h in handles {
+        if let Ok(acq) = h.await.unwrap() {
+            if acq.selected_node.node_key == "claude_vm:n1" {
+                on_n1 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        on_n1, 1,
+        "exactly one concurrent request may probe the half-open node"
+    );
+}
+
+#[tokio::test]
+async fn fleet_breaker_downgraded_ban_signal_sinks_without_transient_ban() {
+    // 6 distinct Claude nodes report an account ban: the 6th trips the fleet breaker
+    // (threshold 5 for <= 50 nodes) and its ban-class signal is downgraded to a transient fault.
+    // That downgrade is not a real 5xx: it keeps the sink-only penalty and starts no 30s ban.
+    let nodes: Vec<String> = (1..=6).map(|i| format!("claude_vm:f{i}")).collect();
+    let eng = boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_fleet"),
+            queue_wait_ms: 0,
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, nk)| member(nk, &nk[10..], MemberRole::Active, i as i32 + 1))
+                .collect(),
+            ..Default::default()
+        },
+        nodes
+            .iter()
+            .map(|nk| node_cfg(nk, &nk[10..], 8, 10, 4, 8))
+            .collect(),
+        vec![],
+    );
+    for (i, nk) in nodes.iter().enumerate() {
+        let mut r = req(&format!("ban{i}"), "p_fleet", "m", &format!("sb{i}"));
+        r.is_admin_diagnostic = true;
+        r.pin_node_key = Some(CompactString::from(nk.as_str()));
+        let l = eng.acquire(r).await.unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::PermanentBan),
+            error_signature: Some("account_banned".to_owned()),
+            error_message: Some("account banned".to_owned()),
+            ..Default::default()
+        });
+    }
+    let (_, sink, perm, _) = eng.node_health_snapshot("claude_vm:f6");
+    assert!(!perm, "the breaker downgrades the 6th ban signal");
+    assert!(
+        sink > 0,
+        "the downgraded signal keeps the sink-only penalty"
+    );
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:f6"), (0, None, None));
+    assert!(eng.node_health_snapshot("claude_vm:f1").2);
+}
+
+#[tokio::test]
+async fn transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding() {
+    // A ban is a slot switch (§12-3 / §13.3): other sessions pinned to the banned node lose their
+    // L1 session pin; the L2 device binding stays until `expires_at_ms`.
+    let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let mut ra = ban_req("sa");
+    ra.machine_id = Some(CompactString::const_new("m_a"));
+    let a = eng.acquire(ra).await.unwrap();
+    let home = a.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: a.lease_id.clone(),
+    });
+    release_ok(&eng, &a.lease_id);
+    let count = |scope| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(scope),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .filter(|b| b.node_key == home)
+        .count()
+    };
+    assert_eq!(
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine)
+        ),
+        (1, 1)
+    );
+    seed_failure(&eng, "s5", "m", &home, ErrorClass::Server5xx, 502, Some(0)).await;
+    assert!(eng.transient_ban_snapshot(&home).0 > 0);
+    assert_eq!(
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine)
+        ),
+        (0, 1)
+    );
 }

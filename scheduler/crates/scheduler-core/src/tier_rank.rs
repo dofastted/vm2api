@@ -134,6 +134,12 @@ pub fn rank_candidates_with_context<'a, 'b>(
     for ((band, role_ord, Reverse(tier)), mut group) in buckets {
         // 2. Sort within `(restricted_band, member_role, weight_tier)`
         group.sort_by(|a, b| {
+            // Q1 = B: a half-open transient-ban probe goes first inside its own group (it never
+            // crosses `restricted_band` / `member_role` / `weight_tier`).
+            let probe_ord = b.is_ban_probe.cmp(&a.is_ban_probe);
+            if probe_ord != Ordering::Equal {
+                return probe_ord;
+            }
             let sa = &a.metrics;
             let sb = &b.metrics;
 
@@ -321,6 +327,9 @@ pub fn eligible_swrr_prefix_len(
     };
     if first.restricted_band != 0 || !first.metrics.has_free_seat() {
         return 0;
+    }
+    if first.is_ban_probe {
+        return 1;
     }
     if strategy == IntraTierStrategy::CacheFirst
         && machine_home.is_some_and(|hk| *hk == first.node_key)

@@ -14,6 +14,7 @@ pub mod pool_queue;
 pub mod session_gate;
 pub mod snapshot;
 pub mod tier_rank;
+pub mod transient_ban;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{EngineOptions, ExistingNodeAugment, SchedulerEngine};

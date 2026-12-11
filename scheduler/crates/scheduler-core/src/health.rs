@@ -8,14 +8,15 @@ use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
 use crate::node_state::{
-    ModelCooldownEntry, NodeRuntimeState, is_dataplane_hard_unschedulable_reason,
+    ModelCooldownEntry, NodeRuntimeState, TRANSIENT_BAN_MS, TransientBanHold,
+    is_dataplane_hard_unschedulable_reason,
 };
 use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
     ErrorClass, FailureReport, LeaseId, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
-    Provider, QuotaHeaders, RequestId, SchedulerEventKind, UnrestResponse,
+    Provider, QuotaHeaders, RequestId, SchedulerEventKind, TransientBanCause, UnrestResponse,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -87,6 +88,9 @@ pub struct PoisonNodeSnapshot {
     pub prev_consecutive_failures: u32,
     pub prev_sink_seq: u64,
     pub prev_sink_is_rate_limit: bool,
+    pub prev_transient_ban_until_ms: u64,
+    pub prev_transient_ban_cause: Option<TransientBanCause>,
+    pub prev_transient_ban_hold: Option<TransientBanHold>,
     pub prev_model_cooldown: Option<ModelCooldownEntry>,
     pub persisted_node_penalty: bool,
     pub persisted_model_penalty: bool,
@@ -158,6 +162,8 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
         }
     };
     consider(st.node_cooldown_until_ms);
+    // Expiry of the fixed transient ban window: wake RecoveryWait tickets and resolve it.
+    consider(st.transient_ban_until_ms);
     if let Some(tu) = st.temp_unschedulable_until_ms {
         consider(tu);
     }
@@ -389,6 +395,9 @@ pub fn apply_failure(
                 prev_consecutive_failures: st.consecutive_failures,
                 prev_sink_seq: st.sink_seq,
                 prev_sink_is_rate_limit: st.sink_is_rate_limit,
+                prev_transient_ban_until_ms: st.transient_ban_until_ms,
+                prev_transient_ban_cause: st.transient_ban_cause,
+                prev_transient_ban_hold: st.transient_ban_hold.clone(),
                 prev_model_cooldown: st.model_cooldowns.get(&model_snap_key).cloned(),
                 persisted_node_penalty: false,
                 persisted_model_penalty: false,
@@ -401,11 +410,13 @@ pub fn apply_failure(
 
     // 3. Apply cooldown / Sink state transitions under single non-nested NodeMutable lock.
     let mut emit_sunk = false;
+    let mut emit_ban: Option<TransientBanCause> = None;
     let mut emit_cooldown_detail: Option<String> = None;
     let mut penalty_to_persist: Option<NodePenaltyDto> = None;
 
     {
         let mut st = node_rt.inner.lock();
+        let was_ban_probe = st.is_half_open_probe_lease(&lease.lease_id);
         match effective_class {
             ErrorClass::RateLimit429 => {
                 let scope = resolve_cooldown_scope(lease, failure, true);
@@ -842,10 +853,11 @@ pub fn apply_failure(
             }
             ErrorClass::Timeout => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                st.sink_seq = seq;
-                emit_sunk = true;
-
+                // §12-1 with ted's Q3 = B: a pre-commit timeout no longer sinks the node. The
+                // c91ba3827 snowball guard keeps the staging: below the escalation threshold, or
+                // while a committed healthy stream is still in flight on this node, only the
+                // model is cooled (no sink, no node ban). Escalation bans the whole node for 30s
+                // (Unavailable); its expiry is resolved against the real recovery state (§13.2).
                 if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
                     || st.has_committed_in_flight()
                 {
@@ -912,6 +924,9 @@ pub fn apply_failure(
                         }
                     }
                 } else {
+                    // Node-level escalation: 30s transient ban on top of the existing ladder.
+                    st.apply_transient_ban(TransientBanCause::Timeout, now_ms);
+                    emit_ban = Some(TransientBanCause::Timeout);
                     let step = if lease.is_probe_one {
                         st.node_cooldown_step
                     } else {
@@ -958,12 +973,19 @@ pub fn apply_failure(
             | ErrorClass::Client4xx
             | ErrorClass::Unknown => {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                // Always sink failing nodes within their tier so repeated 5xx / proxy / transport
-                // faults (even with `retry_after_sec: Some(0)`) move to sub-bucket 2 instead of
-                // staying first-choice in sub-bucket 0.
-                let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                st.sink_seq = seq;
-                emit_sunk = true;
+                if effective_class == ErrorClass::Server5xx {
+                    // §12-1: 5xx (even with `retry_after_sec: Some(0)`) bans the node for 30s
+                    // instead of sinking it; expiry is resolved against the real recovery state.
+                    st.apply_transient_ban(TransientBanCause::Server5xx, now_ms);
+                    emit_ban = Some(TransientBanCause::Server5xx);
+                } else {
+                    // Sink proxy / transport / unknown faults within their tier so repeated
+                    // failures (even with `retry_after_sec: Some(0)`) move to sub-bucket 2
+                    // instead of staying first-choice in sub-bucket 0.
+                    let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    st.sink_seq = seq;
+                    emit_sunk = true;
+                }
 
                 if failure.retry_after_sec != Some(0) {
                     let step = if lease.is_probe_one {
@@ -1013,6 +1035,24 @@ pub fn apply_failure(
             | ErrorClass::RequestProtocol
             | ErrorClass::KernelBusy
             | ErrorClass::PermanentBan => {}
+        }
+        // Q1 = B: the single half-open probe failed with a transient fault -> ban again for 30s.
+        // The node is already banned, so Q3's model-level staging (and Transport's sink-only
+        // penalty) does not apply to its probe. Quota / auth / request faults keep their own
+        // handling; the node stays half-open and the next probe still passes those gates.
+        if was_ban_probe
+            && emit_ban.is_none()
+            && matches!(
+                effective_class,
+                ErrorClass::Timeout
+                    | ErrorClass::Server5xx
+                    | ErrorClass::Transport
+                    | ErrorClass::Unknown
+            )
+        {
+            let cause = st.transient_ban_cause.unwrap_or(TransientBanCause::Timeout);
+            st.apply_transient_ban(cause, now_ms);
+            emit_ban = Some(cause);
         }
         st.sync_fast(&node_rt.fast);
     }
@@ -1083,6 +1123,9 @@ pub fn apply_failure(
                     st.consecutive_failures = h.prev_consecutive_failures;
                     st.sink_seq = h.prev_sink_seq;
                     st.sink_is_rate_limit = h.prev_sink_is_rate_limit;
+                    st.transient_ban_until_ms = h.prev_transient_ban_until_ms;
+                    st.transient_ban_cause = h.prev_transient_ban_cause;
+                    st.transient_ban_hold = h.prev_transient_ban_hold.clone();
                     match &h.prev_model_cooldown {
                         Some(prev_mc) => {
                             st.model_cooldowns.insert(h.model.clone(), prev_mc.clone());
@@ -1135,6 +1178,18 @@ pub fn apply_failure(
             Some(lease.node_key.clone()),
             Some(lease.request_id.clone()),
             Some(sunk_reason.to_owned()),
+        );
+    }
+    if let Some(cause) = emit_ban {
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "transient_ban cause={} dur_ms={TRANSIENT_BAN_MS}",
+                cause.as_str()
+            )),
         );
     }
     if let Some(detail) = emit_cooldown_detail {
@@ -1252,6 +1307,7 @@ pub fn record_healthy_recovery(
     quota_group: Option<&str>,
     is_probe_one: bool,
     committed_lease_id: Option<&LeaseId>,
+    success_lease_id: Option<&LeaseId>,
     node_rt: &NodeRuntimeState,
     delta_ring: &DirtyDeltaRing,
     now_ms: u64,
@@ -1265,6 +1321,12 @@ pub fn record_healthy_recovery(
         if let Some(lid) = committed_lease_id {
             if st.live_leases.contains(lid) {
                 st.committed_leases.insert(lid.clone());
+            }
+        }
+        // Q1 = B: the half-open probe succeeded -> the transient ban is released.
+        if let Some(lid) = success_lease_id {
+            if st.release_transient_ban_on_probe_success(lid) {
+                cleared_active_cooldown = true;
             }
         }
         st.sink_seq = 0;
@@ -1400,10 +1462,14 @@ pub fn unrest_node(
                     }
                 }
                 None => {
-                    if st.node_cooldown_until_ms > 0 || st.permanent_unschedulable {
+                    if st.node_cooldown_until_ms > 0
+                        || st.permanent_unschedulable
+                        || st.has_transient_ban()
+                    {
                         cleared_cooldowns += 1;
                         cleared_scopes.push(CompactString::const_new("*"));
                     }
+                    st.clear_transient_ban();
                     st.node_cooldown_until_ms = 0;
                     st.node_cooldown_reason = None;
                     st.node_cooldown_step = 0;
@@ -1625,6 +1691,7 @@ mod tests {
             None,
             false,
             Some(&lid),
+            None,
             &rt,
             &delta_ring,
             1_000,
@@ -2104,6 +2171,7 @@ mod tests {
             Some("pro"),
             true,
             None,
+            None,
             &node,
             &delta,
             2_000,
@@ -2419,6 +2487,7 @@ mod tests {
             &lease.model,
             None,
             false,
+            None,
             None,
             &node,
             &delta_ring,

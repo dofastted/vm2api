@@ -18,7 +18,7 @@ use crate::health::{self, FailureVerdict, PoisonWindow};
 use crate::health_shadow::CredentialHealthTracker;
 use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS};
-use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::node_state::{ModelCooldownEntry, NodeRuntimeState, TransientBanHold};
 use crate::pool_queue::{
     AdmissionTicket, AdmissionTicketGuard, CooldownWakeupHeap, PoolQueueTable, ReservedSlot,
     TicketPriority,
@@ -26,6 +26,7 @@ use crate::pool_queue::{
 use crate::session_gate::{GateHoldGuard, SessionGateTable};
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank::{self, SwrrRound, TierBucketKey};
+use crate::transient_ban;
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -378,6 +379,8 @@ pub struct SchedulerEngine {
     provider_last_healthy: DashMap<Provider, AtomicU64>,
     pool_queues: PoolQueueTable,
     cooldown_wakeups: Arc<CooldownWakeupHeap>,
+    /// Nodes carrying an R1 transient ban (any phase); swept by `reap_expired` (R2).
+    transient_bans: DashMap<NodeKey, ()>,
     pool_last_probe_at_ms: DashMap<PoolId, Arc<AtomicU64>>,
     daily_ledger: DailySessionLedger,
     health_tracker: CredentialHealthTracker,
@@ -426,6 +429,7 @@ impl SchedulerEngine {
             provider_last_healthy: DashMap::new(),
             pool_queues: PoolQueueTable::new(),
             cooldown_wakeups: Arc::new(CooldownWakeupHeap::new()),
+            transient_bans: DashMap::new(),
             pool_last_probe_at_ms: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
             health_tracker: CredentialHealthTracker::new(),
@@ -592,7 +596,20 @@ impl SchedulerEngine {
             .reset_breaker(req.platform.as_str(), self.now_ms())
     }
 
+    /// Failure attribution (+ credential health) and R1 transient-ban registration.
     fn apply_failure_with_health(
+        &self,
+        lease: &ActiveLease,
+        failure: &FailureReport,
+        snap: &IndexedSnapshot,
+        now: u64,
+    ) -> FailureVerdict {
+        let verdict = self.apply_failure_with_health_inner(lease, failure, snap, now);
+        self.track_transient_ban(&lease.node_key);
+        verdict
+    }
+
+    fn apply_failure_with_health_inner(
         &self,
         lease: &ActiveLease,
         failure: &FailureReport,
@@ -690,8 +707,11 @@ impl SchedulerEngine {
         );
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
+            // Fleet breaker tripped: a ban-class signal is downgraded to a transient fault with
+            // no cooldown. It is not a real 5xx, so it keeps the pre-R1 penalty (sink only) and
+            // does NOT start the 30s transient ban (`Transport` shares that branch).
             let mut adjusted = failure.clone();
-            adjusted.error_class = ErrorClass::Server5xx;
+            adjusted.error_class = ErrorClass::Transport;
             adjusted.retry_after_sec = Some(0);
             return health::apply_failure(
                 lease,
@@ -901,6 +921,130 @@ impl SchedulerEngine {
             .clone()
     }
 
+    fn track_transient_ban(&self, node_key: &NodeKey) {
+        if self
+            .nodes
+            .get(node_key)
+            .is_some_and(|rt| rt.inner.lock().has_transient_ban())
+        {
+            self.transient_bans.insert(node_key.clone(), ());
+        }
+    }
+
+    /// R2 sweep (reaper tick): resolve every banned node whose window has ended, including
+    /// held / half-open ones whose recovery state may have changed since the last tick.
+    fn sweep_transient_bans(&self, now: u64) {
+        let keys: Vec<NodeKey> = self
+            .transient_bans
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for nk in keys {
+            if self.resolve_transient_ban(&nk, now) {
+                self.try_handoff_for_node(&nk);
+            }
+        }
+    }
+
+    /// R2: decide what an ended 30s ban does next (design §13.2, ted Q1 = B / Q2) and apply it.
+    /// No-op inside the fixed window. Returns `true` when the node became dispatchable again
+    /// (released, or newly half-open).
+    pub fn resolve_transient_ban(&self, node_key: &NodeKey, now: u64) -> bool {
+        let Some(rt) = self.nodes.get(node_key).map(|r| Arc::clone(&r)) else {
+            self.transient_bans.remove(node_key);
+            return false;
+        };
+        let observed_until = {
+            let st = rt.inner.lock();
+            if !st.has_transient_ban() {
+                drop(st);
+                self.transient_bans.remove(node_key);
+                return false;
+            }
+            if now < st.transient_ban_until_ms {
+                return false;
+            }
+            st.transient_ban_until_ms
+        };
+        let snap = self.config.load();
+        let node_cfg = snap.get_node(node_key);
+        // Lock order: credential-health tracker strictly before `NodeMutable`.
+        let enforce_decision = (self.credential_health_mode_for(node_key)
+            == CredentialHealthMode::Enforce)
+            .then(|| {
+                let verdict = self.health_tracker.verdict_for(node_key, now);
+                transient_ban::decide_enforce(verdict.as_ref(), now)
+            });
+        let mut st = rt.inner.lock();
+        if st.transient_ban_until_ms != observed_until {
+            // A new failure restarted the 30s window meanwhile.
+            return false;
+        }
+        let decision =
+            enforce_decision.unwrap_or_else(|| transient_ban::decide_fallback(&st, node_cfg, now));
+        let was_half_open = st.transient_ban_hold == Some(TransientBanHold::HalfOpen);
+        let before = (
+            st.transient_ban_until_ms,
+            st.transient_ban_hold.clone(),
+            st.transient_ban_wait,
+        );
+        let became_dispatchable = match decision {
+            transient_ban::BanExpiryDecision::Release => {
+                st.clear_transient_ban();
+                true
+            }
+            transient_ban::BanExpiryDecision::WaitUntil { until_ms, reason } => {
+                st.transient_ban_until_ms = until_ms;
+                st.transient_ban_hold = None;
+                st.transient_ban_wait = Some(reason);
+                st.ban_probe_lease = None;
+                false
+            }
+            transient_ban::BanExpiryDecision::HalfOpen => {
+                st.transient_ban_hold = Some(TransientBanHold::HalfOpen);
+                !was_half_open
+            }
+            transient_ban::BanExpiryDecision::Held(reason) => {
+                st.transient_ban_hold = Some(TransientBanHold::Held(reason));
+                st.ban_probe_lease = None;
+                false
+            }
+        };
+        let released = !st.has_transient_ban();
+        let changed = before
+            != (
+                st.transient_ban_until_ms,
+                st.transient_ban_hold.clone(),
+                st.transient_ban_wait,
+            );
+        st.sync_fast(&rt.fast);
+        drop(st);
+        if released {
+            self.transient_bans.remove(node_key);
+        }
+        if let transient_ban::BanExpiryDecision::WaitUntil { until_ms, .. } = decision {
+            self.cooldown_wakeups.schedule(until_ms, node_key.clone());
+        }
+        if changed {
+            let detail = match decision {
+                transient_ban::BanExpiryDecision::Release => "released".to_owned(),
+                transient_ban::BanExpiryDecision::HalfOpen => "half_open".to_owned(),
+                transient_ban::BanExpiryDecision::WaitUntil { until_ms, reason } => {
+                    format!("wait_until={until_ms} reason={reason}")
+                }
+                transient_ban::BanExpiryDecision::Held(reason) => format!("held={reason}"),
+            };
+            self.events.emit(
+                SchedulerEventKind::NodeCooldown,
+                None,
+                Some(node_key.clone()),
+                None,
+                Some(format!("transient_ban_expiry {detail}")),
+            );
+        }
+        became_dispatchable
+    }
+
     fn schedule_node_wakeup_if_needed(&self, node_key: &NodeKey, now_ms: u64) {
         if let Some(rt) = self.nodes.get(node_key) {
             if let Some(until_ms) = health::earliest_wakeup_for_node(&rt, now_ms) {
@@ -918,6 +1062,8 @@ impl SchedulerEngine {
             return 0;
         }
         for nk in &due {
+            // R2: a node whose transient-ban window just ended is resolved before handoff.
+            self.resolve_transient_ban(nk, now);
             self.try_handoff_for_node(nk);
             // Re-arm if the node still has a subsequent cooldown/reset timestamp in the future.
             self.schedule_node_wakeup_if_needed(nk, now);
@@ -4030,6 +4176,7 @@ impl SchedulerEngine {
                         || !st.active_hours_ok
                         || !st.proxy_ready
                         || !st.effective_crag_license_ok()
+                        || st.transient_ban_blocks_dispatch(now)
                         || (st.host_memory_pressure && !continuing)
                         || (st.new_sessions_blocked && !continuing_known_session)
                     {
@@ -4056,6 +4203,7 @@ impl SchedulerEngine {
             } else if node.node_type != NodeType::GeminiEnv
                 && !is_probe_one
                 && (st.node_cooldown_until_ms > now
+                    || st.transient_ban_blocks_dispatch(now)
                     || admission::active_model_cooldown(
                         &st,
                         &req.model,
@@ -4173,6 +4321,8 @@ impl SchedulerEngine {
                     st.probe_in_flight = true;
                     st.last_probe_at_ms = now.max(1);
                 }
+                // Q1 = B: claim the single half-open probe atomically with the reservation.
+                st.note_reserved_for_transient_ban(&id, now);
                 if !req.is_ephemeral_probe {
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
                     if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
@@ -4250,6 +4400,7 @@ impl SchedulerEngine {
                         req.is_ephemeral_probe,
                         is_probe_one,
                     );
+                    Self::undo_ban_probe_claim(rt, &lease_id);
                 }
                 return None;
             }
@@ -4325,6 +4476,16 @@ impl SchedulerEngine {
         st.sync_fast(&rt.fast);
     }
 
+    /// A reservation that never became a dispatched lease must not consume the half-open probe
+    /// turn (it would otherwise throttle the next probe by `BAN_PROBE_MIN_INTERVAL_MS`).
+    fn undo_ban_probe_claim(rt: &NodeRuntimeState, lease_id: &LeaseId) {
+        let mut st = rt.inner.lock();
+        if st.ban_probe_lease.as_ref() == Some(lease_id) {
+            st.ban_probe_lease = None;
+            st.ban_last_probe_at_ms = 0;
+        }
+    }
+
     fn rollback_reserved_slot(&self, slot: &ReservedSlot) {
         if let Some(acc_key) = slot.daily_account_key.as_deref() {
             self.daily_ledger.rollback(acc_key, &slot.lease_id);
@@ -4338,6 +4499,7 @@ impl SchedulerEngine {
                 slot.is_ephemeral_probe,
                 slot.is_probe_one,
             );
+            Self::undo_ban_probe_claim(&rt, &slot.lease_id);
         }
         self.try_handoff_for_node(&slot.node_key);
     }
@@ -4646,6 +4808,7 @@ impl SchedulerEngine {
                     member_role: member.member_role,
                     member_order: member.member_order,
                     is_probe_one: false,
+                    is_ban_probe: cls.ban_probe,
                     node_cfg: node,
                     node_rt: Some(Arc::clone(&rt)),
                     metrics,
@@ -4792,6 +4955,7 @@ impl SchedulerEngine {
                         slot.is_ephemeral_probe,
                         slot.is_probe_one,
                     );
+                    Self::undo_ban_probe_claim(rt, &slot.lease_id);
                     continue;
                 }
                 match ticket.tx.send(slot) {
@@ -4813,6 +4977,7 @@ impl SchedulerEngine {
                             unclaimed_slot.is_ephemeral_probe,
                             unclaimed_slot.is_probe_one,
                         );
+                        Self::undo_ban_probe_claim(rt, &unclaimed_slot.lease_id);
                     }
                 }
             } else {
@@ -5247,6 +5412,7 @@ impl SchedulerEngine {
                 lease_snapshot.quota_group.as_deref(),
                 lease_snapshot.is_probe_one,
                 Some(&lease_snapshot.lease_id),
+                Some(&lease_snapshot.lease_id),
                 &rt,
                 &self.delta_ring,
                 now,
@@ -5602,6 +5768,7 @@ impl SchedulerEngine {
                     lease.quota_group.as_deref(),
                     lease.is_probe_one,
                     None,
+                    Some(&lease.lease_id),
                     &rt,
                     &self.delta_ring,
                     now,
@@ -6019,6 +6186,7 @@ impl SchedulerEngine {
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.prune_reset_watermarks(now);
+        self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();
 
@@ -6456,6 +6624,28 @@ impl SchedulerEngine {
                 )
             })
             .unwrap_or((0, 0, false, 0))
+    }
+
+    /// Helper for tests: `(transient_ban_until_ms, cause, hold)` of a node (R1/R2).
+    pub fn transient_ban_snapshot(
+        &self,
+        node_key: &str,
+    ) -> (
+        u64,
+        Option<scheduler_proto::TransientBanCause>,
+        Option<TransientBanHold>,
+    ) {
+        self.nodes
+            .get(node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (
+                    st.transient_ban_until_ms,
+                    st.transient_ban_cause,
+                    st.transient_ban_hold.clone(),
+                )
+            })
+            .unwrap_or((0, None, None))
     }
 
     /// Helper for tests to check poison tracker entry count.

@@ -233,6 +233,23 @@ impl UnavailableReason {
     }
 }
 
+/// Fault class that put a node into the fixed 30s transient ban (design §12-1 / §13.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransientBanCause {
+    Timeout,
+    Server5xx,
+}
+
+impl TransientBanCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Server5xx => "server_5xx",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntraTierStrategy {

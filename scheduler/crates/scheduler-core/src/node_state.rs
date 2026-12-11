@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource,
+    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource, TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -316,6 +316,51 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+
+    // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
+    /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
+    pub transient_ban_until_ms: u64,
+    pub transient_ban_cause: Option<TransientBanCause>,
+    /// Post-expiry decision recorded by `SchedulerEngine::resolve_transient_ban`; `None` while
+    /// the window is running or until the expired window has been resolved (still banned).
+    pub transient_ban_hold: Option<TransientBanHold>,
+    /// Lease currently probing a half-open node (in flight while it is in `live_leases`).
+    pub ban_probe_lease: Option<LeaseId>,
+    pub ban_last_probe_at_ms: u64,
+    /// Why an expired window was extended (`credential_auto`, `node_cooldown`, `quota_park`);
+    /// `None` inside the original 30s window.
+    pub transient_ban_wait: Option<&'static str>,
+}
+
+/// Fixed transient ban for Timeout / Server5xx (ted, design §13.2: "ban 30秒").
+pub const TRANSIENT_BAN_MS: u64 = 30_000;
+/// Minimum gap between two half-open probes on the same node (ted, Q1 = B).
+pub const BAN_PROBE_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// What an expired transient ban is still waiting for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransientBanHold {
+    /// credential-health still holds an Account-scoped `Recovery::Probe` finding: one real
+    /// request may probe the node (at most one in flight, >= 1s apart); success releases it.
+    HalfOpen,
+    /// Not released: `Recovery::UserAction` / `Recovery::Manual`, or (off/shadow) an invalid
+    /// account / permanent ban. Re-evaluated on every sweep.
+    Held(&'static str),
+}
+
+/// Scheduling view of the transient ban at `now`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransientBanPhase {
+    Clear,
+    /// Unavailable. `until_ms` is `Some` inside the fixed window, `None` when held or not yet
+    /// resolved after expiry.
+    Banned {
+        until_ms: Option<u64>,
+    },
+    /// Half-open: dispatchable only as the single probe.
+    HalfOpen {
+        probe_ready: bool,
+    },
 }
 
 impl Default for NodeMutable {
@@ -375,11 +420,103 @@ impl Default for NodeMutable {
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            transient_ban_until_ms: 0,
+            transient_ban_cause: None,
+            transient_ban_hold: None,
+            ban_probe_lease: None,
+            ban_last_probe_at_ms: 0,
+            transient_ban_wait: None,
         }
     }
 }
 
 impl NodeMutable {
+    /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
+    pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
+        self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
+        self.transient_ban_cause = Some(cause);
+        self.transient_ban_hold = None;
+        self.ban_probe_lease = None;
+        self.ban_last_probe_at_ms = 0;
+        self.transient_ban_wait = None;
+    }
+
+    pub fn clear_transient_ban(&mut self) {
+        self.transient_ban_until_ms = 0;
+        self.transient_ban_cause = None;
+        self.transient_ban_hold = None;
+        self.ban_probe_lease = None;
+        self.ban_last_probe_at_ms = 0;
+        self.transient_ban_wait = None;
+    }
+
+    #[inline]
+    pub fn has_transient_ban(&self) -> bool {
+        self.transient_ban_until_ms != 0
+    }
+
+    #[inline]
+    pub fn ban_probe_in_flight(&self) -> bool {
+        self.ban_probe_lease
+            .as_ref()
+            .is_some_and(|l| self.live_leases.contains(l))
+    }
+
+    pub fn transient_ban_phase(&self, now_ms: u64) -> TransientBanPhase {
+        if self.transient_ban_until_ms == 0 {
+            return TransientBanPhase::Clear;
+        }
+        if now_ms < self.transient_ban_until_ms {
+            return TransientBanPhase::Banned {
+                until_ms: Some(self.transient_ban_until_ms),
+            };
+        }
+        match self.transient_ban_hold {
+            Some(TransientBanHold::HalfOpen) => TransientBanPhase::HalfOpen {
+                probe_ready: !self.ban_probe_in_flight()
+                    && (self.ban_last_probe_at_ms == 0
+                        || now_ms.saturating_sub(self.ban_last_probe_at_ms)
+                            >= BAN_PROBE_MIN_INTERVAL_MS),
+            },
+            Some(TransientBanHold::Held(_)) | None => TransientBanPhase::Banned { until_ms: None },
+        }
+    }
+
+    /// `true` unless the node is ban-free or a half-open probe may be dispatched right now.
+    #[inline]
+    pub fn transient_ban_blocks_dispatch(&self, now_ms: u64) -> bool {
+        !matches!(
+            self.transient_ban_phase(now_ms),
+            TransientBanPhase::Clear | TransientBanPhase::HalfOpen { probe_ready: true }
+        )
+    }
+
+    /// Record a successful reservation: if the node is half-open, that lease becomes its probe.
+    pub fn note_reserved_for_transient_ban(&mut self, lease_id: &LeaseId, now_ms: u64) {
+        if matches!(
+            self.transient_ban_phase(now_ms),
+            TransientBanPhase::HalfOpen { probe_ready: true }
+        ) {
+            self.ban_probe_lease = Some(lease_id.clone());
+            self.ban_last_probe_at_ms = now_ms.max(1);
+        }
+    }
+
+    /// `true` when `lease_id` is the probe of a half-open transient ban.
+    #[inline]
+    pub fn is_half_open_probe_lease(&self, lease_id: &LeaseId) -> bool {
+        self.ban_probe_lease.as_ref() == Some(lease_id)
+            && self.transient_ban_hold == Some(TransientBanHold::HalfOpen)
+    }
+
+    /// The half-open probe `lease_id` succeeded: release the ban. Returns `true` if released.
+    pub fn release_transient_ban_on_probe_success(&mut self, lease_id: &LeaseId) -> bool {
+        if self.is_half_open_probe_lease(lease_id) {
+            self.clear_transient_ban();
+            return true;
+        }
+        false
+    }
     #[inline]
     pub fn effective_crag_license_ok(&self) -> bool {
         self.crag_license_ok || self.bypass_crag_license_gate
@@ -438,6 +575,7 @@ impl NodeMutable {
             || self.quota_override_live.is_some()
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()
+            || self.transient_ban_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
