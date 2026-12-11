@@ -420,6 +420,38 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("offline")
 }
 
+/// Returns `true` when the account behind a node is invalid, the only runtime state that may
+/// drop L2 device stickiness (design §12-3: "device 粘性只有账号无效失效，其余等到期"):
+/// - `permanent_unschedulable` (permanent ban, incl. enforce `CredentialState::Banned`);
+/// - `schedulable = false` set by an operator (`manual_off`, `schedulable_false`,
+///   `manual_disabled`, see `is_crag_side_unschedulable_reason`);
+/// - `schedulable = false` whose reason the shared panel classifier maps to `AuthDead` or
+///   `PermanentBan` (auth_dead, verification_required, reauth_required, oauth_revoked,
+///   location/client unsupported, ineligible, ...).
+///
+/// Timed states never count: `auth_error` / `ban_suspected` cooldowns, temp parks, the
+/// transient ban, `proxy_ready = false`, CRAG license, `Offline` / `BanSuspected` reasons.
+pub(crate) fn is_node_state_account_invalid(st: &NodeMutable) -> bool {
+    if st.permanent_unschedulable {
+        return true;
+    }
+    if st.effective_schedulable() {
+        return false;
+    }
+    let reason = st.unschedulable_reason.as_deref();
+    let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "manual_off" | "schedulable_false" | "manual_disabled"
+    ) {
+        return true;
+    }
+    matches!(
+        classify_unschedulable_reason(reason),
+        UnavailableReason::AuthDead | UnavailableReason::PermanentBan
+    )
+}
+
 /// Returns `true` when runtime node state is hard-unavailable for scheduling
 /// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
 /// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).

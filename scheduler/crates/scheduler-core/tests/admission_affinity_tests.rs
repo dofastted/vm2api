@@ -6566,8 +6566,14 @@ async fn handoff_pool_orders_waiters_by_tier_band_role_reset_and_enforces_band0_
 }
 
 #[tokio::test]
-async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_generation() {
-    let eng = SchedulerEngine::new(EngineOptions::default());
+async fn slot_switch_releases_l1_keeps_l2_until_expiry() {
+    // §12-3: a slot switch releases only the L1 session pin; the L2 device binding stays on
+    // its home until `expires_at_ms`, even after the switched turn commits elsewhere.
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_000_000));
+    let eng = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    );
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep_sw_atom"),
         role: Role::Leader,
@@ -6576,6 +6582,7 @@ async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_ge
             config_version: 1,
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_sw_atom"),
+                machine_ttl_seconds: 60,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
@@ -6638,7 +6645,8 @@ async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_ge
     });
     assert_eq!(l2_before.bindings[0].node_key, "claude_vm:vm1");
 
-    // Turn 2: acquires vm1, then switches on 429 -> unbinds L1 + L2 from vm1, bumps reset_generation!
+    // Turn 2: acquires vm1, then switches on 429 -> unbinds L1 from vm1 (L2 stays), bumps
+    // reset_generation!
     let t2 = eng
         .acquire(base_req(
             "t2_atom",
@@ -6686,7 +6694,7 @@ async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_ge
         "switch must bump reset_generation watermark"
     );
 
-    // L1 & L2 bindings to vm1 must both be unbound immediately upon switch.
+    // L1 binding to vm1 is released immediately upon switch; L2 stays on vm1.
     let l1_mid = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s_atom")),
@@ -6705,19 +6713,36 @@ async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_ge
         machine_id: Some(CompactString::const_new("m_atom")),
         ..Default::default()
     });
-    assert!(
+    assert_eq!(
         l2_mid
             .bindings
             .iter()
-            .all(|b| b.node_key != "claude_vm:vm1"),
-        "L2 machine stick must unbind from vm1 on switch: {:?}",
-        l2_mid.bindings
+            .map(|b| b.node_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claude_vm:vm1"],
+        "L2 machine stick must stay on vm1 after a slot switch"
     );
 
     eng.commit(CommitRequest {
         lease_id: switched.lease_id.clone(),
     });
     release_ok(&eng, &switched.lease_id);
+    let machine_home = |eng: &SchedulerEngine| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(StickyScopeKind::Machine),
+            machine_id: Some(CompactString::const_new("m_atom")),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .map(|b| b.node_key.to_string())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        machine_home(&eng),
+        vec!["claude_vm:vm1".to_owned()],
+        "committing the switched turn on vm2 must not move the live L2 home"
+    );
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
         drained
@@ -6727,6 +6752,154 @@ async fn switch_unbinds_l1_and_l2_sticky_bumps_watermark_and_increments_reset_ge
         "switch must persist bumped session reset watermark: {:?}",
         drained.sticky_reset_watermarks
     );
+
+    // The binding ends at its own `expires_at_ms`; after that the next fresh session from the
+    // machine binds wherever it lands.
+    clock.advance_ms(59_000);
+    assert_eq!(machine_home(&eng), vec!["claude_vm:vm1".to_owned()]);
+    clock.advance_ms(2_000);
+    assert!(
+        machine_home(&eng).is_empty(),
+        "L2 must lapse at expires_at_ms"
+    );
+    let t3 = eng
+        .acquire(base_req(
+            "t3_atom",
+            "pool_sw_atom",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_atom_new",
+            Some("m_atom"),
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: t3.lease_id.clone(),
+    });
+    release_ok(&eng, &t3.lease_id);
+    assert_eq!(
+        machine_home(&eng),
+        vec![t3.selected_node.node_key.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn account_invalid_clears_l2() {
+    // Only an invalid account (auth_dead / permanent ban / operator disable) or node removal may
+    // drop L2; every other hard-unavailable state releases L1 only (§12-3).
+    let bind = |reason: Option<&'static str>, permanent: bool| async move {
+        let eng = SchedulerEngine::new(EngineOptions::default());
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep_inv"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool_inv"),
+                    members: vec![
+                        member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
+                        member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
+                    ],
+                    ..Default::default()
+                }],
+                nodes: vec![
+                    node_cfg(
+                        "claude_vm:vm1",
+                        NodeType::ClaudeVm,
+                        "vm1",
+                        Provider::Anthropic,
+                        10,
+                        4,
+                        4,
+                    ),
+                    node_cfg(
+                        "claude_vm:vm2",
+                        NodeType::ClaudeVm,
+                        "vm2",
+                        Provider::Anthropic,
+                        5,
+                        4,
+                        4,
+                    ),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let t1 = eng
+            .acquire(base_req(
+                "t1_inv",
+                "pool_inv",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s_inv",
+                Some("m_inv"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(t1.selected_node.node_key, "claude_vm:vm1");
+        eng.commit(CommitRequest {
+            lease_id: t1.lease_id.clone(),
+        });
+        release_ok(&eng, &t1.lease_id);
+        if permanent {
+            eng.release(ReleaseRequest {
+                lease_id: eng
+                    .acquire(base_req(
+                        "t2_inv",
+                        "pool_inv",
+                        "claude-sonnet-4",
+                        ModelFamily::Claude,
+                        "s_inv",
+                        Some("m_inv"),
+                    ))
+                    .await
+                    .unwrap()
+                    .lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(403),
+                error_class: Some(ErrorClass::PermanentBan),
+                error_signature: Some("permission_error".to_owned()),
+                error_message: Some("This organization has been disabled.".to_owned()),
+                ..Default::default()
+            });
+        } else {
+            eng.update_telemetry(TelemetryBatchRequest {
+                source: TelemetrySource::DataPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            });
+        }
+        let count = |scope| {
+            eng.query_sticky(&StickyQuery {
+                scope_kind: Some(scope),
+                ..Default::default()
+            })
+            .bindings
+            .iter()
+            .filter(|b| b.node_key == "claude_vm:vm1")
+            .count()
+        };
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine),
+        )
+    };
+
+    // Account invalid -> L1 and L2 both cleared.
+    for reason in ["auth_dead", "verification_required", "manual_off"] {
+        assert_eq!(bind(Some(reason), false).await, (0, 0), "{reason}");
+    }
+    assert_eq!(bind(None, true).await, (0, 0), "permanent ban");
+    // Hard-unavailable but account still valid -> only L1 released.
+    for reason in ["proxy_not_ready", "env_offline", "ban_suspected"] {
+        assert_eq!(bind(Some(reason), false).await, (0, 1), "{reason}");
+    }
 }
 
 #[tokio::test]

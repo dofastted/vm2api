@@ -280,6 +280,15 @@ impl TopologyOverlayState {
 
 type SnapshotEvictions = (SmallVec<[NodeKey; 8]>, SmallVec<[(PoolId, NodeKey); 8]>);
 
+/// What an unbind clears (design §12-3): a slot switch / ban / temporary unschedulable / sticky
+/// escape releases only the L1 session pin; L2 device stickiness is dropped only when the node
+/// is removed or its account is invalid (`admission::is_node_state_account_invalid`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnbindScope {
+    SessionOnly,
+    SessionAndDevice,
+}
+
 fn user_action_unschedulable_reason(action: credential_health::UserAction) -> &'static str {
     match action {
         credential_health::UserAction::Reauth => "reauth_required",
@@ -1316,7 +1325,7 @@ impl SchedulerEngine {
         }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
-                self.unbind_all_sticks_for_node(nk);
+                self.unbind_sticks_for_unavailable_node(None, nk);
             }
         }
         for (pid, nk) in &evict_pool_nodes {
@@ -1534,21 +1543,29 @@ impl SchedulerEngine {
 
         // 7. Evict hydrated sticky bindings targeting nodes/members that are already
         //    explicitly disabled or hard-unavailable in config / penalties / initial telemetry.
-        let mut evict_nodes: SmallVec<[NodeKey; 8]> = SmallVec::new();
+        let mut evict_nodes: SmallVec<[(NodeKey, UnbindScope); 8]> = SmallVec::new();
         for node in &snap_ref.raw.nodes {
             if !node.enabled {
-                evict_nodes.push(node.node_key.clone());
+                evict_nodes.push((node.node_key.clone(), UnbindScope::SessionAndDevice));
             }
         }
         for entry in self.nodes.iter() {
             let nk = entry.key().clone();
             let node_cfg = snap_ref.get_node(&nk);
-            let is_hard_unavail = {
+            let (is_hard_unavail, account_invalid) = {
                 let st = entry.value().inner.lock();
-                admission::is_node_state_hard_unavailable(&st, node_cfg, now)
+                (
+                    admission::is_node_state_hard_unavailable(&st, node_cfg, now),
+                    admission::is_node_state_account_invalid(&st),
+                )
             };
-            if is_hard_unavail && !evict_nodes.contains(&nk) {
-                evict_nodes.push(nk);
+            if is_hard_unavail && !evict_nodes.iter().any(|(k, _)| *k == nk) {
+                let scope = if account_invalid {
+                    UnbindScope::SessionAndDevice
+                } else {
+                    UnbindScope::SessionOnly
+                };
+                evict_nodes.push((nk, scope));
             }
         }
         let mut evict_pool_nodes: SmallVec<[(PoolId, NodeKey); 8]> = SmallVec::new();
@@ -1559,11 +1576,17 @@ impl SchedulerEngine {
                 }
             }
         }
-        for nk in &evict_nodes {
-            self.unbind_sticks_matching_with_watermark(None, nk, false, now);
+        for (nk, scope) in &evict_nodes {
+            self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
         for (pid, nk) in &evict_pool_nodes {
-            self.unbind_sticks_matching_with_watermark(Some(pid), nk, false, now);
+            self.unbind_sticks_matching_with_watermark(
+                Some(pid),
+                nk,
+                UnbindScope::SessionAndDevice,
+                false,
+                now,
+            );
         }
 
         self.bootstrapped.store(true, Ordering::Release);
@@ -1826,15 +1849,27 @@ impl SchedulerEngine {
         }
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &evict_nodes {
-            self.unbind_sticks_matching_with_watermark(None, nk, false, now);
+            self.unbind_sticks_matching_with_watermark(
+                None,
+                nk,
+                UnbindScope::SessionAndDevice,
+                false,
+                now,
+            );
         }
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
-                self.unbind_all_sticks_for_node(nk);
+                self.unbind_sticks_for_unavailable_node(None, nk);
             }
         }
         for (pid, nk) in &evict_pool_nodes {
-            self.unbind_sticks_matching_with_watermark(Some(pid), nk, false, now);
+            self.unbind_sticks_matching_with_watermark(
+                Some(pid),
+                nk,
+                UnbindScope::SessionAndDevice,
+                false,
+                now,
+            );
         }
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -1974,7 +2009,7 @@ impl SchedulerEngine {
         }
 
         for nk in &unschedulable_nodes {
-            self.unbind_all_sticks_for_node(nk);
+            self.unbind_sticks_for_unavailable_node(None, nk);
         }
 
         for upd in &req.nodes {
@@ -2303,7 +2338,7 @@ impl SchedulerEngine {
         let hard_unavail =
             self.is_node_hard_unavailable(&old_lease.node_key, Some(failure_snap.as_ref()), now);
         if hard_unavail {
-            self.unbind_all_sticks_for_node(&old_lease.node_key);
+            self.unbind_sticks_for_unavailable_node(None, &old_lease.node_key);
         }
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
@@ -2437,14 +2472,46 @@ impl SchedulerEngine {
         admission::is_node_state_hard_unavailable(&st, node_cfg, now_ms)
     }
 
+    /// Whether the account behind `node_key` is invalid (deleted is handled by config eviction),
+    /// i.e. whether L2 device stickiness may be dropped together with L1.
+    fn node_account_invalid(&self, node_key: &NodeKey) -> bool {
+        self.nodes
+            .get(node_key)
+            .is_some_and(|rt| admission::is_node_state_account_invalid(&rt.inner.lock()))
+    }
+
+    /// Unbind sticks on a node that just became hard-unavailable: L1 always, L2 only when the
+    /// account is invalid (§12-3).
+    fn unbind_sticks_for_unavailable_node(&self, pool_filter: Option<&PoolId>, node_key: &NodeKey) {
+        let scope = if self.node_account_invalid(node_key) {
+            UnbindScope::SessionAndDevice
+        } else {
+            UnbindScope::SessionOnly
+        };
+        self.unbind_sticks_matching_with_watermark(
+            pool_filter,
+            node_key,
+            scope,
+            true,
+            self.now_ms(),
+        );
+    }
+
     fn unbind_sticks_matching(&self, pool_filter: Option<&PoolId>, node_key: &NodeKey) {
-        self.unbind_sticks_matching_with_watermark(pool_filter, node_key, true, self.now_ms());
+        self.unbind_sticks_matching_with_watermark(
+            pool_filter,
+            node_key,
+            UnbindScope::SessionAndDevice,
+            true,
+            self.now_ms(),
+        );
     }
 
     fn unbind_sticks_matching_with_watermark(
         &self,
         pool_filter: Option<&PoolId>,
         node_key: &NodeKey,
+        scope: UnbindScope,
         record_watermark: bool,
         now: u64,
     ) {
@@ -2519,7 +2586,11 @@ impl SchedulerEngine {
             self.prune_reset_watermarks(now);
         }
 
-        // 3. Evict all L2 machine sticks homed on `node_key`.
+        // 3. Evict all L2 machine sticks homed on `node_key` — only when the node is removed or
+        //    its account is invalid; every other unbind leaves L2 to its own `expires_at_ms`.
+        if scope == UnbindScope::SessionOnly {
+            return;
+        }
         let machine_keys: Vec<ScopedMachineKey> = self
             .machine_sticks
             .iter()
@@ -2718,23 +2789,11 @@ impl SchedulerEngine {
         }
     }
 
+    /// Slot switch after a node fault: release the L1 session pin (+ held seat) and bump the
+    /// session reset watermark. L2 device stickiness stays until its own `expires_at_ms` (§12-3);
+    /// only node removal or an invalid account clears it.
     fn unbind_lease_sticks_on_fault(&self, lease: &ActiveLease, now: u64) {
         let removed_gen = self.unbind_session_stick_for_node(&lease.session_key, &lease.node_key);
-        if let Some(mid) = lease.machine_id.as_deref().filter(|s| !s.is_empty()) {
-            let m_key = ScopedMachineKey::new(&lease.resolved_pool_id, lease.model_family, mid);
-            if self
-                .machine_sticks
-                .remove_if(&m_key, |_, v| v.home_node == lease.node_key)
-                .is_some()
-            {
-                self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
-                    scope_kind: StickyScopeKind::Machine,
-                    pool_id: m_key.pool_id,
-                    model_family: m_key.model_family,
-                    identity_id: m_key.machine_id,
-                });
-            }
-        }
         if !lease.session_key.session_id.is_empty() {
             let mut bumped = BTreeMap::new();
             let scope_key =
@@ -5348,7 +5407,15 @@ impl SchedulerEngine {
                         lease_snapshot.model_family,
                         mid,
                     );
-                    let dto = {
+                    // §12-3: a live L2 device binding is never moved to another node by a commit
+                    // (slot switch, ban, cooldown, spill all land here); it only ends at its own
+                    // `expires_at_ms` or when node removal / an invalid account clears it.
+                    let held_elsewhere = self.machine_sticks.get(&m_key).is_some_and(|e| {
+                        e.home_node != lease_snapshot.node_key && now <= e.expires_at_ms
+                    });
+                    let dto = if held_elsewhere {
+                        None
+                    } else {
                         let mut entry =
                             self.machine_sticks.entry(m_key.clone()).or_insert_with(|| {
                                 MachineStick {
@@ -5371,9 +5438,11 @@ impl SchedulerEngine {
                         entry.last_seen_ms = now;
                         entry.expires_at_ms = now.saturating_add(mach_ttl_ms);
                         entry.hits = entry.hits.saturating_add(1);
-                        entry.to_dto(&m_key)
+                        Some(entry.to_dto(&m_key))
                     };
-                    self.delta_ring.record_sticky_upsert(dto);
+                    if let Some(dto) = dto {
+                        self.delta_ring.record_sticky_upsert(dto);
+                    }
                 }
             }
         }
@@ -5597,7 +5666,7 @@ impl SchedulerEngine {
                         Some(failure_snap.as_ref()),
                         now,
                     ) {
-                        self.unbind_all_sticks_for_node(&lease.node_key);
+                        self.unbind_sticks_for_unavailable_node(None, &lease.node_key);
                     }
                 }
             }
