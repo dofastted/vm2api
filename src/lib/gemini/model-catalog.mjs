@@ -636,6 +636,60 @@ export function collapseAntigravityModels(
   return result
 }
 
+/**
+ * Per-environment scheduler `model_allowlist` for Gemini nodes, keyed by environment id.
+ *
+ * Gemini nodes are registered with an empty `supported_models` (wildcard), so the Rust
+ * scheduler used to place a `gemini-4-neon` / `gemini-4-carbon-high` request on an account
+ * whose catalog has only `gemini-4-hydrogen-*` (Antigravity Starter / AI Pro trial). That
+ * account's worker answers 404 "requested model tier '...' is unavailable in worker catalog"
+ * and the attempt stops without trying another account.
+ *
+ * Only an environment whose catalog lacks a Google model that another environment serves
+ * gets an allowlist: every raw id it lists, the public ids those collapse into, and the
+ * aliases that resolve to them. Every other environment (and one with no catalog yet) stays
+ * a wildcard, so model names the catalog does not spell (aliases, prefixes) keep routing
+ * exactly as before; at worst they skip the restricted accounts.
+ */
+export function geminiEnvModelAllowlists(envs) {
+  const perEnv = new Map()
+  const googleUnion = new Set()
+  for (const env of Array.isArray(envs) ? envs : []) {
+    const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
+    if (!id) continue
+    const raw = Array.isArray(env?.models) ? env.models : Array.isArray(env?.account?.models) ? env.account.models : []
+    const models = [...new Set(raw.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()))]
+    if (!models.length) continue
+    const collapsed = collapseAntigravityModels(models, { catalogIndex: indexAccountModelCatalog(env?.account) })
+    const googlePublic = new Set()
+    for (const entry of collapsed) {
+      if (entry.provider === 'google') {
+        googlePublic.add(entry.publicId.toLowerCase())
+        googleUnion.add(entry.publicId.toLowerCase())
+      }
+    }
+    perEnv.set(id, { models, collapsed, googlePublic })
+  }
+  const out = new Map()
+  for (const [id, { models, collapsed, googlePublic }] of perEnv) {
+    let complete = true
+    for (const publicId of googleUnion) {
+      if (!googlePublic.has(publicId)) {
+        complete = false
+        break
+      }
+    }
+    if (complete) continue
+    const allow = new Set(models)
+    for (const entry of collapsed) allow.add(entry.publicId)
+    for (const [alias, target] of Object.entries(GEMINI_MODEL_ALIASES)) {
+      if (allow.has(target)) allow.add(alias)
+    }
+    out.set(id, [...allow])
+  }
+  return out
+}
+
 function parseInboundRequestModel(rawRequested, aliasMap = null) {
   const raw = String(rawRequested || '').trim()
   if (!raw) return null
