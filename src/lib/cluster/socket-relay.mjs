@@ -25,31 +25,55 @@ export class SocketRelay {
    * from dialGate, or null to use the SSH link.
    * `docker` is set only by the Docker bridge owner; kernel/worker sockets
    * must never be opened through Docker's daemon-only dial-stdio transport.
-   * @param {{ socketPath: string, remotePath: string|(() => Promise<string>), getClient: () => import('ssh2').Client|null, docker?: boolean, dialDirect?: () => Promise<{ sock: import('node:net').Socket, ready: Promise<unknown> }|null>, logger?: Pick<Console, 'warn'> }} opts
+   * `canBind` says whether this process may (re)bind `socketPath`. Blue/green: once a controller has
+   * handed over, the path belongs to the new leader; rebinding it from the draining controller steals
+   * the path, and when that process exits the file is left with no listener (ECONNREFUSED for every
+   * docker/kernel call on that node until someone rebinds it).
+   * @param {{ socketPath: string, remotePath: string|(() => Promise<string>), getClient: () => import('ssh2').Client|null, docker?: boolean, dialDirect?: () => Promise<{ sock: import('node:net').Socket, ready: Promise<unknown> }|null>, canBind?: () => boolean, logger?: Pick<Console, 'warn'> }} opts
    */
-  constructor({ socketPath, remotePath, getClient, docker = false, dialDirect = null, logger = console }) {
+  constructor({
+    socketPath,
+    remotePath,
+    getClient,
+    docker = false,
+    dialDirect = null,
+    canBind = () => true,
+    logger = console,
+  }) {
     this.socketPath = socketPath
     this.remotePath = remotePath
     this.getClient = getClient
     this.docker = docker
     this.dialDirect = dialDirect
+    this.canBind = canBind
     this.logger = logger
     this.server = null
     this.listening = false
     this.error = null
     this.active = new Set()
     this._boundIno = null
+    this._bound = null
   }
 
-  /** Listening and our own bound socket inode is still present at `socketPath`. */
+  /**
+   * Listening and the socket file at `socketPath` is still the one we bound. The inode number alone
+   * is not enough: a peer that unlinks our file and binds its own often gets the freed inode number
+   * back, so dev + ino + ctime identify the file.
+   */
   alive() {
     if (!this.listening) return false
     try {
-      const st = fs.lstatSync(this.socketPath)
-      return st.isSocket() && (this._boundIno == null || st.ino === this._boundIno)
+      return this._isOurs(fs.lstatSync(this.socketPath))
     } catch {
       return false
     }
+  }
+
+  _isOurs(st) {
+    if (!st?.isSocket?.()) return false
+    const b = this._bound
+    if (!b) return this._boundIno == null || st.ino === this._boundIno
+    return st.ino === b.ino && st.dev === b.dev && st.ctimeMs === b.ctimeMs
   }
 
   snapshot() {
@@ -63,6 +87,8 @@ export class SocketRelay {
   }
 
   async restart() {
+    // A controller that handed over must not touch the path at all, not even stop() it.
+    if (!this.canBind()) throw notLeaderError(this.socketPath)
     await this.stop()
     this.error = null
     await this.start()
@@ -83,6 +109,7 @@ export class SocketRelay {
 
   async _listen() {
     if (this.server) return
+    if (!this.canBind()) throw notLeaderError(this.socketPath)
     const dir = path.dirname(this.socketPath)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.chmodSync(dir, 0o700)
@@ -109,9 +136,12 @@ export class SocketRelay {
     }
     fs.chmodSync(this.socketPath, 0o600)
     try {
-      this._boundIno = fs.lstatSync(this.socketPath).ino
+      const st = fs.lstatSync(this.socketPath)
+      this._boundIno = st.ino
+      this._bound = { ino: st.ino, dev: st.dev, ctimeMs: st.ctimeMs }
     } catch {
       this._boundIno = null
+      this._bound = null
     }
     server.on('error', (err) => this.logger.warn(`[cluster] relay ${this.socketPath}: ${err.message}`))
     this.listening = true
@@ -209,12 +239,19 @@ export class SocketRelay {
       return
     }
     const boundIno = this._boundIno
+    const bound = this._bound
     this._boundIno = null
-    let currentIno = null
+    this._bound = null
+    let current = null
     try {
-      currentIno = fs.lstatSync(this.socketPath).ino
+      current = fs.lstatSync(this.socketPath)
     } catch {}
-    if (boundIno != null && currentIno != null && currentIno !== boundIno) {
+    const ours = (st) => {
+      if (!st) return false
+      if (bound) return st.ino === bound.ino && st.dev === bound.dev && st.ctimeMs === bound.ctimeMs
+      return boundIno == null || st.ino === boundIno
+    }
+    if ((bound || boundIno != null) && current && !ours(current)) {
       // Successor already bound a new inode at `socketPath`; `server.close()` in libuv
       // unlinks by filename, so leave the old fd unref'd without touching successor's socket.
       server?.unref?.()
@@ -222,10 +259,13 @@ export class SocketRelay {
     }
     if (server) await new Promise((resolve) => server.close(() => resolve()))
     try {
-      const afterIno = fs.lstatSync(this.socketPath).ino
-      if (boundIno == null || afterIno === boundIno) {
-        fs.rmSync(this.socketPath, { force: true })
-      }
+      if (ours(fs.lstatSync(this.socketPath))) fs.rmSync(this.socketPath, { force: true })
     } catch {}
   }
+}
+
+function notLeaderError(socketPath) {
+  const err = new Error(`not the leader controller; leaving ${socketPath} to the leader`)
+  err.code = 'relay_not_leader'
+  return err
 }
