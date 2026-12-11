@@ -66,7 +66,11 @@ import {
   stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { normalizeGeminiPoolStrategy, normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT, isTransientUnschedulableReason } from '../gemini/slot-prefs.mjs'
+import {
+  DEFAULT_GEMINI_WEIGHT,
+  geminiAccountBlockingErrorReason,
+  isTransientUnschedulableReason,
+} from '../gemini/slot-prefs.mjs'
 import {
   getGeminiPolicyAliasMap,
   isGeminiSeriesId,
@@ -407,7 +411,8 @@ export function inferModelFamily(model, protocol = '') {
     .toLowerCase()
     .replace(/^models\//, '')
   if (m) {
-    if (m.startsWith('ag-')) return 'gemini'
+    if (m.startsWith('ag-claude-') || m.startsWith('antigravity-claude-')) return 'other'
+    if (m.startsWith('anti-claude-') || m.startsWith('ag-')) return 'gemini'
     if (m.startsWith('claude')) return 'claude'
     if (m.startsWith('gemini') || m.startsWith('imagen') || m.startsWith('veo') || m.startsWith('gemma')) {
       return 'gemini'
@@ -881,9 +886,11 @@ function geminiUnschedulableReason(env) {
   if (env?.oauth_imported === true) return 'oauth_imported'
   if (env?.auth_state && env.auth_state !== 'authorized') return `auth_${env.auth_state}`
   if (env?.account && typeof env.account === 'object') {
-    if (env.account.state === 'reauth_required') return 'reauth_required'
+    const blockingErr = geminiAccountBlockingErrorReason(env.account)
+    if (blockingErr) return blockingErr
     const elig = typeof env.account.eligibility === 'string' ? env.account.eligibility.trim().toLowerCase() : ''
     if (elig === 'verification_required') return 'verification_required'
+    if (elig === 'location_unsupported') return 'location_unsupported'
     if (elig === 'ineligible' || env.account.ineligible === true) return 'account_ineligible'
   }
   if (env?.schedulable === false) {
@@ -1308,6 +1315,8 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
   const wantLower = cleaned.toLowerCase()
   const wantStripped = stripAntigravityPrefix(cleaned).toLowerCase()
   const hadAgPrefix = wantLower.startsWith('ag-')
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-')) return false
+  if (/^claude-/i.test(cleaned)) return false
   return rawModels.some((entry) => {
     const eLower = String(entry || '')
       .trim()
@@ -1317,7 +1326,7 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
     if (eLower === wantLower) return true
     const eStripped = stripAntigravityPrefix(eLower)
     if (hadAgPrefix && eStripped === wantStripped) return true
-    if (allowUnprefixedGemini3p && eStripped === wantStripped) return true
+    if (allowUnprefixedGemini3p && eStripped === wantStripped && !/^claude-/i.test(wantStripped)) return true
     return false
   })
 }
@@ -4910,7 +4919,7 @@ export class SchedulerRuntime {
             continue
           }
         } else if (nodeCfg.node_type === 'gemini_env') {
-          if (!allowUnprefixedGemini3p && (modelFamily === 'claude' || modelFamily === 'openai')) continue
+          if (modelFamily === 'claude' || (!allowUnprefixedGemini3p && modelFamily === 'openai')) continue
           if (inv?.item && !geminiEnvServesModelLocal(inv.item, model, { allowUnprefixedGemini3p, requestedEffort }))
             continue
         } else if (nodeCfg.node_type === 'api_endpoint') {

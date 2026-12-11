@@ -97,6 +97,7 @@ import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscr
 import {
   DEFAULT_GEMINI_WEIGHT,
   createGeminiSlotPrefs,
+  geminiAccountBlockingErrorReason,
   mergeGeminiSlotPrefsIntoEnvs,
   normalizeGoogleUpstreamReason,
   parseGeminiDisplayName,
@@ -1367,6 +1368,17 @@ function environmentView(
       return null
     }
     if (hostEligibilitySupersededBySuccess) return null
+    const hostBlockingErr = geminiAccountBlockingErrorReason(rawAccountView)
+    if (hostBlockingErr) {
+      return {
+        reason: hostBlockingErr,
+        ...(rawAccountView.error_message ? { detail: rawAccountView.error_message } : {}),
+        error_code:
+          rawAccountView.error_code ||
+          (hostBlockingErr === 'oauth_client_mismatch' ? 'gemini_oauth_client_mismatch' : 'gemini_oauth_required'),
+        upstream_status: rawAccountView.http_status ?? (hostBlockingErr === 'oauth_client_mismatch' ? 503 : 401),
+      }
+    }
     if (rawAccountView.eligibility === 'verification_required') {
       return {
         reason: 'verification_required',
@@ -1511,7 +1523,8 @@ function environmentView(
   if (effectiveUnschedulable && !effectiveUnschedulable.permanent) {
     const r = String(slotPref?.unschedulable_reason ?? effectiveUnschedulable.reason ?? '').toLowerCase()
     if (/permanent_ban|account_suspended|tos_disabled/.test(r)) unavailableReasons.add('permanent_ban')
-    else if (/reauth|auth|credential|ineligible|verification|location/.test(r)) unavailableReasons.add('auth_dead')
+    else if (/reauth|oauth|auth|credential|ineligible|verification|location/.test(r))
+      unavailableReasons.add('auth_dead')
     else if (/proxy/.test(r)) unavailableReasons.add('proxy_not_ready')
     else if (/license/.test(r)) unavailableReasons.add('license_invalid')
     else unavailableReasons.add('hard_fault_cooldown')
@@ -2060,6 +2073,7 @@ export async function warmGeminiEnvironments({
 
 const AUTO_RECOVERABLE_UNSCHEDULABLE_REASONS = new Set([
   'reauth_required',
+  'oauth_client_mismatch',
   'verification_required',
   'location_unsupported',
   'ineligible',
@@ -2250,6 +2264,7 @@ export function reconcileGeminiAccountCheck(
     } catch {}
   }
 
+  const blockingErr = geminiAccountBlockingErrorReason(account)
   if (authState === 'reauth_required' || account?.state === 'reauth_required') {
     const endDetail = account?.error_message || account?.error_code || 'Google OAuth 凭证已失效，需重新授权'
     if (slotPrefs?.markUnschedulable) {
@@ -2279,6 +2294,41 @@ export function reconcileGeminiAccountCheck(
         grant_dead: true,
       })
       .catch(() => {})
+  } else if (blockingErr === 'oauth_client_mismatch') {
+    const endDetail =
+      account?.error_message || account?.error_code || 'OAuth 客户端凭证与刷新令牌不匹配，请重新授权或校准客户端'
+    if (slotPrefs?.markUnschedulable) {
+      slotPrefs.markUnschedulable(envId, 'oauth_client_mismatch', endDetail, {
+        error_code: account?.error_code || 'gemini_oauth_client_mismatch',
+        upstream_status: Number.isSafeInteger(account?.http_status) ? account.http_status : 503,
+      })
+      changed = true
+    }
+    if (geminiScheduler?.syncAccountQuotaState && account) {
+      geminiScheduler.syncAccountQuotaState(envId, account)
+    }
+    try {
+      lifecycleTracker?.onCredentialStateChange?.({
+        slotId,
+        provider: 'gemini',
+        isHealthy: false,
+        state: 'oauth_client_mismatch',
+      })
+    } catch {}
+    void healthRt
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('gemini_env', envId),
+        source: 'kernel_health',
+        http_status: Number.isSafeInteger(account?.http_status) ? account.http_status : 503,
+        error_code: account?.error_code || 'gemini_oauth_client_mismatch',
+        grant_dead: true,
+      })
+      .catch(() => {})
+  } else if (blockingErr === 'reauth_required') {
+    if (geminiScheduler?.syncAccountQuotaState && account) {
+      geminiScheduler.syncAccountQuotaState(envId, account)
+      changed = true
+    }
   } else if (eligibility && BLOCKING_CHECK_ELIGIBILITIES.has(eligibility)) {
     const confirmedBan = eligibility === 'ineligible' ? confirmedGeminiCheckBanReason(account) : null
     if (confirmedBan) {
@@ -7655,6 +7705,9 @@ function findCatalogModel(models, requestedId, { allowUnprefixedNonGemini = fals
   if (exact) return exact
   const activePolicy = getGeminiModelPolicy()
   const aliasMap = getGeminiPolicyAliasMap(activePolicy)
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-') || /^claude-/i.test(raw)) {
+    return null
+  }
   if (!allowUnprefixedNonGemini && !isAntigravityRoutedModel(raw) && !Object.hasOwn(aliasMap, wantLower)) {
     return null
   }

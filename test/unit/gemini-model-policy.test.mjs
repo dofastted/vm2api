@@ -109,13 +109,17 @@ test('v4 Google production policy migrates only enabled lowest defaults, preserv
   setGeminiModelPolicyTestHooks({ settings })
   try {
     const migrated = loadGeminiModelPolicy()
-    assert.equal(migrated.seed_version, 5)
-    assert.equal(settings.store.gemini_model_policy.seed_version, 5)
+    assert.equal(migrated.seed_version, 6)
+    assert.equal(settings.store.gemini_model_policy.seed_version, 6)
     assert.equal(migrated.source, 'google')
-    assert.deepEqual(Object.keys(migrated.models).sort(), Object.keys(models).sort(), 'v4 does not backfill seeds')
+    const expectedMigratedKeys = Object.keys(models)
+      .map((k) => (k.startsWith('ag-claude-') ? `anti-${k.slice(3)}` : k))
+      .sort()
+    assert.deepEqual(Object.keys(migrated.models).sort(), expectedMigratedKeys, 'v4 does not backfill seeds')
     for (const [id, original] of Object.entries(models)) {
+      const targetId = id.startsWith('ag-claude-') ? `anti-${id.slice(3)}` : id
       const changed = ['gemini-4-neon', 'gemini-4-carbon', 'ag-claude-opus-4-6'].includes(id)
-      const actual = migrated.models[id]
+      const actual = migrated.models[targetId]
       assert.equal(actual.params.default_effort, changed ? 'medium' : original.params.default_effort, id)
       assert.equal(actual.params.default_effort_pinned, original.params.default_effort_pinned, `${id} pin`)
       assert.equal(actual.enabled, original.enabled, `${id} enabled`)
@@ -323,16 +327,16 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
     const seed = seedGeminiPolicy()
     assert.equal(seed.platform, 'google')
     assert.equal(seed.seed_version, GEMINI_SEED_VERSION)
-    assert.equal(seed.seed_version, 5)
+    assert.equal(seed.seed_version, 6)
     assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
     assert.equal(seed.allow_third_party_models, true)
 
     const ids = Object.keys(seed.models).sort()
     assert.deepEqual(ids, [
-      'ag-claude-haiku-4-5',
-      'ag-claude-opus-4-6',
-      'ag-claude-sonnet-4-6',
       'ag-gpt-oss-120b-medium',
+      'anti-claude-haiku-4-5',
+      'anti-claude-opus-4-6',
+      'anti-claude-sonnet-4-6',
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
       'gemini-2.5-pro',
@@ -350,7 +354,7 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
     for (const id of ids) {
       if (id.startsWith('gemini-')) {
         assert.equal(abstractGeminiModelId(id, 'google').isTiered, false, `${id} must be a clean base ID`)
-      } else if (id.startsWith('ag-claude-')) {
+      } else if (id.startsWith('anti-claude-')) {
         assert.equal(abstractGeminiModelId(id, 'anthropic').isTiered, false, `${id} must be a clean base ID`)
       }
     }
@@ -368,21 +372,21 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
     assert.deepEqual(seed.models['gemini-3.7-flash'].capabilities.supported_efforts, ['low', 'medium', 'high'])
     assert.deepEqual(seed.models['gemini-3.6-flash'].capabilities.supported_efforts, ['low', 'medium', 'high'])
     assert.deepEqual(seed.models['gemini-3.1-pro'].capabilities.supported_efforts, ['low', 'medium', 'high'])
-    assert.deepEqual(seed.models['ag-claude-opus-4-6'].capabilities.supported_efforts, [
+    assert.deepEqual(seed.models['anti-claude-opus-4-6'].capabilities.supported_efforts, [
       'low',
       'medium',
       'high',
       'xhigh',
     ])
-    assert.deepEqual(seed.models['ag-claude-sonnet-4-6'].capabilities.supported_efforts, ['low', 'medium', 'high'])
-    assert.deepEqual(seed.models['ag-claude-haiku-4-5'].capabilities.supported_efforts, [])
+    assert.deepEqual(seed.models['anti-claude-sonnet-4-6'].capabilities.supported_efforts, ['low', 'medium', 'high'])
+    assert.deepEqual(seed.models['anti-claude-haiku-4-5'].capabilities.supported_efforts, [])
     assert.deepEqual(seed.models['ag-gpt-oss-120b-medium'].capabilities.supported_efforts, ['low', 'medium', 'high'])
     assert.equal(seed.models['gemini-3.1-pro'].enabled, true)
     assert.equal(seed.models['gemini-3.7-flash'].enabled, true)
     assert.equal(seed.models['gemini-3.6-flash'].enabled, true)
-    assert.equal(seed.models['ag-claude-opus-4-6'].enabled, true)
-    assert.equal(seed.models['ag-claude-sonnet-4-6'].enabled, true)
-    assert.equal(seed.models['ag-claude-haiku-4-5'].enabled, true)
+    assert.equal(seed.models['anti-claude-opus-4-6'].enabled, true)
+    assert.equal(seed.models['anti-claude-sonnet-4-6'].enabled, true)
+    assert.equal(seed.models['anti-claude-haiku-4-5'].enabled, true)
     assert.equal(seed.models['ag-gpt-oss-120b-medium'].enabled, true)
     assert.equal(seed.models['gemini-2.5-pro'].enabled, false)
     assert.equal(seed.models['gemini-2.5-flash'].enabled, false)
@@ -390,7 +394,7 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
 
     for (const [id, row] of Object.entries(seed.models)) {
       assert.equal(isAntigravityPolicyModelId(id), true, `${id} should be an Antigravity policy id`)
-      if (id.startsWith('ag-claude-')) {
+      if (id.startsWith('anti-claude-')) {
         assert.equal(row.family, 'claude')
       } else if (id.startsWith('ag-gpt-')) {
         assert.equal(row.family, 'openai')
@@ -408,7 +412,7 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
         assert.deepEqual(row.capabilities.supported_efforts, [])
         assert.equal(row.capabilities.thinking.supported, false)
         assert.equal(row.capabilities.effort.supported, false)
-      } else if (id === 'ag-claude-haiku-4-5') {
+      } else if (id === 'anti-claude-haiku-4-5') {
         assert.equal(row.enabled, true)
         assert.equal(row.params.default_effort, 'off')
         assert.equal(row.capabilities.thinking.supported, true)
@@ -446,12 +450,12 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
       'gemini-3.1-flash-image',
       'nano-banana-2',
       'models/nano-banana-2',
-      'ag-claude-opus-4-6',
-      'ag-claude-opus-4-6-thinking',
-      'ag-claude-sonnet-4-6',
-      'ag-claude-sonnet-4-6-high',
-      'ag-claude-sonnet-4.6',
-      'ag-claude-haiku-4-5',
+      'anti-claude-opus-4-6',
+      'anti-claude-opus-4-6-thinking',
+      'anti-claude-sonnet-4-6',
+      'anti-claude-sonnet-4-6-high',
+      'anti-claude-sonnet-4.6',
+      'anti-claude-haiku-4-5',
       'ag-gpt-oss-120b-medium',
     ]) {
       assert.equal(isDefaultSupportedGeminiModel(okId), true, `${okId} must be default-supported`)
@@ -482,17 +486,19 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
       'gemini-3.5-flash-lite',
       'claude-sonnet-5-5',
       'gpt-5.4',
+      'ag-claude-opus-4-6',
+      'ag-claude-sonnet-4-6',
     ]) {
       assert.equal(isDefaultSupportedGeminiModel(badId), false, `${badId} must NOT be default-supported`)
       if (badId !== 'gemini-3.8-flash-xhigh' && !isAntigravityThirdPartyId(badId)) {
         assert.equal(isGeminiModelEnabled(seed, badId), false, `${badId} must be disabled by default policy`)
       }
     }
-    // When allow_third_party_models is false, ALL 3P models (even seeded ag-claude-*) are fail-closed; non-chat 3P is always blocked
+    // When allow_third_party_models is false, ALL 3P models (even seeded anti-claude-*) are fail-closed; non-chat 3P is always blocked
     const disabled3p = { ...seed, allow_third_party_models: false }
     for (const tpId of [
-      'ag-claude-opus-4-6',
-      'ag-claude-sonnet-4-6',
+      'anti-claude-opus-4-6',
+      'anti-claude-sonnet-4-6',
       'ag-gpt-oss-120b-medium',
       'claude-sonnet-5-5',
       'gpt-5.4',
@@ -514,14 +520,15 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
     assert.equal(isSyncableGeminiCatalogId('gemini-4-neon'), true)
     assert.equal(isSyncableGeminiCatalogId('gemini-3.1-flash-image'), true)
     assert.equal(isSyncableGeminiCatalogId('claude-opus-4-6-thinking'), true)
-    assert.equal(isSyncableGeminiCatalogId('ag-claude-sonnet-4-6'), true)
+    assert.equal(isSyncableGeminiCatalogId('anti-claude-sonnet-4-6'), true)
+    assert.equal(isSyncableGeminiCatalogId('ag-claude-sonnet-4-6'), false)
     assert.equal(resolveGeminiPolicyEntry('nano-banana-2')?.id, 'gemini-3.1-flash-image')
-    assert.equal(resolveGeminiPolicyEntry('claude-opus-4-6-thinking')?.id, 'ag-claude-opus-4-6')
+    assert.equal(resolveGeminiPolicyEntry('claude-opus-4-6-thinking')?.id, 'anti-claude-opus-4-6')
     assert.equal(resolveGeminiDefaultEffort('gemini-3.1-flash-image'), 'off')
     assert.equal(resolveGeminiDefaultEffort('nano-banana-2'), 'off')
     assert.equal(resolveGeminiDefaultEffort('gemini-4-neon'), 'medium')
-    assert.equal(resolveGeminiDefaultEffort('ag-claude-opus-4-6'), 'medium')
-    assert.equal(resolveGeminiDefaultEffort('ag-claude-haiku-4-5'), 'off')
+    assert.equal(resolveGeminiDefaultEffort('anti-claude-opus-4-6'), 'medium')
+    assert.equal(resolveGeminiDefaultEffort('anti-claude-haiku-4-5'), 'off')
     assert.equal(resolveGeminiDefaultEffort('gemini-4-neon', { availableTiers: ['medium', 'high'] }), 'medium')
     assert.equal(resolveGeminiDefaultEffort('claude-sonnet-5-5'), null)
   } finally {
@@ -529,7 +536,7 @@ test('gemini-model-policy v5 seeds clean base Google & Antigravity ag-* models a
   }
 })
 
-test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merges efforts, backfills agy/Claude defaults', () => {
+test('loadGeminiModelPolicy migrates v1/v2 DB to v6: collapses tiered keys, merges efforts, backfills agy/Claude defaults', () => {
   const settings = makeMemorySettings({
     gemini_model_policy: {
       version: 1,
@@ -568,7 +575,7 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merg
   setGeminiModelPolicyTestHooks({ settings })
   try {
     const migrated = loadGeminiModelPolicy({ force: true })
-    assert.equal(migrated.seed_version, 5)
+    assert.equal(migrated.seed_version, 6)
     assert.equal(migrated.allow_third_party_models, true)
     assert.equal(migrated.models['gemini-4-neon-disabled'], undefined)
     assert.equal(migrated.models['gemini-4-neon-high'], undefined)
@@ -591,9 +598,9 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merg
     assert.equal(migrated.models['gemini-3.1-pro'].enabled, true)
     assert.equal(migrated.models['gemini-3.7-flash'].enabled, true)
     assert.equal(migrated.models['gemini-3.6-flash'].enabled, true)
-    assert.equal(migrated.models['ag-claude-opus-4-6'].enabled, true)
-    assert.equal(migrated.models['ag-claude-sonnet-4-6'].enabled, true)
-    assert.equal(migrated.models['ag-claude-haiku-4-5'].enabled, true)
+    assert.equal(migrated.models['anti-claude-opus-4-6'].enabled, true)
+    assert.equal(migrated.models['anti-claude-sonnet-4-6'].enabled, true)
+    assert.equal(migrated.models['anti-claude-haiku-4-5'].enabled, true)
     assert.equal(migrated.models['ag-gpt-oss-120b-medium'].enabled, true)
     assert.equal(migrated.models['gemini-3.1-flash-image'].enabled, true)
     assert.equal(migrated.models['gemini-3.1-flash-image'].params.default_effort, 'off')
@@ -606,7 +613,7 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merg
     assert.equal(migrated.models['gemini-2.5-flash'].enabled, false)
     assert.equal(migrated.models['gemini-2.5-flash'].params.default_effort, 'medium')
     assert.equal(migrated.models['gemini-3-pro-image'].enabled, false)
-    assert.equal(settings.store.gemini_model_policy.seed_version, 5)
+    assert.equal(settings.store.gemini_model_policy.seed_version, 6)
 
     // Panel v2 policy keeps operator enabled flags & pinned medium, while collapsing tiered keys and backfilling new v4 models
     const panelSettings = makeMemorySettings({
@@ -629,7 +636,7 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merg
     })
     setGeminiModelPolicyTestHooks({ settings: panelSettings })
     const kept = loadGeminiModelPolicy({ force: true })
-    assert.equal(kept.seed_version, 5)
+    assert.equal(kept.seed_version, 6)
     assert.equal(kept.allow_third_party_models, true)
     assert.equal(kept.models['gemini-3-flash'].enabled, true)
     assert.equal(kept.models['gemini-3-flash'].params.default_effort, 'medium')
@@ -640,16 +647,16 @@ test('loadGeminiModelPolicy migrates v1/v2 DB to v5: collapses tiered keys, merg
     assert.equal(kept.models['gemini-4-carbon'].enabled, true)
     assert.equal(kept.models['gemini-4-carbon'].params.default_effort, 'medium')
     assert.equal(kept.models['gemini-4-neon-disabled'], undefined)
-    assert.equal(kept.models['ag-claude-sonnet-4-6'].enabled, true)
+    assert.equal(kept.models['anti-claude-sonnet-4-6'].enabled, true)
     assert.equal(isGeminiModelEnabled(kept, 'gemini-3-flash'), true)
     assert.equal(isGeminiModelEnabled(kept, 'gemini-4-neon'), false)
 
-    // Once on v4, saving allow_third_party_models: false persists across reload
+    // Once on v6, saving allow_third_party_models: false persists across reload
     saveGeminiModelPolicy({ ...kept, allow_third_party_models: false })
     const reloadedFalse = loadGeminiModelPolicy({ force: true })
-    assert.equal(reloadedFalse.seed_version, 5)
+    assert.equal(reloadedFalse.seed_version, 6)
     assert.equal(reloadedFalse.allow_third_party_models, false)
-    assert.equal(isGeminiModelEnabled(reloadedFalse, 'ag-claude-sonnet-4-6'), false)
+    assert.equal(isGeminiModelEnabled(reloadedFalse, 'anti-claude-sonnet-4-6'), false)
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }
@@ -701,8 +708,8 @@ test('syncGeminiIdsIntoPolicy merges tiered slugs into base rows, updates suppor
     assert.equal(updated.models['gemini-4.5-pro'].capabilities.min_effort, 'medium')
     assert.equal(updated.models['gemini-4.5-pro'].params.default_effort, 'medium')
     assert.equal(updated.models['gemini-4.5-pro'].capabilities.context_window, 2_000_000)
-    assert.ok(updated.models['ag-claude-sonnet-4-6'])
-    assert.equal(updated.models['ag-claude-sonnet-4-6'].enabled, true)
+    assert.ok(updated.models['anti-claude-sonnet-4-6'])
+    assert.equal(updated.models['anti-claude-sonnet-4-6'].enabled, true)
     assert.ok(updated.models['ag-gpt-oss-120b-medium'])
 
     // Subsequent discovery of a lower tier keeps the unpinned default at preferred medium
@@ -725,7 +732,7 @@ test('syncGeminiIdsIntoPolicy merges tiered slugs into base rows, updates suppor
     assert.equal(updated.models['tab_flash_lite_preview'], undefined)
     assert.equal(updated.models['gemini-embedding-001'], undefined)
     assert.ok(getGeminiPolicyCatalogIds().includes('gemini-4.5-pro'))
-    assert.ok(getGeminiPolicyCatalogIds().includes('ag-claude-sonnet-4-6'))
+    assert.ok(getGeminiPolicyCatalogIds().includes('anti-claude-sonnet-4-6'))
     assert.equal(
       listGeminiPolicyModels().some((m) => m.id === 'gemini-4-argon'),
       false,
@@ -737,7 +744,8 @@ test('syncGeminiIdsIntoPolicy merges tiered slugs into base rows, updates suppor
     assert.equal(isGeminiModelEnabled('gemini-4-argon'), false)
     assert.equal(isGeminiModelEnabled('gemini-4.5-pro'), false)
     assert.equal(isGeminiModelEnabled('gemini-3-flash'), false)
-    assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6-high'), true)
+    assert.equal(isGeminiModelEnabled('anti-claude-sonnet-4-6-high'), true)
+    assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6-high'), false)
 
     // Operator can explicitly enable a synced model, edit aliases/max_tokens, or disable third-party models
     updated.models['gemini-4.5-pro'].enabled = true
@@ -750,13 +758,13 @@ test('syncGeminiIdsIntoPolicy merges tiered slugs into base rows, updates suppor
     assert.equal(isGeminiModelEnabled('g45p'), true)
     assert.equal(getGeminiModelPolicy().models['gemini-4.5-pro'].params.max_tokens_default, 32768)
     assert.equal(getGeminiModelPolicy().models['gemini-4.5-pro'].params.max_tokens_cap, 131072)
-    assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6-high'), false)
+    assert.equal(isGeminiModelEnabled('anti-claude-sonnet-4-6-high'), false)
     assert.equal(isGeminiModelEnabled('ag-tab_flash_lite_preview'), false)
 
     resetGeminiModelPolicy()
     assert.equal(resolveGeminiDefaultEffort('gemini-4-neon'), 'medium')
     assert.equal(isGeminiModelEnabled('gemini-4-argon'), true)
-    assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6-high'), true)
+    assert.equal(isGeminiModelEnabled('anti-claude-sonnet-4-6-high'), true)
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }
@@ -958,8 +966,8 @@ test('resolveUpstreamModel and Gemini scheduler respect default_effort, aliases,
     assert.equal(ids.includes('tab_flash_lite_preview'), false)
     assert.equal(ids.includes('gemini-4-neon'), true)
     assert.equal(ids.includes('gemini-3.1-flash-image'), true)
-    assert.equal(ids.includes('ag-claude-opus-4-6'), true)
-    assert.equal(ids.includes('ag-claude-haiku-4-5'), true)
+    assert.equal(ids.includes('anti-claude-opus-4-6'), true)
+    assert.equal(ids.includes('anti-claude-haiku-4-5'), true)
 
     await assert.rejects(
       () =>
@@ -1103,15 +1111,15 @@ test('syncGeminiCatalog collapses tiered slot models into clean base policy entr
     assert.equal(res.ids.includes('gemini-4-neon-low'), false)
     assert.equal(res.ids.includes('gemini-4-neon-high'), false)
     assert.ok(res.ids.includes('gemini-3.1-flash-image'))
-    assert.ok(res.ids.includes('ag-claude-sonnet-4-6'))
-    assert.ok(res.ids.includes('ag-claude-opus-5'))
+    assert.ok(res.ids.includes('anti-claude-sonnet-4-6'))
+    assert.ok(res.ids.includes('anti-claude-opus-5'))
     assert.ok(res.ids.includes('ag-gpt-oss-120b-medium'))
     assert.equal(res.ids.includes('gemini-4.2-pro'), false)
     assert.equal(res.ids.includes('gemini-4.9-api-only'), false)
     assert.equal(getGeminiModelPolicy().models['gemini-4-neon-low'], undefined)
     assert.equal(getGeminiModelPolicy().models['gemini-4-neon-high'], undefined)
     assert.deepEqual(getGeminiModelPolicy().models['gemini-4-neon'].capabilities.supported_efforts, ['low', 'high'])
-    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-5']?.enabled, true)
+    assert.equal(getGeminiModelPolicy().models['anti-claude-opus-5']?.enabled, true)
     assert.equal(getGeminiModelPolicy().models['gemini-4.2-pro']?.enabled, false)
     assert.equal(getGeminiModelPolicy().models['gemini-4.9-api-only']?.enabled, false)
     assert.equal(getGeminiModelPolicy().models['gemini-4-neon-disabled'], undefined)
@@ -1121,7 +1129,7 @@ test('syncGeminiCatalog collapses tiered slot models into clean base policy entr
     assert.equal(res.ids.includes('gpt-oss-120b-medium'), false)
     assert.equal(res.ids.includes('gemini-embedding-001'), false)
     assert.equal(resolveGeminiDefaultEffort('gemini-4.2-pro'), 'medium')
-    assert.equal(resolveGeminiDefaultEffort('ag-claude-opus-5'), 'medium')
+    assert.equal(resolveGeminiDefaultEffort('anti-claude-opus-5'), 'medium')
     assert.equal(resolveGeminiDefaultEffort('gemini-3.1-flash-image'), 'off')
     assert.equal(settings.store.model_catalog_sync?.gemini?.status, 'ok')
   } finally {
@@ -1232,9 +1240,9 @@ test('model-catalog abstraction helpers protect 3P models, capability suffixes, 
     isTiered: false,
     provider: 'anthropic',
   })
-  assert.deepEqual(abstractGeminiModelId('ag-claude-sonnet-4.6-medium'), {
-    rawId: 'ag-claude-sonnet-4.6-medium',
-    baseId: 'ag-claude-sonnet-4-6',
+  assert.deepEqual(abstractGeminiModelId('anti-claude-sonnet-4.6-medium'), {
+    rawId: 'anti-claude-sonnet-4.6-medium',
+    baseId: 'anti-claude-sonnet-4-6',
     effort: 'medium',
     isTiered: true,
     provider: 'anthropic',
@@ -1270,8 +1278,8 @@ test('model-catalog abstraction helpers protect 3P models, capability suffixes, 
     [
       { id: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'], provider: 'google' },
       { id: 'ag-gpt-oss-120b-medium', efforts: [], provider: 'openai' },
-      { id: 'ag-claude-sonnet-4-6', efforts: ['high'], provider: 'anthropic' },
-      { id: 'ag-claude-opus-4-6', efforts: ['high'], provider: 'anthropic' },
+      { id: 'anti-claude-sonnet-4-6', efforts: ['high'], provider: 'anthropic' },
+      { id: 'anti-claude-opus-4-6', efforts: ['high'], provider: 'anthropic' },
     ],
   )
   assert.deepEqual(
@@ -1366,14 +1374,14 @@ test('buildGeminiPublicModelEntry outputs full Anthropic 2026 /v1/models capabil
     assert.equal(nb2.capabilities.thinking.supported, false)
     assert.equal(nb2.capabilities.effort.supported, false)
 
-    const haiku3p = buildGeminiPublicModelEntry('ag-claude-haiku-4-5-20251001')
+    const haiku3p = buildGeminiPublicModelEntry('anti-claude-haiku-4-5-20251001')
     assert.equal(haiku3p.owned_by, 'anthropic')
     assert.equal(haiku3p.capabilities.thinking_mode, 'enabled_only')
     assert.equal(haiku3p.capabilities.thinking.types.adaptive.supported, false)
     assert.equal(haiku3p.capabilities.thinking.types.enabled.supported, true)
     assert.equal(haiku3p.capabilities.effort.supported, false)
 
-    const sonnet3p = buildGeminiPublicModelEntry('ag-claude-sonnet-4-6-high', {
+    const sonnet3p = buildGeminiPublicModelEntry('anti-claude-sonnet-4-6-high', {
       supportedEfforts: ['low', 'medium', 'high'],
     })
     assert.equal(sonnet3p.capabilities.thinking_mode, 'adaptive_or_enabled')
@@ -1446,7 +1454,7 @@ test('SSOT format profile & thinking resolver cover level/budget/adaptive/effort
 
     // 4. Anthropic-on-Antigravity Haiku downgrades unsupported adaptive -> enabled budget & strips effort
     const haikuAdaptive = resolveThinkingFormatForModel(
-      'ag-claude-haiku-4-5-20251001',
+      'anti-claude-haiku-4-5-20251001',
       { thinkingType: 'adaptive', effort: 'high' },
       { target: 'antigravity' },
     )
@@ -1456,7 +1464,7 @@ test('SSOT format profile & thinking resolver cover level/budget/adaptive/effort
     assert.equal(haikuAdaptive.outputEffort, null)
 
     const sonnetAdaptive = resolveThinkingFormatForModel(
-      'ag-claude-sonnet-4.6',
+      'anti-claude-sonnet-4.6',
       { thinkingType: 'adaptive', effort: 'high' },
       { target: 'antigravity' },
     )
@@ -1510,27 +1518,29 @@ test('SSOT format profile & thinking resolver cover level/budget/adaptive/effort
     assert.equal(previewFallback?.upstreamModel, 'gemini-3.1-pro-high')
     assert.equal(previewFallback?.resolvedEffort, 'high')
 
-    assert.equal(canonicalizeAntigravityClaudeSlug('ag-claude-sonnet-4.6-high'), 'ag-claude-sonnet-4-6-high')
-    const dottedClaudeHit = resolveUpstreamModel('ag-claude-sonnet-4.6-high', ['claude-sonnet-4-6-high'])
-    assert.equal(dottedClaudeHit?.publicId, 'ag-claude-sonnet-4-6')
+    assert.equal(canonicalizeAntigravityClaudeSlug('anti-claude-sonnet-4.6-high'), 'anti-claude-sonnet-4-6-high')
+    const dottedClaudeHit = resolveUpstreamModel('anti-claude-sonnet-4.6-high', ['claude-sonnet-4-6-high'])
+    assert.equal(dottedClaudeHit?.publicId, 'anti-claude-sonnet-4-6')
     assert.equal(dottedClaudeHit?.upstreamModel, 'claude-sonnet-4-6-high')
     assert.equal(dottedClaudeHit?.resolvedEffort, 'high')
 
-    const opusThinkingHit = resolveUpstreamModel('ag-claude-opus-4-6', ['claude-opus-4-6-thinking'], {
+    const opusThinkingHit = resolveUpstreamModel('anti-claude-opus-4-6', ['claude-opus-4-6-thinking'], {
       requestedEffort: 'high',
     })
-    assert.equal(opusThinkingHit?.publicId, 'ag-claude-opus-4-6')
+    assert.equal(opusThinkingHit?.publicId, 'anti-claude-opus-4-6')
     assert.equal(opusThinkingHit?.upstreamModel, 'claude-opus-4-6-thinking')
     assert.equal(opusThinkingHit?.resolvedEffort, 'high')
 
+    assert.equal(resolveUpstreamModel('ag-claude-opus-4-6', ['claude-opus-4-6-thinking']), null)
     assert.equal(
       resolveUpstreamModel('claude-opus-4-6', ['claude-opus-4-6-thinking'], { allowUnprefixedNonGemini: false }),
       null,
     )
-    const legacyOpusHit = resolveUpstreamModel('claude-opus-4-6', ['claude-opus-4-6-thinking'], {
-      allowUnprefixedNonGemini: true,
-    })
-    assert.equal(legacyOpusHit?.upstreamModel, 'claude-opus-4-6-thinking')
+    assert.equal(
+      resolveUpstreamModel('claude-opus-4-6', ['claude-opus-4-6-thinking'], { allowUnprefixedNonGemini: true }),
+      null,
+      'bare claude-* must never route to Antigravity even when allowUnprefixedNonGemini is true',
+    )
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }
@@ -1569,12 +1579,12 @@ test('loadGeminiModelPolicy v3->v5 migration preserves admin settings on source=
   setGeminiModelPolicyTestHooks({ settings: v3Missing3p })
   try {
     const migrated = loadGeminiModelPolicy({ force: true })
-    assert.equal(migrated.seed_version, 5)
+    assert.equal(migrated.seed_version, 6)
     assert.equal(migrated.allow_third_party_models, true)
     assert.equal(migrated.models['gemini-3.8-flash'].enabled, false)
     assert.equal(migrated.models['gemini-2.5-pro'].enabled, true)
     assert.equal(migrated.models['gemini-4-neon'].params.default_effort, 'medium')
-    assert.equal(migrated.models['ag-claude-opus-4-6'].enabled, true)
+    assert.equal(migrated.models['anti-claude-opus-4-6'].enabled, true)
     assert.equal(migrated.models['gemini-3.6-flash'].enabled, true)
     assert.equal(migrated.models['gemini-3.7-flash'].enabled, true)
     assert.equal(migrated.models['gemini-3.1-pro'].enabled, true)
@@ -1596,29 +1606,75 @@ test('loadGeminiModelPolicy v3->v5 migration preserves admin settings on source=
     })
     setGeminiModelPolicyTestHooks({ settings: v3ExplicitFalse })
     const migratedFalse = loadGeminiModelPolicy({ force: true })
-    assert.equal(migratedFalse.seed_version, 5)
+    assert.equal(migratedFalse.seed_version, 6)
     assert.equal(migratedFalse.allow_third_party_models, false)
     assert.equal(migratedFalse.models['gemini-3.8-flash'].enabled, false)
     assert.equal(migratedFalse.models['gemini-2.5-pro'].enabled, true)
     assert.equal(migratedFalse.models['gemini-4-neon'].params.default_effort, 'medium')
 
-    // 2. Panel disables ag-claude-opus-4-6 -> 1st catalog sync (writes source='google') ->
+    // v5 -> v6 migration: renames persisted ag-claude-* to anti-claude-*, preserves settings & prefers existing anti-claude-*
+    const v5Settings = makeMemorySettings({
+      gemini_model_policy: {
+        seed_version: 5,
+        source: 'panel',
+        platform: 'google',
+        allow_third_party_models: true,
+        models: {
+          'ag-claude-opus-4-6': {
+            id: 'ag-claude-opus-4-6',
+            display_name: 'Legacy Opus',
+            enabled: false,
+            params: { default_effort: 'high', default_effort_pinned: true },
+          },
+          'ag-claude-sonnet-4-6': {
+            id: 'ag-claude-sonnet-4-6',
+            display_name: 'Legacy Sonnet',
+            enabled: false,
+          },
+          'anti-claude-sonnet-4-6': {
+            id: 'anti-claude-sonnet-4-6',
+            display_name: 'Preferred Sonnet',
+            enabled: true,
+          },
+          'ag-gpt-oss-120b-medium': {
+            id: 'ag-gpt-oss-120b-medium',
+            enabled: true,
+          },
+        },
+      },
+    })
+    setGeminiModelPolicyTestHooks({ settings: v5Settings })
+    const migratedV6 = loadGeminiModelPolicy({ force: true })
+    assert.equal(migratedV6.seed_version, 6)
+    assert.equal(migratedV6.models['ag-claude-opus-4-6'], undefined)
+    assert.equal(migratedV6.models['ag-claude-sonnet-4-6'], undefined)
+    assert.equal(migratedV6.models['anti-claude-opus-4-6']?.enabled, false)
+    assert.equal(migratedV6.models['anti-claude-opus-4-6']?.params?.default_effort, 'high')
+    assert.equal(migratedV6.models['anti-claude-sonnet-4-6']?.display_name, 'Preferred Sonnet')
+    assert.equal(migratedV6.models['anti-claude-sonnet-4-6']?.enabled, true)
+    assert.equal(migratedV6.models['ag-gpt-oss-120b-medium']?.enabled, true)
+    assert.equal(isGeminiModelEnabled(migratedV6, 'ag-claude-sonnet-4-6'), false)
+
+    // 2. Panel disables anti-claude-opus-4-6 -> 1st catalog sync (writes source='google') ->
     //    2nd OAuth slot sync with default_enabled: true must keep it disabled.
     const fresh = makeMemorySettings()
     setGeminiModelPolicyTestHooks({ settings: fresh })
     const pol = loadGeminiModelPolicy({ force: true })
-    pol.models['ag-claude-opus-4-6'].enabled = false
+    pol.models['anti-claude-opus-4-6'].enabled = false
     saveGeminiModelPolicy(pol)
-    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
+    assert.equal(getGeminiModelPolicy().models['anti-claude-opus-4-6'].enabled, false)
 
-    syncGeminiIdsIntoPolicy([{ id: 'ag-claude-opus-4-6', supported_efforts: ['low', 'high'] }], { source: 'google' })
-    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
+    syncGeminiIdsIntoPolicy([{ id: 'anti-claude-opus-4-6', supported_efforts: ['low', 'high'] }], { source: 'google' })
+    assert.equal(getGeminiModelPolicy().models['anti-claude-opus-4-6'].enabled, false)
 
-    syncGeminiIdsIntoPolicy([{ id: 'ag-claude-opus-4-6', supported_efforts: ['low', 'high'], default_enabled: true }], {
-      source: 'google',
-    })
-    assert.equal(getGeminiModelPolicy().models['ag-claude-opus-4-6'].enabled, false)
-    assert.equal(isGeminiModelEnabled(getGeminiModelPolicy(), 'ag-claude-opus-4-6'), false)
+    syncGeminiIdsIntoPolicy(
+      [{ id: 'anti-claude-opus-4-6', supported_efforts: ['low', 'high'], default_enabled: true }],
+      {
+        source: 'google',
+      },
+    )
+    assert.equal(getGeminiModelPolicy().models['anti-claude-opus-4-6'].enabled, false)
+    assert.equal(isGeminiModelEnabled(getGeminiModelPolicy(), 'anti-claude-opus-4-6'), false)
   } finally {
     setGeminiModelPolicyTestHooks(null)
   }

@@ -26,7 +26,7 @@ const CLAUDE_DATE_RE = /-\d{8}$/
 const CLAUDE_LATEST_RE = /-latest$/
 const ANTIGRAVITY_VARIANT_RE = /-(?:thinking|minimal|low|medium|high|xhigh)$/
 const PREVIEW_SUFFIX_RE = /-preview(?:-\d{2}-\d{2})?$/
-const AG_PREFIX_RE = /^ag-(?=(?:claude-|gpt-|gemini-|o[1-9]|chatgpt|codex-))/i
+const AG_PREFIX_RE = /^(?:anti-(?=claude-)|ag-(?=(?:claude-|gpt-|gemini-|o[1-9]|chatgpt|codex-)))/i
 const FAMILY_IDS = new Set(['fable', 'mythos', 'opus', 'sonnet', 'haiku'])
 const EPS = 1e-9
 

@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.0.171 — 2026-12-11 · Gemini OAuth：只有签发令牌的 client 返回的 `invalid_grant` 才判凭据吊销；死 OAuth 错误码与客户端错配按 `error_code` 阻断调度（#3905，取代 #3902）
+
+- **Gemini OAuth 失效判定：只认签发令牌的 client，并按 `error_code` 阻断**（#3905，在 #3902 之上接管并补测试）：
+  - 改前：`refresh_oauth_token` 依次尝试多个 OAuth client；任何一个 client 先返回 `400/401 invalid_grant`，这条结论就在后续 client 的结果面前“粘住”，最终一律是 `reauth_required / grant_revoked`。12-09 加入的跨 client 回退的前提是“某个 client 回 `invalid_grant` 不代表令牌被吊销，也可能只是令牌不属于它”。没有记录签发 client 时（新导入的 RT、旧存档），非签发方的 `invalid_grant` 之后只要签发方遇到 502 / 429（或配置错误的 `unauthorized_client`），整号就会被误判成“凭据已吊销、需要重新授权”，连带被标记不可调度。同一组回复在 dev 上是 `error / transient`、`error / rate_limited`，#3902 原版是 `reauth_required / grant_revoked`。
+  - 改后：只有“签发令牌的 client”（记录下来的 `oauth_client_id`）返回的 `invalid_grant` 才粘住；其余 client 的 `invalid_grant` 只是“继续回退”，结果由最后一次回复分类（与 dev 一致）。同时保留 #3902 的其余改动：`invalid_grant` 不再被备选 client 的 `unauthorized_client` 盖掉；`gemini_oauth_client_mismatch` 不再算瞬态；调度器与面板视图把 `gemini_oauth_client_mismatch`、`gemini_oauth_required`、`gemini_auth_failed` 三个错误码当作阻断原因，账号按不可调度处理。
+  - 影响提示：升级后，带这三个错误码的 Gemini 账号不再被当作瞬态反复重试，会在调度器与面板里显示为不可调度，直到重新授权或校准客户端；没有记录签发 client 的账号遇到“非签发方 `invalid_grant`、签发方限流/502”时，不再被误判为吊销。
+  - 与 #3928 的合并：#3928（v2.0.170）同一时间改了 `gemini/scheduler.mjs` 里“阻断原因”的三处，我在接管分支上解了冲突，两边语义都保留（先 `blockingErr`，再 `verification_required` / `location_unsupported` / `account_ineligible`）。
+- **验证**（本 PR 头 `dba4cf264` 是把 `origin/dev` `17422c1eb`——v2.0.169 之上有 #3928、#3934——合入接管分支的合并提交；`kin-scheduler` 用该树重新编译，因为 #3928 改了 Rust 准入）：
+  - `node --check`、`biome format`、`py_compile` 通过；6 个 Python 脚本退出码 0；`npm run test:ci` 13 文件 302/302；25 个关联测试文件在本头与纯 `origin/dev` 上逐文件对照，结果逐项一致（`gemini-verification` 5/5 比基线多 1 例，是本 PR 新增）；GitHub Actions 在本头上 `ci`、`backend` 通过。
+  - 唯一与基线相同的失败（不是本版引入）：`gemini-native-eligibility.test.mjs` 0/1。
+  - 手破：“只认签发方”5/5 拦下；#3902 原有 17 处中 15 处拦下（其中 `runtime reason ignores blockingErr` 在换成 `scheduler-m3-runtime` 用例后拦下）；对我解冲突时拼出的三处新代码另做的 6 项里 3 项（`blockingErr` 触发 / 优先返回 / 同步原因里优先）拦下。
+  - 已知缺口：① 把 `gemini_oauth_client_mismatch` 放回瞬态集合——显式守卫在场时是等价变异；② `refresh_account` 回退到旧账号时不清除过期 `error_kind`——只影响面板错误分类展示，没补用例；③ #3928 加的 `location_unsupported` 三处规则（是否算阻断资格、原因不并入 `account_ineligible`、同步原因分支）在纯 `origin/dev` 上同样没有用例守着，本版没有补，也不是本版引入。
+  - 未验证：真实 Google OAuth 令牌端点——“非签发 client 是否真的会回 `invalid_grant`”只有 12-09 提交的设计前提，没有线上抓包；`ph24` 与真实 `gemini-host`；Node 22 容器复跑；全量 `node --test test/unit`。`credential_health` 默认 `enforce`（#3904）下，`gemini_oauth_client_mismatch` 仍上报 `grant_dead: true`，但 Rust 的 Gemini 适配器不读该字段，目前无影响；语义上不准确，未改。
+
+## 2.0.170 — 2026-12-11 · Gemini 账号级阻断（`verification_required` 等）在 Node 与 Rust 准入硬锁定、Antigravity Claude 模型前缀改为 `anti-claude-*`（旧 `ag-claude-*` 与裸 `claude-*` 不再进入 Antigravity）、调度器原生节点家族隔离；修复 v2.0.167 起池成员接口 400（#3928、#3934）
+
+- **修复 v2.0.167 起的回归：池成员接口返回 400**（#3928 顺带修复）：
+  - 改前：#3909（随 v2.0.167 发出，提交 `6ab9a5538`）改 `scheduler-pools-routes.mjs` 时误删了 `const unified` 的声明，但 `buildEnrichedMember` 后面仍引用 `unified['5h']` / `unified['7d']`，每次富化池成员都抛 `ReferenceError`，被处理函数吞成 HTTP 400。v2.0.167、v2.0.168、v2.0.169 都带着这个缺陷。我在 #3928 合入前后的 `origin/dev` 上实测：`scheduler-m1b-pools-api.test.mjs` 合入前 9/14（5 例返回 400），合入后 14/14。
+  - 改后：恢复 `const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})`。
+- **Gemini 账号级阻断硬锁定**（#3928）：
+  - 改前：需要 `verification_required` / `VALIDATION_REQUIRED` 的 Google 账号，可能被控制面遥测覆写重新变回可调度；HTTP 200 SSE 里“预提交”阶段的这类错误不会即时写入数据面锁定。
+  - 改后：Node 与 Rust 的准入 / 健康引擎，以及 HTTP 200 SSE 预提交失败路径（PR 自述 3 处，我没有逐处核对），对 `verification_required`、`verify_account`、`validation_required`、`location_unsupported`、`client_unsupported` 硬锁定，不再被控制面遥测覆写，并支持 `observe_health` 与冷启动水合时持久化恢复。作者在 PR 里对 `node_state.rs` 的匹配做了手破，对应用例 `verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites` 被拦下。
+- **Antigravity Claude 模型改名与原生节点家族隔离（破坏性，请对外沟通）**（#3928）：
+  - 对外模型名：Google / Antigravity 的 Claude 模型由 `ag-claude-*` 改为 `anti-claude-*`（例如 `anti-claude-sonnet-4-6`），`ag-gpt-*` 不变。价格解析把 `anti-claude-*` 还原成 `claude-*` 查价（有单测）。
+  - 旧名被拒绝：`ag-claude-*`、`antigravity-claude-*`，以及 gemini 作用域密钥 / Google 池里的裸 `claude-*`，不再解析到 Antigravity（`key-scope.mjs`、模型目录、`gemini/routes.mjs`、Rust 路由与准入都改成拒绝）。此前裸 `claude-*` 会路由到 `gemini_env`（Antigravity）。
+  - 迁移：`GEMINI_SEED_VERSION` 5 → 6；对种子版本小于 6 的已存模型策略，把 `ag-claude-*` 键改成 `anti-claude-*`（已存在同名新键则不覆盖），模型策略与 Web 展示同步更新；历史日志里的旧 `ag-claude-*` 仍照常显示。
+  - 调度器原生节点家族隔离：Rust 准入新增 `ClaudeVm ↔ Claude`、`CodexVm ↔ Openai`、`GeminiEnv ↔ Gemini` 的家族匹配，不匹配的节点以 `CapabilityMismatch` 排除；`ModelFamily::Other` 与 `ApiEndpoint` 不受限。`anti-claude-*`、`ag-gpt-*`、`nano-banana-2`、`gemini-*` 都归 Gemini 家族路由到 `GeminiEnv`（`gateway-upstream` 有用例）。
+  - 影响提示：升级后，仍在用 `ag-claude-*` 或在 gemini 作用域密钥上用裸 `claude-*` 去调 Antigravity Claude 的客户端会被拒绝，需要改用 `anti-claude-*`。**密钥自己保存的模型白名单**里如果有 `ag-claude-*` 条目，我没有在代码里找到对应的迁移（只迁移了模型策略），这些条目匹配不到新名字，需要管理员手动改成 `anti-claude-*`；这一点我没有在实例上实测。
+- **测试基线**（#3928、#3934）：#3928 把 3 个仍用已移除 SQLite 接口的历史测试迁到 PG18 的 `openTestDatabase`，并补齐 #3825 / #3101 的开关配置；#3934 补上 `gemini-host.test.mjs` 里 “only explicit platform SOCKS5…” 一例对 `health_mode`、`health_verdict`、`model_cooldowns` 三个新字段的期望，只改一个测试文件 3 行。
+- **验证**（合并提交 `17422c1eb`，v2.0.169 之上仅 #3928、#3934；#3928 合入时 PR 上没有独立的人工评审，下面是合并后复核）：
+  - GitHub Actions 在 #3928 合并提交 `6932aa6d4` 上：`ci`、`rust`（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked`）、`backend`、`web` 全部通过；#3934 头上 `ci`、`backend` 通过。
+  - 本地（`kin-scheduler` 用含 #3928 的树重新编译）：`npm run test:ci` 在 #3928 之后的 dev 上跑 3 次，2 次 302/302，1 次 301/302（`api-channel-routing.test.mjs` 失败 1 例，我保留失败现场不足、无法复现：同文件单跑 3 次 50/50，#3928 之前的树 `test:ci` 跑 2 次 302/302，原因未定位）；#3928 的 15 个关联测试文件与 `gemini-foundation` 61/61、`key-scope` 13/13 全绿；`gemini-host.test.mjs` 在 dev 基线 56/57，加上 #3934 后 57/57。
+  - 手破 6 项：2 项被拦下（模型策略种子迁移不执行、迁移丢行而不是改名）；3 项存活——`key-scope` 里“旧 `ag-claude-*` 白名单项不再通过”、`key-scope` 里“`ag-claude-*` 归 `unknown` 家族”、模型目录里“旧 `ag-claude-*` 不再解析”：我用 18 个关联测试文件各跑一遍仍全绿；前两项读代码判断去掉后对旧前缀输入的返回值会变，说明没有用旧前缀输入断言“被拒绝”的用例，第三项与其后的 `provider !== 'anthropic'` 过滤重叠，可能是冗余防线，我没有再区分；1 项锚点未匹配，没有计入。
+  - 已知缺口：上述“旧前缀被拒绝”恰是本版最显眼的破坏性规则，却没有用例守着；Rust 原生节点家族隔离我只读了 diff 与作者的两项手破，没有自己构造 OpenAI 家族请求走 `GeminiEnv` 的用例（`ag-gpt-*` 由上面提到的路由用例覆盖）。
+  - 未验证：真实 Antigravity / Google 流量与 `ph24`；Web 端模型展示的实际渲染（`web` 由 CI 覆盖）；Node 22 容器复跑；全量 `node --test test/unit`。
+
+## 2.0.169 — 2026-12-11 · Rust 网关 `vms/` 目录监听改为非递归、notify 注册移出请求路径（#3925），并钉选 CRAG `6.0.20` 修复压缩请求保留 `tool_reference` 的上游 400（#3930，修 #3880）
+
+- **`gateway-store` 运行时视图：`vms/` 只做非递归监听，watch 注册不再卡请求线程**（#3925）：
+  - 改前：`RuntimeViewStore::start_watcher` 对 `vms/` 用 `RecursiveMode::Recursive`，生产 `/opt/vm2api/vms` 有约 13 万个子目录，inotify 为每个目录建一个 watch，`notify-rs` 线程 CPU 打满；`read_file_cached` 在请求热路径同步调用 `watch_parent_dir`，持 `watched_dirs` 锁等 notify 线程回执，Tokio worker 被堵在 `futex_do_wait`；`handle_fs_event` 对 `vms/` 下任意嵌套事件（日志、`.tmp`、子目录）都置 `vms_touched`，在 notify 线程上把最多 1024 个缓存文件整批 `stat` 一遍。三者叠加就是 12-09 试切 Rust 网关时 `:8787` 与 `scheduler.sock` 假死的原因（作者的定位）。
+  - 改后：`vms/` 只监听顶层（`NonRecursive`）；凭据目录仍按“被缓存文件的父目录”逐个 `NonRecursive` 注册，数量只与缓存文件数相关。`watch_parent_dir` 只把父目录放进待注册队列就返回，真正的 `watch()` 由 `spawn_blocking`（没有 runtime 时同步）里的 `register_pending_watches` 完成，调用 `watch()` 时不持有 `watched_dirs` 锁；注册完成前由既有的 mtime 轮询兜底（默认 2 秒）。`handle_fs_event` 只处理三类事件：routing 文件、`vms/` 顶层的 VM 记录文件、已缓存文件本身，其余路径一律忽略，`vms_touched` 全量重扫整段删除。
+  - 影响提示：`vms/` 下整个目录被删除或整体替换时，对应缓存条目改由 2 秒 mtime 轮询回收（此前由事件立即触发）；被缓存文件自身的原地写入与 `tmp + rename` 覆盖仍由事件即时刷新。
+- **钉选 CRAG `6.0.20` 延续发布载荷**（#3930，修 #3880）：
+  - 把 `deploy/payload.json` 的 CRAG 条目、`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES`（`6.0.20（推荐）`，`6.0.18` 降为候选）、协议黄金基线 `scripts/protocol-baseline/golden/cc-2.1.337-crag-6.0.17-baseline.json` 与 `gateway-proto/src/tests.rs` 的锁定断言从 `6.0.18` 更新为 `payload-2026.12.11-crag-6.0.20`（内置官方 Claude Code `2.1.337`，签发公钥与 payload 密钥不变，零轮换）。作者在 PR 里列的内核侧改动：`6.0.19` 透传 `diagnostics.previous_message_id`（`dofastted/crag#93`），`6.0.20` 修复压缩 / sideQuery 请求省略工具声明却保留 `tool_reference` 导致上游 `400`（`dofastted/crag#94`，对应 #3880）。
+  - 影响提示：`install.sh` 的 `SYNC_WRAP` 默认开启，默认升级会把活跃的 CRAG 槽同步到钉选版本，也就是 `6.0.20`；要回退，把钉选改回 `payload-2026.12.11-crag-6.0.18`。
+- **验证 #3925**（合并提交 `3b2425b78`，只改 `scheduler/crates/gateway-store/src/runtime_view.rs`）：
+  - GitHub Actions 在 PR 头上：`ci`、`rust` 通过（`cargo fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --locked`）；作者在合并树上跑 `cargo test -p gateway-store`：lib 44/44、`store_integration` 24/24，并对 3 项核心行为手破（改回递归监听、改回全量重扫、改回请求路径同步注册）全部被新增用例拦下。
+  - 我在 `origin/dev` 上读了完整 diff（没发现缺陷），并另做 4 项手破：2 项被拦下（`vms/` 改回递归监听、待注册队列从不排空）；2 项存活——去掉“目录不存在则跳过”的判断（等价变异：对不存在的目录 `watch()` 本来就返回错误）、注册成功后不记入 `watched_dirs`（真缺口：功能不变，但同一目录每次读取都会重新排队并重复注册，没有用例断言“只注册一次”）。
+  - 未验证：没有部署到 `ph24`，没有用 13 万目录的真实 `vms/` 复现 CPU 与 `scheduler.sock` 超时；没有在 `ph24` 开启 `KIN_GATEWAY_ENABLED=1` 复测；冷未命中时的同步 `fs::read_to_string` 未改；依赖方 `gateway-bin` / `gateway-upstream` 的测试都是 `enable_watcher: false`，不经过本次改动；本地没有重跑 Rust workspace 全量（以 GitHub Actions 为准）；Node 22 容器复跑。
+- **验证 #3930**（合并提交 `c3cb9d20b`）：
+  - 我用 GitHub 对 `payload-2026.12.11-crag-6.0.20` 各资产给出的大小与 SHA-256，核对 `deploy/payload.json` 里绑定该发布的 11 个条目，11/11 逐项一致；在最新 `origin/dev` 上 `install-payload.test.mjs` 5/5、`kernel-catalog.test.mjs` 50/50、`outbound-parity.test.mjs` 15/15。
+  - 未验证：6.0.20 内核本身没有在任何一种运行环境（Docker 槽、KVM 客机、custom-os 客机）里实跑；摘要与单测只证明“发出去的就是编出来的”，证明不了“编出来的是对的”。#3880 的修复没有用真实压缩请求复现验证。这是作者（维护者）的钉选决定，这里只记事实。
+
 ## 2.0.168 — 2026-12-11 · 校准无效 thinking 签名（预发剥离 + `400 Invalid signature in thinking` 同槽重试一次）并在 `--resume` 会话间串联 `diagnostics.previous_message_id`（#3918）
 
 - **校准无效 thinking 签名，并在上游报错时同槽重试一次**（#3918）：

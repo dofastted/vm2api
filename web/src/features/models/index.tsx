@@ -73,11 +73,11 @@ export function GoogleThirdPartyToggleCard({
           className='cursor-pointer space-y-1'
         >
           <div className='text-sm leading-none font-medium'>
-            允许 Antigravity 第三方模型（ag-claude-* / ag-gpt-*）
+            允许 Antigravity 第三方模型（anti-claude-* / ag-gpt-*）
           </div>
           <p className='text-xs leading-5 text-muted-foreground'>
-            对外使用 ag- 前缀与原生 Claude / GPT 池隔离；关闭后将隐藏并拒绝所有
-            Antigravity 第三方模型。
+            Claude 模型使用 anti- 前缀、GPT 等第三方模型使用 ag- 前缀与原生
+            Claude / GPT 池隔离；关闭后将隐藏并拒绝所有 Antigravity 第三方模型。
           </p>
         </label>
       </div>
@@ -349,7 +349,7 @@ export function ModelsPage() {
     ? 'Claude 号池。同一会话只占一个 VM session 窗口，不和 GPT 混调度。'
     : openaiPool
       ? 'GPT 号池。粘性独立，不占用 Claude 原生 session 槽。'
-      : 'Gemini 号池。已统一抽象 Google 与 Antigravity 第三方模型（ag-claude-* / ag-gpt-*），按 Anthropic 同款支持思考等级与能力加载；请求未携带思考等级时默认补齐 medium（无 medium 档则取最低可用档，仅供 Gemini 系列槽位使用）。'
+      : 'Gemini 号池。已统一抽象 Google 与 Antigravity 第三方模型（anti-claude-* / ag-gpt-*），按 Anthropic 同款支持思考等级与能力加载；请求未携带思考等级时默认补齐 medium（无 medium 档则取最低可用档，仅供 Gemini 系列槽位使用）。'
 
   return (
     <PageHeader

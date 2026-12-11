@@ -58,7 +58,7 @@ test('group quota gates both windows, aliases and Argon while isolating Claude/G
     for (const id of ['gemini-4-hydrogen', 'models/gemini-4-hydrogen-high', 'gemini-4-argon-high']) {
       assert.equal(evaluateGeminiQuota(data, resolve(id), now).exhausted, true, id)
     }
-    for (const id of ['ag-claude-sonnet-4-6-high', 'ag-gpt-oss-120b-medium']) {
+    for (const id of ['anti-claude-sonnet-4-6-high', 'ag-gpt-oss-120b-medium']) {
       assert.equal(evaluateGeminiQuota(data, resolve(id), now).exhausted, false, id)
       assert.equal(evaluateGeminiQuota(account(window(`3p-${period}`)), resolve(id), now).exhausted, true)
     }
@@ -166,7 +166,7 @@ test('summarizeGeminiQuota deduplicates tiered variants by canonical base model'
   // Pre-collapsed canonical model names still resolve and deduplicate cleanly.
   const collapsedSummary = summarizeGeminiQuota(
     tieredAccount,
-    ['gemini-4-neon', 'gemini-4-argon', 'ag-claude-sonnet-4-6-high', 'gemini-4-argon-high'],
+    ['gemini-4-neon', 'gemini-4-argon', 'anti-claude-sonnet-4-6-high', 'gemini-4-argon-high'],
     now,
   )
   assert.equal(collapsedSummary.model_count, 3)
@@ -191,7 +191,7 @@ test('summarizeGeminiQuota does not veto fresh available models when another mod
   assert.equal(summary.state, 'available')
   assert.equal(summary.available_count, 2)
   assert.deepEqual(summary.exhausted_models, [])
-  assert.deepEqual(summary.unknown_models, ['ag-claude-sonnet-4-6'])
+  assert.deepEqual(summary.unknown_models, ['anti-claude-sonnet-4-6'])
 })
 
 test('summarizeGeminiQuota classifies agy_usage quota_groups accurately with empty quotas and supports staleAfterMs', () => {
@@ -350,7 +350,7 @@ test('shared Gemini 5h/7d summaries and scheduler telemetry ignore depleted 3P b
 
   // Per-model admission still blocks Claude (3P) while allowing Gemini.
   assert.equal(evaluateGeminiQuota(g04LikeAccount, resolve('gemini-4-hydrogen'), now).exhausted, false)
-  assert.equal(evaluateGeminiQuota(g04LikeAccount, resolve('ag-claude-sonnet-4-6-high'), now).exhausted, true)
+  assert.equal(evaluateGeminiQuota(g04LikeAccount, resolve('anti-claude-sonnet-4-6-high'), now).exhausted, true)
 
   // Panel quota_status.windows must reflect Gemini shared windows (not 3p-weekly = 0).
   const summary = summarizeGeminiQuota(g04LikeAccount, ['gemini-4-hydrogen', 'claude-sonnet-4-6'], now)
