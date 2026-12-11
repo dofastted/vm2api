@@ -662,6 +662,31 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
   assert.ok(aliceEvents.body.data.total >= 3)
   assert.ok(aliceEvents.body.data.events.every((e) => e.owner_user_id === 'u-alice'))
   assert.ok(aliceEvents.body.data.by_event_type.auto_close_cancelled >= 1)
+
+  // 6. deriveLiveLifecycleHealth never leaks benign 'valid'/'unknown' states or ended-row faults
+  const { deriveLiveLifecycleHealth } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const healthyLive = deriveLiveLifecycleHealth({
+    item: { status: 'active', provider: 'gemini', slot_id: 'gemini:gem-ok', last_state: 'valid', last_reason: 'old' },
+    env: {
+      id: 'gem-ok',
+      auth_state: 'authorized',
+      last_inference: { state: 'failed', error_detail: 'stale error from yesterday' },
+    },
+    liveNode: {
+      availability_state: 'available',
+      restricted: false,
+      health_verdict: { credential: { kind: 'valid' }, summary: 'Credential valid' },
+    },
+  })
+  assert.equal(healthyLive.current_availability, 'available')
+  assert.equal(healthyLive.current_health_reason, undefined)
+  assert.equal(healthyLive.current_health_detail, undefined)
+
+  const endedHistorical = deriveLiveLifecycleHealth({
+    item: { status: 'banned', provider: 'gemini', slot_id: 'gemini:gem-ok' },
+    env: { id: 'gem-ok', auth_state: 'reauth_required', unschedulable_reason: 'reauth_required' },
+  })
+  assert.deepEqual(endedHistorical, {})
 })
 
 test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRoutingPatch hot-save, and read-only preview endpoint', async () => {

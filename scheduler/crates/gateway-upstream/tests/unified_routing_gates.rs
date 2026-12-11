@@ -1186,4 +1186,338 @@ mod pre_first_frame_failure_exits {
         srv_503.abort();
         srv_ban.abort();
     }
+
+    #[tokio::test]
+    async fn pinned_diagnostic_request_returns_pinned_vm_error_without_failover_to_other_vm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn spawn_counting_upstream(
+            status: StatusCode,
+            extra_headers: Vec<(&'static str, &'static str)>,
+            body_bytes: &'static [u8],
+        ) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let hdrs = extra_headers.clone();
+                    let hits_conn = Arc::clone(&hits_srv);
+                    tokio::spawn(async move {
+                        let _ = hyper_http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(stream),
+                                service_fn(move |_req: Request<Incoming>| {
+                                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                                    let hdrs = hdrs.clone();
+                                    async move {
+                                        let single = futures_util::stream::once(async move {
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                                body_bytes,
+                                            )))
+                                        });
+                                        let boxed: BoxBody<Bytes, Infallible> =
+                                            BodyExt::boxed(StreamBody::new(single));
+                                        let mut builder = Response::builder().status(status);
+                                        for (k, v) in hdrs {
+                                            builder = builder.header(k, v);
+                                        }
+                                        Ok::<_, Infallible>(builder.body(boxed).unwrap())
+                                    }
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            });
+            (addr, hits, handle)
+        }
+
+        #[derive(Default)]
+        struct FullRecordingLogSink {
+            usage: std::sync::Mutex<Vec<UsageLogRow>>,
+            attempts: std::sync::Mutex<Vec<RequestAttemptRow>>,
+        }
+
+        #[async_trait]
+        impl LogSink for FullRecordingLogSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.usage.lock().unwrap().push(row);
+            }
+            fn enqueue_attempt(&self, row: RequestAttemptRow) {
+                self.attempts.lock().unwrap().push(row);
+            }
+            fn enqueue_debug(&self, _row: RequestDebugRow) {}
+            fn mark_inflight(&self, _request_id: &str, _meta: &InflightMeta) {}
+            fn clear_inflight(&self, _request_id: &str) {}
+            async fn drain(&self, _timeout: std::time::Duration) -> Result<DrainStats, StoreError> {
+                Ok(DrainStats::default())
+            }
+        }
+
+        let org_disabled_body: &'static [u8] = br#"{"type":"error","error":{"type":"invalid_request_error","message":"This organization has been disabled. An organization admin can appeal at https://console.anthropic.com/appeal (Reference: TS-01a2607f-8aaa-7103-8541-fae30178ec7a)"}}"#;
+        let ok_sse_body: &'static [u8] = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )
+        .as_bytes();
+
+        let (bad_addr, bad_hits, srv_bad) = spawn_counting_upstream(
+            StatusCode::BAD_REQUEST,
+            vec![("content-type", "application/json")],
+            org_disabled_body,
+        )
+        .await;
+        let (good_addr, good_hits, srv_good) = spawn_counting_upstream(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            ok_sse_body,
+        )
+        .await;
+
+        let make_claude_node = |id: &str, tier: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        };
+
+        let build_env = || {
+            let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-pin-diag"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    nodes: vec![make_claude_node("vm-10", 10), make_claude_node("vm-35", 1)],
+                    pools: vec![PoolConfig {
+                        id: CompactString::const_new("__virtual_claude__"),
+                        provider_scope: scheduler_proto::ProviderScope::Anthropic,
+                        queue_wait_ms: 0,
+                        members: vec![
+                            make_claude_member("vm-10", 1),
+                            make_claude_member("vm-35", 2),
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                active_sticky_bindings: vec![],
+                active_penalties: vec![],
+                initial_telemetry: vec![],
+                sticky_reset_watermarks: vec![],
+                daily_session_creations: vec![],
+                credential_health_states: vec![],
+            });
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "failover": {
+                        "max_account_switches": 3,
+                        "max_total_attempts": 4,
+                        "max_same_account_retries": 0,
+                    }
+                }),
+                ..Default::default()
+            };
+            fleet.vms.insert(
+                "vm-10".to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-10"),
+                    node_key: CompactString::const_new("claude_vm:vm-10"),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::const_new("acc-vm-10")),
+                    proxy_url: Some(format!("http://{bad_addr}")),
+                    schedulable: true,
+                    ..Default::default()
+                }),
+            );
+            fleet.vms.insert(
+                "vm-35".to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::const_new("vm-35"),
+                    node_key: CompactString::const_new("claude_vm:vm-35"),
+                    dataplane: CompactString::const_new("http_mock"),
+                    account_id: Some(CompactString::const_new("acc-vm-35")),
+                    proxy_url: Some(format!("http://{good_addr}")),
+                    schedulable: true,
+                    ..Default::default()
+                }),
+            );
+            let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let log_sink = Arc::new(FullRecordingLogSink::default());
+            let runner = FailoverRunner::new(
+                Arc::clone(&engine),
+                Arc::new(NoopAuthStore),
+                Arc::clone(&fleet_arc),
+                Arc::clone(&log_sink) as Arc<dyn LogSink>,
+                Arc::new(NoopPreDispatchGate),
+                Arc::new(CragUdsClient::new(
+                    PathBuf::from("/nonexistent-uds"),
+                    fleet_arc,
+                    Arc::new(AllowAllLicense),
+                )),
+                Arc::new(ApiDirectClient::default()),
+            );
+            (engine, runner, log_sink)
+        };
+
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        // 1. Pinned diagnostic (`x-kin-vm: vm-10`, matching production `kin-console-test/1.0`)
+        //    must return vm-10's 400 error directly for both stream=true and stream=false,
+        //    with ZERO failover hits to healthy vm-35.
+        for (idx, stream) in [(1, true), (2, false)] {
+            bad_hits.store(0, Ordering::SeqCst);
+            good_hits.store(0, Ordering::SeqCst);
+            let (engine, runner, log_sink) = build_env();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-kin-vm", HeaderValue::from_static("vm-10"));
+            headers.insert(
+                "user-agent",
+                HeaderValue::from_static("kin-console-test/1.0"),
+            );
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-haiku-4-5-20251001",
+                    "max_tokens": 32,
+                    "stream": stream,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            );
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req_pin_diag_{idx}")),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    headers,
+                    raw_body: body,
+                    api_key: master_key.clone(),
+                    client_ip: Some(CompactString::const_new("127.0.0.1")),
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!(
+                    "pinned diagnostic (stream={stream}) must return vm-10 error immediately, not stream 200 from another VM"
+                );
+            };
+            assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+            let resp_text = String::from_utf8_lossy(&resp.body);
+            assert!(
+                resp_text.contains("This organization has been disabled"),
+                "expected vm-10 error body, got: {resp_text}"
+            );
+            assert_eq!(bad_hits.load(Ordering::SeqCst), 1, "vm-10 must be hit once");
+            assert_eq!(
+                good_hits.load(Ordering::SeqCst),
+                0,
+                "healthy vm-35 must NEVER be hit for pinned vm-10 diagnostic (stream={stream})"
+            );
+            assert_eq!(engine.health().active_leases, 0);
+
+            let attempts = log_sink.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].vm_id.as_deref(), Some("vm-10"));
+            assert_eq!(attempts[0].action.as_deref(), Some("stop"));
+            assert_eq!(attempts[0].upstream_status, Some(400));
+            assert_eq!(
+                attempts[0].error_code.as_deref(),
+                Some("organization_disabled")
+            );
+        }
+
+        // 2. Counterexample: normal unpinned request still fails over from vm-10 (400) to vm-35 (200).
+        bad_hits.store(0, Ordering::SeqCst);
+        good_hits.store(0, Ordering::SeqCst);
+        let (_engine, runner, _log_sink) = build_env();
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+        let out_normal = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_unpinned_failover"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(stream_resp) = out_normal else {
+            panic!("unpinned request must still fail over to healthy vm-35");
+        };
+        assert_eq!(stream_resp.status, StatusCode::OK);
+        assert_eq!(
+            stream_resp.selected_node.as_deref(),
+            Some("claude_vm:vm-35")
+        );
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+        srv_bad.abort();
+        srv_good.abort();
+    }
 }

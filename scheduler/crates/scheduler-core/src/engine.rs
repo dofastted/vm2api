@@ -34,15 +34,16 @@ use scheduler_proto::{
     AcquireRequest, AcquireResponse, AffinityWhy, BackendNodeConfig, BootstrapRequest,
     BootstrapResponse, CommitRequest, CommitResponse, ConfigSnapshot, ConfigSyncRequest,
     ConfigSyncResponse, CredentialHealthMode, DecisionExplain, DrainRequest, DrainResponse,
-    ErrorClass, ExcludeReason, ExplainResponse, FailureReport, HealthBreakerResetRequest,
-    HealthBreakerResetResponse, HealthCredentialReplacedRequest, HealthCredentialReplacedResponse,
-    HealthObserveRequest, HealthObserveResponse, HealthResponse, HealthShadowReportResponse,
-    HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId, LiveModelCooldownEntry,
-    LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse,
-    MainPoolKind, MainPoolLiveSummary, MemberRole, ModelFamily, NodeKey, NodePenaltyDto, NodeType,
-    PersistedCredentialHealthDto, PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig,
-    Provider, ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
-    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    ErrorClass, ExcludeReason, ExcludedEntry, ExplainResponse, FailureReport,
+    HealthBreakerResetRequest, HealthBreakerResetResponse, HealthCredentialReplacedRequest,
+    HealthCredentialReplacedResponse, HealthObserveRequest, HealthObserveResponse, HealthResponse,
+    HealthShadowReportResponse, HeartbeatRequest, HeartbeatResponse, IntraTierStrategy, LeaseId,
+    LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
+    LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
+    ModelFamily, NodeKey, NodePenaltyDto, NodeType, PersistedCredentialHealthDto,
+    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome,
+    ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
+    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
     TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
@@ -2356,6 +2357,56 @@ impl SchedulerEngine {
             ),
             _ => (origin_pool, false),
         };
+
+        // Admin diagnostic `pin_node_key` must never fail over to another node during `switch()`.
+        if let Some(pin_key) = req
+            .next_attempt
+            .pin_node_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if !req.next_attempt.is_admin_diagnostic {
+                return Err(ScheduleError::Forbidden(
+                    "pin_node_key requires is_admin_diagnostic=true".to_owned(),
+                ));
+            }
+            if req
+                .next_attempt
+                .exclude_nodes
+                .iter()
+                .any(|k| k.as_str() == pin_key)
+            {
+                let mut explain = DecisionExplain::new(
+                    &req.next_attempt.request_id,
+                    snap.config_version(),
+                    &req.next_attempt.origin_pool_id,
+                    &start_pool.id,
+                    &req.next_attempt.model,
+                    is_downgraded,
+                    req.next_attempt.machine_id.is_some(),
+                    req.next_attempt.session_id_source.clone(),
+                );
+                explain.excluded.push(ExcludedEntry {
+                    pool_id: start_pool.id.clone(),
+                    node: CompactString::from(pin_key),
+                    reason: ExcludeReason::ExplicitExclude,
+                    detail: "pinned_diagnostic_no_failover".to_owned(),
+                });
+                explain.decide_us = t_total.elapsed().as_micros() as u64;
+                return Err(ScheduleError::PoolExhausted {
+                    retry_after_sec: None,
+                    explain: Box::new(explain),
+                });
+            }
+            return self.acquire_pinned(
+                &snap,
+                start_pool,
+                pin_key,
+                &req.next_attempt,
+                false,
+                t_total,
+            );
+        }
 
         self.plan_and_reserve_holding_gate(
             &snap,

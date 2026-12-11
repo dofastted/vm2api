@@ -11216,11 +11216,20 @@ class Host:
         return profile_id
 
     def refresh_account(
-        self, env, proxy_url, *, auto_pull_models=True, egress_options=None, periodic=False
+        self,
+        env,
+        proxy_url,
+        *,
+        auto_pull_models=True,
+        egress_options=None,
+        periodic=False,
+        force_pull_models=False,
     ):
         directory = self.directory / env["id"]
         opts = normalize_egress_options(egress_options)
         pull_kwargs = {"egress_options": opts} if opts else {}
+        tier_changed = False
+        agy_refreshed = False
         if env.get("auth_method") == "api_key":
             api_key = json.loads((directory / "credential.json").read_bytes())[
                 "api_key"
@@ -11323,10 +11332,32 @@ class Host:
                     account = confirm
                 else:
                     account = {**account, **confirm}
+            prev_account_snap = (
+                env.get("account") if isinstance(env.get("account"), dict) else {}
+            )
+            prev_plan_id = prev_account_snap.get("plan_id")
+            prev_plan = prev_account_snap.get("plan")
+            prev_elig_snap = prev_account_snap.get("eligibility")
+            next_plan_id = account.get("plan_id") if isinstance(account, dict) else None
+            next_plan = account.get("plan") if isinstance(account, dict) else None
+            tier_changed = bool(
+                (next_plan_id and next_plan_id != prev_plan_id)
+                or (next_plan and next_plan != prev_plan)
+            )
+            eligibility_recovered = bool(
+                prev_elig_snap in BLOCKING_ACCOUNT_ELIGIBILITIES
+                and isinstance(account, dict)
+                and not account.get("eligibility")
+            )
             if (
                 account.get("state") in ("ok", "partial")
                 and auto_pull_models
-                and not env.get("call_models")
+                and (
+                    not env.get("call_models")
+                    or force_pull_models
+                    or tier_changed
+                    or eligibility_recovered
+                )
                 and not agy_refreshed
                 and can_run_agy
             ):
@@ -11334,6 +11365,7 @@ class Host:
                     self.pull_models(
                         env, proxy_url, allow_reauth_probe=True, **pull_kwargs
                     )
+                    agy_refreshed = True
                 except (
                     Failure,
                     OSError,
@@ -11459,18 +11491,38 @@ class Host:
                 prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
                 if prev_account.get("models_source") == "agy_models" and env.get("call_models"):
                     if isinstance(account.get("models"), list):
-                        # `agy models` stays authoritative for text models; image-output
-                        # models follow this upstream catalog read.
-                        env["call_models"] = [
-                            m for m in env["call_models"] if not _is_image_output_model(m)
-                        ] + _upstream_image_models(account)
+                        if not agy_refreshed and (tier_changed or force_pull_models):
+                            existing_models = set(env["call_models"])
+                            newly_unlocked = [
+                                m
+                                for m in account["models"]
+                                if isinstance(m, str)
+                                and MODEL.fullmatch(m)
+                                and m not in existing_models
+                            ]
+                            if newly_unlocked:
+                                env["call_models"] = list(env["call_models"]) + newly_unlocked
+                        else:
+                            # `agy models` stays authoritative for text models; image-output
+                            # models follow this upstream catalog read.
+                            env["call_models"] = [
+                                m for m in env["call_models"] if not _is_image_output_model(m)
+                            ] + _upstream_image_models(account)
                     account["models"] = list(env["call_models"])
                     account["models_source"] = "agy_models"
-                    if (
-                        isinstance(prev_account.get("model_catalog"), list)
-                        and prev_account["model_catalog"]
+                    merged_catalog = []
+                    seen_cat_ids = set()
+                    for src_cat in (
+                        (account.get("model_catalog") if not agy_refreshed and (tier_changed or force_pull_models) else None),
+                        prev_account.get("model_catalog"),
                     ):
-                        account["model_catalog"] = list(prev_account["model_catalog"])
+                        if isinstance(src_cat, list):
+                            for entry in src_cat:
+                                if isinstance(entry, dict) and entry.get("id") and entry["id"] not in seen_cat_ids:
+                                    seen_cat_ids.add(entry["id"])
+                                    merged_catalog.append(entry)
+                    if merged_catalog:
+                        account["model_catalog"] = merged_catalog
                 env["account"] = account
             previous_auth_state = env["auth_state"]
             if account.get("state") == "reauth_required":
@@ -13146,6 +13198,7 @@ class Host:
                 env,
                 proxy_url,
                 periodic=bool(body.get("periodic")),
+                force_pull_models=bool(body.get("force_pull_models")),
                 **({"egress_options": egress_opts} if egress_opts else {}),
             )
         if env.get("auth_method", "oauth") != "oauth":

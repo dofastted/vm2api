@@ -3285,4 +3285,94 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       mockIsMobile = false
     }
   })
+
+  it('always displays concrete unavailable reasons visibly (without opacity-0 SEC) in the priority/weight column', () => {
+    const unavailableClaude: Partial<Vm> = {
+      id: 'vm-dead-01',
+      name: 'claude-dead',
+      has_token: true,
+      schedulable: false,
+      availability_state: 'unavailable',
+      unavailable_reasons: ['auth_dead'],
+      unschedulable_reason: 'oauth_revoked',
+      unschedulable_text: 'OAuth 已吊销',
+      unschedulable_detail: {
+        message: 'token has been revoked by Google/Anthropic',
+      },
+      schedule_level: 5,
+      schedule_level_mode: 'auto',
+    }
+    const unavailableGemini: Partial<Vm> = {
+      id: 'gemini:gem-dead-01',
+      main_pool: 'google',
+      name: 'gem-dead',
+      availability_state: 'unavailable',
+      unavailable_reasons: ['permanent_ban'],
+      schedule_level: 5,
+      schedule_level_mode: 'auto',
+      unschedulable_detail: {
+        message: '403 TOS_VIOLATION on v1internal:generateContent',
+      },
+      gemini: {
+        id: 'gem-dead-01',
+        name: 'gem-dead',
+        proxy_id: 'px-1',
+        proxy_ready: true,
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        status: 'banned',
+        google_account_status: 'banned',
+        schedulable: false,
+        availability_state: 'unavailable',
+        unschedulable_reason: 'account_tos_disabled',
+        unschedulable_detail: '403 TOS_VIOLATION on v1internal:generateContent',
+        disabled_reason: 'Google 因违反服务条款已停用',
+        models: ['gemini-3.1-pro'],
+        models_discovered: true,
+        runtime_ready: true,
+        kernel_version: null,
+        account: {
+          state: 'ok',
+          eligibility: 'ineligible',
+          upstream_reason: 'TOS_VIOLATION',
+          email: 'dead-gem@example.com',
+          project_id: null,
+          region: null,
+          plan: 'Pro',
+          expires_at: null,
+          checked_at: '2026-12-10T00:00:00Z',
+          quotas: [],
+          credits: [],
+        },
+        quota_status: {
+          state: 'available',
+          snapshot_state: 'fresh',
+          model_count: 1,
+          exhausted_models: [],
+          unknown_count: 0,
+          reset_at: null,
+          checked_at: '2026-12-10T00:00:00Z',
+        },
+        created_at: '2026-12-10T00:00:00Z',
+        updated_at: '2026-12-10T00:00:00Z',
+        billing_ready: true,
+      },
+    }
+
+    const claudeHtml = render(unavailableClaude)
+    const claudeMatch = claudeHtml.match(
+      /<span data-secondary-status="" class="([^"]*)"[^>]*>([^<]*)<\/span>/
+    )
+    expect(claudeMatch).not.toBeNull()
+    expect(claudeMatch?.[1]).not.toContain('opacity-0')
+    expect(claudeMatch?.[2]).toContain('token has been revoked')
+
+    const gemHtml = render(unavailableGemini)
+    const gemMatch = gemHtml.match(
+      /<span data-secondary-status="" class="([^"]*)"[^>]*>([^<]*)<\/span>/
+    )
+    expect(gemMatch).not.toBeNull()
+    expect(gemMatch?.[1]).not.toContain('opacity-0')
+    expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
+  })
 })
