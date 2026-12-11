@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.173 — 2026-12-11 · “Unable to Respond”拒答文案按实际处置如实表述，并救活 `jev-intercept` 整文件测试（#3946，接管 #3923）
+
+- **“Unable to Respond”拒答文案跟随实际处置**（#3946，在 karmaxteq 的 #3923 之上接管并补测试）：
+  - 改前：上游返回 “Unable to Respond” 时，对外错误信息与各商用预设里的文案写死“已封锁当前会话”。会话封锁开关关闭、或只封了设备时，客户端仍被告知“会话已封锁”，与实际记录的处置不符。
+  - 改后：文案里的 `{punishment}` 由实际记录的处置决定：封了会话为“已封锁当前会话”、封了设备为“已封禁当前设备”、都没封为“本次请求已拒绝”；`upstreamRiskClientError` 对 `upstream:unable_to_respond` 走同一个文案解析器，预设预览按“封锁会话”渲染。调用点 `handle-protocol.mjs` 与 `handle-codex.mjs` 传入的是 `logBag._riskPunishment`，处置在 `observeUpstreamRisk` 阶段就已写入，早于文案生成。
+  - 影响提示：对外的拒答措辞变化；依赖这句固定文案做字符串匹配的客户端会受影响。网关的封锁行为本身没有改变。
+- **测试：`jev-intercept.test.mjs` 恢复运行**：该文件自 12-09 退役 SQLite 起因 `createDatabase` 已不存在而整文件加载失败（0/1），作者把它迁到 PG 测试库，76 个用例重新运行；本版另补 1 条“只封设备”的文案断言。
+- **验证**（合并提交，v2.0.172 之上仅 #3946；验证基线 `origin/dev` `719a10589`）：
+  - `npm run test:ci` 302/302；`refusal-session-block` 27/27、`jev-intercept` 76/76（dev 基线 0/1）、`jev-account-scope` 13/13、`jev-strip-reminders` 4/4、`gemini-scheduling-status` 35/35、`scheduler-m1b-pool-prompt` 10/10。
+  - 手破 5 项（网关不再走文案解析、解析器忽略实际处置、丢设备封禁一支、预设预览留占位符、首个预设仍硬编码“已封锁”）：作者头上 4 项被拦下、**设备封禁一项存活**，补测试后 5/5 被拦下。
+  - 与纯 dev 同样失败的 4 个文件（`distill-detect`、`refusal-guard`、`usage-profile`、`request-redis-opt` 各 0/1，同属 `createDatabase` 已不存在的退役夹具）未动，另案处理。
+  - 未验证：真实上游触发 Unable to Respond 的会话；`ph24`；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.172 — 2026-12-11 · 槽位身份查询记住“表里没有”的 id，省掉主线程同步 PG 往返（#3941，接管 #3938）；Gemini host 响应上限由 512 KiB 提到 8 MiB，修复环境数超过约 51 个后的 `gemini_host_protocol_error`（#3929）
 
 - **槽位身份注册表：记住查不到的 id，省掉主线程同步 PG 往返**（#3941，在 #3938 之上接管并补测试）：

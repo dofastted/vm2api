@@ -1362,6 +1362,53 @@ test('blocked-session retries return gentle per-reason copy by default and switc
     // Immediate upstreamRiskClientError also honors commercial_400_notice_enabled.
     const immediateDefault = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-1', defaultPolicy)
     assert.match(immediateDefault.body.error.message, /Unable to Respond/)
+    // Unable to Respond copy only claims a block that was actually recorded.
+    const notBlocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-3', defaultPolicy, {
+      sessionBlocked: false,
+      deviceBlocked: false,
+    })
+    assert.match(notBlocked.body.error.message, /Unable to Respond.*本次请求已拒绝/)
+    assert.doesNotMatch(notBlocked.body.error.message, /已封(?:禁|锁).*(?:会话|设备)/)
+    assert.deepEqual(notBlocked.body.error.details, { blocked_by: 'upstream', retryable: false })
+    const blocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-4', defaultPolicy, {
+      sessionBlocked: true,
+      deviceBlocked: false,
+    })
+    assert.equal(
+      blocked.body.error.message,
+      '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+    )
+    assert.match(resolveSessionBlockCopy({ reason: 'upstream:unable_to_respond' }).message, /已封锁当前会话/)
+    const deviceBlocked = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-5', defaultPolicy, {
+      sessionBlocked: false,
+      deviceBlocked: true,
+    })
+    assert.match(deviceBlocked.body.error.message, /Unable to Respond.*已封禁当前设备/)
+    assert.doesNotMatch(deviceBlocked.body.error.message, /已封锁当前会话|本次请求已拒绝/)
+    // Every commercial preset follows the recorded punishment, and panel previews carry no raw placeholders.
+    for (const preset of SESSION_BLOCK_COPY_PRESETS) {
+      const presetPolicy = {
+        ...defaultPolicy,
+        risk_audit: {
+          ...defaultPolicy.risk_audit,
+          commercial_400_notice_enabled: true,
+          commercial_400_preset: preset.id,
+        },
+      }
+      const free = upstreamRiskClientError('upstream:unable_to_respond', `req-free-${preset.id}`, presetPolicy, {
+        sessionBlocked: false,
+        deviceBlocked: false,
+      })
+      assert.match(free.body.error.message, /本次请求已拒绝/, preset.id)
+      assert.doesNotMatch(free.body.error.message, /封锁|封禁|has been blocked|\{punishment/, preset.id)
+      const held = upstreamRiskClientError('upstream:unable_to_respond', `req-held-${preset.id}`, presetPolicy, {
+        sessionBlocked: true,
+        deviceBlocked: false,
+      })
+      assert.match(held.body.error.message, /已封锁当前会话/, preset.id)
+      assert.doesNotMatch(preset.messages.unable_to_respond, /\{punishment/, `${preset.id} preview`)
+      assert.match(preset.messages.unable_to_respond, /已封锁当前会话/, `${preset.id} preview`)
+    }
     const immediateCommercial = upstreamRiskClientError('upstream:flagged_session', 'req-imm-2', commercialPolicy)
     assert.match(immediateCommercial.body.error.message, /自动化检测系统/)
     assert.equal(immediateCommercial.errorDetails.copy_preset, 'commercial_warn')
@@ -2401,6 +2448,7 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
         refusal_guard_enabled: true,
         refusal_device_block_enabled: true,
         refusal_session_block_enabled: true,
+        // The Gemini 429 session ban is opt-in since #3825.
         refusal_gemini_429_block_enabled: true,
         risk_audit_policy: {
           ban_steps: [10, 10, 0],
