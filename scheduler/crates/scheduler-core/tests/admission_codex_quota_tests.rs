@@ -2320,3 +2320,158 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     assert_eq!(admitted_relaxed.len(), 1);
     assert!(excluded_relaxed.is_empty());
 }
+
+#[tokio::test]
+async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_disabled() {
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::*;
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let mut policy = AnthropicQuotaPolicy::default();
+    policy.quota.block_on_5h = false;
+    policy.quota.block_on_7d = false;
+    policy.quota.exhaustion_guard = true;
+    policy.quota.exhaustion_guard_new_session = 0.85;
+    policy.quota.exhaustion_guard_stop = 0.95;
+
+    let vm = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:eg1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("eg1"),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            max_primary_sessions: None,
+            max_subagents_per_session: None,
+            max_rpm: None,
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_eg"),
+        provider_scope: ProviderScope::Anthropic,
+        queue_wait_ms: 0,
+        members: vec![PoolMemberConfig {
+            node_key: vm.node_key.clone(),
+            node_type: NodeType::ClaudeVm,
+            node_id: vm.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        }],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_eg"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![vm],
+            codex_quota: CodexQuotaPolicy::default(),
+            anthropic_quota: Some(policy),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let mk_req = |rid: &str, sid: &str, continuing: bool| AcquireRequest {
+        request_id: CompactString::from(rid),
+        attempt_no: 1,
+        controller_epoch: CompactString::const_new("e1"),
+        min_config_version: 1,
+        origin_pool_id: CompactString::const_new("p_eg"),
+        jev_downgrade_pool_id: None,
+        api_key_scope: ApiKeyScope {
+            api_key_id: CompactString::const_new("k1"),
+            pool_binding_mode: PoolBindingMode::LegacyScope,
+            ..Default::default()
+        },
+        model: CompactString::const_new("claude-sonnet-4-6"),
+        model_family: ModelFamily::Claude,
+        protocol: CompactString::const_new("anthropic"),
+        machine_id: None,
+        session_id: CompactString::from(sid),
+        legacy_session_id: None,
+        session_id_source: Some(CompactString::const_new("metadata")),
+        parent_session_id: None,
+        is_ephemeral_probe: false,
+        no_queue: true,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: if continuing {
+            vec![CompactString::const_new("claude_vm:eg1")]
+        } else {
+            vec![]
+        },
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+    };
+
+    // 87% 7d >= 85% exhaustion_guard_new_session: new sessions blocked, continuing session allowed
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:eg1"),
+            quota_util_5h_pct: Some(10.0),
+            quota_util_7d_pct: Some(87.0),
+            ..Default::default()
+        }],
+    });
+    assert!(
+        eng.acquire(mk_req("r_new", "s_new", false)).await.is_err(),
+        "exhaustion_guard_new_session must block new sessions even when block_on_7d=false"
+    );
+    let cont = eng
+        .acquire(mk_req("r_cont", "s_cont", true))
+        .await
+        .expect("continuing session remains allowed below stop_line");
+    eng.release(ReleaseRequest {
+        lease_id: cont.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: Some(200),
+        ..Default::default()
+    });
+
+    // 96% 5h >= 95% exhaustion_guard_stop: even continuing sessions are stopped
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:eg1"),
+            quota_util_5h_pct: Some(96.0),
+            quota_util_7d_pct: Some(10.0),
+            ..Default::default()
+        }],
+    });
+    assert!(
+        eng.acquire(mk_req("r_stop", "s_cont", true)).await.is_err(),
+        "exhaustion_guard_stop must block all requests even when block_on_5h=false"
+    );
+}

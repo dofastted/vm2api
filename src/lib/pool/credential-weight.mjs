@@ -61,6 +61,30 @@ export function weeklyResetAt(unified = {}, now = Date.now()) {
   return parseResetMs(officialReset) > now ? officialReset : null
 }
 
+/**
+ * Resolve the effective future weekly (`7d`) reset timestamp for a VM across all
+ * authoritative and fallback sources:
+ *   1. `weeklyResetAt(unified, now)` (passive headers / official usage)
+ *   2. Direct `unified['7d']` reset fields (for snapshots lacking `unified.source`)
+ *   3. `vm.reset_7d`
+ *   4. `liveReset7dMs` from Rust `kin-scheduler` `/internal/v1/live` (embedded dataplane SSOT)
+ */
+export function resolveVmWeeklyResetAt({ vm = null, unified = {}, liveReset7dMs = null, now = Date.now() } = {}) {
+  const fromUnified = weeklyResetAt(unified, now)
+  if (fromUnified != null) return fromUnified
+
+  const candidates = [
+    unified?.['7d']?.reset ?? unified?.['7d']?.resets_at ?? null,
+    vm?.reset_7d ?? null,
+    liveReset7dMs ?? null,
+  ]
+  for (const candidate of candidates) {
+    const ms = parseResetMs(candidate)
+    if (Number.isFinite(ms) && ms > now) return candidate
+  }
+  return null
+}
+
 export function resolveCredentialScheduleLevel({
   vm = null,
   manualLevel,

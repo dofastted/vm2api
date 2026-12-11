@@ -3385,9 +3385,10 @@ impl SchedulerEngine {
             None
         };
 
+        let live_reset_7d_at_ms = rt.live_quota_reset_7d_at_ms();
         let effective_weight_tier = member
             .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier())
+            .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now))
             .clamp(1, 10);
         let sub_weight = member
             .sub_weight_override
@@ -5249,7 +5250,6 @@ impl SchedulerEngine {
             .map(|cfg| {
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
-                let weight_tier = cfg.effective_base_weight_tier().clamp(1, 10);
                 let effective_sub_weight = cfg.sub_weight.clamp(1, 1000);
                 let sub_weight = effective_sub_weight.min(u16::MAX as u32) as u16;
                 let main_pool = cfg.resolved_main_pool();
@@ -5270,6 +5270,9 @@ impl SchedulerEngine {
                     .flatten();
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
+                    let weight_tier = cfg
+                        .effective_base_weight_tier_at(st.quota_reset_7d_at_ms, now)
+                        .clamp(1, 10);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -5365,6 +5368,7 @@ impl SchedulerEngine {
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
                         quota_util_7d_pct: st.effective_quota_7d_pct(now),
+                        quota_reset_7d_at_ms: st.quota_reset_7d_at_ms,
                         sink_seq: st.sink_seq,
                         consecutive_failures: st.consecutive_failures,
                         probe_in_flight: st.probe_in_flight,
@@ -5386,6 +5390,7 @@ impl SchedulerEngine {
                         health_mode: Some(health_mode),
                     }
                 } else {
+                    let weight_tier = cfg.effective_base_weight_tier_at(None, now).clamp(1, 10);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,
@@ -5421,6 +5426,7 @@ impl SchedulerEngine {
                         sub_weight,
                         quota_util_5h_pct: 0.0,
                         quota_util_7d_pct: 0.0,
+                        quota_reset_7d_at_ms: None,
                         sink_seq: 0,
                         consecutive_failures: 0,
                         probe_in_flight: false,
