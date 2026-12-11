@@ -9060,8 +9060,7 @@ mod tests {
         ];
 
         for (ev, data) in &frames {
-            dec.decode_chunk(ev.as_deref(), data, &mut events)
-                .unwrap();
+            dec.decode_chunk(ev.as_deref(), data, &mut events).unwrap();
         }
         dec.finish(&mut events).unwrap();
 
