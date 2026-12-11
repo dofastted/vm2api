@@ -3954,7 +3954,7 @@ mod tests {
             ),
             Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Conversely, a `group_type == "gemini"` key routes `claude-sonnet-4-6` into `GeminiEnv`!
+        // Even on a `group_type == "gemini"` key, bare `claude-*` MUST stay on `ModelFamily::Claude`!
         assert_eq!(
             classify_model_family_for_request(
                 &InboundEndpointKind::AnthropicMessages,
@@ -3963,10 +3963,26 @@ mod tests {
                 None,
                 &empty_routing,
             ),
-            Some((ModelFamily::Gemini, "__virtual_gemini__"))
+            Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Explicit `ag-` prefix and `nano-banana-2` always route into `GeminiEnv` across protocols.
-        for model in ["ag-claude-sonnet-4-6", "nano-banana-2", "gemini-2.5-pro"] {
+        // Legacy `ag-claude-*` must be strictly rejected (`None`).
+        assert_eq!(
+            classify_model_family_for_request(
+                &InboundEndpointKind::AnthropicMessages,
+                "ag-claude-sonnet-4-6",
+                &gemini_scoped_key,
+                None,
+                &empty_routing,
+            ),
+            None
+        );
+        // Explicit `anti-claude-*`, `ag-gpt-*`, `nano-banana-2`, and `gemini-*` route into `GeminiEnv`.
+        for model in [
+            "anti-claude-sonnet-4-6",
+            "ag-gpt-oss-120b-medium",
+            "nano-banana-2",
+            "gemini-2.5-pro",
+        ] {
             assert_eq!(
                 classify_model_family_for_request(
                     &InboundEndpointKind::OpenAiChatCompletions,

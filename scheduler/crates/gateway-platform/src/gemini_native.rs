@@ -1036,6 +1036,18 @@ fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
             }
         }
     }
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            s = rest.trim();
+        }
+    }
     (s.to_owned(), implied_effort)
 }
 
@@ -4829,5 +4841,21 @@ mod tests {
             .fill(&AttemptDraft::from_shared(Arc::new(compact_req)), &crag_ctx)
             .unwrap();
         assert!(out_compact.payload.tools.is_none());
+    }
+
+    #[test]
+    fn normalize_gemini_model_strips_anti_claude_prefix_and_keeps_ag_gpt() {
+        assert_eq!(
+            normalize_gemini_model_and_effort("models/anti-claude-sonnet-4-6(high)"),
+            ("claude-sonnet-4-6".to_owned(), Some("high".to_owned()))
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("anti-claude-opus-4-6[1m]"),
+            ("claude-opus-4-6".to_owned(), None)
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("ag-gpt-oss-120b-medium"),
+            ("ag-gpt-oss-120b-medium".to_owned(), None)
+        );
     }
 }

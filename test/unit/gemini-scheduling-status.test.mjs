@@ -1789,13 +1789,18 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   )
   assert.equal(listRes.status, 200)
   const view = listRes.body.data.environments[0]
-  assert.deepEqual(view.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.1-flash-image', 'ag-claude-sonnet-4-6'])
+  assert.deepEqual(view.models, [
+    'gemini-4-neon',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-image',
+    'anti-claude-sonnet-4-6',
+  ])
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
     'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
     'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
-    'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
+    'anti-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
   const noLoopbackRes = await noLoopbackPanel(
     {
@@ -2131,7 +2136,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
 
   const longRate = classifyGeminiFailure(
     { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 552_000, message: 'RESOURCE_EXHAUSTED' },
-    { attemptUpstreamStatus: 429, now, model: 'ag-claude-sonnet-4-6' },
+    { attemptUpstreamStatus: 429, now, model: 'anti-claude-sonnet-4-6' },
   )
   assert.equal(longRate.scope, 'model')
   assert.equal(longRate.cooldownUntil, now + 552_000)
@@ -3169,8 +3174,8 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
   const wireCases = [
     {
       protocol: 'anthropic',
-      rawBody: { model: 'ag-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
-      model: 'ag-claude-sonnet-4-5',
+      rawBody: { model: 'anti-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      model: 'anti-claude-sonnet-4-5',
       errFrame: `event: error\ndata: ${JSON.stringify({
         type: 'error',
         error: {
@@ -3180,7 +3185,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
         },
       })}\n\n`,
       okFrames: [
-        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'ag-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'anti-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
         `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
         `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'anth-ok' } })}\n\n`,
         `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
@@ -3230,7 +3235,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
 
   const twoEnvs = [
     makeEnv('env-cap-a', {
-      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      models: ['gemini-4-neon-high', 'anti-claude-sonnet-4-5'],
       capabilities: [
         'streaming',
         'multi_turn',
@@ -3242,7 +3247,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
       ],
     }),
     makeEnv('env-cap-b', {
-      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      models: ['gemini-4-neon-high', 'anti-claude-sonnet-4-5'],
       capabilities: [
         'streaming',
         'multi_turn',
@@ -3409,7 +3414,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
     assert.equal(releasedReports[0].retry_after_sec, undefined, `429 wireProtocol=${wc.protocol}`)
     assert.equal(
       releasedReports[0].cooldown_scope,
-      wc.model.startsWith('ag-claude') ? 'group:3p' : 'group:gemini',
+      wc.model.startsWith('anti-claude') ? 'group:3p' : 'group:gemini',
       `429 wireProtocol=${wc.protocol}`,
     )
   }
@@ -4542,7 +4547,7 @@ test('3P quota group exhaustion keeps the Gemini environment schedulable and coo
 
   // Failure feedback: the same 3P depletion reported by upstream must not cool the whole environment.
   const mapped = mapCragWorkerError(429, { code: 'gemini_quota_exhausted', upstream_status: 429, error: msg })
-  const claude = { attemptUpstreamStatus: 429, model: 'ag-claude-sonnet-4-6', quotaGroup: '3p', now }
+  const claude = { attemptUpstreamStatus: 429, model: 'anti-claude-sonnet-4-6', quotaGroup: '3p', now }
   const policy = classifyGeminiFailure(mapped, claude)
   assert.equal(policy.cooldownScope, 'group:3p')
   assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
@@ -4569,7 +4574,7 @@ test('3P quota group exhaustion keeps the Gemini environment schedulable and coo
   assert.equal(buildGeminiFailureReport(mapped, 429, null).cooldown_scope, '*')
 
   // Scheduler: a Claude request that hits the 3P limit fails over and reports only group:3p to the scheduler.
-  const res = await scheduler.complete({ model: 'ag-claude-sonnet-4-6-high', text: 'hi', stickyKey: 'k:3p' })
+  const res = await scheduler.complete({ model: 'anti-claude-sonnet-4-6-high', text: 'hi', stickyKey: 'k:3p' })
   assert.equal(res.account_id, 'env-3p-2')
   assert.equal(switchFailures.length, 1)
   assert.equal(switchFailures[0].error_class, 'quota_exhausted')

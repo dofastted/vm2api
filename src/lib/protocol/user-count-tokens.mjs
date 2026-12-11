@@ -515,9 +515,10 @@ export async function handleUserCountTokens(req, res, deps) {
     keyRec?.pool_binding_mode === 'strict_pool' ||
     Boolean(keyRec?.default_pool_id) ||
     (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0)
+  const detectedModelPlatform = detectInboundPlatform(parsed.body.model).platform
   const isGeminiCountTokens =
     isAntigravityRoutedModel(parsed.body.model, { aliasMap: getGeminiPolicyAliasMap() }) ||
-    (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
+    (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini' && detectedModelPlatform !== 'anthropic')
 
   if (isGeminiCountTokens) {
     const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)
@@ -575,7 +576,18 @@ export async function handleUserCountTokens(req, res, deps) {
     return json(res, 200, { input_tokens: estimateGeminiCountTokens(parsed.body) })
   }
 
-  const targetPlatform = detectInboundPlatform(parsed.body.model).platform || 'anthropic'
+  const nonGeminiKeyScope = keyScopeFromRequest(req)
+  const targetPlatform = detectedModelPlatform || 'anthropic'
+  if (
+    req?.apiKeyKind === 'managed' &&
+    nonGeminiKeyScope.group_type !== 'all' &&
+    nonGeminiKeyScope.group_type !== targetPlatform
+  ) {
+    return sendPoolFail(res, json, {
+      code: ErrorCode.KEY_GROUP_MISMATCH,
+      group_type: nonGeminiKeyScope.group_type,
+    })
+  }
   const ccVerdict =
     targetPlatform === 'anthropic'
       ? verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
