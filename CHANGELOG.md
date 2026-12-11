@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.175 — 2026-12-11 · Gemini 4 内置费率更新为平价（#3954，接管 #3951），models.dev 与管理员覆盖不再继承内置的长上下文档
+
+- **Gemini 4 内置费率改为平价，并去掉内置层向 models.dev / 覆盖层回填 `tiers`**（#3951 FaneLAU，接管为 #3954）：
+  - 改前：`gemini-4-neon` 内置为 `2/12/0.2` 且带 >200k 档（`4/18/0.4`），`gemini-4-argon` 为 `1.25/10/0.125` 带 >200k 档，`gemini-4-hydrogen` 为 `0.5/3/0.05`，都是占位值；另外 `price-catalog.mjs` 的 `fillGaps` 在 models.dev 或管理员覆盖层没有写 `tiers` 时，会把内置层的 `tiers` 补上去，于是 models.dev 的新基价会和旧的长上下文档拼在一起（例如 neon 在 20 万 token 以内按 `3/15/0.15`，超过后跳到 `4/18/0.4`），管理员也没法用覆盖清掉内置档。
+  - 改后：`gemini-4-neon` `3/15/0.15`、`gemini-4-argon` `4/20/0.2`、`gemini-4-hydrogen` `1.5/7.5/0.075`，均为 100 万上下文内平价，没有 >200k 档（`gemini-4-carbon` 未改，仍是 `4/20/0.2` 加 OAuth 渠道 3 倍）；`fillGaps` 不再回填 `tiers`，models.dev 与覆盖层省略 `tiers` 即表示平价，优先级按文档的“覆盖 > models.dev > 内置”。
+  - 影响提示（**计费行为变化**）：超过 20 万 token 的 gemini-4-neon / argon 请求不再按长上下文档计价；hydrogen 费率上调；**`gemini-2.5-pro` 在同步 models.dev 之后也不再叠加内置的 >200k 档**（models.dev 里它是无 tiers 的 `0.75/3.75`），账单页上同一请求的金额会变。不在 models.dev 主条目里的 `gemini-3-pro`、`gemini-3.1-pro`、`gpt-5.6-cyber`、`gpt-5.5-cyber` 仍走内置层，`tiers` 保留；其余带 tiers 的 13 个内置模型（`claude-haiku-5-5` 与 12 个 `gpt-*`）models.dev 自带相同的 tiers，数字逐项相等，不受影响。已产生的历史用量日志不会重算。
+  - 接管时补测试：作者原用例改错 `argon` 的输出与缓存读、`hydrogen` 的输出与缓存读这 4 个数字时全部仍然通过，补了一条把 4 个 gemini-4 模型的 `input / output / cache_read` 与“无 tiers”逐一钉住的用例。
+- **验证**（合并提交，v2.0.174 之上仅 #3954；验证基线 `origin/dev` `282fe196d`）：
+  - `npm run test:ci` 302/302；`price-catalog` 22/22（dev 基线 19/19）、`pricing` 59/59、`pricing-view` 1/1、`gemini-model-split-quota-billing` 15/15、`gemini-model-policy` 22/22、`cache-ttl` 33/33、`gemini-request-log` 62/62、`openai-usage` 14/14、`zero-usage-contract` 29/29；`crag-opt2a-upgrade-bridge` 14/17，失败的 3 个在 dev 基线上同样失败。
+  - 数字依据：线上 models.dev（12-11 取得）里 `gemini-4-neon` `3/15/0.15`、`gemini-4-argon` `4/20/0.2`、`gemini-4-hydrogen` `1.5/7.5/0.075`，均无 tiers；手破 10 项（9 个费率数字 + 回填那一行），作者头上 4 项存活，补用例后 10/10 被拦下。
+  - 未验证：Google 官方价目页（只核对了 models.dev）；管理面板上对 `gemini-2.5-pro` 做一次 models.dev 同步后看账单页；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.174 — 2026-12-11 · Rust 数据面：账号侧上游失败换号且不再把上游原文回显给客户端（#3950，接管 #3945）；新增“非政策类上游 400 封会话”开关，并修正它在生产里读不到
 
 - **账号侧上游失败换号，对外统一措辞**（#3945 panjinhe，接管为 #3950）：
