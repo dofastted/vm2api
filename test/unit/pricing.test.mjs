@@ -214,21 +214,31 @@ test('Gemini bills cache writes at 1× input, including the over-200K band, and 
   assert.equal(carbonOAuth.cache_creation_cost, 12)
   assert.equal(carbonOAuth.total_cost, 84.6)
 
-  // Non-carbon Gemini models (e.g. gemini-4-neon) remain 1× on OAuth
+  // Non-carbon Gemini models (e.g. gemini-4-neon) remain 1× on OAuth and bill flat across 1M context
   const neonOAuth = calculateCost(
     { input_tokens: 100_000, output_tokens: 100_000, cache_read_tokens: 0, cache_creation_tokens: 0 },
     'gemini-4-neon',
     undefined,
     { via: 'craggemini' },
   )
-  assert.equal(neonOAuth.input_cost, 0.2)
-  assert.equal(neonOAuth.output_cost, 1.2)
-  assert.equal(neonOAuth.total_cost, 1.4)
+  assert.equal(neonOAuth.input_cost, 0.3)
+  assert.equal(neonOAuth.output_cost, 1.5)
+  assert.equal(neonOAuth.total_cost, 1.8)
 
   const longNeon = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-4-neon')
-  assert.equal(longNeon.long_context, true)
-  assert.equal(longNeon.input_cost, 1.2)
-  assert.equal(longNeon.cache_creation_cost, 0.4)
+  assert.equal(longNeon.long_context, false)
+  assert.equal(longNeon.input_cost, 0.9)
+  assert.equal(longNeon.cache_creation_cost, 0.3)
+
+  const longArgon = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-4-argon')
+  assert.equal(longArgon.long_context, false)
+  assert.equal(longArgon.input_cost, 1.2)
+  assert.equal(longArgon.cache_creation_cost, 0.4)
+
+  const longGemini31 = calculateCost({ input_tokens: 300_000, cache_creation_tokens: 100_000 }, 'gemini-3.1-pro')
+  assert.equal(longGemini31.long_context, true)
+  assert.equal(longGemini31.input_cost, 1.2)
+  assert.equal(longGemini31.cache_creation_cost, 0.4)
 })
 
 test('OpenAI-shaped usage is converted to disjoint Anthropic names', () => {

@@ -467,7 +467,8 @@ function fillGaps(base, builtin, source) {
   const mode_sources = {}
   if (price.per_call == null && builtin?.per_call) price.per_call = clone(builtin.per_call)
   if (price.image == null && builtin?.image) price.image = clone(builtin.image)
-  if (price.tiers == null && builtin?.tiers) price.tiers = clone(builtin.tiers)
+  // Do not backfill builtin.tiers onto models.dev or admin overrides:
+  // omitting tiers in those layers represents flat pricing.
   for (const m of MODE_NAMES) {
     if (price.modes?.[m]) mode_sources[m] = source
     else if (builtin?.modes?.[m]) {
