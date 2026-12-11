@@ -345,15 +345,11 @@ const GOOGLE = {
   'gemini-3.6-flash': gemini(0.5, 3, 0.05),
   'gemini-3.7-flash': gemini(0.5, 3, 0.05),
   'gemini-3.8-flash': gemini(0.5, 3, 0.05),
-  'gemini-4-neon': gemini(2, 12, 0.2, {
-    tiers: [geminiLong(4, 18, 0.4)],
-  }),
-  'gemini-4-argon': gemini(1.25, 10, 0.125, {
-    tiers: [geminiLong(2.5, 15, 0.25)],
-  }),
+  'gemini-4-neon': gemini(3, 15, 0.15),
+  'gemini-4-argon': gemini(4, 20, 0.2),
   // Official API list price (4 / 20 / 0.2, matching models.dev). Gemini OAuth accounts apply a 3× channel multiplier in pricing.mjs (12 / 60 / 0.6).
   'gemini-4-carbon': gemini(4, 20, 0.2),
-  'gemini-4-hydrogen': gemini(0.5, 3, 0.05),
+  'gemini-4-hydrogen': gemini(1.5, 7.5, 0.075),
 }
 
 /** Dated / legacy / family ids → canonical priced id. OpenAI: verified snapshot aliases only. */
