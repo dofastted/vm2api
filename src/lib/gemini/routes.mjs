@@ -1,4 +1,4 @@
-import { TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
+import { GEMINI_HOST_MAX_RESPONSE_BYTES, TRANSIENT_HOST_CONNECT_CODES, withHostConnectRetry } from './host-client.mjs'
 import { summarizeGeminiQuota } from './quota-admission.mjs'
 import { resolveThinkingCommitGraceMs } from './scheduler.mjs'
 import crypto from 'node:crypto'
@@ -640,7 +640,7 @@ function hostRequest(socketPath, operation, payload = {}, { signal = null, conne
               let total = 0
               for await (const chunk of response) {
                 total += chunk.length
-                if (total > 512 * 1024) throw hostError(PROTOCOL_ERROR)
+                if (total > GEMINI_HOST_MAX_RESPONSE_BYTES) throw hostError(PROTOCOL_ERROR)
                 chunks.push(chunk)
               }
               const data = JSON.parse(Buffer.concat(chunks))

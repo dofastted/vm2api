@@ -16,6 +16,7 @@ import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import {
   DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
+  GEMINI_HOST_MAX_RESPONSE_BYTES,
   GEMINI_HOST_USAGE_PROBE_OP,
   callGeminiHostOp,
   createGeminiHostClient,
@@ -431,6 +432,61 @@ test('Gemini inventory distinguishes a missing socket from an invalid host respo
     assert.equal(await status(), 'gemini_host_socket_missing')
     await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
     assert.equal(await status(), 'gemini_host_protocol_error')
+  } finally {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = previous
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('Gemini host socket accepts >512 KiB environment lists and caps oversized responses at GEMINI_HOST_MAX_RESPONSE_BYTES', async () => {
+  assert.equal(GEMINI_HOST_MAX_RESPONSE_BYTES, 8 * 1024 * 1024)
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-large-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const envPadding = 'x'.repeat(10 * 1024)
+  const largePayload = JSON.stringify({
+    payload_state: 'installed',
+    environments: Array.from({ length: 60 }, (_, idx) => ({
+      id: `gemini-${String(idx).padStart(24, '0')}`,
+      name: `env-${idx}`,
+      proxy_id: record.proxy_id,
+      auth_state: 'authorized',
+      note: envPadding,
+    })),
+  })
+  assert.ok(Buffer.byteLength(largePayload) > 512 * 1024)
+  assert.ok(Buffer.byteLength(largePayload) < GEMINI_HOST_MAX_RESPONSE_BYTES)
+
+  let mode = 'large'
+  const server = http.createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json')
+    if (mode === 'oversize') {
+      response.end(`{"environments":[],"pad":"${'a'.repeat(GEMINI_HOST_MAX_RESPONSE_BYTES + 16)}"}`)
+      return
+    }
+    response.end(largePayload)
+  })
+  const previous = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+  const run = createGeminiPanelHandler({ json: (_response, _status, body) => body })
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
+    const direct = await callGeminiHostOp('list', {}, { socketPath })
+    assert.equal(direct.environments.length, 60)
+
+    const panelOk = await run({ method: 'GET', url: root, headers: {} }, { setHeader() {} }, root)
+    assert.equal(panelOk.data.available, true)
+    assert.equal(panelOk.data.host_error, undefined)
+    assert.equal(panelOk.data.environments.length, 60)
+
+    mode = 'oversize'
+    await assert.rejects(() => callGeminiHostOp('list', {}, { socketPath }), {
+      code: 'gemini_host_protocol_error',
+    })
+    const panelOversize = await run({ method: 'GET', url: `${root}?refresh=1`, headers: {} }, { setHeader() {} }, root)
+    assert.equal(panelOversize.data.available, false)
+    assert.equal(panelOversize.data.host_error, 'gemini_host_protocol_error')
   } finally {
     if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
     else process.env.KIN_GEMINI_HOST_SOCKET = previous
