@@ -465,6 +465,11 @@ test('Codex OAuth distributed refresh lock, leader lock delegation, and cluster-
     assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a1', 10_000, 60), true)
     assert.equal(await concA.acquire('codex:vm-obs-1', 'hop-a2', 10_000, 60), true)
     assert.equal(await concB.acquire('codex:vm-obs-1', 'hop-b1', 10_000, 60), true)
+    // RPM is counted in 60s buckets of Redis time. Start this block at least 10s before a bucket
+    // ends, so the three observations and both reads land in one bucket; otherwise a read just past
+    // the boundary sees 0.
+    const intoMinute = Number((await clientA.redis.time())[0]) % 60
+    if (intoMinute >= 50) await new Promise((resolve) => setTimeout(resolve, (61 - intoMinute) * 1000))
     await concA.recordRpmObservation('codex', 'vm-obs-1')
     await concA.recordRpmObservation('codex', 'vm-obs-1')
     await concB.recordRpmObservation('codex', 'vm-obs-1')

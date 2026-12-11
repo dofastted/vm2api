@@ -732,7 +732,7 @@ export class ApiKeyStore {
             owner_id: multiTier.owner_id,
             ...(Object.prototype.hasOwnProperty.call(input, 'vm_pool_id') ? { vm_pool_id: input.vm_pool_id } : {}),
           },
-          { isApi: category === 'api' },
+          { isApi: category === 'api', hasPoolBinding: Boolean(input.has_pool_binding) },
         ),
       ),
       api_endpoint_id: category === 'api' || category === 'all' ? (input.api_endpoint_id ?? null) : null,
@@ -817,7 +817,14 @@ export class ApiKeyStore {
     else if (Object.hasOwn(patch, 'api_endpoint_id')) rec.api_endpoint_id = patch.api_endpoint_id ?? null
     const scope = normalizeKeyScope(
       { ...patch, category: rec.category, permission_tier: rec.permission_tier, owner_id: rec.owner_id },
-      { partial: true, current: rec, isApi: rec.category === 'api' },
+      {
+        partial: true,
+        current: rec,
+        isApi: rec.category === 'api',
+        hasPoolBinding: Boolean(
+          patch.has_pool_binding ?? (rec.default_pool_id || rec.pool_binding_mode === 'strict_pool'),
+        ),
+      },
     )
     if (scope) Object.assign(rec, storedKeyScope(scope))
     if (Object.hasOwn(patch, 'allowed_models')) {

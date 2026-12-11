@@ -37,8 +37,8 @@ use gateway_upstream::{
     UnifiedPricingInput, UnifiedRequestContext, api_key_kind_for_log, build_request_debug_row,
     compute_model_mismatch, derive_scoped_kernel_session_id, emit_sideband_observability,
     extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
-    resolve_agent_tenant_principal, resolve_anthropic_logged_reasoning_effort, resolve_request_log,
-    should_force_sync_flush, summarize_schedule_error,
+    resolve_agent_tenant_principal, resolve_request_log, should_force_sync_flush,
+    summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -2185,16 +2185,9 @@ impl AgentSessionBillingCtx {
         } else {
             None
         };
-        let routing_snap = self.dp.fleet_store.routing();
-        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
-            None,
-            None,
-            None,
-            Some(&self.inbound_body),
-            resolved_model,
-            Some(&routing_snap.raw),
-        );
-        drop(routing_snap);
+        // Agent sessions expose no final transformed payload; preserve caller intent only.
+        let reasoning_effort =
+            gateway_upstream::reasoning_effort_of_inbound(&self.inbound_body).map(str::to_owned);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
@@ -2806,6 +2799,7 @@ async fn handle_agent_sessions_http_inner(
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: vm_exit_id.clone(),
+                        ..Default::default()
                     },
                     Some(ttft_ms),
                 );
@@ -2926,6 +2920,7 @@ async fn handle_agent_sessions_http_inner(
                                                 quota_headers: None,
                                                 cooldown_scope: None,
                                                 exit_id: st.exit_id.clone(),
+                                                ..Default::default()
                                             },
                                             Some(ttft_ms),
                                         );
@@ -2979,6 +2974,7 @@ async fn handle_agent_sessions_http_inner(
                                             quota_headers: None,
                                             cooldown_scope: None,
                                             exit_id: st.exit_id.clone(),
+                                            ..Default::default()
                                         },
                                         None,
                                     );
@@ -3061,6 +3057,7 @@ async fn handle_agent_sessions_http_inner(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id.clone(),
+                    ..Default::default()
                 },
                 None,
             );
@@ -3104,6 +3101,7 @@ async fn handle_agent_sessions_http_inner(
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: vm_exit_id,
+                    ..Default::default()
                 },
                 None,
             );

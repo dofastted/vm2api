@@ -1,6 +1,9 @@
 use crate::cache_bridge::StoreCacheInvalidationSink;
 use crate::config::{DataplaneMode, GatewayConfig};
-use crate::handover::{GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state};
+use crate::handover::{
+    GatewayRole, HandoverCoordinator, drain_and_persist_scheduler_state,
+    hydrate_scheduler_state_from_store,
+};
 use crate::proxy::GatewayDataPlane;
 use gateway_proto::{
     CLOUD_SPEC_REL_PATH, OVERRIDE_SPEC_REL_PATH, SPEC_OVERRIDE_ENV, SpecRegistry, SpecSourceTier,
@@ -666,6 +669,14 @@ impl WiredGatewayRuntime {
         cfg: &GatewayConfig,
         engine: Arc<SchedulerEngine>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_handover(cfg, engine, None).await
+    }
+
+    pub async fn open_with_handover(
+        cfg: &GatewayConfig,
+        engine: Arc<SchedulerEngine>,
+        handover: Option<Arc<HandoverCoordinator>>,
+    ) -> Result<Self, StoreError> {
         let store = Arc::new(GatewayStore::open(&cfg.to_store_config()).await?);
         let spec_registry = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
         global_spec_registry().store_loaded((*spec_registry.current()).clone());
@@ -679,50 +690,8 @@ impl WiredGatewayRuntime {
         let _ =
             refresh_topology_from_db(&store.scheduler_store, store.runtime_view.as_ref(), &engine)
                 .await;
-        {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let stickies = store
-                .scheduler_store
-                .load_active_sticky_bindings(now_ms)
-                .await
-                .unwrap_or_default();
-            let penalties = store
-                .scheduler_store
-                .load_active_node_penalties(now_ms)
-                .await
-                .unwrap_or_default();
-            let watermarks = store
-                .scheduler_store
-                .load_reset_watermarks(now_ms)
-                .await
-                .unwrap_or_default();
-            let daily_since_ms = now_ms.saturating_sub(7 * 24 * 3_600 * 1_000);
-            let daily_creations = store
-                .scheduler_store
-                .load_daily_session_creations(daily_since_ms)
-                .await
-                .unwrap_or_default();
-            if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
-                let (s_cnt, p_cnt) =
-                    engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
-                info!(
-                    sticky_loaded = s_cnt,
-                    penalties_loaded = p_cnt,
-                    watermarks_loaded = watermarks.len(),
-                    "hydrated scheduler persisted state from DB at startup"
-                );
-            }
-            if !daily_creations.is_empty() {
-                let d_cnt = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
-                info!(
-                    daily_creations_loaded = d_cnt,
-                    "hydrated daily session ledger from DB at startup"
-                );
-            }
-        }
+        let _ =
+            hydrate_scheduler_state_from_store(&engine, &store.scheduler_store, "startup").await;
         let _ = sync_runtime_vm_telemetry(store.runtime_view.as_ref(), &engine);
 
         let cache_sink: Arc<dyn CacheInvalidationSink> =
@@ -849,10 +818,12 @@ impl WiredGatewayRuntime {
         bg_tasks.push(("spec_hot_reload_watcher", spec_watcher));
         task_names.push("spec_hot_reload_watcher");
 
-        // 1c. Native 1.4 scheduler persistence flusher (1s interval, leader-only, ACK after DB commit).
+        // 1c. Native 1.4 scheduler persistence flusher (1s interval + immediate admin-mutation wake, leader-only, ACK after DB commit).
         {
             let eng = Arc::clone(&engine);
             let sched_store = Arc::clone(&store.scheduler_store);
+            let flusher_handover = handover.clone();
+            let persistence_wake = eng.persistence_wake();
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -865,12 +836,24 @@ impl WiredGatewayRuntime {
                                 break;
                             }
                         }
+                        _ = persistence_wake.notified() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if is_active_leader(&eng, &flusher_handover) {
+                                let _ = drain_and_persist_scheduler_state(
+                                    &eng,
+                                    Some(sched_store.as_ref()),
+                                    "bg_flusher_wake",
+                                ).await;
+                            }
+                        }
                         _ = ticker.tick() => {
                             if *rx.borrow() {
                                 break;
                             }
                             ticks = ticks.wrapping_add(1);
-                            if eng.health().role != Role::Standby {
+                            if is_active_leader(&eng, &flusher_handover) {
                                 let _ = drain_and_persist_scheduler_state(
                                     &eng,
                                     Some(sched_store.as_ref()),
@@ -1252,6 +1235,16 @@ fn spawn_on_demand_pg_notify_listener(
     })
 }
 
+/// Whether this process may write scheduler state to PostgreSQL: the engine must not be in Standby and,
+/// when a blue-green handover coordinator exists, it must be the Leader. Both must hold: the engine role
+/// is what a Standby start / SIGUSR1 demotion sets, the handover role is what the flock decides.
+fn is_active_leader(eng: &SchedulerEngine, coord: &Option<Arc<HandoverCoordinator>>) -> bool {
+    eng.role() != Role::Standby
+        && coord
+            .as_ref()
+            .is_none_or(|h| h.role() == GatewayRole::Leader)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,6 +1548,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     }],
                     ..Default::default()
@@ -1653,6 +1647,7 @@ mod tests {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
 
         // Simulate hosted Node bootstrap -> control_plane_bootstrapped = true and refresh_topology_from_db becomes no-op.
@@ -1680,5 +1675,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn persistence_is_leader_only_on_both_the_engine_and_the_handover_role() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let coord = |role| {
+            Some(Arc::new(HandoverCoordinator::with_options(
+                role,
+                None,
+                std::env::temp_dir(),
+                false,
+                100,
+            )))
+        };
+        // Neither side is Standby: may persist; a missing coordinator (no blue-green) is fine.
+        assert!(is_active_leader(&engine, &None));
+        assert!(is_active_leader(&engine, &coord(GatewayRole::Leader)));
+        // Only the handover side says no: a Standby or Draining gateway must not persist.
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Standby)));
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Draining)));
+        // Only the engine side says no: Standby engine must not persist even when the handover says Leader
+        // or there is no coordinator at all.
+        engine.set_role(Role::Standby);
+        assert!(!is_active_leader(&engine, &None));
+        assert!(!is_active_leader(&engine, &coord(GatewayRole::Leader)));
     }
 }

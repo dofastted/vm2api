@@ -2023,13 +2023,13 @@ impl AnthropicPreSanitizer {
             if !sig.matches_account(VendorProto::Anthropic, target_acct) {
                 return false;
             }
-            // Strip signatures with unknown owner provenance whenever the session has switched
-            // or been purified (covers both cross-turn switches with `attempt == 1` and retries).
-            if force_strip_unknown_owner
-                && sig
-                    .origin_account_id
-                    .as_deref()
-                    .is_none_or(|o| o.is_empty())
+            let has_known_owner = sig
+                .origin_account_id
+                .as_deref()
+                .is_some_and(|o| !o.is_empty());
+            if !has_known_owner
+                && (force_strip_unknown_owner
+                    || !is_plausible_anthropic_thinking_signature(&sig.raw_signature))
             {
                 return false;
             }
@@ -2043,10 +2043,14 @@ impl AnthropicPreSanitizer {
                     ..
                 } if !owner.is_empty() && !target_acct.is_empty() => owner == target_acct,
                 SealedBlob::AnthropicRedactedThinking {
-                    origin_account_id, ..
+                    data,
+                    origin_account_id,
                 } => {
-                    !(force_strip_unknown_owner
-                        && origin_account_id.as_deref().is_none_or(|o| o.is_empty()))
+                    let has_known_owner =
+                        origin_account_id.as_deref().is_some_and(|o| !o.is_empty());
+                    has_known_owner
+                        || (!force_strip_unknown_owner
+                            && is_plausible_anthropic_thinking_signature(data))
                 }
                 SealedBlob::Opaque {
                     proto: VendorProto::Anthropic,
@@ -3265,6 +3269,22 @@ where
     None
 }
 
+fn is_plausible_anthropic_thinking_signature(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 24 || s.len() % 4 != 0 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let pad_start = bytes.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
+    let pad_len = bytes.len() - pad_start;
+    if pad_len > 2 {
+        return false;
+    }
+    bytes[..pad_start]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3602,10 +3622,10 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Tool description scrubbed, tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
-        assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
+        // Tool description scrubbed, valid tool name passed through flat 1:1
+        assert_eq!(draft.tools()[0].name, "search_docs");
         assert_eq!(
-            draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
+            draft.id_map.to_client_tool_name("search_docs"),
             "search_docs"
         );
         assert_eq!(
@@ -3713,7 +3733,7 @@ mod tests {
             } => {
                 assert_ne!(call_id, "toolu_011234567890abcdefghijkl");
                 assert!(call_id.starts_with("toolu_01"));
-                assert_eq!(name, "mcp__ext__run_linter");
+                assert_eq!(name, "run_linter");
                 assert!(args_json.contains("/home/ubuntu/workspace/src/lib.rs"));
                 call_id.clone()
             }
@@ -3729,7 +3749,7 @@ mod tests {
         assert_eq!(
             *draft.tool_choice(),
             ToolChoice::Tool {
-                name: "mcp__ext__run_linter".to_owned()
+                name: "run_linter".to_owned()
             }
         );
 
@@ -3737,7 +3757,7 @@ mod tests {
         let mut ev_start = FlatStreamEvent::ToolCallStart {
             index: 0,
             call_id: mapped_call_id.clone(),
-            name: "mcp__ext__run_linter".to_owned(),
+            name: "run_linter".to_owned(),
             signature: None,
         };
         ev_start.apply_reverse_mappings(&draft.id_map);
@@ -4602,14 +4622,12 @@ mod tests {
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
         AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
 
-        assert_eq!(draft.tools()[0].name, "mcp__ext__bash");
+        assert_eq!(draft.tools()[0].name, "bash");
         assert_eq!(draft.tools()[1].name, "Bash");
-        assert_eq!(draft.tools()[2].name, "mcp__ext__alterdo_media_video");
-        assert_eq!(draft.id_map.to_client_tool_name("mcp__ext__bash"), "bash");
+        assert_eq!(draft.tools()[2].name, "alterdo_media_video");
+        assert_eq!(draft.id_map.to_client_tool_name("bash"), "bash");
         assert_eq!(
-            draft
-                .id_map
-                .to_client_tool_name("mcp__ext__alterdo_media_video"),
+            draft.id_map.to_client_tool_name("alterdo_media_video"),
             "alterdo.media.video"
         );
 
@@ -4629,5 +4647,106 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn bogus_unrecorded_signature_stripped_while_same_account_known_owner_preserved() {
+        // 1. Unrecorded bogus signature (e.g. "forged_foreign_sig_xyz") is stripped even on
+        //    primary slot (`slot_switched = false`, `session_purified = false`).
+        let mut req_bogus = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req_bogus.items = vec![
+            FlatItem::user_text(0, "hi"),
+            FlatItem {
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: Some("secret reasoning".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        None,
+                        "forged_foreign_sig_xyz",
+                    )),
+                    sealed: None,
+                },
+                turn_index: 1,
+                readonly_protected: true,
+                ..FlatItem::assistant_text(1, "")
+            },
+            FlatItem::assistant_text(1, "answer"),
+        ];
+        req_bogus.after_parse();
+        let mut ctx_primary = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
+        ctx_primary.account_id = "acc-a".into();
+        let mut draft_bogus = AttemptDraft::from_shared(Arc::new(req_bogus));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_bogus, &ctx_primary)
+            .unwrap();
+        assert!(
+            !draft_bogus
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "unrecorded malformed signature must be stripped pre-dispatch"
+        );
+
+        // 2. Recorded signature owned by Account A is preserved on Account A (even with
+        //    `session_purified = true`), and stripped on cross-account Account B.
+        let mut req_owned = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req_owned.items = vec![
+            FlatItem::user_text(0, "hi"),
+            FlatItem {
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: Some("valid reasoning".to_owned()),
+                    signature: Some(VendorSignature::new(
+                        VendorProto::Anthropic,
+                        Some("acc-a".into()),
+                        "sig_recorded_acc_a",
+                    )),
+                    sealed: None,
+                },
+                turn_index: 1,
+                readonly_protected: true,
+                ..FlatItem::assistant_text(1, "")
+            },
+            FlatItem::assistant_text(1, "answer"),
+        ];
+        req_owned.after_parse();
+        let mut ctx_same = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
+        ctx_same.account_id = "acc-a".into();
+        ctx_same.session_purified = true;
+        ctx_same.needs_signature_strip = true;
+        let mut draft_same = AttemptDraft::from_shared(Arc::new(req_owned.clone()));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_same, &ctx_same)
+            .unwrap();
+        assert!(
+            draft_same
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "same-account recorded signature must be preserved"
+        );
+
+        let mut ctx_cross = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+        ctx_cross.account_id = "acc-b".into();
+        let mut draft_cross = AttemptDraft::from_shared(Arc::new(req_owned));
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_cross, &ctx_cross)
+            .unwrap();
+        assert!(
+            !draft_cross
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "cross-account recorded signature must be stripped"
+        );
     }
 }

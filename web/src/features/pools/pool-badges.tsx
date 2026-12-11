@@ -1,5 +1,6 @@
 import type {
   PoolRole,
+  PromptMaskMode,
   ProviderScope,
   SystemPromptMode,
   WeightTierMode,
@@ -7,12 +8,23 @@ import type {
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
-import { Layers, Send, Sparkles, ShieldCheck, ShieldOff } from 'lucide-react'
+import {
+  Cpu,
+  Eye,
+  EyeOff,
+  Layers,
+  Send,
+  Sparkles,
+  ShieldCheck,
+  ShieldOff,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import {
+  detectPoolModelPreset,
   isPromptLockedProvider,
   POOL_ROLE_LABELS,
+  poolModelsSummaryLabel,
   PROVIDER_SCOPE_LABELS,
   SYSTEM_PROMPT_MODE_LABELS,
 } from './pool-rules'
@@ -248,5 +260,78 @@ export function WeightTierBadge({
         ({override ? '池覆写' : isManual ? 'manual' : 'auto'})
       </span>
     </span>
+  )
+}
+
+export function PoolModelsBadge({
+  allowedModels,
+  hideWhenAll = false,
+  compact = true,
+  className,
+}: {
+  allowedModels?: readonly string[] | null
+  hideWhenAll?: boolean
+  compact?: boolean
+  className?: string
+}) {
+  const preset = detectPoolModelPreset(allowedModels)
+  if (hideWhenAll && preset === 'all') return null
+  const label = poolModelsSummaryLabel(allowedModels, { compact })
+  const style =
+    preset === 'anthropic_new'
+      ? 'border-blue-300/80 bg-blue-50 text-blue-900 dark:border-blue-500/35 dark:bg-blue-500/15 dark:text-blue-200'
+      : preset === 'anthropic_legacy'
+        ? 'border-amber-300/80 bg-amber-50 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200'
+        : preset === 'custom'
+          ? 'border-violet-300/80 bg-violet-50 text-violet-900 dark:border-violet-500/35 dark:bg-violet-500/15 dark:text-violet-200'
+          : 'border-border/80 bg-muted/40 text-muted-foreground'
+  return (
+    <Badge
+      variant='outline'
+      className={cn('gap-1 font-medium', style, className)}
+      title={
+        allowedModels && allowedModels.length > 0
+          ? `模型限制：${allowedModels.join(', ')}`
+          : '不限制模型'
+      }
+    >
+      <Cpu className='size-3' aria-hidden />
+      {label}
+    </Badge>
+  )
+}
+
+export function PromptMaskBadge({
+  mode,
+  className,
+}: {
+  mode?: PromptMaskMode | null
+  className?: string
+}) {
+  if (!mode || mode === 'inherit') return null
+  const isOn = mode === 'on'
+  return (
+    <Badge
+      variant='outline'
+      className={cn(
+        'gap-1 font-medium',
+        isOn
+          ? 'border-emerald-300/80 bg-emerald-50 text-emerald-900 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:text-emerald-200'
+          : 'border-zinc-300/80 bg-zinc-50 text-zinc-700 dark:border-zinc-600 dark:bg-zinc-800/70 dark:text-zinc-300',
+        className
+      )}
+      title={
+        isOn
+          ? '强制启用回包提示词遮蔽与注入 Token 计费扣除'
+          : '强制关闭回包提示词遮蔽与注入 Token 计费扣除'
+      }
+    >
+      {isOn ? (
+        <EyeOff className='size-3' aria-hidden />
+      ) : (
+        <Eye className='size-3' aria-hidden />
+      )}
+      {isOn ? '遮蔽开' : '遮蔽关'}
+    </Badge>
   )
 }

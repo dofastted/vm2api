@@ -3644,7 +3644,7 @@ test('capability-driven buildThinkingConfig & buildGeminiRequest convert thinkin
 
   // Claude Haiku (`enabled_only` budget) and OpenAI 3P (`effort` mode) via IR fallback
   const haikuIr = parseInboundToGemini('anthropic', {
-    model: 'ag-claude-haiku-4-5',
+    model: 'anti-claude-haiku-4-5',
     max_tokens: 4096,
     thinking: { type: 'adaptive' },
     messages: [{ role: 'user', content: 'hi' }],

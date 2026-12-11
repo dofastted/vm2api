@@ -102,6 +102,7 @@ import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
 } from '@/features/vm/gemini-account-quota'
+import { HealthScopePills } from '@/features/vm/health-status-badges'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -690,6 +691,12 @@ function SchedCell({ vm }: { vm: Vm }) {
           {reason}
         </span>
       ) : null}
+      <HealthScopePills
+        vm={vm}
+        compact
+        canRecover={Boolean(perms.power || perms.admin)}
+        canUnban={Boolean(perms.admin)}
+      />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <AutoStopBadge

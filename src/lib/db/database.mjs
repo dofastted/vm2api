@@ -59,6 +59,7 @@ export function openDatabase({ pooled = false } = {}) {
  */
 export async function openDatabaseAsync({
   pgMigrationsDir,
+  migrationLockScope,
   pooled = false,
   driver,
   connectionString,
@@ -84,7 +85,10 @@ export async function openDatabaseAsync({
   }
   const pool = createPgPool(resolvedPg)
   try {
-    await applyPgMigrations(pool, pgMigrationsDir ? { migrationsDir: pgMigrationsDir } : undefined)
+    await applyPgMigrations(pool, {
+      ...(pgMigrationsDir ? { migrationsDir: pgMigrationsDir } : {}),
+      ...(migrationLockScope ? { lockScope: migrationLockScope } : {}),
+    })
     const cacheRt = await initCacheRuntime({ pgPool: pool })
     const syncDb = await createPgSyncDb(resolvedPg, {
       onMutation: (tables) => cacheRt.onDbTablesMutated(tables),

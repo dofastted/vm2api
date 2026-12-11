@@ -27,6 +27,8 @@ export const REFUSAL_SIMILARITY_VALUE_SETTING = 'refusal_similarity'
 export const REFUSAL_DEVICE_BLOCK_SETTING = 'refusal_device_block_enabled'
 export const REFUSAL_SESSION_BLOCK_SETTING = 'refusal_session_block_enabled'
 export const REFUSAL_GEMINI_429_BLOCK_SETTING = 'refusal_gemini_429_block_enabled'
+/** Block the session 10 minutes on non-policy upstream 400s (bad structure, unknown); default on. */
+export const REFUSAL_UPSTREAM_400_BLOCK_SETTING = 'refusal_upstream_400_block_enabled'
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 export const RISK_AUDIT_SETTING = 'risk_audit_policy'
 export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
@@ -218,7 +220,7 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '如果继续，我们会限制或停用账号。',
       unable_to_respond:
         '我们的自动化检测系统发现当前会话触发上游使用政策限制（Unable to Respond）：\n' +
-        '系统已自动封锁当前会话并拒绝后续请求，请立即停止重试并开启新会话。\n' +
+        '{punishment}，请立即停止重试并开启新会话。\n' +
         '如果继续高频重试，我们会限制或停用账号。',
       upstream_400:
         '我们的自动化检测系统发现当前会话持续触发上游 400 错误{category_suffix}：\n' +
@@ -246,7 +248,7 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
       api_error_refusal:
         '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。',
       unable_to_respond:
-        '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。',
+        '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），{punishment}。请您开启新会话并调整表达后继续使用。',
       upstream_400:
         '温馨提示：当前会话因上游 400 请求异常{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查上下文或客户端参数后开启新会话再试。',
       gemini_upstream_unsupported:
@@ -264,7 +266,7 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
         '请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。',
       flagged_session: '请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
       api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
-      unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），{punishment}，请开启新会话。',
       upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
       gemini_upstream_unsupported:
         '请求已拒绝：上游不支持{category_suffix}，当前会话已临时封锁{expires_suffix}，请调整请求并开启新会话。',
@@ -283,7 +285,7 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
       api_error_refusal:
         '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
       unable_to_respond:
-        '[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
+        '[风控通知] 当前会话因触及上游使用政策（Unable to Respond），{punishment}。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
       upstream_400:
         '[风控通知] 当前会话因上游返回 400 请求异常{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，排查请求参数或新建会话后再行调用。',
       gemini_upstream_unsupported:
@@ -304,7 +306,7 @@ const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
       api_error_refusal:
         '此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying.',
       unable_to_respond:
-        '此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session.',
+        '此会话触发上游使用政策违规，{punishment}，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond). {punishment_en}. Please start a new session.',
       upstream_400:
         '此会话因上游 400 错误{category_suffix}已临时封锁{expires_suffix}，请停止重试并开启新会话。 / This session is temporarily blocked{expires_suffix_en} due to an upstream HTTP 400 error. Please stop retrying and start a new session.',
       gemini_upstream_unsupported:
@@ -323,6 +325,9 @@ export const SESSION_BLOCK_COPY_PRESETS = Object.freeze(
       messages: Object.freeze({
         ...preset.messages,
         api_error_refusal: renderSessionBlockTemplate(preset.messages.api_error_refusal, {
+          punishment: { sessionBlocked: true },
+        }),
+        unable_to_respond: renderSessionBlockTemplate(preset.messages.unable_to_respond, {
           punishment: { sessionBlocked: true },
         }),
       }),
@@ -1488,7 +1493,9 @@ export function resolveSessionBlockCopy({
   }
   if (ban === 'upstream:unable_to_respond') {
     return {
-      message: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      message: renderSessionBlockTemplate('此会话触发上游策略违规（Unable to Respond），{punishment}，请开启新会话。', {
+        punishment,
+      }),
       scenario,
       presetId: '',
       u400Category,
@@ -1729,7 +1736,10 @@ function geminiModelFamilyKey(model) {
     .toLowerCase()
     .replace(/^models\//, '')
   if (!raw) return 'gemini'
-  if (raw.startsWith('gemini') || raw.startsWith('ag-') || raw.includes('gemini')) return 'gemini'
+  if (raw.startsWith('ag-claude-') || raw.startsWith('antigravity-claude-')) return raw
+  if (raw.startsWith('gemini') || raw.startsWith('anti-claude-') || raw.startsWith('ag-') || raw.includes('gemini')) {
+    return 'gemini'
+  }
   return raw.replace(/-(?:minimal|low|medium|high|max|thinking|preview|latest)$/i, '') || 'gemini'
 }
 
@@ -1983,6 +1993,7 @@ export function refusalGuardPolicy(readSetting) {
     session_block_enabled: flagOn(read(REFUSAL_SESSION_BLOCK_SETTING, true)),
     // Google/Gemini 429 stop-loss & 10-minute session ban defaults to OFF.
     gemini_429_block_enabled: flagOnDefaultOff(read(REFUSAL_GEMINI_429_BLOCK_SETTING, false)),
+    upstream_400_block_enabled: flagOn(read(REFUSAL_UPSTREAM_400_BLOCK_SETTING, true)),
   }
 }
 
@@ -2079,6 +2090,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (Object.hasOwn(body, 'gemini_429_block_enabled') && typeof body.gemini_429_block_enabled !== 'boolean') {
     problems.push('gemini_429_block_enabled 必须是布尔')
   }
+  if (Object.hasOwn(body, 'upstream_400_block_enabled') && typeof body.upstream_400_block_enabled !== 'boolean') {
+    problems.push('upstream_400_block_enabled 必须是布尔')
+  }
   if (Object.hasOwn(body, 'similarity') && normalizeRefusalSimilarity(body.similarity) == null) {
     problems.push('similarity 只能是 80、85、90、95')
   }
@@ -2095,6 +2109,9 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   }
   if (typeof body.gemini_429_block_enabled === 'boolean') {
     settings.set(REFUSAL_GEMINI_429_BLOCK_SETTING, body.gemini_429_block_enabled)
+  }
+  if (typeof body.upstream_400_block_enabled === 'boolean') {
+    settings.set(REFUSAL_UPSTREAM_400_BLOCK_SETTING, body.upstream_400_block_enabled)
   }
   if (Object.hasOwn(body, 'similarity')) {
     settings.set(REFUSAL_SIMILARITY_VALUE_SETTING, normalizeRefusalSimilarity(body.similarity))

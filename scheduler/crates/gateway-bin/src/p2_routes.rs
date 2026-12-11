@@ -1432,18 +1432,18 @@ fn default_gemini_seed_models() -> Vec<Value> {
         ),
         ("gemini-3.1-flash-image", "Nano Banana 2", false, &[]),
         (
-            "ag-claude-opus-4-6",
+            "anti-claude-opus-4-6",
             "Claude Opus 4.6",
             true,
             &["low", "medium", "high", "xhigh"],
         ),
         (
-            "ag-claude-sonnet-4-6",
+            "anti-claude-sonnet-4-6",
             "Claude Sonnet 4.6",
             true,
             &["low", "medium", "high"],
         ),
-        ("ag-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
+        ("anti-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
         (
             "ag-gpt-oss-120b-medium",
             "GPT-OSS 120B (Medium)",
@@ -1454,7 +1454,7 @@ fn default_gemini_seed_models() -> Vec<Value> {
     entries
         .iter()
         .map(|(id, display_name, thinking, efforts)| {
-            let owned_by = if id.starts_with("ag-claude-") {
+            let owned_by = if id.starts_with("anti-claude-") {
                 "anthropic"
             } else if id.starts_with("ag-gpt-") {
                 "openai"
@@ -1470,7 +1470,7 @@ fn default_gemini_seed_models() -> Vec<Value> {
                 "type": "model",
                 "display_name": display_name,
                 "owned_by": owned_by,
-                "family": if id.starts_with("ag-") { "antigravity" } else { "gemini" },
+                "family": if id.starts_with("anti-") || id.starts_with("ag-") { "antigravity" } else { "gemini" },
                 "enabled": true,
                 "source": "gemini-model-policy",
                 "capabilities": {
@@ -1515,15 +1515,29 @@ fn models_from_policy_setting(
         if cfg_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
+        let eff_id_owned: Option<String> = if source_name == "gemini-model-policy" {
+            if let Some(suffix) = id.strip_prefix("ag-claude-") {
+                let migrated = format!("anti-claude-{suffix}");
+                if models_obj.contains_key(&migrated) {
+                    continue;
+                }
+                Some(migrated)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_id = eff_id_owned.as_deref().unwrap_or(id.as_str());
         let family = cfg_obj
             .get("family")
             .and_then(Value::as_str)
             .unwrap_or(default_family);
-        let owned_by = if id.starts_with("ag-claude-") || family == "claude" {
+        let owned_by = if eff_id.starts_with("anti-claude-") || family == "claude" {
             "anthropic"
-        } else if family == "codex" || id.starts_with("ag-gpt-") || family == "openai" {
+        } else if family == "codex" || eff_id.starts_with("ag-gpt-") || family == "openai" {
             "openai"
-        } else if family == "gemini" || id.starts_with("gemini-") {
+        } else if family == "gemini" || eff_id.starts_with("gemini-") {
             "google"
         } else {
             default_owned_by
@@ -1532,10 +1546,10 @@ fn models_from_policy_setting(
             .get("display_name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(id.as_str());
+            .unwrap_or(eff_id);
         let sort = cfg_obj.get("sort").and_then(Value::as_i64).unwrap_or(100);
         let mut item = json!({
-            "id": id,
+            "id": eff_id,
             "object": "model",
             "type": "model",
             "display_name": display_name,
@@ -1669,7 +1683,10 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 || lower.starts_with("o4")
         }
         NodeType::GeminiEnv => {
-            lower.starts_with("gemini-") || lower.starts_with("ag-") || lower == "nano-banana-2"
+            lower.starts_with("gemini-")
+                || lower.starts_with("anti-claude-")
+                || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+                || lower == "nano-banana-2"
         }
         NodeType::ApiEndpoint => {
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
@@ -1678,7 +1695,10 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
             } else if proto.eq_ignore_ascii_case("openai") {
                 lower.starts_with("gpt-") || lower.starts_with("codex-")
             } else if proto.eq_ignore_ascii_case("gemini") {
-                lower.starts_with("gemini-") || lower.starts_with("ag-") || lower == "nano-banana-2"
+                lower.starts_with("gemini-")
+                    || lower.starts_with("anti-claude-")
+                    || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+                    || lower == "nano-banana-2"
             } else {
                 true
             }
@@ -1908,7 +1928,12 @@ pub async fn handle_models_route(
             } else {
                 catalog.retain(|item| {
                     item.get("id").and_then(Value::as_str).is_some_and(|id| {
-                        member_nodes.iter().any(|node| node_serves_model(node, id))
+                        (pool.allowed_models.is_empty()
+                            || scheduler_core::admission::model_matches_pool_allowlist(
+                                &pool.allowed_models,
+                                id,
+                            ))
+                            && member_nodes.iter().any(|node| node_serves_model(node, id))
                     })
                 });
             }
@@ -3456,6 +3481,7 @@ fn action_failure_report(
         quota_headers: None,
         cooldown_scope: None,
         exit_id,
+        ..Default::default()
     }
 }
 
@@ -5227,6 +5253,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 0,
             }],
             ..PoolConfig::default()
@@ -5420,6 +5447,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 PoolMemberConfig {
@@ -5430,6 +5458,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
             ],
@@ -5445,6 +5474,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: 0,
             }],
             ..PoolConfig::default()

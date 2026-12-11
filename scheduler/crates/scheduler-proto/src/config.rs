@@ -489,6 +489,36 @@ pub struct ActiveHoursWindow {
     pub utc_offset_minutes: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialHealthMode {
+    Off,
+    Shadow,
+    #[default]
+    Enforce,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CredentialHealthPolicy {
+    #[serde(default)]
+    pub claude: CredentialHealthMode,
+    #[serde(default)]
+    pub codex: CredentialHealthMode,
+    #[serde(default)]
+    pub gemini: CredentialHealthMode,
+}
+
+impl CredentialHealthPolicy {
+    pub const fn mode_for_node_type(self, node_type: NodeType) -> CredentialHealthMode {
+        match node_type {
+            NodeType::ClaudeVm => self.claude,
+            NodeType::CodexVm => self.codex,
+            NodeType::GeminiEnv => self.gemini,
+            NodeType::ApiEndpoint => CredentialHealthMode::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
@@ -505,6 +535,17 @@ pub struct ConfigSnapshot {
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_quota: Option<AnthropicQuotaPolicy>,
+    #[serde(default)]
+    pub credential_health: CredentialHealthPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMaskMode {
+    #[default]
+    Inherit,
+    On,
+    Off,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -574,6 +615,12 @@ pub struct PoolConfig {
     /// `vsock_transport_v1`). Empty/omitted preserves 100% legacy behavior.
     #[serde(default)]
     pub required_runtime_capabilities: Vec<String>,
+    /// Optional pool-level model allowlist / tier tokens (`@anthropic:new`, `@anthropic:legacy`, or explicit model IDs).
+    /// Empty means unrestricted.
+    #[serde(default)]
+    pub allowed_models: Vec<CompactString>,
+    #[serde(default)]
+    pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
@@ -621,6 +668,8 @@ impl Default for PoolConfig {
             client_system_policy: ClientSystemPolicy::PrependPool,
             jev_profile: JevProfile::InheritGlobal,
             required_runtime_capabilities: Vec::new(),
+            allowed_models: Vec::new(),
+            prompt_mask_mode: PromptMaskMode::Inherit,
             members: Vec::new(),
         }
     }
@@ -639,6 +688,8 @@ pub struct PoolMemberConfig {
     pub weight_tier_override: Option<u16>,
     #[serde(default)]
     pub sub_weight_override: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_mask_override: Option<PromptMaskMode>,
     #[serde(default)]
     pub member_order: i32,
 }
@@ -717,6 +768,8 @@ pub struct BackendNodeConfig {
     pub account_session_key: Option<CompactString>,
 }
 
+pub const AUTO_WEIGHT_TIER_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 impl BackendNodeConfig {
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
@@ -727,6 +780,32 @@ impl BackendNodeConfig {
             WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
         };
         raw.clamp(1, 10)
+    }
+
+    /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
+    /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
+    /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
+    /// Falls back to pre-computed `auto_weight_tier` / `weight_tier` when no live reset is known.
+    pub fn effective_base_weight_tier_at(
+        &self,
+        live_reset_7d_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> u16 {
+        match self.weight_tier_mode {
+            WeightTierMode::Manual => self.weight_tier.clamp(1, 10),
+            WeightTierMode::Auto7dReset => {
+                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&ms| ms > 0) {
+                    if reset_ms > now_ms {
+                        let full_days_remaining = (reset_ms - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
+                        return 7u64.saturating_sub(full_days_remaining).clamp(1, 7) as u16;
+                    }
+                    return 1;
+                }
+                self.auto_weight_tier
+                    .unwrap_or(self.weight_tier)
+                    .clamp(1, 10)
+            }
+        }
     }
 
     pub fn is_anthropic_prompt_eligible(&self) -> bool {

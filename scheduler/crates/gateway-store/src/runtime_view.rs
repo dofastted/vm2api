@@ -99,6 +99,10 @@ struct RuntimeViewInner {
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
+    /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
+    /// the request path (see `register_pending_watches`) because `Watcher::watch` blocks until
+    /// the notify thread acknowledges it.
+    pending_watch_dirs: Mutex<HashSet<PathBuf>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     closed: AtomicBool,
 }
@@ -137,6 +141,7 @@ impl RuntimeViewStore {
             api_endpoints: DashMap::new(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
+            pending_watch_dirs: Mutex::new(HashSet::new()),
             watcher: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
@@ -237,9 +242,13 @@ impl RuntimeViewStore {
                         watched.insert(parent.to_path_buf());
                     }
                 }
+                // `vms/` holds one home tree per slot (>100k directories on production). A
+                // recursive watch adds an inotify watch per directory and floods the notify thread,
+                // so only the top level is watched here; credential directories are added lazily
+                // by `watch_parent_dir`.
                 if self.inner.vms_dir.exists()
                     && watcher
-                        .watch(&self.inner.vms_dir, RecursiveMode::Recursive)
+                        .watch(&self.inner.vms_dir, RecursiveMode::NonRecursive)
                         .is_ok()
                 {
                     watched.insert(self.inner.vms_dir.clone());
@@ -252,21 +261,30 @@ impl RuntimeViewStore {
         }
     }
 
+    /// Queue `path`'s parent directory for an inotify watch without waiting on the notify
+    /// thread: this runs on the request path, where blocking would stall a Tokio worker. Until
+    /// the watch is in place the mtime fallback keeps the cached file fresh.
     fn watch_parent_dir(&self, path: &Path) {
         let Some(parent) = path.parent() else {
             return;
         };
-        if !parent.exists() {
+        if self.inner.watched_dirs.lock().contains(parent) {
             return;
         }
-        let mut watched = self.inner.watched_dirs.lock();
-        if watched.contains(parent) {
+        if !self
+            .inner
+            .pending_watch_dirs
+            .lock()
+            .insert(parent.to_path_buf())
+        {
             return;
         }
-        if let Some(ref mut watcher) = *self.inner.watcher.lock() {
-            if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
-                watched.insert(parent.to_path_buf());
+        let inner = Arc::clone(&self.inner);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn_blocking(move || inner.register_pending_watches()));
             }
+            Err(_) => inner.register_pending_watches(),
         }
     }
 
@@ -469,10 +487,35 @@ impl FleetSnapshotStore for RuntimeViewStore {
 }
 
 impl RuntimeViewInner {
+    /// Add inotify watches for the queued credential directories. Blocks on the notify thread,
+    /// so it must only run on a blocking thread (or outside a runtime), never on a Tokio worker.
+    /// `watched_dirs` is not held across `watch()` so the request path never waits on it.
+    fn register_pending_watches(&self) {
+        let dirs: Vec<PathBuf> = self.pending_watch_dirs.lock().drain().collect();
+        for dir in dirs {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if self.watched_dirs.lock().contains(&dir) || !dir.exists() {
+                continue;
+            }
+            let watched = match self.watcher.lock().as_mut() {
+                Some(watcher) => watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok(),
+                None => return,
+            };
+            if watched {
+                self.watched_dirs.lock().insert(dir);
+            }
+        }
+    }
+
     fn handle_fs_event(&self, event: &Event) {
         let mut routing_touched = false;
-        let mut vms_touched = false;
 
+        // Only events that name a file we track do any work. Everything else a watched
+        // directory emits (logs, sessions, `.tmp` files, subdirectories) is ignored: rescanning
+        // every cached file per event saturates the notify thread. A renamed-over target is
+        // reported under its own path, and `poll_mtime_fallback` covers whole-directory swaps.
         for path in &event.paths {
             if path == &self.routing_file
                 || path.file_name() == self.routing_file.file_name()
@@ -480,18 +523,14 @@ impl RuntimeViewInner {
             {
                 routing_touched = true;
             }
-            if path.starts_with(&self.vms_dir) {
-                if path.parent() == Some(self.vms_dir.as_path())
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(is_vm_record_file)
-                        .unwrap_or(false)
-                {
-                    self.reload_single_vm_file(path);
-                } else {
-                    vms_touched = true;
-                }
+            if path.parent() == Some(self.vms_dir.as_path())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(is_vm_record_file)
+                    .unwrap_or(false)
+            {
+                self.reload_single_vm_file(path);
             }
             if self.file_cache.contains_key(path) {
                 self.refresh_cached_file(path);
@@ -500,10 +539,6 @@ impl RuntimeViewInner {
 
         if routing_touched {
             self.reload_routing_if_changed();
-        }
-        if vms_touched {
-            // Catch atomic renames inside vms/ or subdirectories.
-            self.refresh_all_cached_files();
         }
     }
 
@@ -934,6 +969,11 @@ pub fn parse_vm_runtime_record(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let prompt_mask_override = obj
+        .get("prompt_mask_override")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"));
     let model_denied_until = parse_model_denied_until(
         obj.get("unified")
             .and_then(|u| u.get("model_denied_until"))
@@ -983,6 +1023,7 @@ pub fn parse_vm_runtime_record(
         is_kvm,
         virtual_cwd,
         persona_preset,
+        prompt_mask_override,
         model_denied_until,
         model_states,
         allowed_models,
@@ -1001,6 +1042,7 @@ struct VmDbRuntimeOverlay {
     platform: Option<CompactString>,
     status: Option<CompactString>,
     schedulable: Option<bool>,
+    prompt_mask_override: Option<String>,
     model_denied_until: BTreeMap<String, u64>,
     model_states: BTreeMap<String, ModelStateRecord>,
     allowed_models: Vec<CompactString>,
@@ -1192,6 +1234,9 @@ fn apply_vm_db_overlay(rec: &mut VmRuntimeRecord, overlay: &VmDbRuntimeOverlay) 
     if rec.model_group.is_none() {
         rec.model_group = overlay.model_group.clone();
     }
+    if overlay.prompt_mask_override.is_some() {
+        rec.prompt_mask_override = overlay.prompt_mask_override.clone();
+    }
     rec.bypass_model_group_quota |= overlay.bypass_model_group_quota;
 }
 
@@ -1335,6 +1380,36 @@ async fn load_vm_db_overlays_pg(
             let ov = out.entry(vm_key).or_default();
             for (k, st) in parsed {
                 ov.model_states.insert(k, st);
+            }
+        }
+    }
+
+    let vm_cols = pg_table_columns(&client, "vms").await;
+    if vm_cols.contains("prompt_mask_override") {
+        if let Ok(rows) = client
+            .query(
+                "SELECT id, prompt_mask_override
+                 FROM vms
+                 WHERE prompt_mask_override IS NOT NULL AND BTRIM(prompt_mask_override) <> ''",
+                &[],
+            )
+            .await
+        {
+            for r in rows {
+                let vm_id: String = r.get(0);
+                let raw_mask: Option<String> = r.get(1);
+                let vm_key = CompactString::from(vm_id.trim());
+                if vm_key.is_empty() {
+                    continue;
+                }
+                if let Some(norm) = raw_mask
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "on" | "off" | "inherit"))
+                {
+                    let ov = out.entry(vm_key).or_default();
+                    ov.prompt_mask_override = Some(norm);
+                }
             }
         }
     }
@@ -1722,5 +1797,146 @@ mod tests {
         assert!(!parse_vm_runtime_record(&tmp, &v_default).unwrap().is_kvm);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    const CRED_V1: &str = r#"{"t":"v1"}"#;
+    const CRED_V2: &str = r#"{"t":"v2-refreshed"}"#;
+
+    fn runtime_view_fixture(
+        name: &str,
+        enable_watcher: bool,
+        mtime_fallback_interval: Duration,
+    ) -> (PathBuf, Arc<RuntimeViewStore>) {
+        let root = std::env::temp_dir().join(format!(
+            "gateway-store-runtime-view-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join("vms/vm-1/cli-home")).unwrap();
+        fs::write(root.join("config/routing.json"), "{}").unwrap();
+        fs::write(root.join("vms/vm-1/cli-home/credentials.json"), CRED_V1).unwrap();
+        let store = RuntimeViewStore::new(
+            RuntimeViewConfig {
+                project_root: root.clone(),
+                routing_file: root.join("config/routing.json"),
+                mtime_fallback_interval,
+                enable_watcher,
+            },
+            None,
+            None,
+        )
+        .expect("create runtime view");
+        (root, store)
+    }
+
+    fn fs_event(path: &Path) -> Event {
+        Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(path.to_path_buf())
+    }
+
+    #[test]
+    fn fs_events_for_untracked_paths_do_not_rescan_cached_files() {
+        let (root, store) = runtime_view_fixture("fs-noise", false, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+        assert_eq!(&*store.read_file_cached(&cred).unwrap(), CRED_V1);
+        fs::write(&cred, CRED_V2).unwrap();
+
+        // Session logs, `.tmp` files and sibling directories inside `vms/` name no tracked file;
+        // handling them must not stat every cached file.
+        for noise in [
+            root.join("vms/vm-1/cli-home/.claude/session.jsonl"),
+            root.join("vms/vm-1/cli-home/credentials.json.tmp"),
+            root.join("vms/vm-1.json.tmp"),
+            root.join("vms/vm-2"),
+        ] {
+            store.inner.handle_fs_event(&fs_event(&noise));
+        }
+        assert_eq!(
+            &*store.read_file_cached(&cred).unwrap(),
+            CRED_V1,
+            "noise events must not trigger a full cached-file rescan"
+        );
+
+        store.inner.handle_fs_event(&fs_event(&cred));
+        assert_eq!(&*store.read_file_cached(&cred).unwrap(), CRED_V2);
+
+        // A top-level VM record is still reloaded from its own event.
+        let record = root.join("vms/vm-1.json");
+        fs::write(&record, r#"{"id":"vm-1","status":"running"}"#).unwrap();
+        store.inner.handle_fs_event(&fs_event(&record));
+        assert!(store.get_vm("vm-1").is_some());
+
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vms_dir_watch_does_not_recurse_into_slot_homes() {
+        let (root, store) = runtime_view_fixture("non-recursive", true, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+        // Seed the cache directly so no per-directory watch is queued for this file's parent;
+        // only the top-level `vms/` watch could then report a change under `vm-1/cli-home`.
+        store.inner.file_cache.insert(
+            cred.clone(),
+            CachedFileEntry {
+                text: Arc::from(CRED_V1),
+                sig: FileStatSig::from_path(&cred).unwrap(),
+            },
+        );
+        fs::write(&cred, CRED_V2).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            &*store.inner.file_cache.get(&cred).unwrap().text,
+            CRED_V1,
+            "vms/ must be watched non-recursively"
+        );
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_file_cached_does_not_wait_on_the_notify_watcher() {
+        // Fallback polling is off, so a refreshed credential can only come from inotify.
+        let (root, store) = runtime_view_fixture("no-block", true, Duration::ZERO);
+        let cred = root.join("vms/vm-1/cli-home/credentials.json");
+
+        // Stand-in for a busy notify thread: anything that calls `watch()` waits on this lock.
+        let watcher_guard = store.inner.watcher.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let reader = {
+            let store = Arc::clone(&store);
+            let cred = cred.clone();
+            std::thread::spawn(move || {
+                let _enter = runtime.enter();
+                let _ = tx.send(store.read_file_cached(&cred).is_ok());
+            })
+        };
+        let returned = rx.recv_timeout(Duration::from_secs(2));
+        drop(watcher_guard);
+        reader.join().unwrap();
+        assert_eq!(
+            returned,
+            Ok(true),
+            "read_file_cached must not block on watcher registration"
+        );
+
+        // Once the queued registration completes, inotify alone keeps the cache fresh.
+        let mut refreshed = false;
+        for _ in 0..40 {
+            fs::write(&cred, CRED_V2).unwrap();
+            if &*store.read_file_cached(&cred).unwrap() == CRED_V2 {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        store.close();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            refreshed,
+            "lazily registered watch never delivered an event"
+        );
     }
 }

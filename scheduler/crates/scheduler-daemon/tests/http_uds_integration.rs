@@ -56,6 +56,7 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: i as i32,
         });
     }
@@ -269,6 +270,7 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     };
     let (st, br) = send_router(
         &app,
@@ -508,6 +510,7 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     };
     let body = serde_json::to_value(&boot).unwrap();
     let size = serde_json::to_vec(&body).unwrap().len();
@@ -546,6 +549,7 @@ async fn standby_drain_returns_http_403_standby_drain_forbidden() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     };
     let (st, _) = send_router(
         &app,
@@ -584,6 +588,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let r = eng.acquire(make_acquire("rs1", "ss1", None)).await.unwrap();
     eng.release(ReleaseRequest {
@@ -599,6 +604,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -688,6 +694,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let running = start_server(
         DaemonConfig {
@@ -759,6 +766,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -779,6 +787,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -802,6 +811,7 @@ async fn background_reaper_task_reclaims_expired_lease_automatically() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let running = start_server(
         DaemonConfig {
@@ -854,6 +864,7 @@ async fn unix_domain_socket_0600_keepalive_and_cleanup() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let running = start_server(
@@ -951,6 +962,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Run server and client on separate multi-thread runtimes (mirroring real sidecar isolation).
@@ -1013,6 +1025,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: None,
+                    ..Default::default()
                 });
                 us
             }));
@@ -1174,6 +1187,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1191,6 +1205,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     };
 
@@ -1226,6 +1241,7 @@ async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_q
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     });
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -1320,6 +1336,7 @@ async fn http_acquire_returns_403_on_unauthorized_pool_and_forbidden_pin() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1364,6 +1381,7 @@ async fn http_switch_returns_404_missing_lease_and_422_poison_abort() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1453,6 +1471,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let r = eng
         .acquire(make_acquire("r1", "s1", Some("m1")))
@@ -1474,6 +1493,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1512,6 +1532,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     // Emit >512 events via unrest calls
     for _ in 0..520 {
@@ -1519,6 +1540,7 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
             node_key: CompactString::const_new("claude_vm:vm1"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
     }
 
@@ -1549,6 +1571,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let r = eng
         .acquire(make_acquire("r-live", "sess-live", None))
@@ -1601,6 +1624,7 @@ async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -1617,6 +1641,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1650,6 +1675,7 @@ async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Quiet delete via JSON body record_reset: false
@@ -1752,6 +1778,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     assert_eq!(boot.sticky_loaded, 12_000);
 
@@ -1815,6 +1842,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: None,
+                    ..Default::default()
                 });
                 us
             }));
@@ -1994,6 +2022,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 exit_id: None,
+                                ..Default::default()
                             });
                         } else {
                             e.release(ReleaseRequest {
@@ -2009,6 +2038,7 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
                                 quota_headers: None,
                                 cooldown_scope: None,
                                 exit_id: None,
+                                ..Default::default()
                             });
                         }
                         ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2233,6 +2263,7 @@ async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()
@@ -2253,6 +2284,7 @@ async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
             vm_id: CompactString::const_new("vm-cont"),
             created_at_ms: now.saturating_sub(3_600_000),
         }],
+        ..Default::default()
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -2288,6 +2320,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -2428,6 +2461,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     conn_ok_h.abort();
     assert_eq!(eng.health().active_leases, 0);
@@ -2493,6 +2527,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
 
         let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -2513,6 +2548,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert_eq!(eng.health().active_leases, 0);
         assert_eq!(eng.health().active_session_gates, 0);
@@ -2599,6 +2635,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -2619,6 +2656,7 @@ async fn http_acquire_and_switch_dropped_response_releases_lease_and_wakes_next_
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
             assert_eq!(eng.health().active_leases, 0);
             assert_eq!(eng.health().active_session_gates, 0);

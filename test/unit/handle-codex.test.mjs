@@ -1,5 +1,7 @@
-import { test, beforeEach } from 'node:test'
+import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -19,6 +21,15 @@ import { codexSlotAllowsModel } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-hours.mjs'
 import { markCodexGrantDead, persistCodexCredentialState } from '../../src/lib/vm/codex-slot.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+
+let databaseFixture
+beforeEach(async () => {
+  databaseFixture = await openTestDatabase({ global: true, prefix: 'entry_effort' })
+})
+afterEach(async () => {
+  await databaseFixture?.close()
+  databaseFixture = null
+})
 
 const mockRuntimes = new Map()
 
@@ -441,7 +452,8 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   assert.equal(spent.codex.usage.quota.utilization_5h, 1)
   assert.equal(spent.schedulable, true)
   assert.equal(spent.schedule_disabled_reason ?? null, null)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, 'quota_5h_header')
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
+  assert.ok(spent.codex.extra.codex_limited_until)
   assert.equal(spent.status, 'running')
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -449,7 +461,7 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
 test('persistCodexUsage writes cluster 5h/7d quota', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-persist-'))
   writeGptVm(root, 'vm-gpt-a')
-  const now = Date.parse('2026-09-17T00:00:00.000Z')
+  const now = Date.now()
   persistCodexUsage(root, 'vm-gpt-a', {
     now,
     headers: {
@@ -465,10 +477,10 @@ test('persistCodexUsage writes cluster 5h/7d quota', () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('persistCodexUsage keeps switch on and clears restriction after the 5h window opens', () => {
+test('persistCodexUsage keeps switch on and refreshes quota telemetry after the 5h window opens', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-restore-'))
   writeGptVm(root, 'vm-gpt-a')
-  const now = Date.parse('2026-09-17T00:00:00.000Z')
+  const now = Date.now()
   persistCodexUsage(root, 'vm-gpt-a', {
     now,
     headers: {
@@ -479,7 +491,9 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
   })
   const spent = getVm(root, 'vm-gpt-a')
   assert.equal(spent.schedulable, true)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, 'quota_5h_header')
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
+  assert.equal(spent.codex.usage.quota.utilization_5h, 1)
+  assert.ok(spent.codex.extra.codex_limited_until)
   persistCodexUsage(root, 'vm-gpt-a', {
     now: now + 61_000,
     headers: {
@@ -492,6 +506,8 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
   assert.equal(restored.schedulable, true)
   assert.equal(restored.schedule_disabled_reason ?? null, null)
   assert.equal(restored.claude?.temp_unschedulable_reason, undefined)
+  assert.equal(restored.codex.usage.quota.utilization_5h, 0.12)
+  assert.equal(restored.codex.extra.codex_limited_until, undefined)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -560,6 +576,77 @@ test('openai.chat GPT request is washed to Responses before the kernel hop', asy
   assert.match(writes.join(''), /chat\.completion\.chunk/)
   fs.rmSync(root, { recursive: true, force: true })
 })
+
+for (const effort of ['high', 'none']) {
+  test(`Codex handler logs requested and outbound effort: ${effort}`, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-wash-'))
+    writeGptVm(root, 'vm-gpt-a')
+    let hopBody = null
+    const writes = []
+    const res = {
+      headersSent: false,
+      write(chunk) {
+        this.headersSent = true
+        writes.push(String(chunk))
+      },
+      end() {},
+    }
+    const logBag = { reasoning_effort: effort, actual_reasoning_effort: null }
+    await handleCodexProtocol({
+      req: { headers: { 'user-agent': 'cursor' } },
+      res,
+      protocol: 'openai.chat',
+      ctx: {
+        path: '/v1/chat/completions',
+        body: {
+          model: 'gpt-5.6-sol',
+          reasoning_effort: effort,
+          messages: [
+            { role: 'system', content: 'be brief' },
+            { role: 'user', content: 'hello' },
+          ],
+          stream: true,
+          max_completion_tokens: 32,
+        },
+      },
+      inbound: { stream: true },
+      logBag,
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, body) => {
+        res.statusCode = status
+        res.body = body
+        return body
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ body, envelope, onEvent }) => {
+          hopBody = envelope?.body || body
+          await onEvent('data: {"type":"response.output_text.delta","delta":"Hi"}')
+          await onEvent('data: {"type":"response.completed"}')
+          return { ok: true, status: 200, terminalState: 'verified' }
+        },
+      },
+    })
+    assert.ok(hopBody)
+    assert.equal(Array.isArray(hopBody.input), true)
+    assert.equal(hopBody.messages, undefined)
+    assert.equal(hopBody.input[0].role, 'developer')
+    assert.equal(logBag.protocol, 'openai.responses')
+    assert.equal(logBag.path, '/v1/responses')
+    assert.equal(logBag.hop_meta.inbound_path, '/v1/chat/completions')
+    assert.equal(logBag.hop_meta.inbound_protocol, 'openai.chat')
+    assert.match(writes.join(''), /chat\.completion\.chunk/)
+    assert.equal(logBag.reasoning_effort, effort)
+    assert.equal(logBag.actual_reasoning_effort, effort)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+}
 
 test('GPT on anthropic.messages converts and pins a GPT slot', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-anth-'))

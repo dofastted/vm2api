@@ -6,6 +6,8 @@ import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '../../src/lib/admin/api-keys.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
 
 async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-keys-'))
@@ -813,4 +815,42 @@ test('write-behind and batch flush evict cache.apiKeys on USD, request-count, an
     invalidations.some((e) => e.ck === flushCk && e.reason === 'quota_cap_flushed'),
     'flushPendingUsage reaching cap must emit quota_cap_flushed invalidation',
   )
+})
+
+test('custom pool binding with group_type=anthropic does not fail VM guard and invalidates poolAccess/hash cache', async (t) => {
+  const store = await tmpStore(t)
+  const poolsRepo = new SchedulerPoolsRepo(store.db)
+  const customPool = poolsRepo.insert({
+    id: 'custom_legacy_pool',
+    name: 'Custom Legacy Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    allowed_models: ['@anthropic:legacy'],
+  })
+  poolsRepo.setMembers(customPool.id, [{ node_type: 'claude_vm', node_id: 'vm-a', enabled: true }])
+
+  const created = store.create({
+    name: 'legacy-scope-custom-pool',
+    group_type: 'anthropic',
+    allowed_vms: [],
+    has_pool_binding: true,
+  })
+  assert.equal(created.group_type, 'anthropic')
+
+  poolsRepo.setKeyBindings(created.id, [customPool.id], {
+    defaultPoolId: customPool.id,
+    bindingMode: 'legacy_scope',
+  })
+  store.reload()
+
+  const auth = store.authenticate(created.key)
+  assert.equal(auth.ok, true)
+
+  const updated = store.update(created.id, {
+    group_type: 'anthropic',
+    allowed_vms: [],
+    has_pool_binding: true,
+  })
+  assert.equal(updated.group_type, 'anthropic')
+  await getCacheRuntime().entity.invalidatePoolAccess(created.id)
 })

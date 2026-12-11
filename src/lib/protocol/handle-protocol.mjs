@@ -1478,6 +1478,7 @@ export function createHandleProtocol(deps) {
       stop_reason: null,
       session_id: null,
       reasoning_effort: null,
+      actual_reasoning_effort: null,
       outbound_session_id: null,
     }
     let toolPruneAttempt = null
@@ -1585,7 +1586,8 @@ export function createHandleProtocol(deps) {
       auditIdentity.sessionId || extractCallerSession({ inbound, headers: req.headers }),
     )
     logBag.inbound_device_id = sessionIdForLog(auditIdentity.deviceId)
-    logBag.reasoning_effort = reasoningEffortOf(inbound)
+    const inboundReasoningEffort = reasoningEffortOf(inbound)
+    logBag.reasoning_effort = inboundReasoningEffort
     emitRequestPhase(logCtx.request_id, {
       phase: 'routing',
       model: logBag.model,
@@ -1750,9 +1752,7 @@ export function createHandleProtocol(deps) {
           protocol === 'google.gemini' ||
           isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         const groupMismatch =
-          (prePlatform.ok &&
-            inboundGroupType !== prePlatform.platform &&
-            !(protocol === 'anthropic.messages' && inboundGroupType === 'gemini')) ||
+          (prePlatform.ok && inboundGroupType !== prePlatform.platform) ||
           (isGeminiRouted && inboundGroupType !== 'gemini' && rawInboundBackend !== 'api')
         if (groupMismatch) {
           stats.errors++
@@ -1774,7 +1774,12 @@ export function createHandleProtocol(deps) {
 
     // Bypass #3 closed: `/v1/messages` with a Gemini-scoped key must pass pool
     // Fail-Closed authorization AND unified pre-dispatch JEV BEFORE delegating.
-    if (protocol === 'anthropic.messages' && req.apiKeyRecord?.group_type === 'gemini') {
+    // Unprefixed `claude-*` is never allowed onto Antigravity/Gemini.
+    if (
+      protocol === 'anthropic.messages' &&
+      req.apiKeyRecord?.group_type === 'gemini' &&
+      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+    ) {
       const bypassOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
       let authGeminiEnvs = null
       if (
@@ -1958,9 +1963,7 @@ export function createHandleProtocol(deps) {
     // After the Desktop sign-in probe, which runs no model.
     if (!keyModelChecked && rejectKeyModel(req, res, protocol, inbound?.model, logBag)) return
     const earlyGateChannel =
-      protocol === 'google.gemini' ||
-      req.apiKeyRecord?.group_type === 'gemini' ||
-      isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
+      protocol === 'google.gemini' || isAntigravityRoutedModel(inbound?.model, { aliasMap: getGeminiPolicyAliasMap() })
         ? 'gemini'
         : detectInboundPlatform(inbound?.model).platform === 'openai'
           ? 'openai'
@@ -3717,6 +3720,12 @@ export function createHandleProtocol(deps) {
         logBag.outbound_headers_source = null
       }
       if (result?.reasoningEffort) logBag.reasoning_effort = result.reasoningEffort
+      if (result?.actualReasoningEffort) {
+        logBag.actual_reasoning_effort = result.actualReasoningEffort
+      } else if (result?.outboundBody) {
+        const apiOutboundEffort = reasoningEffortOf(result.outboundBody)
+        if (apiOutboundEffort) logBag.actual_reasoning_effort = apiOutboundEffort
+      }
       if (result?.stopReason) logBag.stop_reason = result.stopReason
       logBag.account_id = result?.accountId || null
       logBag.final_account_id = result?.accountId || null
@@ -3895,7 +3904,11 @@ export function createHandleProtocol(deps) {
     // Clear each attempt so a failed retry cannot retain the previous hop's snapshot.
     const noteOutboundEnvelope = (envelope, meta = null) => {
       if (logCtx.capture_outbound) logBag.outbound_body = envelope?.body ?? null
-      if (envelope?.body) logBag.reasoning_effort = loggedReasoningEffort(envelope.body)
+      if (envelope?.body) {
+        const outboundEffort = loggedReasoningEffort(envelope.body)
+        logBag.actual_reasoning_effort = outboundEffort
+        logBag.reasoning_effort = inboundReasoningEffort || outboundEffort || null
+      }
       logBag.worker_envelope_headers = envelope?.headers ? redactHeaders(envelope.headers) : null
       logBag.outbound_headers = null
       logBag.outbound_headers_source = 'unavailable'
@@ -3931,6 +3944,7 @@ export function createHandleProtocol(deps) {
         logBag.outbound_body = extra.body
         logBag.outbound_body_source = 'cli_final'
         logBag.outbound_body_truncated = extra.body_truncated === true
+        logBag.actual_reasoning_effort = loggedReasoningEffort(extra.body)
       }
     }
     // Prewarm thinking signature owners asynchronously (Redis L2 + PG pgPool + L1 negative cache)

@@ -133,7 +133,11 @@ TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
 TOKEN_NAME = "antigravity-oauth-token"
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
-CLI_SETTINGS = {"toolPermission": "strict", "useG1Credits": False}
+CLI_SETTINGS = {
+    "toolPermission": "strict",
+    "useG1Credits": False,
+    "verbosity": "high",
+}
 NATIVE_CLI_SETTINGS = {
     "allowNonWorkspaceAccess": True,
     "useG1Credits": False,
@@ -2727,6 +2731,11 @@ def _resolve_host_oauth_clients(agy_path=None):
 
 
 OAUTH_ACCOUNT_READ_TIMEOUT = 35
+TOKEN_REFRESH_SKEW_SECONDS = 60
+TOKEN_REFRESH_BACKOFF_MIN = 60.0
+TOKEN_REFRESH_BACKOFF_MAX = 600.0
+TOKEN_REFRESH_429_BACKOFF_MIN = 120.0
+TOKEN_REFRESH_429_BACKOFF_MAX = 900.0
 PERIODIC_CHECK_TRANSIENT_ERROR_THRESHOLD = 2
 REAUTH_CONFIRM_THRESHOLD = 2
 REAUTH_CONFIRM_DELAY_SECS = 0.5
@@ -2736,7 +2745,6 @@ TRANSIENT_ACCOUNT_CHECK_ERROR_CODES = frozenset(
         "gemini_proxy_error",
         "gemini_upstream_unavailable",
         "gemini_oauth_client_not_configured",
-        "gemini_oauth_client_mismatch",
     }
 )
 
@@ -5565,6 +5573,43 @@ class CragDaemonShard:
         with self._lock:
             self._sync_account_license_files(env)
 
+    def sync_account_token(self, env, token_bytes):
+        if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
+            return False
+        env_id = env["id"]
+        _check_safe_component(env_id)
+        with self._lock:
+            if env_id not in self.members:
+                return False
+            accounts_fd = _open_or_create_dir_fd(
+                self.accounts_root, mode=0o700, uid=self.uid
+            )
+            acc_fd = None
+            home_fd = None
+            gemini_fd = None
+            cli_fd = None
+            try:
+                acc_fd = _open_or_create_child_dir_fd(
+                    accounts_fd, env_id, mode=0o700, uid=self.uid
+                )
+                home_fd = _open_or_create_child_dir_fd(
+                    acc_fd, "home", mode=0o700, uid=self.uid
+                )
+                gemini_fd = _open_or_create_child_dir_fd(
+                    home_fd, ".gemini", mode=0o700, uid=self.uid
+                )
+                cli_fd = _open_or_create_child_dir_fd(
+                    gemini_fd, "antigravity-cli", mode=0o700, uid=self.uid
+                )
+                _atomic_write_bytes_in_dir_fd(
+                    cli_fd, TOKEN_NAME, bytes(token_bytes), mode=0o600, uid=self.uid
+                )
+                return True
+            finally:
+                for fd in (cli_fd, gemini_fd, home_fd, acc_fd, accounts_fd):
+                    if fd is not None:
+                        os.close(fd)
+
     def _account_binding_payload(self, env, proxy_url, model, *, capabilities=None):
         env_id = env["id"]
         pol = getattr(self, "policy", None) or DEFAULT_RUNTIME_POLICY
@@ -6688,6 +6733,8 @@ class Host:
         self._egress_ip_observations = {}
         self._warm_backoff = {}
         self._warming = set()
+        self._token_refreshing = set()
+        self._token_refresh_backoff = {}
         self.active_infers = {}
         self.last_inference = {}
         self.runtime_policy = self._load_runtime_policy()
@@ -6878,6 +6925,101 @@ class Host:
                 shard.sync_account_license(env)
             except OSError:
                 pass
+
+    def _clear_token_refresh_backoff_locked(self, identifier):
+        backoff = getattr(self, "_token_refresh_backoff", None)
+        if isinstance(backoff, dict):
+            backoff.pop(identifier, None)
+
+    def _record_token_refresh_failure_locked(self, identifier, *, http_status=None):
+        backoff = getattr(self, "_token_refresh_backoff", None)
+        if backoff is None:
+            backoff = {}
+            self._token_refresh_backoff = backoff
+        fails = backoff.get(identifier, (0, 0.0))[0] + 1
+        if http_status == 429:
+            base = TOKEN_REFRESH_429_BACKOFF_MIN
+            cap = TOKEN_REFRESH_429_BACKOFF_MAX
+        else:
+            base = TOKEN_REFRESH_BACKOFF_MIN
+            cap = TOKEN_REFRESH_BACKOFF_MAX
+        delay = min(cap, base * (2 ** min(fails - 1, 4)))
+        backoff[identifier] = (fails, time.monotonic() + delay)
+        return fails, delay
+
+    def _sync_live_runtime_token(self, env):
+        if (
+            not isinstance(env, dict)
+            or env.get("auth_method", "oauth") != "oauth"
+            or env.get("oauth_imported")
+        ):
+            return False
+        identifier = env.get("id")
+        profile_name = env.get("profile")
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or not isinstance(profile_name, str)
+            or not profile_name
+        ):
+            return False
+        try:
+            _check_safe_component(profile_name)
+        except ValueError:
+            return False
+        with self.lock:
+            current = self.environments.get(identifier)
+            if current is not None:
+                env = current
+                profile_name = env.get("profile") or profile_name
+            shard_id = getattr(self, "_account_shard_map", {}).get(identifier)
+            shard = getattr(self, "daemon_shards", {}).get(shard_id) if shard_id else None
+            session = getattr(self, "native_sessions", {}).get(identifier)
+            src_uid = self.env_uid(env)
+        if shard is None and session is None:
+            return False
+        profile_dir = self.directory / identifier / profile_name
+        token_bytes = _read_guest_profile_file(
+            profile_dir,
+            (TOKEN_NAME,),
+            src_uid,
+            max_bytes=16384,
+        )
+        if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
+            return False
+        token_bytes = bytes(token_bytes)
+        synced = False
+        if shard is not None:
+            try:
+                if shard.sync_account_token(env, token_bytes):
+                    synced = True
+            except (OSError, ValueError):
+                pass
+        if session is not None:
+            session_dir = getattr(session, "directory", None)
+            session_home = getattr(session, "home", None) or (
+                session_dir / "home" if session_dir is not None else None
+            )
+            if session_home is not None:
+                try:
+                    anchor_dir = (
+                        session_dir
+                        if session_dir is not None
+                        and Path(session_home).is_relative_to(session_dir)
+                        else session_home
+                    )
+                    _atomic_write_bytes(
+                        session_home / ".gemini" / "antigravity-cli" / TOKEN_NAME,
+                        token_bytes,
+                        mode=0o600,
+                        uid=getattr(session, "uid", None),
+                        anchor_dir=anchor_dir,
+                        dir_mode=0o700,
+                    )
+                    synced = True
+                except OSError:
+                    pass
+        return synced
 
     def _load_runtime_policy(self):
         try:
@@ -9274,7 +9416,7 @@ class Host:
         finally:
             staging.unlink(missing_ok=True)
 
-    def _profile_credential_health(self, env, *, skew_seconds=300):
+    def _profile_credential_health(self, env, *, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS):
         profile_name = env.get("profile")
         if not profile_name or env.get("auth_method", "oauth") != "oauth":
             return None
@@ -9354,7 +9496,9 @@ class Host:
         }
 
     def _profile_token_state(self, env):
-        health = self._profile_credential_health(env, skew_seconds=300)
+        health = self._profile_credential_health(
+            env, skew_seconds=TOKEN_REFRESH_SKEW_SECONDS
+        )
         if not health or not health.get("present"):
             return False, False
         return bool(health.get("has_refresh")), bool(health.get("needs_refresh"))
@@ -11104,7 +11248,15 @@ class Host:
                 )
             agy_refreshed = False
             agy_non_auth_error = False
-            if has_refresh and is_expired and can_run_agy:
+            oauth_clients_configured = bool(
+                _resolve_host_oauth_clients(agy_path=self._agy_path())
+            )
+            if (
+                has_refresh
+                and is_expired
+                and can_run_agy
+                and not oauth_clients_configured
+            ):
                 agy_refreshed = True
                 try:
                     self.pull_models(
@@ -11190,6 +11342,11 @@ class Host:
                     RuntimeError,
                 ):
                     pass
+        token_refreshed = False
+        token_refresh_failed = False
+        if isinstance(account, dict):
+            token_refreshed = bool(account.pop("token_refreshed", False))
+            token_refresh_failed = bool(account.pop("token_refresh_failed", False))
         # The probes above may run without host.lock (the background re-auth
         # check keeps network I/O and agy outside it, #1674). Every shared-state
         # change below needs the lock; RLock keeps locked callers unaffected.
@@ -11246,6 +11403,7 @@ class Host:
             is_transient_error = (
                 account.get("state") == "error"
                 and not account.get("eligibility")
+                and account.get("error_code") != "gemini_oauth_client_mismatch"
                 and (
                     account.get("http_status") in (0, 502, 503, 504)
                     or account.get("error_code") in TRANSIENT_ACCOUNT_CHECK_ERROR_CODES
@@ -11264,9 +11422,16 @@ class Host:
                     if not previous.get("data_at"):
                         previous["data_at"] = previous.get("checked_at")
                     previous["checked_at"] = account["checked_at"]
+                    if token_refresh_failed:
+                        self._record_token_refresh_failure_locked(
+                            env["id"], http_status=account.get("http_status")
+                        )
                     self.touch_environment(env, invalidate_business=False)
                     self.save()
-                    return self.view(env)
+                    view = self.view(env)
+                    if token_refresh_failed:
+                        view["token_refresh_failed"] = True
+                    return view
             elif account.get("state") != "error" or not periodic or not is_transient_error:
                 streaks.pop(env["id"], None)
             if account.get("state") in ("error", "reauth_required") and env.get("account"):
@@ -11279,6 +11444,7 @@ class Host:
                 for err_key in (
                     "error_code",
                     "error_message",
+                    "error_kind",
                     "http_status",
                     "eligibility",
                     "upstream_reason",
@@ -11287,7 +11453,7 @@ class Host:
                 ):
                     if account.get(err_key) is not None:
                         previous[err_key] = account[err_key]
-                    elif err_key in ("error_code", "error_message", "http_status", "upstream_reason"):
+                    elif err_key in ("error_code", "error_message", "error_kind", "http_status", "upstream_reason"):
                         previous.pop(err_key, None)
             else:
                 prev_account = env.get("account") if isinstance(env.get("account"), dict) else {}
@@ -11349,7 +11515,23 @@ class Host:
                     and env.get("auth_state") == "authorized"
                 ):
                     self._schedule_warm_locked(env["id"], force=True)
-            return self.view(env)
+            if token_refreshed:
+                self._clear_token_refresh_backoff_locked(env["id"])
+            elif token_refresh_failed:
+                if account.get("state") == "reauth_required":
+                    self._clear_token_refresh_backoff_locked(env["id"])
+                else:
+                    self._record_token_refresh_failure_locked(
+                        env["id"], http_status=account.get("http_status")
+                    )
+            view = self.view(env)
+            if token_refreshed:
+                view["token_refreshed"] = True
+            if token_refresh_failed:
+                view["token_refresh_failed"] = True
+        if token_refreshed:
+            self._sync_live_runtime_token(env)
+        return view
 
     def _prewarm_license_cache_unlocked(self, envs):
         for env in envs:
@@ -11501,11 +11683,11 @@ class Host:
         identifier = body.get("id") if isinstance(body, dict) else None
         if not isinstance(identifier, str) or not ID.fullmatch(identifier):
             raise Failure(400)
-        raw_skew = body.get("skew_seconds", 600)
+        raw_skew = body.get("skew_seconds", TOKEN_REFRESH_SKEW_SECONDS)
         try:
             skew_seconds = max(0, min(int(raw_skew), 3600))
         except (TypeError, ValueError):
-            skew_seconds = 600
+            skew_seconds = TOKEN_REFRESH_SKEW_SECONDS
         force = bool(body.get("force"))
         periodic = bool(body.get("periodic"))
 
@@ -11528,36 +11710,101 @@ class Host:
                 raise Failure(409)
             self._remember_runtime_proxy(env, proxy_url, egress_opts)
             self._heal_env_dir_perms(env)
+            refreshing = getattr(self, "_token_refreshing", None)
+            if refreshing is None:
+                refreshing = set()
+                self._token_refreshing = refreshing
+            if identifier in refreshing:
+                return (
+                    {
+                        "ok": True,
+                        "id": identifier,
+                        "state": "ok",
+                        "refreshed": False,
+                        "skipped": True,
+                        "reason": "in_flight",
+                        "environment": self.view(env),
+                    },
+                    None,
+                )
+            if not force and env.get("auth_state") == "authorized":
+                health = self._profile_credential_health(
+                    env, skew_seconds=skew_seconds
+                )
+                if health and health.get("present"):
+                    if not health.get("has_refresh"):
+                        return (
+                            {
+                                "ok": True,
+                                "id": identifier,
+                                "state": "ok",
+                                "refreshed": False,
+                                "skipped": True,
+                                "reason": "no_refresh_token",
+                                **(
+                                    {"expires_at": health["expires_at"]}
+                                    if health.get("expires_at") is not None
+                                    else {}
+                                ),
+                                "environment": self.view(env),
+                            },
+                            None,
+                        )
+                    if not health.get("needs_refresh"):
+                        return (
+                            {
+                                "ok": True,
+                                "id": identifier,
+                                "state": "ok",
+                                "refreshed": False,
+                                "skipped": True,
+                                "reason": "token_fresh",
+                                **(
+                                    {"expires_at": health["expires_at"]}
+                                    if health.get("expires_at") is not None
+                                    else {}
+                                ),
+                                "environment": self.view(env),
+                            },
+                            None,
+                        )
+                backoff = getattr(self, "_token_refresh_backoff", None)
+                entry = backoff.get(identifier) if isinstance(backoff, dict) else None
+                if entry and time.monotonic() < entry[1]:
+                    return (
+                        {
+                            "ok": True,
+                            "id": identifier,
+                            "state": "ok",
+                            "refreshed": False,
+                            "skipped": True,
+                            "reason": "backoff",
+                            "environment": self.view(env),
+                        },
+                        None,
+                    )
+            refreshing.add(identifier)
             return (
-                env,
-                self.env_uid(env),
-                self.directory / env["id"] / env["profile"],
-                proxy_url,
+                None,
+                (
+                    env,
+                    self.env_uid(env),
+                    self.directory / env["id"] / env["profile"],
+                    proxy_url,
+                ),
             )
 
         if locked:
-            env, uid, profile_path, proxy_url = _prepare()
+            early, target = _prepare()
         else:
             with self.lock:
-                env, uid, profile_path, proxy_url = _prepare()
+                early, target = _prepare()
+        if early is not None:
+            return early
+        env, uid, profile_path, proxy_url = target
 
-        res = read_account(
-            uid,
-            proxy_url,
-            "oauth-token-refresh",
-            profile=profile_path,
-            timeout=20,
-            agy_path=self._agy_path(),
-            skew_seconds=skew_seconds,
-            force=force,
-        )
-        if (
-            res.get("state") == "reauth_required"
-            and res.get("error_kind") == "grant_revoked"
-        ):
-            if REAUTH_CONFIRM_DELAY_SECS > 0:
-                time.sleep(REAUTH_CONFIRM_DELAY_SECS)
-            confirm = read_account(
+        try:
+            res = read_account(
                 uid,
                 proxy_url,
                 "oauth-token-refresh",
@@ -11565,106 +11812,159 @@ class Host:
                 timeout=20,
                 agy_path=self._agy_path(),
                 skew_seconds=skew_seconds,
-                force=True,
+                force=force,
             )
-            if confirm.get("state") != "reauth_required":
-                res = confirm
-            else:
-                res = {**res, **confirm}
+            if (
+                res.get("state") == "reauth_required"
+                and res.get("error_kind") == "grant_revoked"
+            ):
+                if REAUTH_CONFIRM_DELAY_SECS > 0:
+                    time.sleep(REAUTH_CONFIRM_DELAY_SECS)
+                confirm = read_account(
+                    uid,
+                    proxy_url,
+                    "oauth-token-refresh",
+                    profile=profile_path,
+                    timeout=20,
+                    agy_path=self._agy_path(),
+                    skew_seconds=skew_seconds,
+                    force=True,
+                )
+                if confirm.get("state") != "reauth_required":
+                    res = confirm
+                else:
+                    res = {**res, **confirm}
 
-        def _commit():
-            current = self.environments.get(identifier)
-            if current is not env:
-                raise Failure(404)
-            reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
-            if reauth_streaks is None:
-                reauth_streaks = {}
-                self._reauth_confirm_streaks = reauth_streaks
-            state = res.get("state")
-            if state == "ok":
-                reauth_streaks.pop(identifier, None)
-                getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
-                changed = False
-                if res.get("refreshed"):
-                    if isinstance(current.get("account"), dict) and res.get("expires_at") is not None:
-                        current["account"]["expires_at"] = res["expires_at"]
-                    if current.get("auth_state") == "reauth_required":
-                        current["auth_state"] = "authorized"
-                    changed = True
-                if changed:
-                    self.touch_environment(current, invalidate_business=False)
+            def _commit():
+                current = self.environments.get(identifier)
+                if current is not env:
+                    raise Failure(404)
+                reauth_streaks = getattr(self, "_reauth_confirm_streaks", None)
+                if reauth_streaks is None:
+                    reauth_streaks = {}
+                    self._reauth_confirm_streaks = reauth_streaks
+                state = res.get("state")
+                if state == "ok":
+                    reauth_streaks.pop(identifier, None)
+                    getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
+                    self._clear_token_refresh_backoff_locked(identifier)
+                    changed = False
+                    sync_target = None
+                    if res.get("refreshed"):
+                        if isinstance(current.get("account"), dict) and res.get("expires_at") is not None:
+                            current["account"]["expires_at"] = res["expires_at"]
+                        if current.get("auth_state") == "reauth_required":
+                            current["auth_state"] = "authorized"
+                        changed = True
+                        sync_target = current
+                    if changed:
+                        self.touch_environment(current, invalidate_business=False)
+                        self.save()
+                    return (
+                        {
+                            "ok": True,
+                            "id": identifier,
+                            "state": "ok",
+                            "refreshed": bool(res.get("refreshed")),
+                            "skipped": bool(res.get("skipped")),
+                            **({"reason": res["reason"]} if res.get("reason") else {}),
+                            **({"expires_at": res["expires_at"]} if res.get("expires_at") is not None else {}),
+                            "environment": self.view(current),
+                        },
+                        sync_target,
+                    )
+                if state == "reauth_required":
+                    if (
+                        periodic
+                        and res.get("error_kind") == "grant_revoked"
+                        and current.get("auth_state") == "authorized"
+                    ):
+                        streak = reauth_streaks.get(identifier, 0) + 1
+                        reauth_streaks[identifier] = streak
+                        if streak < REAUTH_CONFIRM_THRESHOLD:
+                            self._record_token_refresh_failure_locked(
+                                identifier, http_status=res.get("http_status")
+                            )
+                            return (
+                                {
+                                    "ok": False,
+                                    "id": identifier,
+                                    "state": "error",
+                                    "refreshed": False,
+                                    "debounced": True,
+                                    "error_code": res.get("error_code") or "gemini_oauth_required",
+                                    "error_message": res.get("error_message"),
+                                    "http_status": res.get("http_status") or 401,
+                                    "environment": self.view(current),
+                                },
+                                None,
+                            )
+                    self._clear_token_refresh_backoff_locked(identifier)
+                    self.stop_run(identifier)
+                    self.stop_native_session(identifier)
+                    self._clear_runtime_proxy(identifier)
+                    self.stop_terminal(identifier)
+                    current["auth_state"] = "reauth_required"
+                    acc = dict(current.get("account") or {})
+                    if acc.get("state") in ("ok", "partial") and not acc.get("data_at"):
+                        acc["data_at"] = acc.get("checked_at")
+                    acc["state"] = "reauth_required"
+                    acc["checked_at"] = res.get("checked_at") or now()
+                    for err_key in ("error_code", "error_message", "http_status"):
+                        if res.get(err_key) is not None:
+                            acc[err_key] = res[err_key]
+                    current["account"] = acc
+                    self.touch_environment(current, invalidate_business=True)
                     self.save()
-                return {
-                    "ok": True,
-                    "id": identifier,
-                    "state": "ok",
-                    "refreshed": bool(res.get("refreshed")),
-                    "skipped": bool(res.get("skipped")),
-                    **({"reason": res["reason"]} if res.get("reason") else {}),
-                    **({"expires_at": res["expires_at"]} if res.get("expires_at") is not None else {}),
-                    "environment": self.view(current),
-                }
-            if state == "reauth_required":
-                if (
-                    periodic
-                    and res.get("error_kind") == "grant_revoked"
-                    and current.get("auth_state") == "authorized"
-                ):
-                    streak = reauth_streaks.get(identifier, 0) + 1
-                    reauth_streaks[identifier] = streak
-                    if streak < REAUTH_CONFIRM_THRESHOLD:
-                        return {
+                    return (
+                        {
                             "ok": False,
                             "id": identifier,
-                            "state": "error",
+                            "state": "reauth_required",
                             "refreshed": False,
-                            "debounced": True,
                             "error_code": res.get("error_code") or "gemini_oauth_required",
                             "error_message": res.get("error_message"),
                             "http_status": res.get("http_status") or 401,
                             "environment": self.view(current),
-                        }
-                self.stop_run(identifier)
-                self.stop_native_session(identifier)
-                self._clear_runtime_proxy(identifier)
-                self.stop_terminal(identifier)
-                current["auth_state"] = "reauth_required"
-                acc = dict(current.get("account") or {})
-                if acc.get("state") in ("ok", "partial") and not acc.get("data_at"):
-                    acc["data_at"] = acc.get("checked_at")
-                acc["state"] = "reauth_required"
-                acc["checked_at"] = res.get("checked_at") or now()
-                for err_key in ("error_code", "error_message", "http_status"):
-                    if res.get(err_key) is not None:
-                        acc[err_key] = res[err_key]
-                current["account"] = acc
-                self.touch_environment(current, invalidate_business=True)
-                self.save()
-                return {
-                    "ok": False,
-                    "id": identifier,
-                    "state": "reauth_required",
-                    "refreshed": False,
-                    "error_code": res.get("error_code") or "gemini_oauth_required",
-                    "error_message": res.get("error_message"),
-                    "http_status": res.get("http_status") or 401,
-                    "environment": self.view(current),
-                }
-            return {
-                "ok": False,
-                "id": identifier,
-                "state": "error",
-                "refreshed": False,
-                "error_code": res.get("error_code") or "gemini_proxy_error",
-                "error_message": res.get("error_message"),
-                "http_status": res.get("http_status") or 502,
-                "environment": self.view(current),
-            }
+                        },
+                        None,
+                    )
+                self._record_token_refresh_failure_locked(
+                    identifier, http_status=res.get("http_status")
+                )
+                return (
+                    {
+                        "ok": False,
+                        "id": identifier,
+                        "state": "error",
+                        "refreshed": False,
+                        "error_code": res.get("error_code") or "gemini_proxy_error",
+                        "error_message": res.get("error_message"),
+                        "http_status": res.get("http_status") or 502,
+                        "environment": self.view(current),
+                    },
+                    None,
+                )
 
-        if locked:
-            return _commit()
-        with self.lock:
-            return _commit()
+            if locked:
+                payload, sync_target = _commit()
+            else:
+                with self.lock:
+                    payload, sync_target = _commit()
+            if sync_target is not None:
+                self._sync_live_runtime_token(sync_target)
+            return payload
+        finally:
+            def _finish_refresh():
+                refreshing = getattr(self, "_token_refreshing", None)
+                if isinstance(refreshing, set):
+                    refreshing.discard(identifier)
+
+            if locked:
+                _finish_refresh()
+            else:
+                with self.lock:
+                    _finish_refresh()
 
     def _read_small_text_in_dir_fd(self, dir_fd, name, *, max_bytes=_MAX_SYSFILE_BYTES):
         try:
@@ -12096,6 +12396,7 @@ class Host:
             env.pop("call_models", None)
         getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
         getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+        self._clear_token_refresh_backoff_locked(identifier)
         self._sync_account_meta_into_computer_profile(env)
         self.touch_environment(env, invalidate_business=True)
         self.save()
@@ -12122,6 +12423,7 @@ class Host:
                 "already_enabled": True,
                 "environment": self.view(env),
             }
+        self._clear_token_refresh_backoff_locked(identifier)
         method = env.get("auth_method", "oauth")
         directory = self.directory / identifier
         if method == "api_key":
@@ -12761,6 +13063,7 @@ class Host:
                     pass
             getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
             getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+            self._clear_token_refresh_backoff_locked(identifier)
             env.pop("account", None)
             env.pop("call_models", None)
             if env["auth_state"] != "disabled":
@@ -12783,6 +13086,7 @@ class Host:
             if operation == "delete":
                 getattr(self, "_periodic_check_error_streaks", {}).pop(identifier, None)
                 getattr(self, "_reauth_confirm_streaks", {}).pop(identifier, None)
+                self._clear_token_refresh_backoff_locked(identifier)
                 self._invalidate_license_cache(identifier)
                 shutil.rmtree(self.directory / identifier)
                 del self.environments[identifier]
