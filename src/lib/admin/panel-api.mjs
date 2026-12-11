@@ -1313,26 +1313,25 @@ export async function buildVmDetail({
     supplierTag: supplierTagStore?.get?.('vm', id) || null,
     dailySessionGate,
     slotIdentity: slotRegistry?.resolveSlotIdentity?.(id) || null,
-    credentialLifecycle: lcDetail
-      ? lcDetail.credential_lifecycle?.status === 'active'
-        ? {
-            ...lcDetail.credential_lifecycle,
-            ...deriveLiveLifecycleHealth({
-              item: lcDetail.credential_lifecycle,
-              vm: {
-                ...vm,
-                ...summary,
-              },
-              liveNode: liveNodesByKey.get(formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)) || null,
-            }),
-          }
-        : lcDetail.credential_lifecycle
-      : lifecycleTracker
-        ? null
-        : undefined,
+    credentialLifecycle: lcDetail ? lcDetail.credential_lifecycle : lifecycleTracker ? null : undefined,
     credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
+  if (lcDetail?.credential_lifecycle?.status === 'active') {
+    const liveNodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)
+    const liveNode = liveNodesByKey.get(liveNodeKey) || rt?.liveNodeState?.(liveNodeKey) || null
+    summary.credential_lifecycle = {
+      ...lcDetail.credential_lifecycle,
+      ...deriveLiveLifecycleHealth({
+        item: lcDetail.credential_lifecycle,
+        vm: {
+          ...vm,
+          ...summary,
+        },
+        liveNode,
+      }),
+    }
+  }
   const acc = findAccount(accountQuota, summary, snap)
   const billingVms = (() => {
     try {
@@ -1405,7 +1404,7 @@ export async function buildVmDetail({
     vm: summary,
     ...(lcDetail
       ? {
-          credential_lifecycle: lcDetail.credential_lifecycle,
+          credential_lifecycle: summary.credential_lifecycle ?? lcDetail.credential_lifecycle,
           credential_aggregate: lcDetail.credential_aggregate,
           credential_history: lcDetail.credential_history,
         }
