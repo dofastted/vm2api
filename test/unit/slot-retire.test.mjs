@@ -69,11 +69,17 @@ function harness(root, o = {}) {
       },
       markRetired(id, info) {
         calls.push(['retired', id, info.email])
+        const p = proxies.get(id)
+        if (p) p.retired_for = [...(p.retired_for || []).filter((e) => e.slot_id !== info.slot_id), info]
       },
+      findByVmId: (vmId) => [...proxies.values()].find((p) => p.bound_vm_ids.includes(vmId)) || null,
       flushConfirmed: async () => o.flush?.() ?? { ok: true },
       getById: (id) => proxies.get(id),
     },
-    stopProxyEgress: (id) => calls.push(['egress_stop', id]),
+    stopProxyEgress: (id) => {
+      calls.push(['egress_stop', id])
+      o.afterEgressStop?.(proxies)
+    },
     syncScheduler: async () => {
       calls.push(['sync'])
       return { ok: true }
@@ -499,5 +505,45 @@ test(
     const gone = harness(root, { deps: { removeCodexAccount: async () => ({ ok: false, status: 404 }) } })
     gone.advance(200_000) // past the first run's lease
     assert.equal((await gone.retirer.retireNow('cf-1')).archived, true)
+  }),
+)
+
+test(
+  'a colour switch that brings the binding back after the proxy step is undone before the records go',
+  withRoot(async (root) => {
+    seed(root, 'cf-1')
+    let lost = false
+    const h = harness(root, {
+      // The new leader loaded the pool before the proxy step and writes the old row back.
+      afterEgressStop: (proxies) => {
+        if (lost) return
+        lost = true
+        const p = proxies.get('px-1')
+        p.bound_vm_ids = ['cf-1']
+        p.retired_for = []
+      },
+    })
+    const r = await h.retirer.retireNow('cf-1', { actor: 'operator' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const p = h.proxies.get('px-1')
+    assert.deepEqual(p.bound_vm_ids, [])
+    assert.deepEqual(
+      p.retired_for.map((e) => [e.slot_id, e.email]),
+      [['cf-1', 'a@b.c']],
+    )
+    assert.equal(h.calls.filter((c) => c[0] === 'unbind').length, 2)
+    const order = h.calls.map((c) => c[0])
+    assert.ok(order.lastIndexOf('unbind') < order.indexOf('files'), 'released again before the slot files go')
+  }),
+)
+
+test(
+  'a release that held is not repeated in the records step',
+  withRoot(async (root) => {
+    seed(root, 'cf-1')
+    const h = harness(root)
+    const r = await h.retirer.retireNow('cf-1', { actor: 'operator' })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(h.calls.filter((c) => c[0] === 'unbind').length, 1)
   }),
 )

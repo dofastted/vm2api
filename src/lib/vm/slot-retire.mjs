@@ -220,6 +220,46 @@ export function createSlotRetirer(deps) {
 
   // ---- steps: each returns { ok } or { ok:false, code, error, pending? } ---------------------------
 
+  /**
+   * Unbind the slot's exit and reserve it for the account (§4.4). With `onlyIfLost`, do it only if the
+   * release is no longer there.
+   */
+  async function releaseProxy(vm, { onlyIfLost = false } = {}) {
+    if (!proxyPool) return { ok: true }
+    const proxyId = vm.proxy?.id || null
+    if (onlyIfLost) {
+      const p = proxyId ? proxyPool.getById?.(proxyId) : null
+      const bound = Boolean(proxyPool.findByVmId?.(vm.id)) || (p?.bound_vm_ids || []).includes(vm.id)
+      const needsReserve =
+        Boolean(p) && !isLocalProxy(proxyId) && Boolean(emailOf(vm) || vm.claude?.account_uuid || vm.account_uuid)
+      const reserved = !needsReserve || (p.retired_for || []).some((e) => e?.slot_id === vm.id)
+      if (!bound && reserved) return { ok: true }
+      log.warn?.(`[slot-retire] ${vm.id}: exit ${proxyId} lost its release (colour switch?); releasing again`)
+    }
+    proxyPool.unbindVm(vm.id)
+    if (proxyId && !isLocalProxy(proxyId)) {
+      // Recorded per account; a slot that never logged in has none and reserves nothing.
+      proxyPool.markRetired(proxyId, {
+        provider: providerOf(vm),
+        email: emailOf(vm) ? String(emailOf(vm)).toLowerCase() : null,
+        account_uuid: vm.claude?.account_uuid || vm.account_uuid || null,
+        slot_id: vm.id,
+        at: iso(),
+      })
+    }
+    const flushed = (await proxyPool.flushConfirmed?.()) ?? { ok: true }
+    if (!flushed.ok)
+      return { ok: false, code: 'proxy_persist_failed', error: flushed.error || 'proxy pool not persisted' }
+    if (proxyId && stopProxyEgress && !(proxyPool.getById?.(proxyId)?.bound_vm_ids || []).length) {
+      try {
+        await stopProxyEgress(proxyId)
+      } catch (err) {
+        return { ok: false, code: 'egress_stop_failed', error: err?.message || String(err) }
+      }
+    }
+    return { ok: true }
+  }
+
   const steps = {
     async lock(vm) {
       quiet(() => maintenanceHold?.apply(vm.id, holdTag(vm)))
@@ -310,30 +350,7 @@ export function createSlotRetirer(deps) {
     },
 
     async proxy(vm) {
-      if (!proxyPool) return { ok: true }
-      const proxyId = vm.proxy?.id || null
-      proxyPool.unbindVm(vm.id)
-      if (proxyId && !isLocalProxy(proxyId)) {
-        // Recorded per account; a slot that never logged in has none and reserves nothing.
-        proxyPool.markRetired(proxyId, {
-          provider: providerOf(vm),
-          email: emailOf(vm) ? String(emailOf(vm)).toLowerCase() : null,
-          account_uuid: vm.claude?.account_uuid || vm.account_uuid || null,
-          slot_id: vm.id,
-          at: iso(),
-        })
-      }
-      const flushed = (await proxyPool.flushConfirmed?.()) ?? { ok: true }
-      if (!flushed.ok)
-        return { ok: false, code: 'proxy_persist_failed', error: flushed.error || 'proxy pool not persisted' }
-      if (proxyId && stopProxyEgress && !(proxyPool.getById?.(proxyId)?.bound_vm_ids || []).length) {
-        try {
-          await stopProxyEgress(proxyId)
-        } catch (err) {
-          return { ok: false, code: 'egress_stop_failed', error: err?.message || String(err) }
-        }
-      }
-      return { ok: true }
+      return releaseProxy(vm)
     },
 
     /**
@@ -343,6 +360,11 @@ export function createSlotRetirer(deps) {
      * there, startup rebuilds the file and this step runs again.
      */
     async records(vm, { quiesce }) {
+      // A colour switch after the proxy step can bring back the old binding: the new leader loaded the
+      // pool before that step, and its next write of the row restores it. Check again while the slot
+      // record (and so the account) still exists.
+      const again = await releaseProxy(vm, { onlyIfLost: true })
+      if (!again.ok) return again
       const r = vm.lifecycle.retire
       quiet(() => supplierTags?.remove?.('vm', vm.id))
       quiet(() => testSchedule?.remove?.(vm.id))
