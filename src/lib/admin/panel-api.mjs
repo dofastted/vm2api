@@ -706,6 +706,13 @@ export function validatePersonaRoutingPatch(body = {}) {
   if (compat.count_tokens != null && typeof compat.count_tokens !== 'boolean') {
     problems.push('count_tokens 必须是布尔')
   }
+  if (
+    compat.count_tokens_mode != null &&
+    compat.count_tokens_mode !== '' &&
+    !['calibrated', 'local', 'passthrough'].includes(String(compat.count_tokens_mode).trim().toLowerCase())
+  ) {
+    problems.push(`count_tokens_mode 必须是 calibrated / local / passthrough，收到 ${compat.count_tokens_mode}`)
+  }
   if (compat.blocked_clients != null) {
     const map = compat.blocked_clients
     if (typeof map !== 'object' || Array.isArray(map)) problems.push('blocked_clients 必须是对象')

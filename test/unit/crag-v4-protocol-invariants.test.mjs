@@ -974,7 +974,7 @@ test('/v1/messages/count_tokens preserves role=system tool_addition for third-pa
       requireAuth: () => true,
       readBody: async () => structuredClone(relayedBody),
       cfg: { limits: { max_body_bytes: 1024 * 1024 } },
-      getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'passthrough' } }),
       stickyRouter: { extractPoolKey: () => null },
       getPoolScheduler: () => ({
         peekAccount: async () => ({
@@ -1036,7 +1036,7 @@ test('/v1/messages/count_tokens preserves role=system tool_addition for third-pa
         messages: [{ role: 'user', content: 'hi' }],
       }),
       cfg: { limits: { max_body_bytes: 1024 * 1024 } },
-      getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'passthrough' } }),
       stickyRouter: { extractPoolKey: () => null },
       getPoolScheduler: () => ({
         peekAccount: async () => ({

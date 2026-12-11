@@ -34,7 +34,7 @@ x-api-key: sk-vm-…
 | 方法 | 路径 | 入站 | 出站给客户端 |
 |------|------|------|--------------|
 | `POST` | `/v1/messages` 或 `/messages` | Anthropic Messages | Anthropic Messages / SSE |
-| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | Setup/API Key → `{ input_tokens }`；OAuth → 5H/7D（同 `/v1/usage`）。**默认关**，见下 |
+| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 按 `count_tokens_mode` 返回校算或本地估算 `{ input_tokens }`（CRAG/API Key 走上游，Gemini/Codex 本地估算）。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
@@ -216,10 +216,11 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 
 ## count_tokens / usage
 
-`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认关时返回 404**（面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。开启后：选当前会用的账户（sticky 仍可调度则用 sticky，否则下一张）。**不写、不拆 sticky。** 按该 VM 凭证分叉：
+`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认开启**（显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。同时支持 `routing.compatibility.count_tokens_mode` 切换计算/校算方式（`calibrated` 默认算法校算 / `local` 纯本地估算 / `passthrough` 上游原值透传）：
 
-- Setup Token / Console API Key：hop 官方 Token Counting，`{ input_tokens }`
-- 完整 OAuth：不 hop count_tokens，返回与 `GET /v1/usage` 相同的 5H/7D
+- `calibrated`（默认）：选当前可用槽位（**只 peek，不写、不拆 sticky，不计 RPM 与费用**）转发上游 `/v1/messages/count_tokens` 后，按网关注入提示词与 `mcp__` 工具改写净开销自动校算，返回调用方真实入站 `input_tokens`；无上游 count_tokens 的协议（如 Gemini / Google AI Plan / OpenAI Responses）或上游返回 404/405/501 时自动回退到 CJK 感知本地校准算法
+- `local`：不发起上游请求，直接使用本地 CJK 感知与结构化开销算法估算 `{ input_tokens }`
+- `passthrough`：直接透传上游返回的原始 `input_tokens`（仅按 `usage_passthrough_presets` 扣减），不支持时回退本地估算（Node 兜底路径下不含 `count_tokens_v1` 的旧式 OAuth 槽仍返回 5H/7D）
 
 ```bash
 curl -sS http://127.0.0.1:8787/v1/messages/count_tokens \
@@ -411,7 +412,7 @@ curl -sS "http://127.0.0.1:8787/v1/me/usage?limit=20&tz=Asia/Shanghai" -H "Autho
 curl -sS http://127.0.0.1:8787/health
 ```
 
-无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关打开时，`features` 多一项 `count_tokens`；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
+无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关开启（默认开）时，`features` 多一项 `count_tokens`（`/v1/meta` 的 `endpoints` 亦包含 `count_tokens`）；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
 
 ## 错误
 

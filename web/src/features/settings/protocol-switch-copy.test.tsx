@@ -19,11 +19,16 @@ const render = (compat: Record<string, unknown>) =>
   )
 
 describe('count_tokens switch wording', () => {
-  it('says the entries 404 while off, and names both of them when on', () => {
-    expect(render({})).toContain('已关：上述两个入口返回 404')
-    const on = render({ count_tokens: true })
-    expect(on).toContain('/v1/messages/count_tokens')
-    expect(on).toContain('不绑定 sticky、不计费')
+  it('defaults on and names both entries, and shows 404 wording when explicitly off', () => {
+    const def = render({})
+    expect(def).toContain('/v1/messages/count_tokens')
+    expect(def).toContain('不绑定 sticky、不计费')
+    expect(def).toContain('count_tokens 校算模式')
+    expect(def).toContain('算法校算（默认）')
+    const off = render({ count_tokens: false })
+    expect(off).toContain('已关：上述两个入口返回 404')
+    const local = render({ count_tokens: true, count_tokens_mode: 'local' })
+    expect(local).toContain('纯本地估算：不发起上游请求')
   })
 })
 

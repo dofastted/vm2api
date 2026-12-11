@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import {
+  calibrateUpstreamCountTokens,
   countTokensEnabled,
+  countTokensMode,
+  estimateCountTokensLocally,
   parseCountTokensBody,
   buildUsageView,
   handleUserCountTokens,
@@ -568,22 +571,31 @@ test('usage platform filter picks one side and rejects unknown values', async (t
   assert.equal(peeks(), 0)
 })
 
-test('count_tokens is off unless routing says exactly true', () => {
-  assert.equal(countTokensEnabled(undefined), false)
-  assert.equal(countTokensEnabled({}), false)
-  assert.equal(countTokensEnabled({ compatibility: {} }), false)
+test('count_tokens is on by default unless routing says false, and count_tokens_mode defaults to calibrated', () => {
+  assert.equal(countTokensEnabled(undefined), true)
+  assert.equal(countTokensEnabled({}), true)
+  assert.equal(countTokensEnabled({ compatibility: {} }), true)
   assert.equal(countTokensEnabled({ compatibility: { count_tokens: true } }), true)
-  // Off for anything truthy-but-not-true, so a stray string in routing.json cannot
-  // open a public endpoint by accident.
-  for (const value of ['true', 1, {}, [], 'yes'])
-    assert.equal(countTokensEnabled({ compatibility: { count_tokens: value } }), false)
+  assert.equal(countTokensEnabled({ compatibility: { count_tokens: false } }), false)
+
+  assert.equal(countTokensMode(undefined), 'calibrated')
+  assert.equal(countTokensMode({ compatibility: { count_tokens_mode: 'local' } }), 'local')
+  assert.equal(countTokensMode({ compatibility: { count_tokens_mode: 'passthrough' } }), 'passthrough')
+  assert.equal(countTokensMode({ compatibility: { count_tokens_mode: 'unknown' } }), 'calibrated')
 })
 
-test('routing patch requires count_tokens to be boolean', async () => {
+test('routing patch requires count_tokens to be boolean and validates count_tokens_mode', async () => {
   const { validatePersonaRoutingPatch } = await import('../../src/lib/admin/panel-api.mjs')
   assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { count_tokens: true } }), [])
   assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { count_tokens: false } }), [])
   assert.match(JSON.stringify(validatePersonaRoutingPatch({ compatibility: { count_tokens: 'on' } })), /count_tokens/)
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { count_tokens_mode: 'calibrated' } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { count_tokens_mode: 'local' } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { count_tokens_mode: 'passthrough' } }), [])
+  assert.match(
+    JSON.stringify(validatePersonaRoutingPatch({ compatibility: { count_tokens_mode: 'bogus' } })),
+    /count_tokens_mode/,
+  )
 })
 
 test('handleUserCountTokens applies getRoutingConfig to inboundBodyLimit', async () => {
@@ -637,12 +649,15 @@ test('panel count-tokens route is gated by the switch, not removed', async () =>
     await panel({ method: 'POST' }, {}, new URL('/api/panel/vms/vm-nope/count-tokens', 'http://localhost'))
     return response
   }
-  // Switch off: the generic not_found the stub returned.
-  const off = await call({})
+  // Switch explicitly off: the generic not_found the stub returned.
+  const off = await call({ compatibility: { count_tokens: false } })
   assert.equal(off.status, 404)
   assert.equal(off.body.error.code, 'not_found')
-  // Switch on: past the gate and into the restored body, which is why the code is now
-  // the route's own vm_not_found rather than the gate's not_found.
+  // Default (omitted) and explicit true: past the gate and into the restored body, which is why
+  // the code is now the route's own vm_not_found rather than the gate's not_found.
+  const defaultOn = await call({})
+  assert.equal(defaultOn.status, 404)
+  assert.equal(defaultOn.body.error.code, 'vm_not_found')
   const on = await call({ compatibility: { count_tokens: true } })
   assert.equal(on.status, 404)
   assert.equal(on.body.error.code, 'vm_not_found')
@@ -694,7 +709,7 @@ test('V7: third-party /v1/messages/count_tokens relocates system + role=system, 
       requireAuth: () => true,
       readBody: async () => structuredClone(thirdPartyBody),
       cfg: { limits: { max_body_bytes: 1024 * 1024 } },
-      getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'passthrough' } }),
       stickyRouter: { extractPoolKey: () => null },
       getPoolScheduler: () => ({
         peekAccount: async () => ({
@@ -736,7 +751,7 @@ test('V7: third-party /v1/messages/count_tokens relocates system + role=system, 
       requireAuth: () => true,
       readBody: async () => structuredClone(thirdPartyBody),
       cfg: { limits: { max_body_bytes: 1024 * 1024 } },
-      getRoutingConfig: () => ({ compatibility: { count_tokens: true } }),
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'passthrough' } }),
       stickyRouter: { extractPoolKey: () => null },
       getPoolScheduler: () => ({
         peekAccount: async () => ({
@@ -1596,4 +1611,95 @@ test('master diagnostic x-kin-pin-vm count_tokens forwards pinVmId + isAdminDiag
     undefined,
     'fixed official_full prompt policy must still strip caller system[] during diagnostic count_tokens',
   )
+})
+
+test('count_tokens calibrated/local/passthrough modes and CJK-aware local fallback', async () => {
+  const cjk = estimateCountTokensLocally({
+    model: 'claude-sonnet-4-6',
+    messages: [{ role: 'user', content: '你好世界' }],
+  })
+  const en = estimateCountTokensLocally({
+    model: 'claude-sonnet-4-6',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.ok(cjk > en, `expected CJK estimate (${cjk}) > short ASCII (${en})`)
+
+  // Direct calibration unit check: subtracts injected official system + mcp__ prefixes
+  const inbound = {
+    model: 'claude-sonnet-4-6',
+    tools: [{ name: 'fs_read', description: 'Read', input_schema: {} }],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = {
+    model: 'claude-sonnet-4-6',
+    system: [
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      { type: 'text', text: 'A'.repeat(4000) },
+    ],
+    tools: [{ name: 'mcp__fs_read', description: 'Read', input_schema: {} }],
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const calibrated = calibrateUpstreamCountTokens(1050, inbound, outbound)
+  assert.ok(calibrated < 100 && calibrated >= 10, `expected calibrated ~48, got ${calibrated}`)
+
+  // `local` mode short-circuits without peeking or dialing kernel/worker
+  let peekCalled = 0
+  let kernelCalled = 0
+  const capLocal = jsonCapture()
+  await handleUserCountTokens(
+    { headers: {} },
+    {},
+    {
+      json: capLocal.json,
+      requireAuth: () => true,
+      readBody: async () => ({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: '你好世界' }] }),
+      cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'local' } }),
+      getPoolScheduler: () => ({
+        peekAccount: async () => {
+          peekCalled += 1
+          return { ok: false, code: 'no_eligible_accounts' }
+        },
+      }),
+      countTokensViaKernel: async () => {
+        kernelCalled += 1
+        return { ok: true, status: 200, body: { input_tokens: 999 } }
+      },
+    },
+  )
+  assert.equal(peekCalled, 0)
+  assert.equal(kernelCalled, 0)
+  assert.equal(capLocal.calls[0].status, 200)
+  assert.equal(capLocal.calls[0].body.input_tokens, cjk)
+
+  // `calibrated` mode falls back to local estimate when upstream returns 404/501
+  const capFallback = jsonCapture()
+  await handleUserCountTokens(
+    { headers: {} },
+    {},
+    {
+      json: capFallback.json,
+      requireAuth: () => true,
+      readBody: async () => ({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: '你好世界' }] }),
+      cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+      getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'calibrated' } }),
+      stickyRouter: { extractPoolKey: () => null },
+      getPoolScheduler: () => ({
+        peekAccount: async () => ({
+          ok: true,
+          vmId: 'vm-st',
+          accountId: 'acc-st',
+          vm: { credential_mode: 'setup-token' },
+          exec: { vmId: 'vm-st' },
+        }),
+      }),
+      countTokensViaWorker: async () => ({
+        ok: false,
+        status: 404,
+        body: { error: { code: 'not_found', message: 'unsupported' } },
+      }),
+    },
+  )
+  assert.equal(capFallback.calls[0].status, 200)
+  assert.equal(capFallback.calls[0].body.input_tokens, cjk)
 })
