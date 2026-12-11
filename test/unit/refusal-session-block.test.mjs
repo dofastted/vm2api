@@ -2442,6 +2442,8 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
         refusal_guard_enabled: true,
         refusal_device_block_enabled: true,
         refusal_session_block_enabled: true,
+        // The Gemini 429 session ban is opt-in since #3825.
+        refusal_gemini_429_block_enabled: true,
         risk_audit_policy: {
           ban_steps: [10, 10, 0],
           blocked_tools: [],

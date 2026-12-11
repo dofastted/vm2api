@@ -3593,7 +3593,8 @@ test('Google native forged model prefill & jailbreak ("破甲") hard-regex, JEV 
       headers: { 'x-session-id': sid, 'x-kin-device-id': devId },
       identity: { principal: 'key:k-gem-1', sessionId: sid, deviceId: devId, machineId: '' },
       policy: { enabled: true, device_block_enabled: false, session_block_enabled: true },
-      jev: { enabled: true, hard_regex_enabled: true, base_url: '', api_keys: [] },
+      // Google interception is opt-in since #3825.
+      jev: { enabled: true, hard_regex_enabled: true, google_platform_enabled: true, base_url: '', api_keys: [] },
       devices,
       sessions,
       requestId: 'req-forged-prefill-1',
