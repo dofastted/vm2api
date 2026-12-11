@@ -8,6 +8,7 @@ real Ed25519/member verifier still run in separate, isolated commands.
 
 from contextlib import contextmanager
 import argparse
+import base64
 import hashlib
 import http.client
 import importlib.util
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -105,7 +107,11 @@ def make_source(root, name, version, cli, native, *, bad_signature=False):
 def make_bundle(root, source, broker):
     bundle = root / (source.name + "-bundle")
     manifest = json.loads((source / "manifest.json").read_bytes())
-    version, cli = manifest["version"], manifest["cli_version"]
+    crag = manifest.get("family") == "crag"
+    version, cli = (
+        (manifest["software_version"], broker.AGY_DEFAULT_VERSION)
+        if crag else (manifest["version"], manifest["cli_version"])
+    )
     tag = "offline-fixture-gemini-" + version
     for relative in (
         *(r for r in broker.RUNTIME_FILES if r != "bin/kin-egress"),
@@ -114,19 +120,20 @@ def make_bundle(root, source, broker):
         target = bundle / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / relative, target)
-    verifier = bundle / "src/lib/gemini/payload.mjs"
-    # Change only the fixture hash/version policy. Signatures, signed manifest
-    # parsing, member verification, and staging are unmodified production code.
-    code = verifier.read_text(encoding="utf-8")
-    code = re.sub(
-        r"AGY_SHA256 = '[0-9a-f]{64}'",
-        f"AGY_SHA256 = '{sha((source / 'agy').read_bytes())}'",
-        code,
-    )
-    code = code.replace(
-        "'0.3.0-rc.1', '0.3.0-rc.2'", "'0.3.0-rc.1', '0.3.0-rc.2', '0.4.0'"
-    )
-    verifier.write_text(code, encoding="utf-8")
+    if not crag:
+        verifier = bundle / "src/lib/gemini/payload.mjs"
+        # Change only the fixture hash/version policy. Signatures, signed manifest
+        # parsing, member verification, and staging are unmodified production code.
+        code = verifier.read_text(encoding="utf-8")
+        code = re.sub(
+            r"AGY_SHA256 = '[0-9a-f]{64}'",
+            f"AGY_SHA256 = '{sha((source / 'agy').read_bytes())}'",
+            code,
+        )
+        code = code.replace(
+            "'0.3.0-rc.1', '0.3.0-rc.2'", "'0.3.0-rc.1', '0.3.0-rc.2', '0.4.0'"
+        )
+        verifier.write_text(code, encoding="utf-8")
     fetcher = bundle / "scripts/fetch-default-gemini.py"
     fetcher.write_text(
         f"""import shutil, sys
@@ -138,7 +145,7 @@ shutil.copytree({str(source)!r}, dest)
     )
     pins = {
         name: {"size": len(data), "sha256": sha(data)}
-        for name in broker.ASSETS
+        for name in (broker.CRAG_ASSETS if crag else broker.ASSETS)
         for data in [(source / name).read_bytes()]
     }
     write_json(
@@ -290,7 +297,9 @@ class Fixture:
             try:
                 if target == "/status":
                     return 200, self.direct_daemon.snapshot()
-                return 202, self.direct_daemon.start_job(value["action"], value.get("release_id"))
+                return 202, self.direct_daemon.start_job(
+                    value["action"], value.get("release_id"), value.get("cli_version")
+                )
             except self.broker.Failure as error:
                 return error.status, {"code": error.code}
         client = self.broker.UnixHTTP(self.socket)
@@ -320,10 +329,12 @@ class Fixture:
         assert code == 200, value
         return value
 
-    def submit(self, action, release=None):
+    def submit(self, action, release=None, *, cli_version=None):
         body = {"action": action}
         if release is not None:
             body["release_id"] = release
+        if cli_version is not None:
+            body["cli_version"] = cli_version
         status, value = self.http("/jobs", body)
         assert status == 202, value
         return value["job"]["id"]
@@ -344,8 +355,8 @@ class Fixture:
         assert self.account.read_bytes() == self.accounts_before
         return result
 
-    def job(self, action, release=None, error=None):
-        return self.finish(self.submit(action, release), error)
+    def job(self, action, release=None, error=None, *, cli_version=None):
+        return self.finish(self.submit(action, release, cli_version=cli_version), error)
 
     def manifest(self):
         return (self.current / "manifest.json").read_bytes()
@@ -713,6 +724,79 @@ def smoke(root, broker, *, direct=False):
         assert fixture.manifest() == original_manifest
 
 
+def pinned_agy_switch(root, broker, *, direct):
+    fixture = Fixture(root, broker, direct=direct)
+    source = root / "crag"
+    source.mkdir()
+    key = source / "crag-license-public.pem"
+    private, public_der = root / "fixture.pem", root / "fixture.der"
+    openssl("genpkey", "-algorithm", "ED25519", "-out", private)
+    openssl("pkey", "-in", private, "-pubout", "-out", key)
+    openssl("pkey", "-in", private, "-pubout", "-outform", "DER", "-out", public_der)
+    public_bytes = public_der.read_bytes()[-32:]
+
+    def b64url(data):
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    agy_by_version = {version: f"offline CLI {version}\n".encode() for version in broker.AGY_SUPPORTED}
+    members = {
+        "agy": agy_by_version["1.5.27"],
+        "craggemini": b"offline CRAG executable",
+        "craggemini.payload.enc": b"offline ciphertext",
+        "libagy_bridge.so": b"offline bridge",
+        key.name: key.read_bytes(),
+    }
+    for name, data in members.items():
+        (source / name).write_bytes(data)
+    statement = {
+        "product": "craggemini", "format": "CRAGV2E1", "algorithm": "aes-256-gcm",
+        "key_id": sha(b"fixture key"), "plaintext_sha256": sha(b"fixture plaintext"),
+        "ciphertext_sha256": sha(members["craggemini.payload.enc"]),
+    }
+    message, signature = root / "statement", root / "statement.sig"
+    message.write_bytes(b"CRAG-PAYLOAD-V1\0" + json.dumps(statement, separators=(",", ":")).encode())
+    openssl("pkeyutl", "-sign", "-rawin", "-inkey", private, "-in", message, "-out", signature)
+    private.unlink()
+    write_json(source / "manifest.json", {
+        "family": "crag", "encrypted": True, "runtime": "native", "entrypoint": "craggemini",
+        "arch": "amd64", "software_version": PINNED,
+        "authorization": {
+            "scheme": "ed25519-x25519-v1", "product": "craggemini",
+            "public_key": b64url(public_bytes), "public_key_id": sha(public_bytes),
+        },
+        "payload": {**statement, "path": "craggemini.payload.enc", "signature": b64url(signature.read_bytes())},
+        "sha256": {name: sha(data) for name, data in members.items()},
+    })
+    bundle, _ = make_bundle(root, source, broker)
+    (bundle / "scripts/fetch-default-gemini.py").write_text(
+        f"""import sys
+from pathlib import Path
+assert sys.argv[1:3] == ['--agy-only', '--agy-version'] and sys.argv[4] == '--dest'
+assert len(sys.argv) == 6
+Path(sys.argv[5]).write_bytes({agy_by_version!r}[sys.argv[3]])
+""",
+        encoding="utf-8",
+    )
+    pins = {
+        version: {"patched_sha256": sha(data), "unpatched_sha256": sha(data + b"unpatched")}
+        for version, data in agy_by_version.items()
+    }
+    daemon = fixture.daemon(bundle)
+    assert daemon.crag_bundle
+    daemon.verify(source, key, bundle, dest=fixture.current)
+    fixture.unit.write_bytes(daemon.write_unit(None, apparmor=False))
+    manifest = fixture.manifest()
+    with patch.dict(broker.classify_agy.__globals__, {"AGY_SUPPORTED": pins}), fixture.serve(daemon):
+        outcome = fixture.job("update_cli", cli_version="1.5.20")
+        assert (outcome["agy"]["version"], outcome["agy"]["state"]) == ("1.5.20", "ok")
+        assert (fixture.current / "agy").read_bytes() == agy_by_version["1.5.20"]
+        assert fixture.manifest() == manifest
+        outcome = fixture.job("rollback")
+        assert (outcome["agy"]["version"], outcome["agy"]["state"]) == ("1.5.27", "ok")
+        assert (fixture.current / "agy").read_bytes() == agy_by_version["1.5.27"]
+        assert fixture.manifest() == manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--direct", action="store_true", help="exercise maintenance jobs without Unix socket transport/peer tests")
@@ -737,6 +821,7 @@ def main():
             target.chmod(0o755)
         broker.SYSTEM_ENV["PATH"] = str(tools) + ":" + broker.SYSTEM_ENV["PATH"]
         smoke(root, broker, direct=args.direct)
+        pinned_agy_switch(root / "pinned-agy", broker, direct=args.direct)
     print(
         "Gemini maintenance offline smoke passed: "
         + ("direct jobs (transport/peers not tested), " if args.direct else "fixed transport, ")

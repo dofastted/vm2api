@@ -9,13 +9,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socketserver
 import stat
 import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -611,6 +612,198 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
                             self.m.prepare_apparmor(self.service_info, None)
                         self.assertEqual(ctx.exception.code, "gemini_maintenance_apparmor_load_failed")
                         self.assertEqual(profile.read_bytes(), self.mod.APPARMOR_PROFILE_CONTENT)
+
+    def _pinned_agy_fixture(self, initial=b"1.5.27 patched", *, crag=True):
+        self.m.crag_bundle = crag
+        self.m.release = None
+        self.m.agy_patch_cache = None
+        self.m.current.mkdir()
+        (self.m.current / "manifest.json").write_bytes(b"{}")
+        agy = self.m.current / "agy"
+        agy.write_bytes(initial)
+        agy.chmod(0o755)
+        self.m.activation.write_bytes(b"unchanged activation")
+        for relative in (*self.mod.RUNTIME_FILES, "scripts/fetch-default-gemini.py"):
+            target = self.bundle / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(relative, encoding="utf-8")
+        egress = (self.bundle / "bin/kin-egress").read_bytes()
+        self.m.egress_pin = {"size": len(egress), "sha256": hashlib.sha256(egress).hexdigest()}
+
+        def trusted_stat(path, kind):
+            info = path.lstat()
+            self.assertTrue(kind(info.st_mode), path)
+            return info
+
+        def verify_payload(payload, key, verifier_root, *, dest=None):
+            self.assertTrue((payload / "agy").is_file())
+            if dest is not None:
+                shutil.copytree(payload, dest)
+            else:
+                self.assertEqual((payload / "agy").read_bytes(), b"1.5.20 patched")
+                self.assertFalse((self.m.transaction / "source").exists())
+
+        def installed_payload(payload, unit, runtime=None):
+            if not (payload / "manifest.json").is_file():
+                raise self.mod.fail("payload_invalid")
+            return {
+                "digest": hashlib.sha256((payload / "manifest.json").read_bytes()).hexdigest(),
+                "key": self.m.public_key,
+                "verifier_root": self.runtime,
+            }
+
+        pins = {
+            version: {
+                f"{state}_sha256": hashlib.sha256(f"{version} {state}".encode()).hexdigest()
+                for state in ("unpatched", "patched")
+            }
+            for version in ("1.5.27", "1.5.20")
+        }
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(self.mod.classify_agy.__globals__, {"AGY_SUPPORTED": pins}))
+        stack.enter_context(patch.object(self.mod, "require_root", side_effect=trusted_stat))
+        stack.enter_context(patch.object(self.mod, "open_regular", side_effect=lambda path, *args, **kwargs: path.open("rb")))
+        stack.enter_context(patch.object(self.m, "verify_existing", side_effect=installed_payload))
+        self.verify_agy_payload = stack.enter_context(patch.object(self.m, "verify", side_effect=verify_payload))
+        self.unit.write_bytes(
+            self.m.write_unit(None, apparmor=False).replace(b"Description=", b"Description=custom ")
+        )
+        self.fetch_agy = stack.enter_context(patch.object(self.mod, "command", side_effect=self._fetch_pinned_agy))
+        self.start_service = stack.enter_context(patch.object(self.m.service, "start"))
+
+    def _fetch_pinned_agy(self, argv, timeout, code):
+        source = self.m.transaction / "source"
+        self.assertEqual(source.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(source.stat().st_uid, os.geteuid())
+        self.assertEqual(argv, [
+            "/usr/bin/python3", "-I", str(self.bundle / "scripts/fetch-default-gemini.py"),
+            "--agy-only", "--agy-version", "1.5.20", "--dest", str(source / "agy"),
+        ])
+        self.assertEqual((timeout, code, self.m.job["phase"]), (600, "fetch_failed", "fetching"))
+        (source / "agy").write_bytes(b"1.5.20 patched")
+        (source / "agy").chmod(0o700)
+        self.fetched_agy_inode = (source / "agy").stat().st_ino
+
+    def _assert_installed_agy(self, version):
+        agy = self.m.current / "agy"
+        classification = self.mod.classify_agy(agy)
+        self.assertEqual((classification["version"], classification["issue"]), (version, None))
+        self.assertEqual(agy.stat().st_mode & 0o777, 0o755)
+
+    def test_operate_switches_pinned_agy_and_rollback_restores_original(self):
+        self._pinned_agy_fixture()
+        before = self.unit.read_bytes()
+        original = self.m.current.stat().st_ino
+        with patch.object(self.m, "prepare_runtime", wraps=self.m.prepare_runtime) as runtime:
+            self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        runtime.assert_called_once_with(keep_existing=False, verifier_root=self.bundle, rollback=False)
+        candidate = self.m.transaction / "payload"
+        self.assertEqual(self.verify_agy_payload.call_args_list, [
+            call(self.m.current, self.m.public_key, self.runtime, dest=candidate),
+            call(candidate, self.m.public_key, self.bundle),
+        ])
+        self._assert_installed_agy("1.5.20")
+        self.assertEqual((self.m.current / "agy").stat().st_ino, self.fetched_agy_inode)
+        self.assertNotEqual(self.m.current.stat().st_ino, original)
+        self.assertEqual((self.m.backup / "payload").stat().st_ino, original)
+        self.assertFalse((self.m.backup / "source").exists())
+        self.assertEqual(self.unit.read_bytes(), before)
+        self.assertEqual(self.m.activation.read_bytes(), b"unchanged activation")
+        self.start_service.assert_called_once_with()
+        self.m.operate("rollback", None, self.service_info)
+        self._assert_installed_agy("1.5.27")
+
+    def test_operate_does_not_fetch_or_restart_if_target_is_already_patched(self):
+        self._pinned_agy_fixture(b"1.5.20 patched")
+        self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.fetch_agy.assert_not_called()
+        self.verify_agy_payload.assert_not_called()
+        self.start_service.assert_not_called()
+        self.assertFalse(self.m.backup.exists())
+
+    def test_operate_replaces_target_version_if_unpatched(self):
+        self._pinned_agy_fixture(b"1.5.20 unpatched")
+        self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.fetch_agy.assert_called_once()
+        self._assert_installed_agy("1.5.20")
+
+    def test_operate_can_switch_from_unsupported_agy(self):
+        self._pinned_agy_fixture(b"unrecognized executable")
+        self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self._assert_installed_agy("1.5.20")
+
+    def test_operate_rejects_pinned_agy_switch_for_legacy_bundle(self):
+        self._pinned_agy_fixture(crag=False)
+        with self.assertRaises(self.mod.Failure) as caught:
+            self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, "gemini_maintenance_cli_incompatible"))
+        self.fetch_agy.assert_not_called()
+        self._assert_installed_agy("1.5.27")
+
+    def test_operate_requires_valid_payload_for_pinned_agy_switch(self):
+        self._pinned_agy_fixture()
+        (self.m.current / "manifest.json").unlink()
+        with self.assertRaises(self.mod.Failure) as caught:
+            self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, "gemini_maintenance_update_requires_valid_payload"))
+        self.fetch_agy.assert_not_called()
+        self._assert_installed_agy("1.5.27")
+
+    def test_operate_keeps_current_when_pinned_agy_fetch_fails(self):
+        self._pinned_agy_fixture()
+        original = self.m.current.stat().st_ino
+
+        def failed_fetch(argv, timeout, code):
+            self._fetch_pinned_agy(argv, timeout, code)
+            raise self.mod.fail(code)
+
+        self.fetch_agy.side_effect = failed_fetch
+        with self.assertRaises(self.mod.Failure) as caught:
+            self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.assertEqual(caught.exception.code, "gemini_maintenance_fetch_failed")
+        self.assertEqual(self.m.current.stat().st_ino, original)
+        self._assert_installed_agy("1.5.27")
+        self.verify_agy_payload.assert_not_called()
+        self.start_service.assert_not_called()
+        self.assertFalse(self.m.transaction.exists())
+
+    def test_operate_requires_trusted_pinned_agy_paths(self):
+        self._pinned_agy_fixture()
+        for untrusted in (
+            self.bundle / "scripts/fetch-default-gemini.py",
+            self.m.transaction / "source/agy",
+        ):
+            with self.subTest(path=untrusted.name):
+                trusted_stat = self.mod.require_root.side_effect
+
+                def check(path, kind):
+                    info = trusted_stat(path, kind)
+                    if path == untrusted:
+                        raise ValueError("untrusted path")
+                    return info
+
+                with patch.object(self.mod, "require_root", side_effect=check):
+                    with self.assertRaisesRegex(ValueError, "untrusted path"):
+                        self.m.operate("update_cli", None, self.service_info, "1.5.20")
+                self._assert_installed_agy("1.5.27")
+                self.start_service.assert_not_called()
+
+    def test_operate_keeps_current_when_candidate_verification_fails(self):
+        self._pinned_agy_fixture()
+        verify_payload = self.verify_agy_payload.side_effect
+
+        def reject_candidate(payload, key, verifier_root, *, dest=None):
+            verify_payload(payload, key, verifier_root, dest=dest)
+            if dest is None:
+                raise self.mod.fail("payload_invalid")
+
+        self.verify_agy_payload.side_effect = reject_candidate
+        with self.assertRaises(self.mod.Failure) as caught:
+            self.m.operate("update_cli", None, self.service_info, "1.5.20")
+        self.assertEqual(caught.exception.code, "gemini_maintenance_payload_invalid")
+        self._assert_installed_agy("1.5.27")
+        self.start_service.assert_not_called()
 
     def test_operate_preserves_dropin_rejection_and_fails_loudly_on_apparmor_error(self):
         # DropInPaths rejection must still fire first.
