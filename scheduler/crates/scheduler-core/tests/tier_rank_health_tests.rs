@@ -237,6 +237,94 @@ async fn member_weight_override_and_auto_7d_reset_tier() {
 }
 
 #[tokio::test]
+async fn live_7d_reset_telemetry_drives_auto_weight_tier_in_explain_acquire_and_live() {
+    let day_ms = AUTO_WEIGHT_TIER_DAY_MS;
+    let mut n_soon = node_cfg("claude_vm:soon", "soon", 1, 10, 4, 4);
+    n_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_soon.auto_weight_tier = Some(1);
+
+    let mut n_mid = node_cfg("claude_vm:mid", "mid", 1, 10, 4, 4);
+    n_mid.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_mid.auto_weight_tier = Some(1);
+
+    let mut n_flat = node_cfg("claude_vm:flat", "flat", 1, 10, 4, 4);
+    n_flat.weight_tier_mode = WeightTierMode::Manual;
+    n_flat.auto_weight_tier = None;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![
+            member("claude_vm:flat", "flat", MemberRole::Active, 1),
+            member("claude_vm:mid", "mid", MemberRole::Active, 2),
+            member("claude_vm:soon", "soon", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![n_flat, n_mid, n_soon],
+        vec![],
+    );
+    let now = eng.now_ms();
+    let reset_soon = now + 6 * 3_600_000; // < 24h -> tier 7
+    let reset_mid = now + 3 * day_ms + 3_600_000; // 3d remaining -> tier 4
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:soon"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:mid"),
+                    quota_reset_7d_at_ms: Some(Some(reset_mid)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:flat"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+            ],
+        },
+    );
+
+    let exp = eng.explain(req("e_auto", "p1", "m", "s1")).await.unwrap();
+    assert_eq!(exp.explain.order[0].node, "claude_vm:soon");
+    assert_eq!(exp.explain.order[0].tier, 7);
+    assert_eq!(exp.explain.order[1].node, "claude_vm:mid");
+    assert_eq!(exp.explain.order[1].tier, 4);
+    assert_eq!(exp.explain.order[2].node, "claude_vm:flat");
+    assert_eq!(exp.explain.order[2].tier, 1);
+
+    let acq = eng.acquire(req("a_auto", "p1", "m", "s2")).await.unwrap();
+    assert_eq!(acq.selected_node.node_key, "claude_vm:soon");
+    assert_eq!(acq.selected_node.effective_weight_tier, 7);
+    release_ok(&eng, &acq.lease_id);
+
+    let live = eng.live_snapshot();
+    let live_soon = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:soon")
+        .expect("soon node in live_snapshot");
+    assert_eq!(live_soon.weight_tier, 7);
+    assert_eq!(live_soon.quota_reset_7d_at_ms, Some(reset_soon));
+    let live_flat = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:flat")
+        .expect("flat node in live_snapshot");
+    assert_eq!(live_flat.weight_tier, 1);
+    assert_eq!(live_flat.quota_reset_7d_at_ms, Some(reset_soon));
+}
+
+#[tokio::test]
 async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),

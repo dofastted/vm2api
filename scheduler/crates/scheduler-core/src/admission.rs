@@ -508,10 +508,7 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
                     (eff.block_5h, u5, eff.lim_5h),
                     (eff.block_7d, u7, eff.lim_7d),
                 ] {
-                    if !enabled {
-                        continue;
-                    }
-                    if lim > 0.0 && u > 0.0 {
+                    if enabled && lim > 0.0 && u > 0.0 {
                         let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
                         if u + eps >= drain_line {
                             return true;
@@ -595,24 +592,23 @@ fn evaluate_anthropic_gates(
             st.and_then(|s| s.quota_reset_7d_at_ms),
         ),
     ] {
-        if !enabled {
-            continue;
-        }
-        if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
-            hard_quota_gated = true;
-            if let Some(r) = reset_at {
-                out.note_until(r, now_ms);
-            }
-        } else if lim > 0.0 {
-            if u + eps >= lim {
-                past_limit_new_sess_blocked = true;
+        if enabled {
+            if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
+                hard_quota_gated = true;
                 if let Some(r) = reset_at {
                     out.note_until(r, now_ms);
                 }
-            }
-            let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
-            if u > 0.0 && u + eps >= drain_line {
-                in_draining_band = true;
+            } else if lim > 0.0 {
+                if u + eps >= lim {
+                    past_limit_new_sess_blocked = true;
+                    if let Some(r) = reset_at {
+                        out.note_until(r, now_ms);
+                    }
+                }
+                let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
+                if u > 0.0 && u + eps >= drain_line {
+                    in_draining_band = true;
+                }
             }
         }
         if policy.quota.exhaustion_guard {
@@ -1680,9 +1676,22 @@ pub fn filter_members_detailed<'a>(
             continue;
         }
 
+        let node_rt = compiled_opt
+            .and_then(|ci| {
+                ci.members
+                    .iter()
+                    .find(|cm| cm.member_idx == member_idx)
+                    .and_then(|cm| cm.node_rt.clone())
+            })
+            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
+            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+
+        let live_reset_7d_at_ms = node_rt
+            .as_deref()
+            .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
         let effective_weight_tier = member
             .weight_tier_override
-            .unwrap_or_else(|| node.effective_base_weight_tier())
+            .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
             .clamp(1, 10);
         let sub_weight = member
             .sub_weight_override
@@ -1703,16 +1712,6 @@ pub fn filter_members_detailed<'a>(
         let continuing_own_session = own_continuing_node == Some(&node.node_key)
             || ledger_continuing
             || req.continuing_node_keys.contains(&node.node_key);
-
-        let node_rt = compiled_opt
-            .and_then(|ci| {
-                ci.members
-                    .iter()
-                    .find(|cm| cm.member_idx == member_idx)
-                    .and_then(|cm| cm.node_rt.clone())
-            })
-            .or_else(|| snap.get_node_rt(&node.node_key).cloned())
-            .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
         let (cls, metrics) = classify_node(
             snap,
@@ -2289,18 +2288,21 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         };
     };
 
+    let rt = snap
+        .get_node_rt(&node.node_key)
+        .cloned()
+        .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
+    let live_reset_7d_at_ms = rt
+        .as_deref()
+        .and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
     let effective_weight_tier = member
         .weight_tier_override
-        .unwrap_or_else(|| node.effective_base_weight_tier())
+        .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
         .clamp(1, 10);
     let sub_weight = member
         .sub_weight_override
         .unwrap_or(node.sub_weight)
         .clamp(1, 1000);
-    let rt = snap
-        .get_node_rt(&node.node_key)
-        .cloned()
-        .or_else(|| nodes.get(&node.node_key).map(|r| Arc::clone(&r)));
 
     let (cls, metrics) = classify_node(
         snap,

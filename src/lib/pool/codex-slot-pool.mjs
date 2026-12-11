@@ -140,13 +140,33 @@ export function isCodexSlotParked(vm, now = Date.now(), policy = null) {
   return extraPark(vm, now).limited || evaluateOpenAIQuotaGate(vm, policy || {}, now).limited
 }
 
-export function codexScheduleLevel(vm, now = Date.now(), resetAt = quotaReset7dAt(vm), options = {}) {
+export function codexScheduleLevel(vm, now = Date.now(), resetAt = undefined, options = {}) {
+  let effectiveNow = now
+  let effectiveReset = resetAt
+  let effectiveOptions = options
+  if (now && typeof now === 'object') {
+    effectiveOptions = now
+    effectiveNow = Date.now()
+    effectiveReset = undefined
+  }
+  if (effectiveReset === undefined) {
+    const localReset = quotaReset7dAt(vm)
+    if (localReset != null && localReset > effectiveNow) {
+      effectiveReset = localReset
+    } else if (effectiveOptions?.fallbackResetAt != null) {
+      effectiveReset = effectiveOptions.fallbackResetAt
+    } else {
+      effectiveReset = localReset
+    }
+  }
   return resolveCredentialScheduleLevel({
     vm,
     manualLevel: vm?.schedule_level_manual ?? undefined,
-    resetAt,
-    now,
-    ...(options && Object.hasOwn(options, 'resetPriority') ? { resetPriority: options.resetPriority } : {}),
+    resetAt: effectiveReset,
+    now: effectiveNow,
+    ...(effectiveOptions && Object.hasOwn(effectiveOptions, 'resetPriority')
+      ? { resetPriority: effectiveOptions.resetPriority }
+      : {}),
   })
 }
 
