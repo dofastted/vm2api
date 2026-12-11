@@ -38,6 +38,7 @@ import {
 } from '@/lib/gemini-account-status'
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
+import { loginAuthCode } from '@/lib/login-terminal'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
@@ -47,7 +48,10 @@ import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import { WsTerminal } from '@/components/ws-terminal-lazy'
+import {
+  type LoginTerminalHandle,
+  WsTerminal,
+} from '@/components/ws-terminal-lazy'
 import type { SupplierTag } from '@/features/afo/types'
 import { GeminiRedeemDialog } from '@/features/billing/gemini-redeem-dialog'
 import {
@@ -369,7 +373,6 @@ export type GeminiInventory = {
   crag_subscription?: GeminiCragSubscription | null
   environments: GeminiEnvironment[]
 }
-type Authorization = { url: string; attempt_id: string }
 
 const PAYLOAD_ISSUES = {
   gemini_public_key_missing: '缺少 Gemini 发行公钥。',
@@ -1445,27 +1448,37 @@ function GeminiDetails({
   )
 }
 
-export function GeminiAuthorizationChallenge({
+export function GeminiLogin({
   environmentId,
-  url,
-  code,
-  busy,
-  onCodeChange,
-  onSubmit,
+  oauthAvailable,
+  oauthBlockedReason,
+  proxyReady,
+  busy = false,
+  initialAuthUrl = '',
+  onLoggedIn,
 }: {
   environmentId: string
-  url: string
-  code: string
-  busy: boolean
-  onCodeChange: (value: string) => void
-  onSubmit: () => void
+  oauthAvailable: boolean
+  oauthBlockedReason?: string | null
+  proxyReady: boolean
+  busy?: boolean
+  initialAuthUrl?: string
+  onLoggedIn?: (environment?: GeminiEnvironment | null) => void
 }) {
+  const [authUrl, setAuthUrl] = useState(initialAuthUrl)
+  const [codeInput, setCodeInput] = useState('')
+  const [codeError, setCodeError] = useState<string | null>(null)
   const [copyState, setCopyState] = useState<'copied' | 'failed' | null>(null)
+  const [connected, setConnected] = useState(false)
+  const [submitted, setSubmitted] = useState(false)
+  const [loggedIn, setLoggedIn] = useState(false)
+  const terminalRef = useRef<LoginTerminalHandle>(null)
+  const resource = `${ROOT}/environments/${encodeURIComponent(environmentId)}`
+  const canStart = oauthAvailable && proxyReady && !busy
 
   const handleCopy = async () => {
-    // 纯 HTTP 面板没有 navigator.clipboard（secure-context only），
-    // copyText 会回落到 execCommand；失败时给出可操作指引。
-    if (await copyText(url)) {
+    if (!authUrl) return
+    if (await copyText(authUrl)) {
       setCopyState('copied')
       toast.success('已复制授权链接')
     } else {
@@ -1474,66 +1487,200 @@ export function GeminiAuthorizationChallenge({
     }
   }
 
+  const handleSubmitCode = () => {
+    const parsed = loginAuthCode(codeInput, 'gemini')
+    if (!parsed) {
+      setCodeError('请输入有效的 Google 授权码或完整回调链接')
+      return
+    }
+    if (!terminalRef.current?.paste(parsed)) {
+      setCodeError('终端尚未就绪或已断开，请先重连 agy CLI 终端')
+      return
+    }
+    setCodeError(null)
+    setCodeInput('')
+    setSubmitted(true)
+    toast.success('授权码已回填到 agy CLI 终端，等待登录完成')
+  }
+
+  const resetConnection = () => {
+    setConnected(false)
+    setAuthUrl(initialAuthUrl)
+    setCodeError(null)
+    setCopyState(null)
+    setSubmitted(false)
+    setLoggedIn(false)
+  }
+
   return (
-    <form
-      autoComplete='off'
-      className='space-y-2'
-      onSubmit={(event) => {
-        event.preventDefault()
-        onSubmit()
-      }}
-    >
-      <Label htmlFor={`gemini-auth-url-${environmentId}`}>
-        Google 授权链接
-      </Label>
-      <Input
-        id={`gemini-auth-url-${environmentId}`}
-        readOnly
-        value={url}
-        className='font-mono text-xs'
-        onFocus={(event) => event.currentTarget.select()}
-      />
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button type='button' size='sm' variant='outline' onClick={handleCopy}>
-          {copyState === 'copied' ? (
-            <Check className='size-4' aria-hidden='true' />
-          ) : (
-            <Copy className='size-4' aria-hidden='true' />
-          )}
-          {copyState === 'copied' ? '已复制链接' : '复制链接'}
-        </Button>
-        <Button asChild size='sm' variant='outline'>
-          <a href={url} target='_blank' rel='noreferrer'>
-            <ExternalLink className='size-4' aria-hidden='true' />
-            打开 Google 授权页
-          </a>
-        </Button>
-      </div>
-      {copyState === 'copied' ? (
-        <p role='status' className='text-xs text-muted-foreground'>
-          已复制授权链接，请在使用此环境绑定代理的浏览器中打开。
-        </p>
-      ) : copyState === 'failed' ? (
+    <div data-gemini-cli-login='' className='space-y-3'>
+      <p className='text-xs text-muted-foreground'>
+        在隔离沙箱中运行 <span className='font-mono'>agy</span> CLI 终端完成
+        Google OAuth
+        授权：终端输出授权链接后在浏览器打开登录，再把回调链接或授权码回填回终端。
+      </p>
+      {oauthBlockedReason ? (
         <p role='alert' className='text-xs text-destructive'>
-          复制失败，请选中上方输入框中的链接手动复制。
+          {oauthBlockedReason}
         </p>
       ) : null}
-      <Label htmlFor={`gemini-code-${environmentId}`}>
-        浏览器显示的授权码或完整回调链接
-      </Label>
-      <Input
-        id={`gemini-code-${environmentId}`}
-        type='password'
+      {!proxyReady ? (
+        <p role='alert' className='text-xs text-destructive'>
+          当前环境绑定的代理不可用，请先修复或更换代理后再启动终端授权。
+        </p>
+      ) : null}
+
+      {authUrl ? (
+        <div className='space-y-2 rounded-md border border-border/80 bg-background/80 p-3'>
+          <Label htmlFor={`gemini-auth-url-${environmentId}`}>
+            Google 授权链接
+          </Label>
+          <Input
+            id={`gemini-auth-url-${environmentId}`}
+            readOnly
+            value={authUrl}
+            className='font-mono text-xs'
+            onFocus={(event) => event.currentTarget.select()}
+          />
+          <div className='flex flex-wrap items-center gap-2'>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              onClick={handleCopy}
+            >
+              {copyState === 'copied' ? (
+                <Check className='size-4' aria-hidden='true' />
+              ) : (
+                <Copy className='size-4' aria-hidden='true' />
+              )}
+              {copyState === 'copied' ? '已复制链接' : '复制链接'}
+            </Button>
+            <Button asChild size='sm' variant='outline'>
+              <a href={authUrl} target='_blank' rel='noreferrer'>
+                <ExternalLink className='size-4' aria-hidden='true' />
+                打开 Google 授权页
+              </a>
+            </Button>
+          </div>
+          {copyState === 'copied' ? (
+            <p role='status' className='text-xs text-muted-foreground'>
+              已复制授权链接，请在使用此环境绑定代理的浏览器中打开。
+            </p>
+          ) : copyState === 'failed' ? (
+            <p role='alert' className='text-xs text-destructive'>
+              复制失败，请选中上方输入框中的链接手动复制。
+            </p>
+          ) : null}
+        </div>
+      ) : canStart ? (
+        <p role='status' className='text-xs text-muted-foreground'>
+          {connected
+            ? '正在等待 agy CLI 终端输出 Google 授权链接…'
+            : '正在连接 agy CLI 授权终端…'}
+        </p>
+      ) : null}
+
+      <form
         autoComplete='off'
-        required
-        maxLength={3500}
-        value={code}
-        onChange={(event) => onCodeChange(event.target.value)}
-      />
-      <Button type='submit' disabled={busy || !code.trim()}>
-        提交授权码
-      </Button>
-    </form>
+        className='space-y-2'
+        onSubmit={(event) => {
+          event.preventDefault()
+          handleSubmitCode()
+        }}
+      >
+        <Label htmlFor={`gemini-code-${environmentId}`}>
+          浏览器显示的授权码或完整回调链接
+        </Label>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Input
+            id={`gemini-code-${environmentId}`}
+            {...NO_AUTOFILL_INPUT_PROPS}
+            type='password'
+            maxLength={3500}
+            value={codeInput}
+            placeholder='粘贴 https://antigravity.google/oauth-callback?code=... 或授权码'
+            disabled={submitted || loggedIn}
+            className='min-w-0 flex-1 font-mono text-xs'
+            onChange={(event) => {
+              setCodeInput(event.target.value)
+              setCodeError(null)
+            }}
+          />
+          <Button
+            type='submit'
+            size='sm'
+            disabled={!connected || submitted || loggedIn || !codeInput.trim()}
+          >
+            {submitted && !loggedIn ? '等待确认…' : '回填授权码'}
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={!canStart || loggedIn}
+            onClick={() => {
+              if (terminalRef.current?.reconnect) {
+                terminalRef.current.reconnect()
+              } else {
+                resetConnection()
+              }
+            }}
+          >
+            重启终端
+          </Button>
+        </div>
+        {codeError ? (
+          <p role='alert' className='text-xs text-destructive'>
+            {codeError}
+          </p>
+        ) : submitted && !loggedIn ? (
+          <p role='status' className='text-xs text-muted-foreground'>
+            已将授权码回填至 agy CLI 终端，正在等待凭据落地与环境同步…
+          </p>
+        ) : null}
+      </form>
+
+      {canStart ? (
+        <div
+          aria-label='agy CLI 授权终端'
+          className='h-[min(360px,55dvh)] rounded-md border border-border/80 bg-black/95 p-1'
+        >
+          <WsTerminal
+            key={environmentId}
+            ref={terminalRef}
+            officialLogin
+            authProvider='gemini'
+            ticketPath={`${resource}/terminal-ticket`}
+            socketPath={`${resource}/terminal/ws`}
+            canReconnect={canStart && !loggedIn}
+            onReconnect={resetConnection}
+            onAuthUrl={(url) => {
+              if (url) {
+                setAuthUrl(url)
+                setSubmitted(false)
+              }
+            }}
+            onConnectionChange={(next) => {
+              setConnected(next)
+              if (!next) setSubmitted(false)
+            }}
+            onLogin={(result) => {
+              setSubmitted(false)
+              setLoggedIn(true)
+              toast.success('已完成 Gemini agy CLI 终端授权')
+              const updated =
+                result?.environment &&
+                typeof result.environment === 'object' &&
+                'id' in result.environment
+                  ? (result.environment as GeminiEnvironment)
+                  : null
+              onLoggedIn?.(updated)
+            }}
+          />
+        </div>
+      ) : null}
+    </div>
   )
 }
 
@@ -1544,11 +1691,8 @@ export function GeminiReauthPanel({
   proxyReady,
   busy,
   submittingRt,
-  challenge,
-  code,
-  onCodeChange,
-  onStartOAuth,
-  onCompleteOAuth,
+  defaultMode = 'rt',
+  onLoggedIn,
   onSubmitRt,
   onClose,
 }: {
@@ -1558,15 +1702,12 @@ export function GeminiReauthPanel({
   proxyReady: boolean
   busy: boolean
   submittingRt: boolean
-  challenge: { attempt_id: string; url: string } | null
-  code: string
-  onCodeChange: (value: string) => void
-  onStartOAuth: () => void
-  onCompleteOAuth: () => void
+  defaultMode?: 'oauth' | 'rt'
+  onLoggedIn?: (environment?: GeminiEnvironment | null) => void
   onSubmitRt: (oauthAccount: GeminiOAuthImportPayload) => void
   onClose?: () => void
 }) {
-  const [mode, setMode] = useState<'oauth' | 'rt'>(challenge ? 'oauth' : 'rt')
+  const [mode, setMode] = useState<'oauth' | 'rt'>(defaultMode)
   const [rtText, setRtText] = useState('')
   const [parsed, setParsed] = useState<ParsedGeminiImportResult | null>(null)
   const [selectedIdx, setSelectedIdx] = useState(0)
@@ -1693,7 +1834,7 @@ export function GeminiReauthPanel({
             )}
           >
             <ExternalLink className='size-3.5' aria-hidden='true' />
-            OAuth 浏览器授权
+            agy CLI 终端授权
           </button>
         </div>
         {onClose ? (
@@ -1814,38 +1955,15 @@ export function GeminiReauthPanel({
           </div>
         </form>
       ) : (
-        <div className='space-y-3'>
-          <p className='text-xs text-muted-foreground'>
-            通过当前环境绑定的代理生成官方 Google OAuth
-            授权链接，并在浏览器登录后粘贴回调码完成换绑。
-          </p>
-          {oauthBlockedReason ? (
-            <p role='alert' className='text-xs text-destructive'>
-              {oauthBlockedReason}
-            </p>
-          ) : null}
-          {!challenge ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy || !oauthAvailable || !proxyReady}
-              onClick={onStartOAuth}
-            >
-              获取 Google 授权链接
-            </Button>
-          ) : (
-            <GeminiAuthorizationChallenge
-              key={challenge.attempt_id}
-              environmentId={environmentId}
-              url={challenge.url}
-              code={code}
-              busy={busy}
-              onCodeChange={onCodeChange}
-              onSubmit={onCompleteOAuth}
-            />
-          )}
-        </div>
+        <GeminiLogin
+          key={environmentId}
+          environmentId={environmentId}
+          oauthAvailable={oauthAvailable}
+          oauthBlockedReason={oauthBlockedReason}
+          proxyReady={proxyReady}
+          busy={busy}
+          onLoggedIn={onLoggedIn}
+        />
       )}
     </div>
   )
@@ -1917,11 +2035,7 @@ export function GeminiEnvironments({
     null
   )
   const [accountImportParsedAt, setAccountImportParsedAt] = useState(0)
-  const [challenge, setChallenge] = useState<
-    (Authorization & { id: string }) | null
-  >(null)
   const [reauthOpen, setReauthOpen] = useState(initialReauthOpen)
-  const [code, setCode] = useState('')
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [createdId, setCreatedId] = useState<string | null>(null)
   const nameInput = useRef<HTMLInputElement>(null)
@@ -2011,9 +2125,7 @@ export function GeminiEnvironments({
     mutationFn: async (action: {
       type:
         | 'create'
-        | 'authorize'
         | 'authorize_rt'
-        | 'complete'
         | 'download_json'
         | 'disable'
         | 'enable'
@@ -2168,15 +2280,6 @@ export function GeminiEnvironments({
         setCreatedId(environment.id)
         return
       }
-      if (action.type === 'authorize' && action.id) {
-        const auth = await api<Authorization>(`${resource}/authorization`, {
-          method: 'POST',
-        })
-        setChallenge({ ...auth, id: action.id })
-        setReauthOpen(true)
-        setCode('')
-        return
-      }
       if (action.type === 'authorize_rt' && action.id && action.oauthAccount) {
         const updated = await reauthorizeGeminiWithRt(
           action.id,
@@ -2197,19 +2300,6 @@ export function GeminiEnvironments({
             : `已下载原始 JSON（不含 RT）：${filename}`
         )
         return
-      }
-      if (action.type === 'complete') {
-        if (!challenge || challenge.id !== action.id) {
-          throw new Error('授权会话已失效，请重新发起 Google 授权。')
-        }
-        await api<GeminiEnvironment>(`${resource}/authorization`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            attempt_id: challenge.attempt_id,
-            code: code.trim(),
-          }),
-        })
-        setReauthOpen(false)
       }
       if (action.type === 'disable')
         await api(`${resource}/disable`, { method: 'POST' })
@@ -2234,8 +2324,6 @@ export function GeminiEnvironments({
       if (action.type === 'sync_subscription')
         await api(`${ROOT}/crag-subscription/sync`, { method: 'POST' })
       if (action.type === 'delete') await api(resource, { method: 'DELETE' })
-      setChallenge(null)
-      setCode('')
       setDeleteId(null)
     },
     onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
@@ -2529,11 +2617,7 @@ export function GeminiEnvironments({
           />
         )
       ) : null}
-      {environment.auth_method !== 'api_key' &&
-      (reauthOpen ||
-        (payloadReady &&
-          challenge?.id === environment.id &&
-          environment.auth_state === 'authorizing')) ? (
+      {environment.auth_method !== 'api_key' && reauthOpen ? (
         <GeminiReauthPanel
           environmentId={environment.id}
           oauthAvailable={canInstall && !inventory.data.oauth_runtime_issue}
@@ -2541,7 +2625,7 @@ export function GeminiEnvironments({
             inventory.data.oauth_runtime_issue
               ? OAUTH_ISSUES[inventory.data.oauth_runtime_issue]
               : !canInstall
-                ? '请先安装并激活 Gemini 载荷后再使用浏览器 OAuth 授权。'
+                ? '请先安装并激活 Gemini 载荷后再使用 agy CLI 终端授权。'
                 : null
           }
           proxyReady={environment.proxy_ready !== false}
@@ -2551,21 +2635,20 @@ export function GeminiEnvironments({
             operation.variables?.type === 'authorize_rt' &&
             operation.variables?.id === environment.id
           }
-          challenge={
-            payloadReady &&
-            challenge?.id === environment.id &&
-            environment.auth_state === 'authorizing'
-              ? challenge
-              : null
+          defaultMode={
+            environment.auth_state !== 'authorized' ||
+            environment.oauth_imported
+              ? 'oauth'
+              : 'rt'
           }
-          code={code}
-          onCodeChange={setCode}
-          onStartOAuth={() =>
-            operation.mutate({ type: 'authorize', id: environment.id })
-          }
-          onCompleteOAuth={() =>
-            operation.mutate({ type: 'complete', id: environment.id })
-          }
+          onLoggedIn={(updated) => {
+            setReauthOpen(false)
+            if (updated) {
+              void syncGeminiEnvironment(client, updated)
+            } else {
+              void client.invalidateQueries({ queryKey: QUERY_KEY })
+            }
+          }}
           onSubmitRt={(oauthAccount) =>
             operation.mutate({
               type: 'authorize_rt',

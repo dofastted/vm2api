@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
         patch.object(impl, "invocation_module") as invocation,
         patch.object(impl, "NativeSession") as native_session,
         patch.object(impl, "ResidentTestChatRun") as native,
-        patch.object(impl, "Login") as login,
+        patch.object(impl, "Terminal") as login_terminal,
         patch.object(impl, "now", return_value=STARTED) as clock,
     ):
         host = FixtureHost(args)
@@ -318,22 +318,49 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
             bound(host, "refresh", OAUTH)
         assert host.view(host.environments[OAUTH])["inference_binding"] == oauth_binding
         attempt = "b" * 32
-        login.return_value.attempt = attempt
-        login.return_value.deadline = float("inf")
-        login.return_value.proxy_url = PROXY
-        login.return_value.challenge.return_value = {"attempt_id": attempt}
-        login.return_value.finished.return_value = False
-        assert bound(host, "authorize", OAUTH) == {"attempt_id": attempt}
-        authorizing_binding = host.view(host.environments[OAUTH])["inference_binding"]
-        assert authorizing_binding != oauth_binding
-        assert evidence(host, OAUTH) is None
-        login.return_value.finished.return_value = True
-        host.cleanup()
+        session_id = "c" * 32
+        term_inst = login_terminal.return_value
+        term_inst.attempt = attempt
+        term_inst.session_id = session_id
+        term_inst.deadline = float("inf")
+        term_inst.proxy_url = PROXY
+        term_inst.login = True
+        term_inst.login_committed = False
+        term_inst.directory = directory / OAUTH / attempt
+        term_inst.directory.mkdir(parents=True, exist_ok=True)
+        term_inst.alive.return_value = True
+        term_inst.live_profile.return_value = True
+        term_inst.relay.return_value = ""
+        term_inst.login_ready.return_value = False
+        assert (
+            host._request(
+                "terminal-start",
+                {
+                    "id": OAUTH,
+                    "session_id": session_id,
+                    "cols": 80,
+                    "rows": 24,
+                    "login": True,
+                    "proxy_id": "first",
+                    "proxy_url": PROXY,
+                },
+            )
+            == {"ok": True}
+        )
+        assert (
+            host._request("terminal-io", {"id": OAUTH, "session_id": session_id})
+            == {"data": "", "closed": False}
+        )
+        assert host.view(host.environments[OAUTH])["inference_binding"] == oauth_binding
+        term_inst.login_ready.return_value = True
+        done_io = host._request("terminal-io", {"id": OAUTH, "session_id": session_id})
+        assert done_io["closed"] is True
+        assert done_io["login_complete"] is True
         assert host.request("get", {"id": OAUTH})["auth_state"] == "authorized"
         assert evidence(host, OAUTH) is None
         assert host.environments[OAUTH]["profile"] == attempt
         completed_binding = host.view(host.environments[OAUTH])["inference_binding"]
-        assert completed_binding not in (oauth_binding, authorizing_binding)
+        assert completed_binding != oauth_binding
 
         start(host)
         assert evidence(host)["state"] == "running"
