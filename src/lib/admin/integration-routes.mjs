@@ -620,11 +620,154 @@ export function matchIntegrationRoute(method, pathname) {
   return matchAfoIntegrationRoute(m, sub)
 }
 
+/** Integration GETs answered from the shared list cache: the full lists pollers read. */
+export const INTEGRATION_CACHED_LISTS = new Set(['/api/panel/vms', '/api/panel/gemini', '/api/panel/dashboard'])
+
+/**
+ * Shared copies of the integration list reads, by panel path and query (every integration token reads
+ * them as the panel admin, so one copy serves all callers that passed the scope check).
+ * - younger than `freshMs`: answered as is;
+ * - younger than `staleMs`: answered as is, and one background rebuild is started;
+ * - older or missing: the caller waits for the rebuild (concurrent callers share it).
+ * A rebuild that fails keeps the last copy until it is `staleMs` old. `refresh=1` always rebuilds.
+ */
+export function createIntegrationReadCache({
+  enabled = process.env.KIN_INTEGRATION_READ_CACHE !== '0',
+  freshMs = 10_000,
+  staleMs = 120_000,
+  now = Date.now,
+  paths = INTEGRATION_CACHED_LISTS,
+} = {}) {
+  const entries = new Map() // key -> { at, status, body }
+  const inflight = new Map() // key -> Promise<{ status, body }>
+  let generation = 0
+
+  const keyOf = (panelPath, url) => {
+    const q = new URLSearchParams(url.search)
+    q.delete('refresh')
+    q.sort()
+    const qs = q.toString()
+    return qs ? `${panelPath}?${qs}` : panelPath
+  }
+
+  const rebuild = (key, load) => {
+    let p = inflight.get(key)
+    if (p) return p
+    const gen = generation
+    p = Promise.resolve()
+      .then(load)
+      .then((answer) => {
+        if (answer?.status >= 200 && answer.status < 300 && gen === generation) {
+          entries.set(key, { at: now(), status: answer.status, body: answer.body })
+        }
+        return answer
+      })
+      .finally(() => {
+        if (inflight.get(key) === p) inflight.delete(key)
+      })
+    inflight.set(key, p)
+    return p
+  }
+
+  return {
+    covers: (panelPath) => enabled && paths.has(panelPath),
+    clear() {
+      generation += 1
+      entries.clear()
+      inflight.clear()
+    },
+    async read(panelPath, url, load) {
+      const key = keyOf(panelPath, url)
+      const force = url.searchParams.get('refresh') === '1'
+      const entry = entries.get(key)
+      const age = entry ? Math.max(0, now() - entry.at) : null
+      if (entry && !force && age < staleMs) {
+        if (age >= freshMs) rebuild(key, load).catch(() => {})
+        return { ...entry, cache: age < freshMs ? 'hit' : 'stale', age }
+      }
+      let answer
+      try {
+        answer = await rebuild(key, load)
+      } catch (err) {
+        answer = { status: 502, body: errBody('request_failed', String(err?.message || err || 'Request failed')) }
+      }
+      if (!(answer?.status >= 200 && answer.status < 300) && entry && age < staleMs) {
+        return { ...entry, cache: 'stale-error', age }
+      }
+      return { status: answer.status, body: answer.body, cache: force ? 'bypass' : 'miss', age: null }
+    },
+  }
+}
+
 /**
  * Handler for `/api/integration/v1/*`.
  */
-export function createIntegrationHandler({ tokenStore, backendModeStore = null, handlePanel, json, readBody }) {
+export function createIntegrationHandler({
+  tokenStore,
+  backendModeStore = null,
+  handlePanel,
+  json,
+  readBody,
+  readCache = {},
+}) {
   const modeStore = backendModeStore || new AfoBackendModeStore({ env: tokenStore?.env })
+  const lists = createIntegrationReadCache(readCache)
+
+  // Runs a delegated GET on a request and response of its own and returns what the panel answered,
+  // so a list can be read after (or apart from) the caller's response.
+  async function readDelegated(route, url, auth) {
+    const mappedUrl = new URL(url.href)
+    mappedUrl.pathname = route.panelPath
+    mappedUrl.searchParams.delete('refresh')
+    const req = {
+      method: 'GET',
+      url: `${mappedUrl.pathname}${mappedUrl.search}`,
+      headers: { host: url.host, accept: 'application/json' },
+      socket: { remoteAddress: '127.0.0.1' },
+      [INTEGRATION_DELEGATED]: true,
+      [INTEGRATION_TOKEN_ID]: auth.token?.id || null,
+    }
+    let answer = null
+    const headers = {}
+    const res = {
+      headersSent: false,
+      statusCode: 200,
+      setHeader(k, v) {
+        headers[String(k).toLowerCase()] = v
+      },
+      getHeader: (k) => headers[String(k).toLowerCase()],
+      removeHeader(k) {
+        delete headers[String(k).toLowerCase()]
+      },
+      writeHead(status) {
+        this.statusCode = status
+        this.headersSent = true
+        return this
+      },
+      write: () => true,
+      end() {
+        this.headersSent = true
+      },
+      on() {
+        return this
+      },
+      once() {
+        return this
+      },
+      _integrationJson: (_target, status, payload) => {
+        const projectFn =
+          route.project === projectOverview ? (d) => projectOverview(d, modeStore.getView()) : route.project
+        answer = normalizeEnvelope(status, payload, { project: projectFn, unwrapItem: route.unwrapItem })
+      },
+    }
+    const handled = await handlePanel(req, res, mappedUrl)
+    if (answer) return answer
+    if (handled === false) {
+      return { status: 404, body: errBody('not_found', `integration endpoint unavailable: GET ${url.pathname}`) }
+    }
+    return { status: 502, body: errBody('request_failed', 'Request failed') }
+  }
+
   return async function handleIntegration(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/api/integration')) return false
@@ -679,6 +822,19 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
       })
       return true
     }
+
+    // Full lists are read by pollers (AFO) every few seconds, and each panel build is heavy: answer from
+    // one shared copy, refreshed in the background, and keep it through a failed rebuild.
+    if (route.kind === 'delegate' && req.method === 'GET' && lists.covers(route.panelPath)) {
+      const out = await lists.read(route.panelPath, url, () => readDelegated(route, url, auth))
+      if (typeof res?.setHeader === 'function') {
+        res.setHeader('X-Integration-Cache', out.cache)
+        if (out.age != null) res.setHeader('X-Integration-Cache-Age', String(Math.round(out.age / 1000)))
+      }
+      json(res, out.status, out.body)
+      return true
+    }
+    if (req.method !== 'GET') lists.clear() // what was just changed shows on the next read
 
     // Pre-parse and sanitize body when the route requires write-boundary filtering or inline-proxy scope checks.
     let sanitizedBody = null
