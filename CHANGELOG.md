@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.174 — 2026-12-11 · Rust 数据面：账号侧上游失败换号且不再把上游原文回显给客户端（#3950，接管 #3945）；新增“非政策类上游 400 封会话”开关，并修正它在生产里读不到
+
+- **账号侧上游失败换号，对外统一措辞**（#3945 panjinhe，接管为 #3950）：
+  - 改前：Claude 预首帧 SSE 的 `authentication_error` / `permission_error` 经 `from_canonical` 后不可重试，不会换号；换号预算用尽或没有其它账号时，`write_error_as` 会把最后那个账号的上游原文原样返回给客户端（例如 Gemini 的 “Verify your account to continue.”、“license invalid”、Claude 的 “OAuth access token has been revoked.”、“This request would exceed your account's rate limit.”）。
+  - 改后：封禁 / 鉴权失效 / 429 / 额度耗尽被视为账号侧失败，强制可重试（换号继续）；会话家节点对限流与额度耗尽同样让出家节点（与封禁、鉴权失效一致）。最终对客户端返回统一的 503 `pool_unavailable`（“号池当前没有可用账号”）或 429 `pool_rate_limited`（“号池账号均被上游限流，稍后再试”），`crag_license_denied` 同样改写为 503；上游原文仍进使用日志与失败报告。Google AI Plan 自己的按模型限额文案（网关自己的措辞）原样透出。
+  - 影响提示：**只有一个账号的部署**遇到封禁 / 验证类失败时，客户端看到的是“号池当前没有可用账号”而不是上游原文，要看原因需查使用日志。
+  - **接管时收窄**（机器人评审 P1，成立）：明确的内容政策拒绝（usage policy / content filter / unable to respond，复用已有的 `classify_upstream_400_error` 判据）即使以 403 `permission_error` 到达，也不强制换号、不改写原文，保持请求级处理；其它账号侧情形（封禁、鉴权失效、限流、额度、组织停用、账单 400）按作者设计不变。
+- **新增开关 `refusal_upstream_400_block_enabled`（默认开，行为不变）**：关闭后“非政策类上游 400（结构错误、未知错误等）封会话 10 分钟”不再触发，政策拒绝仍受 `refusal_session_block_enabled` 控制；Rust 数据面、Node 的 `recordUpstream400SessionBlock` 与 Gemini 路径都认它，`PUT /api/panel/refusal-guards` 接受 `upstream_400_block_enabled`。
+  - **接管时修了一个让开关不生效的缺陷**（机器人评审 P2，成立）：生产里读取风控策略的两个加载器（Rust `risk_store.rs` 的 `REFUSAL_POLICY_SETTING_KEYS`、Node `unified-pre-dispatch.mjs` 的同名列表）只认固定的 7 个键，新键不在其中，面板里关掉后读到的永远是缺省 `true`；已加入两个列表，并各补一条走生产加载器的用例（Rust 真实 PG、Node 不带 settings 句柄的异步读取器）。
+- **验证**（合并提交，v2.0.173 之上仅 #3950；验证基线 `origin/dev` `b0600fe16`）：
+  - Rust：`cargo fmt --check`、`clippy -p gateway-risk -p gateway-upstream -p gateway-store -p gateway-bin --all-targets -- -D warnings` 通过；这四个包 `cargo test` 377 通过 0 失败（含真实 PG 的 `store_integration`）。Node：`npm run test:ci` 302/302；`refusal-session-block` 29/29、`jev-intercept` 76/76、`gemini-request-log` 62/62、`outbound-log-envelope` 47/47、`gemini-scheduling-status` 35/35、`scheduler-m1b-pool-prompt` 10/10。
+  - 手破 12 项（作者改动 6 项、接管改动 6 项）全部被拦下；其中作者改动里“家节点分支条件改回只看封禁 / 鉴权失效”原先存活（没有用例走到家节点的失败处理），接管时补了直接调用 `resolve_unified_pre_commit_failure_inner` 的用例；接管改动里“政策判定恒为真”原先存活（非 400 状态下分类器只会对政策拒绝返回结果，两者等价），补了账单 400 用例后被拦下。
+  - 未验证：真实 Anthropic / Gemini 上游返回政策类 403 的正文（收窄依据是已有分类器，不是线上抓取）；作者自述该改动已在其生产（afo-runway 2.0.166）自 12-11 13:27 UTC 起运行，未核实；`ph24`；Node 22 容器复跑；全量 `node --test test/unit` 与 `cargo test --workspace`。
+
 ## 2.0.173 — 2026-12-11 · “Unable to Respond”拒答文案按实际处置如实表述，并救活 `jev-intercept` 整文件测试（#3946，接管 #3923）
 
 - **“Unable to Respond”拒答文案跟随实际处置**（#3946，在 karmaxteq 的 #3923 之上接管并补测试）：
