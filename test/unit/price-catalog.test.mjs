@@ -299,9 +299,11 @@ test('validatePrice fills optional cache writes', () => {
 test('Gemini cache writes bill at 1× input in the builtin and models.dev layers', async () => {
   const builtin = resolvePrice('gemini-4-hydrogen')
   assert.equal(builtin.source, 'builtin')
-  assert.equal(builtin.price.cache_5m, 0.5)
-  assert.equal(builtin.price.cache_1h, 0.5)
-  const longTier = resolvePrice('gemini-4-neon').price.tiers[0]
+  assert.equal(builtin.price.cache_5m, 1.5)
+  assert.equal(builtin.price.cache_1h, 1.5)
+  assert.equal(resolvePrice('gemini-4-neon').price.tiers, undefined)
+  assert.equal(resolvePrice('gemini-4-argon').price.tiers, undefined)
+  const longTier = resolvePrice('gemini-3.1-pro').price.tiers[0]
   assert.equal(longTier.cache_5m, 4)
   assert.equal(longTier.cache_1h, 4)
 
@@ -381,4 +383,34 @@ test('image band override wins; a text-only override keeps the builtin image ban
   const sun = resolvePrice('gpt-image-2.5-sunburst').price
   assert.equal(sun.input, 6)
   assert.deepEqual(sun.image, { input: 8, output: 30, cache_read: 2 })
+})
+
+test('models.dev flat price does not inherit stale builtin tiers', async () => {
+  assert.ok(resolvePrice('gemini-2.5-pro').price.tiers?.length)
+  await syncModelsDev({
+    fetchImpl: async () =>
+      jsonResponse({
+        google: {
+          models: {
+            'gemini-2.5-pro': {
+              name: 'Gemini 2.5 Pro',
+              limit: { context: 1048576 },
+              cost: { input: 0.75, output: 3.75, cache_read: 0.075 },
+            },
+          },
+        },
+      }),
+  })
+  const md = resolvePrice('gemini-2.5-pro')
+  assert.equal(md.source, 'models.dev')
+  assert.equal(md.price.input, 0.75)
+  assert.equal(md.price.tiers, undefined)
+})
+
+test('admin flat price override clears builtin tiers', () => {
+  assert.ok(resolvePrice('gemini-3-pro').price.tiers?.length)
+  assert.equal(setPriceOverride('google/gemini-3-pro', { input: 2, output: 12, cache_read: 0.2 }).ok, true)
+  const ov = resolvePrice('gemini-3-pro')
+  assert.equal(ov.source, 'override')
+  assert.equal(ov.price.tiers, undefined)
 })

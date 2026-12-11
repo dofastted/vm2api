@@ -680,7 +680,7 @@ test('Gemini builtin pricing & ag- prefix cost resolution cover Google, Anthropi
     backgroundRefresh: false,
   })
   try {
-    // Google Gemini base + effort suffix + long-context tier
+    // Google Gemini 4 base + effort suffix (flat across 1M context, no >200K tier)
     const neon = resolvePrice('gemini-4-neon-high')
     assert.equal(neon.platform, 'google')
     assert.equal(neon.id, 'gemini-4-neon')
@@ -689,10 +689,21 @@ test('Gemini builtin pricing & ag- prefix cost resolution cover Google, Anthropi
       'gemini-4-neon-high',
     )
     assert.equal(neonCost.known, true)
-    assert.equal(neonCost.long_context, true)
-    assert.equal(neonCost.input_cost, 4)
-    assert.equal(neonCost.output_cost, 18)
-    assert.equal(neonCost.cache_read_cost, 0.4)
+    assert.equal(neonCost.long_context, false)
+    assert.equal(neonCost.input_cost, 3)
+    assert.equal(neonCost.output_cost, 15)
+    assert.equal(neonCost.cache_read_cost, 0.15)
+
+    // Tiered Gemini 3.1 Pro still triggers the >200K long-context band
+    const gemini31Cost = calculateCost(
+      { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_tokens: 1_000_000 },
+      'gemini-3.1-pro',
+    )
+    assert.equal(gemini31Cost.known, true)
+    assert.equal(gemini31Cost.long_context, true)
+    assert.equal(gemini31Cost.input_cost, 4)
+    assert.equal(gemini31Cost.output_cost, 18)
+    assert.equal(gemini31Cost.cache_read_cost, 0.4)
 
     // Antigravity-prefixed Anthropic Claude (anti-* and legacy ag-*) reuses exact Anthropic rate table
     const antiClaude = resolvePrice('anti-claude-sonnet-4-6-high')
