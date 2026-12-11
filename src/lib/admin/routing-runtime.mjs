@@ -702,6 +702,17 @@ export function createRoutingRuntime(ctx) {
         })
       }
     }
+    if (
+      body.failover &&
+      Object.hasOwn(body.failover, 'signature_repair') &&
+      body.failover.signature_repair != null &&
+      typeof body.failover.signature_repair !== 'boolean'
+    ) {
+      throw Object.assign(new TypeError('failover.signature_repair 必须是布尔'), {
+        code: 'invalid_failover_signature_repair',
+        status: 400,
+      })
+    }
     validateNotifyRoutingPatch(body)
     const hasCodexQuota = body?.codex && Object.prototype.hasOwnProperty.call(body.codex, 'quota')
     if (hasCodexQuota) validateOpenAIQuotaPatch(body.codex.quota)
@@ -775,7 +786,12 @@ export function createRoutingRuntime(ctx) {
         ...body.batch_group,
       })
     }
-    if (body.failover) draft.failover = { ...(draft.failover || {}), ...body.failover }
+    if (body.failover) {
+      draft.failover = { ...(draft.failover || {}), ...body.failover }
+      if (Object.prototype.hasOwnProperty.call(body.failover, 'signature_repair')) {
+        draft.failover.signature_repair = draft.failover.signature_repair === true
+      }
+    }
     if (body.inference) {
       draft.inference = normalizeInferenceConfig({
         ...(draft.inference || {}),
@@ -821,6 +837,9 @@ export function createRoutingRuntime(ctx) {
       }
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_pruned_tool_results')) {
         draft.compatibility.preserve_pruned_tool_results = draft.compatibility.preserve_pruned_tool_results === true
+      }
+      if (Object.prototype.hasOwnProperty.call(body.compatibility, 'preserve_thinking_signatures')) {
+        draft.compatibility.preserve_thinking_signatures = draft.compatibility.preserve_thinking_signatures === true
       }
       if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'materialize_remote_images') ||

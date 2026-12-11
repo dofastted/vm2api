@@ -1408,8 +1408,7 @@ function ModelSnapshotRow({
 }
 
 function SignatureRepairCard({ failover }: { failover: Obj }) {
-  // 默认值在 gateway HEAD 与工作区之间相反（!== false vs === true），
-  // 所以不硬编码默认态，严格按 GET /routing 的实际值回显。
+  // 默认关闭（=== true），严格按 GET /routing 的实际值回显。
   const enabled = failover.signature_repair === true
   return (
     <Card>

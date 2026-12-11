@@ -986,15 +986,21 @@ fn build_anthropic_direct_messages(
                                 data,
                                 origin_account_id,
                             } => {
-                                let require_known_owner = ctx.slot_switched
-                                    || ctx.session_purified
-                                    || ctx.needs_signature_strip;
-                                let acct_ok = match origin_account_id.as_deref() {
-                                    Some(owner) if !owner.is_empty() && !target_acct.is_empty() => {
-                                        owner == target_acct
-                                    }
-                                    _ => !require_known_owner,
-                                };
+                                let preserve_sigs =
+                                    ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+                                let require_known_owner = !preserve_sigs
+                                    && (ctx.slot_switched
+                                        || ctx.session_purified
+                                        || ctx.needs_signature_strip);
+                                let acct_ok = preserve_sigs
+                                    || match origin_account_id.as_deref() {
+                                        Some(owner)
+                                            if !owner.is_empty() && !target_acct.is_empty() =>
+                                        {
+                                            owner == target_acct
+                                        }
+                                        _ => !require_known_owner,
+                                    };
                                 if acct_ok && !data.is_empty() {
                                     push_block(
                                         &mut out_messages,
@@ -1023,15 +1029,19 @@ fn build_anthropic_direct_messages(
                             _ => {}
                         }
                     } else if let (Some(think_text), Some(sig)) = (text.as_deref(), signature) {
-                        let require_known_owner =
-                            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                        let preserve_sigs =
+                            ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+                        let require_known_owner = !preserve_sigs
+                            && (ctx.slot_switched
+                                || ctx.session_purified
+                                || ctx.needs_signature_strip);
                         let owner_verified = !require_known_owner
                             || (!target_acct.is_empty()
                                 && sig.origin_account_id.as_deref() == Some(target_acct));
-                        if sig.matches_account(VendorProto::Anthropic, target_acct)
-                            && owner_verified
-                            && !sig.raw_signature.is_empty()
-                        {
+                        let proto_or_acct_ok = (preserve_sigs
+                            && sig.proto == VendorProto::Anthropic)
+                            || sig.matches_account(VendorProto::Anthropic, target_acct);
+                        if proto_or_acct_ok && owner_verified && !sig.raw_signature.is_empty() {
                             push_block(
                                 &mut out_messages,
                                 FlatRole::Assistant,
@@ -3198,8 +3208,10 @@ fn build_gemini_direct_contents(
                     text, signature, ..
                 } => {
                     let valid_sig = gemini_valid_signature(signature.as_ref(), ctx);
-                    let drop_unverified_thought =
-                        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                    let preserve_sigs =
+                        ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+                    let drop_unverified_thought = !preserve_sigs
+                        && (ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip);
                     if drop_unverified_thought && valid_sig.is_none() {
                         // Drop foreign/unverified `thought: true` blocks when switching Gemini endpoints/accounts.
                     } else if let Some(t) = text.as_deref().filter(|s| !s.is_empty()) {
@@ -3302,24 +3314,31 @@ fn gemini_valid_signature<'a>(
     ctx: &SlotContext,
 ) -> Option<&'a str> {
     let s = sig?;
-    if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
-        return None;
-    }
-    let require_known_owner =
-        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
-    if require_known_owner {
-        let target_acct = ctx.account_id.trim();
-        let owner = s
-            .origin_account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|o| !o.is_empty());
-        if target_acct.is_empty() || owner != Some(target_acct) {
+    let preserve_sigs = ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+    if preserve_sigs {
+        if s.proto != VendorProto::Gemini {
             return None;
+        }
+    } else {
+        if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
+            return None;
+        }
+        let require_known_owner =
+            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+        if require_known_owner {
+            let target_acct = ctx.account_id.trim();
+            let owner = s
+                .origin_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|o| !o.is_empty());
+            if target_acct.is_empty() || owner != Some(target_acct) {
+                return None;
+            }
         }
     }
     let raw = s.raw_signature.trim();
-    if raw.is_empty() || raw == SKIP_GEMINI_THOUGHT_SIG {
+    if raw.is_empty() || (!preserve_sigs && raw == SKIP_GEMINI_THOUGHT_SIG) {
         None
     } else {
         Some(raw)
@@ -4745,13 +4764,32 @@ mod tests {
         ant_ctx.needs_signature_strip = true;
 
         let ant_out = AnthropicApiDirectBuilder::default()
-            .fill(&AttemptDraft::from_shared(Arc::new(ant_req)), &ant_ctx)
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(ant_req.clone())),
+                &ant_ctx,
+            )
             .unwrap();
         let ant_json = serde_json::to_string(&ant_out.payload).unwrap();
         assert!(
             !ant_json.contains("sig_unknown_ant_direct_12345678")
                 && !ant_json.contains("redacted_unknown_direct_12345678"),
             "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
+        );
+
+        let mut ant_preserve_ctx = ant_ctx.clone();
+        ant_preserve_ctx.preserve_thinking_signatures = true;
+        ant_preserve_ctx.needs_signature_strip = false;
+        let ant_preserved = AnthropicApiDirectBuilder::default()
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(ant_req)),
+                &ant_preserve_ctx,
+            )
+            .unwrap();
+        let ant_preserved_json = serde_json::to_string(&ant_preserved.payload).unwrap();
+        assert!(
+            ant_preserved_json.contains("sig_unknown_ant_direct_12345678")
+                && ant_preserved_json.contains("redacted_unknown_direct_12345678"),
+            "preserve_thinking_signatures=true must keep unknown-owner thinking & redacted_thinking in API-Direct: {ant_preserved_json}"
         );
     }
 }

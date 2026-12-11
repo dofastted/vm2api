@@ -93,6 +93,20 @@ describe('tool call history settings section', () => {
   })
 })
 
+describe('preserve_thinking_signatures switch wording', () => {
+  it('defaults off (strip) and preserves thinking signatures untouched when enabled', () => {
+    const off = render({})
+    expect(off).toMatch(/data-state="unchecked"[^>]*aria-label="保留思考签名"/)
+    expect(off).toContain('关（默认）：按目标账号与会话隔离规则自动剥离')
+
+    const on = render({ preserve_thinking_signatures: true })
+    expect(on).toMatch(/data-state="checked"[^>]*aria-label="保留思考签名"/)
+    expect(on).toContain(
+      '开：原样保留请求中的 thinking 签名与 redacted_thinking'
+    )
+  })
+})
+
 describe('official_cc_passthrough locked version wording', () => {
   it('never hardcodes stale 2.1.321 and reflects loaded outbound cli_version dynamically', () => {
     const offFallback = render({ official_cc_passthrough: false })

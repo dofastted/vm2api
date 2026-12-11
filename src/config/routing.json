@@ -80,7 +80,8 @@
     "total_retry_deadline_ms": 120000,
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 60000,
-    "eager_tool_streaming": true
+    "eager_tool_streaming": true,
+    "signature_repair": false
   },
   "websocket": {
     "enabled": true
@@ -209,6 +210,7 @@
     "preserve_pruned_tool_results": false,
     "tool_result_prune_cache_mib": 32,
     "materialize_remote_images": true,
+    "preserve_thinking_signatures": false,
     "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {

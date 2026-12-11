@@ -604,3 +604,54 @@ test('GET/PUT /api/panel/routing validates, persists, and syncs inference.mode_b
   assert.equal(kernelJson.mode_b_builder_profile, 'balanced')
   assert.equal(kernelJson.mode_b_max_builders, 3)
 })
+
+test('GET/PUT /api/panel/routing defaults, validates, and persists preserve_thinking_signatures & signature_repair', async (t) => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'src', 'config', 'routing.json'), 'utf8'))
+  assert.equal(shipped.compatibility?.preserve_thinking_signatures, false)
+  assert.equal(shipped.failover?.signature_repair, false)
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-thinking-sig-panel-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const routingFile = path.join(root, 'data', 'routing.json')
+  const routingConfig = { inference: { engine: 'rust', session_slots: 20 } }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const runtime = createRoutingRuntime({
+    cfg: {
+      paths: { project: root },
+      limits: { max_body_bytes: 32 * 1024 * 1024 },
+    },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { stats: () => ({}), reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+  const { invoke } = makePanelHarness({
+    projectRoot: root,
+    routingConfig,
+    persistRoutingPatch: (body) => runtime.persistRoutingPatch(body),
+  })
+
+  const initial = await invoke('GET')
+  assert.equal(initial.status, 200)
+  assert.equal(initial.body?.data?.compatibility?.preserve_thinking_signatures, false)
+  assert.equal(initial.body?.data?.failover?.signature_repair, false)
+
+  const badCompat = await invoke('PUT', { compatibility: { preserve_thinking_signatures: 'yes' } })
+  assert.equal(badCompat.status, 400)
+  const badRepair = await invoke('PUT', { failover: { signature_repair: 'yes' } })
+  assert.equal(badRepair.status, 400)
+
+  const saved = await invoke('PUT', {
+    compatibility: { preserve_thinking_signatures: true },
+    failover: { signature_repair: true },
+  })
+  assert.equal(saved.status, 200)
+
+  const after = await invoke('GET')
+  assert.equal(after.status, 200)
+  assert.equal(after.body?.data?.compatibility?.preserve_thinking_signatures, true)
+  assert.equal(after.body?.data?.failover?.signature_repair, true)
+})
