@@ -15,6 +15,13 @@
 //!      weighted load + clamped `sub_weight` SWRR.
 //!    - `ordered`: `member_order ASC -> node_key ASC`.
 //! 5. Tie-break: `quota_headroom_bps DESC -> member_order ASC -> node_key ASC`.
+//!
+//! New sessions (R6, design §12-2): when the request has no L1 hit and is not Continuing,
+//! `quota_headroom_bps DESC` is promoted inside each `(restricted_band, member_role, weight_tier)`
+//! group to sit right after seat availability / health sub-bucket and before the intra-tier
+//! strategy (after the `CacheFirst` L2 machine home, which R3 keeps until it expires). It never
+//! crosses `restricted_band`, `member_role` or `weight_tier`, and SWRR only rotates peers with
+//! the same headroom.
 
 use crate::admission::AdmittedCandidate;
 use crate::idle_first::Occupancy;
@@ -98,17 +105,27 @@ pub fn rank_candidates<'a, 'b>(
     explain: &mut DecisionExplain,
 ) -> Vec<&'a AdmittedCandidate<'b>> {
     let empty_occ = Occupancy::none();
-    rank_candidates_with_context(pool, eligible, swrr_states, None, &empty_occ, Some(explain))
+    rank_candidates_with_context(
+        pool,
+        eligible,
+        swrr_states,
+        None,
+        &empty_occ,
+        false,
+        Some(explain),
+    )
 }
 
 /// Pure, read-only ranking with optional `CacheFirst` intra-tier `machine_home` & `occupancy`
 /// and optional `DecisionExplain` population (lazy skip when `None` on hot path).
+/// `prefer_headroom` is set for new sessions (R6).
 pub fn rank_candidates_with_context<'a, 'b>(
     pool: &PoolConfig,
     eligible: &[&'a AdmittedCandidate<'b>],
     swrr_states: &DashMap<TierBucketKey, Mutex<SwrrRound>>,
     machine_home: Option<&NodeKey>,
     occupancy: &Occupancy,
+    prefer_headroom: bool,
     mut explain: Option<&mut DecisionExplain>,
 ) -> Vec<&'a AdmittedCandidate<'b>> {
     let strategy = pool.intra_tier_strategy.canonical();
@@ -142,6 +159,12 @@ pub fn rank_candidates_with_context<'a, 'b>(
             }
             let sa = &a.metrics;
             let sb = &b.metrics;
+            // R6: new sessions start on the slot with more quota left (same group only).
+            let headroom_ord = if prefer_headroom {
+                sb.quota_headroom_bps().cmp(&sa.quota_headroom_bps())
+            } else {
+                Ordering::Equal
+            };
 
             if band == 1 {
                 // Soft-restricted fallback: soft quota warning (1) before 429 sink (2, sink_seq ASC).
@@ -157,6 +180,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                         }
                     })
                     .then_with(|| sb.has_free_slot().cmp(&sa.has_free_slot()))
+                    .then(headroom_ord)
                     .then_with(|| {
                         sa.weighted_load_score(a.sub_weight)
                             .cmp(&sb.weighted_load_score(b.sub_weight))
@@ -205,6 +229,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .cmp(&sa.has_free_slot())
                     .then(timeout_sink_ord)
                     .then(seat_avail_ord)
+                    .then(headroom_ord)
                     .then_with(|| {
                         if sa.has_free_seat() {
                             sa.weighted_seat_load_score(a.sub_weight)
@@ -227,6 +252,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .then(timeout_sink_ord)
                     .then(seat_avail_ord)
                     .then(lru_idle_ord)
+                    .then(headroom_ord)
                     .then_with(|| b.sub_weight.cmp(&a.sub_weight))
                     .then_with(|| sb.load_ratio_bps().cmp(&sa.load_ratio_bps()))
                     .then_with(|| soonest_reset_tiebreak(sa, sb))
@@ -244,6 +270,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                         .then(seat_avail_ord)
                         .then(lru_idle_ord)
                         .then_with(|| home_b.cmp(&home_a))
+                        .then(headroom_ord)
                         .then_with(|| occ_a.cmp(&occ_b))
                         .then_with(|| {
                             sa.weighted_load_score(a.sub_weight)
@@ -260,6 +287,7 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     .then(timeout_sink_ord)
                     .then(seat_avail_ord)
                     .then(lru_idle_ord)
+                    .then(headroom_ord)
                     .then_with(|| a.member_order.cmp(&b.member_order))
                     .then_with(|| a.node_key.cmp(&b.node_key)),
             }
@@ -273,7 +301,13 @@ pub fn rank_candidates_with_context<'a, 'b>(
                 IntraTierStrategy::Balanced | IntraTierStrategy::CacheFirst
             )
         {
-            let front_len = eligible_swrr_prefix_len(&group, strategy, machine_home, occupancy);
+            let front_len = eligible_swrr_prefix_len(
+                &group,
+                strategy,
+                machine_home,
+                occupancy,
+                prefer_headroom,
+            );
             if front_len > 1 {
                 sort_swrr_prefix(
                     &pool.id,
@@ -321,6 +355,7 @@ pub fn eligible_swrr_prefix_len(
     strategy: IntraTierStrategy,
     machine_home: Option<&NodeKey>,
     occupancy: &Occupancy,
+    prefer_headroom: bool,
 ) -> usize {
     let Some(first) = group.first() else {
         return 0;
@@ -357,6 +392,12 @@ pub fn eligible_swrr_prefix_len(
         }
         if strategy == IntraTierStrategy::CacheFirst
             && occupancy.is_occupied(&cand.node_key) != first_occ
+        {
+            break;
+        }
+        // R6: never rotate a new session onto a peer with less quota headroom.
+        if prefer_headroom
+            && cand.metrics.quota_headroom_bps() != first.metrics.quota_headroom_bps()
         {
             break;
         }

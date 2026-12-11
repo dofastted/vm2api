@@ -3772,12 +3772,18 @@ impl SchedulerEngine {
                     .iter()
                     .filter(|c| !spill_exclude.contains(&c.node_key))
                     .collect();
+                // R6: a new session (no L1 hit, not Continuing) starts on the slot with the most
+                // quota headroom inside its tier/band group. `continuing_node` already covers the
+                // request's own L1 stick and its parent's stick.
+                let is_new_session =
+                    continuing_node.is_none() && req.continuing_node_keys.is_empty();
                 let ranked = tier_rank::rank_candidates_with_context(
                     cur_pool,
                     &eligible,
                     &self.swrr_states,
                     machine_home_node_key.as_ref(),
                     &occupancy,
+                    is_new_session,
                     Some(&mut explain),
                 );
 
@@ -4915,6 +4921,7 @@ impl SchedulerEngine {
             &self.swrr_states,
             None,
             &empty_occ,
+            false,
             None,
         );
 
@@ -6546,6 +6553,7 @@ impl SchedulerEngine {
                 &self.swrr_states,
                 None,
                 &empty_occ,
+                false,
                 None,
             );
 
