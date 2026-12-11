@@ -82,6 +82,33 @@ function normalizeUserAgent(raw) {
   return trimmed
 }
 
+/**
+ * Panel `codex.user_agent` as the Node side must apply it to upstream requests it sends itself
+ * (OAuth refresh/exchange, quota probe, direct search/images fallback). `auto` returns null:
+ * the shared kernel builds the identity from the account environment, and those paths keep
+ * their current header. Accepts the whole routing document.
+ */
+export function codexUserAgentOverride(routing) {
+  const ua = normalizeUserAgent(asObject(routing)?.codex?.user_agent)
+  return ua === DEFAULT_CODEX_USER_AGENT ? null : ua
+}
+
+/**
+ * originator/version a custom User-Agent advertises: the first product token `name/version`
+ * (both must be HTTP tokens), the same rule the kernel applies; null when it has none.
+ */
+export function codexIdentityFromUserAgent(userAgent) {
+  const first = String(userAgent || '')
+    .trim()
+    .split(/\s+/)[0]
+  const slash = first.indexOf('/')
+  if (slash <= 0) return null
+  const originator = first.slice(0, slash)
+  const version = first.slice(slash + 1)
+  const token = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/
+  return token.test(originator) && token.test(version) ? { originator, version } : null
+}
+
 function normalizeUpstreamTransport(raw) {
   return CODEX_UPSTREAM_TRANSPORTS.includes(raw) ? raw : 'prefer_websocket'
 }
