@@ -2809,6 +2809,7 @@ impl GeminiUpstreamEventDecoder {
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
             reasoning_tokens: (self.cum_thoughts_tokens > 0).then_some(self.cum_thoughts_tokens),
+            ..FlatUsage::default()
         }));
     }
 
