@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.180 — 2026-12-12 · 修 v2.0.179 的 VM 详情接口崩溃（#3979）、Gemini agy 固定为 1.5.27 并逐项校验摘要（#3992，接管 #3988）、宿主无 bwrap 时维护线程不再崩溃（#3987）
+
+本版把用户 12-12 点名的 #3987、#3988 一起发出，并带上 #3979：它修的是 v2.0.179 里 #3964 引入的真实崩溃，不想让这个崩溃再多留一版。**升级后需要做的事**：新增 PG 迁移 `035_credential_lifecycle_last_health.sql`（两列可空 TEXT，启动时自动应用）；Gemini 宿主要刷新维护 bundle（`prepare-gemini`）才会用上新的 agy 固定逻辑与维护诊断。
+
+- **修 v2.0.179 的 `GET /api/panel/vms/:id` 崩溃，并让凭据的“最近不可用原因”重启后不丢**（#3979，DNAlec）：
+  - 改前（v2.0.179）：`buildVmDetail` 在 `const summary = enrichVm(...)` 的初始化表达式里展开 `...summary`，只要该 VM 有 `status === 'active'` 的凭据生命周期行，详情接口就抛 `ReferenceError: Cannot access 'summary' before initialization`（#3964 引入）。`GET /api/panel/credentials/lifecycles` 调用不存在的 `rt.liveSnapshot()`（运行时只有 `fetchLiveSnapshot()`），缓存冷时 `liveNodesByKey` 恒为空；`last_reason` / `last_detail` 只在内存里，重启或蓝绿切换后丢失。
+  - 改后：先 `enrichVm`、再用已初始化的 `summary` 计算实时健康并写回，顶层 `credential_lifecycle` 同步；列表路由优先 `fetchLiveSnapshot()`，VM 缺失且 provider 为 openai 时按 `codex_vm` 取节点；新增加法式迁移 `035`，仓储 SELECT / upsert（44 → 46 列）/ decode / normalize 同步，详情文本经 `sanitizeLifecycleDetail` 净化，原因变化而无新详情时清空旧详情。
+  - 验证：在纯 dev 源码上运行新增用例直接复现该 `ReferenceError`，PR 上通过；`test:ci` 303/303；`database` 12/12、`panel-acl` 23/23、`pg-integration` 11/11；另 13 个关联文件带失败，通过数与 dev 基线逐项相同。手破 14 处拦下 9 处，**5 处存活**：详情里 `liveNodeState` 回退、列表路由“VM 缺失时按 provider 推断 codex_vm”、同步式 upsert SQL 的 ON CONFLICT、tracker 里的净化（仓储里还净化一次）、原因变化时清旧详情。**未验证**：没有在 `ph24` 或真实宿主上打开 VM 详情页；迁移 035 没有在已有数据的生产库上演练（两列均可空、`IF NOT EXISTS`，新旧实例并存时读写互不影响）。
+- **Gemini agy 固定为 1.5.27（默认）与 1.5.20（回退），安装与重装不再拉官方“最新版”**（#3992，接管 #3988）：
+  - 改前：`fetch-default-gemini.py --agy-only` 永远拉官方最新版，Google 发布 1.5.29 后补丁工具没有它的特征（`SignatureNotFound`），闭源内核又只按 SHA-256 严格认 1.5.9 / 1.5.20 / 1.5.27，新装宿主装不出可用的 agy；agy 缺失只报笼统的 `gemini_payload_incomplete`；维护诊断只比“最低版本”，不知道内核认不认这个摘要。
+  - 改后：`scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED` 是唯一真源（下载地址、归档大小与 SHA-512、二进制大小、补丁前后 SHA-256），`classify_agy` 只按摘要判定、不执行二进制；`install_pinned_agy` 下载大小 / SHA-512、解包后未补丁 SHA-256、补丁后 SHA-256、安装后版本核对四道门禁全过才原子替换；`reuse_verified_agy` 让已装的受支持版本原样保留、不受支持的在重新安装时换成默认版本；`gemini_agy_missing` 从 `gemini_payload_incomplete` 拆出（面板指向「修复安装」）；维护诊断新增「Antigravity CLI 版本」一项，缺文件为失败、摘要不在表内为警告（不拦截创建环境，内核推理时会按摘要拒绝），宿主日志同步提醒。面板没有新增界面，只改了这一项的名称并加了两条说明。
+  - **影响提示**：面板里**不提供**切换 agy 版本的按钮，也没有新的维护接口；#3988 原本的 `cli_version` 接口、守护进程切换分支与“不要求云下载授权”的例外在接管时一并去掉（按用户 12-12 “让用户几乎感觉不到安装与维护、面板更简单”的意图），所以授权边界与 v2.0.179 相同。已装受支持版本的宿主不会自动迁移，已在 1.5.20 的不会被升到 1.5.27；要换版本在宿主机运行 `fetch-default-gemini.py --agy-version <版本>`。有效载荷里摘要不在表内的 agy，重新安装（`prepare-gemini` 或载荷损坏后的修复）才会换成默认版本，`update_cli` 在载荷已是当前发行版时仍是空操作。旧版维护 bundle 没有新诊断项，刷新后才有。`deploy/payload.json` 不变。
+  - 验证：`test:ci` 303/303；37 个 Node 关联文件里 4 个带失败，与 dev 基线逐项相同，`gemini-maintenance-install-contract` 在 dev 基线 18/20、本树 20/20；21 个 Python 脚本退出码与基线一致；web `tsc` 无输出、受影响的 vitest 通过。手破 24 处（四道摘要门禁含下载与离线各自的大小 / SHA-512、版本白名单、摘要分类 3 项、诊断两条分支与缓存两处、宿主 2 处与 `routes.mjs` 2 处、web 4 处），首轮 1 处存活（`gemini-recovery.ts` 去掉 `gemini_agy_missing` 无测试发现），补 1 行断言后拦下。**未验证**：没有在真实宿主上拉 1.5.27 / 1.5.20 并补丁，也没有在面板上看诊断项；作者称摘要来自内核登记值并用仓库补丁工具复算，我没有独立复核；`gemini-maintenance-smoke.py` 需要真 root，本地没跑，交 CI。
+  - 接管说明：#3988 的 `ci` / `backend` 是红的，不是它的生产改动导致。`gemini-maintenance-install-contract.test.mjs` 的 agy 版本探针用例在 CI 的隔离运行器里失败：`deploy/install.sh` 的 `trusted_agy` 会检查到 `/` 的每一级祖先，而 harness 只清了临时目录本身的 group/other 可写位，`/tmp`（1777）仍判不可信；**纯 dev 经同一入口也是这 2 个失败**，该文件不在 `test:ci` 核心集里，只在 PR 改到它时才跑，所以一直潜伏。#3992 保留作者的 3 个提交，修了这个 harness，并按上面的意图把“手动切换”整条链路去掉，相对 dev 由 24 个文件 +2101 / −434 变为 19 个文件 +794 / −364。
+- **宿主 PATH 里没有 `bwrap` 时，Gemini 维护线程不再崩溃**（#3987）：
+  - 改前：`Maintenance._host_path` 对传入的 `Path` 调 `str.lstrip`，`inspect_static_sandbox` 把 `GEMINI_BWRAP_ENTRY`（`Path` 常量）传进来会抛 `AttributeError: 'PosixPath' object has no attribute 'lstrip'`；只在 PATH 里找不到 `bwrap` 时才求值，所以崩的恰好是依赖还没装完、最需要“缺 bubblewrap”诊断的宿主（真实宿主的 journal 里连续出现该堆栈）。
+  - 改后：`os.fspath(relative).lstrip("/")`，同时接受 `str` 与 `os.PathLike`；其余 8 个调用点本来就传 `str`。
+  - 验证：`test_gemini_apparmor.py` 18/18；6 个 Python 与 2 个 Node 关联测试通过；手破 2 处（还原 → 新增 2 个用例 ERROR；去掉 `.lstrip("/")` → 6 FAIL + 1 ERROR）。**未验证**：没有在真实宿主上部署。
+
 ## 2.0.179 — 2026-12-12 · Gemini 授权改为 agy 终端登录、控制面升级到 Node 24，另含 Gemini 测试后恢复、按账号目录限模型、custom-erofs 槽停机提速与清理脚本（#3964、#3978、#3981、#3986、#3973、#3982、#3984）
 
 - **Gemini 授权改为面板里的 `agy` 终端登录；`POST .../authorization` 下线**（#3981、#3986，dofastted）：
