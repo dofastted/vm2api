@@ -59,6 +59,7 @@ import { getActiveCodexRuntimeStore, mergeCodexRuntimeIntoVm } from '../pool/cod
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { geminiSharedWindowQuotas } from '../gemini/quota-admission.mjs'
 import {
+  geminiEnvModelAllowlists,
   indexAccountModelCatalog,
   quotaGroupForModel,
   resolveGeminiModelAlias,
@@ -3361,6 +3362,7 @@ export class SchedulerRuntime {
 
     const defaultGeminiConc = clampInt(geminiRouting.pool.max_concurrency_per_account, 1, 256, 20)
     const defaultGeminiSessions = clampInt(geminiRouting.pool.max_sessions_per_account, 1, 256, defaultGeminiConc)
+    const geminiAllowlists = geminiEnvModelAllowlists(geminiEnvs)
     for (let i = 0; i < geminiEnvs.length; i += 1) {
       const env = geminiEnvs[i]
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
@@ -3391,6 +3393,7 @@ export class SchedulerRuntime {
         auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
         sub_weight: subWeight,
         supported_models: [],
+        ...(geminiAllowlists.has(node_id) ? { model_allowlist: geminiAllowlists.get(node_id) } : {}),
         capacity: {
           max_concurrency: maxConc,
           max_sessions: maxSessions,
@@ -3944,6 +3947,7 @@ export class SchedulerRuntime {
 
     const geminiEnvs = this.#loadGeminiEnvs()
     const omitGeminiDynamic = ownedDataplane.gemini
+    const geminiAllowlists = geminiEnvModelAllowlists(geminiEnvs)
     for (const env of geminiEnvs) {
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
@@ -3960,6 +3964,8 @@ export class SchedulerRuntime {
         proxy_ready: env?.proxy_ready !== false,
         crag_license_ok: env?.license_ok !== false,
         external_in_flight: Number.isFinite(extCount) && extCount > 0 ? Math.floor(extCount) : 0,
+        // Control-plane fact (never omitted): [] keeps the node a wildcard and clears a stale list.
+        model_allowlist: geminiAllowlists.get(node_id) || [],
       }
       if (!omitGeminiDynamic) {
         const quotaUtil = geminiSharedQuotaUtilPcts(env?.account, now)

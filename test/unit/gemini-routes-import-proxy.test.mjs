@@ -4,7 +4,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test, { after } from 'node:test'
-import { callGeminiHost, createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+import { WebSocket } from 'ws'
+import { callGeminiHost, createGeminiPanelHandler, createGeminiTerminal } from '../../src/lib/gemini/routes.mjs'
 
 import { Readable } from 'node:stream'
 import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../../src/lib/afo/gemini-mock.mjs'
@@ -749,12 +750,45 @@ test('Gemini config telemetry toggle, per-account tri-state override, Strategy 2
       assert.notEqual(resetRes.body.data.computer_profile.device.installation_id, origInstallId)
       assert.notEqual(resetRes.body.data.computer_profile.device.hardware_uuid, origHwUuid)
 
-      // 8. Authorize carries bound request_ip_address
+      // 8. Terminal login start carries bound request_ip_address
       hostCalls.length = 0
-      const authRes = await run('POST', `${root}/environments/${env1.id}/authorization`)
-      assert.equal(authRes.status, 200)
-      const authCall = hostCalls.find((c) => c.operation === 'authorize')
-      assert.equal(authCall.payload.request_ip_address, '198.51.100.20')
+      const termForIp = createGeminiTerminal({
+        proxyPool: () => ({
+          snapshot: () => ({ proxies }),
+          getProxyByIdWithAuth: (id) => {
+            const found = proxies.find((p) => p.id === id)
+            return found ? { url: found.url } : null
+          },
+        }),
+        callHost: (operation, payload) => {
+          hostCalls.push({ operation, payload })
+          if (operation === 'get') return hostStore.get(env1.id)
+          if (operation === 'terminal-start') return { ok: true }
+          if (operation === 'terminal-io') return { data: '', closed: true }
+          return {}
+        },
+      })
+      const ipTicket = await termForIp.issueTicket(env1.id, { login: true })
+      const ipServer = http.createServer()
+      ipServer.on('upgrade', (req, socket, head) => {
+        if (!termForIp.handleUpgrade(req, socket, head)) socket.destroy()
+      })
+      await new Promise((resolve) => ipServer.listen(0, '127.0.0.1', resolve))
+      try {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${ipServer.address().port}${root}/environments/${env1.id}/terminal/ws?ticket=${ipTicket.ticket}&cols=80&rows=24`,
+        )
+        await new Promise((resolve, reject) => {
+          ws.on('close', resolve)
+          ws.on('error', reject)
+        })
+      } finally {
+        await termForIp.close()
+        await new Promise((resolve) => ipServer.close(resolve))
+      }
+      const startCall = hostCalls.find((c) => c.operation === 'terminal-start')
+      assert.equal(startCall.payload.login, true)
+      assert.equal(startCall.payload.request_ip_address, '198.51.100.20')
     } finally {
       if (prevBin === undefined) delete process.env.KIN_COMPUTER_BIN
       else process.env.KIN_COMPUTER_BIN = prevBin
@@ -2451,24 +2485,29 @@ test('PUT /:id/authorization proxy switch does not mutate on-disk computerDir on
     assert.equal(diskProfileAfterOk.device.installation_id, initialProfile.device.installation_id)
     assert.equal(fs.readFileSync(path.join(etcDir, 'timezone'), 'utf8').trim(), 'America/New_York')
 
-    // 3. Interactive OAuth POST /:id/authorization fails closed when bound proxy is dead
+    // 3. Terminal login ticket fails closed when bound proxy is dead, and old POST /authorization is retired
     envState = { ...envState, proxy_id: 'px-dead' }
-    const deadLogin = await run('POST', `${root}/environments/${envId}/authorization`)
-    assert.equal(deadLogin.status, 409)
-    assert.equal(deadLogin.body.error.code, 'gemini_proxy_unavailable')
+    const deadTerm = createGeminiTerminal({
+      proxyPool: () => ({
+        snapshot: () => ({ proxies: Object.values(proxies) }),
+        getProxyByIdWithAuth: (id) => (proxies[id]?.status === 'ok' ? { url: proxies[id].url } : null),
+      }),
+      callHost: async () => envState,
+    })
+    await assert.rejects(() => deadTerm.issueTicket(envId, { login: true }), { code: 'gemini_proxy_unavailable' })
+    await deadTerm.close()
+    assert.equal((await run('POST', `${root}/environments/${envId}/authorization`)).status, 404)
 
-    // 4. Interactive OAuth PUT /:id/authorization with blank optional raw_json/refresh_token
-    //    must route to code exchange (`complete`), NOT get hijacked as RT reauth!
+    // 4. PUT /:id/authorization is now exclusively RT/JSON reauth and rejects blank raw_json/refresh_token
     envState = { ...envState, proxy_id: 'px-new' }
-    const codeExchange = await run('PUT', `${root}/environments/${envId}/authorization`, {
+    const blankRt = await run('PUT', `${root}/environments/${envId}/authorization`, {
       attempt_id: 'a1b2c3d4e5f60718',
       code: '4/0AX4XfWhCodeExchangeTest12345',
       raw_json: '',
       refresh_token: '   ',
     })
-    assert.equal(codeExchange.status, 200, JSON.stringify(codeExchange.body))
-    assert.equal(sentPayloads.at(-1)?.op, 'complete')
-    assert.equal(sentPayloads.at(-1)?.payload?.code, '4/0AX4XfWhCodeExchangeTest12345')
+    assert.equal(blankRt.status, 400, JSON.stringify(blankRt.body))
+    assert.equal(blankRt.body.error.code, 'gemini_oauth_import_invalid')
 
     // 5. POST /environments with top-level platform='windows' + refresh_token succeeds (OS platform
     //    does NOT collide with provider filtering) and builds a Windows profile.
@@ -2942,16 +2981,16 @@ async function authorizeThroughProxy(proxyFlags) {
       } catch {}
       seen.push({ op: req.url.replace(/^\//, ''), body })
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      if (req.url === '/authorize') {
-        res.end(
-          JSON.stringify({
-            attempt_id: 'attempt-1',
-            url:
-              'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=cid.apps.googleusercontent.com' +
-              '&code_challenge=challenge&code_challenge_method=S256' +
-              '&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=st',
-          }),
-        )
+      if (req.url === '/terminal-start') {
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (req.url === '/terminal-io') {
+        res.end(JSON.stringify({ data: '', closed: true }))
+        return
+      }
+      if (req.url === '/terminal-stop') {
+        res.end(JSON.stringify({}))
         return
       }
       res.end(JSON.stringify({ ...baseEnv, id: 'gemini-dns-only', proxy_id: 'px-dns-only', name: 'dns-only' }))
@@ -2961,26 +3000,44 @@ async function authorizeThroughProxy(proxyFlags) {
   const prevSock = process.env.KIN_GEMINI_HOST_SOCKET
   process.env.KIN_GEMINI_HOST_SOCKET = sockPath
   try {
-    const run = makePanel({
-      proxies: [
-        {
-          id: 'px-dns-only',
-          enabled: true,
-          status: 'ok',
-          owner_user_id: null,
-          url: 'socks5://user:pass@203.0.113.10:1080',
-          domain_forward: false,
-          dns_disable_svcb_https: true,
-          ...proxyFlags,
-        },
-      ],
+    const proxyDef = {
+      id: 'px-dns-only',
+      enabled: true,
+      status: 'ok',
+      owner_user_id: null,
+      url: 'socks5://user:pass@203.0.113.10:1080',
+      domain_forward: false,
+      dns_disable_svcb_https: true,
+      ...proxyFlags,
+    }
+    const term = createGeminiTerminal({
+      proxyPool: () => ({
+        snapshot: () => ({ proxies: [proxyDef] }),
+        getProxyByIdWithAuth: (id) => (id === proxyDef.id ? proxyDef : null),
+      }),
       callHost: callGeminiHost,
     })
+    const issued = await term.issueTicket('gemini-dns-only', { login: true })
+    assert.equal(issued.login, true)
+    const wsServer = http.createServer()
+    wsServer.on('upgrade', (req, socket, head) => {
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => wsServer.listen(0, '127.0.0.1', resolve))
+    try {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${wsServer.address().port}/api/panel/gemini/environments/gemini-dns-only/terminal/ws?ticket=${issued.ticket}&cols=80&rows=24`,
+      )
+      await new Promise((resolve, reject) => {
+        ws.on('close', resolve)
+        ws.on('error', reject)
+      })
+    } finally {
+      await term.close()
+      await new Promise((resolve) => wsServer.close(resolve))
+    }
 
-    const auth = await run('POST', `${root}/environments/gemini-dns-only/authorization`)
-    assert.equal(auth.status, 200, JSON.stringify(auth.body) + ' seen=' + JSON.stringify(seen.map((x) => x.op)))
-
-    return seen.find((c) => c.op === 'authorize')
+    return seen.find((c) => c.op === 'terminal-start')
   } finally {
     if (prevSock === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
     else process.env.KIN_GEMINI_HOST_SOCKET = prevSock
