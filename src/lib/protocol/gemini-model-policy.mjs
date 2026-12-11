@@ -1,14 +1,15 @@
 /**
- * Google / Antigravity model catalog and default thinking policy (SSOT, Policy v5).
+ * Google / Antigravity model catalog and default thinking policy (SSOT, Policy v6).
  * Persisted in settings key "gemini_model_policy" — isolated from Claude
  * `model_policy` and OpenAI `gpt_model_policy`.
  *
- * Scope: Google Gemini series (`gemini-*`) and Antigravity 3P models (`ag-claude-*`, `ag-gpt-*`).
+ * Scope: Google Gemini series (`gemini-*`) and Antigravity 3P models (`anti-claude-*`, `ag-gpt-*`).
  * Stored policy entries are folded to clean base model IDs;
  * default thinking effort is `medium` when available, otherwise the lowest discovered tier, unless disabled/pinned.
  */
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import {
+  ANTIGRAVITY_CLAUDE_PREFIX,
   ANTIGRAVITY_PREFIX,
   abstractGeminiModelId,
   canonicalizeAntigravityClaudeSlug,
@@ -38,7 +39,7 @@ export {
 
 const SETTINGS_KEY = 'gemini_model_policy'
 
-export const GEMINI_SEED_VERSION = 5
+export const GEMINI_SEED_VERSION = 6
 export const DEFAULT_GEMINI_EFFORT = 'medium'
 export const GEMINI_EFFORT_VALUES = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 const GEMINI_EFFORT_SET = new Set(GEMINI_EFFORT_VALUES)
@@ -244,10 +245,10 @@ const GEMINI_DEFAULT_SUPPORTED_4_RE = /^gemini-4-(?:neon|hydrogen|argon|carbon)(
 const GEMINI_DEFAULT_SUPPORTED_3_FLASH_RE = /^gemini-3\.(?:6|7|8)-flash(?:-(?:minimal|low|medium|high))?$/i
 const GEMINI_DEFAULT_SUPPORTED_31_PRO_RE = /^gemini-3\.1-pro(?:-(?:low|medium|high))?$/i
 const AG_DEFAULT_SUPPORTED_CLAUDE_RE =
-  /^ag-claude-(?:opus-4[-.]6|sonnet-4[-.]6|haiku-4[-.]5)(?:-thinking)?(?:-(?:minimal|low|medium|high|xhigh|extra-high|extra_high|max))?$/i
+  /^anti-claude-(?:opus-4[-.]6|sonnet-4[-.]6|haiku-4[-.]5)(?:-thinking)?(?:-(?:minimal|low|medium|high|xhigh|extra-high|extra_high|max))?$/i
 const AG_DEFAULT_SUPPORTED_GPT_OSS_RE = /^ag-gpt-oss-120b-medium$/i
 const THIRD_PARTY_SERIES_RE =
-  /^(?:ag-)?(?:claude-[a-z0-9][a-z0-9._-]{0,95}|(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))[a-z0-9._-]{0,95})$/i
+  /^(?:(?:anti-)?claude-[a-z0-9][a-z0-9._-]{0,95}|(?:ag-)?(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))[a-z0-9._-]{0,95})$/i
 const GEMINI_NANO_BANANA_2_IDS = new Set(['gemini-3.1-flash-image', 'nano-banana-2'])
 const GEMINI_VARIANT_SUFFIX_RE = /-(?:thinking|minimal|low|medium|high|xhigh|extra-high|max|ultra|latest)$/i
 const GEMINI_PREVIEW_SUFFIX_RE = /-preview(?:-\d{2}-\d{2})?$/i
@@ -323,7 +324,7 @@ function bareModelId(raw) {
 function isBlockedUpstreamId(raw) {
   const bare = bareModelId(raw)
   if (!bare) return false
-  const stripped = bare.toLowerCase().startsWith('ag-') ? bare.slice(3) : bare
+  const stripped = stripAntigravityPrefix(bare)
   return GEMINI_BLOCKED_UPSTREAM_RE.test(bare) || GEMINI_BLOCKED_UPSTREAM_RE.test(stripped)
 }
 
@@ -339,6 +340,7 @@ export function isAntigravityThirdPartyId(id) {
   if (raw.includes('/') && !/^(?:publishers\/[^/]+\/)?models\//i.test(raw)) return false
   const bare = bareModelId(raw)
   if (!bare || isBlockedUpstreamId(bare)) return false
+  if (/^(?:ag|antigravity)-claude-/i.test(bare)) return false
   if (bare.endsWith('-') || bare.endsWith('.')) return false
   return THIRD_PARTY_SERIES_RE.test(bare)
 }
@@ -347,7 +349,8 @@ export function isAntigravityPolicyModelId(id) {
   const bare = bareModelId(id)
   if (!bare || isBlockedUpstreamId(bare)) return false
   if (isGeminiSeriesId(bare)) return true
-  return /^ag-/i.test(bare) && isAntigravityThirdPartyId(bare)
+  if (/^(?:ag|antigravity)-claude-/i.test(bare)) return false
+  return (/^anti-claude-/i.test(bare) || /^ag-/i.test(bare)) && isAntigravityThirdPartyId(bare)
 }
 
 export function canonicalGeminiPolicyId(rawId) {
@@ -359,7 +362,7 @@ export function canonicalGeminiPolicyId(rawId) {
   if (isAntigravityThirdPartyId(bare)) {
     const stripped = stripAntigravityPrefix(bare)
     if (isAntigravityClaudeBase(stripped)) {
-      return `${ANTIGRAVITY_PREFIX}${abstractGeminiModelId(stripped, 'anthropic').baseId}`
+      return `${ANTIGRAVITY_CLAUDE_PREFIX}${abstractGeminiModelId(stripped, 'anthropic').baseId}`
     }
     return bare.toLowerCase().startsWith(ANTIGRAVITY_PREFIX) ? bare : `${ANTIGRAVITY_PREFIX}${bare}`
   }
@@ -440,10 +443,7 @@ function cleanAliases(list) {
 }
 
 function policyModelProviderOf(id) {
-  const lower = String(id || '')
-    .trim()
-    .toLowerCase()
-  const core = lower.startsWith(ANTIGRAVITY_PREFIX) ? lower.slice(ANTIGRAVITY_PREFIX.length) : lower
+  const core = stripAntigravityPrefix(String(id || '')).toLowerCase()
   if (core.startsWith('claude-')) return 'anthropic'
   if (/^(?:gpt-|chatgpt-|codex-|o[1-9](?:-|$))/.test(core)) return 'openai'
   return 'google'
@@ -639,7 +639,7 @@ export function seedGeminiPolicy() {
       },
     ],
     [
-      'ag-claude-opus-4-6',
+      'anti-claude-opus-4-6',
       {
         display_name: 'Claude Opus 4.6',
         family: 'claude',
@@ -648,7 +648,7 @@ export function seedGeminiPolicy() {
       },
     ],
     [
-      'ag-claude-sonnet-4-6',
+      'anti-claude-sonnet-4-6',
       {
         display_name: 'Claude Sonnet 4.6',
         family: 'claude',
@@ -657,7 +657,7 @@ export function seedGeminiPolicy() {
       },
     ],
     [
-      'ag-claude-haiku-4-5',
+      'anti-claude-haiku-4-5',
       {
         display_name: 'Claude Haiku 4.5',
         family: 'claude',
@@ -893,6 +893,22 @@ function migratePreferredDefaults(models) {
   }
 }
 
+function migrateLegacyAgClaudePolicyModels(rawModels) {
+  if (!rawModels || typeof rawModels !== 'object') return {}
+  const migrated = { ...rawModels }
+  for (const [rawId, row] of Object.entries(rawModels)) {
+    const trimmed = String(rawId || '').trim()
+    if (!/^ag-claude-/i.test(trimmed)) continue
+    const suffix = trimmed.slice('ag-claude-'.length)
+    const nextId = `${ANTIGRAVITY_CLAUDE_PREFIX}claude-${suffix}`
+    if (!Object.hasOwn(migrated, nextId) && row && typeof row === 'object') {
+      migrated[nextId] = { ...row, id: nextId }
+    }
+    delete migrated[rawId]
+  }
+  return migrated
+}
+
 export function loadGeminiModelPolicy({ force = false } = {}) {
   if (loaded && !force) return structuredClone(policy)
   try {
@@ -900,12 +916,13 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
     if (stored && typeof stored === 'object' && stored.models && typeof stored.models === 'object') {
       const storedSeedVersion = Number(stored.seed_version) || 0
       const needsMigration = storedSeedVersion < GEMINI_SEED_VERSION
+      const rawStoredModels = storedSeedVersion < 6 ? migrateLegacyAgClaudePolicyModels(stored.models) : stored.models
       const isPanelSource = stored.source === 'panel'
       const isLegacySeedMigration = storedSeedVersion < 3
       const shouldMigrateDefaults = isLegacySeedMigration && !isPanelSource
       if (shouldMigrateDefaults) {
         const seed = seedGeminiPolicy()
-        const normalized = normalizeStoredModels(stored.models, {
+        const normalized = normalizeStoredModels(rawStoredModels, {
           mergeSeed: true,
         })
         for (const [id, row] of Object.entries(normalized)) {
@@ -942,7 +959,7 @@ export function loadGeminiModelPolicy({ force = false } = {}) {
         persist()
       } else if (needsMigration) {
         const seed = seedGeminiPolicy()
-        const normalized = normalizeStoredModels(stored.models, {
+        const normalized = normalizeStoredModels(rawStoredModels, {
           mergeSeed: false,
           preserveSavedDefaults: storedSeedVersion < 4,
         })
@@ -1243,7 +1260,7 @@ export function isGeminiModelEnabled(policyOrModelId, maybeModelId, { effort = n
     rawModelId = policyOrModelId
   }
   const bare = bareModelId(rawModelId)
-  if (!bare || isBlockedUpstreamId(bare)) return false
+  if (!bare || isBlockedUpstreamId(bare) || /^(?:ag|antigravity)-claude-/i.test(bare)) return false
   const canonical = resolveCanonicalGeminiModelId(bare, { policy: activePolicy })
   if (canonical.provider !== 'google' && activePolicy?.allow_third_party_models !== true) {
     return false
@@ -1375,7 +1392,7 @@ export function buildGeminiPublicModelEntry(
 
   const resolvedOwnedBy =
     ownedBy ||
-    (lowerRaw.startsWith('ag-claude-') || lowerRaw.startsWith('claude-')
+    (lowerRaw.startsWith('anti-claude-') || lowerRaw.startsWith('claude-')
       ? 'anthropic'
       : lowerRaw.startsWith('ag-gpt-') ||
           lowerRaw.startsWith('ag-o') ||
@@ -1389,9 +1406,13 @@ export function buildGeminiPublicModelEntry(
   const publicId =
     canonical?.canonicalId && canonical.provider !== 'google'
       ? canonical.canonicalId
-      : raw.toLowerCase().startsWith(ANTIGRAVITY_PREFIX)
-        ? raw
-        : `${ANTIGRAVITY_PREFIX}${raw}`
+      : resolvedOwnedBy === 'anthropic'
+        ? raw.toLowerCase().startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+          ? raw
+          : `${ANTIGRAVITY_CLAUDE_PREFIX}${raw}`
+        : raw.toLowerCase().startsWith(ANTIGRAVITY_PREFIX)
+          ? raw
+          : `${ANTIGRAVITY_PREFIX}${raw}`
   const seed = seedGeminiPolicy().models
   const row = findPolicyRow(publicId, activePolicy) || seed[publicId] || null
   const unprefixedLower = canonicalizeAntigravityClaudeSlug(stripAntigravityPrefix(publicId)).toLowerCase()
@@ -1683,9 +1704,23 @@ export function resolveCanonicalGeminiModelId(rawModelId, { policy: customPolicy
   const aliased = resolveGeminiModelAlias(bare, { aliasMap })
   const lowerAliased = aliased.toLowerCase()
 
+  if (/^(?:ag|antigravity)-claude-/i.test(lowerAliased)) {
+    return {
+      rawId: raw,
+      canonicalId: '',
+      baseId: '',
+      provider: 'anthropic',
+      family: 'claude',
+      impliedEffort: null,
+      isTiered: false,
+    }
+  }
+
   if (
     isGoogleGeminiBase(aliased) ||
-    (!lowerAliased.startsWith('ag-') && (isGeminiSeriesId(aliased) || GEMINI_NANO_BANANA_2_IDS.has(lowerAliased)))
+    (!lowerAliased.startsWith('ag-') &&
+      !lowerAliased.startsWith('anti-') &&
+      (isGeminiSeriesId(aliased) || GEMINI_NANO_BANANA_2_IDS.has(lowerAliased)))
   ) {
     const abs = isGoogleGeminiBase(aliased) ? abstractGeminiModelId(aliased, 'google') : null
     const candidateBase = abs ? abs.baseId : aliased
@@ -1715,7 +1750,7 @@ export function resolveCanonicalGeminiModelId(rawModelId, { policy: customPolicy
     const abs = abstractGeminiModelId(unprefixed, 'anthropic')
     return {
       rawId: raw,
-      canonicalId: `${ANTIGRAVITY_PREFIX}${abs.baseId}`,
+      canonicalId: `${ANTIGRAVITY_CLAUDE_PREFIX}${abs.baseId}`,
       baseId: abs.baseId,
       provider,
       family,

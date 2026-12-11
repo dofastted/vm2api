@@ -4,6 +4,8 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
+import { projectGeminiQuotaAccount } from '../../src/lib/gemini/quota-admission.mjs'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
@@ -180,4 +182,145 @@ test('classifyErrorClass keeps recoverable Google verification/location errors o
     'permanent_ban',
   )
   assert.equal(classifyErrorClass({ status: 403, errorCode: 'account_suspended' }), 'permanent_ban')
+})
+
+test('verification_required account preserves eligibility, is excluded from catalog(), syncs unschedulable, and pushes immediate telemetry', async () => {
+  const projected = projectGeminiQuotaAccount({
+    state: 'ok',
+    eligibility: 'verification_required',
+    ineligible: true,
+    checked_at: '2026-12-10T00:00:00Z',
+    quotas: [],
+    quota_groups: [],
+  })
+  assert.equal(projected.state, 'ok')
+  assert.equal(projected.eligibility, 'verification_required')
+  assert.equal(projected.ineligible, true)
+  assert.equal(projected.checked_at, '2026-12-10T00:00:00Z')
+
+  const enqueued = []
+  const pushed = []
+  let snapNodes = []
+  const mockRuntime = {
+    lastSnapshot: {
+      get nodes() {
+        return snapNodes
+      },
+    },
+    invalidateGeminiEnvsCache() {},
+    enqueueTelemetry(updates) {
+      enqueued.push(...updates)
+    },
+    async pushTelemetryNow(updates = null) {
+      if (Array.isArray(updates)) pushed.push(...updates)
+      return { ok: true, updated: updates?.length || 0 }
+    },
+    async syncConfigNow() {},
+    async refreshActiveNodePenaltiesAsync() {},
+    async acquireNode() {
+      throw new Error('should not acquire verification_required node')
+    },
+  }
+
+  let envVerifyState = {
+    id: 'env-verify-1',
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models_discovered: true,
+    models: ['gemini-4-neon'],
+    account: {
+      state: 'ok',
+      eligibility: 'verification_required',
+      checked_at: '2026-12-10T00:00:00Z',
+      quotas: [],
+      quota_groups: [],
+    },
+  }
+  const envHealthyState = {
+    id: 'env-healthy-1',
+    proxy_id: 'px-2',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    models_discovered: true,
+    models: ['gemini-4-neon'],
+    account: {
+      state: 'ok',
+      eligibility: 'eligible',
+      quotas: [],
+      quota_groups: [],
+    },
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: mockRuntime,
+    callHost: async (op) => {
+      if (op === 'list') {
+        return { payload_state: 'installed', environments: [envVerifyState, envHealthyState] }
+      }
+      if (op === 'get') return envVerifyState
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('stream should not be called')
+    },
+    resolveProxy: () => 'socks5h://192.0.2.10:1080',
+  })
+
+  // 1. catalog() (default includeUnschedulable=false) excludes verification_required accounts
+  const cat = await scheduler.catalog()
+  assert.deepEqual(
+    cat.accounts.map((a) => a.id),
+    ['env-healthy-1'],
+  )
+  // 2. listEnvironments reflects unschedulable state synced on discovery & pushed telemetry
+  assert.ok(
+    pushed.some(
+      (u) =>
+        u.node_key === 'gemini_env:env-verify-1' &&
+        u.schedulable === false &&
+        u.unschedulable_reason === 'verification_required',
+    ),
+  )
+  assert.ok(
+    enqueued.some(
+      (u) =>
+        u.node_key === 'gemini_env:env-verify-1' &&
+        u.schedulable === false &&
+        u.unschedulable_reason === 'verification_required',
+    ),
+  )
+
+  // 3. Account recovery transitions back to schedulable=true
+  pushed.length = 0
+  envVerifyState = {
+    ...envVerifyState,
+    account: { state: 'ok', eligibility: 'eligible', quotas: [], quota_groups: [] },
+  }
+  const catAfter = await scheduler.catalog()
+  assert.deepEqual(
+    catAfter.accounts.map((a) => a.id),
+    ['env-verify-1', 'env-healthy-1'],
+  )
+  assert.ok(
+    pushed.some(
+      (u) => u.node_key === 'gemini_env:env-verify-1' && u.schedulable === true && u.unschedulable_reason === null,
+    ),
+  )
+
+  // 4. Missing snapshot triggers ensureEnvironmentsSynced -> marks verification_required unschedulable immediately
+  snapNodes = []
+  envVerifyState = {
+    ...envVerifyState,
+    account: {
+      state: 'ok',
+      eligibility: 'verification_required',
+      checked_at: '2026-12-10T01:00:00Z',
+      quotas: [],
+      quota_groups: [],
+    },
+  }
+  const catFull = await scheduler.catalog({ includeUnschedulable: true })
+  const verifyRow = catFull.accounts.find((a) => a.id === 'env-verify-1')
+  assert.equal(verifyRow?.eligibility, 'verification_required')
 })

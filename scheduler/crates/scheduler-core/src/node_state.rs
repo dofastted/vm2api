@@ -1274,6 +1274,12 @@ pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
         || lower.contains("hard_fault")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
 }
 
 fn is_quota_park_reason(reason: Option<&str>) -> bool {
