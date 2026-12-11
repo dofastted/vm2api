@@ -72,6 +72,7 @@ function makeHarness({
   kvmProbeResult = { ok: true, accel: 'kvm', error: null },
   proxies = [],
   callGeminiHost = null,
+  startSlotResult = { ok: true, mode: 'mock' },
 } = {}) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-afo-runway-'))
   seedKernelTemplates(project)
@@ -90,7 +91,12 @@ function makeHarness({
   // The fixture proxies sit on TEST-NET (198.51.100.10), so a real lookup only waits out
   // geo_timeout_ms (8s) per call before failing. Fail the same way without leaving the machine.
   const offlineGeo = async () => ({ ok: false, error: 'offline' })
-  const proxyPool = new ProxyPool({ geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
+  // The pool only needs somewhere to persist; the PG18 singleton is not opened in this unit.
+  const stubDb = {
+    prepare: () => ({ all: () => [], get: () => undefined, run: () => ({ changes: 1 }) }),
+    exec: () => {},
+  }
+  const proxyPool = new ProxyPool({ db: stubDb, geoLookup: offlineGeo, geoV6Lookup: offlineGeo })
   proxyPool.state = {
     config: { bind_limit: 5, ipv6_enabled: false },
     proxies: proxies.map((p) => ({
@@ -151,7 +157,7 @@ function makeHarness({
     probeLocalKvm: async () => kvmProbeResult,
     startSlotReady: async (vm, _root, opts) => {
       startCalls.push({ vmId: vm.id, kernel: vm.kernel, runtime: vm.runtime?.type, opts })
-      return { ok: true, mode: 'mock' }
+      return startSlotResult
     },
     ...(callGeminiHost ? { callGeminiHost } : {}),
     requireAuth(req) {
@@ -469,6 +475,100 @@ test('AFO integration VM lifecycle: crag-debian13 KVM default, CRAG seat bind, p
     assert.equal(h.supplierTagStore.get('vm', vm1.id), null)
   } finally {
     h.cleanup()
+  }
+})
+
+test('AFO create keeps crag-debian13 on CRAG when the start is refused, and a refusal never blocks the create', async () => {
+  const refusals = [
+    { code: 'license_required', error: 'CRAG license required' },
+    { code: 'slot_limit_reached', error: 'CRAG slot limit reached' },
+    { code: 'crag_subscription_unavailable', error: 'CRAG subscription unavailable' },
+    { code: 'crag_subscription_authority_unavailable', error: 'CRAG authority unavailable' },
+  ]
+  for (const refusal of refusals) {
+    const h = makeHarness({
+      env: { VM2API_BACKEND_MODE: 'afo' },
+      proxies: [{ id: 'px-plat-1', owner_user_id: null }],
+      startSlotResult: { ok: false, ...refusal },
+    })
+    try {
+      // `dataplane: 'wrap'` is the free kernel; crag-debian13 must still land on CRAG.
+      const created = await h.callIntegration('POST', '/api/integration/v1/vms', {
+        name: 'afo-crag',
+        dataplane: 'wrap',
+      })
+      assert.equal(created.status, 200, `${refusal.code}: ${JSON.stringify(created.body)}`)
+      const vm = created.body.data.vm
+      assert.equal(vm.kernel, 'crag-debian13', refusal.code)
+      assert.equal(vm.dataplane, 'crag', refusal.code)
+      assert.equal(created.body.data.start_error, refusal.error, refusal.code)
+      const stored = JSON.parse(fs.readFileSync(path.join(h.project, 'vms', `${vm.id}.json`), 'utf8'))
+      assert.equal(stored.dataplane, 'crag', refusal.code)
+      assert.equal(stored.crag_kernel_version, 'v2', refusal.code)
+      assert.equal(stored.status, 'stopped', refusal.code)
+      assert.notEqual(stored.unschedulable?.reason, 'runtime_start_failed', refusal.code)
+    } finally {
+      h.cleanup()
+    }
+  }
+
+  // A refusal that is not about CRAG authorization is a real start failure: the slot is marked
+  // failed, but it is still a CRAG slot and not a cli-node one.
+  const h = makeHarness({
+    env: { VM2API_BACKEND_MODE: 'afo' },
+    proxies: [{ id: 'px-plat-1', owner_user_id: null }],
+    startSlotResult: { ok: false, code: 'vm_runtime_failed', error: 'qemu exited' },
+  })
+  try {
+    const created = await h.callIntegration('POST', '/api/integration/v1/vms', { name: 'afo-crag' })
+    assert.equal(created.status, 200, JSON.stringify(created.body))
+    const stored = JSON.parse(fs.readFileSync(path.join(h.project, 'vms', `${created.body.data.vm.id}.json`), 'utf8'))
+    assert.equal(stored.dataplane, 'crag')
+    assert.equal(stored.status, 'error')
+    assert.equal(stored.unschedulable?.reason, 'runtime_start_failed')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('AFO create without KVM may fall back to docker but never to the free kernel, and an explicit kvm request fails closed', async () => {
+  const noKvm = { ok: false, accel: null, error: 'no /dev/kvm' }
+  // No runtime requested: auto resolves to docker. That is a runtime fallback, the kernel stays CRAG.
+  const auto = makeHarness({
+    env: { VM2API_BACKEND_MODE: 'afo' },
+    withErofs: true,
+    kvmProbeResult: noKvm,
+    proxies: [{ id: 'px-plat-1', owner_user_id: null }],
+  })
+  try {
+    const created = await auto.callIntegration('POST', '/api/integration/v1/vms', { name: 'afo-docker' })
+    assert.equal(created.status, 200, JSON.stringify(created.body))
+    assert.equal(created.body.data.vm.runtime_type, 'docker')
+    assert.equal(created.body.data.vm.kernel, 'crag-debian13')
+    assert.equal(created.body.data.vm.dataplane, 'crag')
+  } finally {
+    auto.cleanup()
+  }
+
+  // runtime_type kvm asked for explicitly: no silent docker, no half-created record.
+  const explicit = makeHarness({
+    env: { VM2API_BACKEND_MODE: 'afo' },
+    withErofs: true,
+    kvmProbeResult: noKvm,
+    proxies: [{ id: 'px-plat-1', owner_user_id: null }],
+  })
+  try {
+    const refused = await explicit.callIntegration('POST', '/api/integration/v1/vms', {
+      name: 'afo-kvm',
+      runtime_type: 'kvm',
+    })
+    assert.equal(refused.status, 409, JSON.stringify(refused.body))
+    assert.equal(refused.body.error.code, 'kvm_unavailable')
+    const listed = await explicit.callIntegration('GET', '/api/integration/v1/vms?refresh=1')
+    assert.equal(listed.body.data.items.length, 0)
+    assert.equal(explicit.startCalls.length, 0)
+  } finally {
+    explicit.cleanup()
   }
 })
 
