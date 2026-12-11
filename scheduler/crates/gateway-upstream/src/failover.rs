@@ -2335,6 +2335,7 @@ impl FailoverRunner {
         let skip_session_gate = resolved_session.session_id_source.is_none() || is_ephemeral_probe;
         let now_ms = self.engine.now_ms();
         let keep_pin_on_model_gate = crate::unified::keep_pin_on_model_gate_enabled(routing_raw);
+        let session_affinity_first = crate::unified::session_affinity_first_enabled(routing_raw);
         let mut model_gated_node_keys = crate::unified::collect_model_gated_nodes_for_request(
             self.fleet_store.as_ref(),
             req.model.as_str(),
@@ -2396,7 +2397,7 @@ impl FailoverRunner {
             keep_pin_on_model_gate,
             model_gated_node_keys,
             skip_session_gate,
-            session_affinity_first: true,
+            session_affinity_first,
             continuing_node_keys,
             quota_group: None,
             is_large_cold: req.is_large_cold,

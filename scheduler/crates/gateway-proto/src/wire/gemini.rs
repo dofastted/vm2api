@@ -2224,7 +2224,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. } => {}
+            FlatStreamEvent::ThinkingStart { .. } | FlatStreamEvent::TextCitation { .. } => {}
             FlatStreamEvent::SealedThinking {
                 sealed:
                     SealedBlob::Opaque {

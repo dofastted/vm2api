@@ -9,7 +9,7 @@
 //!    identifier/path/redaction restoration across per-slot or cross-platform failovers.
 //! 4. [`FlatTextVisitor`] mutates only writable text slices while shielding code fences (` ``` ` + `` ` ``)
 //!    and `<pasted_content id="xxxx">` in a single non-recursive pass.
-//! 5. [`FlatStreamEvent`] (16 variants) + [`FlatResultCollector`] guarantee 100% streaming and
+//! 5. [`FlatStreamEvent`] (17 variants) + [`FlatResultCollector`] guarantee 100% streaming and
 //!    non-streaming response symmetry.
 
 pub mod draft;

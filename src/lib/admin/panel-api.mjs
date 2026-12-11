@@ -100,7 +100,7 @@ import { kernelFaults } from '../transport/rust-kernel-client.mjs'
 import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
-import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
 import { activeHoursZoneOf, evaluateActiveHours } from '../pool/active-hours.mjs'
 import {
   evaluateAccount,
@@ -2708,11 +2708,24 @@ function enrichVm(v, accountQuota, active, extras = {}) {
       ? rawNodePenalty
       : null
   const resetPriority = extras.routingConfig?.pool?.reset_priority !== false
+  const scheduleNow = Date.now()
+  const liveSchedNode =
+    extras.liveNodesByKey instanceof Map
+      ? extras.liveNodesByKey.get(formatNodeKey(isCodex ? 'codex_vm' : 'claude_vm', v.id)) || null
+      : null
+  const liveReset7dMs = liveSchedNode?.quota_reset_7d_at_ms ?? null
   const scheduleLevel = isCodex
-    ? codexScheduleLevel(v, Date.now(), undefined, { resetPriority })
+    ? codexScheduleLevel(v, scheduleNow, undefined, { resetPriority, fallbackResetAt: liveReset7dMs })
     : resolveCredentialScheduleLevel({
+        vm: v,
         manualLevel: v.schedule_level_manual,
-        unified: acc?.unified || {},
+        resetAt: resolveVmWeeklyResetAt({
+          vm: v,
+          unified: acc?.unified || v?.unified || {},
+          liveReset7dMs,
+          now: scheduleNow,
+        }),
+        now: scheduleNow,
         resetPriority,
       })
   // OpenAI quota mirrors are observations; admission uses the current raw windows and policy.

@@ -4816,6 +4816,14 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                             }
                         }
                     }
+                    "citations_delta" => {
+                        if let Some(citation) = delta.get("citation").filter(|c| !c.is_null()) {
+                            out.push(FlatStreamEvent::TextCitation {
+                                index,
+                                citation: citation.clone(),
+                            });
+                        }
+                    }
                     "thinking_delta" => {
                         if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
                             if !t.is_empty() {
@@ -5089,6 +5097,14 @@ impl ClaudeUpstreamEventDecoder {
                         });
                     }
                 }
+                if let Some(initial_citations) = cb.get("citations").and_then(Value::as_array) {
+                    for citation in initial_citations.iter().filter(|c| !c.is_null()) {
+                        out.push(FlatStreamEvent::TextCitation {
+                            index,
+                            citation: citation.clone(),
+                        });
+                    }
+                }
                 let initial_sig = cb
                     .get("signature")
                     .and_then(Value::as_str)
@@ -5189,6 +5205,18 @@ impl ClaudeUpstreamEventDecoder {
                 });
             }
             "web_search_tool_result" | "search_result" => {
+                // `web_search_tool_result` is an Anthropic content block: keep it opaque so the
+                // Anthropic encoder/renderer echo it 1:1 (and restore `tool_use_id`), while
+                // `SearchResult` still feeds cross-protocol grounding consumers.
+                if cb_type == "web_search_tool_result" {
+                    out.push(FlatStreamEvent::SealedThinking {
+                        index,
+                        sealed: SealedBlob::Opaque {
+                            proto: VendorProto::Anthropic,
+                            payload: Value::Object(cb.clone()),
+                        },
+                    });
+                }
                 let query = cb.get("query").and_then(Value::as_str).map(str::to_owned);
                 out.push(FlatStreamEvent::SearchResult {
                     index,
@@ -5324,6 +5352,10 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
     let reasoning_tokens = usage_obj
         .get("thinking_output_tokens")
         .and_then(Value::as_u64);
+    let web_search_requests = usage_obj
+        .get("server_tool_use")
+        .and_then(|s| s.get("web_search_requests"))
+        .and_then(Value::as_u64);
 
     if input_tokens.is_none()
         && output_tokens.is_none()
@@ -5332,6 +5364,7 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
         && cache_creation_5m_tokens.is_none()
         && cache_creation_1h_tokens.is_none()
         && reasoning_tokens.is_none()
+        && web_search_requests.is_none()
     {
         return None;
     }
@@ -5344,6 +5377,7 @@ fn parse_anthropic_usage(usage_obj: &Map<String, Value>) -> Option<FlatUsage> {
         cache_creation_5m_tokens,
         cache_creation_1h_tokens,
         reasoning_tokens,
+        web_search_requests,
     })
 }
 
@@ -8893,5 +8927,168 @@ mod tests {
             sanitize_turn_output_config(&format_only, true).is_none(),
             "format-only per-turn output_config must collapse to None"
         );
+    }
+
+    #[test]
+    fn cc_native_decoder_preserves_web_search_tool_result_citations_and_usage() {
+        use crate::UpstreamEventDecoder;
+
+        let mut dec = ClaudeUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        let frames = [
+            (
+                Some("message_start"),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_ws_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "content": [],
+                        "usage": { "input_tokens": 120, "output_tokens": 1 }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_ws_1",
+                        "name": "web_search",
+                        "input": {}
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"query\":\"rust 1.86\"}" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_ws_1",
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_content": "enc_ws_payload_123",
+                            "page_age": "1d"
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 1 }).to_string(),
+            ),
+            (
+                Some("content_block_start"),
+                json!({
+                    "type": "content_block_start",
+                    "index": 2,
+                    "content_block": { "type": "text", "text": "" }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": { "type": "text_delta", "text": "Rust 1.86 is out." }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_delta"),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 2,
+                    "delta": {
+                        "type": "citations_delta",
+                        "citation": {
+                            "type": "web_search_result_location",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_index": "enc_idx_1",
+                            "cited_text": "Rust 1.86 is out."
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("content_block_stop"),
+                json!({ "type": "content_block_stop", "index": 2 }).to_string(),
+            ),
+            (
+                Some("message_delta"),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                    "usage": {
+                        "output_tokens": 42,
+                        "server_tool_use": { "web_search_requests": 1 }
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                Some("message_stop"),
+                json!({ "type": "message_stop" }).to_string(),
+            ),
+        ];
+
+        for (ev, data) in &frames {
+            dec.decode_chunk(ev.as_deref(), data, &mut events).unwrap();
+        }
+        dec.finish(&mut events).unwrap();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque { proto: VendorProto::Anthropic, payload }
+            } if payload["type"] == "server_tool_use" && payload["input"]["query"] == "rust 1.86"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::Opaque { proto: VendorProto::Anthropic, payload }
+            } if payload["type"] == "web_search_tool_result"
+                && payload["tool_use_id"] == "srvtoolu_ws_1"
+                && payload["content"][0]["encrypted_content"] == "enc_ws_payload_123"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::TextCitation { index: 2, citation }
+                if citation["type"] == "web_search_result_location"
+                    && citation["encrypted_index"] == "enc_idx_1"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::Usage(u) if u.web_search_requests == Some(1) && u.output_tokens == Some(42)
+        )));
     }
 }
