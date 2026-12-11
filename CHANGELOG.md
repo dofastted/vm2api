@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.177 — 2026-12-12 · 集群：蓝绿切换后排空中的控制器不再删掉新 leader 的中继 socket；健康检查不再因会话池被占满就把节点判为不健康（#3963，接管 #3921）
+
+- **排空中的控制器不再碰 leader 的中继 socket**（#3921 panjinhe，接管为 #3963）：
+  - 改前：蓝绿切换后，已交出 leader 身份的控制器仍会调用 `ensureSlotRelays` 重建中继。`SocketRelay.start()` 被拒后，`ensureSlotRelays` 的 catch 里对从没绑定过的中继调用默认的 `stop()`，此时记录的 inode 为空，`rmSync` 把新 leader 刚绑好的 `kernel.sock` / `worker.sock` 删掉，该槽的所有 kernel / worker 调用随即 `ECONNREFUSED`。我在 dev 上用最小脚本复现：`leaderSocketAfterStop: false`。
+  - 改后：`SocketRelay` 新增 `canBind`（`ClusterManager` 默认跟随 `handoverRole() === 'leader'`），非 leader 的 `start()` / `restart()` 抛 `relay_not_leader`；从没绑定过的中继 `stop()` 不再 unlink；判断“路径上是不是我们的文件”由 inode 改为 inode + dev + ctime（对端先 unlink 再绑定，常会拿到刚释放的同一个 inode 号）；`ensureSlotRelays` 的失败清理与 `dropSlotRelays` 在非 leader 身上不再删除文件。复现脚本在合并树上得到 `leaderSocketAfterStop: true`。
+- **健康检查不再因“忙”重启或否定节点**（同一 PR 的后续提交）：
+  - 改前：SSH 会话池的 5 个长连接名额全被活着的中继流占住时，本地 `/_ping` 排在它们后面超时，健康检查报 `docker.ok=false`，`placement.mjs` / `auto-placement.mjs` 因此跳过一个只是忙的节点（这一行为在该 PR 之前就存在）。
+  - 改后：中继仍占着自己的路径且长连接名额已满时，报 `ok: true` 并带 `relay: { busy: true, error }`，不重启中继；中继确实丢了路径（不是我们的文件、或没人监听）才在 leader 上重绑，非 leader 只报告不重绑；其它错误（例如超时）只报告，不重启，以免切断健康的连接。
+  - 影响提示：集群节点的健康视图里可能出现 `relay.busy`；非 leader 控制器遇到被占用或丢失的中继路径会报 `relay_not_leader` 或不可用，而不是自己重建。
+- **接管时补测试**（只改测试，不改生产代码）：作者的 14 条规则里，原用例只拦下 6 条；补了 `restart()` 在失去 leader 身份后必须拒绝且不先停掉自己、`stop()` 遇到“同 inode 号、新 ctime”的文件不删、`ClusterManager` 默认 `canBind` 跟随蓝绿角色、健康检查本身不在非 leader 上调用 `restart()`、非 leader 在会话池被占满时仍把已丢失的中继报为不可用，加上这些后 14 条里 11 条被拦下；剩下 3 条（两条重复防线、一条在关闭链路下等价的变异）已在 PR 里说明。
+- **验证**（合并提交，v2.0.176 之上仅 #3963；验证基线 `origin/dev` `81503d2fd`）：
+  - `npm run test:ci` 302/302；`cluster-bridge-lifecycle` 27/27（dev 基线 14/14）、`cluster-node-edit-input` 11/11、`cluster-direct-link` 9/9、`cluster-edit-routes` 9/9、`cluster-placement` 35/35、`cluster-docker-relay-purpose` 3/3、`cluster` 24/24、`handover` 13/13、`remote-fs` 4/4、`unix-bridge` 10/10、`slot-recovery` 29/29；`cluster-node-edit` 0/1 与 `panel-vm-delete` 8/10 在 dev 基线上就失败，与本版无关。
+  - 未验证：真实蓝绿切换（两个控制器、真实 SIGUSR1 / SIGUSR2）与真实 SSH 节点；`ph24`；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.176 — 2026-12-12 · 面板 `codex.user_agent` 现在同样作用于控制面自己发往上游的 Codex 请求（#3955）
 
 - **Codex：面板手填的上游 User-Agent，覆盖控制面自己发往 OpenAI 的请求**（#3955）：
