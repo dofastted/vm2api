@@ -3,6 +3,7 @@ import {
   ccEntrypointFromCompat,
   cchEnabledFromCompat,
   preservePrunedToolResultsFromCompat,
+  preserveThinkingSignaturesFromCompat,
   toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 
@@ -31,6 +32,21 @@ describe('tool call history pruning cache settings', () => {
     expect(
       preservePrunedToolResultsFromCompat({
         preserve_pruned_tool_results: true,
+      })
+    ).toBe(true)
+  })
+
+  it('defaults preserve_thinking_signatures to false and honors explicit true', () => {
+    expect(preserveThinkingSignaturesFromCompat(undefined)).toBe(false)
+    expect(preserveThinkingSignaturesFromCompat({})).toBe(false)
+    expect(
+      preserveThinkingSignaturesFromCompat({
+        preserve_thinking_signatures: false,
+      })
+    ).toBe(false)
+    expect(
+      preserveThinkingSignaturesFromCompat({
+        preserve_thinking_signatures: true,
       })
     ).toBe(true)
   })

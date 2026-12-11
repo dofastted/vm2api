@@ -17,6 +17,7 @@ import {
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
+  preserveThinkingSignaturesFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
   toolResultPruneCacheMibFromCompat,
@@ -487,6 +488,8 @@ export function buildRoutingSavePayload(
         cragDropForeignThinkingFromCompat(compat)
       ),
       preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
+      preserve_thinking_signatures:
+        preserveThinkingSignaturesFromCompat(compat),
       tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
     }
   }

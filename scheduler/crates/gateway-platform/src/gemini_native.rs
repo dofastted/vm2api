@@ -450,8 +450,10 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     }
                     let valid_sig = valid_gemini_signature_str(signature.as_ref(), ctx);
-                    let drop_unverified_thought =
-                        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+                    let preserve_sigs =
+                        ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+                    let drop_unverified_thought = !preserve_sigs
+                        && (ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip);
                     if drop_unverified_thought && valid_sig.is_none() {
                         if let Some(reminders) = mid_turn_reminders.remove(&idx) {
                             for rem in reminders {
@@ -1064,24 +1066,33 @@ fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
 
 fn valid_gemini_signature_str(sig: Option<&VendorSignature>, ctx: &SlotContext) -> Option<String> {
     let s = sig?;
-    if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
-        return None;
-    }
-    let require_known_owner =
-        ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
-    if require_known_owner {
-        let target_acct = ctx.account_id.trim();
-        let owner = s
-            .origin_account_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|o| !o.is_empty());
-        if target_acct.is_empty() || owner != Some(target_acct) {
+    let preserve_sigs = ctx.preserve_thinking_signatures && !ctx.needs_signature_strip;
+    if preserve_sigs {
+        if s.proto != VendorProto::Gemini {
             return None;
+        }
+    } else {
+        if !s.matches_account(VendorProto::Gemini, &ctx.account_id) {
+            return None;
+        }
+        let require_known_owner =
+            ctx.slot_switched || ctx.session_purified || ctx.needs_signature_strip;
+        if require_known_owner {
+            let target_acct = ctx.account_id.trim();
+            let owner = s
+                .origin_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|o| !o.is_empty());
+            if target_acct.is_empty() || owner != Some(target_acct) {
+                return None;
+            }
         }
     }
     let trimmed = s.raw_signature.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE) {
+    if trimmed.is_empty()
+        || (!preserve_sigs && trimmed.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE))
+    {
         return None;
     }
     Some(trimmed.to_owned())
@@ -4857,5 +4868,35 @@ mod tests {
             normalize_gemini_model_and_effort("ag-gpt-oss-120b-medium"),
             ("ag-gpt-oss-120b-medium".to_owned(), None)
         );
+    }
+
+    #[test]
+    fn preserve_thinking_signatures_keeps_foreign_and_dummy_gemini_signatures() {
+        let mut ctx = SlotContext::new(TargetChannel::GeminiCrag, "gem-b");
+        ctx.account_id = CompactString::const_new("acct-b");
+        ctx.slot_switched = true;
+        ctx.session_purified = true;
+        let foreign = VendorSignature::new(
+            VendorProto::Gemini,
+            Some(CompactString::const_new("acct-a")),
+            "sig_foreign_gemini",
+        );
+        let dummy = VendorSignature::new(VendorProto::Gemini, None, DUMMY_THOUGHT_SIGNATURE);
+
+        assert!(valid_gemini_signature_str(Some(&foreign), &ctx).is_none());
+        assert!(valid_gemini_signature_str(Some(&dummy), &ctx).is_none());
+
+        ctx.preserve_thinking_signatures = true;
+        assert_eq!(
+            valid_gemini_signature_str(Some(&foreign), &ctx).as_deref(),
+            Some("sig_foreign_gemini")
+        );
+        assert_eq!(
+            valid_gemini_signature_str(Some(&dummy), &ctx).as_deref(),
+            Some(DUMMY_THOUGHT_SIGNATURE)
+        );
+
+        ctx.needs_signature_strip = true;
+        assert!(valid_gemini_signature_str(Some(&foreign), &ctx).is_none());
     }
 }

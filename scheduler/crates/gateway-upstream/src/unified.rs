@@ -4344,13 +4344,23 @@ fn run_sanitizer_with_prefix_cache(
                         api_key_id
                     };
                     let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let strip_tag = if slot_ctx.needs_signature_strip {
+                        ":s"
+                    } else {
+                        ""
+                    };
+                    let preserve_tag = if slot_ctx.preserve_thinking_signatures {
+                        ":ps"
+                    } else {
+                        ""
+                    };
                     let rg_tag = if slot_ctx.reset_generation > 0 {
                         format!(":rg{}", slot_ctx.reset_generation)
                     } else {
                         String::new()
                     };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{strip_tag}{preserve_tag}{rg_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
@@ -4377,13 +4387,23 @@ fn run_sanitizer_with_prefix_cache(
                         api_key_id
                     };
                     let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let strip_tag = if slot_ctx.needs_signature_strip {
+                        ":s"
+                    } else {
+                        ""
+                    };
+                    let preserve_tag = if slot_ctx.preserve_thinking_signatures {
+                        ":ps"
+                    } else {
+                        ""
+                    };
                     let rg_tag = if slot_ctx.reset_generation > 0 {
                         format!(":rg{}", slot_ctx.reset_generation)
                     } else {
                         String::new()
                     };
                     format!(
-                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}",
+                        "{key_scope}:{}:{seed}{pur_tag}{strip_tag}{preserve_tag}{rg_tag}",
                         slot_ctx.account_id
                     )
                 })
@@ -5893,6 +5913,7 @@ impl FailoverRunner {
         let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
         let anthropic_sanitizer_cfg =
             AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
+        let preserve_thinking_signatures_cfg = anthropic_sanitizer_cfg.preserve_thinking_signatures;
         let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
         let official_cc_passthrough_enabled = routing_snap
             .raw
@@ -6482,7 +6503,8 @@ impl FailoverRunner {
                 slot_rewrite_required: vm_rec
                     .as_ref()
                     .is_some_and(|v| v.fingerprint_machine_id.is_some() || v.virtual_cwd.is_some()),
-                needs_signature_strip: session_purified,
+                needs_signature_strip: !preserve_thinking_signatures_cfg && session_purified,
+                preserve_thinking_signatures: preserve_thinking_signatures_cfg,
                 sticky_rejected_betas: self.sticky_rejected_betas_for(account_id.as_str()),
                 tool_id_seed: vm_rec
                     .as_ref()
@@ -6589,7 +6611,10 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
-                slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
+                slot_ctx.preserve_thinking_signatures =
+                    preserve_thinking_signatures_cfg && !thinking_sig_retried;
+                slot_ctx.needs_signature_strip =
+                    (!preserve_thinking_signatures_cfg && session_purified) || thinking_sig_retried;
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                     if let Some(ref ep) = ep_rec {
                         let picked = self.api_direct_client().select_sub_key(
@@ -7287,15 +7312,15 @@ impl FailoverRunner {
                     }
 
                     // Anthropic `400 Invalid signature in thinking block` -> strip unrecorded
-                    // thinking signatures and retry once on the same slot!
-                    if matches!(
+                    // thinking signatures and retry once on the same slot only when
+                    // `routing.failover.signature_repair` is enabled.
+                    if should_retry_invalid_thinking_signature(
+                        eff_cfg.signature_repair,
                         target_channel,
-                        TargetChannel::CcNativeCrag
-                            | TargetChannel::CcNativeShm
-                            | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                    ) && !thinking_sig_retried
-                        && is_invalid_thinking_signature_400(up_status, &err_text)
-                    {
+                        thinking_sig_retried,
+                        up_status,
+                        &err_text,
+                    ) {
                         thinking_sig_retried = true;
                         continue;
                     }
@@ -12560,6 +12585,24 @@ fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &str) -> boo
         && body_text
             .to_ascii_lowercase()
             .contains("invalid signature in thinking")
+}
+
+fn should_retry_invalid_thinking_signature(
+    signature_repair: bool,
+    target_channel: TargetChannel,
+    already_retried: bool,
+    status: StatusCode,
+    body_text: &str,
+) -> bool {
+    signature_repair
+        && !already_retried
+        && matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && is_invalid_thinking_signature_400(status, body_text)
 }
 
 #[cfg(test)]
@@ -18833,6 +18876,28 @@ mod tests {
         assert!(!is_invalid_thinking_signature_400(
             StatusCode::TOO_MANY_REQUESTS,
             "Invalid signature in thinking block"
+        ));
+        let sig_err = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid signature in thinking block"}}"#;
+        assert!(!should_retry_invalid_thinking_signature(
+            false,
+            TargetChannel::CcNativeCrag,
+            false,
+            StatusCode::BAD_REQUEST,
+            sig_err,
+        ));
+        assert!(should_retry_invalid_thinking_signature(
+            true,
+            TargetChannel::CcNativeCrag,
+            false,
+            StatusCode::BAD_REQUEST,
+            sig_err,
+        ));
+        assert!(!should_retry_invalid_thinking_signature(
+            true,
+            TargetChannel::CcNativeCrag,
+            true,
+            StatusCode::BAD_REQUEST,
+            sig_err,
         ));
     }
 

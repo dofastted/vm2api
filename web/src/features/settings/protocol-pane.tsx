@@ -30,6 +30,7 @@ import {
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
+  preserveThinkingSignaturesFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
   toolResultPruneCacheMibFromCompat,
@@ -354,6 +355,25 @@ export function ProtocolPane({
               })
             }
             aria-label='隐藏的 thinking 改为返回摘要'
+          />
+        </SettingRow>
+        <SettingRow
+          label='保留思考签名'
+          desc={
+            preserveThinkingSignaturesFromCompat(compat)
+              ? '开：原样保留请求中的 thinking 签名与 redacted_thinking，不因切号、会话净化或签名校验而剥离/改写；仅在开启「思考签名自动修复」且上游返回签名 400 重试时剥离。'
+              : '关（默认）：按目标账号与会话隔离规则自动剥离跨账号、未记录或异常格式的 thinking 签名。'
+          }
+        >
+          <Switch
+            checked={preserveThinkingSignaturesFromCompat(compat)}
+            onCheckedChange={(preserve_thinking_signatures) =>
+              onCompatChange({
+                ...compat,
+                preserve_thinking_signatures,
+              })
+            }
+            aria-label='保留思考签名'
           />
         </SettingRow>
         <SettingRow

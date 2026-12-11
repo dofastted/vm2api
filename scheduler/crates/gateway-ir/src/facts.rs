@@ -227,6 +227,9 @@ pub struct SlotContext {
     pub slot_rewrite_required: bool,
     /// True when cross-account thinking signature filtering is needed.
     pub needs_signature_strip: bool,
+    /// True when caller thinking signatures must be preserved untouched (`compatibility.preserve_thinking_signatures`).
+    #[serde(default)]
+    pub preserve_thinking_signatures: bool,
     /// Sticky-rejected beta tokens learned for this account/slot.
     pub sticky_rejected_betas: Vec<String>,
     /// Optional Feistel seed for `tool_use_id` mapping.
@@ -257,6 +260,7 @@ impl Default for SlotContext {
             redaction_enabled: false,
             slot_rewrite_required: false,
             needs_signature_strip: false,
+            preserve_thinking_signatures: false,
             sticky_rejected_betas: Vec::new(),
             tool_id_seed: None,
             virtual_cwd: None,

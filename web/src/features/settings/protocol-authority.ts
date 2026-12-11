@@ -60,6 +60,13 @@ export function preservePrunedToolResultsFromCompat(
   return compat?.preserve_pruned_tool_results === true
 }
 
+/** `routing.compatibility.preserve_thinking_signatures`：缺省关（默认剥离），显式 true 才开（原样保留思考签名不改变）。 */
+export function preserveThinkingSignaturesFromCompat(
+  compat: Record<string, unknown> | undefined
+): boolean {
+  return compat?.preserve_thinking_signatures === true
+}
+
 /** `routing.compatibility.tool_result_prune_cache_mib`：16 / 32 / 64 / 128，缺省 32。 */
 export function toolResultPruneCacheMibFromCompat(
   compat: Record<string, unknown> | undefined

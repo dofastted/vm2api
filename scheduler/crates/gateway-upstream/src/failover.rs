@@ -204,6 +204,7 @@ pub struct FailoverConfig {
     pub keep_session_home: bool,
     pub home_slot_busy_retry_ms: u64,
     pub home_slot_busy_max_wait_ms: u64,
+    pub signature_repair: bool,
 }
 
 impl Default for FailoverConfig {
@@ -228,6 +229,7 @@ impl Default for FailoverConfig {
             keep_session_home: false,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
+            signature_repair: false,
         }
     }
 }
@@ -321,6 +323,9 @@ impl FailoverConfig {
             .and_then(json_nonneg_u64)
         {
             out.home_slot_busy_max_wait_ms = n;
+        }
+        if let Some(b) = fo.get("signature_repair").and_then(|v| v.as_bool()) {
+            out.signature_repair = b;
         }
         out
     }
@@ -4876,5 +4881,17 @@ mod keep_session_home_tests {
             }
             _ => panic!("expected StopWithResponse(529) after home_slot_busy_max_wait_ms"),
         }
+    }
+
+    #[test]
+    fn failover_config_defaults_signature_repair_off_and_resolves_from_routing() {
+        let def = FailoverConfig::default();
+        assert!(!def.signature_repair);
+        let off = def.resolve_with_routing(&serde_json::json!({ "failover": {} }));
+        assert!(!off.signature_repair);
+        let on = def.resolve_with_routing(&serde_json::json!({
+            "failover": { "signature_repair": true }
+        }));
+        assert!(on.signature_repair);
     }
 }

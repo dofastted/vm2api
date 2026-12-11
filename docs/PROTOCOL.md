@@ -227,7 +227,9 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 长度够的签名原样转发，由 Anthropic 验。5.5 的非 dummy 签名在非保留路径原样转发，不按 24 字符预过滤；保留路径仍要求不少于 24。签名是 opaque 加密内容，当前模型 / 账户 / 会话前缀不匹配时可能被丢弃或返回 400 `Invalid \`signature\` in \`thinking\` block`。网关不伪造真实签名，也不给缺签名的块补空字段。切换账号时不改写已有签名；`cli-node` 仍按现有登录 / fallback 逻辑清理签名块。
 
-`routing.failover.signature_repair=true`（设置页「探测 → 签名修复」）才走 `signature_repairable` 的 `repair-and-retry`（剥 thinking 历史 + 删 `body.thinking` 后重试一次），客户端只看到 200。关闭时包括 cli-hop 在内都原样透传 400；`cli-node` 自身行为不受该面板开关改变。
+`routing.failover.signature_repair=true`（设置页「探测 → 签名修复」/「账号池 → 重试与切号」）才走 `signature_repairable` 的 `repair-and-retry`（剥 thinking 历史后重试一次）；缺省 `false` 时，Rust 调度器同样透传上游 400 不自动重试。
+
+`routing.compatibility.preserve_thinking_signatures`（设置 → 协议 → thinking 显示 →「保留思考签名」）缺省 `false`（按目标账号与会话隔离规则自动剥离跨账号、未记录或异常格式的 thinking 签名）；显式设为 `true` 时，入站请求的 `thinking.signature`、`redacted_thinking` 与 Gemini `thoughtSignature` 原样保留不因切号/会话净化/格式校验而剥离或改写，除非同时开启 `signature_repair=true` 且上游返回签名 400 触发修复重试。
 
 `routing.compatibility.thinking_display` 默认 `summarized`（设置 → 协议 → thinking 显示；缺省即开，显式 `passthrough` 关闭）。只改已经打开的 thinking（`adaptive` / `enabled`）：`omitted`、`updates`，以及 Opus 4.7+、5 系列、Haiku 5.5、Fable、Mythos 上没写 display 的请求，出站改成 `summarized`。其它值、`disabled`、没开 thinking 不动。改写在 beta 计算之前，所以被改掉的 `updates` 不再带 `thinking-display-updates-2026-08-18`。`passthrough` 时 `updates` 仍只在出站 beta 声明该 token 时保留，否则降成 `omitted`。分类器请求不经过这条出站改写。
 
