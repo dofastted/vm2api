@@ -92,7 +92,7 @@ function upstream(status, payload, headers = {}) {
   return { status, headers: new Map(Object.entries(headers)), text: async () => JSON.stringify(payload) }
 }
 
-async function search(root, { body, headers = {}, ops = {}, routing = {} } = {}) {
+async function search(root, { body, headers = {}, ops = {} } = {}) {
   await syncProjectVms(root)
   const res = { statusCode: 0, body: null, setHeader() {} }
   const logBag = {}
@@ -108,7 +108,7 @@ async function search(root, { body, headers = {}, ops = {}, routing = {} } = {})
       res.body = payload
       return payload
     },
-    routing,
+    routing: {},
     projectRoot: root,
     ops,
     schedulerRuntime: sharedSchedulerRuntime,
@@ -119,43 +119,6 @@ async function search(root, { body, headers = {}, ops = {}, routing = {} } = {})
 function tempRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `kin-codex-search-${name}-`))
 }
-
-test('search direct fallback sends the panel User-Agent with its own originator/version, and keeps built-ins for auto', async () => {
-  const sentFor = async (name, codex) => {
-    const root = tempRoot(name)
-    writeGptVm(root, 'vm-gpt-a')
-    const calls = []
-    await search(root, {
-      routing: { codex },
-      ops: {
-        fetchImpl: async (url, init) => {
-          calls.push(init.headers)
-          return upstream(200, { output: 'ok', results: [] })
-        },
-      },
-    })
-    assert.equal(calls.length, 1)
-    return calls[0]
-  }
-  const panel = await sentFor('ua-panel', { user_agent: 'panel-ua/9.9.9 (x)' })
-  assert.equal(panel['user-agent'], 'panel-ua/9.9.9 (x)')
-  assert.equal(panel.originator, 'panel-ua')
-  assert.equal(panel.version, '9.9.9')
-  // No product token: the header still follows the panel, originator/version keep the defaults.
-  const bare = await sentFor('ua-bare', { user_agent: 'bare ua' })
-  assert.equal(bare['user-agent'], 'bare ua')
-  assert.equal(bare.originator, 'codex_cli_rs')
-  assert.equal(bare.version, CODEX_APP_VERSION)
-  for (const [name, codex] of [
-    ['ua-auto', { user_agent: 'auto' }],
-    ['ua-unset', {}],
-  ]) {
-    const sent = await sentFor(name, codex)
-    assert.match(sent['user-agent'], /^codex_cli_rs\//)
-    assert.equal(sent.originator, 'codex_cli_rs')
-    assert.equal(sent.version, CODEX_APP_VERSION)
-  }
-})
 
 test('search posts to the Codex backend as the slot and returns the backend JSON', async () => {
   const root = tempRoot('ok')

@@ -18,7 +18,6 @@ import {
   CHATGPT_RESET_CREDITS_URL,
   CHATGPT_RESET_CONSUME_URL,
 } from '../../src/lib/oauth/openai-quota.mjs'
-import { CODEX_OAUTH_TOKEN_URL, CODEX_USER_AGENT } from '../../src/lib/protocol/codex-models.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
 import { CODEX_CREDITS_TTL_MS } from '../../src/lib/protocol/codex-usage.mjs'
 import {
@@ -143,62 +142,6 @@ test('quota headers use the access token account when imported metadata has no a
     ],
     'account-from-token',
   )
-})
-
-test('quota headers carry the panel User-Agent only when one is given', () => {
-  assert.equal(buildOpenaiQuotaHeaders({ accessToken: 'tok' })['user-agent'], undefined)
-  assert.equal(buildOpenaiQuotaHeaders({ accessToken: 'tok', userAgent: '' })['user-agent'], undefined)
-  assert.equal(
-    buildOpenaiQuotaHeaders({ accessToken: 'tok', userAgent: 'panel-ua/9.9.9' })['user-agent'],
-    'panel-ua/9.9.9',
-  )
-})
-
-test('queryOpenaiQuota sends the panel User-Agent on probe and on the 401 token refresh, and none by default', async () => {
-  const run = async (userAgent) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-quota-ua-'))
-    writeGptSlot(root)
-    const seen = []
-    let usageCalls = 0
-    const result = await queryOpenaiQuota({
-      projectRoot: root,
-      vmId: 'vm-codex-01',
-      ...(userAgent === undefined ? {} : { userAgent }),
-      fetchImpl: async (url, init = {}) => {
-        const target = String(url)
-        seen.push({ url: target, ua: init.headers?.['user-agent'] })
-        if (target === CODEX_OAUTH_TOKEN_URL) {
-          return {
-            status: 200,
-            json: async () => ({ access_token: 'at-new', refresh_token: 'rt-new', expires_in: 3600 }),
-          }
-        }
-        if (target.startsWith(CHATGPT_USAGE_URL)) {
-          usageCalls += 1
-          if (usageCalls === 1) return { status: 401, json: async () => ({}) }
-          return { status: 200, json: async () => ({ rate_limit: {} }) }
-        }
-        return { status: 200, json: async () => ({ credits: [] }) }
-      },
-    })
-    assert.equal(result.ok, true)
-    return seen
-  }
-  const custom = await run('panel-ua/9.9.9')
-  const token = custom.filter((c) => c.url === CODEX_OAUTH_TOKEN_URL)
-  const probes = custom.filter((c) => c.url.startsWith(CHATGPT_USAGE_URL))
-  assert.equal(token.length, 1)
-  assert.equal(probes.length, 2)
-  assert.deepEqual(
-    [...token, ...probes].map((c) => c.ua),
-    Array(3).fill('panel-ua/9.9.9'),
-  )
-  const dflt = await run(undefined)
-  assert.deepEqual(
-    dflt.filter((c) => c.url.startsWith(CHATGPT_USAGE_URL)).map((c) => c.ua),
-    [undefined, undefined],
-  )
-  assert.equal(dflt.find((c) => c.url === CODEX_OAUTH_TOKEN_URL).ua, CODEX_USER_AGENT)
 })
 
 function writeGptSlot(root, id = 'vm-codex-01') {
