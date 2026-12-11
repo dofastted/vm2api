@@ -1,0 +1,61 @@
+{
+  "claude_version": "2.1.337",
+  "crag_release": "payload-2026.12.11-crag-6.0.20",
+  "crag_version": "6.0.20",
+  "authorization_public_key_id": "9dbb4bc2109f1637e64174d80d659168910843b34dbe4870f70a14af49ccb902",
+  "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a",
+  "outbound_messages": {
+    "url": "/v1/messages?beta=true",
+    "user_agent": "claude-cli/2.1.337 (external, cli)",
+    "cc_entrypoint": "cli",
+    "x_app": "cli",
+    "anthropic_version": "2023-06-01",
+    "x_stainless": {
+      "arch": "x64",
+      "lang": "js",
+      "os": "Linux",
+      "package_version": "0.128.0",
+      "retry_count": "0",
+      "runtime": "node",
+      "runtime_version": "v26.12.1",
+      "timeout": "600"
+    },
+    "top_level_keys_order": [
+      "model",
+      "messages",
+      "system",
+      "tools",
+      "metadata",
+      "max_tokens",
+      "thinking",
+      "context_management",
+      "output_config",
+      "diagnostics",
+      "stream"
+    ],
+    "thinking": {
+      "type": "adaptive",
+      "display": "updates"
+    },
+    "tools": {
+      "flat_1to1": true,
+      "forbid_mcp_ext_prefix": true,
+      "zero_tool_array": true,
+      "cases": [
+        { "raw": "get_weather", "wire": "get_weather" },
+        { "raw": "bash", "wire": "bash" },
+        { "raw": "mcp__git__status", "wire": "mcp__git__status" },
+        { "raw": "mcp__bad", "wire": "mcp_bad" },
+        { "raw": "a.b", "wire": "a_b" }
+      ]
+    }
+  },
+  "kvm_ssot": {
+    "creator": "kin-computer",
+    "forbid_3os_machine_profile_on_kvm": true,
+    "forbid_dmi_dir_in_kernel_json": true,
+    "forbid_apt_and_stale_kernel": true,
+    "telemetry_path": "/api/event_logging/v2/batch",
+    "telemetry_user_agent": "claude-code/2.1.337"
+  }
+}

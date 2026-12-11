@@ -180,6 +180,8 @@ pub enum TargetChannel {
     CodexOAuth,
     /// Managed Gemini Antigravity slot via `CRAGGemini` UDS/HTTP.
     GeminiCrag,
+    /// Official Google AI Plan (`pi` protocol / Google Interactions `:createPerUserQuota` with ES256 DPoP OAuth).
+    GoogleAiPlan,
     /// Direct upstream API endpoint (exempt from brand scrub & Gemini WAF v2, C2/C4).
     ApiDirect(WireProtocol),
 }
@@ -189,6 +191,11 @@ impl TargetChannel {
     /// persona injection, and Gemini WAF v2.
     pub fn is_api_direct(self) -> bool {
         matches!(self, Self::ApiDirect(_))
+    }
+
+    /// True if this channel routes to official Google AI Plan Interactions API.
+    pub fn is_google_ai_plan(self) -> bool {
+        matches!(self, Self::GoogleAiPlan)
     }
 }
 
@@ -230,6 +237,9 @@ pub struct SlotContext {
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
     pub model_override: Option<String>,
+    /// Optional previous Anthropic `message.id` (`msg_...`) for `--resume` / multi-turn `diagnostics.previous_message_id`.
+    #[serde(default)]
+    pub previous_message_id: Option<String>,
 }
 
 impl Default for SlotContext {
@@ -252,6 +262,7 @@ impl Default for SlotContext {
             virtual_cwd: None,
             persona_preset: None,
             model_override: None,
+            previous_message_id: None,
         }
     }
 }

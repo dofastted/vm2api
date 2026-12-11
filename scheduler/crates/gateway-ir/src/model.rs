@@ -39,7 +39,7 @@ pub enum IrError {
     },
 }
 
-/// Prompt cache TTL (`5m` or `1h`).
+/// Prompt cache TTL (`5m`, `1h`, or `Omitted` for bare `{"type":"ephemeral"}`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]
@@ -47,13 +47,35 @@ pub enum CacheTtl {
     #[default]
     #[serde(rename = "1h")]
     OneHour,
+    /// Bare `{"type":"ephemeral"}` without an explicit `ttl` field: inherits slot/route default TTL.
+    #[serde(rename = "ephemeral")]
+    Omitted,
 }
 
 impl CacheTtl {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::FiveMin => "5m",
+            Self::FiveMin | Self::Omitted => "5m",
             Self::OneHour => "1h",
+        }
+    }
+
+    /// Resolves this breakpoint TTL against the effective route/slot default TTL:
+    /// explicit `5m` stays `5m`; `default_ttl == FiveMin` caps all breakpoints to `5m`;
+    /// omitted TTL (`CacheTtl::Omitted`) inherits `default_ttl` (`1h` when allowed).
+    pub fn resolve_with_default(self, default_ttl: Self) -> Self {
+        let fallback = match default_ttl {
+            Self::FiveMin => Self::FiveMin,
+            Self::OneHour | Self::Omitted => Self::OneHour,
+        };
+        if fallback == Self::FiveMin {
+            Self::FiveMin
+        } else {
+            match self {
+                Self::FiveMin => Self::FiveMin,
+                Self::OneHour => Self::OneHour,
+                Self::Omitted => fallback,
+            }
         }
     }
 }
@@ -390,12 +412,15 @@ impl SystemDirective {
     }
 
     pub fn cache_ttl(&self) -> Option<CacheTtl> {
-        self.cache_control.as_ref().and_then(|c| c.ttl).or_else(|| {
-            self.turn_controls
-                .as_ref()
-                .and_then(|t| t.cache_control.as_ref())
-                .and_then(|c| c.ttl)
-        })
+        self.cache_control
+            .as_ref()
+            .map(|c| c.ttl.unwrap_or(CacheTtl::Omitted))
+            .or_else(|| {
+                self.turn_controls
+                    .as_ref()
+                    .and_then(|t| t.cache_control.as_ref())
+                    .map(|c| c.ttl.unwrap_or(CacheTtl::Omitted))
+            })
     }
 }
 

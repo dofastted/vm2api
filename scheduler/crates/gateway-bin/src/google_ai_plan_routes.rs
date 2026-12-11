@@ -1,0 +1,2247 @@
+//! Native Rust HTTP routes for Google AI Plan (`pi` protocol / Google Interactions):
+//!
+//! 1. **Standalone Public Access Point** (API-key authenticated):
+//!    - `GET  /v1/google-ai-plan/{models,v1/models,v1beta/models}` (+ single-model `GET`)
+//!    - `POST /v1/google-ai-plan/{v1beta/,}interactions:createPerUserQuota`
+//!    - `POST /v1beta/interactions:createPerUserQuota`
+//!
+//!    Anthropic/OpenAI Chat/OpenAI Responses/Gemini inference routes under `/v1/google-ai-plan/*`
+//!    dispatch directly through `handle_unified_http` in `proxy.rs` with `GoogleAiPlanOnly`.
+//!
+//! 2. **Native Rust Panel Management APIs** (Admin Panel Session / Master Key authenticated):
+//!    - `GET  /api/panel/gemini/google-ai-plan/status`
+//!    - `GET|PUT /api/panel/gemini/google-ai-plan/config`
+//!    - `GET|POST /api/panel/gemini/google-ai-plan/environments`
+//!    - `DELETE /api/panel/gemini/google-ai-plan/environments/:id`
+//!    - `PATCH /api/panel/gemini/google-ai-plan/environments/:id/transport`
+//!    - `POST /api/panel/gemini/google-ai-plan/environments/:id/oauth/{start,complete,refresh}`
+//!    - `GET|DELETE /api/panel/gemini/google-ai-plan/environments/:id/oauth{/status,}`
+//!    - `POST /api/panel/gemini/google-ai-plan/environments/:id/{probe,test-chat}`
+
+use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
+use crate::handover::InflightGuard;
+use crate::proxy::{
+    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    authenticate_and_gate_quota, authenticate_and_peek_quota, current_time_ms, extract_client_ip,
+    extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
+    localized_error_response, resolve_request_id,
+};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use compact_str::CompactString;
+use futures_util::stream;
+use gateway_ir::WireProtocol;
+use gateway_platform::google_interactions::{
+    GOOGLE_AI_PLAN_MODELS, GoogleAiPlanConfig, GoogleAiPlanTransportMode,
+    GoogleInteractionsErrorKind, classify_google_interactions_error, resolve_google_ai_plan_model,
+    rewrite_native_interactions_request,
+};
+use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, UsageLogRow};
+use gateway_upstream::{
+    GeminiTransportOverride, GoogleAiPlanClient, GoogleAiPlanOAuthError, LeaseGuard,
+    PricingChannelContext, StandaloneGoogleAiPlanEnv, UnifiedPricingInput, api_key_kind_for_log,
+    format_utc_rfc3339_ms, group_id_for_log, resolve_gemini_transport_override,
+    should_force_sync_flush, summarize_schedule_error,
+};
+use scheduler_core::snapshot::IndexedSnapshot;
+use scheduler_proto::{
+    AcquireRequest, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport, ModelFamily,
+    NodeKey, NodeType, PoolBindingMode, PoolConfig, ProviderScope, ReleaseOutcome,
+};
+use serde_json::{Map, Value, json};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+const MAX_PANEL_BODY_BYTES: usize = 2 * 1024 * 1024;
+static ROUTING_FILE_WRITE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
+/// True when `path` belongs to the standalone `/v1/google-ai-plan/*` (or `/google-ai-plan/*`) prefix.
+pub fn is_standalone_google_ai_plan_path(path: &str) -> bool {
+    path == "/v1/google-ai-plan"
+        || path.starts_with("/v1/google-ai-plan/")
+        || path == "/google-ai-plan"
+        || path.starts_with("/google-ai-plan/")
+}
+
+/// True when a request explicitly targets Google AI Plan via standalone path prefix OR
+/// `x-vm2api-gemini-transport: google_ai_plan` header.
+pub fn is_explicit_google_ai_plan_request(path: &str, headers: &HeaderMap) -> bool {
+    is_standalone_google_ai_plan_path(path)
+        || resolve_gemini_transport_override(path, headers)
+            == Some(GeminiTransportOverride::GoogleAiPlanOnly)
+}
+
+/// Strips `/v1/google-ai-plan` or `/google-ai-plan` prefix if present, returning the inner route path.
+pub fn strip_standalone_google_ai_plan_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/google-ai-plan")
+        .or_else(|| path.strip_prefix("/google-ai-plan"))
+}
+
+/// True when `path` is a direct `pi` / Google Interactions `:createPerUserQuota` endpoint.
+pub fn is_native_interactions_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/google-ai-plan/v1beta/interactions:createPerUserQuota"
+            | "/v1/google-ai-plan/interactions:createPerUserQuota"
+            | "/google-ai-plan/v1beta/interactions:createPerUserQuota"
+            | "/google-ai-plan/interactions:createPerUserQuota"
+            | "/v1beta/interactions:createPerUserQuota"
+    )
+}
+
+/// Parses standalone Google AI Plan model catalog `GET` routes.
+pub fn parse_standalone_models_route(path: &str) -> Option<(bool, Option<String>)> {
+    let inner = strip_standalone_google_ai_plan_prefix(path)?;
+    match inner {
+        "/models" | "/v1/models" => Some((false, None)),
+        "/v1beta/models" => Some((true, None)),
+        _ => {
+            if let Some(rest) = inner.strip_prefix("/v1beta/models/") {
+                let id = rest.trim_matches('/');
+                if !id.is_empty() && !id.contains(':') {
+                    return Some((true, Some(id.to_owned())));
+                }
+            }
+            if let Some(rest) = inner
+                .strip_prefix("/v1/models/")
+                .or_else(|| inner.strip_prefix("/models/"))
+            {
+                let id = rest.trim_matches('/');
+                if !id.is_empty() && !id.contains(':') {
+                    return Some((false, Some(id.to_owned())));
+                }
+            }
+            None
+        }
+    }
+}
+
+struct GoogleAiPlanKeyAccess {
+    origin_pool_id: CompactString,
+    pool_binding_mode: PoolBindingMode,
+    default_pool_id: Option<CompactString>,
+    allowed_pool_ids: Vec<CompactString>,
+    allowed_node_keys: Vec<NodeKey>,
+    bound_pool_id: Option<CompactString>,
+}
+
+fn pool_allows_gemini(pool: &PoolConfig) -> bool {
+    matches!(
+        pool.provider_scope,
+        ProviderScope::Google | ProviderScope::Mixed
+    ) || pool
+        .members
+        .iter()
+        .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv)
+}
+
+/// Fail-closed authorization for standalone Google AI Plan routes (`/v1/google-ai-plan/*`,
+/// `/v1beta/interactions:createPerUserQuota`), matching `unified.rs` / `p2_routes.rs`:
+/// - Enforces pool binding + Gemini pool compatibility when pool-bound or `x-vm2api-pool` is set.
+/// - Rejects unbound non-master keys whose `group_type` disallows Gemini (`anthropic`/`openai`)
+///   or whose `category == "api"`.
+/// - Populates `allowed_node_keys` from `api_key.constrained_gemini_env_pins()`, inserting
+///   `NO_ELIGIBLE_NODE_SENTINEL` when constrained to an empty set so it never widens to all nodes.
+fn authorize_google_ai_plan_key(
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    snap: &IndexedSnapshot,
+) -> Result<GoogleAiPlanKeyAccess, (u16, &'static str, String)> {
+    if !api_key.is_master_session() && api_key.effective_category() == "api" {
+        return Err((
+            403,
+            "gemini_key_required",
+            "API-only key is not authorized for Google AI Plan OAuth access point".to_owned(),
+        ));
+    }
+
+    let default_virtual = CompactString::const_new("__virtual_gemini__");
+    let requested_pool_hdr = headers
+        .get("x-vm2api-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+        api_key.resolve_scheduler_pool_scope(&default_virtual);
+    let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+        || !allowed_pool_ids.is_empty()
+        || api_key.has_pool_binding();
+
+    if let Some(req_pid) = requested_pool_hdr {
+        if is_pool_bound
+            && !allowed_pool_ids.iter().any(|p| p.as_str() == req_pid)
+            && default_pool_id.as_deref() != Some(req_pid)
+        {
+            return Err((
+                403,
+                "pool_forbidden",
+                format!("API key cannot access pool '{req_pid}'"),
+            ));
+        }
+    }
+
+    let explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr);
+    if is_pool_bound || explicit_pool.is_some() {
+        let Some(pid) = explicit_pool.or_else(|| default_pool_id.clone()) else {
+            return Err((
+                403,
+                "pool_unavailable",
+                "API key has strict pool binding with no allowed Gemini pool".to_owned(),
+            ));
+        };
+        let Some(pool) = snap.get_pool(pid.as_str()) else {
+            return Err((
+                403,
+                "pool_unavailable",
+                format!("Pool '{pid}' is not configured"),
+            ));
+        };
+        if !pool.enabled {
+            return Err((403, "pool_disabled", format!("Pool '{pid}' is disabled")));
+        }
+        if !pool_allows_gemini(pool) {
+            return Err((
+                403,
+                "gemini_key_required",
+                format!("Pool '{pid}' does not provide Gemini / Google AI Plan access"),
+            ));
+        }
+        return Ok(GoogleAiPlanKeyAccess {
+            origin_pool_id: pid.clone(),
+            pool_binding_mode,
+            default_pool_id,
+            allowed_pool_ids,
+            allowed_node_keys: Vec::new(),
+            bound_pool_id: Some(pid),
+        });
+    }
+
+    if !api_key.is_master_session() && !matches!(api_key.effective_group_type(), "gemini" | "all") {
+        return Err((
+            403,
+            "gemini_key_required",
+            "This endpoint requires a Gemini or all-access API key.".to_owned(),
+        ));
+    }
+
+    let allowed_node_keys = match api_key.constrained_gemini_env_pins() {
+        None => Vec::new(),
+        Some(envs) => {
+            let mut keys: Vec<NodeKey> = envs
+                .into_iter()
+                .map(|env_id| {
+                    if env_id.contains(':') {
+                        env_id
+                    } else {
+                        CompactString::from(format!("gemini_env:{env_id}"))
+                    }
+                })
+                .collect();
+            if keys.is_empty() {
+                keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+            }
+            keys
+        }
+    };
+
+    Ok(GoogleAiPlanKeyAccess {
+        origin_pool_id: default_virtual,
+        pool_binding_mode,
+        default_pool_id,
+        allowed_pool_ids,
+        allowed_node_keys,
+        bound_pool_id: None,
+    })
+}
+
+fn node_owner_matches(
+    req_owner: Option<&str>,
+    strict_tenant_only: bool,
+    node_owner: Option<&str>,
+) -> bool {
+    let Some(req_owner) = req_owner.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    match node_owner.filter(|s| !s.is_empty()) {
+        Some(no) => no == req_owner,
+        None => req_owner == gateway_store::PLATFORM_OWNER_SENTINEL || !strict_tenant_only,
+    }
+}
+
+fn node_serves_google_ai_plan_model(node: &BackendNodeConfig, model_id: &str) -> bool {
+    if !node.supported_models.is_empty()
+        && !node
+            .supported_models
+            .iter()
+            .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(model_id))
+    {
+        return false;
+    }
+    if !node.model_allowlist.is_empty() && !is_model_allowed_by_key(&node.model_allowlist, model_id)
+    {
+        return false;
+    }
+    true
+}
+
+/// Handles `GET /v1/google-ai-plan/{models,v1/models,v1beta/models}` (+ single-model `GET`).
+pub async fn handle_standalone_models(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    is_v1beta: bool,
+    single_model: Option<String>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Response {
+    let wire_proto = if is_v1beta {
+        WireProtocol::Gemini
+    } else {
+        WireProtocol::OpenAiChat
+    };
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        headers,
+        uri,
+        wire_proto,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    let snap = dp.engine.config_snapshot();
+    let access = match authorize_google_ai_plan_key(&api_key, headers, &snap) {
+        Ok(a) => a,
+        Err((status, code, msg)) => return localized_error_response(wire_proto, status, code, msg),
+    };
+
+    // When the key is pinned via `allowed_gemini_envs` (or resource-tier empty pin), bound to
+    // a specific pool, or strict-tenant-scoped, restrict visible models strictly to those served
+    // by eligible, live-schedulable, ready nodes.
+    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
+    let gap_client = dp.failover.google_ai_plan_client();
+    let node_eligible = |n: &BackendNodeConfig| -> bool {
+        n.node_type == NodeType::GeminiEnv
+            && n.enabled
+            && dp
+                .engine
+                .is_node_effectively_schedulable(n.node_key.as_str())
+            && node_owner_matches(
+                sched_owner_id.as_deref(),
+                strict_tenant_only,
+                n.owner_id.as_deref(),
+            )
+            && gap_client.is_some_and(|c| c.store().is_account_ready(n.node_id.as_str()))
+    };
+    let constrained_nodes: Option<Vec<&BackendNodeConfig>> =
+        if let Some(ref pid) = access.bound_pool_id {
+            let nodes = snap
+                .get_pool(pid.as_str())
+                .map(|pool| {
+                    pool.members
+                        .iter()
+                        .filter(|m| m.enabled && m.node_type == NodeType::GeminiEnv)
+                        .filter_map(|m| snap.get_node(m.node_key.as_str()))
+                        .filter(|n| node_eligible(n))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Some(nodes)
+        } else if !access.allowed_node_keys.is_empty() {
+            let nodes = snap
+                .raw
+                .nodes
+                .iter()
+                .filter(|n| access.allowed_node_keys.contains(&n.node_key) && node_eligible(n))
+                .collect::<Vec<_>>();
+            Some(nodes)
+        } else if sched_owner_id.is_some() && strict_tenant_only {
+            let nodes = snap
+                .raw
+                .nodes
+                .iter()
+                .filter(|n| node_eligible(n))
+                .collect::<Vec<_>>();
+            Some(nodes)
+        } else {
+            None
+        };
+
+    let model_available_for_scope = |model_id: &str| -> bool {
+        match &constrained_nodes {
+            None => true,
+            Some(nodes) => nodes
+                .iter()
+                .any(|node| node_serves_google_ai_plan_model(node, model_id)),
+        }
+    };
+
+    if let Some(raw_id) = single_model {
+        let Some((spec, _)) = resolve_google_ai_plan_model(&raw_id) else {
+            return localized_error_response(
+                wire_proto,
+                404,
+                "model_not_found",
+                format!("Model '{raw_id}' is not available on the Google AI Plan access point"),
+            );
+        };
+        if !api_key.allows_model(spec.id) {
+            return localized_error_response(
+                wire_proto,
+                403,
+                "model_not_allowed",
+                format!("API key does not have access to model '{}'", spec.id),
+            );
+        }
+        if !model_available_for_scope(spec.id) {
+            return localized_error_response(
+                wire_proto,
+                404,
+                "model_not_found",
+                format!(
+                    "Model '{}' is not available for this API key's allowed Gemini environments",
+                    spec.id
+                ),
+            );
+        }
+        let body = if is_v1beta {
+            render_gemini_model_entry(spec)
+        } else {
+            render_openai_model_entry(spec)
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
+    let allowed_specs: Vec<_> = GOOGLE_AI_PLAN_MODELS
+        .iter()
+        .filter(|spec| api_key.allows_model(spec.id) && model_available_for_scope(spec.id))
+        .collect();
+
+    if is_v1beta {
+        let models: Vec<Value> = allowed_specs
+            .into_iter()
+            .map(render_gemini_model_entry)
+            .collect();
+        (StatusCode::OK, Json(json!({ "models": models }))).into_response()
+    } else {
+        let data: Vec<Value> = allowed_specs
+            .into_iter()
+            .map(render_openai_model_entry)
+            .collect();
+        (
+            StatusCode::OK,
+            Json(json!({ "object": "list", "data": data })),
+        )
+            .into_response()
+    }
+}
+
+fn render_openai_model_entry(
+    spec: &gateway_platform::google_interactions::GoogleAiPlanModelSpec,
+) -> Value {
+    json!({
+        "id": spec.id,
+        "object": "model",
+        "created": 1_760_000_000u64,
+        "owned_by": "google-ai-plan",
+        "display_name": spec.display_name,
+        "context_window": spec.context_window,
+        "max_tokens": spec.max_tokens,
+        "thinking_levels": spec.thinking_levels,
+        "input_modalities": spec.input_modalities,
+    })
+}
+
+fn render_gemini_model_entry(
+    spec: &gateway_platform::google_interactions::GoogleAiPlanModelSpec,
+) -> Value {
+    json!({
+        "name": format!("models/{}", spec.id),
+        "baseModelId": spec.id,
+        "displayName": spec.display_name,
+        "description": format!("Google AI Ultra plan ({}) via Interactions API", spec.display_name),
+        "inputTokenLimit": spec.context_window,
+        "outputTokenLimit": spec.max_tokens,
+        "supportedGenerationMethods": ["createPerUserQuota", "generateContent", "streamGenerateContent"],
+        "thinking": true,
+        "thinkingLevels": spec.thinking_levels,
+    })
+}
+
+/// Handles `POST /v1/google-ai-plan/v1beta/interactions:createPerUserQuota` (and aliases):
+/// direct `pi` / Google Interactions pass-through with configured UA, custom headers,
+/// system prompt rewriting, OAuth Bearer injection, scheduler failover, and usage billing/logging.
+pub async fn handle_native_interactions(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let started_at = Instant::now();
+    let req_id = resolve_request_id(req.headers());
+    let Some(gap_client) = dp.failover.google_ai_plan_client().cloned() else {
+        return localized_error_response(
+            WireProtocol::Gemini,
+            503,
+            "google_ai_plan_unavailable",
+            "Google AI Plan client is not initialized on this gateway",
+        );
+    };
+
+    let body_limit = crate::config::resolve_inbound_body_limit_bytes(
+        &dp.fleet_store.routing().raw,
+        state.max_body_bytes.max(100 * 1024 * 1024),
+    );
+    let (mut parts, body) = req.into_parts();
+    let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
+        Ok(b) => b,
+        Err(e) => {
+            return localized_error_response(
+                WireProtocol::Gemini,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            );
+        }
+    };
+    let plain_bytes =
+        match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
+            Ok(b) => b,
+            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    413,
+                    "payload_too_large",
+                    format!("decompressed body exceeds {max_bytes} bytes"),
+                );
+            }
+            Err(DecompressError::UnsupportedEncoding(enc)) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    415,
+                    "unsupported_content_encoding",
+                    format!("unsupported Content-Encoding `{enc}`"),
+                );
+            }
+            Err(e) => {
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    400,
+                    "invalid_compressed_body",
+                    e.to_string(),
+                );
+            }
+        };
+
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        &parts.headers,
+        &parts.uri,
+        WireProtocol::Gemini,
+        true,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+
+    let snap = dp.engine.config_snapshot();
+    let access = match authorize_google_ai_plan_key(&api_key, &parts.headers, &snap) {
+        Ok(a) => a,
+        Err((status, code, msg)) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
+            }
+            return localized_error_response(WireProtocol::Gemini, status, code, msg);
+        }
+    };
+
+    let cfg = gap_client.current_config();
+    let (rewritten_bytes, spec, client_stream) =
+        match rewrite_native_interactions_request(&plain_bytes, &cfg) {
+            Ok(v) => v,
+            Err(msg) => {
+                if let Some(reset_ms) = rpm_reset_at_ms {
+                    dp.auth_store
+                        .rollback_rpm(api_key.id.as_str(), reset_ms)
+                        .await;
+                }
+                return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
+            }
+        };
+    let rewritten_body = Bytes::from(rewritten_bytes);
+
+    if !api_key.allows_model(spec.id) {
+        if let Some(reset_ms) = rpm_reset_at_ms {
+            dp.auth_store
+                .rollback_rpm(api_key.id.as_str(), reset_ms)
+                .await;
+        }
+        return localized_error_response(
+            WireProtocol::Gemini,
+            403,
+            "model_not_allowed",
+            format!("API key does not have access to model '{}'", spec.id),
+        );
+    }
+
+    let conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::Gemini).await {
+            Ok(p) => p,
+            Err(resp) => {
+                if let Some(reset_ms) = rpm_reset_at_ms {
+                    dp.auth_store
+                        .rollback_rpm(api_key.id.as_str(), reset_ms)
+                        .await;
+                }
+                return resp;
+            }
+        };
+
+    // Build excluded node list: keep ONLY GeminiEnv nodes with ready Google AI Plan OAuth credentials.
+    let mut exclude_nodes: Vec<NodeKey> = Vec::new();
+    {
+        let gap_store = gap_client.store();
+        for node in &snap.raw.nodes {
+            if node.node_type != NodeType::GeminiEnv
+                || !gap_store.is_account_ready(node.node_id.as_str())
+            {
+                exclude_nodes.push(node.node_key.clone());
+            }
+        }
+    }
+
+    let device_id = extract_device_id(&parts.headers, None);
+    let client_ip = extract_client_ip(&parts.headers);
+    let req_path = parts.uri.path().to_owned();
+    let origin_pool_id = access.origin_pool_id;
+    let pool_binding_mode = access.pool_binding_mode;
+    let default_pool_id = access.default_pool_id;
+    let allowed_pool_ids = access.allowed_pool_ids;
+    let allowed_node_keys = access.allowed_node_keys;
+    let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
+
+    let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
+    let mut last_err_status = StatusCode::SERVICE_UNAVAILABLE;
+    let mut last_err_msg = "No eligible Google AI Plan account available".to_owned();
+    let mut last_raw_err: Option<(StatusCode, HeaderMap, Vec<u8>)> = None;
+    let mut last_failure_report = FailureReport::default();
+
+    for attempt_no in 1..=3u32 {
+        let acq_req = AcquireRequest {
+            request_id: req_id.clone(),
+            attempt_no,
+            controller_epoch: dp.failover.config().controller_epoch.clone(),
+            min_config_version: dp.failover.config().min_config_version,
+            origin_pool_id: origin_pool_id.clone(),
+            jev_downgrade_pool_id: None,
+            api_key_scope: ApiKeyScope {
+                api_key_id: api_key.id.clone(),
+                pool_binding_mode,
+                default_pool_id: default_pool_id.clone(),
+                allowed_pool_ids: allowed_pool_ids.clone(),
+                allowed_models: api_key.effective_scheduler_allowed_models(spec.id),
+                owner_id: sched_owner_id.clone(),
+                strict_tenant_only,
+                allowed_node_keys: allowed_node_keys.clone(),
+            },
+            model: CompactString::from(spec.id),
+            model_family: ModelFamily::Gemini,
+            protocol: CompactString::const_new("gemini"),
+            machine_id: if attempt_no > 1 {
+                None
+            } else {
+                device_id.clone()
+            },
+            session_id: CompactString::from(uuid::Uuid::new_v4().to_string()),
+            legacy_session_id: None,
+            session_id_source: Some(CompactString::const_new("generated_random")),
+            parent_session_id: None,
+            is_ephemeral_probe: false,
+            no_queue: false,
+            is_admin_diagnostic: false,
+            pin_node_key: None,
+            exclude_nodes: exclude_nodes.clone(),
+            keep_pin_on_model_gate: false,
+            model_gated_node_keys: vec![],
+            skip_session_gate: true,
+            session_affinity_first: false,
+            continuing_node_keys: vec![],
+            quota_group: None,
+            is_large_cold: false,
+            estimated_uncached_tokens: None,
+            is_fable_model: false,
+            model_group: None,
+            bypass_model_group_quota: false,
+            transient_tried_nodes: Vec::new(),
+            is_tool_continuation: false,
+        };
+
+        let acquired = if let Some((prev_guard, _)) = active_lease.take() {
+            let fail_rep = std::mem::take(&mut last_failure_report);
+            match prev_guard.switch_to(fail_rep, acq_req).await {
+                Ok((next, guard)) => {
+                    active_lease = Some((guard, next.clone()));
+                    next
+                }
+                Err(_) => break,
+            }
+        } else {
+            match dp.engine.acquire(acq_req).await {
+                Ok(acq) => {
+                    let guard = LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    );
+                    active_lease = Some((guard, acq.clone()));
+                    acq
+                }
+                Err(sched_err) => {
+                    if attempt_no == 1 {
+                        if let Some(reset_ms) = rpm_reset_at_ms {
+                            dp.auth_store
+                                .rollback_rpm(api_key.id.as_str(), reset_ms)
+                                .await;
+                        }
+                    }
+                    let (msg, _) = summarize_schedule_error(&sched_err);
+                    return localized_error_response(
+                        WireProtocol::Gemini,
+                        sched_err.http_status_code(),
+                        "schedule_unavailable",
+                        msg,
+                    );
+                }
+            }
+        };
+
+        let env_id = acquired.selected_node.node_id.to_string();
+        if !exclude_nodes.contains(&acquired.selected_node.node_key) {
+            exclude_nodes.push(acquired.selected_node.node_key.clone());
+        }
+
+        match gap_client
+            .dispatch_prewritten_native_interactions(
+                &env_id,
+                spec.id,
+                rewritten_body.clone(),
+                Some(&cfg),
+                None,
+            )
+            .await
+        {
+            Ok(mut up_resp) => {
+                if !up_resp.status.is_success() {
+                    let mut err_buf = Vec::new();
+                    while let Some(Ok(chunk)) = up_resp.body.next_chunk().await {
+                        err_buf.extend_from_slice(&chunk);
+                        if err_buf.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    let err_text = String::from_utf8_lossy(&err_buf).to_string();
+                    let classified = up_resp.classified_error.take().unwrap_or_else(|| {
+                        classify_google_interactions_error(
+                            up_resp.status.as_u16(),
+                            &up_resp.headers,
+                            &err_text,
+                            spec.id,
+                        )
+                    });
+                    last_err_status = up_resp.status;
+                    last_err_msg = classified.message.clone();
+                    last_raw_err = Some((up_resp.status, up_resp.headers.clone(), err_buf.clone()));
+
+                    let (error_class, cooldown_scope, retry_next_account) = match classified.kind {
+                        GoogleInteractionsErrorKind::RateLimitPerMinute => {
+                            (ErrorClass::RateLimit429, None, true)
+                        }
+                        GoogleInteractionsErrorKind::DailyLimitReached => (
+                            ErrorClass::QuotaExhausted,
+                            Some(CompactString::from(spec.id)),
+                            true,
+                        ),
+                        GoogleInteractionsErrorKind::ModelNotOnPlan
+                        | GoogleInteractionsErrorKind::ServiceDisabled => {
+                            (ErrorClass::RequestProtocol, None, false)
+                        }
+                        GoogleInteractionsErrorKind::ReauthRequired
+                        | GoogleInteractionsErrorKind::PlanIneligible => {
+                            (ErrorClass::AuthError, None, true)
+                        }
+                        GoogleInteractionsErrorKind::Other => {
+                            let is_5xx = up_resp.status.is_server_error();
+                            let cls = if is_5xx {
+                                ErrorClass::Server5xx
+                            } else {
+                                ErrorClass::RequestProtocol
+                            };
+                            (cls, None, is_5xx)
+                        }
+                    };
+                    let fail_report = FailureReport {
+                        http_status: up_resp.status.as_u16(),
+                        error_class,
+                        error_message: Some(classified.message.clone()),
+                        retry_after_sec: classified.retry_after_secs,
+                        cooldown_scope,
+                        ..FailureReport::default()
+                    };
+
+                    if retry_next_account && attempt_no < 3 {
+                        last_failure_report = fail_report;
+                        continue;
+                    }
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_failure(ReleaseOutcome::Error, fail_report, None);
+                    }
+                    let ct = up_resp
+                        .headers
+                        .get(header::CONTENT_TYPE)
+                        .cloned()
+                        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+                    let mut resp_builder = Response::builder()
+                        .status(up_resp.status)
+                        .header(header::CONTENT_TYPE, ct)
+                        .header("x-vm2api-via", "google-ai-plan")
+                        .header("x-vm2api-request-id", req_id.as_str());
+                    if let Some(ra) = up_resp.headers.get(header::RETRY_AFTER) {
+                        resp_builder = resp_builder.header(header::RETRY_AFTER, ra.clone());
+                    }
+                    return resp_builder
+                        .body(Body::from(err_buf))
+                        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+                }
+
+                // Success! If caller asked for non-streaming JSON (`stream: false`), aggregate cleanly
+                // and fail closed on stream errors or truncation; otherwise stream SSE frames verbatim
+                // while tapping `interaction.completed` / `error` status + usage.
+                let lease_guard = active_lease.take().map(|(g, _)| g);
+                let dp_clone = dp.clone();
+                let api_key_clone = api_key.clone();
+                let req_id_clone = req_id.clone();
+                let env_id_clone = env_id.clone();
+                let model_id = spec.id.to_owned();
+                let req_path_clone = req_path.clone();
+                let client_ip_clone = client_ip.clone();
+                let device_id_clone = device_id.clone();
+
+                if !client_stream {
+                    let mut line_buf = String::new();
+                    let mut usage_tuple = (0u64, 0u64, 0u64);
+                    let mut final_interaction: Option<Value> = None;
+                    let mut stream_err: Option<(u16, String)> = None;
+
+                    let process_line =
+                        |line: &str,
+                         usage_tuple: &mut (u64, u64, u64),
+                         final_interaction: &mut Option<Value>,
+                         stream_err: &mut Option<(u16, String)>| {
+                            let Some(data) = line.strip_prefix("data:") else {
+                                return;
+                            };
+                            let trimmed = data.trim();
+                            if trimmed.is_empty() || trimmed == "[DONE]" {
+                                return;
+                            }
+                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                                match ev.get("event_type").and_then(Value::as_str) {
+                                    Some("interaction.completed") => {
+                                        if let Some(inter) = ev.get("interaction") {
+                                            *usage_tuple = extract_interactions_usage(inter);
+                                            *final_interaction = Some(inter.clone());
+                                        }
+                                    }
+                                    Some("error") => {
+                                        let msg = ev
+                                            .get("error")
+                                            .and_then(|e| e.get("message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Google Interactions stream error")
+                                            .to_owned();
+                                        let code = ev
+                                            .get("error")
+                                            .and_then(|e| e.get("code"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let st = match code {
+                                            "invalid_request" => 400,
+                                            "too_many_requests" => 429,
+                                            _ => 502,
+                                        };
+                                        *stream_err = Some((st, msg));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+
+                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
+                        match chunk_res {
+                            Ok(chunk) => {
+                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+                                while let Some(nl) = line_buf.find('\n') {
+                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
+                                    line_buf.drain(..=nl);
+                                    process_line(
+                                        &line,
+                                        &mut usage_tuple,
+                                        &mut final_interaction,
+                                        &mut stream_err,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                stream_err = Some((502, e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    if !line_buf.trim().is_empty() {
+                        process_line(
+                            line_buf.trim_end_matches('\r'),
+                            &mut usage_tuple,
+                            &mut final_interaction,
+                            &mut stream_err,
+                        );
+                    }
+
+                    let interaction_ok = final_interaction.as_ref().is_some_and(|inter| {
+                        matches!(
+                            inter.get("status").and_then(Value::as_str),
+                            Some("completed" | "requires_action" | "incomplete")
+                        )
+                    });
+                    if stream_err.is_some() || !interaction_ok {
+                        let (err_status, err_msg, final_state) = if let Some((st, msg)) = stream_err
+                        {
+                            (st, msg, "error")
+                        } else if let Some(ref inter) = final_interaction {
+                            let st_str = inter
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            (
+                                502,
+                                format!("Interaction ended with status {st_str}"),
+                                "error",
+                            )
+                        } else {
+                            (
+                                502,
+                                "Google stream ended before interaction.completed".to_owned(),
+                                "truncated",
+                            )
+                        };
+                        if let Some(guard) = lease_guard {
+                            let _ = guard.release_aborted(Some(final_state.to_owned()));
+                        }
+                        record_native_interactions_usage(
+                            &dp_clone,
+                            &api_key_clone,
+                            &req_id_clone,
+                            &req_path_clone,
+                            &env_id_clone,
+                            &model_id,
+                            false,
+                            err_status,
+                            final_state,
+                            started_at,
+                            usage_tuple,
+                            client_ip_clone.as_deref(),
+                            device_id_clone.as_deref(),
+                        )
+                        .await;
+                        drop(conc_permit);
+                        drop(inflight);
+                        return localized_error_response(
+                            WireProtocol::Gemini,
+                            err_status,
+                            "google_interactions_stream_error",
+                            err_msg,
+                        );
+                    }
+
+                    if let Some(guard) = lease_guard {
+                        let _ = guard.release_ok(None, None, None);
+                    }
+                    record_native_interactions_usage(
+                        &dp_clone,
+                        &api_key_clone,
+                        &req_id_clone,
+                        &req_path_clone,
+                        &env_id_clone,
+                        &model_id,
+                        false,
+                        200,
+                        "verified",
+                        started_at,
+                        usage_tuple,
+                        client_ip_clone.as_deref(),
+                        device_id_clone.as_deref(),
+                    )
+                    .await;
+                    drop(conc_permit);
+                    drop(inflight);
+                    let mut resp = (
+                        StatusCode::OK,
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            ),
+                            (
+                                header::HeaderName::from_static("x-vm2api-via"),
+                                HeaderValue::from_static("google-ai-plan"),
+                            ),
+                        ],
+                        Json(final_interaction.unwrap_or(Value::Null)),
+                    )
+                        .into_response();
+                    if let Ok(hdr_val) = HeaderValue::from_str(&env_id) {
+                        resp.headers_mut().insert("x-vm2api-gemini-env", hdr_val);
+                    }
+                    return resp;
+                }
+
+                // Streaming SSE pass-through with background usage/completion tap + RAII retention.
+                let (tx, rx) = mpsc::channel::<Bytes>(64);
+                tokio::spawn(async move {
+                    let _conc_permit = conc_permit;
+                    let _inflight = inflight;
+                    let mut line_buf = String::new();
+                    let mut usage_tuple = (0u64, 0u64, 0u64);
+                    let mut saw_completed_ok = false;
+                    let mut saw_stream_error = false;
+                    let mut upstream_chunk_err = false;
+                    let mut downstream_closed = false;
+
+                    let tap_line =
+                        |line: &str,
+                         usage_tuple: &mut (u64, u64, u64),
+                         saw_completed_ok: &mut bool,
+                         saw_stream_error: &mut bool| {
+                            let Some(data) = line.strip_prefix("data:") else {
+                                return;
+                            };
+                            let trimmed = data.trim();
+                            if trimmed.is_empty() || trimmed == "[DONE]" {
+                                return;
+                            }
+                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                                match ev.get("event_type").and_then(Value::as_str) {
+                                    Some("interaction.completed") => {
+                                        if let Some(inter) = ev.get("interaction") {
+                                            *usage_tuple = extract_interactions_usage(inter);
+                                            if matches!(
+                                                inter.get("status").and_then(Value::as_str),
+                                                Some(
+                                                    "completed" | "requires_action" | "incomplete"
+                                                )
+                                            ) {
+                                                *saw_completed_ok = true;
+                                            } else {
+                                                *saw_stream_error = true;
+                                            }
+                                        }
+                                    }
+                                    Some("error") => {
+                                        *saw_stream_error = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+
+                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
+                        match chunk_res {
+                            Ok(chunk) => {
+                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+                                while let Some(nl) = line_buf.find('\n') {
+                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
+                                    line_buf.drain(..=nl);
+                                    tap_line(
+                                        &line,
+                                        &mut usage_tuple,
+                                        &mut saw_completed_ok,
+                                        &mut saw_stream_error,
+                                    );
+                                }
+                                if tx.send(chunk).await.is_err() {
+                                    downstream_closed = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                upstream_chunk_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !line_buf.trim().is_empty() {
+                        tap_line(
+                            line_buf.trim_end_matches('\r'),
+                            &mut usage_tuple,
+                            &mut saw_completed_ok,
+                            &mut saw_stream_error,
+                        );
+                    }
+
+                    let stream_verified = saw_completed_ok
+                        && !saw_stream_error
+                        && !upstream_chunk_err
+                        && !downstream_closed;
+                    let (logged_status, final_state) = if stream_verified {
+                        (200u16, "verified")
+                    } else if downstream_closed {
+                        (499u16, "aborted")
+                    } else if saw_stream_error {
+                        (502u16, "error")
+                    } else {
+                        (502u16, "truncated")
+                    };
+
+                    if let Some(guard) = lease_guard {
+                        if stream_verified {
+                            let _ = guard.release_ok(None, None, None);
+                        } else {
+                            let _ = guard.release_aborted(Some(final_state.to_owned()));
+                        }
+                    }
+                    record_native_interactions_usage(
+                        &dp_clone,
+                        &api_key_clone,
+                        &req_id_clone,
+                        &req_path_clone,
+                        &env_id_clone,
+                        &model_id,
+                        true,
+                        logged_status,
+                        final_state,
+                        started_at,
+                        usage_tuple,
+                        client_ip_clone.as_deref(),
+                        device_id_clone.as_deref(),
+                    )
+                    .await;
+                });
+
+                let body_stream = stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|b| (Ok::<Bytes, Infallible>(b), rx))
+                });
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("x-vm2api-via", "google-ai-plan")
+                    .header("x-vm2api-request-id", req_id.as_str());
+                if let Ok(hdr_val) = HeaderValue::from_str(&env_id) {
+                    builder = builder.header("x-vm2api-gemini-env", hdr_val);
+                }
+                return builder
+                    .body(Body::from_stream(body_stream))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            Err(err) => {
+                last_err_status =
+                    StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::BAD_GATEWAY);
+                last_err_msg = err.to_string();
+                last_failure_report = FailureReport {
+                    http_status: last_err_status.as_u16(),
+                    error_class: if last_err_status == StatusCode::UNAUTHORIZED
+                        || last_err_status == StatusCode::FORBIDDEN
+                    {
+                        ErrorClass::AuthError
+                    } else {
+                        ErrorClass::Server5xx
+                    },
+                    error_message: Some(last_err_msg.clone()),
+                    ..FailureReport::default()
+                };
+                if attempt_no < 3 {
+                    continue;
+                }
+            }
+        }
+    }
+
+    if let Some((guard, _)) = active_lease.take() {
+        let _ = guard.release_aborted(Some("google_ai_plan_exhausted".into()));
+    }
+    if let Some((st, hdrs, raw_body)) = last_raw_err {
+        let ct = hdrs
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+        let mut resp_builder = Response::builder()
+            .status(st)
+            .header(header::CONTENT_TYPE, ct)
+            .header("x-vm2api-via", "google-ai-plan")
+            .header("x-vm2api-request-id", req_id.as_str());
+        if let Some(ra) = hdrs.get(header::RETRY_AFTER) {
+            resp_builder = resp_builder.header(header::RETRY_AFTER, ra.clone());
+        }
+        return resp_builder
+            .body(Body::from(raw_body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
+    localized_error_response(
+        WireProtocol::Gemini,
+        last_err_status.as_u16(),
+        "google_ai_plan_upstream_error",
+        last_err_msg,
+    )
+}
+
+fn extract_interactions_usage(interaction: &Value) -> (u64, u64, u64) {
+    let Some(u) = interaction.get("usage").and_then(Value::as_object) else {
+        return (0, 0, 0);
+    };
+    let total_in = u
+        .get("total_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = u
+        .get("total_cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_out = u
+        .get("total_output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thought = u
+        .get("total_thought_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (
+        total_in.saturating_sub(cached),
+        total_out.saturating_add(thought),
+        cached,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_native_interactions_usage(
+    dp: &GatewayDataPlane,
+    api_key: &gateway_store::ApiKeyAuthRecord,
+    request_id: &str,
+    path: &str,
+    env_id: &str,
+    model: &str,
+    stream: bool,
+    status: u16,
+    final_state: &str,
+    started_at: Instant,
+    (input_tokens, output_tokens, cache_read_tokens): (u64, u64, u64),
+    client_ip: Option<&str>,
+    device_id: Option<&str>,
+) {
+    let now_ms = current_time_ms();
+    let pricing_in = UnifiedPricingInput {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens: 0,
+        cache_creation_5m_tokens: 0,
+        cache_creation_1h_tokens: 0,
+        channel: PricingChannelContext {
+            via: Some("google-ai-plan".to_owned()),
+            auth_method: Some("oauth".to_owned()),
+        },
+        ..Default::default()
+    };
+    let cost =
+        dp.price_catalog
+            .calculate_cost(model, &pricing_in, api_key.rate_multiplier, now_ms as i64);
+    let logged_vm = gateway_store::canonical_gemini_vm_id(env_id);
+    let logged_acct = gateway_store::canonical_gemini_usage_account_id(env_id, env_id);
+    let row = UsageLogRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        request_id: request_id.to_owned(),
+        created_at: format_utc_rfc3339_ms(now_ms),
+        log_mode: Some("standard".to_owned()),
+        method: Some("POST".to_owned()),
+        path: Some(path.to_owned()),
+        protocol: Some("google.interactions".to_owned()),
+        model: Some(model.to_owned()),
+        requested_model: Some(model.to_owned()),
+        upstream_model: Some(model.to_owned()),
+        stream: Some(i32::from(stream)),
+        status: Some(i32::from(status)),
+        upstream_status: Some(i32::from(status)),
+        duration_ms: Some(started_at.elapsed().as_millis() as i64),
+        input_tokens: input_tokens as i64,
+        output_tokens: output_tokens as i64,
+        cache_read_tokens: cache_read_tokens as i64,
+        total_cost: cost.known.then_some(cost.total_cost),
+        actual_cost: cost.known.then_some(cost.actual_cost),
+        pricing_model: Some(cost.db_pricing_model().to_owned()),
+        price_source: cost.known.then_some(cost.price_source).flatten(),
+        price_version: cost.known.then_some(cost.price_version).flatten(),
+        rate_multiplier: Some(api_key.rate_multiplier),
+        api_key_id: Some(api_key.id.to_string()),
+        user_id: api_key.owner_id.as_ref().map(ToString::to_string),
+        api_key_kind: Some(api_key_kind_for_log(api_key).to_owned()),
+        group_id: group_id_for_log(api_key),
+        vm_id: Some(logged_vm),
+        account_id: Some(env_id.to_owned()),
+        final_account_id: Some(env_id.to_owned()),
+        usage_account_id: Some(logged_acct),
+        via: Some("google-ai-plan".to_owned()),
+        ip_address: client_ip.map(str::to_owned),
+        inbound_device_id: device_id.map(str::to_owned),
+        final_state: Some(final_state.to_owned()),
+        ..UsageLogRow::default()
+    };
+    dp.log_sink.enqueue_usage(row);
+
+    if status < 400 || input_tokens > 0 || output_tokens > 0 {
+        let delta = BillingDelta {
+            api_key_id: api_key.id.clone(),
+            requests: 1,
+            tokens_in: input_tokens,
+            tokens_out: output_tokens,
+            cache_read: cache_read_tokens,
+            cache_write: 0,
+            cost_usd: cost.actual_cost,
+            now_ms,
+            force_sync_flush: should_force_sync_flush(api_key, cost.actual_cost, now_ms),
+        };
+        let _ = dp.auth_store.record_billing_delta(delta).await;
+    }
+}
+
+// ============================================================================
+// Native Rust Panel Management APIs (`/api/panel/gemini/google-ai-plan/*`)
+// ============================================================================
+
+pub fn is_google_ai_plan_panel_path(path: &str) -> bool {
+    path == "/api/panel/gemini/google-ai-plan"
+        || path.starts_with("/api/panel/gemini/google-ai-plan/")
+}
+
+async fn require_panel_admin(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Response> {
+    if is_internal_token_authorized(state, headers) {
+        return Ok(());
+    }
+    let raw_token = extract_panel_bearer_or_cookie(headers, uri);
+    let Some(token) = raw_token else {
+        return Err(panel_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing panel admin credentials",
+        ));
+    };
+    match dp.auth_store.authenticate_api_key(&token).await {
+        Ok(Some(rec)) if rec.is_master_session() => Ok(()),
+        Ok(Some(_)) => Err(panel_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin privileges required",
+        )),
+        Ok(None) => Err(panel_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid or expired panel session",
+        )),
+        Err(e) => Err(panel_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "auth_error",
+            format!("panel auth failed: {e}"),
+        )),
+    }
+}
+
+fn extract_panel_bearer_or_cookie(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Some(tok) = crate::proxy::extract_api_key_token_with_uri(headers, Some(uri)) {
+        return Some(tok);
+    }
+    if let Some(tok) = headers
+        .get("x-panel-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_owned());
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                let key = k.trim();
+                if matches!(key, "kin_panel_token" | "kin_console_token") {
+                    let val = percent_decode_segment(v.trim());
+                    if !val.trim().is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn panel_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "ok": false,
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+pub async fn handle_panel_google_ai_plan(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let path = uri.path().to_owned();
+    let headers = req.headers().clone();
+
+    if let Err(resp) = require_panel_admin(state, dp, &headers, &uri).await {
+        return resp;
+    }
+
+    let Some(gap_client) = dp.failover.google_ai_plan_client().cloned() else {
+        return panel_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "google_ai_plan_unavailable",
+            "Google AI Plan subsystem is not initialized",
+        );
+    };
+
+    let sub = path
+        .strip_prefix("/api/panel/gemini/google-ai-plan")
+        .unwrap_or("");
+
+    // 1. GET /status
+    if method == Method::GET && (sub == "/status" || sub.is_empty()) {
+        return handle_panel_status(state, dp, &gap_client).await;
+    }
+
+    // 2. GET /config & PUT /config
+    if sub == "/config" {
+        if method == Method::GET {
+            let cfg = gap_client.current_config();
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "config": cfg.to_public_json() })),
+            )
+                .into_response();
+        }
+        if method == Method::PUT {
+            return handle_panel_put_config(state, dp, req).await;
+        }
+        return panel_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Use GET or PUT",
+        );
+    }
+
+    // 3. GET /environments & POST /environments (standalone accounts)
+    if sub == "/environments" {
+        if method == Method::GET {
+            let cfg = gap_client.current_config();
+            let list = build_standalone_env_views(&gap_client, &cfg);
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "environments": list })),
+            )
+                .into_response();
+        }
+        if method == Method::POST {
+            return handle_panel_create_standalone_env(dp, &gap_client, req).await;
+        }
+        return panel_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Use GET or POST",
+        );
+    }
+
+    // 4. Per-environment routes: /environments/:id/...
+    if let Some(rest) = sub.strip_prefix("/environments/") {
+        let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(&raw_env_id) = segments.first() else {
+            return panel_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_env_id",
+                "Missing environment id",
+            );
+        };
+        let env_id = percent_decode_segment(raw_env_id);
+        let tail = &segments[1..];
+
+        return match (method, tail) {
+            (Method::DELETE, &[]) => {
+                match gap_client.store().delete_standalone_env(&env_id).await {
+                    Ok(removed) => {
+                        gap_client
+                            .store()
+                            .sync_standalone_envs_to_scheduler(&dp.engine);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "ok": true, "id": env_id, "removed": removed })),
+                        )
+                            .into_response()
+                    }
+                    Err(e) => panel_error(StatusCode::BAD_REQUEST, "delete_failed", e),
+                }
+            }
+            (Method::PATCH, &["transport"]) | (Method::PUT, &["transport"]) => {
+                handle_panel_set_transport(dp, &gap_client, &env_id, req).await
+            }
+            (Method::POST, &["oauth", "start"]) => {
+                handle_panel_oauth_start(&gap_client, &env_id, req).await
+            }
+            (Method::GET, &["oauth", "status"]) | (Method::GET, &["oauth"]) => {
+                let session = gap_client.store().get_oauth_session_status(&env_id).await;
+                let cred = gap_client.store().get_credential_status(&env_id);
+                if cred.ready {
+                    gap_client
+                        .store()
+                        .sync_standalone_envs_to_scheduler(&dp.engine);
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "env_id": env_id,
+                        "session": session,
+                        "credential": cred,
+                    })),
+                )
+                    .into_response()
+            }
+            (Method::POST, &["oauth", "complete"]) => {
+                handle_panel_oauth_complete(dp, &gap_client, &env_id, req).await
+            }
+            (Method::POST, &["oauth", "refresh"]) => {
+                handle_panel_oauth_refresh(dp, &gap_client, &env_id).await
+            }
+            (Method::DELETE, &["oauth"]) => {
+                match gap_client.store().remove_credential(&env_id).await {
+                    Ok(removed) => {
+                        gap_client
+                            .store()
+                            .sync_standalone_envs_to_scheduler(&dp.engine);
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "ok": true, "env_id": env_id, "removed": removed })),
+                        )
+                            .into_response()
+                    }
+                    Err(e) => panel_error(StatusCode::INTERNAL_SERVER_ERROR, "unbind_failed", e),
+                }
+            }
+            (Method::POST, &["probe"]) => {
+                let res = gap_client.probe_account_proxy(&env_id, None).await;
+                (StatusCode::OK, Json(res)).into_response()
+            }
+            (Method::POST, &["test-chat"]) => {
+                handle_panel_test_chat(&gap_client, &env_id, req).await
+            }
+            _ => panel_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Unknown Google AI Plan panel endpoint: {path}"),
+            ),
+        };
+    }
+
+    panel_error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("Unknown Google AI Plan panel endpoint: {path}"),
+    )
+}
+
+async fn handle_panel_status(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    gap_client: &Arc<GoogleAiPlanClient>,
+) -> Response {
+    let cfg = gap_client.current_config();
+    let store = gap_client.store();
+    let creds = store.list_credential_statuses();
+    let modes = store.list_transport_modes();
+    let standalone_list = build_standalone_env_views(gap_client, &cfg);
+
+    // Collect union of all known Gemini env IDs (scheduler nodes + bound credentials + transport prefs + standalone).
+    let mut all_env_ids = std::collections::BTreeSet::<String>::new();
+    for k in creds.keys() {
+        all_env_ids.insert(k.clone());
+    }
+    for k in modes.keys() {
+        all_env_ids.insert(k.clone());
+    }
+    for env in store.list_standalone_envs() {
+        all_env_ids.insert(env.id);
+    }
+    for node in &dp.engine.config_snapshot().raw.nodes {
+        if node.node_type == NodeType::GeminiEnv {
+            all_env_ids.insert(node.node_id.to_string());
+        }
+    }
+
+    let mut accounts = Map::new();
+    for id in all_env_ids {
+        let cred = creds.get(&id).cloned().unwrap_or_default();
+        let mode = store.get_transport_mode(&id);
+        let eff = store.resolve_effective_transport(&id, &cfg);
+        let is_standalone = store.is_standalone_env(&id);
+        accounts.insert(
+            id,
+            json!({
+                "credential": cred,
+                "transport_mode": mode.as_str(),
+                "effective_transport": eff.as_str(),
+                "standalone": is_standalone,
+            }),
+        );
+    }
+
+    let base_prefix = state
+        .runtime_meta
+        .base_url
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let ep = |p: &str| {
+        if base_prefix.is_empty() {
+            p.to_owned()
+        } else {
+            format!("{base_prefix}{p}")
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "runtime": "rust",
+            "config": cfg.to_public_json(),
+            "models": GOOGLE_AI_PLAN_MODELS,
+            "ready_account_count": store.ready_account_ids().len(),
+            "endpoints": {
+                "base": ep("/v1/google-ai-plan"),
+                "anthropic_messages": ep("/v1/google-ai-plan/v1/messages"),
+                "openai_chat": ep("/v1/google-ai-plan/v1/chat/completions"),
+                "openai_responses": ep("/v1/google-ai-plan/v1/responses"),
+                "gemini_v1beta": ep("/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent"),
+                "interactions": ep("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota"),
+                "interactions_root": ep("/v1beta/interactions:createPerUserQuota"),
+                "models": ep("/v1/google-ai-plan/v1/models"),
+            },
+            "accounts": accounts,
+            "standalone_environments": standalone_list,
+        })),
+    )
+        .into_response()
+}
+
+fn build_standalone_env_views(
+    gap_client: &Arc<GoogleAiPlanClient>,
+    cfg: &GoogleAiPlanConfig,
+) -> Vec<Value> {
+    let store = gap_client.store();
+    store
+        .list_standalone_envs()
+        .into_iter()
+        .map(|env| {
+            let cred = store.get_credential_status(&env.id);
+            let mode = store.get_transport_mode(&env.id);
+            let eff = store.resolve_effective_transport(&env.id, cfg);
+            json!({
+                "id": env.id,
+                "name": env.name,
+                "proxy_id": env.proxy_id,
+                "proxy_configured": env.proxy_url.is_some() || env.proxy_id.is_some(),
+                "schedulable": env.schedulable,
+                "schedule_level": env.schedule_level,
+                "weight": env.weight,
+                "standalone": true,
+                "transport_mode": mode.as_str(),
+                "effective_transport": eff.as_str(),
+                "credential": cred,
+                "created_at_ms": env.created_at_ms,
+                "updated_at_ms": env.updated_at_ms,
+            })
+        })
+        .collect()
+}
+
+async fn read_json_body(req: Request) -> Result<Value, Response> {
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_PANEL_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            panel_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                format!("read body: {e}"),
+            )
+        })?;
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| {
+        panel_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            format!("invalid JSON: {e}"),
+        )
+    })
+}
+
+async fn handle_panel_put_config(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let patch = body.get("config").unwrap_or(&body);
+
+    // Serialize routing.json read-modify-write and target the authoritative `routing.json`
+    // (`RuntimeViewStore::routing_file_path()` -> `KIN_ROUTING_FILE` -> `<project_root>/src/config/routing.json`).
+    let _write_guard = ROUTING_FILE_WRITE_LOCK.lock().await;
+    let routing_path = resolve_routing_file_path(state, dp);
+    let mut root = if routing_path.is_file() {
+        std::fs::read_to_string(&routing_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    } else {
+        let mem_raw = dp.fleet_store.routing().raw.clone();
+        if mem_raw.is_object() {
+            mem_raw
+        } else {
+            json!({})
+        }
+    };
+
+    let current = GoogleAiPlanConfig::from_routing_json(&root);
+    let updated = match current.apply_validated_patch(patch) {
+        Ok(c) => c,
+        Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_config", e),
+    };
+
+    if let Some(root_obj) = root.as_object_mut() {
+        let gemini_entry = root_obj
+            .entry("gemini".to_owned())
+            .or_insert_with(|| json!({}));
+        if !gemini_entry.is_object() {
+            *gemini_entry = json!({});
+        }
+        if let Some(gemini_obj) = gemini_entry.as_object_mut() {
+            match serde_json::to_value(&updated) {
+                Ok(v) => {
+                    gemini_obj.insert("official_forward".to_owned(), v);
+                }
+                Err(e) => {
+                    return panel_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "serialize_failed",
+                        e.to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = routing_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return panel_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("create routing dir: {e}"),
+            );
+        }
+    }
+    let tmp_name = format!(
+        ".routing.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp = routing_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    let serialized = match serde_json::to_vec_pretty(&root) {
+        Ok(b) => b,
+        Err(e) => {
+            return panel_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialize_failed",
+                e.to_string(),
+            );
+        }
+    };
+    if let Err(e) = std::fs::write(&tmp, &serialized) {
+        return panel_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("write temp routing.json failed: {e}"),
+        );
+    }
+    set_routing_mode_0600_best_effort(&tmp);
+    if let Err(e) = std::fs::rename(&tmp, &routing_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return panel_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("save routing.json failed: {e}"),
+        );
+    }
+    set_routing_mode_0600_best_effort(&routing_path);
+
+    dp.fleet_store.reload_routing_now();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "config": updated.to_public_json(),
+        })),
+    )
+        .into_response()
+}
+
+fn set_routing_mode_0600_best_effort(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn resolve_routing_file_path(state: &GatewayHttpState, dp: &GatewayDataPlane) -> PathBuf {
+    if let Some(p) = dp.fleet_store.routing_file_path() {
+        return p;
+    }
+    if let Ok(raw) = std::env::var("KIN_ROUTING_FILE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(root) = &state.runtime_meta.project_root {
+        return root.join("src").join("config").join("routing.json");
+    }
+    PathBuf::from("src").join("config").join("routing.json")
+}
+
+async fn handle_panel_create_standalone_env(
+    dp: &GatewayDataPlane,
+    gap_client: &Arc<GoogleAiPlanClient>,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let raw_id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("gap-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let existing = gap_client.store().get_standalone_env(&raw_id);
+    if existing.is_none() {
+        let collision_key = format!("gemini_env:{raw_id}");
+        if dp
+            .engine
+            .config_snapshot()
+            .get_node(collision_key.as_str())
+            .is_some()
+        {
+            return panel_error(
+                StatusCode::CONFLICT,
+                "environment_id_conflict",
+                format!(
+                    "Account id '{raw_id}' already belongs to a CRAGGemini account; bind OAuth directly on that account instead"
+                ),
+            );
+        }
+    }
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+        .unwrap_or_else(|| raw_id.clone());
+    let proxy_id = if body.get("proxy_id").is_some() {
+        body.get("proxy_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        existing.as_ref().and_then(|e| e.proxy_id.clone())
+    };
+    let proxy_url = if body.get("proxy_url").is_some() {
+        body.get("proxy_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        existing.as_ref().and_then(|e| e.proxy_url.clone())
+    };
+    let schedulable = body
+        .get("schedulable")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.schedulable));
+    let schedule_level = body
+        .get("schedule_level")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 10) as u16)
+        .unwrap_or_else(|| existing.as_ref().map_or(5, |e| e.schedule_level));
+    let weight = body
+        .get("weight")
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, 100) as u32)
+        .unwrap_or_else(|| existing.as_ref().map_or(10, |e| e.weight));
+
+    let env = StandaloneGoogleAiPlanEnv {
+        id: raw_id,
+        name,
+        proxy_id,
+        proxy_url,
+        schedulable,
+        schedule_level,
+        weight,
+        created_at_ms: existing.as_ref().map_or(0, |e| e.created_at_ms),
+        updated_at_ms: 0,
+    };
+
+    match gap_client.store().upsert_standalone_env(env).await {
+        Ok(saved) => {
+            gap_client
+                .store()
+                .sync_standalone_envs_to_scheduler(&dp.engine);
+            let cred = gap_client.store().get_credential_status(&saved.id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "environment": {
+                        "id": saved.id,
+                        "name": saved.name,
+                        "proxy_id": saved.proxy_id,
+                        "proxy_configured": saved.proxy_url.is_some() || saved.proxy_id.is_some(),
+                        "schedulable": saved.schedulable,
+                        "schedule_level": saved.schedule_level,
+                        "weight": saved.weight,
+                        "standalone": true,
+                        "transport_mode": gap_client.store().get_transport_mode(&saved.id).as_str(),
+                        "credential": cred,
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => panel_error(StatusCode::BAD_REQUEST, "invalid_environment", e),
+    }
+}
+
+async fn handle_panel_set_transport(
+    dp: &GatewayDataPlane,
+    gap_client: &Arc<GoogleAiPlanClient>,
+    env_id: &str,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let raw_mode = body
+        .get("transport_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(mode) = GoogleAiPlanTransportMode::parse_str(raw_mode) else {
+        return panel_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_transport_mode",
+            "transport_mode must be inherit, craggemini, google_ai_plan, or auto_fallback",
+        );
+    };
+    if let Err(e) = gap_client.store().set_transport_mode(env_id, mode).await {
+        return panel_error(StatusCode::BAD_REQUEST, "set_transport_failed", e);
+    }
+    gap_client
+        .store()
+        .sync_standalone_envs_to_scheduler(&dp.engine);
+    let cfg = gap_client.current_config();
+    let eff = gap_client.store().resolve_effective_transport(env_id, &cfg);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "env_id": env_id,
+            "transport_mode": mode.as_str(),
+            "effective_transport": eff.as_str(),
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_panel_oauth_start(
+    gap_client: &Arc<GoogleAiPlanClient>,
+    env_id: &str,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let explicit_proxy = body
+        .get("proxy_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proxy_url = match gap_client
+        .store()
+        .resolve_proxy_url_fresh(env_id, explicit_proxy)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_proxy", e),
+    };
+    let cfg = gap_client.current_config();
+    let client_for_cb = Arc::clone(gap_client);
+    match gap_client
+        .store()
+        .start_oauth_login(
+            env_id,
+            &cfg,
+            move |p| client_for_cb.http_client_for_proxy(p),
+            proxy_url,
+        )
+        .await
+    {
+        Ok(session) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "session": session,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_oauth_panel_error(e),
+    }
+}
+
+async fn handle_panel_oauth_complete(
+    dp: &GatewayDataPlane,
+    gap_client: &Arc<GoogleAiPlanClient>,
+    env_id: &str,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let callback_url = body
+        .get("callback_url")
+        .or_else(|| body.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let client_for_cb = Arc::clone(gap_client);
+    match gap_client
+        .store()
+        .complete_oauth_login(env_id, session_id, callback_url, |p| {
+            client_for_cb.http_client_for_proxy(p)
+        })
+        .await
+    {
+        Ok(session) => {
+            gap_client
+                .store()
+                .sync_standalone_envs_to_scheduler(&dp.engine);
+            let cred = gap_client.store().get_credential_status(env_id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "session": session,
+                    "credential": cred,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_oauth_panel_error(e),
+    }
+}
+
+async fn handle_panel_oauth_refresh(
+    dp: &GatewayDataPlane,
+    gap_client: &Arc<GoogleAiPlanClient>,
+    env_id: &str,
+) -> Response {
+    let proxy_url = match gap_client
+        .store()
+        .resolve_proxy_url_fresh(env_id, None)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_proxy", e),
+    };
+    let http_client = match gap_client.http_client_for_proxy(proxy_url.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return panel_error(StatusCode::BAD_REQUEST, "proxy_client_failed", e),
+    };
+    let cfg = gap_client.current_config();
+    match gap_client
+        .store()
+        .get_valid_access_token(env_id, &http_client, &cfg, true)
+        .await
+    {
+        Ok(_) => {
+            gap_client
+                .store()
+                .sync_standalone_envs_to_scheduler(&dp.engine);
+            let cred = gap_client.store().get_credential_status(env_id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "env_id": env_id,
+                    "credential": cred,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => map_oauth_panel_error(e),
+    }
+}
+
+async fn handle_panel_test_chat(
+    gap_client: &Arc<GoogleAiPlanClient>,
+    env_id: &str,
+    req: Request,
+) -> Response {
+    let body = match read_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini-4-hydrogen");
+    let prompt = body
+        .get("prompt")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Reply with a single word: OK");
+    let thinking_level = body
+        .get("thinking_level")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let res = gap_client
+        .run_test_chat(env_id, model, prompt, thinking_level, None)
+        .await;
+    let status = if res.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::from_u16(res.status.unwrap_or(502)).unwrap_or(StatusCode::BAD_GATEWAY)
+    };
+    (status, Json(res)).into_response()
+}
+
+fn map_oauth_panel_error(err: GoogleAiPlanOAuthError) -> Response {
+    match err {
+        GoogleAiPlanOAuthError::StateMismatch => panel_error(
+            StatusCode::BAD_REQUEST,
+            "oauth_state_mismatch",
+            "Sign-in state mismatch",
+        ),
+        GoogleAiPlanOAuthError::Canceled => panel_error(
+            StatusCode::BAD_REQUEST,
+            "oauth_canceled",
+            "Sign-in was canceled",
+        ),
+        GoogleAiPlanOAuthError::InvalidInput(msg) => {
+            panel_error(StatusCode::BAD_REQUEST, "invalid_input", msg)
+        }
+        GoogleAiPlanOAuthError::ReauthRequired(msg) => {
+            panel_error(StatusCode::UNAUTHORIZED, "reauth_required", msg)
+        }
+        other => panel_error(StatusCode::BAD_GATEWAY, "oauth_error", other.to_string()),
+    }
+}
+
+fn percent_decode_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

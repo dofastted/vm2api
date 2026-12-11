@@ -386,7 +386,7 @@ function enforcesBan(policy, row, { geminiScope = false } = {}) {
   if (isGemini429Reason(row?.reason)) {
     if (!geminiScope) return false
     if (row?.subject_kind !== 'session') return false
-    return policy?.session_block_enabled !== false
+    return policy?.session_block_enabled !== false && policy?.gemini_429_block_enabled === true
   }
   if (
     isJevReason(row?.reason) ||
@@ -536,7 +536,7 @@ function attachBanRepoInvalidationHooks(repo, kind) {
 
 export function deviceBanCacheKey(db, identity, policy, { geminiScope = false } = {}) {
   const scope = riskScopePrefix(db)
-  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${geminiScope ? 1 : 0}`
+  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${policy?.gemini_429_block_enabled === true ? 1 : 0}:${geminiScope ? 1 : 0}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
@@ -757,7 +757,10 @@ export function recordUpstream400SessionBlock({
     })
     return null
   }
-  if (policy?.session_block_enabled === false) {
+  if (
+    policy?.session_block_enabled === false ||
+    (verdict.category !== 'policy_refusal' && policy?.upstream_400_block_enabled === false)
+  ) {
     mergeLogErrorDetails(logBag, {
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
@@ -846,7 +849,10 @@ export function recordGeminiUpstreamUnsupportedSessionBlock({
     }
   }
   let ban = null
-  if (policy?.session_block_enabled === false) {
+  if (
+    policy?.session_block_enabled === false ||
+    (verdict.category !== 'policy_refusal' && policy?.upstream_400_block_enabled === false)
+  ) {
     mergeLogErrorDetails(logBag, {
       upstream_400_category: verdict.category,
       upstream_400_action: 'skipped',
@@ -939,6 +945,7 @@ export function recordGeminiUpstream429Risk({
   let ban = null
   if (
     policy?.session_block_enabled !== false &&
+    policy?.gemini_429_block_enabled === true &&
     effectiveIdentity.sessionId &&
     typeof devices?.blockSession === 'function'
   ) {
@@ -1140,6 +1147,8 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
   if (
     policy?.risk_audit?.commercial_400_notice_enabled === true ||
     reason === 'upstream:api_error_refusal' ||
+    // Copy depends on what was actually recorded: with session blocking off, nothing is blocked.
+    reason === 'upstream:unable_to_respond' ||
     isGemini429Reason(reason)
   ) {
     const resolved = resolveSessionBlockCopy({ reason, policy, punishment })
@@ -1156,11 +1165,9 @@ export function upstreamRiskClientError(reason, requestId, policy = null, punish
   const message =
     reason === 'upstream:flagged_session'
       ? '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。'
-      : reason === 'upstream:unable_to_respond'
-        ? '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。'
-        : reason === 'upstream:configured_policy'
-          ? '上游因内容策略拒绝了此请求，请勿重试。'
-          : '上游因使用政策拒绝了此请求，请勿重试。'
+      : reason === 'upstream:configured_policy'
+        ? '上游因内容策略拒绝了此请求，请勿重试。'
+        : '上游因使用政策拒绝了此请求，请勿重试。'
   return makeRefusalGuardError({
     requestId,
     message,
@@ -1322,6 +1329,7 @@ function resolvePreDispatchOutside({
     return jevScopeWaits(jev, scopePlatform) ? '' : 'scope'
   }
   if (openaiPlatform && jev?.openai_platform_enabled !== true) return 'platform'
+  if (geminiPlatform && jev?.google_platform_enabled !== true) return 'platform'
   return ''
 }
 
@@ -1401,7 +1409,10 @@ export async function evaluateProtocolIntercept({
         sessions,
         now,
       })
-      if (refused && !(isGemini429Reason(refused.row?.reason) && !geminiScope)) {
+      if (
+        refused &&
+        !(isGemini429Reason(refused.row?.reason) && (!geminiScope || policy?.gemini_429_block_enabled !== true))
+      ) {
         const error = refusalGuardError(requestId, refused, policy)
         return block({
           kind: 'session',
@@ -1511,7 +1522,7 @@ export async function evaluateProtocolIntercept({
     }
   } else if (!scopeMatched && geminiScope) {
     if (!jevScopeConfigured(jev)) {
-      outside = ''
+      if (jev?.google_platform_enabled !== true) outside = 'platform'
     } else if (!jevScopeWaits(jev, 'google')) {
       outside = 'scope'
     } else if (!account && !routeConfigured) {

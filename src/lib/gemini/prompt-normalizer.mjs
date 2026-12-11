@@ -131,9 +131,22 @@ const HOST_RESERVED_TAG_MAP = Object.freeze({
   antigravity: 'caller_antigravity',
   agy_internal: 'caller_agy_internal',
   system_prompt_boundary: 'caller_system_prompt_boundary',
+  skills: 'caller_skills',
+  artifacts: 'caller_artifacts',
+  guidelines: 'caller_guidelines',
+  work_efficiently: 'caller_work_efficiently',
+  communication_style: 'caller_communication_style',
+  slash_commands: 'caller_slash_commands',
+  messaging: 'caller_messaging',
+  subagents: 'caller_subagents',
+  terminal_sandbox: 'caller_terminal_sandbox',
+  conversation_transcript: 'caller_conversation_transcript',
+  mcp_servers: 'caller_mcp_servers',
+  workflows: 'caller_workflows',
+  cli_overrides: 'caller_cli_overrides',
 })
 const HOST_RESERVED_OPEN_CLOSE_RE =
-  /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary)(\b[^>]*)>/gi
+  /<(\/?)(identity|USER_REQUEST|user_rules|user_information|ADDITIONAL_METADATA|antigravity|agy_internal|system_prompt_boundary|skills|artifacts|guidelines|work_efficiently|communication_style|slash_commands|messaging|subagents|terminal_sandbox|conversation_transcript|mcp_servers|workflows|cli_overrides)(\b[^>]*)>/gi
 
 const DEFAULT_ATTACHED_SYSTEM_PROMPT_LIMIT_BYTES = 190_000
 const ATTACHED_SYSTEM_PROMPT_OPEN = '<attached_system_prompt>'
@@ -915,19 +928,21 @@ function unwrapSystemReminderTags(text, appliedRules, { preserveMixedBoundary = 
   if (!protectedText.toLowerCase().includes('system-reminder')) return text
   let matched = false
   let current = protectedText
-  SYSTEM_REMINDER_PAIRED_RE.lastIndex = 0
-  current = current.replace(SYSTEM_REMINDER_PAIRED_RE, (_full, inner) => {
+  SYSTEM_REMINDER_PROSE_TAG_RE.lastIndex = 0
+  current = current.replace(SYSTEM_REMINDER_PROSE_TAG_RE, () => {
     matched = true
-    const trimmedInner = String(inner || '').replace(/^\r?\n+|\r?\n+$/g, '')
-    if (!trimmedInner.trim()) return ''
-    return preserveMixedBoundary ? `[System Context]\n${trimmedInner}\n[/System Context]` : trimmedInner
+    return 'system context'
   })
   if (current.toLowerCase().includes('system-reminder')) {
-    SYSTEM_REMINDER_PROSE_TAG_RE.lastIndex = 0
-    current = current.replace(SYSTEM_REMINDER_PROSE_TAG_RE, () => {
+    SYSTEM_REMINDER_PAIRED_RE.lastIndex = 0
+    current = current.replace(SYSTEM_REMINDER_PAIRED_RE, (_full, inner) => {
       matched = true
-      return 'system context'
+      const trimmedInner = String(inner || '').replace(/^\r?\n+|\r?\n+$/g, '')
+      if (!trimmedInner.trim()) return ''
+      return preserveMixedBoundary ? `[System Context]\n${trimmedInner}\n[/System Context]` : trimmedInner
     })
+  }
+  if (current.toLowerCase().includes('system-reminder')) {
     SYSTEM_REMINDER_ORPHAN_TAG_RE.lastIndex = 0
     const afterOrphan = current.replace(SYSTEM_REMINDER_ORPHAN_TAG_RE, () => {
       matched = true
@@ -1313,19 +1328,46 @@ function normalizeContentPartText(
   }
 
   // 3. Relocated-system fallback: if the request has no top-level systemInstruction and the
-  //    first user turn begins directly with a third-party CLI identity banner, normalize it.
-  if (isFirstUserNoSystem && hasLeadingClientPersona(current)) {
-    const next = normalizeSystemText(current, {
-      mode,
-      deconflictHostTags: false,
-      appliedRules: localRules,
-      codemodeBudgetRef: zeroCodemodeBudget,
-      preserveLayout: true,
-      wafConfig: waf,
-    })
-    if (next !== current) {
-      touchedEnvelope = true
-      current = next
+  //    first user turn begins directly with a third-party CLI identity banner (including after
+  //    an unwrapped `[System Context]...[/System Context]` envelope, a leading `<caller_request>` /
+  //    `<USER_REQUEST>` wrapper, or a `[E2E_CASE:...]` line), normalize it.
+  if (isFirstUserNoSystem) {
+    let shouldNormalizeLeading = hasLeadingClientPersona(current)
+    if (!shouldNormalizeLeading && current.startsWith('[System Context]')) {
+      const endTag = '[/System Context]'
+      const endIdx = current.indexOf(endTag)
+      if (endIdx >= 0 && hasLeadingClientPersona(current.slice(endIdx + endTag.length))) {
+        shouldNormalizeLeading = true
+      }
+    }
+    if (!shouldNormalizeLeading && touchedEnvelope) {
+      const splitIdx = current.indexOf('\n\n')
+      if (splitIdx >= 0 && hasLeadingClientPersona(current.slice(splitIdx + 2))) {
+        shouldNormalizeLeading = true
+      }
+    }
+    if (!shouldNormalizeLeading) {
+      const reqMatch = current.match(/<(?:USER_REQUEST|caller_request)\b[^>]*>\s*/i)
+      if (reqMatch && reqMatch.index != null) {
+        const afterReqTag = current.slice(reqMatch.index + reqMatch[0].length)
+        if (hasLeadingClientPersona(afterReqTag)) {
+          shouldNormalizeLeading = true
+        }
+      }
+    }
+    if (shouldNormalizeLeading) {
+      const next = normalizeSystemText(current, {
+        mode,
+        deconflictHostTags: false,
+        appliedRules: localRules,
+        codemodeBudgetRef: zeroCodemodeBudget,
+        preserveLayout: true,
+        wafConfig: waf,
+      })
+      if (next !== current) {
+        touchedEnvelope = true
+        current = next
+      }
     }
   }
 
@@ -5886,14 +5928,67 @@ function normalizeThinkingAndEffortForAntigravity(body, { protocol, targetModel,
     }
   }
 
-  // 5. Normalize Gemini `generationConfig.thinkingConfig` (`level` vs `budget`)
+  // 5. Normalize Gemini `generationConfig` snake_case keys & `thinkingConfig` (`level` vs `budget`)
   if (out.generation_config !== undefined) {
     touch()
     if (out.generationConfig === undefined) out.generationConfig = out.generation_config
     delete out.generation_config
   }
   if (isPlainObj(out.generationConfig)) {
-    const rawGc = out.generationConfig
+    const GEN_CFG_SNAKE_TO_CAMEL = {
+      max_output_tokens: 'maxOutputTokens',
+      top_p: 'topP',
+      top_k: 'topK',
+      stop_sequences: 'stopSequences',
+      response_mime_type: 'responseMimeType',
+      response_schema: 'responseSchema',
+      response_json_schema: 'responseJsonSchema',
+      response_modalities: 'responseModalities',
+      candidate_count: 'candidateCount',
+      frequency_penalty: 'frequencyPenalty',
+      presence_penalty: 'presencePenalty',
+      media_resolution: 'mediaResolution',
+      response_logprobs: 'responseLogprobs',
+      speech_config: 'speechConfig',
+      image_config: 'imageConfig',
+      enable_enhanced_civic_answers: 'enableEnhancedCivicAnswers',
+      routing_config: 'routingConfig',
+    }
+    let rawGc = out.generationConfig
+    let gcSnakeChanged = false
+    const normGc = {}
+    for (const [k, v] of Object.entries(rawGc)) {
+      const mapped = GEN_CFG_SNAKE_TO_CAMEL[k]
+      if (mapped) {
+        gcSnakeChanged = true
+        if (!(mapped in rawGc)) {
+          normGc[mapped] = v
+        }
+      } else {
+        normGc[k] = v
+      }
+    }
+    if (isPlainObj(normGc.imageConfig)) {
+      const ic = normGc.imageConfig
+      if ('aspect_ratio' in ic || 'image_size' in ic) {
+        gcSnakeChanged = true
+        const nextIc = { ...ic }
+        if ('aspect_ratio' in nextIc) {
+          if (!('aspectRatio' in nextIc)) nextIc.aspectRatio = nextIc.aspect_ratio
+          delete nextIc.aspect_ratio
+        }
+        if ('image_size' in nextIc) {
+          if (!('imageSize' in nextIc)) nextIc.imageSize = nextIc.image_size
+          delete nextIc.image_size
+        }
+        normGc.imageConfig = nextIc
+      }
+    }
+    if (gcSnakeChanged) {
+      touch()
+      out.generationConfig = normGc
+      rawGc = normGc
+    }
     const rawTc = rawGc.thinkingConfig ?? rawGc.thinking_config
     if (isPlainObj(rawTc)) {
       let tcChanged = rawGc.thinking_config !== undefined

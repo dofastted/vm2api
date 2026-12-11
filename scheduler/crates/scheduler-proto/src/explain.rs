@@ -1,3 +1,4 @@
+use crate::config::PromptMaskMode;
 use crate::types::*;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,8 @@ pub struct ResolvedPromptPolicy {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_system_policy: Option<ClientSystemPolicy>,
+    #[serde(default)]
+    pub prompt_mask_mode: PromptMaskMode,
     pub source: PromptPolicySource,
 }
 
@@ -109,6 +112,7 @@ impl Default for ResolvedPromptPolicy {
             preset: None,
             text: None,
             client_system_policy: None,
+            prompt_mask_mode: PromptMaskMode::Inherit,
             source: PromptPolicySource::ProviderExempt,
         }
     }

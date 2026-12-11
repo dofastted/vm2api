@@ -8,7 +8,7 @@
 #      任何前置条件不满足都在零停机状态下中止。
 #   3. 切换前自动执行 SQLite WAL checkpoint 并留存完整备份（含 .env / systemd 配置），永不删除原 kin.db。
 #   4. 迁移过程全表流式写入 + 行数/金额/Token 精确校验（--verify）+ 仪表盘聚合预热（--rollup）。
-#   5. 任何步骤失败自动回滚控制面与配置，或随时使用 `--rollback` 一键切回 SQLite。
+#   5. 失败时仅在原 SQLite 与完整备份核对通过后自动回滚；--rollback 使用相同保护。
 #
 # 支持模式：
 #   - Docker Compose 部署（默认，内置本地 postgres:18-alpine + redis:8-alpine 或对接外部云 PG/Redis）
@@ -127,7 +127,7 @@ usage() {
   --dry-run                  仅执行全量预检并打印切换计划，不停止服务、不写数据
   --yes, -y                  非交互模式，自动确认
   --status                   查看当前数据库引擎、容器与迁移状态
-  --rollback                 一键回滚回原 SQLite 配置并重启控制面
+  --rollback                 核实最新迁移备份与原库后，回滚 SQLite 配置并重启控制面
   -h, --help                 显示本帮助
 EOF
 }
@@ -1474,9 +1474,9 @@ stop_control_plane() {
   if [ "$mode" = "systemd" ]; then
     systemctl stop "$SYSTEMD_UNIT"
   elif [ -n "$bg_active" ]; then
-    docker stop -t 60 "${SERVICE_NAME}-${bg_active}" 2>/dev/null || true
+    docker stop -t 60 "${SERVICE_NAME}-${bg_active}" 2>/dev/null
   else
-    compose_cmd stop "$SERVICE_NAME" 2>/dev/null || docker stop "$SERVICE_NAME" 2>/dev/null || true
+    compose_cmd stop "$SERVICE_NAME" 2>/dev/null || docker stop "$SERVICE_NAME" 2>/dev/null
   fi
 }
 
@@ -1774,7 +1774,7 @@ snapshot_rollback_metadata() {
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     cp -f "${INSTALL_DIR}/docker-compose.yml" "${backup_dir}/docker-compose.yml.bak"
   fi
-  if [ -d "${INSTALL_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
+  if [ -e "${INSTALL_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
     prev_git_sha="$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || true)"
   fi
   if [ "$mode" = "docker" ] && command -v docker >/dev/null 2>&1; then
@@ -1793,22 +1793,171 @@ snapshot_rollback_metadata() {
   chmod 600 "$meta" || true
 }
 
+record_rollback_sqlite() {
+  realpath -e -- "$1" >"$2/sqlite-source-path" &&
+    stat -Lc '%d:%i' -- "$1" >"$2/sqlite-source-id" || return 1
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac >"$2/sqlite-source-input-path"
+}
+
+# Do not resolve away a link before checking it: a later checkout may repoint
+# an intermediate directory even though the final resolved file is unchanged.
+require_plain_rollback_path() {
+  local remaining="$1" prefix="" component
+  case "$remaining" in /*) ;; *) remaining="$PWD/$remaining" ;; esac
+  while [ -n "$remaining" ]; do
+    component="${remaining%%/*}"
+    if [ "$remaining" = "$component" ]; then remaining=""; else remaining="${remaining#*/}"; fi
+    [ -n "$component" ] || continue
+    prefix="$prefix/$component"
+    if [ -L "$prefix" ]; then
+      err "回滚路径经过软链，无法安全自动恢复: ${prefix}"
+      return 1
+    fi
+  done
+}
+
+select_rollback_backup() {
+  local -a candidates=("$BACKUP_ROOT"/pre-pg-migration-*)
+  local i candidate
+  for ((i=${#candidates[@]}-1; i>=0; i--)); do
+    candidate="${candidates[i]}"
+    [ -d "$candidate" ] || continue
+    # Never fall back to an older attempt: it may describe a different database.
+    if [ -L "$candidate" ] || [ -e "$candidate/snapshot-incomplete" ] ||
+       [ ! -f "$candidate/kin.db" ] || [ ! -f "$candidate/pre-migrate-meta.env" ] ||
+       { [ ! -f "$candidate/.env.bak" ] && [ ! -f "$candidate/.env.absent" ]; }; then
+      err "最近一次迁移备份不完整，未回滚；请检查 ${candidate}"
+      return 1
+    fi
+    printf '%s\n' "$candidate"
+    return 0
+  done
+  err "没有可核实的迁移备份，控制面和配置保持不变"
+  return 1
+}
+
+verify_rollback_sqlite() {
+  local saved="$1" actual recorded identity suffix input
+  require_plain_rollback_path "$ENV_FILE" || return 1
+  if [ -e "$saved/snapshot-incomplete" ] || [ -d "$saved/pre-catchup" ] ||
+     [ ! -f "$saved/pre-migrate-meta.env" ] ||
+     { [ ! -f "$saved/.env.bak" ] && [ ! -f "$saved/.env.absent" ]; }; then
+    err "备份未完成或执行过离线 schema 追平，无法安全自动回退；请人工核实 ${saved}"
+    return 1
+  fi
+  if [ -e "$saved/sqlite-source-path" ] || [ -e "$saved/sqlite-source-id" ]; then
+    recorded="$(cat "$saved/sqlite-source-path")" || return 1
+    actual="${SQLITE_PATH:-$recorded}"
+    identity="$(cat "$saved/sqlite-source-id")" || return 1
+    [ -n "$recorded" ] && [ -n "$identity" ] || return 1
+    if [ -f "$saved/sqlite-source-input-path" ]; then
+      input="$(cat "$saved/sqlite-source-input-path")" || return 1
+      require_plain_rollback_path "$input" || return 1
+      [ "$(realpath -e -- "$input")" = "$recorded" ] || return 1
+    fi
+  else
+    [ -n "$SQLITE_PATH" ] || {
+      err "旧备份未记录原 SQLite 路径；请核实服务挂载并显式传入 --sqlite PATH"; return 1;
+    }
+    actual="$SQLITE_PATH"
+    recorded=""
+    identity=""
+  fi
+  require_plain_rollback_path "$actual" || return 1
+  [ -f "$actual" ] && [ ! -L "$actual" ] && [ -s "$actual" ] || {
+    err "原 SQLite 不存在、为空或为软链，未切库: ${actual}"; return 1;
+  }
+  actual="$(realpath -e -- "$actual")" || return 1
+  if [ -n "$recorded" ] && { [ "$recorded" != "$actual" ] || [ "$identity" != "$(stat -Lc '%d:%i' -- "$actual")" ]; }; then
+    err "原 SQLite 路径或文件身份已改变，未切库"; return 1
+  fi
+  cmp -s -n 16 -- "$actual" <(printf 'SQLite format 3\000') || {
+    err "原数据库不是有效的 SQLite 文件，未切库"; return 1;
+  }
+  # SHM is a rebuildable index; DB and WAL contain the durable data.
+  for suffix in '' -wal; do
+    if [ -e "$actual$suffix" ] || [ -L "$actual$suffix" ] || [ -e "$saved/kin.db$suffix" ] || [ -L "$saved/kin.db$suffix" ]; then
+      [ -f "$actual$suffix" ] && [ ! -L "$actual$suffix" ] &&
+        [ -f "$saved/kin.db$suffix" ] && [ ! -L "$saved/kin.db$suffix" ] &&
+        cmp -s -- "$actual$suffix" "$saved/kin.db$suffix" || {
+          err "原 SQLite 或 WAL 与备份不一致，未切库；请检查 ${saved}"; return 1;
+        }
+    fi
+  done
+  ROLLBACK_SQLITE="$actual"
+}
+
+rollback_staged_checkout_safe() (
+  local current="$1" prev="$2" paths
+  paths="$(mktemp)" || return 1
+  trap 'rm -f -- "$paths"' EXIT
+  git -C "$INSTALL_DIR" diff --cached --no-renames --name-only -z "$current" -- >"$paths" || return 1
+  [ ! -s "$paths" ] || xargs -0 git -C "$INSTALL_DIR" --literal-pathspecs diff --quiet "$current" "$prev" -- <"$paths" || {
+    err "检出原提交会覆盖或消耗已暂存的修改，未回滚"; return 1;
+  }
+)
+
+rollback_git_checkout() {
+  local backup_dir="$1" action="$2" prev current path root
+  prev="$(env_get PREV_GIT_SHA "$backup_dir/pre-migrate-meta.env")"
+  [ -n "$prev" ] || return 0
+  [ -e "$INSTALL_DIR/.git" ] && command -v git >/dev/null || return 1
+  current="$(git -C "$INSTALL_DIR" rev-parse --verify HEAD)" || return 1
+  prev="$(git -C "$INSTALL_DIR" rev-parse --verify --end-of-options "${prev}^{commit}")" || return 1
+  root="$(git -C "$INSTALL_DIR" rev-parse --show-toplevel)" || return 1
+  # Restoring metadata must not silently discard subsequent operator edits.
+  for path in VERSION docker-compose.yml; do
+    if [ -f "$backup_dir/$path.bak" ] && ! cmp -s -- "$backup_dir/$path.bak" "$INSTALL_DIR/$path"; then
+      git -C "$INSTALL_DIR" diff --quiet HEAD -- "$path" &&
+        git -C "$INSTALL_DIR" diff --cached --quiet HEAD -- "$path" || {
+        err "${path} 有本地修改，未回滚"; return 1;
+      }
+    fi
+  done
+  [ "$current" != "$prev" ] || return 0
+  # A checkout can silently consume staged changes that match the old commit.
+  rollback_staged_checkout_safe "$current" "$prev" || return 1
+  git -C "$INSTALL_DIR" diff --quiet "$current" "$prev" -- .env .env.postgres || {
+    err "检出原提交会修改环境配置，未回滚"; return 1;
+  }
+  for path in "$ENV_FILE" "$ROLLBACK_SQLITE" "$ROLLBACK_SQLITE-wal" "$ROLLBACK_SQLITE-shm"; do
+    path="$(realpath -m -- "$path")" || return 1
+    case "$path" in
+      "$root"/*)
+        git -C "$root" --literal-pathspecs diff --quiet "$current" "$prev" -- "${path#"$root"/}" || {
+          err "检出原提交会修改数据库或环境配置，未回滚: ${path}"; return 1;
+        }
+        # An ignored database will not appear in git diff. Reject any target
+        # commit that replaces one of its parent directories with a file/link.
+        path="${path%/*}"
+        while [[ "$path" == "$root"/* ]]; do
+          local entry
+          entry="$(git -C "$root" --literal-pathspecs ls-tree "$prev" -- "${path#"$root"/}")" || return 1
+          case "$entry" in
+            ''|040000*) ;;
+            *) err "检出原提交会替换数据库或环境文件的父目录: ${path}"; return 1 ;;
+          esac
+          path="${path%/*}"
+        done ;;
+    esac
+  done
+  git -C "$INSTALL_DIR" read-tree --dry-run -m -u "$current" "$prev" || return 1
+  if [ "$action" = apply ]; then
+    git -C "$INSTALL_DIR" checkout --no-overwrite-ignore --detach "$prev" || return 1
+  fi
+}
+
 restore_rollback_metadata() {
   local backup_dir="$1"
-  [ -n "$backup_dir" ] || return 0
+  # The caller checks out the old commit first; restore saved files afterwards.
   if [ -f "${backup_dir}/VERSION.bak" ]; then
-    cp -f "${backup_dir}/VERSION.bak" "${INSTALL_DIR}/VERSION"
+    cp -f "${backup_dir}/VERSION.bak" "${INSTALL_DIR}/VERSION" || return 1
   fi
   if [ -f "${backup_dir}/docker-compose.yml.bak" ]; then
-    cp -f "${backup_dir}/docker-compose.yml.bak" "${INSTALL_DIR}/docker-compose.yml"
-  fi
-  local meta="${backup_dir}/pre-migrate-meta.env"
-  if [ -f "$meta" ]; then
-    local prev_sha=""
-    prev_sha="$(env_get PREV_GIT_SHA "$meta")"
-    if [ -n "$prev_sha" ] && [ -d "${INSTALL_DIR}/.git" ] && command -v git >/dev/null 2>&1; then
-      git -C "$INSTALL_DIR" checkout -f "$prev_sha" >/dev/null 2>&1 || true
-    fi
+    cp -f "${backup_dir}/docker-compose.yml.bak" "${INSTALL_DIR}/docker-compose.yml" || return 1
   fi
   # Guard against restarting a PG-only image with VM2API_DB_DRIVER=sqlite
   local cur_tag=""
@@ -1816,9 +1965,50 @@ restore_rollback_metadata() {
   if [ -n "$cur_tag" ] && semver_ge "$cur_tag" "$PG_ONLY_MIN_VERSION"; then
     local safe_tag=""
     safe_tag="$(sqlite_last_image_tag_for_arch "$SQLITE_LAST_TAG")"
-    env_set VM2API_IMAGE_TAG "$safe_tag"
+    env_set VM2API_IMAGE_TAG "$safe_tag" || return 1
     warn "回滚目标镜像 ${cur_tag} >= v${PG_ONLY_MIN_VERSION}（不支持 SQLite），已自动切回最终 SQLite 兼容版镜像 ${safe_tag}"
   fi
+}
+
+restore_rollback_configuration() {
+  local backup_dir="$1" mode="$2" restore_gemini="${3:-1}"
+  if [ -f "$backup_dir/.env.bak" ]; then
+    cp -f "$backup_dir/.env.bak" "$ENV_FILE" || return 1
+    chmod 600 "$ENV_FILE" || return 1
+  elif [ -f "$backup_dir/.env.absent" ]; then
+    rm -f "$ENV_FILE" || return 1
+  else
+    err "原环境配置备份缺失，未恢复配置"; return 1
+  fi
+  env_set VM2API_DB_DRIVER sqlite || return 1
+  restore_rollback_metadata "$backup_dir" || return 1
+  if [ "$mode" = systemd ]; then
+    rm -f "$SYSTEMD_DROPIN_FILE" "$SYSTEMD_PG_ENV_FILE" || return 1
+    systemctl daemon-reload || return 1
+  fi
+  if [ "$restore_gemini" = 1 ]; then
+    restore_gemini_postgres_env "$backup_dir"
+  fi
+}
+
+cleanup_on_failure() {
+  local status=$?
+  trap - EXIT
+  if [ "$status" = 0 ] || [ "$MIGRATION_COMMITTED" = 1 ]; then return; fi
+  err "迁移未完成，检查是否可安全恢复原 SQLite 配置..."
+  if ! stop_control_plane "$MODE" "$BG_ACTIVE"; then
+    err "无法停止控制面，未恢复配置；请检查 ${MIGRATION_BACKUP_DIR}"
+    return 1
+  fi
+  if ! verify_rollback_sqlite "$MIGRATION_BACKUP_DIR" ||
+     ! rollback_git_checkout "$MIGRATION_BACKUP_DIR" apply; then
+    err "无法核实原数据库或 Git 状态，控制面保持停止；请检查 ${MIGRATION_BACKUP_DIR}"
+    return 1
+  fi
+  restore_rollback_configuration "$MIGRATION_BACKUP_DIR" "$MODE" "$GEMINI_PG_SYNCED" || return 1
+  start_control_plane "$MODE" "$BG_ACTIVE" 1 || {
+    err "原 SQLite 控制面恢复失败；请检查 ${MIGRATION_BACKUP_DIR}"; return 1;
+  }
 }
 
 show_status() {
@@ -1856,36 +2046,25 @@ show_status() {
 }
 
 do_rollback() {
-  local mode latest_env latest_backup_dir port bg_active
+  local mode latest_backup_dir port bg_active
   BACKUP_ROOT="$(resolve_host_data_dir)/backups"
   mode="$(detect_mode)"
   bg_active="$(detect_bluegreen_active)"
+  latest_backup_dir="$(select_rollback_backup)" || return 1
+  verify_rollback_sqlite "$latest_backup_dir" || return 1
+  rollback_git_checkout "$latest_backup_dir" verify || return 1
   info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
 
-  stop_control_plane "$mode" "$bg_active" || true
-  if [ "$mode" = "systemd" ]; then
-    if [ -f "$SYSTEMD_DROPIN_FILE" ]; then
-      rm -f "$SYSTEMD_DROPIN_FILE"
-      ok "已移除 systemd drop-in: ${SYSTEMD_DROPIN_FILE}"
-    fi
-    if [ -f "$SYSTEMD_PG_ENV_FILE" ]; then
-      rm -f "$SYSTEMD_PG_ENV_FILE"
-      ok "已移除 systemd PG 环境文件: ${SYSTEMD_PG_ENV_FILE}"
-    fi
-    systemctl daemon-reload
+  stop_control_plane "$mode" "$bg_active" || {
+    err "无法停止控制面，配置保持不变"; return 1;
+  }
+  # Recheck after stopping: another writer may have changed the source since preflight.
+  if ! verify_rollback_sqlite "$latest_backup_dir" ||
+     ! rollback_git_checkout "$latest_backup_dir" apply; then
+    err "回滚检查失败，配置保持不变、控制面保持停止，请人工检查后恢复服务"
+    return 1
   fi
-
-  latest_env="$(ls -1t "${BACKUP_ROOT}"/pre-pg-migration-*/.env.bak 2>/dev/null | head -n1 || true)"
-  latest_backup_dir=""
-  if [ -n "$latest_env" ] && [ -f "$latest_env" ]; then
-    latest_backup_dir="$(dirname "$latest_env")"
-    cp -f "$latest_env" "$ENV_FILE"
-    chmod 600 "$ENV_FILE" || true
-    ok "已还原切换前 .env 备份: ${latest_env}"
-  fi
-  env_set VM2API_DB_DRIVER sqlite
-  restore_rollback_metadata "$latest_backup_dir"
-  restore_gemini_postgres_env "$latest_backup_dir"
+  restore_rollback_configuration "$latest_backup_dir" "$mode" || return 1
 
   # Rollback to SQLite must NEVER depend on PG/Redis containers.
   start_control_plane "$mode" "$bg_active" 1
@@ -2090,13 +2269,17 @@ if [ "$ASSUME_YES" != 1 ] && [ -e /dev/tty ]; then
   esac
 fi
 
-mkdir -p "$MIGRATION_BACKUP_DIR"
+mkdir -p "$BACKUP_ROOT"
+mkdir -m 700 "$MIGRATION_BACKUP_DIR"
+: >"${MIGRATION_BACKUP_DIR}/snapshot-incomplete"
 chmod 700 "$MIGRATION_BACKUP_DIR" || true
 
 # Persist PG/Redis credentials into .env BEFORE starting local PG/Redis
 if [ -f "$ENV_FILE" ]; then
   cp -f "$ENV_FILE" "${MIGRATION_BACKUP_DIR}/.env.bak"
   chmod 600 "${MIGRATION_BACKUP_DIR}/.env.bak" || true
+else
+  : >"${MIGRATION_BACKUP_DIR}/.env.absent"
 fi
 snapshot_rollback_metadata "$MIGRATION_BACKUP_DIR" "$MODE"
 if [ "$EXTERNAL_PG" = 0 ]; then
@@ -2333,33 +2516,9 @@ fi
 info "停止 vm2api 控制面（保留全部 kin-* 槽位继续运行）..."
 stop_control_plane "$MODE" "$BG_ACTIVE"
 
-# Rollback trap if migration or restart fails
+# One EXIT trap also covers explicit exits and failures inside functions.
 MIGRATION_COMMITTED=0
-cleanup_on_failure() {
-  if [ "$MIGRATION_COMMITTED" = 1 ]; then
-    return
-  fi
-  err "迁移未完成，正在自动恢复原 SQLite 配置与控制面..."
-  if [ -f "${MIGRATION_BACKUP_DIR}/.env.bak" ]; then
-    cp -f "${MIGRATION_BACKUP_DIR}/.env.bak" "$ENV_FILE"
-    chmod 600 "$ENV_FILE" || true
-  else
-    env_set VM2API_DB_DRIVER sqlite
-  fi
-  restore_rollback_metadata "$MIGRATION_BACKUP_DIR"
-  if [ "$GEMINI_PG_SYNCED" = 1 ]; then
-    restore_gemini_postgres_env "$MIGRATION_BACKUP_DIR"
-  fi
-  if [ "$MODE" = "systemd" ]; then
-    rm -f "$SYSTEMD_DROPIN_FILE" "$SYSTEMD_PG_ENV_FILE" 2>/dev/null || true
-    systemctl daemon-reload || true
-  fi
-  # Stop first if Phase 3 already started the control plane so rollback genuinely restarts onto SQLite.
-  stop_control_plane "$MODE" "$BG_ACTIVE" || true
-  # Always roll back to SQLite with --no-deps so PG/Redis never blocks recovery.
-  start_control_plane "$MODE" "$BG_ACTIVE" 1 || true
-}
-trap cleanup_on_failure ERR
+trap cleanup_on_failure EXIT
 
 # Flush WAL cleanly if present so backup snapshot is self-contained (works even on Docker-only hosts)
 flush_sqlite_wal "$SRC_SQLITE" "$MIGRATOR_RUNNER"
@@ -2373,9 +2532,11 @@ fi
 # Consistent SQLite backup snapshot (copy db + wal + shm)
 info "备份原 SQLite 数据库到 ${MIGRATION_BACKUP_DIR}/ ..."
 cp -a "$SRC_SQLITE" "${MIGRATION_BACKUP_DIR}/kin.db"
-[ -f "${SRC_SQLITE}-wal" ] && cp -a "${SRC_SQLITE}-wal" "${MIGRATION_BACKUP_DIR}/kin.db-wal" || true
-[ -f "${SRC_SQLITE}-shm" ] && cp -a "${SRC_SQLITE}-shm" "${MIGRATION_BACKUP_DIR}/kin.db-shm" || true
+[ ! -f "${SRC_SQLITE}-wal" ] || cp -a "${SRC_SQLITE}-wal" "${MIGRATION_BACKUP_DIR}/kin.db-wal"
+[ ! -f "${SRC_SQLITE}-shm" ] || cp -a "${SRC_SQLITE}-shm" "${MIGRATION_BACKUP_DIR}/kin.db-shm"
 chmod 600 "${MIGRATION_BACKUP_DIR}/kin.db"* 2>/dev/null || true
+record_rollback_sqlite "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR"
+rm -f "${MIGRATION_BACKUP_DIR}/snapshot-incomplete"
 ok "原 SQLite 备份完成"
 
 # ---------------------------------------------------------------------------
@@ -2528,7 +2689,7 @@ fi
 sync_gemini_postgres_env "$TARGET_DSN" "$MIGRATION_BACKUP_DIR"
 
 MIGRATION_COMMITTED=1
-trap - ERR
+trap - EXIT
 echo ""
 ok "PostgreSQL 替换切换全部完成！"
 info "原 SQLite 备份保留在: ${MIGRATION_BACKUP_DIR}/"

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ProxyPool, isRemoteSocksProbeRow } from '../../src/lib/vm/proxy-pool.mjs'
+import { ANTHROPIC_AUTO_MAX_AGE_MS, ProxyPool, isRemoteSocksProbeRow } from '../../src/lib/vm/proxy-pool.mjs'
 import { egressListeningAsync, egressRunDir, proxyEgressReadyAsync } from '../../src/lib/vm/egress.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -146,4 +146,148 @@ test('egressListeningAsync: a replaced binary or a foreign config is not_running
 test('proxyEgressReadyAsync: the local direct exit needs no helper', async () => {
   const r = await proxyEgressReadyAsync({ id: 'local', scheme: 'local', host: '', port: 0 }, '/nonexistent')
   assert.equal(r.ok, true)
+})
+
+// The proxy page's Anthropic column showed "—" on every row after a restart because answers live in
+// memory only and were refreshed by hand. The scheduler now re-checks rows whose answer is missing or
+// stale, one at a time.
+function stubAnthropicProbe(pool, calls, at) {
+  pool._probeAnthropicOnce = async (p) => {
+    calls.push(p.id)
+    const answer = { ok: true, latency_ms: 420, mode: 'proxy', checked_at: new Date(at()).toISOString() }
+    pool._anthropicResults.set(p.id, { ...answer, endpoint: pool._anthropicEndpointKey(p) })
+    return answer
+  }
+}
+
+test('Anthropic stale sweep checks enabled rows without a fresh answer, once, and skips disabled rows', async (t) => {
+  const pool = await makePool(t)
+  const {
+    items: [a, b, off],
+  } = pool.importLines(
+    ['socks5h://127.0.0.1:10901', 'socks5h://127.0.0.1:10902', 'socks5h://127.0.0.1:10903'].join('\n'),
+  )
+  pool.state.proxies.find((p) => p.id === off.id).enabled = false
+  let clock = Date.parse('2026-12-09T13:00:00Z')
+  const calls = []
+  stubAnthropicProbe(pool, calls, () => clock)
+
+  const first = await pool.probeAnthropicStale({ now: () => clock })
+  assert.deepEqual(first, { ok: true, probed: 2 })
+  assert.deepEqual(calls.sort(), [a.id, b.id].sort())
+  assert.equal(pool.publicProxy(pool.state.proxies.find((p) => p.id === a.id)).anthropic.latency_ms, 420)
+
+  calls.length = 0
+  clock += ANTHROPIC_AUTO_MAX_AGE_MS - 1
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 0 })
+  assert.deepEqual(calls, [])
+
+  // Exactly at the limit counts as stale.
+  clock += 1
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 2 })
+})
+
+test('Anthropic stale sweep does not overlap itself', async (t) => {
+  const pool = await makePool(t)
+  pool.importLines('socks5h://127.0.0.1:10911')
+  let release
+  pool._probeAnthropicOnce = () => new Promise((resolve) => (release = resolve))
+  const running = pool.probeAnthropicStale()
+  assert.deepEqual(await pool.probeAnthropicStale(), { ok: false, error: 'probe_in_progress' })
+  await new Promise((resolve) => setImmediate(resolve))
+  release(null)
+  assert.deepEqual(await running, { ok: true, probed: 1 })
+})
+
+test('Anthropic stale sweep skips a row the IPv6 policy blocks and a row removed mid-sweep', async (t) => {
+  const pool = await makePool(t)
+  pool.updateConfig({ ipv6_enabled: true })
+  const {
+    items: [v4, v6, gone],
+  } = pool.importLines(
+    ['socks5h://127.0.0.1:10921', 'socks5h://[2001:db8::7]:10922', 'socks5h://127.0.0.1:10923'].join('\n'),
+  )
+  assert.ok(v6, 'the IPv6 row was imported while the policy allowed it')
+  pool.updateConfig({ ipv6_enabled: false })
+  const calls = []
+  stubAnthropicProbe(pool, calls, () => Date.now())
+  // The last row disappears while the first one is being checked.
+  const realProbe = pool._probeAnthropicOnce
+  pool._probeAnthropicOnce = async (p) => {
+    const out = await realProbe(p)
+    pool.state.proxies = pool.state.proxies.filter((x) => x.id !== gone.id)
+    return out
+  }
+  assert.deepEqual(await pool.probeAnthropicStale(), { ok: true, probed: 1 })
+  assert.deepEqual(calls, [v4.id])
+})
+
+test('Anthropic stale sweep goes on to the next row when one check throws', async (t) => {
+  const pool = await makePool(t)
+  const {
+    items: [bad, good],
+  } = pool.importLines(['socks5h://127.0.0.1:10941', 'socks5h://127.0.0.1:10942'].join('\n'))
+  const calls = []
+  const clock = Date.parse('2026-12-09T13:00:00Z')
+  stubAnthropicProbe(pool, calls, () => clock)
+  const ok = pool._probeAnthropicOnce
+  pool._probeAnthropicOnce = async (p) => {
+    if (p.id === bad.id) {
+      calls.push(p.id)
+      throw new Error('probe blew up')
+    }
+    return ok(p)
+  }
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 2 })
+  assert.deepEqual(calls, [bad.id, good.id])
+})
+
+test('an edited endpoint invalidates a fresh Anthropic answer, so the sweep checks it again', async (t) => {
+  const pool = await makePool(t)
+  const {
+    items: [row],
+  } = pool.importLines('socks5h://127.0.0.1:10931')
+  const clock = Date.parse('2026-12-09T13:00:00Z')
+  const calls = []
+  stubAnthropicProbe(pool, calls, () => clock)
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 1 })
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 0 })
+  // Same row id, different exit: the stored answer no longer describes it.
+  pool.state.proxies.find((p) => p.id === row.id).port = 10932
+  assert.deepEqual(await pool.probeAnthropicStale({ now: () => clock }), { ok: true, probed: 1 })
+  assert.deepEqual(calls, [row.id, row.id])
+})
+
+test('scheduler tick runs the health probe first, then the Anthropic sweep, and still sweeps when health fails', async (t) => {
+  const pool = await makePool(t)
+  const order = []
+  let finishHealth
+  pool.probeAll = () => {
+    order.push('health:start')
+    return new Promise((resolve, reject) => {
+      finishHealth = (fail) => {
+        order.push('health:end')
+        return fail ? reject(new Error('boom')) : resolve({ ok: true })
+      }
+    })
+  }
+  pool.probeAnthropicStale = async () => {
+    order.push('anthropic')
+    return { ok: true, probed: 0 }
+  }
+  pool.state.config.enabled = true
+  pool.startScheduler()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(order, ['health:start'], 'the sweep waits for the health probe')
+  finishHealth(false)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(order, ['health:start', 'health:end', 'anthropic'])
+
+  // A failing health round must not starve the informational refresh.
+  order.length = 0
+  pool.startScheduler()
+  await new Promise((resolve) => setImmediate(resolve))
+  finishHealth(true)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(order, ['health:start', 'health:end', 'anthropic'])
 })

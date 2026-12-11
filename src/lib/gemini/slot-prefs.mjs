@@ -119,6 +119,29 @@ export function isTransientUnschedulableReason(reason) {
   )
 }
 
+export const GEMINI_BLOCKING_ACCOUNT_ERROR_CODES = new Set([
+  'gemini_oauth_client_mismatch',
+  'gemini_oauth_required',
+  'gemini_auth_failed',
+])
+
+/**
+ * Resolve deterministic credential-level blocking reason from `environment.account`.
+ * Keeps transient transport/timeout errors (`gemini_proxy_error`, `gemini_inference_timeout`)
+ * schedulable while blocking broken OAuth credentials (`reauth_required`, `oauth_client_mismatch`).
+ */
+export function geminiAccountBlockingErrorReason(account) {
+  if (!account || typeof account !== 'object') return null
+  if (account.state === 'reauth_required') return 'reauth_required'
+  if (account.state === 'error') {
+    const code = typeof account.error_code === 'string' ? account.error_code.trim().toLowerCase() : ''
+    if (GEMINI_BLOCKING_ACCOUNT_ERROR_CODES.has(code)) {
+      return code === 'gemini_oauth_client_mismatch' ? 'oauth_client_mismatch' : 'reauth_required'
+    }
+  }
+  return null
+}
+
 function transientMarkExpired(unsched) {
   if (!unsched) return false
   return isTransientUnschedulableReason(unsched.reason)
@@ -174,10 +197,20 @@ function sanitizeUnschedulable(raw) {
   return out
 }
 
+const TRANSPORT_MODES = new Set(['craggemini', 'google_ai_plan', 'auto_fallback'])
+
+function normalizeTransportMode(raw) {
+  if (typeof raw !== 'string') return null
+  const token = raw.trim().toLowerCase()
+  return TRANSPORT_MODES.has(token) ? token : null
+}
+
 function sanitizeEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const out = {}
   if (raw.schedulable === false) out.schedulable = false
+  const transportMode = normalizeTransportMode(raw.transport_mode)
+  if (transportMode) out.transport_mode = transportMode
   const lvl = parseGeminiScheduleLevel(raw.schedule_level)
   if (lvl.ok && lvl.value != null) out.schedule_level = lvl.value
   const weight = parseGeminiWeight(raw.weight)
@@ -284,6 +317,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
         slot_code: null,
         slot_seq: null,
         telemetry_enabled: null,
+        transport_mode: 'inherit',
         unschedulable: null,
         auto_stop: null,
         subscription_expires_at: null,
@@ -299,6 +333,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       slot_code: raw.slot_code ?? null,
       slot_seq: raw.slot_seq ?? null,
       telemetry_enabled: typeof raw.telemetry_enabled === 'boolean' ? raw.telemetry_enabled : null,
+      transport_mode: raw.transport_mode ?? 'inherit',
       unschedulable: raw.unschedulable ?? null,
       auto_stop: raw.auto_stop ?? null,
       subscription_expires_at: raw.subscription_expires_at ?? null,
@@ -319,6 +354,7 @@ export function createGeminiSlotPrefs({ settingsRepo = null, now = () => Date.no
       slot_seq: raw.slot_seq,
       telemetry_enabled: raw.telemetry_enabled,
       effective_telemetry_enabled: resolveEffectiveTelemetryEnabled(raw.telemetry_enabled, globalConfig),
+      transport_mode: raw.transport_mode ?? 'inherit',
       unschedulable: raw.unschedulable,
       unschedulable_reason: raw.unschedulable?.reason ?? null,
       unschedulable_detail: raw.unschedulable?.detail ?? null,

@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_CODEX_USER_AGENT,
+  codexIdentityFromUserAgent,
+  codexUserAgentOverride,
   computedUpstreamTransport,
   inferenceWebsocketEnabled,
   isCodexProtocolAllowed,
@@ -150,4 +152,25 @@ test('codex.user_agent prefers manual override and falls back to built-in auto',
     'codex_cli_rs/0.170.0 (linux x86_64)',
   )
   assert.equal(normalizeCodexRouting({ user_agent: '  custom-cli/0.1.0  ' }).user_agent, 'custom-cli/0.1.0')
+})
+
+test('codexUserAgentOverride returns the panel value, and null for auto / unset / junk routing', () => {
+  assert.equal(codexUserAgentOverride({ codex: { user_agent: '  custom-cli/0.1.0 (x)  ' } }), 'custom-cli/0.1.0 (x)')
+  for (const routing of [undefined, null, [], {}, { codex: {} }, { codex: { user_agent: 'auto' } }]) {
+    assert.equal(codexUserAgentOverride(routing), null, JSON.stringify(routing))
+  }
+  assert.equal(codexUserAgentOverride({ codex: { user_agent: ' AUTO ' } }), null)
+  assert.equal(codexUserAgentOverride({ codex: { user_agent: '   ' } }), null)
+  assert.equal(codexUserAgentOverride({ codex: { user_agent: 42 } }), null)
+})
+
+test('codexIdentityFromUserAgent follows the kernel rule: first product token, both parts HTTP tokens', () => {
+  assert.deepEqual(codexIdentityFromUserAgent('custom-cli/0.1.0 (linux x86_64)'), {
+    originator: 'custom-cli',
+    version: '0.1.0',
+  })
+  assert.deepEqual(codexIdentityFromUserAgent('  codex_exec/0.163.0'), { originator: 'codex_exec', version: '0.163.0' })
+  for (const ua of ['', 'nope', '/1', 'a/', 'bad name/1', 'ok/1;2', 'a b/1', 'ok/1/2x']) {
+    assert.equal(codexIdentityFromUserAgent(ua), null, JSON.stringify(ua))
+  }
 })

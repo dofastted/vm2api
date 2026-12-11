@@ -398,7 +398,13 @@ fn strip_model_decorations(raw: &str) -> (String, bool) {
     } else {
         (trimmed_lower, false)
     };
-    let clean = if let Some(rest) = without_fast.strip_prefix("ag-") {
+    let clean = if let Some(rest) = without_fast.strip_prefix("anti-") {
+        if rest.starts_with("claude-") {
+            rest.to_owned()
+        } else {
+            without_fast
+        }
+    } else if let Some(rest) = without_fast.strip_prefix("ag-") {
         if has_ag_vendor_prefix_target(rest) {
             rest.to_owned()
         } else {
@@ -3738,6 +3744,12 @@ mod tests {
                 .unwrap()
                 .id,
             "claude-opus-4-1"
+        );
+        assert_eq!(
+            cat.resolve_price("anti-claude-opus-4-6-high", 0)
+                .unwrap()
+                .id,
+            "claude-opus-4-6"
         );
         assert_eq!(
             cat.resolve_price("ag-gemini-2.5-pro-preview-05-06-high", 0)

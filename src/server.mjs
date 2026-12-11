@@ -119,7 +119,7 @@ import {
   createSchedulerPoolSnapshot,
   dispatchNotify,
 } from './lib/admin/notify.mjs'
-import { collectOperationalSnapshot } from './lib/admin/notify/snapshot.mjs'
+import { collectOperationalSnapshot, createCragLicenseScan } from './lib/admin/notify/snapshot.mjs'
 import { NotifyAuditRepo } from './lib/db/repos/notify-audit-repo.mjs'
 import { localDisk, localDisks } from './lib/cluster/local-status.mjs'
 import { snapshotVmConnectivity } from './lib/admin/vm-connectivity.mjs'
@@ -171,6 +171,7 @@ import {
   syncCodexQuotaSchedule,
   waitForSlotDrain,
 } from './lib/vm/vm-registry.mjs'
+import { getCragLicense } from './lib/vm/crag-license.mjs'
 import { createCragSubscription } from './lib/vm/crag-subscription.mjs'
 import { createCragRuntimeInventory } from './lib/vm/crag-runtime-inventory.mjs'
 import { configureCragRuntimeAdmission } from './lib/vm/slot-runtime-admission.mjs'
@@ -1230,6 +1231,13 @@ catalogMonitor = createCatalogMonitor({
   log: (event) => console.log(JSON.stringify(event)),
 })
 const notifyAuditRepo = new NotifyAuditRepo()
+const cragLicenseScan = createCragLicenseScan({
+  projectRoot: cfg.paths.project,
+  listVms,
+  getVm,
+  getCragLicense,
+  isCodexVm,
+})
 notifyMonitor = createNotifyMonitor({
   vmSnapshot: () => snapshotVmConnectivity(listVms(cfg.paths.project)),
   poolSnapshot: createSchedulerPoolSnapshot(() => new SchedulerPoolsRepo()),
@@ -1241,6 +1249,9 @@ notifyMonitor = createNotifyMonitor({
     collectOperationalSnapshot({
       baseSnapshot,
       geminiScheduler: typeof geminiScheduler !== 'undefined' ? geminiScheduler : null,
+      geminiSlotPrefs: typeof geminiSlotPrefs !== 'undefined' ? geminiSlotPrefs : null,
+      apiKeyStore,
+      cragLicensesFn: cragLicenseScan,
       concurrency: getCacheRuntime()?.concurrency || null,
       hostStatsFn: panel.hostStats,
       localDiskFn: () => localDisk(dataDir),
@@ -1434,6 +1445,13 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
       poolScheduler?.clearAuthCooldownFor?.(vmId, accountId)
       poolScheduler?.clearGrantRevokeCooldownFor?.(vmId, accountId)
     } catch {}
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: 200,
+      })
+      .catch(() => {})
   } else if (published.refresh_class !== 'retryable') {
     try {
       markVmRefreshError(vmPath, result, {
@@ -1444,6 +1462,16 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     try {
       invalidateLiveCredentialCache()
     } catch {}
+    const errCode =
+      result?.error?.code || result?.error_code || (published.refresh_class === 'fatal' ? 'oauth_revoked' : null)
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: Number(result?.status) || 400,
+        ...(errCode ? { error_code: String(errCode) } : {}),
+      })
+      .catch(() => {})
   }
   return published
 }
@@ -3582,6 +3610,7 @@ server.listen(cfg.port, cfg.host, () => {
             lifecycleTracker,
             deadSlotReaper,
             getRoutingConfig: () => routingConfig,
+            getSchedulerRuntime: () => schedulerRuntime,
           })
         } catch {
           // Host daemon may be absent on non-Gemini installs; stay silent.
@@ -3589,7 +3618,8 @@ server.listen(cfg.port, cfg.host, () => {
           checkingGeminiAccounts = false
         }
       }
-      const checkTimer = setInterval(checkGemini, 60_000)
+      // Run every 30s so proactive 60s token-refresh checks reliably fire before agy's ~10s internal refresh.
+      const checkTimer = setInterval(checkGemini, 30_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
 

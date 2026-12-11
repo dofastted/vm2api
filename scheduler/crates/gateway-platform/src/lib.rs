@@ -6,6 +6,7 @@ pub mod api_direct;
 pub mod cc_native;
 pub mod codex_oauth;
 pub mod gemini_native;
+pub mod google_interactions;
 
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -66,7 +67,7 @@ pub trait PlatformBuilder: Send + Sync {
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError>;
 }
 
-/// Step 5 upstream SSE / UDS event decoder (converts vendor stream frames into 16 canonical
+/// Step 5 upstream SSE / UDS event decoder (converts vendor stream frames into 17 canonical
 /// [`FlatStreamEvent`]s).
 pub trait UpstreamEventDecoder: Send {
     fn decoder_name(&self) -> &'static str;

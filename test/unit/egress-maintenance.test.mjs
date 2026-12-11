@@ -11,6 +11,9 @@ import {
   sweepEgress,
   verifyEgress,
 } from '../../src/lib/vm/egress-maintenance.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { slotEgressFollowsProxy, slotsStillOnEgress } from '../../src/lib/vm/proxy-egress-guard.mjs'
+import { containerName } from '../../src/lib/vm/vm-runtime.mjs'
 
 const F = '\u0001'
 
@@ -397,4 +400,185 @@ test('the executors front docker, iptables and ip', () => {
     ['iptables', '-t', 'nat', '-S'],
     ['ip', '-o', 'link', 'show'],
   ])
+})
+
+test('slotsStillOnEgress lists slot containers still attached to per-proxy egress network', async () => {
+  const run = async (args) => {
+    assert.deepEqual(args.slice(0, 3), ['docker', 'network', 'inspect'])
+    assert.equal(args.at(-1), 'kin-eg-px-42db2212')
+    // The real container names: containerName() drops the `vm-` prefix, so vm-06 is `kin-06`.
+    return { ok: true, stdout: `${['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'].map(containerName).join(' ')} \n` }
+  }
+  // Without the registry's ids only the name is known.
+  assert.deepEqual(await slotsStillOnEgress('px-42db2212', { run }), ['06', '31', '100', 'codex-1'])
+  // With them each container maps back to the slot id the panel shows; a container no slot owns keeps its name.
+  assert.deepEqual(
+    await slotsStillOnEgress('px-42db2212', { run, vmIds: ['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'] }),
+    ['vm-06', 'vm-31', 'vm-100', 'vm-codex-1'],
+  )
+  assert.deepEqual(await slotsStillOnEgress('px-42db2212', { run, vmIds: ['vm-06'] }), [
+    'vm-06',
+    '31',
+    '100',
+    'codex-1',
+  ])
+})
+
+test('slotsStillOnEgress ignores egress sidecars, shared networks, and absent networks', async () => {
+  assert.deepEqual(
+    await slotsStillOnEgress('px-1', {
+      run: async () => ({
+        ok: true,
+        stdout: 'kin-cp-egress-px-1 kin-egress-px-1 kin-eg-px-1-dns kin-slot1-egress kin-proxy-px-1 \n',
+      }),
+    }),
+    [],
+  )
+  assert.deepEqual(
+    await slotsStillOnEgress('shared', {
+      run: async () => {
+        throw new Error('shared network must not be inspected as per-proxy teardown')
+      },
+    }),
+    [],
+  )
+  assert.deepEqual(await slotsStillOnEgress('px-1', { run: async () => ({ ok: true, stdout: '\n' }) }), [])
+  assert.deepEqual(
+    await slotsStillOnEgress('px-1', { run: async () => ({ ok: false, stderr: 'Error: No such network' }) }),
+    [],
+  )
+})
+
+test('slotEgressFollowsProxy flags a running per-vm container stranded on an old network', () => {
+  const inspect = () => ({
+    status: 'found',
+    container: { running: true, networkMode: 'kin-eg-px-42db2212' },
+  })
+  const r = slotEgressFollowsProxy('slot-alpha', 'px-2422df94', { inspect, enabled: true })
+  assert.equal(r.ok, false)
+  assert.equal(r.network, 'kin-eg-px-42db2212')
+  assert.equal(r.want, 'kin-eg-px-2422df94')
+})
+
+test('slotEgressFollowsProxy handles moved, shared-egress, remote-node, host-Codex, stopped, and missing containers', () => {
+  const found = (c) => () => ({ status: 'found', container: c })
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-2422df94', {
+      inspect: found({ running: true, networkMode: 'kin-eg-px-2422df94' }),
+      enabled: true,
+    }).ok,
+    true,
+  )
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-2422df94', {
+      vm: { id: 'a', runtime: { egress_mode: 'shared' } },
+      inspect: found({ running: true, networkMode: 'kin-eg-shared' }),
+      enabled: true,
+    }).ok,
+    true,
+  )
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-2422df94', {
+      vm: { id: 'a', node_id: 'node-2' },
+      inspect: () => {
+        throw new Error('remote node slot must not inspect controller docker')
+      },
+      enabled: true,
+    }).checked,
+    false,
+  )
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-2422df94', {
+      vm: { id: 'a', family: 'codex', codex_kernel: true, runtime: { type: 'host' } },
+      inspect: () => {
+        throw new Error('host codex slot must not inspect docker')
+      },
+      enabled: true,
+    }).checked,
+    false,
+  )
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-1', {
+      inspect: found({ running: false, networkMode: 'kin-eg-px-old' }),
+      enabled: true,
+    }).ok,
+    true,
+  )
+  assert.equal(slotEgressFollowsProxy('a', 'px-1', { inspect: () => ({ status: 'missing' }), enabled: true }).ok, true)
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-1', {
+      inspect: () => {
+        throw new Error('must not be called')
+      },
+      enabled: false,
+    }).checked,
+    false,
+  )
+  assert.equal(
+    slotEgressFollowsProxy('a', 'px-1', {
+      inspect: () => ({ status: 'error', error: 'daemon down' }),
+      enabled: true,
+    }).ok,
+    null,
+  )
+})
+
+test('panel DELETE /api/panel/proxies/:id returns 409 proxy_still_in_use while a slot container remains attached', async (t) => {
+  const root = tmpRoot(t)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', 'vm-06.json'), JSON.stringify({ id: 'vm-06', name: 'slot six' }))
+  // The real guard over a fake docker: the 409 must name the slot id the panel shows (`vm-06`), not the
+  // container name (`kin-06`), so the route has to pass the registry's ids through.
+  let attached = [containerName('vm-06')]
+  const fakeDocker = async () => ({ ok: true, stdout: `${attached.join(' ')} ` })
+  let removed = 0
+  const tornDown = []
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root }, vm: { id: null } },
+    routingConfig: {},
+    requireAuth(req) {
+      req.panelRole = 'admin'
+      req.panelUser = 'u-admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => ({ vm_id: 'slot-alpha' }),
+    slotsStillOnEgress: (id, opts) => slotsStillOnEgress(id, { ...opts, run: fakeDocker }),
+    stopProxyEgress: (_project, id) => {
+      tornDown.push(id)
+      return { ok: true }
+    },
+    proxyPool: {
+      getById: (id) => ({ id, bound_vm_ids: [] }),
+      snapshot: () => ({ proxies: [{ id: 'px-old', bound_vm_ids: [] }] }),
+      unbind: (id) => ({ ok: true, proxy: { id, bound_vm_ids: [] }, unbound_vm_ids: [] }),
+      remove: (id) => {
+        removed += 1
+        return { ok: true, removed: { id } }
+      },
+    },
+  })
+
+  await handlePanel({ method: 'DELETE', headers: {} }, {}, new URL('http://localhost/api/panel/proxies/px-old'))
+  assert.equal(response.status, 409)
+  assert.equal(response.body.error.code, 'proxy_still_in_use')
+  assert.deepEqual(response.body.error.details.vm_ids, ['vm-06'])
+  assert.match(response.body.error.message, /vm-06/)
+  assert.equal(removed, 0)
+  assert.deepEqual(tornDown, [])
+
+  await handlePanel({ method: 'POST', headers: {} }, {}, new URL('http://localhost/api/panel/proxies/px-old/unbind'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(tornDown, [])
+
+  attached = []
+  await handlePanel({ method: 'DELETE', headers: {} }, {}, new URL('http://localhost/api/panel/proxies/px-old'))
+  assert.equal(response.status, 200)
+  assert.equal(removed, 1)
+  assert.deepEqual(tornDown, ['px-old'])
 })

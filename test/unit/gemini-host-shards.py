@@ -71,6 +71,8 @@ assert pol["shm_request_mb"] == 8
 assert pol["shm_response_mb"] == 32
 
 # IMG-6: sharded daemon work_dir (/accounts/<env_id>/work/.craggemini-media) is allowlisted alongside /work.
+assert impl.CLI_SETTINGS["verbosity"] == "high", "CLI_SETTINGS must default verbosity to high"
+assert impl.NATIVE_CLI_SETTINGS["verbosity"] == "high", "NATIVE_CLI_SETTINGS must default verbosity to high"
 allow_rules = set(impl.NATIVE_CLI_SETTINGS["permissions"]["allow"])
 for expected_rule in (
     "read_file(/work/.craggemini-media)",
@@ -306,6 +308,72 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         assert "eligibility" not in env1["account"]
         assert "validation_url" not in env1["account"]
         assert host.last_inference[ids[1]][1]["state"] == "completed"
+
+        # The probe also runs when only account.models knows the models (call_models not pulled yet).
+        host._eligibility_probe_next_at.pop(ids[1], None)
+        env1["call_models"] = []
+        env1["account"] = {
+            "state": "ok",
+            "eligibility": "verification_required",
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=3",
+            "models": [{"id": "gemini-4-neon"}],
+            "checked_at": "2030-01-01T00:00:00+00:00",
+        }
+        with (
+            patch.object(impl, "profile_secrets", return_value=(("tok",), b"{}")),
+            patch.object(host, "refresh_account"),
+            patch.object(
+                host, "_probe_eligibility_via_inference", return_value=(True, None)
+            ) as models_only_probe,
+        ):
+            assert host._schedule_eligibility_probe_locked(ids[1]) is True
+            deadline = _t.monotonic() + 3.0
+            while ids[1] in getattr(host, "_eligibility_probing", set()) and _t.monotonic() < deadline:
+                _t.sleep(0.02)
+            models_only_probe.assert_called_once()
+        assert "eligibility" not in env1["account"]
+
+        # `clear-eligibility`: the panel's recover (verified=false) and a successful test-chat (verified=true).
+        blocked = {
+            "state": "ok",
+            "eligibility": "verification_required",
+            "error_code": "gemini_account_verification_required",
+            "error_message": "Verify your account to continue.",
+            "http_status": 403,
+            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=4",
+            "upstream_reason": "VALIDATION_REQUIRED",
+            "models": [{"id": "gemini-4-neon"}],
+        }
+        env1["account"] = dict(blocked)
+        recovered = host._request("clear-eligibility", {"id": ids[1], "verified": False})
+        assert recovered["cleared"] is True
+        for key in ("eligibility", "error_code", "error_message", "http_status", "validation_url", "upstream_reason"):
+            assert key not in env1["account"], key
+        assert env1["account"]["models"] == [{"id": "gemini-4-neon"}]
+        # recover does not claim the account was verified, and on a clean account it does nothing
+        assert "eligibility_verified_at" not in env1["account"]
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": False})["cleared"] is False
+        env1["account"] = dict(blocked)
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
+        assert "eligibility_verified_at" in env1["account"]
+        # A successful test-chat vouches for the account even when nothing was marked blocked.
+        env1["account"] = {"state": "ok", "models": [{"id": "gemini-4-neon"}]}
+        assert host._request("clear-eligibility", {"id": ids[1], "verified": True})["cleared"] is True
+        assert "eligibility_verified_at" in env1["account"]
+        # An unknown environment is a 404, not a silent success.
+        try:
+            host._request("clear-eligibility", {"id": "gemini-" + "f" * 24, "verified": True})
+            raise AssertionError("expected Failure(404)")
+        except impl.Failure as failure:
+            assert 404 in failure.args or getattr(failure, "status", None) == 404, failure.args
+        # Inference success also clears a residue that is only a 403 status (no eligibility, no known code).
+        env1["account"] = {"state": "ok", "http_status": 403, "models": [{"id": "gemini-4-neon"}]}
+        assert host._clear_eligibility_on_inference_success_locked(ids[1]) is True
+        assert "http_status" not in env1["account"]
+        # The HTTP control surface accepts the operation.
+        host_source = (ROOT / "scripts/gemini-host.py").read_text()
+        allow_list = host_source[host_source.index('if operation not in {\n                "list",\n                "redeem",') :][:1500]
+        assert '"clear-eligibility"' in allow_list
 
 
 # 2. The kernel policy keys #1704 added are withheld from a payload read as older
@@ -2314,3 +2382,67 @@ assert usage_payload == {
     "error": "gemini_egress_setup_failed",
 }, usage_payload
 print("EGRESS_REASON_2912_OK")
+
+# 15. Outbound alignment: machine-id unification (new seed + rev<=1 self-heal, preserving rev>=2),
+#     jetski_state.pbtxt installation_uuid alignment, default Linux platform, and no redundant SSH_CONNECTION.
+with tempfile.TemporaryDirectory(prefix="gemini-outbound-align-") as oa_tmp:
+    oa_root = Path(oa_tmp)
+    h_oa = impl.Host.__new__(impl.Host)
+    h_oa.directory = oa_root
+
+    # 15a. Missing platform defaults to "linux"
+    assert impl._sanitize_computer_profile({"schema_version": 1})["platform"] == "linux"
+    assert impl._sanitize_computer_profile({"schema_version": 1, "platform": "windows"})["platform"] == "windows"
+
+    # 15b. New env without env_dir/machine-id seeds from computer/system/etc/machine-id
+    env_new_id = "gemini-newmid000000000000000000"
+    env_new_dir = oa_root / env_new_id
+    (env_new_dir / "computer" / "system" / "etc").mkdir(parents=True)
+    comp_mid = "c" * 32
+    (env_new_dir / "computer" / "system" / "etc" / "machine-id").write_text(comp_mid + "\n", encoding="ascii")
+    env_new = {"id": env_new_id, "computer_profile": {"fingerprint_rev": 1, "device": {"machine_id": comp_mid}}}
+    seeded_mid_path = h_oa.ensure_env_machine_id(env_new)
+    assert seeded_mid_path.read_text(encoding="ascii").strip() == comp_mid
+
+    # 15c. Existing env_dir/machine-id self-heals mismatched computer/system/etc/machine-id when rev<=1
+    env_old_id = "gemini-oldmid000000000000000000"
+    env_old_dir = oa_root / env_old_id
+    (env_old_dir / "computer" / "system" / "etc").mkdir(parents=True)
+    env_mid_file = env_old_dir / "machine-id"
+    env_mid_file.write_text("d" * 32 + "\n", encoding="ascii")
+    (env_old_dir / "computer" / "system" / "etc" / "machine-id").write_text("e" * 32 + "\n", encoding="ascii")
+    (env_old_dir / "computer" / "computer-profile.json").write_text(
+        json.dumps({"fingerprint_rev": 1, "device": {"machine_id": "e" * 32}}) + "\n", encoding="utf-8"
+    )
+    h_oa._align_computer_machine_id_to_env(
+        env_old_dir, {"id": env_old_id, "computer_profile": {"fingerprint_rev": 1}}, env_mid_file
+    )
+    assert (env_old_dir / "computer" / "system" / "etc" / "machine-id").read_text(encoding="ascii").strip() == "d" * 32
+    assert json.loads((env_old_dir / "computer" / "computer-profile.json").read_text(encoding="utf-8"))["device"]["machine_id"] == "d" * 32
+
+    # 15d. Explicit reset (fingerprint_rev >= 2) is NOT overwritten
+    (env_old_dir / "computer" / "system" / "etc" / "machine-id").write_text("f" * 32 + "\n", encoding="ascii")
+    h_oa._align_computer_machine_id_to_env(
+        env_old_dir, {"id": env_old_id, "computer_profile": {"fingerprint_rev": 2}}, env_mid_file
+    )
+    assert (env_old_dir / "computer" / "system" / "etc" / "machine-id").read_text(encoding="ascii").strip() == "f" * 32
+
+    # 15e. _write_agy_installation_ids aligns jetski_state.pbtxt installation_uuid while preserving other lines
+    home_oa = oa_root / "home"
+    cli_dir = home_oa / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    (cli_dir / "jetski_state.pbtxt").write_text(
+        'first_run: false\ninstallation_uuid: "00000000-0000-4000-8000-000000000000"\n',
+        encoding="utf-8",
+    )
+    uid_oa = os.getuid()
+    new_iid = "66666666-6666-4666-8666-666666666601"
+    assert impl._write_agy_installation_ids(home_oa, uid_oa, new_iid, anchor_dir=oa_root) is True
+    pbtxt = (cli_dir / "jetski_state.pbtxt").read_text(encoding="utf-8")
+    assert f'installation_uuid: "{new_iid}"' in pbtxt
+    assert "first_run: false" in pbtxt
+
+    # 15f. No redundant SSH_CONNECTION=127.0.0.1 12345 127.0.0.1 22 in gemini-host.py
+    host_src = (ROOT / "scripts" / "gemini-host.py").read_text(encoding="utf-8")
+    assert "127.0.0.1 12345 127.0.0.1 22" not in host_src
+print("OUTBOUND_ALIGN_HOST_OK")

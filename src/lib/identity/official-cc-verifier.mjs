@@ -22,7 +22,10 @@ import {
   CRS_OFFICIAL_CONTINUATION,
 } from './official-cc-system-2.1.241.mjs'
 import { CRS_OFFICIAL_AGENT_PROMPT_303 } from './official-cc-system-2.1.303-full.mjs'
-import claudeCodeSpec from '../../config/claude-code-spec.json' with { type: 'json' }
+// The spec claude-code-spec.mjs loaded (it honours KIN_CLAUDE_CODE_SPEC_PATH), not a second static copy of
+// src/config/claude-code-spec.json: with the override set the two could differ, and when src/config is a host
+// mount without that file the static import makes the module (and the control plane) fail to load.
+import { CLAUDE_CODE_SPEC as claudeCodeSpec } from '../protocol/claude-code-spec.mjs'
 
 export const FINGERPRINT_SALT = '59cf53e54c78'
 
@@ -700,21 +703,21 @@ function consumeLeadingMetaWrappers(raw) {
       }
     }
     if (!matchedTag) {
-      return { stripped: count > 0 ? trimmed : text, count, valid: true }
+      return { stripped: count > 0 ? trimmed : text, count, valid: true, hasCaveat: caveatCount > 0 }
     }
     const [openTag, closeTag] = matchedTag
     if (openTag === '<local-command-caveat>' && caveatCount >= 1) {
-      return { stripped: text, count: 0, valid: false }
+      return { stripped: text, count: 0, valid: false, hasCaveat: false }
     }
     const closeIdx = trimmed.indexOf(closeTag, openTag.length)
     if (closeIdx < 0) {
-      return { stripped: text, count: 0, valid: false }
+      return { stripped: text, count: 0, valid: false, hasCaveat: false }
     }
     const inner = trimmed.slice(openTag.length, closeIdx)
     // Only the local-command-caveat block has fixed prose, so any wrapper tag inside it is a smuggling attempt.
     // A <system-reminder> legitimately quotes tag literals (CLAUDE.md, docs), so it keeps first-close semantics.
     if (openTag === '<local-command-caveat>' && containsAnyMetaWrapperTag(inner)) {
-      return { stripped: text, count: 0, valid: false }
+      return { stripped: text, count: 0, valid: false, hasCaveat: false }
     }
     rest = trimmed.slice(closeIdx + closeTag.length)
     count++
@@ -774,37 +777,50 @@ function isLocalCommandStdout(text) {
   return !LOCAL_COMMAND_STDOUT_TAG_RE.test(asciiLower(t.slice(open.length, -close.length)))
 }
 
-// Some CC versions hash the first real instruction after local command history.
+// Some CC versions hash the first real instruction after local command history,
+// or a caveat-preceded local command record when preceded by non-caveat commands.
 // Only traverse a leading run of complete command/meta blocks, never later turns
-// or text inside tool results. Keep this in sync with Go firstUserTextAfterLocalCommands.
-function firstUserTextAfterLocalCommands(messages) {
+// or text inside tool results.
+function scanLeadingLocalCommandRun(messages) {
   let sawUser = false
   let sawCommand = false
+  let pendingCaveat = false
+  const caveatCommands = []
   for (const msg of messages) {
     if (msg?.role !== 'user') {
-      if (sawUser) return null
+      if (sawUser) return { afterText: null, caveatCommands }
       continue
     }
     sawUser = true
     const content = Array.isArray(msg.content) ? msg.content : [msg.content]
     for (const block of content) {
       const text = typeof block === 'string' ? block : block?.type === 'text' ? block.text : null
-      if (typeof text !== 'string') return null
+      if (typeof text !== 'string') return { afterText: null, caveatCommands: [] }
       if (text === '') continue
       const parsed = consumeLeadingMetaWrappers(text)
-      if (!parsed.valid) return null
-      if (parsed.count > 0 && parsed.stripped === '') continue
-      if (isLocalCommandRecord(parsed.stripped)) {
-        sawCommand = true
+      if (!parsed.valid) return { afterText: null, caveatCommands: [] }
+      if (parsed.count > 0 && parsed.stripped === '') {
+        if (parsed.hasCaveat) pendingCaveat = true
         continue
       }
-      if (sawCommand && isLocalCommandStdout(parsed.stripped)) continue
+      if (isLocalCommandRecord(parsed.stripped)) {
+        sawCommand = true
+        if (pendingCaveat || parsed.hasCaveat) caveatCommands.push(text)
+        pendingCaveat = false
+        continue
+      }
+      if (sawCommand && isLocalCommandStdout(parsed.stripped)) {
+        pendingCaveat = false
+        continue
+      }
       const lower = asciiLower(trimLeftAscii(parsed.stripped))
-      if (lower.startsWith('<command-') || lower.startsWith('<local-command-stdout')) return null
-      return sawCommand ? text : null
+      if (lower.startsWith('<command-') || lower.startsWith('<local-command-stdout')) {
+        return { afterText: null, caveatCommands: [] }
+      }
+      return { afterText: sawCommand ? text : null, caveatCommands }
     }
   }
-  return null
+  return { afterText: null, caveatCommands }
 }
 
 function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false } = {}) {
@@ -870,8 +886,9 @@ function candidateFirstUserTexts(messages, { allowAllFirstUserTextBlocks = false
   }
 
   // Append only: the original candidate order is also used by the public fp3 helper.
-  const afterCommand = firstUserTextAfterLocalCommands(messages)
-  if (afterCommand !== null) addCand(afterCommand)
+  const { afterText, caveatCommands } = scanLeadingLocalCommandRun(messages)
+  for (const cmd of caveatCommands) addCand(cmd)
+  if (afterText !== null) addCand(afterText)
   if (!out.length) out.push('')
   return out
 }

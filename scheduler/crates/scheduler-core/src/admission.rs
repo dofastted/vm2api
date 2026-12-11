@@ -350,19 +350,49 @@ fn normalize_fraction(v: f64) -> f64 {
     f.clamp(0.0, 1.0)
 }
 
+fn native_node_matches_request(
+    node: &BackendNodeConfig,
+    req: &AcquireRequest,
+) -> Result<(), String> {
+    let model = req.model.trim();
+    if model.is_empty() || model == "*" || req.model_family == ModelFamily::Other {
+        return Ok(());
+    }
+    let expected = match node.node_type {
+        NodeType::ClaudeVm => ModelFamily::Claude,
+        NodeType::CodexVm => ModelFamily::Openai,
+        NodeType::GeminiEnv => ModelFamily::Gemini,
+        NodeType::ApiEndpoint => return Ok(()),
+    };
+    if req.model_family != expected {
+        return Err(format!(
+            "native_node_family_mismatch:{:?}!={:?}",
+            node.node_type, req.model_family
+        ));
+    }
+    Ok(())
+}
+
 fn classify_unschedulable_reason(reason: Option<&str>) -> UnavailableReason {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.contains("auth")
+    if lower.contains("ban_suspected") {
+        UnavailableReason::BanSuspected
+    } else if lower.contains("auth")
         || lower.contains("oauth")
         || lower.contains("token")
         || lower.contains("credential")
         || lower.contains("401")
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
     {
         UnavailableReason::AuthDead
     } else if lower.contains("ban")
         || lower.contains("ineligible")
+        || lower.contains("location_unsupported")
+        || lower.contains("client_unsupported")
         || lower.contains("organization_disabled")
         || lower.contains("account_disabled")
     {
@@ -381,6 +411,12 @@ fn is_hard_non_quota_park_reason(reason: Option<&str>) -> bool {
     lower.contains("ban")
         || lower.contains("auth")
         || lower.contains("oauth_revoked")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
         || lower.contains("offline")
 }
 
@@ -393,7 +429,11 @@ pub(crate) fn is_node_state_hard_unavailable(
     node_cfg: Option<&BackendNodeConfig>,
     now_ms: u64,
 ) -> bool {
-    if st.permanent_unschedulable || !st.schedulable || !st.proxy_ready || !st.crag_license_ok {
+    if st.permanent_unschedulable
+        || !st.effective_schedulable()
+        || !st.proxy_ready
+        || !st.effective_crag_license_ok()
+    {
         return true;
     }
     if st.node_cooldown_until_ms > now_ms
@@ -502,10 +542,7 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
                     (eff.block_5h, u5, eff.lim_5h),
                     (eff.block_7d, u7, eff.lim_7d),
                 ] {
-                    if !enabled {
-                        continue;
-                    }
-                    if lim > 0.0 && u > 0.0 {
+                    if enabled && lim > 0.0 && u > 0.0 {
                         let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
                         if u + eps >= drain_line {
                             return true;
@@ -589,24 +626,23 @@ fn evaluate_anthropic_gates(
             st.and_then(|s| s.quota_reset_7d_at_ms),
         ),
     ] {
-        if !enabled {
-            continue;
-        }
-        if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
-            hard_quota_gated = true;
-            if let Some(r) = reset_at {
-                out.note_until(r, now_ms);
-            }
-        } else if lim > 0.0 {
-            if u + eps >= lim {
-                past_limit_new_sess_blocked = true;
+        if enabled {
+            if lim > 0.0 && u + eps >= (lim + overshoot).min(1.0) {
+                hard_quota_gated = true;
                 if let Some(r) = reset_at {
                     out.note_until(r, now_ms);
                 }
-            }
-            let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
-            if u > 0.0 && u + eps >= drain_line {
-                in_draining_band = true;
+            } else if lim > 0.0 {
+                if u + eps >= lim {
+                    past_limit_new_sess_blocked = true;
+                    if let Some(r) = reset_at {
+                        out.note_until(r, now_ms);
+                    }
+                }
+                let drain_line = anthropic_drain_line(lim, policy.quota.critical_band);
+                if u > 0.0 && u + eps >= drain_line {
+                    in_draining_band = true;
+                }
             }
         }
         if policy.quota.exhaustion_guard {
@@ -975,7 +1011,7 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("permanent_ban");
             return (cls, metrics);
         }
-        if !st.schedulable && !is_timed_all_api_keys_cooling(st) {
+        if !st.effective_schedulable() && !is_timed_all_api_keys_cooling(st) {
             cls.push_unavailable(classify_unschedulable_reason(
                 st.unschedulable_reason.as_deref(),
             ));
@@ -996,7 +1032,7 @@ pub fn classify_node_with_state(
             cls.live_reason = Some("proxy_not_ready");
             return (cls, metrics);
         }
-        if !st.crag_license_ok {
+        if !st.effective_crag_license_ok() {
             cls.push_unavailable(UnavailableReason::LicenseInvalid);
             cls.exclude_reason = Some(ExcludeReason::LicenseInvalid);
             cls.exclude_detail = Some("crag_license_ok=false".to_owned());
@@ -1067,6 +1103,8 @@ pub fn classify_node_with_state(
             } else {
                 let unavail = if reason_str == "auth_error" {
                     UnavailableReason::AuthDead
+                } else if reason_str == "ban_suspected" {
+                    UnavailableReason::BanSuspected
                 } else {
                     UnavailableReason::HardFaultCooldown
                 };
@@ -1530,14 +1568,11 @@ pub(crate) fn resolve_live_effective_weight_tier(
     node_rt: Option<&NodeRuntimeState>,
     now_ms: u64,
 ) -> u16 {
-    if let Some(ov) = member.weight_tier_override {
-        return ov.clamp(1, 10);
-    }
-    if node.weight_tier_mode == scheduler_proto::WeightTierMode::Auto7dReset {
-        let live_7d = node_rt.and_then(|rt| rt.inner.lock().quota_reset_7d_at_ms);
-        return node.effective_base_weight_tier_with_live_reset(live_7d, now_ms);
-    }
-    node.effective_base_weight_tier()
+    let live_reset_7d_at_ms = node_rt.and_then(NodeRuntimeState::live_quota_reset_7d_at_ms);
+    member
+        .weight_tier_override
+        .unwrap_or_else(|| node.effective_base_weight_tier_at(live_reset_7d_at_ms, now_ms))
+        .clamp(1, 10)
 }
 
 /// Stage 0 filter that suppresses premature `probeOne` for cooldowns expiring within
@@ -1670,6 +1705,37 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ModelUnsupported,
                     detail: format!("model '{}' not in api_key allowed_models", req.model),
+                });
+            }
+            continue;
+        }
+
+        // Model allowlist / tier policy on Pool
+        if !wildcard_probe
+            && !pool.allowed_models.is_empty()
+            && !model_matches_pool_allowlist(&pool.allowed_models, &req.model)
+        {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::ModelUnsupported,
+                    detail: format!(
+                        "model '{}' not in pool '{}' allowed_models",
+                        req.model, pool.id
+                    ),
+                });
+            }
+            continue;
+        }
+
+        if let Err(detail) = native_node_matches_request(node, req) {
+            if collect_explain {
+                excluded.push(ExcludedEntry {
+                    pool_id: pool.id.clone(),
+                    node: node.node_key.clone(),
+                    reason: ExcludeReason::CapabilityMismatch,
+                    detail,
                 });
             }
             continue;
@@ -1896,6 +1962,12 @@ pub fn request_matches_static_node(
     {
         return false;
     }
+    if !wildcard_probe
+        && !pool.allowed_models.is_empty()
+        && !model_matches_pool_allowlist(&pool.allowed_models, &req.model)
+    {
+        return false;
+    }
     if api_endpoint_matches_request(node, req).is_err() {
         return false;
     }
@@ -1905,7 +1977,6 @@ pub fn request_matches_static_node(
     {
         return false;
     }
-    let _ = pool;
     true
 }
 
@@ -2013,6 +2084,105 @@ fn api_endpoint_matches_request(
     }
 }
 
+pub const POOL_MODEL_TOKEN_ANTHROPIC_NEW: &str = "@anthropic:new";
+pub const POOL_MODEL_TOKEN_ANTHROPIC_LEGACY: &str = "@anthropic:legacy";
+
+fn canonicalize_pool_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bare = trimmed
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(trimmed);
+    let without_bracket = match bare.rfind('[') {
+        Some(idx) if bare.ends_with(']') => bare[..idx].trim(),
+        _ => bare.trim(),
+    };
+    let lower = without_bracket.to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    match lower.as_str() {
+        "sonnet" => return "claude-sonnet-5-5".to_string(),
+        "opus" => return "claude-opus-5".to_string(),
+        "haiku" => return "claude-haiku-4-5-20251001".to_string(),
+        "fable" => return "claude-fable-5".to_string(),
+        _ => {}
+    }
+    if lower.starts_with("claude-") {
+        let bytes = lower.as_bytes();
+        let mut out = String::with_capacity(lower.len());
+        for i in 0..bytes.len() {
+            if bytes[i] == b'.'
+                && i > 0
+                && i + 1 < bytes.len()
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit()
+            {
+                out.push('-');
+            } else {
+                out.push(bytes[i] as char);
+            }
+        }
+        return out;
+    }
+    lower
+}
+
+fn parse_short_version_digits(token: &str) -> Option<u32> {
+    if !token.is_empty() && token.len() <= 2 && token.bytes().all(|b| b.is_ascii_digit()) {
+        token.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_alpha_family(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn parse_claude_model_identity(raw: &str) -> Option<(String, u32, u32)> {
+    let canonical = canonicalize_pool_model_id(raw);
+    let rest = canonical.strip_prefix("claude-")?;
+    let tokens: Vec<&str> = rest.split('-').filter(|t| !t.is_empty()).collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    if is_alpha_family(tokens[0]) {
+        if let Some(major) = parse_short_version_digits(tokens[1]) {
+            let minor = tokens
+                .get(2)
+                .and_then(|t| parse_short_version_digits(t))
+                .unwrap_or(0);
+            return Some((tokens[0].to_string(), major, minor));
+        }
+    }
+    if let Some(major) = parse_short_version_digits(tokens[0]) {
+        if let (Some(minor), Some(family)) = (
+            tokens.get(1).and_then(|t| parse_short_version_digits(t)),
+            tokens.get(2).copied().filter(|t| is_alpha_family(t)),
+        ) {
+            return Some((family.to_string(), major, minor));
+        }
+        if is_alpha_family(tokens[1]) {
+            return Some((tokens[1].to_string(), major, 0));
+        }
+    }
+    None
+}
+
+/// Classify Anthropic model identifiers into `"new"` (`>= 5-5`) or `"legacy"` (`< 5-5`).
+pub fn classify_anthropic_model_tier(model: &str) -> Option<&'static str> {
+    let (_, major, minor) = parse_claude_model_identity(model)?;
+    if major > 5 || (major == 5 && minor >= 5) {
+        Some("new")
+    } else {
+        Some("legacy")
+    }
+}
+
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
     allowed
         .iter()
@@ -2020,36 +2190,71 @@ pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
 }
 
 /// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules
-/// (never widens `claude-fable-5` into `claude-fable-5-1` or `claude-opus-5` into `claude-opus-5-5`).
+/// (never widens across differing Claude `(family, major, minor)` versions such as
+/// `claude-sonnet-5` vs `5-5` or `claude-fable-5` vs `5-1`/`5-2`).
 pub fn model_matches_allowlist(allowed: &[CompactString], model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    let is_fable_51 = |s: &str| {
-        s == "claude-fable-5-1"
-            || s == "claude-fable-5.1"
-            || s.starts_with("claude-fable-5-1-")
-            || s.starts_with("claude-fable-5.1-")
-    };
-    let is_opus_55 = |s: &str| {
-        s == "claude-opus-5-5"
-            || s == "claude-opus-5.5"
-            || s.starts_with("claude-opus-5-5-")
-            || s.starts_with("claude-opus-5.5-")
-    };
+    let m_canon = canonicalize_pool_model_id(trimmed);
+    let m_id = parse_claude_model_identity(&m_canon);
     for raw in allowed {
-        let item = raw.trim().to_ascii_lowercase();
-        if item == "*" || item == m {
+        let item_canon = canonicalize_pool_model_id(raw);
+        if item_canon.is_empty() {
+            continue;
+        }
+        if item_canon == "*" || item_canon == m_canon {
             return true;
         }
-        if is_fable_51(&m) != is_fable_51(&item) {
+        let item_id = parse_claude_model_identity(&item_canon);
+        if let (Some(a), Some(b)) = (&m_id, &item_id) {
+            if a != b {
+                continue;
+            }
+        }
+        if m_canon.starts_with(&format!("{item_canon}-"))
+            || item_canon.starts_with(&format!("{m_canon}-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pool-level `allowed_models` matcher supporting `@anthropic:new`, `@anthropic:legacy`, `*`,
+/// and prefix-safe explicit model IDs (empty allowlist = unrestricted).
+pub fn model_matches_pool_allowlist(allowed: &[CompactString], model: &str) -> bool {
+    let has_entries = allowed.iter().any(|s| !s.trim().is_empty());
+    if !has_entries {
+        return true;
+    }
+    let target = model.trim();
+    if target.is_empty() {
+        return false;
+    }
+    for raw in allowed {
+        let entry = raw.trim();
+        if entry.is_empty() {
             continue;
         }
-        if is_opus_55(&m) != is_opus_55(&item) {
+        let lower = entry.to_ascii_lowercase();
+        if lower == "*" {
+            return true;
+        }
+        if lower == POOL_MODEL_TOKEN_ANTHROPIC_NEW {
+            if classify_anthropic_model_tier(target) == Some("new") {
+                return true;
+            }
             continue;
         }
-        if m.starts_with(&format!("{item}-")) || item.starts_with(&format!("{m}-")) {
+        if lower == POOL_MODEL_TOKEN_ANTHROPIC_LEGACY {
+            if classify_anthropic_model_tier(target) == Some("legacy") {
+                return true;
+            }
+            continue;
+        }
+        if model_matches_allowlist(std::slice::from_ref(raw), target) {
             return true;
         }
     }
@@ -2339,6 +2544,7 @@ mod api_endpoint_protocol_tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 PoolMemberConfig {
@@ -2349,6 +2555,7 @@ mod api_endpoint_protocol_tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
                 PoolMemberConfig {
@@ -2359,6 +2566,7 @@ mod api_endpoint_protocol_tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 2,
                 },
             ],
@@ -2429,6 +2637,7 @@ mod api_endpoint_protocol_tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     },
                     PoolMemberConfig {
@@ -2439,6 +2648,7 @@ mod api_endpoint_protocol_tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                 ],
@@ -2485,6 +2695,7 @@ mod api_endpoint_protocol_tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     },
                     PoolMemberConfig {
@@ -2495,6 +2706,7 @@ mod api_endpoint_protocol_tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                 ],

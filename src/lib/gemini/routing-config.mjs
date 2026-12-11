@@ -36,6 +36,7 @@ export function normalizeGeminiPoolStrategy(raw, fallback = 'balanced') {
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
   official_passthrough: true,
+  default_google_search: true,
   protocols: Object.freeze({
     'google.gemini': Object.freeze({ mode: 'native', enabled: true }),
     'anthropic.messages': Object.freeze({ mode: 'convert', enabled: true }),
@@ -153,6 +154,7 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (!gem) throw typedError('gemini 必须是对象', 'invalid_gemini_routing')
   validateBoolean(gem, 'enabled', 'gemini', 'invalid_gemini_routing')
   validateBoolean(gem, 'official_passthrough', 'gemini', 'invalid_gemini_routing')
+  validateBoolean(gem, 'default_google_search', 'gemini', 'invalid_gemini_routing')
 
   if (Object.hasOwn(gem, 'protocols') && gem.protocols !== undefined) {
     const protocols = asObject(gem.protocols)
@@ -304,6 +306,12 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'waf_sanitizer') && gem.waf_sanitizer !== undefined) {
     validateGeminiWafSanitizerPatch(gem.waf_sanitizer, 'gemini.waf_sanitizer')
   }
+
+  if (Object.hasOwn(gem, 'official_forward') && gem.official_forward !== undefined) {
+    if (!asObject(gem.official_forward)) {
+      throw typedError('gemini.official_forward 必须是对象', 'invalid_gemini_routing')
+    }
+  }
 }
 
 export function mergeGeminiRouting(previous = {}, patch = {}) {
@@ -317,6 +325,15 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
       }
     }
   }
+  const prevOfficial = asObject(prev.official_forward)
+  const srcOfficial = asObject(src.official_forward)
+  let nextOfficial
+  if (prevOfficial || srcOfficial) {
+    nextOfficial = { ...(prevOfficial || {}), ...(srcOfficial || {}) }
+    if (nextOfficial.oauth_client_secret === '********' && prevOfficial?.oauth_client_secret) {
+      nextOfficial.oauth_client_secret = prevOfficial.oauth_client_secret
+    }
+  }
   return normalizeGeminiRouting({
     ...prev,
     ...src,
@@ -328,6 +345,7 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
     acp_overrides: mergeGeminiAcpOverrides(prev.acp_overrides, src.acp_overrides),
     waf_sanitizer: mergeGeminiWafSanitizerConfig(prev.waf_sanitizer, src.waf_sanitizer),
+    ...(nextOfficial ? { official_forward: nextOfficial } : {}),
   })
 }
 
@@ -426,6 +444,7 @@ export function normalizeGeminiRouting(raw = {}) {
   return {
     enabled: src.enabled !== false,
     official_passthrough: src.official_passthrough !== false,
+    default_google_search: src.default_google_search !== false,
     ...(src.gate_derived_sessions === true ? { gate_derived_sessions: true } : {}),
     protocols,
     pool,
@@ -435,6 +454,7 @@ export function normalizeGeminiRouting(raw = {}) {
     tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
     acp_overrides: normalizeGeminiAcpOverrides(src.acp_overrides),
     waf_sanitizer: normalizeGeminiWafSanitizerConfig(src.waf_sanitizer),
+    ...(asObject(src.official_forward) ? { official_forward: { ...src.official_forward } } : {}),
   }
 }
 

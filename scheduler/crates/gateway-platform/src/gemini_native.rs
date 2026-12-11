@@ -31,6 +31,57 @@ use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique opaque 22-char base64url Gemini `responseId` fallback
+/// (matching official Gemini `responseId` shape; never static `"msg_gemini"`).
+fn generate_gemini_response_id() -> String {
+    const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let seq = GEMINI_RESPONSE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pid = u64::from(std::process::id());
+    let hi = splitmix64(nanos ^ (pid << 32) ^ seq.wrapping_mul(0x517c_c1b7_2722_0a95));
+    let lo = splitmix64(hi ^ seq ^ 0xa076_1d64_78bd_642f);
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&hi.to_be_bytes());
+    raw[8..].copy_from_slice(&lo.to_be_bytes());
+    let mut out = String::with_capacity(22);
+    for chunk in raw.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(URL_SAFE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(URL_SAFE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(URL_SAFE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(URL_SAFE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
 
 /// Default single-request prompt text byte ceiling on CRAGGemini ACP (`src/config/agy-acp-spec.json`).
 pub const DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES: usize = 190_000;
@@ -115,6 +166,10 @@ pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
     pub max_oom_text_bytes: usize,
     pub prompt_overflow_policy: AcpPromptOverflowPolicy,
+    /// When `true` on `TargetChannel::GeminiCrag`, automatically appends `{"googleSearch": {}}`
+    /// (deduplicated) to every non-compact request unless the caller disables tools or forces
+    /// a specific function call.
+    pub default_google_search: bool,
 }
 
 impl Default for GeminiNativeBuilderConfig {
@@ -123,8 +178,26 @@ impl Default for GeminiNativeBuilderConfig {
             max_acp_prompt_text_bytes: DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
             max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES,
             prompt_overflow_policy: AcpPromptOverflowPolicy::Truncate,
+            default_google_search: false,
         }
     }
+}
+
+/// SSOT reader for `routing.gemini.default_google_search` (matches Node `routing-config.mjs`).
+/// Defaults to `true`.
+pub fn resolve_gemini_default_google_search(routing: &Value) -> bool {
+    let root = routing
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing);
+    root.get("gemini")
+        .and_then(Value::as_object)
+        .and_then(|gem| {
+            gem.get("default_google_search")
+                .or_else(|| gem.get("defaultGoogleSearch"))
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,6 +210,11 @@ impl GeminiNativeBuilder {
         Self { config }
     }
 
+    pub fn with_default_google_search(mut self, enabled: bool) -> Self {
+        self.config.default_google_search = enabled;
+        self
+    }
+
     /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
@@ -144,6 +222,7 @@ impl GeminiNativeBuilder {
                 max_acp_prompt_text_bytes: max_bytes,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: AcpPromptOverflowPolicy::Reject,
+                default_google_search: false,
             },
         }
     }
@@ -154,6 +233,7 @@ impl GeminiNativeBuilder {
                 max_acp_prompt_text_bytes: max_bytes,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: policy,
+                default_google_search: false,
             },
         }
     }
@@ -591,9 +671,11 @@ impl PlatformBuilder for GeminiNativeBuilder {
             };
             (None, tc)
         } else {
-            let built_tools = build_gemini_tools(draft, wire_tool_name_limit);
-            let built_tc =
-                build_gemini_tool_config(draft, built_tools.is_some(), wire_tool_name_limit);
+            let inject_default_google_search =
+                is_crag && self.config.default_google_search && !forces_specific_tool(draft);
+            let (built_tools, has_func_decls) =
+                build_gemini_tools(draft, wire_tool_name_limit, inject_default_google_search);
+            let built_tc = build_gemini_tool_config(draft, has_func_decls, wire_tool_name_limit);
             (built_tools, built_tc)
         };
 
@@ -952,6 +1034,18 @@ fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
                 implied_effort = Some(inner);
                 s = s[..open_paren].trim();
             }
+        }
+    }
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            s = rest.trim();
         }
     }
     (s.to_owned(), implied_effort)
@@ -1322,14 +1416,69 @@ fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) -> Value {
     Value::Object(out)
 }
 
-fn build_gemini_tools(draft: &AttemptDraft, wire_tool_name_limit: usize) -> Option<Vec<Value>> {
+fn forces_specific_tool(draft: &AttemptDraft) -> bool {
+    match draft.tool_choice() {
+        ToolChoice::Tool { .. } => return true,
+        ToolChoice::Allowed { submode, tools } => {
+            let mode = submode.trim().to_ascii_uppercase();
+            let allows_search = tools.iter().any(|name| {
+                let lower = name.trim().to_ascii_lowercase();
+                lower == "google_search"
+                    || lower == "googlesearch"
+                    || lower == "search_web"
+                    || lower.starts_with("web_search")
+            });
+            if mode == "NONE" || (!tools.is_empty() && !allows_search) {
+                return true;
+            }
+        }
+        ToolChoice::Auto | ToolChoice::Any | ToolChoice::None => {}
+    }
+
+    draft
+        .passthrough()
+        .extra_fields
+        .get("toolConfig")
+        .and_then(|tc| tc.get("functionCallingConfig"))
+        .and_then(Value::as_object)
+        .is_some_and(|fcc| {
+            let mode = fcc
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|m| m.trim().to_ascii_uppercase());
+            let has_allowed_names = fcc
+                .get("allowedFunctionNames")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            matches!(mode.as_deref(), Some("ANY" | "REQUIRED")) && has_allowed_names
+        })
+}
+
+fn has_google_search_tool(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
+        tool.as_object().is_some_and(|obj| {
+            obj.contains_key("googleSearch")
+                || obj.contains_key("google_search")
+                || obj.contains_key("googleSearchRetrieval")
+                || obj.contains_key("google_search_retrieval")
+        })
+    })
+}
+
+fn build_gemini_tools(
+    draft: &AttemptDraft,
+    wire_tool_name_limit: usize,
+    inject_default_google_search: bool,
+) -> (Option<Vec<Value>>, bool) {
     let mut func_decls: Vec<Value> = Vec::new();
     let mut extra_google_tools: Vec<Value> = Vec::new();
 
     for tool in draft.tools() {
         if let Some(srv_type) = tool.server_tool_type.as_deref() {
             if srv_type.contains("web_search") || srv_type.contains("google_search") {
-                extra_google_tools.push(json!({ "googleSearch": {} }));
+                if !has_google_search_tool(&extra_google_tools) {
+                    extra_google_tools.push(json!({ "googleSearch": {} }));
+                }
             } else if let Some(raw) = &tool.raw_server_spec {
                 let filtered = filter_allowed_keys(raw.clone(), ALLOWED_TOOL_KEYS);
                 if filtered.as_object().is_some_and(|o| !o.is_empty()) {
@@ -1360,12 +1509,17 @@ fn build_gemini_tools(draft: &AttemptDraft, wire_tool_name_limit: usize) -> Opti
         }
     }
 
+    if inject_default_google_search && !has_google_search_tool(&extra_google_tools) {
+        extra_google_tools.push(json!({ "googleSearch": {} }));
+    }
+
+    let has_func_decls = !func_decls.is_empty();
     let mut tools_out: Vec<Value> = Vec::new();
-    if !func_decls.is_empty() {
+    if has_func_decls {
         tools_out.push(json!({ "functionDeclarations": func_decls }));
     }
     tools_out.extend(extra_google_tools);
-    (!tools_out.is_empty()).then_some(tools_out)
+    ((!tools_out.is_empty()).then_some(tools_out), has_func_decls)
 }
 
 fn build_gemini_tool_config(
@@ -1431,7 +1585,7 @@ fn build_gemini_generation_config(
         .gemini_generation_config
         .as_ref()
         .and_then(Value::as_object)
-        .cloned()
+        .map(gateway_proto::wire::gemini::normalize_gemini_generation_config_map)
         .unwrap_or_default();
 
     let params = draft.params();
@@ -1468,7 +1622,10 @@ fn build_gemini_generation_config(
 
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
         if !is_crag || !cfg.contains_key("imageConfig") {
-            cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+            cfg.insert(
+                "imageConfig".to_owned(),
+                gateway_proto::wire::gemini::normalize_gemini_image_config_value(img_cfg),
+            );
         }
     }
 
@@ -1481,6 +1638,7 @@ fn build_gemini_generation_config(
     let is_non_thinking_model = lower_model.contains("-image")
         || lower_model.contains("imagen")
         || lower_model == "nano-banana-2"
+        || lower_model.starts_with("nano-banana-")
         || lower_model.starts_with("gemini-1")
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"));
 
@@ -2115,8 +2273,9 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| chunk.get("id"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or("msg_gemini")
-            .to_owned();
+            .or(self.provider_result_meta.response_id.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(generate_gemini_response_id);
         let default_model = if self.fallback_model.is_empty() {
             "gemini"
         } else {
@@ -2290,45 +2449,62 @@ impl GeminiUpstreamEventDecoder {
 
         // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
-        if let Some(cand) = chunk
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-        {
-            self.ensure_message_start(&chunk, out);
+        if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
+            if let Some(cand) = cands.first() {
+                self.ensure_message_start(&chunk, out);
 
-            if let Some(parts) = cand
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-            {
-                for part in parts {
-                    self.decode_candidate_part(part, out);
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                {
+                    for part in parts {
+                        self.decode_candidate_part(part, out);
+                    }
+                }
+
+                if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
+                    let idx = self.alloc_block_index();
+                    let query = gm
+                        .get("webSearchQueries")
+                        .and_then(Value::as_array)
+                        .and_then(|q| q.first())
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    out.push(FlatStreamEvent::SearchResult {
+                        index: idx,
+                        query,
+                        payload: gm.clone(),
+                    });
+                }
+
+                if let Some(fr) = cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+                    })
+                {
+                    frame_finish_reason = Some(fr.to_owned());
                 }
             }
 
-            if let Some(gm) = cand.get("groundingMetadata").filter(|v| v.is_object()) {
-                let idx = self.alloc_block_index();
-                let query = gm
-                    .get("webSearchQueries")
+            // Preserve generated `inlineData` images returned across additional candidates (`candidateCount > 1`).
+            for extra_cand in cands.iter().skip(1) {
+                if let Some(parts) = extra_cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
                     .and_then(Value::as_array)
-                    .and_then(|q| q.first())
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                out.push(FlatStreamEvent::SearchResult {
-                    index: idx,
-                    query,
-                    payload: gm.clone(),
-                });
-            }
-
-            if let Some(fr) = cand
-                .get("finishReason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED"))
-            {
-                frame_finish_reason = Some(fr.to_owned());
+                {
+                    for part in parts {
+                        if part.as_object().is_some_and(|o| {
+                            o.contains_key("inlineData") || o.contains_key("inline_data")
+                        }) {
+                            self.decode_candidate_part(part, out);
+                        }
+                    }
+                }
             }
         }
 
@@ -2360,7 +2536,11 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| obj.get("thought_signature"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE))
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case(DUMMY_THOUGHT_SIGNATURE)
+                    && !gateway_proto::wire::gemini::is_mock_thought_signature(s)
+            })
             .map(|s| {
                 if let Some(ref acct) = self.origin_account_id {
                     gateway_proto::wire::gemini::record_gemini_signature_owner(s, acct.as_str());
@@ -2472,8 +2652,12 @@ impl GeminiUpstreamEventDecoder {
             return;
         }
 
-        // Case 3: `inlineData` media output
-        if let Some(inline) = obj.get("inlineData").and_then(Value::as_object) {
+        // Case 3: `inlineData` / `inline_data` media output
+        if let Some(inline) = obj
+            .get("inlineData")
+            .or_else(|| obj.get("inline_data"))
+            .and_then(Value::as_object)
+        {
             self.active_thinking_idx = None;
             self.active_text_idx = None;
             let mime = inline
@@ -2637,6 +2821,7 @@ impl GeminiUpstreamEventDecoder {
             cache_creation_5m_tokens: None,
             cache_creation_1h_tokens: None,
             reasoning_tokens: (self.cum_thoughts_tokens > 0).then_some(self.cum_thoughts_tokens),
+            ..FlatUsage::default()
         }));
     }
 
@@ -4231,6 +4416,446 @@ mod tests {
         assert!(
             t3_json.contains(acct_b_sig),
             "Turn N+1 must preserve acct-b's own verified thoughtSignature: {t3_json}"
+        );
+    }
+
+    #[test]
+    fn decoder_generates_unique_opaque_response_id_never_static_msg_gemini() {
+        let frame = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut dec = GeminiUpstreamEventDecoder::new(None, "gemini-2.5-pro".to_owned());
+            let mut events = Vec::new();
+            dec.decode_chunk(None, frame, &mut events).unwrap();
+            dec.finish(&mut events).unwrap();
+            let msg_id = events
+                .iter()
+                .find_map(|ev| match ev {
+                    FlatStreamEvent::MessageStart { message_id, .. } => Some(message_id.clone()),
+                    _ => None,
+                })
+                .expect("MessageStart emitted");
+            assert_ne!(msg_id, "msg_gemini");
+            assert_eq!(msg_id.len(), 22);
+            assert!(
+                msg_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "opaque base64url responseId expected, got `{msg_id}`"
+            );
+            ids.push(msg_id);
+        }
+        assert_ne!(ids[0], ids[1]);
+
+        // When `craggeminiMeta.response_id` is present and chunk omits `responseId`, prefer it.
+        let meta_frame = "data: {\"craggeminiMeta\":{\"response_id\":\"resp_from_upstream_123\"},\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let mut dec_meta = GeminiUpstreamEventDecoder::new(None, "gemini-2.5-pro".to_owned());
+        let mut meta_events = Vec::new();
+        dec_meta
+            .decode_chunk(None, meta_frame, &mut meta_events)
+            .unwrap();
+        dec_meta.finish(&mut meta_events).unwrap();
+        let meta_id = meta_events
+            .iter()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::MessageStart { message_id, .. } => Some(message_id.clone()),
+                _ => None,
+            })
+            .expect("MessageStart emitted");
+        assert_eq!(meta_id, "resp_from_upstream_123");
+    }
+
+    #[test]
+    fn agycli_turn2_function_response_uses_user_role_and_strips_collision_prefix() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "Read main.rs"));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_abc123".to_owned(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"main.rs"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_abc123".to_owned(),
+                tool_name: Some("read_file".to_owned()),
+                output_text: "fn main() {}".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        assert_eq!(out.payload.contents.len(), 3);
+        assert_eq!(out.payload.contents[2]["role"], "user");
+        assert_eq!(
+            out.payload.contents[2]["parts"][0]["functionResponse"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            out.payload.contents[2]["parts"][0]["functionResponse"]["id"],
+            "call_abc123"
+        );
+        assert_eq!(
+            restore_inbound_gemini_tool_name("mcp_crag_a1b2c3d4_read_file", None),
+            "read_file"
+        );
+    }
+
+    #[test]
+    fn c3_gemini_native_builder_normalizes_snake_case_generation_config_cleanly() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req.params.max_tokens = Some(512);
+        req.params.temperature = Some(0.2);
+        req.params.top_p = Some(0.9);
+        req.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("high"),
+        };
+        req.passthrough.gemini_generation_config = Some(json!({
+            "max_output_tokens": 512,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "response_mime_type": "application/json",
+            "response_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+            "thinking_config": {
+                "include_thoughts": true,
+                "thinking_level": "HIGH"
+            }
+        }));
+        req.items
+            .push(FlatItem::user_text(0, "Return JSON {ok: true}."));
+        req.after_parse();
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-c3");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let gc = out
+            .payload
+            .generation_config
+            .expect("expected generationConfig")
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(gc.get("maxOutputTokens"), Some(&json!(512)));
+        assert_eq!(gc.get("topP"), Some(&json!(0.9)));
+        assert_eq!(gc.get("responseMimeType"), Some(&json!("application/json")));
+        assert!(gc.contains_key("responseSchema"));
+        assert!(gc.contains_key("thinkingConfig"));
+        for snake in [
+            "max_output_tokens",
+            "top_p",
+            "response_mime_type",
+            "response_schema",
+            "thinking_config",
+        ] {
+            assert!(
+                !gc.contains_key(snake),
+                "outbound generationConfig leaked snake_case key `{snake}`: {gc:?}"
+            );
+        }
+        let tc = gc["thinkingConfig"].as_object().unwrap();
+        assert!(!tc.contains_key("include_thoughts"));
+        assert!(!tc.contains_key("thinking_level"));
+    }
+
+    #[test]
+    fn gemini_image_response_modalities_and_multi_candidate_inline_data_roundtrip() {
+        // 1. Outbound builder forwards `responseModalities: ["IMAGE"]` & `imageConfig`,
+        //    and strips `thinkingConfig` for `nano-banana-pro-preview` / `gemini-3.1-flash-image`.
+        for model in ["gemini-3.1-flash-image", "nano-banana-pro-preview"] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(WireProtocol::Gemini, model, true));
+            req.params.thinking = ThinkingMode::Level {
+                level: CompactString::const_new("high"),
+            };
+            req.passthrough.gemini_generation_config = Some(json!({
+                "response_modalities": ["IMAGE"],
+                "image_config": { "aspect_ratio": "4:3" },
+                "candidate_count": 2
+            }));
+            req.items.push(FlatItem::user_text(0, "draw a pine tree"));
+            req.after_parse();
+
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-img");
+            let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+            let gc = out
+                .payload
+                .generation_config
+                .expect("expected generationConfig");
+            assert_eq!(gc["responseModalities"], json!(["IMAGE"]));
+            assert_eq!(gc["imageConfig"], json!({ "aspectRatio": "4:3" }));
+            assert_eq!(gc["candidateCount"], json!(2));
+            assert!(
+                gc.get("thinkingConfig").is_none(),
+                "image model `{model}` must not emit thinkingConfig: {gc}"
+            );
+        }
+
+        // 2. Upstream decoder preserves both `inlineData` and `inline_data` across candidates
+        //    for BOTH streaming (`GeminiStreamEncoder`) and non-streaming (`GeminiResponseRenderer`).
+        let mut dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("acct-img")),
+            "gemini-3.1-flash-image",
+        );
+        let mut events = Vec::new();
+        let sse_frame = json!({
+            "responseId": "resp_img_1527",
+            "modelVersion": "gemini-3.1-flash-image",
+            "candidates": [
+                {
+                    "index": 0,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                },
+                {
+                    "index": 1,
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "inline_data": { "mime_type": "image/webp", "data": "UklGRg==" } }
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string();
+        dec.decode_chunk(None, &sse_frame, &mut events).unwrap();
+        dec.finish(&mut events).unwrap();
+
+        // Streaming check
+        let mut stream_enc = gateway_proto::wire::gemini::GeminiStreamEncoder::sse();
+        let mut sse_out = bytes::BytesMut::new();
+        for ev in &events {
+            gateway_proto::wire::ClientStreamEncoder::encode(
+                &mut stream_enc,
+                ev.clone(),
+                &mut sse_out,
+            )
+            .unwrap();
+        }
+        gateway_proto::wire::ClientStreamEncoder::finish(&mut stream_enc, &mut sse_out).unwrap();
+        let sse_text = std::str::from_utf8(&sse_out).unwrap();
+        assert!(sse_text.contains(r#""mimeType":"image/png""#), "{sse_text}");
+        assert!(sse_text.contains(r#""data":"iVBORw0KGgo=""#), "{sse_text}");
+        assert!(
+            sse_text.contains(r#""mimeType":"image/webp""#),
+            "{sse_text}"
+        );
+        assert!(sse_text.contains(r#""data":"UklGRg==""#), "{sse_text}");
+        assert!(sse_text.contains(r#""finishReason":"STOP""#), "{sse_text}");
+
+        // Non-streaming check
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+        let rendered = gateway_proto::wire::ClientResponseRenderer::render(
+            &gateway_proto::wire::gemini::GeminiResponseRenderer,
+            &collected,
+        )
+        .unwrap();
+        let json_resp: Value = serde_json::from_slice(&rendered.body).unwrap();
+        let parts = json_resp["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 2, "{json_resp}");
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[0]["inlineData"]["data"], "iVBORw0KGgo=");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/webp");
+        assert_eq!(parts[1]["inlineData"]["data"], "UklGRg==");
+    }
+
+    #[test]
+    fn default_google_search_config_reader_and_craggemini_injection_boundaries() {
+        assert!(resolve_gemini_default_google_search(&json!({})));
+        assert!(!resolve_gemini_default_google_search(&json!({
+            "gemini": { "default_google_search": false }
+        })));
+        assert!(resolve_gemini_default_google_search(&json!({
+            "gemini": { "default_google_search": true }
+        })));
+        assert!(!resolve_gemini_default_google_search(&json!({
+            "routing": { "gemini": { "default_google_search": false } }
+        })));
+
+        let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-search");
+        let direct_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Gemini),
+            "slot-direct",
+        );
+
+        // 1. Plain chat across all 4 inbound protocols injects `{"googleSearch": {}}` on CRAGGemini
+        //    when enabled, and does NOT inject when disabled or on non-CRAG channels.
+        for proto in [
+            WireProtocol::Gemini,
+            WireProtocol::Anthropic,
+            WireProtocol::OpenAiChat,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "gemini-4-neon", true));
+            req.items
+                .push(FlatItem::user_text(0, "What happened today?"));
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+
+            let off = GeminiNativeBuilder::default()
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            assert!(
+                off.payload.tools.is_none(),
+                "disabled must not inject for {proto:?}"
+            );
+
+            let on = GeminiNativeBuilder::default()
+                .with_default_google_search(true)
+                .fill(&draft, &crag_ctx)
+                .unwrap();
+            assert_eq!(on.payload.tools, Some(vec![json!({ "googleSearch": {} })]));
+            assert!(on.payload.tool_config.is_none());
+
+            let direct = GeminiNativeBuilder::default()
+                .with_default_google_search(true)
+                .fill(&draft, &direct_ctx)
+                .unwrap();
+            assert!(
+                direct.payload.tools.is_none(),
+                "non-CRAG channel must not auto-inject googleSearch"
+            );
+        }
+
+        // 2. Coexists with client functionDeclarations when tool_choice is Auto, and deduplicates
+        //    when caller already passed googleSearch.
+        let mut with_tools = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gemini-4-neon",
+            true,
+        ));
+        with_tools.tools.push(FlatToolDef::function(
+            "read_file",
+            Some("Read a file".to_owned()),
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        ));
+        with_tools
+            .items
+            .push(FlatItem::user_text(0, "Read Cargo.toml"));
+        with_tools.after_parse();
+        let draft_tools = AttemptDraft::from_shared(Arc::new(with_tools.clone()));
+        let out_tools = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&draft_tools, &crag_ctx)
+            .unwrap();
+        let tools_arr = out_tools.payload.tools.expect("expected tools");
+        assert_eq!(tools_arr.len(), 2);
+        assert!(tools_arr[0].get("functionDeclarations").is_some());
+        assert_eq!(tools_arr[1], json!({ "googleSearch": {} }));
+
+        let mut dup_req = with_tools.clone();
+        dup_req
+            .passthrough
+            .gemini_google_tools
+            .push(json!({ "googleSearch": {} }));
+        dup_req.after_parse();
+        let draft_dup = AttemptDraft::from_shared(Arc::new(dup_req));
+        let out_dup = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&draft_dup, &crag_ctx)
+            .unwrap();
+        let dup_arr = out_dup.payload.tools.expect("expected tools");
+        assert_eq!(
+            dup_arr
+                .iter()
+                .filter(|t| t.get("googleSearch").is_some())
+                .count(),
+            1,
+            "must not duplicate googleSearch when already present"
+        );
+
+        // 3. Skips on ToolChoice::None, ToolChoice::Tool (specific forced tool), and compact turns.
+        let mut none_req = with_tools.clone();
+        none_req.tool_choice = ToolChoice::None;
+        none_req.after_parse();
+        let out_none = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(none_req)), &crag_ctx)
+            .unwrap();
+        assert!(out_none.payload.tools.is_none());
+
+        let mut forced_req = with_tools.clone();
+        forced_req.tool_choice = ToolChoice::Tool {
+            name: "read_file".to_owned(),
+        };
+        forced_req.after_parse();
+        let out_forced = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(forced_req)), &crag_ctx)
+            .unwrap();
+        let forced_arr = out_forced
+            .payload
+            .tools
+            .expect("expected functionDeclarations");
+        assert_eq!(forced_arr.len(), 1);
+        assert!(forced_arr[0].get("functionDeclarations").is_some());
+
+        let mut compact_req = with_tools;
+        compact_req
+            .passthrough
+            .extra_fields
+            .insert("is_compact".to_owned(), json!(true));
+        compact_req.after_parse();
+        let out_compact = GeminiNativeBuilder::default()
+            .with_default_google_search(true)
+            .fill(&AttemptDraft::from_shared(Arc::new(compact_req)), &crag_ctx)
+            .unwrap();
+        assert!(out_compact.payload.tools.is_none());
+    }
+
+    #[test]
+    fn normalize_gemini_model_strips_anti_claude_prefix_and_keeps_ag_gpt() {
+        assert_eq!(
+            normalize_gemini_model_and_effort("models/anti-claude-sonnet-4-6(high)"),
+            ("claude-sonnet-4-6".to_owned(), Some("high".to_owned()))
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("anti-claude-opus-4-6[1m]"),
+            ("claude-opus-4-6".to_owned(), None)
+        );
+        assert_eq!(
+            normalize_gemini_model_and_effort("ag-gpt-oss-120b-medium"),
+            ("ag-gpt-oss-120b-medium".to_owned(), None)
         );
     }
 }

@@ -50,6 +50,7 @@ fn member(key: &str, id: &str, role: MemberRole, order: i32) -> PoolMemberConfig
         member_role: role,
         weight_tier_override: None,
         sub_weight_override: None,
+        prompt_mask_override: None,
         member_order: order,
     }
 }
@@ -111,6 +112,7 @@ fn release_ok(eng: &SchedulerEngine, lid: &str) {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -136,6 +138,7 @@ fn boot_pool(
         initial_telemetry: telemetry,
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng
 }
@@ -235,6 +238,94 @@ async fn member_weight_override_and_auto_7d_reset_tier() {
 }
 
 #[tokio::test]
+async fn live_7d_reset_telemetry_drives_auto_weight_tier_in_explain_acquire_and_live() {
+    let day_ms = AUTO_WEIGHT_TIER_DAY_MS;
+    let mut n_soon = node_cfg("claude_vm:soon", "soon", 1, 10, 4, 4);
+    n_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_soon.auto_weight_tier = Some(1);
+
+    let mut n_mid = node_cfg("claude_vm:mid", "mid", 1, 10, 4, 4);
+    n_mid.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_mid.auto_weight_tier = Some(1);
+
+    let mut n_flat = node_cfg("claude_vm:flat", "flat", 1, 10, 4, 4);
+    n_flat.weight_tier_mode = WeightTierMode::Manual;
+    n_flat.auto_weight_tier = None;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![
+            member("claude_vm:flat", "flat", MemberRole::Active, 1),
+            member("claude_vm:mid", "mid", MemberRole::Active, 2),
+            member("claude_vm:soon", "soon", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![n_flat, n_mid, n_soon],
+        vec![],
+    );
+    let now = eng.now_ms();
+    let reset_soon = now + 6 * 3_600_000; // < 24h -> tier 7
+    let reset_mid = now + 3 * day_ms + 3_600_000; // 3d remaining -> tier 4
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:soon"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:mid"),
+                    quota_reset_7d_at_ms: Some(Some(reset_mid)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:flat"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+            ],
+        },
+    );
+
+    let exp = eng.explain(req("e_auto", "p1", "m", "s1")).await.unwrap();
+    assert_eq!(exp.explain.order[0].node, "claude_vm:soon");
+    assert_eq!(exp.explain.order[0].tier, 7);
+    assert_eq!(exp.explain.order[1].node, "claude_vm:mid");
+    assert_eq!(exp.explain.order[1].tier, 4);
+    assert_eq!(exp.explain.order[2].node, "claude_vm:flat");
+    assert_eq!(exp.explain.order[2].tier, 1);
+
+    let acq = eng.acquire(req("a_auto", "p1", "m", "s2")).await.unwrap();
+    assert_eq!(acq.selected_node.node_key, "claude_vm:soon");
+    assert_eq!(acq.selected_node.effective_weight_tier, 7);
+    release_ok(&eng, &acq.lease_id);
+
+    let live = eng.live_snapshot();
+    let live_soon = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:soon")
+        .expect("soon node in live_snapshot");
+    assert_eq!(live_soon.weight_tier, 7);
+    assert_eq!(live_soon.quota_reset_7d_at_ms, Some(reset_soon));
+    let live_flat = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:flat")
+        .expect("flat node in live_snapshot");
+    assert_eq!(live_flat.weight_tier, 1);
+    assert_eq!(live_flat.quota_reset_7d_at_ms, Some(reset_soon));
+}
+
+#[tokio::test]
 async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
@@ -278,6 +369,7 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Even across 10 consecutive acquires, SWRR MUST NEVER rotate soft(1) or sunk(2) ahead of ok(0)!
@@ -809,6 +901,7 @@ async fn request_faults_never_cool_or_sink_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
 
@@ -856,6 +949,7 @@ async fn model_level_cooldown_only_blocks_failed_model_not_other_models() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // opus routes to n2
@@ -910,6 +1004,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
@@ -933,6 +1028,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(eng.node_health_snapshot("claude_vm:n2").2);
 }
@@ -992,6 +1088,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: a2,
         })
@@ -1020,6 +1117,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: a3,
         })
@@ -1172,6 +1270,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1st request gets single probe on `soon` (at most 1 cooled candidate admitted per call)
@@ -1209,6 +1308,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     eng.commit(CommitRequest {
         lease_id: p1.lease_id.clone(),
@@ -1255,6 +1355,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(
         eng.acquire(req("r2", "p1", "m", "s2"))
@@ -1269,6 +1370,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         node_key: CompactString::const_new("claude_vm:n1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(u.ok);
     assert!(u.cleared_cooldowns >= 1);
@@ -1492,6 +1594,7 @@ async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_gates() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     assert_eq!(boot2.orphans_reaped, 1);
@@ -1604,6 +1707,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(rel1.released);
     let rel2 = eng.release(ReleaseRequest {
@@ -1619,6 +1723,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(!rel2.released);
 }
@@ -1667,6 +1772,7 @@ async fn hard_failure_before_commit_unbinds_stale_session_stick() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(eng.query_sticky(&StickyQuery::default()).total, 0);
 }
@@ -1706,6 +1812,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!
@@ -1724,6 +1831,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let cd_until = eng.node_health_snapshot("claude_vm:n1").0;
     let remaining = cd_until.saturating_sub(scheduler_core::now_ms());
@@ -1863,6 +1971,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut pa = req("pa", "p1", "m", "sa");
@@ -1882,6 +1991,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Older sink (`b`, seq=1) must be picked before newer sink (`a`, seq=2)!
@@ -1934,11 +2044,11 @@ async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucket() {
             quota_util_5h_pct: Some(89.5),
             quota_util_7d_pct: None,
             resets_at_ms: None,
-            reset_5h_at_ms: None,
-            reset_7d_at_ms: None,
+            ..Default::default()
         }),
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // `a` is now in sub_bucket=1 (>=85%), so `b` (sub_bucket=0) wins despite lower sub_weight!
@@ -2018,6 +2128,7 @@ async fn release_400_without_error_class_never_cools_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
@@ -2089,6 +2200,7 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         let sticks = eng.query_sticky(&StickyQuery {
             scope_kind: Some(StickyScopeKind::Session),
@@ -2136,6 +2248,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         let before_model = eng.node_health_snapshot("claude_vm:n1");
         assert_eq!(
@@ -2162,6 +2275,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
@@ -2201,6 +2315,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
         }
         let before = eng_node.node_health_snapshot("claude_vm:n1");
@@ -2223,6 +2338,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert_eq!(eng_node.node_health_snapshot("claude_vm:n1"), before);
     }
@@ -2277,6 +2393,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let active_cd = eng.node_health_snapshot("gemini_env:n1").0;
     assert!(active_cd > scheduler_core::now_ms() + 100_000);
@@ -2311,6 +2428,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     tokio::time::sleep(Duration::from_millis(1_050)).await;
@@ -2343,6 +2461,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let rem_ms = eng
         .node_health_snapshot("gemini_env:n2")
@@ -2406,6 +2525,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(
         eng.node_health_snapshot("gemini_env:g1"),
@@ -2440,6 +2560,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let h1 = eng.node_health_snapshot("gemini_env:g1");
     assert_eq!(h1.0, 0, "1st pre-commit timeout must NOT lock entire node");
@@ -2462,7 +2583,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
     release_ok(&eng, &pro_next.lease_id);
 
     let sibling_model = eng
-        .acquire(gem_req("sib_1", "ag-claude-sonnet-4-5", "sess_sib1"))
+        .acquire(gem_req("sib_1", "anti-claude-sonnet-4-5", "sess_sib1"))
         .await
         .unwrap();
     assert_eq!(
@@ -2483,6 +2604,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 3. 2nd pre-commit Timeout keeps `node_cooldown_until_ms == 0`; 3rd escalates to whole-node cooldown!
@@ -2504,12 +2626,13 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").3, 2);
 
     let pre3 = eng
-        .acquire(gem_req("pre_3", "ag-claude-sonnet-4-5", "sess_pre3"))
+        .acquire(gem_req("pre_3", "anti-claude-sonnet-4-5", "sess_pre3"))
         .await
         .unwrap();
     assert_eq!(pre3.selected_node.node_key, "gemini_env:g1");
@@ -2526,6 +2649,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let h3 = eng.node_health_snapshot("gemini_env:g1");
     assert!(
@@ -2607,6 +2731,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
@@ -2642,6 +2767,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
@@ -2680,6 +2806,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 0,
                     },
                     PoolMemberConfig {
@@ -2690,6 +2817,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     },
                 ],
@@ -2703,6 +2831,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let gem_req = |rid: &str, model: &str, sid: &str| AcquireRequest {
@@ -2758,7 +2887,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
 
     // 3 consecutive pre-commit timeouts arrive while `healthy_stream` is still streaming in flight:
     // MUST remain model-scoped (zero whole-node cooldown on g1)!
-    for (idx, model) in ["gemini-2.5-pro", "ag-claude-opus-4-6", "gemini-3-pro"]
+    for (idx, model) in ["gemini-2.5-pro", "anti-claude-opus-4-6", "gemini-3-pro"]
         .into_iter()
         .enumerate()
     {
@@ -2784,6 +2913,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
@@ -2809,6 +2939,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Release the healthy stream (`committed_in_flight` -> 0); now 3 pre-commit timeouts DO escalate!
@@ -2836,6 +2967,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert!(
@@ -2868,6 +3000,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     eng.update_telemetry(TelemetryBatchRequest {
@@ -2949,6 +3082,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
         });
         let _ = tokio::join!(tc, tr);
@@ -2978,6 +3112,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert!(
@@ -3011,6 +3146,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 }],
                 ..Default::default()
@@ -3023,6 +3159,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let gem_req = |rid: &str, sid: &str| AcquireRequest {
@@ -3098,6 +3235,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: AcquireRequest {
                 attempt_no: 2,
@@ -3201,6 +3339,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         }],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let pin_req = |rid: &str, nk: &str, sid: &str| {
@@ -3233,6 +3372,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     // Soft 429 sink (no active cooldown: retry_after_sec=None) on t9_429_soft
     let l_soft = eng
@@ -3252,6 +3392,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Verify /live 2-state ordering: Tier-8 unrestricted ranks #0; ALL 5 Tier-9 restricted nodes sink below it!
@@ -3308,11 +3449,13 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         node_key: CompactString::const_new("claude_vm:t9_429_soft"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("claude_vm:t9_429_cd"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
 
     let live2 = eng.live_snapshot();
@@ -3390,6 +3533,7 @@ async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut w30 = 0usize;
@@ -3672,6 +3816,7 @@ async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dynamic_retry_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     // Drain probeOne slot first so second request hits pure PoolExhausted
     let probe = eng
@@ -3753,6 +3898,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. First probeOne is admitted on `soon`, then fails quickly (e.g. 529 / 500)
@@ -3775,6 +3921,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. Serial 2nd request within <1000ms MUST be throttled (even though `slow` is now soonest!)
@@ -3898,6 +4045,7 @@ async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_1s() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let p1 = eng
@@ -3982,6 +4130,7 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
 
     // Node-wide cooldown must remain 0; live snapshot must expose `group:gemini` cooldown.
@@ -4008,9 +4157,9 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
         drained.penalty_upserts
     );
 
-    // 2. 3P model (`ag-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
+    // 2. 3P model (`anti-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
     let l_3p = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .expect("3p quota group must not be blocked by group:gemini quota_exhausted");
     assert_eq!(l_3p.selected_node.node_key, "gemini_env:g1");
@@ -4080,7 +4229,7 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
 
     // 1. A third-party model exhausts the weekly `3p` bucket ("Individual quota reached", ~72h reset).
     let l1 = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
@@ -4097,6 +4246,7 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:3p")),
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. No node-wide cooldown: only `group:3p` is cooled, and its long cooldown persists with that scope.
@@ -4208,6 +4358,7 @@ async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_coo
         quota_headers: None,
         cooldown_scope: None, // inferred as group:gemini from lease.quota_group
         exit_id: None,
+        ..Default::default()
     });
     assert!(
         eng.node_health_snapshot("gemini_env:g1").1 > 0,
@@ -4217,7 +4368,7 @@ async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_coo
 
     // 2. 3P request is unaffected (routes normally, not ProbeOne).
     let l_3p = eng
-        .acquire(gem_req("rl_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("rl_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
@@ -4290,6 +4441,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
     let until_before = eng
         .live_snapshot()
@@ -4321,6 +4473,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
     let after = eng
         .live_snapshot()
@@ -4382,6 +4535,7 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let (cd_until, sink_seq, _perm, fails) = eng.node_health_snapshot("gemini_env:g1");
@@ -4424,6 +4578,7 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(
         eng.node_health_snapshot("gemini_env:g2").1 > 0,
@@ -4553,6 +4708,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 2. When `dataplane_owned` is empty (default), legacy `Full` telemetry writes everything.
@@ -4653,6 +4809,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest.ok);
     let snap_post_unrest = eng.live_snapshot();
@@ -4755,6 +4912,7 @@ async fn aborted_release_with_error_message_never_cools_or_sinks_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert!(rel.ok && rel.released);
     }
@@ -4803,6 +4961,7 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r1 = req("iq_1", "p_gem_star", "gemini-3.1-pro", "sess_iq_1");
@@ -4825,6 +4984,7 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("*")),
         exit_id: None,
+        ..Default::default()
     });
 
     let snap = eng.live_snapshot();
@@ -4910,6 +5070,7 @@ async fn google_auth_dead_node_never_probes_and_evicts_sticky_sessions() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     assert_eq!(
@@ -5192,6 +5353,7 @@ async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
@@ -5336,6 +5498,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -5415,6 +5578,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         node_key: CompactString::const_new("claude_vm:vm31"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest.ok);
     assert!(unrest.cleared_cooldowns >= 1);
@@ -5447,6 +5611,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         node_key: CompactString::const_new("claude_vm:vm31"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest_manual.ok);
     let snap_manual = eng.live_snapshot();
@@ -5497,6 +5662,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Acquire `claude-fable-5-2` on primary tier-1 `vm1` and report 7d_oi Fable weekly limit 429.
@@ -5528,6 +5694,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
         }),
         cooldown_scope: Some(CompactString::const_new("group:fable")),
         exit_id: None,
+        ..Default::default()
     });
 
     let snap = eng.live_snapshot();
@@ -5609,6 +5776,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let haiku_after = eng_restarted
         .acquire(req(
@@ -5672,6 +5840,7 @@ fn boot_fable_scope_engine(
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     (eng, clock)
 }
@@ -5708,6 +5877,7 @@ async fn fable_429_on_vm1(
         }),
         cooldown_scope: cooldown_scope.map(CompactString::from),
         exit_id: None,
+        ..Default::default()
     });
     let snap = eng.live_snapshot();
     let n1 = snap
@@ -5847,4 +6017,71 @@ async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable_request() 
         "expected a group:fable penalty delete, got {:?}",
         second.penalty_deletes
     );
+}
+
+#[tokio::test]
+async fn verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 4, 8);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(scheduler_proto::MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+    eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("verification_required"))),
+                ..Default::default()
+            }],
+        },
+    );
+
+    // ControlPlane sync attempts to flip `schedulable = true` back -> DataPlane lock must hold!
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            }],
+        },
+    );
+
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert!(!g1_live.schedulable);
+    assert_eq!(
+        g1_live.unschedulable_reason.as_deref(),
+        Some("verification_required")
+    );
+
+    let mut gem_req = req("req_vr", "__virtual_gemini__", "gemini-2.5-pro", "sess_vr");
+    gem_req.model_family = ModelFamily::Gemini;
+    gem_req.protocol = CompactString::const_new("gemini");
+    gem_req.no_queue = true;
+    assert!(eng.acquire(gem_req).await.is_err());
 }

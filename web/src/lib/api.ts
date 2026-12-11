@@ -226,6 +226,7 @@ export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {
 export type VmPatch = {
   inference_engine?: 'go' | 'rust' | ''
   persona_preset?: string
+  prompt_mask_override?: string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | ''
   crag_kernel_version?: 'legacy' | 'v2' | ''
   /** null = 去掉本槽覆盖，跟随分档 / 全局。 */

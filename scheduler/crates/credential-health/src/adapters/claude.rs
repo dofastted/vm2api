@@ -1,0 +1,92 @@
+use serde::Deserialize;
+
+use crate::{Observation, Platform, ReasonCode::*, Scope, Signal, Source};
+
+use super::{HttpEvidence, Origin};
+
+#[derive(Debug, Deserialize)]
+pub struct Evidence {
+    #[serde(flatten)]
+    pub http: HttpEvidence,
+    #[serde(default)]
+    pub quota_headers: Vec<QuotaWindow>,
+}
+
+/// Parsed from Anthropic unified status/reset headers by the transport boundary.
+#[derive(Debug, Deserialize)]
+pub struct QuotaWindow {
+    pub scope: Scope,
+    pub reset_at_ms: u64,
+    pub rejected: bool,
+    #[serde(default)]
+    pub recovered: bool,
+}
+
+pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
+    if origin.channel.platform() != Platform::Claude {
+        return origin.observation(vec![]);
+    }
+    let http = &raw.http;
+    if let Some(path) = http.path_failure() {
+        return origin.observation(vec![path]);
+    }
+    let code = match (origin.source, http.http_status, http.error_code.as_deref()) {
+        (Source::Refresh, _, Some("oauth_revoked" | "invalid_grant" | "oauth_invalid_grant")) => {
+            Some(CredentialRevoked)
+        }
+        (
+            _,
+            Some(400 | 401 | 403),
+            Some("oauth_revoked" | "invalid_grant" | "oauth_invalid_grant" | "token_revoked"),
+        ) => Some(CredentialRevoked),
+        (_, Some(401 | 403), _)
+            if http.wording_only_ban || http.error_code.as_deref() == Some("ban_suspected") =>
+        {
+            Some(BanSuspected)
+        }
+        (
+            _,
+            Some(400 | 401 | 403),
+            Some("account_banned" | "organization_disabled" | "permanent_ban"),
+        ) => Some(AccountBanned),
+        (
+            _,
+            Some(400 | 402),
+            Some("credit_balance" | "credit_balance_too_low" | "account_ineligible"),
+        ) => Some(AccountIneligible),
+        (
+            _,
+            Some(400 | 403),
+            Some(
+                "account_verification" | "verification_required" | "identity_verification_required",
+            ),
+        ) => Some(VerifyAccount),
+        (_, Some(401), _) => Some(AuthRejected),
+        _ => None,
+    };
+    let mut signals: Vec<_> = code
+        .map(|reason| http.decorate(Signal::account(reason)))
+        .or_else(|| http.positive(origin.source))
+        .into_iter()
+        .collect();
+    let scoped_capacity = http.capacity(http.quota_scope.clone());
+    signals.extend(scoped_capacity);
+    signals.extend(raw.quota_headers.iter().filter_map(|window| {
+        if window.rejected {
+            Some(http.decorate(Signal::scoped(
+                QuotaExhausted,
+                window.scope.clone(),
+                Some(window.reset_at_ms),
+            )))
+        } else if window.recovered {
+            Some(Signal::scoped(
+                CapacityAvailable,
+                window.scope.clone(),
+                None,
+            ))
+        } else {
+            None
+        }
+    }));
+    origin.observation(signals)
+}

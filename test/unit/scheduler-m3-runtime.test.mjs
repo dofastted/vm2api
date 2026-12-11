@@ -3057,6 +3057,22 @@ test('M3 runtime: unavailable Google credentials never get scheduled and sticky 
       models: ['gemini-2.5-pro'],
     },
     {
+      id: 'gem-dead-client-mismatch',
+      name: 'gem-dead-client-mismatch',
+      auth_state: 'authorized',
+      account: { state: 'error', error_code: 'gemini_oauth_client_mismatch', http_status: 503 },
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      proxy_ready: true,
+      license_ok: true,
+      schedule_level: 10,
+      weight: 100,
+      max_concurrency: 4,
+      max_sessions: 4,
+      models: ['gemini-2.5-pro'],
+    },
+    {
       id: 'gem-dead-reauth',
       name: 'gem-dead-reauth',
       auth_state: 'authorized',
@@ -3213,4 +3229,112 @@ test('M3 runtime: empty __virtual_gemini__ returns retryable 503 and auto-reconc
   })
   assert.equal(lease.selected_node.node_key, 'gemini_env:gem-recovered')
   await runtime.releaseLease(lease.lease_id, 'ok')
+})
+
+test('M3 runtime: credential_health defaults enforce, skips off RPCs, shadows observations & persists PG18 states', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-cred-health-')
+  const fx = await makeFixtureState(tmp)
+  let routingCfg = { pool: {} }
+  const runtime = createSchedulerRuntime({
+    getDb: () => fx.db,
+    pgPool: fx.pgPool,
+    getVms: () => fx.vms,
+    getRoutingConfig: () => routingCfg,
+    apiKeyStore: makeApiKeyStore(fx.db),
+    apiEndpointStore: { listRaw: () => fx.endpoints },
+    geminiScheduler: { listEnvironments: () => fx.geminiEnvs },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: BIN_PATH,
+      dataDir: tmp,
+      socketPath: path.join(tmp, 'cred-health.sock'),
+      tokenPath: path.join(tmp, 'cred-health.token'),
+      capFile: path.join(tmp, 'cred-health.cap.json'),
+    },
+  })
+  t.after(async () => {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+
+  // 1. All 3 platforms default to 'enforce'
+  assert.deepEqual(runtime.lastSnapshot.credential_health, {
+    claude: 'enforce',
+    codex: 'enforce',
+    gemini: 'enforce',
+  })
+
+  // 2. Explicit 'off' mode skips IPC cleanly without touching sidecar
+  routingCfg = {
+    pool: {},
+    credential_health: { claude: 'off', codex: 'off', gemini: 'off' },
+  }
+  await runtime.syncConfigNow('cred_health_off_test')
+  assert.deepEqual(runtime.lastSnapshot.credential_health, {
+    claude: 'off',
+    codex: 'off',
+    gemini: 'off',
+  })
+  const offObs = await runtime.observeCredentialHealth({
+    node_key: 'claude_vm:vm-c1',
+    source: 'inference',
+    http_status: 403,
+    wording_only_ban: true,
+  })
+  assert.deepEqual(offObs, { ok: true, skipped: true, mode: 'off' })
+  const offReplaced = await runtime.notifyCredentialReplaced('claude_vm:vm-c1', { source: 'refresh' })
+  assert.deepEqual(offReplaced, { ok: true, skipped: true, mode: 'off' })
+
+  // 3. Switch Claude to 'shadow' and syncConfigNow
+  routingCfg = {
+    pool: {},
+    credential_health: { claude: 'shadow', codex: 'off', gemini: 'off' },
+  }
+  await runtime.syncConfigNow('cred_health_shadow_test')
+  assert.deepEqual(runtime.lastSnapshot.credential_health, {
+    claude: 'shadow',
+    codex: 'off',
+    gemini: 'off',
+  })
+
+  // 4. Shadow observation enters BanSuspected verdict, increments report counters, and drains to PG18 (033 migration)
+  const obsRes = await runtime.observeCredentialHealth({
+    node_key: 'claude_vm:vm-c1',
+    source: 'inference',
+    http_status: 403,
+    wording_only_ban: true,
+  })
+  assert.equal(obsRes.ok, true)
+  assert.equal(obsRes.mode, 'shadow')
+  assert.equal(obsRes.verdict?.quarantined, true)
+
+  const report = await runtime.getHealthShadowReport()
+  const claudeStats = report.platforms.find((p) => p.platform === 'claude')
+  assert.ok(claudeStats && claudeStats.observations >= 1)
+  assert.equal(claudeStats.mode, 'shadow')
+
+  const resetRes = await runtime.resetHealthBreaker('claude')
+  assert.equal(resetRes.ok, true)
+
+  await runtime.drainPersistenceNow()
+  const pgAfterObs = await fx.pgPool.query(
+    "SELECT node_type, node_id, axis, code FROM scheduler_credential_health_states WHERE node_type = 'claude_vm' AND node_id = 'vm-c1'",
+  )
+  assert.equal(pgAfterObs.rows.length, 1)
+  assert.equal(pgAfterObs.rows[0].code, 'ban_suspected')
+
+  // 5. unrestNode forwards clear_ban; notifyCredentialReplaced + drain deletes the PG row
+  const unrestRes = await runtime.unrestNode('claude_vm:vm-c1', { clearBan: true })
+  assert.equal(unrestRes.ok, true)
+
+  const repRes = await runtime.notifyCredentialReplaced('claude_vm:vm-c1', { source: 'refresh' })
+  assert.equal(repRes.ok, true)
+  await runtime.drainPersistenceNow()
+  const pgAfterReplace = await fx.pgPool.query(
+    "SELECT COUNT(*)::int AS cnt FROM scheduler_credential_health_states WHERE node_type = 'claude_vm' AND node_id = 'vm-c1'",
+  )
+  assert.equal(pgAfterReplace.rows[0].cnt, 0)
 })

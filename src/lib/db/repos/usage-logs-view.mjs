@@ -708,6 +708,7 @@ export function toUsageLogRow(row, names, chain = [], toolContinuations = [], ra
     speed: row.speed ?? null,
     context1mApplied: row.long_context == null ? null : row.long_context === 1,
     reasoningEffort: row.reasoning_effort ?? null,
+    actualReasoningEffort: row.actual_reasoning_effort ?? null,
     inboundDeviceId: row.inbound_device_id ?? null,
     upstreamStatus: nullableNum(row.upstream_status),
     upstream400Message: row.upstream_400_message ?? null,

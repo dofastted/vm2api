@@ -45,6 +45,8 @@ export const PROXY_LABEL_MAX = 64
 const PROBE_BATCH_CONCURRENCY = 1
 /** Greeting-only remote SOCKS checks share the event loop; stagger avoids pile-ups. */
 const PROBE_REMOTE_STAGGER_MS = 400
+/** The scheduled Anthropic refresh re-checks a row once its answer is this old. */
+export const ANTHROPIC_AUTO_MAX_AGE_MS = 30 * 60_000
 /** Batch size for incremental persistence during detectGeoAll(). */
 const GEO_SAVE_BATCH_SIZE = 50
 
@@ -509,6 +511,7 @@ export class ProxyPool extends EventEmitter {
     this._anthropicCa = anthropicProbe.ca
     this._anthropicResults = new Map()
     this._activeAnthropicProbes = new Map()
+    this._anthropicSweeping = false
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
     this._byId = new Map()
@@ -2070,6 +2073,34 @@ export class ProxyPool extends EventEmitter {
     return answer
   }
 
+  /**
+   * Answers are kept in memory and used to be refreshed by hand only, so after
+   * every restart the Anthropic column showed "—" on every row.
+   * Re-check, one row at a time, every enabled row whose answer is missing or
+   * older than `maxAgeMs`. Same informational probe as the manual button (one TLS
+   * handshake, nothing sent); it never touches health or slots.
+   */
+  async probeAnthropicStale({ maxAgeMs = ANTHROPIC_AUTO_MAX_AGE_MS, now = Date.now } = {}) {
+    if (this._anthropicSweeping) return { ok: false, error: 'probe_in_progress' }
+    this._anthropicSweeping = true
+    let probed = 0
+    try {
+      for (const p of [...this.state.proxies]) {
+        if (!this.state.proxies.includes(p)) continue
+        if (!p.enabled || proxyBlockedReason(p, this.state.config.ipv6_enabled)) continue
+        const prior = this._anthropicResultOf(p)
+        const at = Date.parse(prior?.checked_at || '')
+        if (Number.isFinite(at) && now() - at < maxAgeMs) continue
+        if (probed > 0) await new Promise((resolve) => setTimeout(resolve, PROBE_REMOTE_STAGGER_MS))
+        await this._probeAnthropicOnce(p).catch(() => null)
+        probed++
+      }
+      return { ok: true, probed }
+    } finally {
+      this._anthropicSweeping = false
+    }
+  }
+
   async probeAll({ onlyEnabled = true } = {}) {
     if (this._probing) return { ok: false, error: 'probe_in_progress' }
     this._probing = true
@@ -2350,10 +2381,14 @@ export class ProxyPool extends EventEmitter {
     if (!this.state.config.enabled) return
     const min = this.state.config.probe_interval_min || 10
     const ms = min * 60 * 1000
-    void this.probeAll({ onlyEnabled: true }).catch(() => {})
-    this._timer = setInterval(() => {
-      this.probeAll({ onlyEnabled: true }).catch(() => {})
-    }, ms)
+    // Health first; the informational Anthropic refresh follows it, never overlapping it.
+    const tick = () =>
+      this.probeAll({ onlyEnabled: true })
+        .catch(() => {})
+        .then(() => this.probeAnthropicStale())
+        .catch(() => {})
+    void tick()
+    this._timer = setInterval(tick, ms)
     this._timer.unref?.()
   }
 

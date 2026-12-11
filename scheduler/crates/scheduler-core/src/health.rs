@@ -1890,10 +1890,7 @@ mod tests {
             error_class: ErrorClass::Timeout,
             error_signature: Some("gateway_timeout".to_owned()),
             error_message: Some("upstream gateway timed out".to_owned()),
-            exit_id: None,
-            cooldown_scope: None,
-            retry_after_sec: None,
-            quota_headers: None,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -2266,6 +2263,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 0,
                 },
                 scheduler_proto::PoolMemberConfig {
@@ -2276,6 +2274,7 @@ mod tests {
                     member_role: scheduler_proto::MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 },
             ],

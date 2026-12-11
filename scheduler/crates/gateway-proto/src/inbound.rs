@@ -81,23 +81,43 @@ const OPTIONAL_USER_ID_PROXIED_ENTRYPOINTS: &[&str] = &["claude-desktop-3p", "sd
 pub const DEFAULT_CC_REQUEST_CLASS: &str = "main";
 pub const AUXILIARY_REQUEST_CLASSES: &[&str] =
     &["compaction", "auxiliary", "side_reply", "subagent"];
-/// SSOT whitelist of official Claude Code request classes permitted on outbound
-/// `x-claude-code-request-class` / `x-claude-1p-request-class` headers.
-pub const ALLOWED_CC_REQUEST_CLASSES: &[&str] = &[
+/// SSOT whitelist of official Claude Code `x-claude-1p-request-class` header values.
+pub const ALLOWED_CC_1P_REQUEST_CLASSES: &[&str] = &[
     DEFAULT_CC_REQUEST_CLASS,
-    "compaction",
-    "auxiliary",
-    "side_reply",
-    "subagent",
-    "title",
+    "blocking-subagent",
+    "background-task",
+    "summary-extraction",
+    "followup-generation",
 ];
 
-/// Validates an inbound Claude Code request-class header value against
-/// [`ALLOWED_CC_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
+/// SSOT whitelist of official Claude Code `x-claude-code-request-class` header values.
+pub const ALLOWED_CC_CODE_REQUEST_CLASSES: &[&str] = &[
+    DEFAULT_CC_REQUEST_CLASS,
+    "subagent",
+    "workflow",
+    "compaction",
+    "auxiliary",
+    "classifier",
+    "side_reply",
+];
+
+/// Validates an inbound `x-claude-1p-request-class` header value against
+/// [`ALLOWED_CC_1P_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
 /// lowercase token, or `None` when missing/invalid.
-pub fn normalize_allowed_cc_request_class(raw: &str) -> Option<&'static str> {
+pub fn normalize_allowed_cc_1p_request_class(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
-    ALLOWED_CC_REQUEST_CLASSES
+    ALLOWED_CC_1P_REQUEST_CLASSES
+        .iter()
+        .copied()
+        .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
+}
+
+/// Validates an inbound `x-claude-code-request-class` header value against
+/// [`ALLOWED_CC_CODE_REQUEST_CLASSES`] (case-insensitive) and returns the canonical
+/// lowercase token, or `None` when missing/invalid.
+pub fn normalize_allowed_cc_code_request_class(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    ALLOWED_CC_CODE_REQUEST_CLASSES
         .iter()
         .copied()
         .find(|allowed| trimmed.eq_ignore_ascii_case(allowed))
@@ -142,6 +162,8 @@ static BILLING_EP_VALID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^[a-z0-9_-]+$").unwrap());
 static BILLING_CCH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcch=([^;\s]*)").unwrap());
+static BILLING_SUBAGENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s:;])cc_is_subagent=true\s*(?:;|$)").unwrap());
 static HEX5_LOWER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{5}$").unwrap());
 static LOCAL_COMMAND_RECORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^<command-name>/([A-Za-z][A-Za-z0-9:_-]*)</command-name>[ \t\r\n]*<command-message>([A-Za-z][A-Za-z0-9:_-]*)</command-message>[ \t\r\n]*<command-args>(?s:(.*))</command-args>$").unwrap()
@@ -300,6 +322,7 @@ pub struct BillingHeaderVerdict {
     pub fp3: String,
     pub entrypoint: String,
     pub cch: String,
+    pub is_subagent: bool,
     pub fp3_verified: bool,
     pub cch_verified: bool,
     pub has_trailing_content: bool,
@@ -703,6 +726,66 @@ fn has_official_only_tool_set(tools: &[Value]) -> bool {
         tool.is_object()
             && is_official_claude_tool_name_with_spec(&spec, "", Some(tool), false, false)
     })
+}
+
+fn has_official_subagent_shell_read_tools(tools: &[Value]) -> bool {
+    if !has_official_only_tool_set(tools) {
+        return false;
+    }
+    let (mut has_shell, mut has_read) = (false, false);
+    for tool in tools {
+        let Some(obj) = tool.as_object() else {
+            continue;
+        };
+        let tool_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !tool_type.is_empty() && tool_type != "custom" {
+            continue;
+        }
+        match obj.get("name").and_then(Value::as_str).map(str::trim) {
+            Some("Bash" | "PowerShell") => has_shell = true,
+            Some("Read") => has_read = true,
+            _ => {}
+        }
+        if has_shell && has_read {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_verified_subagent_request(
+    h: &BTreeMap<String, String>,
+    billing: &BillingHeaderVerdict,
+    anchor_block: &str,
+    tools: &[Value],
+    zero_tools: bool,
+) -> bool {
+    if !is_anchored_official_prefix(anchor_block, true, zero_tools) {
+        return false;
+    }
+    let code_class = header_str(h, "x-claude-code-request-class").to_ascii_lowercase();
+    let first_party_class = header_str(h, "x-claude-1p-request-class").to_ascii_lowercase();
+    let has_agent_id = !header_str(h, "x-claude-code-agent-id").is_empty();
+    let has_subagent_signal = code_class == "subagent"
+        || matches!(
+            first_party_class.as_str(),
+            "blocking-subagent" | "background-task"
+        )
+        || has_agent_id
+        || billing.is_subagent;
+    if has_subagent_signal {
+        return zero_tools || has_official_only_tool_set(tools);
+    }
+    // Explore/Plan official subagents carry the Agent SDK identity block and official-only
+    // Bash+Read tools without requiring `Edit`, even when subagent headers are omitted.
+    anchor_block
+        .trim_start()
+        .starts_with("You are a Claude agent, built on Anthropic's Claude Agent SDK")
+        && has_official_subagent_shell_read_tools(tools)
 }
 
 /// Strict case-sensitive official Claude Code tool check evaluated against an explicit
@@ -1174,6 +1257,7 @@ struct MetaWrapperResult<'a> {
     stripped: &'a str,
     count: usize,
     valid: bool,
+    has_caveat: bool,
 }
 
 fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize)> {
@@ -1219,6 +1303,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let close_idx = REMINDER_OPEN.len() + rel_close;
@@ -1236,6 +1321,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let _inner = &trimmed[open_len..open_len + rel_close_start];
@@ -1249,6 +1335,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             }
             let Some(rel_close) = after_caveat_open.find(CAVEAT_CLOSE) else {
@@ -1256,6 +1343,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             };
             let inner = &after_caveat_open[..rel_close];
@@ -1264,6 +1352,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
                     stripped: text,
                     count: 0,
                     valid: false,
+                    has_caveat: false,
                 };
             }
             rest = &after_caveat_open[rel_close + CAVEAT_CLOSE.len()..];
@@ -1275,6 +1364,7 @@ fn consume_leading_meta_wrappers(text: &str) -> MetaWrapperResult<'_> {
             stripped: if count > 0 { trimmed } else { text },
             count,
             valid: true,
+            has_caveat: caveat_count > 0,
         };
     }
 }
@@ -1339,13 +1429,23 @@ fn is_local_command_stdout(text: &str) -> bool {
     !LOCAL_COMMAND_STDOUT_TAG_RE.is_match(&inner.to_ascii_lowercase())
 }
 
-fn first_user_text_after_local_commands(messages: &[Value]) -> Option<String> {
+struct LeadingLocalCommandScan {
+    after_text: Option<String>,
+    caveat_commands: Vec<String>,
+}
+
+fn scan_leading_local_command_run(messages: &[Value]) -> LeadingLocalCommandScan {
     let mut saw_user = false;
     let mut saw_command = false;
+    let mut pending_caveat = false;
+    let mut caveat_commands = Vec::new();
     for msg in messages {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
             if saw_user {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands,
+                };
             }
             continue;
         }
@@ -1359,39 +1459,68 @@ fn first_user_text_after_local_commands(messages: &[Value]) -> Option<String> {
             let text = if let Some(s) = block.as_str() {
                 s
             } else if block.get("type").and_then(Value::as_str) == Some("text") {
-                block.get("text").and_then(Value::as_str)?
+                let Some(t) = block.get("text").and_then(Value::as_str) else {
+                    return LeadingLocalCommandScan {
+                        after_text: None,
+                        caveat_commands: Vec::new(),
+                    };
+                };
+                t
             } else {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             };
             if text.is_empty() {
                 continue;
             }
             let parsed = consume_leading_meta_wrappers(text);
             if !parsed.valid {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             }
             if parsed.count > 0 && parsed.stripped.is_empty() {
+                if parsed.has_caveat {
+                    pending_caveat = true;
+                }
                 continue;
             }
             if is_local_command_record(parsed.stripped) {
                 saw_command = true;
+                if pending_caveat || parsed.has_caveat {
+                    caveat_commands.push(text.to_owned());
+                }
+                pending_caveat = false;
                 continue;
             }
             if saw_command && is_local_command_stdout(parsed.stripped) {
+                pending_caveat = false;
                 continue;
             }
             let lower = trim_left_ascii(parsed.stripped).to_ascii_lowercase();
             if lower.starts_with("<command-") || lower.starts_with("<local-command-stdout") {
-                return None;
+                return LeadingLocalCommandScan {
+                    after_text: None,
+                    caveat_commands: Vec::new(),
+                };
             }
-            return if saw_command {
-                Some(text.to_owned())
-            } else {
-                None
+            return LeadingLocalCommandScan {
+                after_text: if saw_command {
+                    Some(text.to_owned())
+                } else {
+                    None
+                },
+                caveat_commands,
             };
         }
     }
-    None
+    LeadingLocalCommandScan {
+        after_text: None,
+        caveat_commands,
+    }
 }
 
 fn text_from_content_block(block: &Value) -> &str {
@@ -1494,7 +1623,11 @@ fn candidate_first_user_texts(
         }
     }
 
-    if let Some(after_cmd) = first_user_text_after_local_commands(arr) {
+    let scan = scan_leading_local_command_run(arr);
+    for cmd in &scan.caveat_commands {
+        add_cand(&mut out, cmd);
+    }
+    if let Some(after_cmd) = scan.after_text {
         add_cand(&mut out, &after_cmd);
     }
     if out.is_empty() {
@@ -1811,6 +1944,7 @@ pub fn verify_billing_header(
         .map(|l| l.trim_end_matches('\r'))
         .collect();
     let first_line = lines.first().copied().unwrap_or("");
+    base.is_subagent = BILLING_SUBAGENT_RE.is_match(first_line);
     if lines.iter().skip(1).any(|l| !l.trim().is_empty()) {
         base.has_trailing_content = true;
         base.fail_reasons
@@ -2537,9 +2671,12 @@ pub fn verify_official_claude_code_detailed(
             && has_verified_desktop_headers_map(&h)
             && (!billing.present || billing.entrypoint == "local-agent")
             && has_official_only_tool_set(tools);
+        let is_verified_subagent = !has_core_tools
+            && is_verified_subagent_request(&h, &billing, anchor_block, tools, zero_tools);
         if !(is_explicit_aux_class
             || has_core_tools
             || has_desktop_local_agent_tools
+            || is_verified_subagent
             || (zero_tools && is_child_or_title_only))
         {
             return make_result(
@@ -2607,6 +2744,7 @@ pub fn verify_official_claude_code_detailed(
     let is_proxied_aux = is_security_monitor
         || is_side_query_body(body, &billing, &blocks)
         || is_proxied_explicit_aux
+        || is_verified_subagent_request(&h, &billing, proxied_anchor_block, tools, zero_tools)
         || (zero_tools && is_proxied_child_or_title);
 
     if billing.present {
@@ -4058,5 +4196,208 @@ mod inbound_waf_parity_tests {
             }]
         });
         assert!(!is_verified_auto_mode_classifier(&missing_tag_body, true));
+    }
+
+    #[test]
+    fn official_2_1_337_explore_plan_subagent_without_edit_or_1p_class_verifies_official_and_blocks_polluted()
+     {
+        let session_id = "951d25f7-d9ef-43bb-b55f-cdae61a4ad90";
+        let device_id = "b".repeat(64);
+        let user_id = json!({
+            "device_id": device_id,
+            "account_uuid": "11111111-1111-4111-8111-111111111111",
+            "session_id": session_id,
+        })
+        .to_string();
+        let prompt = "Reply with SUBAGENT_OK";
+        let fp3 = compute_fingerprint_from_text_utf16(prompt, "2.1.337");
+        let explore_tools = json!([
+            { "name": "Bash", "input_schema": { "type": "object" } },
+            { "name": "Read", "input_schema": { "type": "object" } },
+            { "name": "Skill", "input_schema": { "type": "object" } },
+            { "name": "DeferredToolPlaceholder", "input_schema": { "type": "object" } },
+            { "name": "ToolSearch", "input_schema": { "type": "object" } }
+        ]);
+        assert!(!has_standard_official_core_tools(
+            explore_tools.as_array().unwrap()
+        ));
+
+        let build_raw = |cc_is_subagent: bool, tools: Value| -> Vec<u8> {
+            let subagent_seg = if cc_is_subagent {
+                " cc_is_subagent=true;"
+            } else {
+                ""
+            };
+            let body = json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 128000,
+                "stream": true,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": format!(
+                            "x-anthropic-billing-header: cc_version=2.1.337.{fp3}; cc_entrypoint=cli; cch=00000;{subagent_seg}"
+                        )
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude."
+                    }
+                ],
+                "tools": tools,
+                "metadata": { "user_id": user_id },
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nAttribution line\n</system-reminder>\n" },
+                        { "type": "text", "text": prompt }
+                    ]
+                }]
+            });
+            seal_cch_raw(&body.to_string())
+        };
+
+        let mut base_headers = HeaderMap::new();
+        base_headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.337 (external, cli)"),
+        );
+        base_headers.insert("x-app", HeaderValue::from_static("cli"));
+        base_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        base_headers.insert(
+            "anthropic-dangerous-direct-browser-access",
+            HeaderValue::from_static("true"),
+        );
+        base_headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        base_headers.insert("x-stainless-os", HeaderValue::from_static("Linux"));
+        base_headers.insert("x-stainless-arch", HeaderValue::from_static("x64"));
+        base_headers.insert("x-stainless-runtime", HeaderValue::from_static("node"));
+        base_headers.insert(
+            "x-stainless-runtime-version",
+            HeaderValue::from_static("v26.12.1"),
+        );
+        base_headers.insert(
+            "x-stainless-package-version",
+            HeaderValue::from_static("0.128.0"),
+        );
+        base_headers.insert("x-stainless-retry-count", HeaderValue::from_static("0"));
+        base_headers.insert("x-stainless-timeout", HeaderValue::from_static("600"));
+        base_headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static(session_id),
+        );
+        base_headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+
+        // 1. P3 subagent with `x-claude-code-agent-id` ONLY (no 1P class, no code request-class)
+        let mut p3_headers = base_headers.clone();
+        p3_headers.insert(
+            "x-claude-code-agent-id",
+            HeaderValue::from_static("a91e6135f617a1341"),
+        );
+        p3_headers.insert(
+            "x-claude-code-agent-type",
+            HeaderValue::from_static("Explore"),
+        );
+        let raw_with_flag = build_raw(true, explore_tools.clone());
+        let body_with_flag: Value = serde_json::from_slice(&raw_with_flag).unwrap();
+        let v_p3 = verify_official_claude_code_detailed(
+            &p3_headers,
+            &body_with_flag,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&raw_with_flag),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            v_p3.tier,
+            OfficialCcTier::OfficialDirect,
+            "{:?}",
+            v_p3.fail_reasons
+        );
+        assert!(v_p3.official);
+        assert!(v_p3.billing.is_subagent);
+
+        // 2. Agent-id present without `cc_is_subagent=true;` and without request-class headers
+        let raw_no_flag = build_raw(false, explore_tools.clone());
+        let body_no_flag: Value = serde_json::from_slice(&raw_no_flag).unwrap();
+        let v_agent_only = verify_official_claude_code_detailed(
+            &p3_headers,
+            &body_no_flag,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&raw_no_flag),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            v_agent_only.tier,
+            OfficialCcTier::OfficialDirect,
+            "{:?}",
+            v_agent_only.fail_reasons
+        );
+
+        // 3. `cc_is_subagent=true;` + Agent SDK official subagent tools even without agent-id/class headers
+        let v_billing_only = verify_official_claude_code_detailed(
+            &base_headers,
+            &body_with_flag,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&raw_with_flag),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            v_billing_only.tier,
+            OfficialCcTier::OfficialDirect,
+            "{:?}",
+            v_billing_only.fail_reasons
+        );
+
+        // 4. `x-claude-code-request-class: subagent` without `Edit`
+        let mut cls_headers = base_headers.clone();
+        cls_headers.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("subagent"),
+        );
+        let v_cls = verify_official_claude_code_detailed(
+            &cls_headers,
+            &body_no_flag,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&raw_no_flag),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            v_cls.tier,
+            OfficialCcTier::OfficialDirect,
+            "{:?}",
+            v_cls.fail_reasons
+        );
+
+        // 5. Counterexample: adding non-official tool (`bash` lowercase / `read_file`) fails with `missing_standard_tools`
+        let mut polluted = explore_tools.as_array().unwrap().clone();
+        polluted.push(json!({ "name": "bash", "input_schema": { "type": "object" } }));
+        let raw_polluted = build_raw(true, Value::Array(polluted));
+        let body_polluted: Value = serde_json::from_slice(&raw_polluted).unwrap();
+        let v_polluted = verify_official_claude_code_detailed(
+            &p3_headers,
+            &body_polluted,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&raw_polluted),
+                ..Default::default()
+            },
+        );
+        assert_eq!(v_polluted.tier, OfficialCcTier::SpoofedCc);
+        assert!(
+            v_polluted
+                .fail_reasons
+                .iter()
+                .any(|r| r == "missing_standard_tools")
+        );
     }
 }

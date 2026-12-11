@@ -96,6 +96,9 @@ pub struct StreamOutcome {
     pub captured_response: Option<CapturedSseResponse>,
     #[serde(skip)]
     pub pre_commit_error: Option<PreCommitSseError>,
+    /// Captured `message.id` (`msg_...`) from `message_start` for `--resume` `diagnostics.previous_message_id` chaining.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 // --- Extended runtime configuration (optional, zero breakage to `SseStreamProcessor::new`) ---
@@ -835,6 +838,14 @@ impl SseStreamProcessor {
         match event_type.as_str() {
             "message_start" => {
                 if let Some(msg) = event.get("message") {
+                    if let Some(msg_id) = msg
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.outcome.message_id = Some(msg_id.to_owned());
+                    }
                     self.handoff.observe_message_fields(
                         msg.get("id").and_then(Value::as_str),
                         msg.get("model").and_then(Value::as_str),

@@ -205,6 +205,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     machine: vm.machine && typeof vm.machine === 'object' ? { ...vm.machine } : null,
     inference_engine: vm.inference_engine || null,
     persona_preset: vm.persona_preset || null,
+    prompt_mask_override: vm.prompt_mask_override || null,
     dataplane: vm.dataplane || null,
     crag_kernel_version: vm.crag_kernel_version || null,
     ...(vm.shm_profile ? { shm_profile: vm.shm_profile } : {}),
@@ -697,6 +698,10 @@ function applySlotEnginePatch(vm, patch = {}) {
   if (Object.prototype.hasOwnProperty.call(patch, 'persona_preset')) {
     if (patch.persona_preset) vm.persona_preset = patch.persona_preset
     else delete vm.persona_preset
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'prompt_mask_override')) {
+    if (patch.prompt_mask_override) vm.prompt_mask_override = patch.prompt_mask_override
+    else delete vm.prompt_mask_override
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'dataplane')) {
     if (patch.dataplane) vm.dataplane = patch.dataplane

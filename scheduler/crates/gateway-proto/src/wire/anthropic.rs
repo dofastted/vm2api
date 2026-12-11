@@ -26,8 +26,9 @@ use crate::inbound::{
     CLAUDE_CODE_SECURITY_MONITOR_MARKERS, CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN,
     CLAUDE_CODE_SECURITY_MONITOR_PREFIX, DEFAULT_CC_REQUEST_CLASS, OfficialCcDetailedVerdict,
     OfficialCcTier, OfficialCcVerifyOptions, is_official_environment_block,
-    normalize_allowed_cc_request_class, parse_strict_official_user_id,
-    text_matches_clone_signature, verify_official_claude_code_detailed,
+    normalize_allowed_cc_1p_request_class, normalize_allowed_cc_code_request_class,
+    parse_strict_official_user_id, text_matches_clone_signature,
+    verify_official_claude_code_detailed,
 };
 use crate::spec::current_spec;
 use crate::wire::error_localize::is_context_length_exceeded_message;
@@ -226,6 +227,44 @@ impl BoundedPreviewBuffers {
 pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("<identity>") && t.contains("You are Antigravity")
+}
+
+/// True only when a user-turn text block is a pure Antigravity system header block (no embedded
+/// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
+/// Prevents headerless user-only payloads containing leaked `<identity>...</identity><USER_REQUEST>...`
+/// from being promoted into `DirectivePos::Leading` (which would falsely wrap user text in
+/// `<attached_system_prompt>` or trigger `ClientOrigin::AgyCli` WAF bypass).
+pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
+    if !is_agy_cli_identity_text(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<user_request")
+        || lower.contains("<additional_metadata")
+        || lower.contains("<user_settings_change")
+    {
+        return false;
+    }
+    let mut rest = text.trim();
+    loop {
+        let mut stripped_any = false;
+        for tag in ["identity", "user_information", "skills"] {
+            let open_prefix = format!("<{tag}>");
+            let close_tag = format!("</{tag}>");
+            let rest_lower = rest.to_ascii_lowercase();
+            if rest_lower.starts_with(&open_prefix) {
+                if let Some(close_idx) = rest_lower.find(&close_tag) {
+                    rest = rest[close_idx + close_tag.len()..].trim_start();
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    rest.is_empty()
 }
 
 /// Detects official Claude Code git commit / PR attribution reminder blocks.
@@ -1511,7 +1550,7 @@ fn parse_anthropic_full(
         let normalized = raw_val
             .to_str()
             .ok()
-            .and_then(normalize_allowed_cc_request_class)
+            .and_then(normalize_allowed_cc_code_request_class)
             .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
         req.passthrough.extra_fields.insert(
             "inbound_cc_request_class".to_owned(),
@@ -1522,38 +1561,76 @@ fn parse_anthropic_full(
         let normalized = raw_val
             .to_str()
             .ok()
-            .and_then(normalize_allowed_cc_request_class)
+            .and_then(normalize_allowed_cc_1p_request_class)
             .unwrap_or(DEFAULT_CC_REQUEST_CLASS);
         req.passthrough.extra_fields.insert(
             "inbound_cc_1p_request_class".to_owned(),
             Value::String(normalized.to_owned()),
         );
     }
+    if let Some(val) = headers
+        .get("x-claude-code-prompt-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            let b = s.as_bytes();
+            b.len() == 36
+                && b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        })
+    {
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_prompt_id".to_owned(),
+            Value::String(val.to_ascii_lowercase()),
+        );
+    }
+    if let Some(aux) = headers
+        .get("x-claude-code-auxiliary-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| {
+            ["cache_warm", "memory_save", "cowork_memory_save"]
+                .into_iter()
+                .find(|allowed| s.eq_ignore_ascii_case(allowed))
+        })
+    {
+        req.passthrough.extra_fields.insert(
+            "inbound_cc_auxiliary_type".to_owned(),
+            Value::String(aux.to_owned()),
+        );
+    }
 
-    // Propagate inbound Claude Code subagent / dispatch telemetry headers & billing flag
-    // into `extra_fields` so `CcNativeBuilder` forwards them faithfully instead of hardcoding `"main"`.
+    // Propagate inbound Claude Code subagent, timing & compaction telemetry headers
+    // into `extra_fields` so `CcNativeBuilder` forwards valid values cleanly.
     for (hdr_name, extra_key) in [
-        (
-            "x-claude-code-parent-session-id",
-            "inbound_cc_parent_session_id",
-        ),
         ("x-claude-code-agent-id", "inbound_cc_agent_id"),
         ("x-claude-code-agent-type", "inbound_cc_agent_type"),
         (
             "x-claude-code-parent-agent-id",
             "inbound_cc_parent_agent_id",
         ),
-        ("x-claude-code-workload", "inbound_cc_workload"),
+        ("x-claude-code-wiggly-dove", "inbound_cc_wiggly_dove"),
         (
-            "x-claude-code-dispatch-entrypoint",
-            "inbound_cc_dispatch_entrypoint",
+            "x-claude-code-prev-tool-durations",
+            "inbound_cc_prev_tool_durations",
+        ),
+        ("x-cc-compaction-request", "inbound_cc_compaction_request"),
+        ("x-cc-context-compacted", "inbound_cc_context_compacted"),
+        (
+            "x-claude-code-context-compacted",
+            "inbound_claude_code_context_compacted",
         ),
     ] {
         if let Some(val) = headers
             .get(hdr_name)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
         {
             req.passthrough
                 .extra_fields
@@ -1642,13 +1719,6 @@ pub(crate) fn parse_cache_control_mark(val: Option<&Value>) -> Option<CacheContr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(CompactString::from);
-    if ttl.is_none() && scope.is_none() {
-        // Explicit `{"type": "ephemeral"}` without TTL defaults to 5m/ephemeral marker
-        return Some(CacheControlMark {
-            ttl: Some(CacheTtl::FiveMin),
-            scope: None,
-        });
-    }
     Some(CacheControlMark { ttl, scope })
 }
 
@@ -2185,7 +2255,7 @@ fn parse_anthropic_messages(
                                 role: FlatRole::User,
                                 block: FlatBlock::InlineToolOp(op),
                                 block_boundary: true,
-                                cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+                                cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
                                 cache_scope: cc.and_then(|c| c.scope),
                                 is_system_context: true,
                                 readonly_protected: true,
@@ -2340,7 +2410,7 @@ pub(crate) fn push_anthropic_text_segments(
                     signature,
                 },
                 block_boundary: true,
-                cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+                cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
                 cache_scope: cc.and_then(|c| c.scope),
                 is_system_context: false,
                 readonly_protected: false,
@@ -2386,7 +2456,7 @@ pub(crate) fn push_anthropic_text_segments(
                 signature,
             },
             block_boundary: true,
-            cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+            cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
             cache_scope: cc.and_then(|c| c.scope),
             is_system_context: true,
             readonly_protected: false,
@@ -2458,7 +2528,7 @@ pub(crate) fn push_anthropic_text_segments(
     };
 
     if !remainder.is_empty() || signature.is_some() || (!split_any && cc.is_some()) {
-        let is_agy = !seen_assistant && is_agy_cli_identity_text(remainder);
+        let is_agy = !seen_assistant && is_pure_agy_cli_header_block(remainder);
         if is_agy {
             req.directives.push(SystemDirective {
                 origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity),
@@ -2479,7 +2549,7 @@ pub(crate) fn push_anthropic_text_segments(
                 signature,
             },
             block_boundary: !split_any,
-            cache_ttl: cc.as_ref().and_then(|c| c.ttl),
+            cache_ttl: cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted)),
             cache_scope: cc.and_then(|c| c.scope),
             is_system_context: false,
             readonly_protected: false,
@@ -2666,7 +2736,7 @@ fn parse_anthropic_content_block(
 ) -> Result<(), WireError> {
     let btype = bobj.get("type").and_then(Value::as_str).unwrap_or("");
     let cc = parse_cache_control_mark(bobj.get("cache_control"));
-    let cache_ttl = cc.as_ref().and_then(|c| c.ttl);
+    let cache_ttl = cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted));
     let cache_scope = cc.clone().and_then(|c| c.scope);
 
     if let Some(op) = parse_inline_tool_op(btype, bobj) {
@@ -2956,7 +3026,7 @@ fn parse_anthropic_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<()
             .map(str::trim)
             .unwrap_or("");
         let cc = parse_cache_control_mark(tobj.get("cache_control"));
-        let cache_ttl = cc.as_ref().and_then(|c| c.ttl);
+        let cache_ttl = cc.as_ref().map(|c| c.ttl.unwrap_or(CacheTtl::Omitted));
         let cache_scope = cc.and_then(|c| c.scope);
 
         // OpenAI `{ "type": "function", "function": { ... } }` fallback tolerance
@@ -3260,6 +3330,13 @@ fn build_anthropic_usage_object(
                 "ephemeral_5m_input_tokens": five_opt.unwrap_or(0),
                 "ephemeral_1h_input_tokens": hour_opt.unwrap_or(0),
             }),
+        );
+    }
+
+    if let Some(ws) = usage.web_search_requests.filter(|&v| v > 0) {
+        usage_obj.insert(
+            "server_tool_use".to_owned(),
+            json!({ "web_search_requests": ws }),
         );
     }
 
@@ -3681,6 +3758,21 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             FlatStreamEvent::TextSignature { .. } => {
                 // Gemini-specific text `thoughtSignature` has no Anthropic SSE delta representation.
             }
+            FlatStreamEvent::TextCitation { index, citation } => {
+                let c_idx = self.ensure_open_thinking_or_text(out, index, AnthropicBlockKind::Text);
+                write_named_sse(
+                    out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": c_idx,
+                        "delta": {
+                            "type": "citations_delta",
+                            "citation": citation,
+                        }
+                    }),
+                );
+            }
             FlatStreamEvent::ToolCallStart {
                 index,
                 call_id,
@@ -4024,10 +4116,16 @@ impl AnthropicResponseRenderer {
                 }
                 FlatBlock::Text { text, .. } => {
                     if !text.is_empty() {
-                        content.push(json!({
+                        let mut text_obj = json!({
                             "type": "text",
                             "text": text,
-                        }));
+                        });
+                        if let Some(citations) =
+                            response.text_citations.get(&idx).filter(|c| !c.is_empty())
+                        {
+                            text_obj["citations"] = Value::Array(citations.clone());
+                        }
+                        content.push(text_obj);
                     }
                 }
                 FlatBlock::ToolCall {
@@ -4169,6 +4267,7 @@ pub struct NativeAnthropicMessageResult {
     pub stop_reason: FlatStopReason,
     pub web_search_requests: u32,
     pub usage_iterations: Option<Vec<Value>>,
+    pub message_id: Option<String>,
 }
 
 fn classify_anthropic_stream_error_code(raw_code: &str) -> (u16, bool) {
@@ -4212,6 +4311,10 @@ fn extract_flat_usage_from_anthropic_value(u: &Map<String, Value>) -> FlatUsage 
             .and_then(|c| c.get("ephemeral_1h_input_tokens"))
             .and_then(Value::as_u64),
         reasoning_tokens: u.get("thinking_output_tokens").and_then(Value::as_u64),
+        web_search_requests: u
+            .get("server_tool_use")
+            .and_then(|s| s.get("web_search_requests"))
+            .and_then(Value::as_u64),
     }
 }
 
@@ -4359,6 +4462,13 @@ fn build_native_message_result(
         .map(map_wire_stop_reason)
         .unwrap_or(FlatStopReason::EndTurn);
 
+    let message_id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let body_bytes = match (raw_bytes_if_unchanged, modified) {
         (Some(raw), false) => Bytes::copy_from_slice(raw),
         _ => Bytes::from(
@@ -4379,6 +4489,7 @@ fn build_native_message_result(
         stop_reason,
         web_search_requests,
         usage_iterations,
+        message_id,
     })
 }
 
@@ -5376,6 +5487,7 @@ mod tests {
                 cache_creation_5m_tokens: Some(512),
                 cache_creation_1h_tokens: Some(2048),
                 reasoning_tokens: None,
+                web_search_requests: None,
             }),
             FlatStreamEvent::ThinkingStart { index: 0 },
             FlatStreamEvent::ThinkingDelta {
@@ -5541,7 +5653,10 @@ mod tests {
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-claude-code-request-class", "Subagent".parse().unwrap());
-        hdrs.insert("x-claude-1p-request-class", "COMPACTION".parse().unwrap());
+        hdrs.insert(
+            "x-claude-1p-request-class",
+            "Blocking-Subagent".parse().unwrap(),
+        );
 
         let parsed = AnthropicWireParser.parse_normalized(&raw, &hdrs).unwrap();
         match &parsed.items[0].block {
@@ -5596,16 +5711,16 @@ mod tests {
                 .extra_fields
                 .get("inbound_cc_1p_request_class")
                 .and_then(Value::as_str),
-            Some("compaction")
+            Some("blocking-subagent")
         );
 
-        // Negative guard: unknown request-class falls back to `"main"`.
+        // Negative guard: unknown or cross-header request-class falls back to `"main"`.
         let mut bad_hdrs = HeaderMap::new();
         bad_hdrs.insert(
             "x-claude-code-request-class",
-            "evil_unknown".parse().unwrap(),
+            "blocking-subagent".parse().unwrap(),
         );
-        bad_hdrs.insert("x-claude-1p-request-class", "admin".parse().unwrap());
+        bad_hdrs.insert("x-claude-1p-request-class", "compaction".parse().unwrap());
         let parsed_bad = AnthropicWireParser
             .parse_normalized(&raw, &bad_hdrs)
             .unwrap();
@@ -6357,5 +6472,179 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn anthropic_stream_encoder_and_renderer_preserve_web_search_full_sequence() {
+        let events = vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_ws_parity".to_owned(),
+                model: "claude-sonnet-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(120),
+                output_tokens: Some(1),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::SealedThinking {
+                index: 0,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_ws_1",
+                        "name": "web_search",
+                        "input": { "query": "rust 1.86" }
+                    }),
+                },
+            },
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_ws_1",
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://blog.rust-lang.org/",
+                            "title": "Rust 1.86.0",
+                            "encrypted_content": "enc_ws_payload_123"
+                        }]
+                    }),
+                },
+            },
+            FlatStreamEvent::SearchResult {
+                index: 1,
+                query: None,
+                payload: json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws_1"
+                }),
+            },
+            FlatStreamEvent::TextDelta {
+                index: 2,
+                text: "Rust 1.86 is out.".to_owned(),
+            },
+            FlatStreamEvent::TextCitation {
+                index: 2,
+                citation: json!({
+                    "type": "web_search_result_location",
+                    "url": "https://blog.rust-lang.org/",
+                    "title": "Rust 1.86.0",
+                    "encrypted_index": "enc_idx_1",
+                    "cited_text": "Rust 1.86 is out."
+                }),
+            },
+            FlatStreamEvent::Usage(FlatUsage {
+                output_tokens: Some(42),
+                web_search_requests: Some(1),
+                ..FlatUsage::default()
+            }),
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+            },
+        ];
+
+        // 1. Streaming SSE parity
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut out = BytesMut::new();
+        let mut collector = FlatResultCollector::new();
+        for ev in events {
+            collector.push(ev.clone());
+            enc.encode(ev, &mut out).unwrap();
+        }
+        let sse = std::str::from_utf8(&out).unwrap();
+        let frames: Vec<(String, Value)> = sse
+            .split("\n\n")
+            .filter(|blk| !blk.trim().is_empty())
+            .map(|blk| {
+                let mut ev_name = String::new();
+                let mut data_str = String::new();
+                for line in blk.lines() {
+                    if let Some(rest) = line.strip_prefix("event: ") {
+                        ev_name = rest.to_owned();
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data_str = rest.to_owned();
+                    }
+                }
+                (ev_name, serde_json::from_str(&data_str).unwrap())
+            })
+            .collect();
+
+        let seq: Vec<(&str, Option<&str>)> = frames
+            .iter()
+            .map(|(ev, v)| {
+                (
+                    ev.as_str(),
+                    v.get("content_block")
+                        .and_then(|cb| cb.get("type"))
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            v.get("delta")
+                                .and_then(|d| d.get("type"))
+                                .and_then(Value::as_str)
+                        }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                ("message_start", None),
+                ("content_block_start", Some("server_tool_use")),
+                ("content_block_delta", Some("input_json_delta")),
+                ("content_block_stop", None),
+                ("content_block_start", Some("web_search_tool_result")),
+                ("content_block_stop", None),
+                ("content_block_start", Some("text")),
+                ("content_block_delta", Some("text_delta")),
+                ("content_block_delta", Some("citations_delta")),
+                ("content_block_stop", None),
+                ("message_delta", None),
+                ("message_stop", None),
+            ]
+        );
+        assert_eq!(frames[1].1["content_block"]["input"], json!({}));
+        assert_eq!(
+            frames[2].1["delta"]["partial_json"],
+            "{\"query\":\"rust 1.86\"}"
+        );
+        assert_eq!(frames[4].1["content_block"]["tool_use_id"], "srvtoolu_ws_1");
+        assert_eq!(
+            frames[4].1["content_block"]["content"][0]["encrypted_content"],
+            "enc_ws_payload_123"
+        );
+        assert_eq!(
+            frames[8].1["delta"]["citation"]["encrypted_index"],
+            "enc_idx_1"
+        );
+        assert_eq!(frames[10].1["delta"]["stop_reason"], "end_turn");
+        assert_eq!(
+            frames[10].1["usage"]["server_tool_use"]["web_search_requests"],
+            1
+        );
+
+        // 2. Non-streaming JSON parity
+        let collected = collector.finish().unwrap();
+        let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["stop_reason"], "end_turn");
+        assert_eq!(body["content"][0]["type"], "server_tool_use");
+        assert_eq!(body["content"][1]["type"], "web_search_tool_result");
+        assert_eq!(body["content"][1]["tool_use_id"], "srvtoolu_ws_1");
+        assert_eq!(
+            body["content"][1]["content"][0]["encrypted_content"],
+            "enc_ws_payload_123"
+        );
+        assert_eq!(body["content"][2]["type"], "text");
+        assert_eq!(body["content"][2]["text"], "Rust 1.86 is out.");
+        assert_eq!(
+            body["content"][2]["citations"][0]["encrypted_index"],
+            "enc_idx_1"
+        );
+        assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 1);
     }
 }

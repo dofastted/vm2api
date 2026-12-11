@@ -17,11 +17,12 @@ use crate::runtime_view::persist_api_endpoint_key_cooldown;
 use crate::traits::FleetSnapshotStore;
 use compact_str::CompactString;
 use scheduler_proto::{
-    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, DailySessionCreationDto, DrainResponse,
-    IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig,
-    NodePenaltyDto, NodeType, PoolConfig, PoolId, PoolMemberConfig, PoolRole, Provider,
-    ProviderScope, SessionOverflowPolicy, StickyBindingDto, StickyResetWatermarkDto,
-    StickyScopeKind, SystemPromptMode, WeightTierMode,
+    BackendNodeConfig, ClientSystemPolicy, ConfigSnapshot, CredentialHealthDeleteKeyDto,
+    CredentialHealthMode, CredentialHealthPolicy, DailySessionCreationDto, DrainResponse,
+    GlobalPromptPolicy, IntraTierStrategy, JevProfile, MainPoolKind, MemberRole, ModelFamily,
+    NodeCapacityConfig, NodePenaltyDto, NodeType, PersistedCredentialHealthDto, PoolConfig, PoolId,
+    PoolMemberConfig, PoolRole, PromptMaskMode, Provider, ProviderScope, SessionOverflowPolicy,
+    StickyBindingDto, StickyResetWatermarkDto, StickyScopeKind, SystemPromptMode, WeightTierMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +43,17 @@ pub struct ClusterDirectLinkDbRow {
     pub port: u16,
     pub raw_token: String,
     pub cert_sha256: Option<String>,
+}
+
+/// Result of resolving an explicit `proxies.id` in PG18.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProxyIdLookup {
+    /// Active, non-dead proxy with a normalized upstream URL.
+    Url(String),
+    /// Explicitly configured local direct egress (`px-local*` / `protocol='local'` / `host='local'`).
+    LocalDirect,
+    /// Missing, deleted, disabled, marked `dead`, or missing usable connection fields.
+    Unavailable,
 }
 
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
@@ -260,15 +272,96 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Load persisted long-lived credential health states (gracefully empty if table is absent).
+    pub async fn load_credential_health_states(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<PersistedCredentialHealthDto>, StoreError> {
+        let now_i64 = now_ms as i64;
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let has_table = client
+                    .query_one(
+                        "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL",
+                        &[],
+                    )
+                    .await
+                    .map(|r| r.get::<_, bool>(0))
+                    .unwrap_or(false);
+                if !has_table {
+                    return Ok(Vec::new());
+                }
+                let rows = match client
+                    .query(
+                        "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
+                                source, observed_at_ms, until_ms, confirm_deadline_ms, history_json
+                         FROM scheduler_credential_health_states
+                         WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+                         ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
+                        &[&now_i64],
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) if is_pg_missing_table(&e) => return Ok(Vec::new()),
+                    Err(e) => return Err(StoreError::Database(e.to_string())),
+                };
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let nt_raw: String = r.get(0);
+                    let Some(node_type) = parse_node_type(&nt_raw) else {
+                        continue;
+                    };
+                    let node_id: String = r.get(1);
+                    let axis: String = r.get(2);
+                    let scope_kind: String = r.get(3);
+                    let scope_id: String = r.get(4);
+                    let channel: String = r.get(5);
+                    let code: String = r.get(6);
+                    let source: String = r.get(7);
+                    let observed_at_ms: i64 = r.get(8);
+                    let until_ms: i64 = r.get(9);
+                    let confirm_deadline_ms: i64 = r.get(10);
+                    let history_json: String = r.get(11);
+                    let obs_u64 = observed_at_ms.max(0) as u64;
+                    out.push(PersistedCredentialHealthDto {
+                        node_key: CompactString::from(format!("{nt_raw}:{node_id}")),
+                        node_type,
+                        node_id: CompactString::from(node_id),
+                        channel: CompactString::from(channel),
+                        axis: CompactString::from(axis),
+                        scope_kind: CompactString::from(scope_kind),
+                        scope_id: CompactString::from(scope_id),
+                        code: CompactString::from(code),
+                        source: CompactString::from(source),
+                        observed_at_ms: obs_u64,
+                        until_ms: until_ms.max(0) as u64,
+                        confirm_deadline_ms: confirm_deadline_ms.max(0) as u64,
+                        history_json,
+                        updated_at_ms: obs_u64,
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Persist a `DrainResponse` batch (`sticky_upserts`, `sticky_deletes`, `penalty_upserts`,
-    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`) atomically to PostgreSQL 18.
+    /// `penalty_deletes`, `sticky_reset_watermarks`, `daily_session_creations`,
+    /// `credential_health_upserts`, `credential_health_deletes`) atomically to PostgreSQL 18.
     pub async fn persist_drain_batch(&self, batch: &DrainResponse) -> Result<usize, StoreError> {
         let total = batch.sticky_upserts.len()
             + batch.sticky_deletes.len()
             + batch.penalty_upserts.len()
             + batch.penalty_deletes.len()
             + batch.sticky_reset_watermarks.len()
-            + batch.daily_session_creations.len();
+            + batch.daily_session_creations.len()
+            + batch.credential_health_upserts.len()
+            + batch.credential_health_deletes.len();
         if total == 0 {
             return Ok(0);
         }
@@ -334,6 +427,42 @@ impl SchedulerPersistenceStore {
                 .or_insert_with(|| d.clone());
         }
         let daily_creations: Vec<DailySessionCreationDto> = daily_map.into_values().collect();
+        let mut health_upsert_map: HashMap<
+            (NodeType, String, String, String, String),
+            PersistedCredentialHealthDto,
+        > = HashMap::with_capacity(batch.credential_health_upserts.len());
+        for h in &batch.credential_health_upserts {
+            health_upsert_map.insert(
+                (
+                    h.node_type,
+                    h.node_id.to_string(),
+                    h.axis.to_string(),
+                    h.scope_kind.to_string(),
+                    h.scope_id.to_string(),
+                ),
+                h.clone(),
+            );
+        }
+        let health_upserts: Vec<PersistedCredentialHealthDto> =
+            health_upsert_map.into_values().collect();
+        let mut health_delete_map: HashMap<
+            (String, String, String, String, String),
+            CredentialHealthDeleteKeyDto,
+        > = HashMap::with_capacity(batch.credential_health_deletes.len());
+        for d in &batch.credential_health_deletes {
+            health_delete_map.insert(
+                (
+                    d.node_type.as_str().to_owned(),
+                    d.node_id.to_string(),
+                    d.axis.to_string(),
+                    d.scope_kind.to_string(),
+                    d.scope_id.to_string(),
+                ),
+                d.clone(),
+            );
+        }
+        let health_deletes: Vec<CredentialHealthDeleteKeyDto> =
+            health_delete_map.into_values().collect();
         let now_ms = current_time_ms();
         let now_iso = ms_to_iso(now_ms);
 
@@ -641,6 +770,149 @@ impl SchedulerPersistenceStore {
                     }
                 }
 
+                if !health_upserts.is_empty() || !health_deletes.is_empty() {
+                    let has_health_table = tx
+                        .query_one(
+                            "SELECT to_regclass('scheduler_credential_health_states') IS NOT NULL",
+                            &[],
+                        )
+                        .await
+                        .map(|r| r.get::<_, bool>(0))
+                        .unwrap_or(false);
+                    if has_health_table {
+                        if !health_upserts.is_empty() {
+                            let node_types: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.node_type.as_str().to_owned())
+                                .collect();
+                            let node_ids: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.node_id.to_string())
+                                .collect();
+                            let axes: Vec<String> =
+                                health_upserts.iter().map(|h| h.axis.to_string()).collect();
+                            let scope_kinds: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.scope_kind.to_string())
+                                .collect();
+                            let scope_ids: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.scope_id.to_string())
+                                .collect();
+                            let channels: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.channel.to_string())
+                                .collect();
+                            let codes: Vec<String> =
+                                health_upserts.iter().map(|h| h.code.to_string()).collect();
+                            let sources: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| h.source.to_string())
+                                .collect();
+                            let observed_ats: Vec<i64> = health_upserts
+                                .iter()
+                                .map(|h| h.observed_at_ms as i64)
+                                .collect();
+                            let untils: Vec<i64> =
+                                health_upserts.iter().map(|h| h.until_ms as i64).collect();
+                            let confirm_deadlines: Vec<i64> = health_upserts
+                                .iter()
+                                .map(|h| h.confirm_deadline_ms as i64)
+                                .collect();
+                            let histories: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    if h.history_json.is_empty() {
+                                        "[]".to_owned()
+                                    } else {
+                                        h.history_json.clone()
+                                    }
+                                })
+                                .collect();
+                            let updated_ats: Vec<String> = health_upserts
+                                .iter()
+                                .map(|h| {
+                                    if h.updated_at_ms > 0 {
+                                        ms_to_iso(h.updated_at_ms)
+                                    } else {
+                                        now_iso.clone()
+                                    }
+                                })
+                                .collect();
+                            tx.execute(
+                                "INSERT INTO scheduler_credential_health_states (
+                                    node_type, node_id, axis, scope_kind, scope_id, channel, code,
+                                    source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, updated_at
+                                 )
+                                 SELECT * FROM UNNEST(
+                                    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+                                    $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[],
+                                    $11::bigint[], $12::text[], $13::text[]
+                                 )
+                                 ON CONFLICT (node_type, node_id, axis, scope_kind, scope_id) DO UPDATE SET
+                                    channel = EXCLUDED.channel,
+                                    code = EXCLUDED.code,
+                                    source = EXCLUDED.source,
+                                    observed_at_ms = EXCLUDED.observed_at_ms,
+                                    until_ms = EXCLUDED.until_ms,
+                                    confirm_deadline_ms = EXCLUDED.confirm_deadline_ms,
+                                    history_json = EXCLUDED.history_json,
+                                    updated_at = EXCLUDED.updated_at",
+                                &[
+                                    &node_types,
+                                    &node_ids,
+                                    &axes,
+                                    &scope_kinds,
+                                    &scope_ids,
+                                    &channels,
+                                    &codes,
+                                    &sources,
+                                    &observed_ats,
+                                    &untils,
+                                    &confirm_deadlines,
+                                    &histories,
+                                    &updated_ats,
+                                ],
+                            )
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        }
+                        if !health_deletes.is_empty() {
+                            let node_types: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.node_type.as_str().to_owned())
+                                .collect();
+                            let node_ids: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.node_id.to_string())
+                                .collect();
+                            let axes: Vec<String> =
+                                health_deletes.iter().map(|d| d.axis.to_string()).collect();
+                            let scope_kinds: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.scope_kind.to_string())
+                                .collect();
+                            let scope_ids: Vec<String> = health_deletes
+                                .iter()
+                                .map(|d| d.scope_id.to_string())
+                                .collect();
+                            tx.execute(
+                                "DELETE FROM scheduler_credential_health_states AS t
+                                 USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+                                   AS d(node_type, node_id, axis, scope_kind, scope_id)
+                                 WHERE t.node_type = d.node_type
+                                   AND t.node_id = d.node_id
+                                   AND t.axis = d.axis
+                                   AND t.scope_kind = d.scope_kind
+                                   AND t.scope_id = d.scope_id",
+                                &[&node_types, &node_ids, &axes, &scope_kinds, &scope_ids],
+                            )
+                            .await
+                            .map_err(|e| StoreError::Database(e.to_string()))?;
+                        }
+                    }
+                }
+
                 tx.commit()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -694,7 +966,8 @@ impl SchedulerPersistenceStore {
         }
     }
 
-    async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+    /// Load a JSON value stored under `settings.key` (returns `Ok(None)` if absent or table missing).
+    pub async fn load_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
         let key_owned = key.to_owned();
         match &self.db {
             StoreDatabase::Postgres(pool) => {
@@ -713,6 +986,177 @@ impl SchedulerPersistenceStore {
                 Ok(row
                     .and_then(|r| r.try_get::<_, String>(0).ok())
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+            }
+        }
+    }
+
+    /// Upsert a JSON value into `settings(key, value, updated_at)`.
+    pub async fn save_setting_json(&self, key: &str, value: &Value) -> Result<(), StoreError> {
+        let key_owned = key.to_owned();
+        let serialized = serde_json::to_string(value)?;
+        let now_iso = ms_to_iso(current_time_ms());
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                match client
+                    .execute(
+                        "INSERT INTO settings (key, value, updated_at)
+                         VALUES ($1, $2, $3)
+                         ON CONFLICT (key) DO UPDATE
+                         SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                        &[&key_owned, &serialized, &now_iso],
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if is_pg_missing_table(&e) => Ok(()),
+                    Err(e) => Err(StoreError::Database(pg_err_msg(&e))),
+                }
+            }
+        }
+    }
+
+    /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
+    /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
+    pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {
+        let pid = proxy_id.trim().to_owned();
+        if pid.is_empty() {
+            return Ok(ProxyIdLookup::Unavailable);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT protocol, host, port, username, password, raw, status
+                         FROM proxies
+                         WHERE id = $1 AND deleted_at IS NULL AND COALESCE(enabled, 1) <> 0",
+                        &[&pid],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_undefined_column(&e) => match client
+                        .query_opt(
+                            "SELECT protocol, host, port, username, password, raw, NULL::text AS status
+                             FROM proxies
+                             WHERE id = $1 AND deleted_at IS NULL AND COALESCE(enabled, 1) <> 0",
+                            &[&pid],
+                        )
+                        .await
+                    {
+                        Ok(row) => row,
+                        Err(e2) if is_pg_missing_table(&e2) => {
+                            return Ok(ProxyIdLookup::Unavailable);
+                        }
+                        Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+                    },
+                    Err(e) if is_pg_missing_table(&e) => return Ok(ProxyIdLookup::Unavailable),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                let Some(r) = row else {
+                    return Ok(ProxyIdLookup::Unavailable);
+                };
+                let protocol: Option<String> = r.try_get(0).ok().flatten();
+                let host: Option<String> = r.try_get(1).ok().flatten();
+                let port: Option<i32> = r.try_get(2).ok().flatten();
+                let username: Option<String> = r.try_get(3).ok().flatten();
+                let password: Option<String> = r.try_get(4).ok().flatten();
+                let raw: Option<String> = r.try_get(5).ok().flatten();
+                let status: Option<String> = r.try_get(6).ok().flatten();
+                if is_local_direct_proxy(&pid, protocol.as_deref(), host.as_deref()) {
+                    return Ok(ProxyIdLookup::LocalDirect);
+                }
+                if status
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dead"))
+                {
+                    return Ok(ProxyIdLookup::Unavailable);
+                }
+                match assemble_proxy_url(protocol, host, port, username, password, raw) {
+                    Some(url) => Ok(ProxyIdLookup::Url(url)),
+                    None => Ok(ProxyIdLookup::Unavailable),
+                }
+            }
+        }
+    }
+
+    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
+    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
+        match self.resolve_proxy_by_id(proxy_id).await? {
+            ProxyIdLookup::Url(url) => Ok(Some(url)),
+            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
+        }
+    }
+
+    /// Resolve `(proxy_id, proxy_url)` for an account bound in `proxies.bound_vm_id`.
+    pub async fn load_proxy_for_bound_targets(
+        &self,
+        bound_targets: &[String],
+    ) -> Result<Option<(String, String)>, StoreError> {
+        if bound_targets.is_empty() {
+            return Ok(None);
+        }
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT id, protocol, host, port, username, password, raw
+                         FROM proxies
+                         WHERE bound_vm_id = ANY($1)
+                           AND deleted_at IS NULL
+                           AND COALESCE(enabled, 1) <> 0
+                           AND LOWER(COALESCE(status, '')) <> 'dead'
+                         LIMIT 1",
+                        &[&bound_targets],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_undefined_column(&e) => match client
+                        .query_opt(
+                            "SELECT id, protocol, host, port, username, password, raw
+                             FROM proxies
+                             WHERE bound_vm_id = ANY($1)
+                               AND deleted_at IS NULL
+                               AND COALESCE(enabled, 1) <> 0
+                             LIMIT 1",
+                            &[&bound_targets],
+                        )
+                        .await
+                    {
+                        Ok(row) => row,
+                        Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
+                        Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+                    },
+                    Err(e) if is_pg_missing_table(&e) => return Ok(None),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                Ok(row.and_then(|r| {
+                    let id: String = r.try_get(0).ok()?;
+                    let protocol: Option<String> = r.try_get(1).ok().flatten();
+                    let host: Option<String> = r.try_get(2).ok().flatten();
+                    if is_local_direct_proxy(&id, protocol.as_deref(), host.as_deref()) {
+                        return None;
+                    }
+                    let port: Option<i32> = r.try_get(3).ok().flatten();
+                    let username: Option<String> = r.try_get(4).ok().flatten();
+                    let password: Option<String> = r.try_get(5).ok().flatten();
+                    let raw: Option<String> = r.try_get(6).ok().flatten();
+                    let url = assemble_proxy_url(protocol, host, port, username, password, raw)?;
+                    Some((id, url))
+                }))
             }
         }
     }
@@ -741,7 +1185,8 @@ impl SchedulerPersistenceStore {
                         session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                         session_overflow_policy, system_prompt_mode, system_prompt_preset,
                         system_prompt_text, client_system_policy, jev_profile,
-                        required_runtime_capabilities_json
+                        required_runtime_capabilities_json, allowed_models_json,
+                        prompt_mask_mode
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC",
                 &[],
@@ -759,7 +1204,8 @@ impl SchedulerPersistenceStore {
                             session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                             session_overflow_policy, system_prompt_mode, system_prompt_preset,
                             system_prompt_text, client_system_policy, jev_profile,
-                            '[]'::text AS required_runtime_capabilities_json
+                            required_runtime_capabilities_json, allowed_models_json,
+                            'inherit'::text AS prompt_mask_mode
                      FROM scheduler_pools
                      ORDER BY sort_order ASC, id ASC",
                     &[],
@@ -768,6 +1214,50 @@ impl SchedulerPersistenceStore {
             {
                 Ok(rows) => rows,
                 Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
+                Err(e2) if is_pg_undefined_column(&e2) => match client
+                    .query(
+                        "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                                pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                                intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                                queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                                session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                                session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                                system_prompt_text, client_system_policy, jev_profile,
+                                required_runtime_capabilities_json,
+                                '[]'::text AS allowed_models_json,
+                                'inherit'::text AS prompt_mask_mode
+                         FROM scheduler_pools
+                         ORDER BY sort_order ASC, id ASC",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(e3) if is_pg_missing_table(&e3) => return Ok(None),
+                    Err(e3) if is_pg_undefined_column(&e3) => match client
+                        .query(
+                            "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                                    pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                                    intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                                    queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                                    session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                                    session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                                    system_prompt_text, client_system_policy, jev_profile,
+                                    '[]'::text AS required_runtime_capabilities_json,
+                                    '[]'::text AS allowed_models_json,
+                                    'inherit'::text AS prompt_mask_mode
+                             FROM scheduler_pools
+                             ORDER BY sort_order ASC, id ASC",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(e4) if is_pg_missing_table(&e4) => return Ok(None),
+                        Err(e4) => return Err(StoreError::Database(pg_err_msg(&e4))),
+                    },
+                    Err(e3) => return Err(StoreError::Database(pg_err_msg(&e3))),
+                },
                 Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
             },
             Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
@@ -776,7 +1266,8 @@ impl SchedulerPersistenceStore {
         let member_rows = match client
             .query(
                 "SELECT pool_id, node_type, node_id, enabled, member_role,
-                        weight_tier_override, sub_weight_override, member_order
+                        weight_tier_override, sub_weight_override, member_order,
+                        prompt_mask_override
                  FROM scheduler_pool_members
                  ORDER BY pool_id ASC, member_order ASC, node_type ASC, node_id ASC",
                 &[],
@@ -785,6 +1276,21 @@ impl SchedulerPersistenceStore {
         {
             Ok(rows) => rows,
             Err(e) if is_pg_missing_table(&e) => Vec::new(),
+            Err(e) if is_pg_undefined_column(&e) => match client
+                .query(
+                    "SELECT pool_id, node_type, node_id, enabled, member_role,
+                            weight_tier_override, sub_weight_override, member_order,
+                            NULL::text AS prompt_mask_override
+                     FROM scheduler_pool_members
+                     ORDER BY pool_id ASC, member_order ASC, node_type ASC, node_id ASC",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e2) if is_pg_missing_table(&e2) => Vec::new(),
+                Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
+            },
             Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
         };
 
@@ -834,6 +1340,9 @@ impl SchedulerPersistenceStore {
                 .flatten()
                 .map(|v| v.clamp(1, 1000) as u32);
             let member_order = r.try_get::<_, i32>(7).unwrap_or(0);
+            let prompt_mask_override = parse_prompt_mask_override(
+                r.try_get::<_, Option<String>>(8).ok().flatten().as_deref(),
+            );
             let node_key = CompactString::from(format!("{}:{}", nt.as_str(), node_id));
             members_by_pool
                 .entry(pool_id)
@@ -846,6 +1355,7 @@ impl SchedulerPersistenceStore {
                     member_role,
                     weight_tier_override,
                     sub_weight_override,
+                    prompt_mask_override,
                     member_order,
                 });
         }
@@ -922,6 +1432,7 @@ impl SchedulerPersistenceStore {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: idx as i32,
             };
             match node_type {
@@ -988,6 +1499,7 @@ impl SchedulerPersistenceStore {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: idx as i32,
             });
         }
@@ -1042,6 +1554,9 @@ impl SchedulerPersistenceStore {
             let raw_client_policy: String = r.get(25);
             let raw_jev: String = r.get(26);
             let raw_caps: String = r.try_get(27).unwrap_or_else(|_| "[]".to_string());
+            let raw_allowed_models: String = r.try_get(28).unwrap_or_else(|_| "[]".to_string());
+            let raw_prompt_mask_mode: String =
+                r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = if main_pool == Some(MainPoolKind::Anthropic)
@@ -1100,6 +1615,11 @@ impl SchedulerPersistenceStore {
                 client_system_policy: parse_client_system_policy(&raw_client_policy),
                 jev_profile: parse_jev_profile(&raw_jev),
                 required_runtime_capabilities: parse_json_string_list(&raw_caps),
+                allowed_models: parse_json_string_list(&raw_allowed_models)
+                    .into_iter()
+                    .map(CompactString::from)
+                    .collect(),
+                prompt_mask_mode: parse_prompt_mask_mode(&raw_prompt_mask_mode),
                 members,
             });
         }
@@ -1198,14 +1718,19 @@ impl SchedulerPersistenceStore {
             }
         }
 
+        let routing_snap = fleet.routing();
+        let global_prompt_policy = resolve_global_prompt_policy_from_routing(&routing_snap.raw);
+        let credential_health = resolve_credential_health_policy_from_routing(&routing_snap.raw);
+
         Ok(Some(ConfigSnapshot {
             config_version: 0,
-            global_prompt_policy: Default::default(),
+            global_prompt_policy,
             trusted_downgrade_pool_ids,
             pools,
             nodes,
             codex_quota: Default::default(),
             anthropic_quota: None,
+            credential_health,
         }))
     }
 }
@@ -1299,11 +1824,117 @@ fn parse_system_prompt_mode(raw: &str, scope: ProviderScope) -> SystemPromptMode
     }
 }
 
+/// Mirror `resolveGlobalPromptPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
+/// PG18 snapshot hydration preserves `/system` global prompt settings (`persona_preset` >
+/// `persona_inject` > `crag_persona_preset`) instead of falling back to `Default::default()`.
+pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromptPolicy {
+    let compat = routing.get("compatibility");
+    let read_str = |key: &str| {
+        compat
+            .and_then(|c| c.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let map_token = |raw: &str| -> GlobalPromptPolicy {
+        match raw {
+            "none" | "off" | "passthrough" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Passthrough,
+                preset: CompactString::const_new(""),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "zero" | "zero_inject" => GlobalPromptPolicy {
+                mode: SystemPromptMode::ZeroInject,
+                preset: CompactString::const_new("zero"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "custom" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Custom,
+                preset: CompactString::const_new("custom"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            "official" => GlobalPromptPolicy {
+                mode: SystemPromptMode::Official,
+                preset: CompactString::const_new("official"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+            _ => GlobalPromptPolicy {
+                mode: SystemPromptMode::Official,
+                preset: CompactString::const_new("official_full"),
+                text: String::new(),
+                client_system_policy: ClientSystemPolicy::PrependPool,
+            },
+        }
+    };
+    if let Some(raw) = read_str("persona_preset") {
+        return map_token(&raw);
+    }
+    if let Some(raw) = read_str("persona_inject") {
+        return map_token(&raw);
+    }
+    if let Some(raw) = read_str("crag_persona_preset") {
+        return map_token(&raw);
+    }
+    GlobalPromptPolicy {
+        mode: SystemPromptMode::Official,
+        preset: CompactString::const_new("official_full"),
+        text: String::new(),
+        client_system_policy: ClientSystemPolicy::PrependPool,
+    }
+}
+
+/// Mirror `normalizeCredentialHealthPolicy` (`src/lib/scheduler/scheduler-runtime.mjs`) so direct
+/// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
+/// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
+pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
+    let raw = routing.get("credential_health").and_then(Value::as_object);
+    let parse_mode = |key: &str| -> CredentialHealthMode {
+        match raw
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("off") => CredentialHealthMode::Off,
+            Some("shadow") => CredentialHealthMode::Shadow,
+            _ => CredentialHealthMode::Enforce,
+        }
+    };
+    CredentialHealthPolicy {
+        claude: parse_mode("claude"),
+        codex: parse_mode("codex"),
+        gemini: parse_mode("gemini"),
+    }
+}
+
 fn parse_client_system_policy(raw: &str) -> ClientSystemPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
         "append_pool" => ClientSystemPolicy::AppendPool,
         "replace_client" => ClientSystemPolicy::ReplaceClient,
         _ => ClientSystemPolicy::PrependPool,
+    }
+}
+
+fn parse_prompt_mask_mode(raw: &str) -> PromptMaskMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => PromptMaskMode::On,
+        "off" => PromptMaskMode::Off,
+        _ => PromptMaskMode::Inherit,
+    }
+}
+
+fn parse_prompt_mask_override(raw: Option<&str>) -> Option<PromptMaskMode> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(PromptMaskMode::On),
+        "off" => Some(PromptMaskMode::Off),
+        "inherit" => Some(PromptMaskMode::Inherit),
+        _ => None,
     }
 }
 
@@ -1489,4 +2120,70 @@ fn merge_reset_watermarks(
     merged.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     merged.truncate(RESET_WATERMARKS_MAX_ENTRIES);
     merged
+}
+
+fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+    let pid = proxy_id.trim();
+    if pid.eq_ignore_ascii_case("px-local")
+        || pid
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("px-local-"))
+    {
+        return true;
+    }
+    if protocol
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("local"))
+    {
+        return true;
+    }
+    host.map(str::trim)
+        .is_some_and(|h| h.eq_ignore_ascii_case("local"))
+}
+
+fn assemble_proxy_url(
+    protocol: Option<String>,
+    host: Option<String>,
+    port: Option<i32>,
+    username: Option<String>,
+    password: Option<String>,
+    raw: Option<String>,
+) -> Option<String> {
+    if let Some(h) = host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = port.filter(|&p| (1..=65535).contains(&p)) {
+            let proto_raw = protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("socks5")
+                .to_ascii_lowercase();
+            let scheme = match proto_raw.as_str() {
+                "socks5" | "socks" => "socks5h",
+                "socks5h" | "http" | "https" => proto_raw.as_str(),
+                _ => "socks5h",
+            };
+            let formatted_host = if h.contains(':') && !h.starts_with('[') {
+                format!("[{h}]")
+            } else {
+                h.to_owned()
+            };
+            if let Ok(mut parsed) = url::Url::parse(&format!("{scheme}://{formatted_host}:{p}")) {
+                if let Some(u) = username.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = parsed.set_username(u);
+                    if let Some(pw) = password.as_deref() {
+                        let _ = parsed.set_password(Some(pw));
+                    }
+                }
+                return Some(parsed.to_string());
+            }
+        }
+    }
+    let raw_trimmed = raw.as_deref()?.trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw_trimmed.strip_prefix("socks5://") {
+        return Some(format!("socks5h://{rest}"));
+    }
+    Some(raw_trimmed.to_owned())
 }

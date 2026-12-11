@@ -1,21 +1,66 @@
 use proxy_core::capabilities_json;
 use proxy_daemon::cli::{CliAction, DaemonArgs, usage_text, version_text};
+use proxy_daemon::log_file::RotatingLogWriter;
 use proxy_daemon::start_daemon;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-#[tokio::main]
-async fn main() {
+fn init_logging(args: &DaemonArgs) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    let (cfg_log_file, cfg_max_bytes, cfg_max_backups) = match args.load_config() {
+        Ok(cfg) => (cfg.log_file, cfg.log_max_bytes, cfg.log_max_backups),
+        Err(_) => (None, None, None),
+    };
+    let log_path = cfg_log_file
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("KIN_EGRESS_LOG_FILE")
+                .ok()
+                .or_else(|| std::env::var("KIN_PROXY_LOG_FILE").ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(path) = log_path {
+        match RotatingLogWriter::open(&path, cfg_max_bytes, cfg_max_backups) {
+            Ok(writer) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .with_target(false)
+                    .init();
+                return;
+            }
+            Err(err) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_writer(std::io::stderr)
+                    .with_target(false)
+                    .init();
+                warn!(
+                    path = %path,
+                    error = %err,
+                    "kin-proxy failed to open log_file; falling back to stderr"
+                );
+                return;
+            }
+        }
+    }
+
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_target(false)
         .init();
+}
 
+#[tokio::main]
+async fn main() {
     let args = match DaemonArgs::parse_from_env_args() {
         Ok(CliAction::PrintVersion) => {
             println!("{}", version_text());
@@ -39,6 +84,8 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    init_logging(&args);
 
     let drain_timeout = Duration::from_millis(args.drain_timeout_ms);
     let sighup_args = Arc::new(args.clone());

@@ -1,5 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import {
   parseOAuthUsage,
   isCompleteOAuthUsage,
@@ -14,6 +18,7 @@ import {
   tierFromFableAttempts,
   PASSIVE_HEADER_SOURCE,
   probeFromPassiveHeaders,
+  probeFableEntitlement,
   probeVmUsage,
 } from '../../src/lib/oauth/crs-usage-probe.mjs'
 
@@ -351,4 +356,57 @@ test('KIN_CRS_MOCK probe returns 5h/7d/fable without network', async () => {
     if (prev == null) delete process.env.KIN_CRS_MOCK
     else process.env.KIN_CRS_MOCK = prev
   }
+})
+
+test('probeFableEntitlement never sends raw max_tokens=1 via kin-worker and uses rebuilt 128000 baseline', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-fable-probe-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const slotDir = path.join(root, 'vm-no-crag')
+  const runDir = path.join(slotDir, 'run')
+  const homeDir = path.join(slotDir, 'cli-home')
+  fs.mkdirSync(runDir, { recursive: true })
+  fs.mkdirSync(homeDir, { recursive: true })
+  fs.writeFileSync(path.join(runDir, 'internal.token'), 'tok-worker\n', { mode: 0o600 })
+
+  let workerCalled = false
+  const workerSock = path.join(runDir, 'worker.sock')
+  const workerServer = http.createServer((_req, res) => {
+    workerCalled = true
+    res.statusCode = 200
+    res.end('{}')
+  })
+  await new Promise((resolve, reject) => {
+    workerServer.once('error', reject)
+    workerServer.listen(workerSock, resolve)
+  })
+  t.after(async () => {
+    await new Promise((resolve) => workerServer.close(resolve))
+  })
+
+  // Without an active CRAG kernel.sock, probeFableEntitlement returns empty instead of sending raw max_tokens=1 to kin-worker.
+  const skipped = await probeFableEntitlement({
+    exec: {
+      vmId: 'vm-no-crag',
+      homeDir,
+      vm: { id: 'vm-no-crag', runtime: { worker_socket: workerSock, worker_run_dir: runDir } },
+    },
+  })
+  assert.equal(workerCalled, false)
+  assert.deepEqual(skipped, { tier: null, fable: null })
+
+  // When routed via rebuilt messages bridge, max_tokens MUST be 128000 (Plan A 5.x baseline), never 1.
+  const seenBodies = []
+  const rebuilt = await probeFableEntitlement({
+    exec: { vmId: 'vm-crag', homeDir },
+    models: ['claude-fable-5-2'],
+    callRebuiltMessages: async ({ body }) => {
+      seenBodies.push(body)
+      return { ok: true, status: 200, body: { id: 'msg_1', model: body.model } }
+    },
+  })
+  assert.equal(rebuilt.tier, 'max')
+  assert.equal(rebuilt.fable?.ok, true)
+  assert.equal(seenBodies.length, 1)
+  assert.equal(seenBodies[0].max_tokens, 128000)
+  assert.notEqual(seenBodies[0].max_tokens, 1)
 })

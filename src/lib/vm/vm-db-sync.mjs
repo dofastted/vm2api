@@ -133,6 +133,7 @@ async function upsertVmsPgAsync(pgPool, entries) {
       synced_at: [],
       created_at: [],
       updated_at: [],
+      prompt_mask_override: [],
     }
     for (const item of chunk) {
       const p = buildSafeVmRowParams(item.vm, item.mtimeMs, now)
@@ -144,14 +145,14 @@ async function upsertVmsPgAsync(pgPool, entries) {
         oauth_expires_at, oauth_source,
         proxy_id, claude_code_version, timezone, locale,
         owner_user_id, origin,
-        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at
+        vm_json, encrypted, file_mtime_ms, synced_at, created_at, updated_at, prompt_mask_override
       )
       SELECT * FROM UNNEST(
         $1::text[], $2::text[], $3::text[], $4::integer[], $5::text[], $6::text[], $7::text[],
         $8::text[], $9::text[],
         $10::text[], $11::text[], $12::text[], $13::text[],
         $14::text[], $15::text[],
-        $16::text[], $17::integer[], $18::bigint[], $19::text[], $20::text[], $21::text[]
+        $16::text[], $17::integer[], $18::bigint[], $19::text[], $20::text[], $21::text[], $22::text[]
       )
       ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name, status = EXCLUDED.status, schedulable = EXCLUDED.schedulable,
@@ -162,7 +163,7 @@ async function upsertVmsPgAsync(pgPool, entries) {
         locale = EXCLUDED.locale, owner_user_id = EXCLUDED.owner_user_id, origin = EXCLUDED.origin,
         vm_json = EXCLUDED.vm_json, encrypted = EXCLUDED.encrypted,
         file_mtime_ms = EXCLUDED.file_mtime_ms, synced_at = EXCLUDED.synced_at,
-        updated_at = EXCLUDED.updated_at`,
+        updated_at = EXCLUDED.updated_at, prompt_mask_override = EXCLUDED.prompt_mask_override`,
       [
         cols.id,
         cols.name,
@@ -185,6 +186,7 @@ async function upsertVmsPgAsync(pgPool, entries) {
         cols.synced_at,
         cols.created_at,
         cols.updated_at,
+        cols.prompt_mask_override,
       ],
     )
     written += chunk.length

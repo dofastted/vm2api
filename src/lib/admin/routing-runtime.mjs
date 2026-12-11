@@ -68,6 +68,10 @@ import {
   mergeOpenAIQuotaPolicy,
   normalizeOpenAIQuotaPolicy,
 } from '../pool/openai-quota-policy.mjs'
+import {
+  normalizeCredentialHealthPolicy,
+  validateCredentialHealthRoutingPatch,
+} from '../scheduler/scheduler-runtime.mjs'
 import { gatewayPolicyReady, rustKernelHealth } from '../transport/rust-kernel-client.mjs'
 import {
   requestKernelReloadWhenIdle,
@@ -706,6 +710,7 @@ export function createRoutingRuntime(ctx) {
     validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
+    validateCredentialHealthRoutingPatch(body)
     if (body.compatibility) {
       const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
       if (compatProblems.length > 0) {
@@ -906,9 +911,43 @@ export function createRoutingRuntime(ctx) {
     if (body.logging) {
       draft.logging = normalizeLoggingConfig({ ...(draft.logging || {}), ...body.logging })
     }
+    if (body.credential_health !== undefined) {
+      draft.credential_health = normalizeCredentialHealthPolicy({
+        credential_health: {
+          ...(draft.credential_health &&
+          typeof draft.credential_health === 'object' &&
+          !Array.isArray(draft.credential_health)
+            ? draft.credential_health
+            : {}),
+          ...body.credential_health,
+        },
+      })
+    }
     if (nextRedaction) {
       draft.redaction = nextRedaction
       await ensureRedaction(draft, { projectRoot: ctx.cfg.paths.project })
+    }
+
+    // Preserve Rust-owned `gemini.official_forward` written directly by `kin-gateway`
+    // whenever a Node routing patch does not explicitly touch that subtree.
+    const patchesOfficialForward =
+      Boolean(body.gemini) &&
+      typeof body.gemini === 'object' &&
+      !Array.isArray(body.gemini) &&
+      Object.hasOwn(body.gemini, 'official_forward')
+    if (!patchesOfficialForward && ctx.routingConfigPath && fs.existsSync(ctx.routingConfigPath)) {
+      try {
+        const diskDoc = JSON.parse(fs.readFileSync(ctx.routingConfigPath, 'utf8'))
+        const diskOfficial = diskDoc?.gemini?.official_forward
+        if (diskOfficial && typeof diskOfficial === 'object' && !Array.isArray(diskOfficial)) {
+          draft.gemini = {
+            ...(draft.gemini && typeof draft.gemini === 'object' && !Array.isArray(draft.gemini) ? draft.gemini : {}),
+            official_forward: diskOfficial,
+          }
+        }
+      } catch {
+        // Ignore unreadable/corrupt disk file; atomicWriteJson below will rewrite cleanly.
+      }
     }
 
     fs.mkdirSync(path.dirname(ctx.routingConfigPath), { recursive: true })
@@ -1051,6 +1090,7 @@ export function createRoutingRuntime(ctx) {
       doc.pool = normalizePoolRouting(doc.pool)
       doc.vm = normalizeVmConfig(doc.vm)
       doc.dead_slot_reap = normalizeDeadSlotReapConfig(doc.dead_slot_reap)
+      doc.credential_health = normalizeCredentialHealthPolicy(doc)
       doc.quota = {
         ...(doc.quota && typeof doc.quota === 'object' && !Array.isArray(doc.quota) ? doc.quota : {}),
         daily_session_gate: normalizeDailySessionGate(doc.quota?.daily_session_gate),

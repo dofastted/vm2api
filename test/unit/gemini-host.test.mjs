@@ -16,6 +16,7 @@ import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import {
   DEFAULT_HOST_CONNECT_RETRY_DELAYS_MS,
+  GEMINI_HOST_MAX_RESPONSE_BYTES,
   GEMINI_HOST_USAGE_PROBE_OP,
   callGeminiHostOp,
   createGeminiHostClient,
@@ -439,6 +440,61 @@ test('Gemini inventory distinguishes a missing socket from an invalid host respo
   }
 })
 
+test('Gemini host socket accepts >512 KiB environment lists and caps oversized responses at GEMINI_HOST_MAX_RESPONSE_BYTES', async () => {
+  assert.equal(GEMINI_HOST_MAX_RESPONSE_BYTES, 8 * 1024 * 1024)
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'gemini-host-large-'))
+  const socketPath = path.join(directory, 'control.sock')
+  const envPadding = 'x'.repeat(10 * 1024)
+  const largePayload = JSON.stringify({
+    payload_state: 'installed',
+    environments: Array.from({ length: 60 }, (_, idx) => ({
+      id: `gemini-${String(idx).padStart(24, '0')}`,
+      name: `env-${idx}`,
+      proxy_id: record.proxy_id,
+      auth_state: 'authorized',
+      note: envPadding,
+    })),
+  })
+  assert.ok(Buffer.byteLength(largePayload) > 512 * 1024)
+  assert.ok(Buffer.byteLength(largePayload) < GEMINI_HOST_MAX_RESPONSE_BYTES)
+
+  let mode = 'large'
+  const server = http.createServer((_request, response) => {
+    response.setHeader('Content-Type', 'application/json')
+    if (mode === 'oversize') {
+      response.end(`{"environments":[],"pad":"${'a'.repeat(GEMINI_HOST_MAX_RESPONSE_BYTES + 16)}"}`)
+      return
+    }
+    response.end(largePayload)
+  })
+  const previous = process.env.KIN_GEMINI_HOST_SOCKET
+  process.env.KIN_GEMINI_HOST_SOCKET = socketPath
+  const run = createGeminiPanelHandler({ json: (_response, _status, body) => body })
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
+    const direct = await callGeminiHostOp('list', {}, { socketPath })
+    assert.equal(direct.environments.length, 60)
+
+    const panelOk = await run({ method: 'GET', url: root, headers: {} }, { setHeader() {} }, root)
+    assert.equal(panelOk.data.available, true)
+    assert.equal(panelOk.data.host_error, undefined)
+    assert.equal(panelOk.data.environments.length, 60)
+
+    mode = 'oversize'
+    await assert.rejects(() => callGeminiHostOp('list', {}, { socketPath }), {
+      code: 'gemini_host_protocol_error',
+    })
+    const panelOversize = await run({ method: 'GET', url: `${root}?refresh=1`, headers: {} }, { setHeader() {} }, root)
+    assert.equal(panelOversize.data.available, false)
+    assert.equal(panelOversize.data.host_error, 'gemini_host_protocol_error')
+  } finally {
+    if (previous === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+    else process.env.KIN_GEMINI_HOST_SOCKET = previous
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('reachable Gemini host reports lazy install without dependencies on an existing environment', async () => {
   const run = setup(() => ({ payload_state: 'install_on_create', environments: [] }))
   const { body } = await run('GET', root)
@@ -533,6 +589,9 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
     telemetry_enabled: null,
     effective_telemetry_enabled: true,
     auto_stop: null,
+    health_mode: null,
+    health_verdict: null,
+    model_cooldowns: [],
     kernel_version: null,
     account: null,
     created_at: null,
@@ -598,8 +657,10 @@ test('Gemini routes mirror pool policy: fail stays schedulable, dead is unavaila
     const rebindFail = await run('PUT', `${environmentPath}/proxy`, { proxy_id: bound.id })
     assert.equal(rebindFail.status, 409)
     assert.equal(rebindFail.body.error.code, 'gemini_proxy_unavailable')
+    // A successful test-chat clears a stale eligibility block from a detached tail (void async), so where
+    // `clear-eligibility` lands among the other calls depends on timing: its own test asserts it is made.
     assert.deepEqual(
-      operations.map(([operation]) => operation),
+      operations.map(([operation]) => operation).filter((operation) => operation !== 'clear-eligibility'),
       ['get', 'proxy-probe', 'get', 'get'],
     )
   }
@@ -2978,16 +3039,19 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.equal(directCalls.length, 1)
   assert.equal(directCalls[0].envId, 'gemini-off')
   assert.equal(directCalls[0].sessionEphemeral, true)
-  const sentText = directCalls[0].body.contents[0].parts[0].text
+  // Since `craggemini_system_placement` defaults to 'contents', the first content carries the attached system
+  // prompt as its own leading part, followed by the sanitized caller request.
+  const sentText = directCalls[0].body.contents[0].parts.map((part) => part.text).join('\n')
   assert.doesNotMatch(sentText, /\x1b\[/)
   assert.doesNotMatch(sentText, /<USER_REQUEST>/)
   assert.match(sentText, /<caller_request>hello<\/caller_request>/)
   assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
-  // Full call contract: test-chat carries systemInstruction + tools + toolConfig through to CRAGGemini
-  assert.ok(
-    typeof directCalls[0].body.systemInstruction?.parts?.[0]?.text === 'string' &&
-      directCalls[0].body.systemInstruction.parts[0].text.length > 0,
-    'panel test-chat must carry systemInstruction through full pipeline',
+  // Full call contract: test-chat carries the system prompt + tools + toolConfig through to CRAGGemini.
+  // In the default 'contents' placement the system prompt is the leading `<attached_system_prompt>` part.
+  assert.match(
+    directCalls[0].body.contents[0].parts[0].text,
+    /^<attached_system_prompt>\n[\s\S]+\n<\/attached_system_prompt>$/,
+    'panel test-chat must carry the system prompt through full pipeline',
   )
   assert.ok(
     Array.isArray(directCalls[0].body.tools?.[0]?.functionDeclarations) &&

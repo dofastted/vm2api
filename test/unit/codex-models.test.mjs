@@ -17,6 +17,8 @@ import {
   CODEX_CATALOG_DEFAULT_VERSION,
   CODEX_CATALOG_ORIGINATOR,
   CODEX_OAUTH_TOKEN_URL,
+  CODEX_USER_AGENT,
+  exchangeCodexAuthorizationCode,
   fetchChatgptModelCatalog,
   normalizeCodexCatalogVersion,
   parseChatgptModelIds,
@@ -179,6 +181,36 @@ test('refreshCodexAccessToken posts form grant and keeps fallback refresh token'
   assert.equal(calls[0].url, CODEX_OAUTH_TOKEN_URL)
   assert.match(calls[0].body, /grant_type=refresh_token/)
   assert.match(calls[0].body, /refresh_token=rt-old/)
+  assert.equal(calls[0].headers['user-agent'], CODEX_USER_AGENT)
+})
+
+test('refreshCodexAccessToken and authorization-code exchange send the panel User-Agent when given', async () => {
+  const seen = []
+  const fetchImpl = async (_url, init) => {
+    seen.push(init.headers['user-agent'])
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 }),
+    }
+  }
+  assert.equal((await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl, userAgent: 'panel-ua/9.9.9' })).ok, true)
+  assert.equal(
+    (
+      await exchangeCodexAuthorizationCode({
+        code: 'c',
+        codeVerifier: 'v',
+        fetchImpl,
+        userAgent: 'panel-ua/9.9.9',
+      })
+    ).ok,
+    true,
+  )
+  assert.deepEqual(seen, ['panel-ua/9.9.9', 'panel-ua/9.9.9'])
+  seen.length = 0
+  await refreshCodexAccessToken({ refreshToken: 'rt', fetchImpl })
+  await exchangeCodexAuthorizationCode({ code: 'c', codeVerifier: 'v', fetchImpl })
+  assert.deepEqual(seen, [CODEX_USER_AGENT, CODEX_USER_AGENT])
 })
 
 // OpenAI 吊销回 401 + error.code=token_revoked：必须归类 oauth_revoked 而非笼统 refresh_rejected，

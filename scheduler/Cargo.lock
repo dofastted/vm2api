@@ -413,6 +413,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "credential-health"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -819,10 +827,13 @@ dependencies = [
  "gateway-proto",
  "http",
  "parking_lot",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -921,10 +932,12 @@ dependencies = [
 name = "gateway-upstream"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "compact_str",
  "dashmap",
  "futures-util",
@@ -935,12 +948,14 @@ dependencies = [
  "gateway-sanitize",
  "gateway-store",
  "hex",
+ "hkdf",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "parking_lot",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "scheduler-core",
@@ -953,7 +968,9 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2170,10 +2187,13 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "compact_str",
+ "credential-health",
  "dashmap",
  "hex",
  "parking_lot",
  "scheduler-proto",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "smallvec",
  "tokio",

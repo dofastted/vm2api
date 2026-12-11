@@ -101,6 +101,14 @@ pub struct ApiDirectBodyStream {
 }
 
 impl ApiDirectBodyStream {
+    pub(crate) fn from_reqwest_response(resp: reqwest::Response, idle_timeout: Duration) -> Self {
+        Self {
+            inner: Box::pin(resp.bytes_stream()),
+            idle_timeout,
+            finished: false,
+        }
+    }
+
     pub fn from_bytes(bytes: Bytes) -> Self {
         let stream: BoxedReqwestStream =
             Box::pin(futures_util::stream::once(async move { Ok(bytes) }));

@@ -378,10 +378,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
 }
 
 fn ephemeral_cache_json(ttl: CacheTtl) -> Value {
-    json!({
-        "type": "ephemeral",
-        "ttl": ttl.as_str(),
-    })
+    match ttl {
+        CacheTtl::Omitted => json!({ "type": "ephemeral" }),
+        CacheTtl::FiveMin | CacheTtl::OneHour => json!({
+            "type": "ephemeral",
+            "ttl": ttl.as_str(),
+        }),
+    }
 }
 
 fn extract_anthropic_direct_top_level_cache_control(
@@ -2943,6 +2946,7 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,
         reasoning_tokens,
+        ..FlatUsage::default()
     })
 }
 
@@ -3488,7 +3492,7 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         .gemini_generation_config
         .as_ref()
         .and_then(Value::as_object)
-        .cloned()
+        .map(gateway_proto::wire::gemini::normalize_gemini_generation_config_map)
         .unwrap_or_default();
 
     let params = draft.params();
@@ -3511,7 +3515,10 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         cfg.insert("seed".to_owned(), json!(seed));
     }
     if let Some(img_cfg) = &draft.passthrough().gemini_image_config {
-        cfg.insert("imageConfig".to_owned(), img_cfg.clone());
+        cfg.insert(
+            "imageConfig".to_owned(),
+            gateway_proto::wire::gemini::normalize_gemini_image_config_value(img_cfg),
+        );
     }
     if let Some(rf) = &params.response_format {
         let rf_type = rf.get("type").and_then(Value::as_str).unwrap_or("");

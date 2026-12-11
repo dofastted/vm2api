@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "min_agy_version": "1.5.20",
-  "calibrated_agy_version": "1.5.20",
+  "calibrated_agy_version": "1.5.27",
   "limits": {
     "max_acp_prompt_text_bytes": 190000,
     "prompt_overflow_policy": "truncate",

@@ -14,13 +14,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Exact 6 refusal policy setting keys matching `src/lib/protocol/unified-pre-dispatch.mjs`.
+/// Exact 8 refusal policy setting keys matching `src/lib/protocol/unified-pre-dispatch.mjs`.
 pub const REFUSAL_POLICY_SETTING_KEYS: &[&str] = &[
     "refusal_guard_enabled",
     "refusal_similarity_enabled",
     "refusal_similarity",
     "refusal_device_block_enabled",
     "refusal_session_block_enabled",
+    "refusal_gemini_429_block_enabled",
+    "refusal_upstream_400_block_enabled",
     "risk_audit_policy",
 ];
 

@@ -1486,6 +1486,17 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
   const lastByName = new Map()
   const openByName = new Map()
   let inLeadingSystem = true
+  // functionResponse id -> name, so a history functionCall that lost its name can be repaired from its answer.
+  const responseNameById = new Map()
+  for (const content of body.contents) {
+    if (!isPlainObject(content) || !Array.isArray(content.parts)) continue
+    for (const part of content.parts) {
+      const fr = isPlainObject(part) ? part.functionResponse : null
+      if (isPlainObject(fr) && typeof fr.id === 'string' && fr.id.trim() && typeof fr.name === 'string' && fr.name) {
+        responseNameById.set(fr.id.trim(), fr.name)
+      }
+    }
+  }
 
   for (const content of body.contents) {
     if (!isPlainObject(content) || !Array.isArray(content.parts)) {
@@ -1522,19 +1533,25 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
 
       if (isPlainObject(part.functionCall)) {
         const fc = part.functionCall
-        if (typeof fc.name !== 'string' || !fc.name) {
-          throw makeProtocolError(400, 'gemini_invalid_request', 'functionCall.name is required.')
+        let fcName = typeof fc.name === 'string' ? fc.name : ''
+        if (!fcName) {
+          // A history call without a name cannot be replayed (Gemini rejects it), and rejecting the request leaves
+          // the conversation stuck for good: the client resends the same history every turn. Take the name from the
+          // functionResponse that answers the same id; with no answer the call never ran (e.g. a cut-off stream the
+          // client kept), so drop just that part.
+          fcName = typeof fc.id === 'string' && fc.id.trim() ? responseNameById.get(fc.id.trim()) || '' : ''
+          if (!fcName) continue
         }
         const hasExplicitId = typeof fc.id === 'string' && Boolean(fc.id.trim())
         const id = hasExplicitId ? fc.id.trim() : newCallId()
-        lastByName.set(fc.name, id)
-        if (!openByName.has(fc.name)) openByName.set(fc.name, [])
-        openByName.get(fc.name).push(id)
+        lastByName.set(fcName, id)
+        if (!openByName.has(fcName)) openByName.set(fcName, [])
+        openByName.get(fcName).push(id)
         msg.parts.push({
           kind: 'tool_call',
           id,
           _autoId: !hasExplicitId,
-          name: fc.name,
+          name: fcName,
           args: parseJsonObjectArgs(fc.args),
           signature: typeof part.thoughtSignature === 'string' ? part.thoughtSignature : '',
         })
@@ -6139,8 +6156,10 @@ export function isGeminiCompactModel(model) {
   const slashIdx = trimmed.lastIndexOf('/')
   let bare = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase()
   if (bare.endsWith('[1m]')) bare = bare.slice(0, -4)
+  if (bare.startsWith('ag-claude-') || bare.startsWith('antigravity-claude-')) return false
   return (
     bare.startsWith('gemini-') ||
+    bare.startsWith('anti-claude-') ||
     bare.startsWith('ag-') ||
     bare.startsWith('antigravity-') ||
     bare === 'nano-banana-2' ||

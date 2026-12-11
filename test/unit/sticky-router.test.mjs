@@ -1,20 +1,56 @@
-import test from 'node:test'
+import test, { afterEach, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
-  StickyRouter,
+  StickyRouter as BaseStickyRouter,
   childDeclaredWithoutParent,
   explicitParentSessionId,
   isShortProbeRequest,
   isSessionSideCall,
   mergeStickyConfig,
 } from '../../src/lib/pool/sticky-router.mjs'
-import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { ProxyPool as BaseProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
+import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 
 function tmpDir(prefix = 'kin-sticky-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+// StickyRouter / ProxyPool 的存储是 PostgreSQL（SQLite 已移除），构造时必须拿到已打开的库。
+// 每个用例一个独立 schema 的库（旧版是每个 tmpDir 一个 SQLite 文件）：同一用例里的 router / pool
+// 共用它，所以“re-open 后仍可见”的用例（同一 dataDir 构造两次）保持成立。传入非全局的 `db`，
+// router 走的仍是原来的同步仓库路径，而不是全局库才会启用的 PG 异步模式。
+let fixture = null
+beforeEach(async () => {
+  if (!getTestPgUrl()) return
+  fixture = await openTestDatabase({ prefix: 'sticky_router' })
+})
+afterEach(async () => {
+  if (!fixture) return
+  // 用例末尾的 `r.db?.close?.()` 已先关过一次；`close()` 对重复关闭是幂等的。
+  await fixture.close()
+  fixture = null
+})
+
+function requireFixtureDb() {
+  if (!fixture) throw new Error('sticky-router tests need VM2API_TEST_PG_URL (PostgreSQL 18); run `npm run test:pg:up`')
+  return fixture.db
+}
+
+// 同名子类遮蔽导入名：用例里的 `new StickyRouter({ dataDir, ... })` / `new ProxyPool({ dataDir, ... })`
+// 一行都不用改，只是默认带上本用例的库。
+class StickyRouter extends BaseStickyRouter {
+  constructor(opts = {}) {
+    super({ db: requireFixtureDb(), ...opts })
+  }
+}
+
+class ProxyPool extends BaseProxyPool {
+  constructor(opts = {}) {
+    super({ db: requireFixtureDb(), ...opts })
+  }
 }
 
 test('string and header parent ids stay on one family and do not cross API keys', () => {

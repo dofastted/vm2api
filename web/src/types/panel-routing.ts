@@ -206,6 +206,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  /** Google/Gemini 上游 429 止损与 10 分钟会话封禁，默认 false（不拦截）。 */
+  gemini_429_block_enabled?: boolean
   session_block_copy_presets?: SessionBlockCopyPreset[]
   session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
@@ -290,6 +292,8 @@ export type JevInterceptConfig = {
   hard_regex_enabled: boolean
   /** GPT / Codex 请求是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
+  /** Google / Gemini 请求是否过拦截关卡，默认 false。 */
+  google_platform_enabled?: boolean
   /** 账号范围。空 = 所有账号都进关卡。平台+套餐与指定账号取并集。 */
   account_platform_plans: string[]
   account_types: string[]
@@ -314,6 +318,7 @@ export type JevInterceptConfig = {
     expand_base64: boolean
     strip_reminders: boolean
     openai_platform_enabled: boolean
+    google_platform_enabled?: boolean
     timeout_ms: number
     prescreen?: {
       enabled: boolean
@@ -375,6 +380,9 @@ export type NotifyEvents = {
   anthropic_400_burst?: boolean
   platform_error_spike?: boolean
   server_resource_high?: boolean
+  subscription_expiring?: boolean
+  api_key_expiring?: boolean
+  crag_license_expiring?: boolean
 }
 
 export type NotifyQuietHoursConfig = {
@@ -400,6 +408,9 @@ export type NotifyThresholdsConfig = {
   cpu_pct: number
   mem_pct: number
   disk_pct: number
+  subscription_expiry_warn_days?: number
+  api_key_expiry_warn_days?: number
+  crag_license_expiry_warn_days?: number
 }
 
 export type NotifyReportSchedule = {

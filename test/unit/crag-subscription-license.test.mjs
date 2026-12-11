@@ -704,6 +704,17 @@ test('remote KVM keeps the upstream normalized identity and signed subscription 
   )
 })
 
+test('a slot id that cannot own a license directory has no permit to release (so it can still be deleted)', (t) => {
+  // No fixture: before the fix this threw license_unconfigured from cragLicenseDirectory.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-odd-id-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const id of ['-1', '_x']) {
+    const vm = { id, dataplane: 'crag', runtime: { type: 'kvm' } }
+    assert.equal(readCragSubscriptionReleaseCandidate(root, vm, 'a'.repeat(64)), null)
+    assert.throws(() => cragLicenseDirectory(root, vm), { code: 'license_unconfigured' })
+  }
+})
+
 test('explicit installation can authenticate an old host permit against the current trusted issuer without trusting a partial installed tree', (t) => {
   const { root, vm, hostId, permit, machineCode } = fixture(t)
   const installed = path.join(root, 'vms', vm.id, 'cli-home', '.kin', 'crag-v2')

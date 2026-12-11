@@ -4,11 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { filterModelsForPoolAccess, resolvePoolAccessForKey } from '../../src/lib/admin/key-scope.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createSchedulerPoolsHandler } from '../../src/lib/admin/scheduler-pools-routes.mjs'
-import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import {
+  DEFAULT_ANTHROPIC_PRESET_POOLS,
+  DEFAULT_PRESET_POOLS_SETTING_KEY,
+  SchedulerPoolsRepo,
+  seedDefaultAnthropicPools,
+} from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 
 function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'admin', userId = 'u-admin' } = {}) {
@@ -21,14 +27,15 @@ function makeRequest(method, urlPath, body = null, { role = 'admin', user = 'adm
   return req
 }
 
-function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
+async function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-'))
   const vmsDir = path.join(dir, 'vms')
   fs.mkdirSync(vmsDir, { recursive: true })
   for (const vm of vms) {
     fs.writeFileSync(path.join(vmsDir, `${vm.id}.json`), JSON.stringify(vm, null, 2))
   }
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_harness' })
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
   const repo = new SchedulerPoolsRepo(apiKeyStore.db)
   const apiEndpointStore = {
     listRaw: () => endpoints,
@@ -81,9 +88,9 @@ function makeHarness({ vms = [], endpoints = [], geminiEnvs = [] } = {}) {
     return res
   }
 
-  const cleanup = () => {
+  const cleanup = async () => {
     try {
-      apiKeyStore.db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -150,7 +157,7 @@ const SAMPLE_GEMINI = [
 ]
 
 test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallback chain guards', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Create with minimal body verifies v4 locked defaults
     const c1 = await h.callPool('POST', '/api/panel/pools', {
@@ -322,12 +329,12 @@ test('pools CRUD enforces v4 locked defaults, filters, prompt rules, and fallbac
     assert.equal(upstreamGuard.status, 400)
     assert.equal(upstreamGuard.body.error.code, 'fallback_cross_prompt_forbidden')
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cli-node reject, exclusive reject, and telemetry', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     const pOff = (
       await h.callPool('POST', '/api/panel/pools', {
@@ -409,12 +416,12 @@ test('PUT /api/panel/pools/:id/members enforces D1 CRAG cross-prompt warning, cl
     assert.equal(penalized.cooldown_until_ms, futureMs)
     assert.equal(detail.body.data.pool.healthy_members, 1)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, and pool key bindings preserve Fail-Closed', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const p1 = (await h.callPool('POST', '/api/panel/pools', { name: 'Pool 1', provider_scope: 'anthropic' })).body.data
       .pool
@@ -536,12 +543,12 @@ test('pool deletion guard (409 / migrate / force), sticky reset & admin routes, 
     assert.equal(afterForceKey.pool_binding_mode, 'strict_pool')
     assert.equal((await h.callPool('GET', `/api/panel/scheduler/sticky?pool_id=${p2.id}`)).body.data.items.length, 0)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, and /api/panel/api-keys pool bindings', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
+  const h = await makeHarness({ vms: SAMPLE_VMS, endpoints: SAMPLE_ENDPOINTS, geminiEnvs: SAMPLE_GEMINI })
   try {
     // Non-admin blocked on /api/panel/pools and /api/panel/scheduler/sticky
     for (const role of ['user', 'super']) {
@@ -633,12 +640,12 @@ test('panel-routes wires /api/panel/pools RBAC, /api/panel/vm-pools thin sync, a
     assert.equal(delLegacy.status, 200)
     assert.equal(h.repo.get(legacyId), null)
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
-test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', () => {
-  const h = makeHarness()
+test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed, X-VM2API-Pool, owner/model intersection, and trusted JEV downgrade', async () => {
+  const h = await makeHarness()
   try {
     const mainPool = h.repo.insert({
       id: 'pool_main_1',
@@ -882,12 +889,12 @@ test('resolvePoolAccessForKey and filterModelsForPoolAccess enforce Fail-Closed,
     const filteredGoogle = filterModelsForPoolAccess(googleCatalog, gemAccess, { geminiEnvs: SAMPLE_GEMINI })
     assert.deepEqual(filteredGoogle.models, [{ name: 'models/gemini-2.5-pro' }])
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 3P, gemini key bare claude, ep.prefix, m.name, and official preset catalogs', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const agGeminiEnvs = [
       {
@@ -905,7 +912,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
       { node_type: 'codex_vm', node_id: 'vm-codex-1' },
     ])
 
-    // 1. ag-* is classified as 'gemini': VM-only pool must NOT match ag-claude-*; gemini_env matches raw upstream slug
+    // 1. anti-claude-* is classified as 'gemini': VM-only pool must NOT match anti-claude-*; gemini_env matches raw upstream slug
     const allKey = h.apiKeyStore.create({ name: 'all-key', group_type: 'all' })
     h.repo.setKeyBindings(allKey.id, [vmPool.id, gemPool.id], {
       defaultPoolId: vmPool.id,
@@ -917,7 +924,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     const vmAgDenied = resolvePoolAccessForKey({
       key: allKeyRec,
       requestedPoolId: vmPool.id,
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       vms: SAMPLE_VMS,
     })
@@ -927,7 +934,7 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     const gemAgAllowed = resolvePoolAccessForKey({
       key: allKeyRec,
       requestedPoolId: gemPool.id,
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       geminiEnvs: agGeminiEnvs,
     })
@@ -945,20 +952,38 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
     assert.equal(allKeyBareClaudeDenied.ok, false)
     assert.equal(allKeyBareClaudeDenied.reason, 'empty_intersection')
 
-    // Dedicated group_type='gemini' key CAN route bare claude-* (Antigravity 3P) through gemini_env
+    // Dedicated group_type='gemini' key MUST NOT route bare claude-* or legacy ag-claude-*; must use anti-claude-*
     const gemOnlyKey = h.apiKeyStore.create({ name: 'gem-only-key', group_type: 'gemini' })
     h.repo.setKeyBindings(gemOnlyKey.id, [gemPool.id], { defaultPoolId: gemPool.id, bindingMode: 'strict_pool' })
     h.apiKeyStore.reload()
     const gemOnlyRec = h.apiKeyStore.getById(gemOnlyKey.id)
 
-    const gemBareClaudeOk = resolvePoolAccessForKey({
+    const gemBareClaudeDenied = resolvePoolAccessForKey({
       key: gemOnlyRec,
       model: 'claude-sonnet-4-6-high',
       poolsRepo: h.repo,
       geminiEnvs: agGeminiEnvs,
     })
-    assert.equal(gemBareClaudeOk.ok, true)
-    assert.deepEqual(gemBareClaudeOk.allowedGeminiEnvIds, ['gem-ag-1'])
+    assert.equal(gemBareClaudeDenied.ok, false)
+    assert.equal(gemBareClaudeDenied.reason, 'empty_intersection')
+
+    const gemLegacyAgClaudeDenied = resolvePoolAccessForKey({
+      key: gemOnlyRec,
+      model: 'ag-claude-sonnet-4-6-high',
+      poolsRepo: h.repo,
+      geminiEnvs: agGeminiEnvs,
+    })
+    assert.equal(gemLegacyAgClaudeDenied.ok, false)
+    assert.equal(gemLegacyAgClaudeDenied.reason, 'empty_intersection')
+
+    const gemAntiClaudeOk = resolvePoolAccessForKey({
+      key: gemOnlyRec,
+      model: 'anti-claude-sonnet-4-6-high',
+      poolsRepo: h.repo,
+      geminiEnvs: agGeminiEnvs,
+    })
+    assert.equal(gemAntiClaudeOk.ok, true)
+    assert.deepEqual(gemAntiClaudeOk.allowedGeminiEnvIds, ['gem-ag-1'])
 
     // 2. api_endpoint: supports m.name (ApiEndpointsRepo shape), ep.prefix, and official kind='claude'/'openai' catalogs
     const apiEndpoints = [
@@ -1044,12 +1069,12 @@ test('Major #4: memberServesModel & endpointServesModel handle ag-* Antigravity 
       ['acme/sonnet-fast', 'claude-sonnet-4-5'],
     )
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on custom pool IDs and normalizes strict_pool group_type/allowed_vms', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const hexPool = h.repo.insert({ id: 'pool_a1b2c3d4', name: 'Hex Pool', provider_scope: 'anthropic' })
     const customPool = h.repo.insert({ id: 'pool_custom_openai', name: 'Custom OpenAI', provider_scope: 'openai' })
@@ -1096,12 +1121,12 @@ test('Major #5: POST/DELETE /api/panel/pools/:id/keys clears stale vm_pool_id on
     assert.equal(afterUnbind.vm_pool_id, null) // stale hexPool ID MUST be cleared when falling back to customPool
     assert.equal(afterUnbind.pool_binding_mode, 'strict_pool')
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabilities end-to-end', async () => {
-  const h = makeHarness({ vms: SAMPLE_VMS })
+  const h = await makeHarness({ vms: SAMPLE_VMS })
   try {
     const createRes = await h.callPool('POST', '/api/panel/pools', {
       name: 'KVM Required Pool',
@@ -1136,18 +1161,20 @@ test('POST/PATCH /api/panel/pools validates and persists required_runtime_capabi
     assert.equal(clearRes.status, 200)
     assert.deepEqual(clearRes.body.data.pool.required_runtime_capabilities, [])
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
 })
 
 test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch without Node StickyRouter state I/O or global/disk wipes (M1/M10)', async () => {
   const { createIssuedToolReplay, getSlotSessionEpoch } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sticky-del-sync-'))
+  let testDb = null
   try {
     const vmsDir = path.join(dir, 'vms')
     fs.mkdirSync(vmsDir, { recursive: true })
     fs.writeFileSync(path.join(vmsDir, 'vm-crag-1.json'), JSON.stringify(SAMPLE_VMS[0], null, 2))
-    const apiKeyStore = new ApiKeyStore({ dataDir: dir })
+    testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_sticky' })
+    const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
     const repo = new SchedulerPoolsRepo(apiKeyStore.db)
     const replay = createIssuedToolReplay()
     const pool = repo.insert({ id: 'pool_sticky_sync', name: 'Sticky Sync Pool', provider_scope: 'anthropic' })
@@ -1220,8 +1247,10 @@ test('DELETE /api/panel/scheduler/sticky clears targeted session replay/epoch wi
     )
     assert.equal(replay.stats().scopes, 1, 'bulk sticky delete must NOT wipe all issuedTools replay scopes')
 
-    apiKeyStore.db.close()
+    await testDb.close()
+    testDb = null
   } finally {
+    if (testDb) await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -1230,10 +1259,13 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pool-slot-code-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_slot_code' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
   fs.mkdirSync(path.join(dir, 'vms'), { recursive: true })
-  const apiKeyStore = new ApiKeyStore({ dataDir: dir })
-  t.after(() => apiKeyStore.db.close())
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
   const slotRegistry = createSlotIdentityRegistry({ db: apiKeyStore.db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db: apiKeyStore.db, slotRegistry, flushIntervalMs: 0 })
 
@@ -1326,7 +1358,7 @@ test('pool member projection exposes slot_code & email and /api/panel/credential
 })
 
 test('2-state pool projection exposes main_pool, available/restricted/unavailable counts, cache_first strategy, and Gemini weight/max_sessions', async () => {
-  const h = makeHarness({
+  const h = await makeHarness({
     vms: SAMPLE_VMS,
     geminiEnvs: [
       { id: 'gem-env-1', name: 'Gem 1', enabled: true, schedulable: true, weight: 30, models: ['gemini-2.5-pro'] },
@@ -1372,6 +1404,266 @@ test('2-state pool projection exposes main_pool, available/restricted/unavailabl
     assert.equal(p2.members[0].restricted, true)
     assert.ok(p2.members[0].restrict_reasons.includes('rate_limited_429'))
   } finally {
-    h.cleanup()
+    await h.cleanup()
   }
+})
+
+test('pool CRUD supports allowed_models persistence, PATCH atomic members update, and pool_model_not_allowed enforcement', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-models-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_pool_models' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    getVms: () => SAMPLE_VMS,
+    apiKeyStore,
+    apiEndpointStore: { listRaw: () => [], list: () => [], get: () => null },
+    geminiScheduler: { listEnvironments: () => [] },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  const created = await callPool('POST', '/api/panel/pools', {
+    name: 'Zero Legacy Pool',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+    allowed_models: ['@anthropic:legacy'],
+    members: [{ node_type: 'claude_vm', node_id: 'vm-crag-1', enabled: true }],
+  })
+  assert.equal(created.status, 201)
+  const pool = created.body.data.pool
+  assert.deepEqual(pool.allowed_models, ['@anthropic:legacy'])
+  assert.equal(pool.members.length, 1)
+
+  const patched = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    allowed_models: ['@anthropic:new', 'claude-sonnet-4-6'],
+    members: [{ node_type: 'claude_vm', node_id: 'vm-legacy-1', enabled: true, member_role: 'standby' }],
+  })
+  assert.equal(patched.status, 200)
+  assert.deepEqual(patched.body.data.pool.allowed_models, ['@anthropic:new', 'claude-sonnet-4-6'])
+  assert.equal(patched.body.data.pool.members.length, 1)
+  assert.equal(patched.body.data.pool.members[0].node_id, 'vm-legacy-1')
+  assert.equal(patched.body.data.pool.members[0].member_role, 'standby')
+
+  const denied = resolvePoolAccessForKey({
+    key: {
+      id: 'key-1',
+      pool_binding_mode: 'strict_pool',
+      default_pool_id: pool.id,
+      allowed_pool_ids: [pool.id],
+    },
+    poolsRepo: repo,
+    vms: SAMPLE_VMS,
+    model: 'claude-opus-5',
+  })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.reason, 'pool_model_not_allowed')
+
+  const bad = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    allowed_models: 'not-an-array-or-invalid???',
+  })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.error.code, 'invalid_allowed_models')
+})
+
+test('seedDefaultAnthropicPools idempotency, standby no-op, deleted persistence, and POST /presets/reset preservation', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-presets-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_presets' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const repo = new SchedulerPoolsRepo(apiKeyStore.db)
+  let syncCalls = 0
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    apiKeyStore,
+    getVms: () => [{ id: 'vm-crag-1', name: 'CRAG 1', platform: 'anthropic', prompt_mask_override: 'on' }],
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => [] },
+    schedulerRuntime: {
+      syncConfigNow: async () => {
+        syncCalls += 1
+      },
+    },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  // Standby must perform zero DB reads/writes.
+  const standbyPoisonDb = {
+    prepare() {
+      throw new Error('standby must not query database')
+    },
+  }
+  const standbyRes = seedDefaultAnthropicPools({ db: standbyPoisonDb, isStandby: true })
+  assert.equal(standbyRes.skipped, true)
+  assert.equal(standbyRes.reason, 'standby')
+  assert.equal(standbyRes.created, 0)
+  assert.equal(standbyRes.restored, 0)
+
+  // First seed creates the 3 default Anthropic preset pools.
+  const first = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(first.skipped, false)
+  assert.equal(first.created, DEFAULT_ANTHROPIC_PRESET_POOLS.length)
+  assert.equal(first.pools.length, 3)
+
+  const minimal = repo.get('preset_anthropic_official_minimal')
+  const full = repo.get('preset_anthropic_official_full')
+  const zero = repo.get('preset_anthropic_zero_inject')
+  assert.equal(minimal?.system_prompt_mode, 'official')
+  assert.equal(minimal?.system_prompt_preset, 'official')
+  assert.equal(full?.system_prompt_mode, 'official')
+  assert.equal(full?.system_prompt_preset, 'official_full')
+  assert.equal(zero?.system_prompt_mode, 'zero_inject')
+
+  // Second seed is idempotent.
+  const second = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(second.created, 0)
+
+  // Deleting a seeded pool stays deleted across restarts without forceReset.
+  await callPool('DELETE', '/api/panel/pools/preset_anthropic_zero_inject')
+  assert.equal(repo.get('preset_anthropic_zero_inject'), null)
+  const afterDelete = seedDefaultAnthropicPools({ db: apiKeyStore.db, isStandby: false })
+  assert.equal(afterDelete.created, 0)
+  assert.equal(repo.get('preset_anthropic_zero_inject'), null)
+
+  // Customize minimal preset's members, allowed_models, prompt_mask_mode, API key binding, and prompt_mode.
+  const patchRes = await callPool('PATCH', '/api/panel/pools/preset_anthropic_official_minimal', {
+    allowed_models: ['@anthropic:legacy'],
+    prompt_mask_mode: 'on',
+    system_prompt_mode: 'override',
+    system_prompt_text: 'temporary user override',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-crag-1', enabled: true, prompt_mask_override: 'off' }],
+  })
+  assert.equal(patchRes.status, 200)
+  const createdKey = apiKeyStore.create({ name: 'preset-key' })
+  repo.setKeyBindings(createdKey.id, ['preset_anthropic_official_minimal'], {
+    defaultPoolId: 'preset_anthropic_official_minimal',
+    bindingMode: 'strict_pool',
+  })
+
+  // Operator-triggered reset recreates deleted preset and restores preset prompt defaults,
+  // while preserving members, allowed_models, prompt_mask_mode, and API key bindings.
+  const resetRes = await callPool('POST', '/api/panel/pools/presets/reset', {})
+  assert.equal(resetRes.status, 200)
+  assert.equal(resetRes.body.data.created, 1)
+  assert.ok(resetRes.body.data.restored >= 1)
+  assert.ok(syncCalls >= 1)
+
+  const recreatedZero = repo.get('preset_anthropic_zero_inject')
+  assert.equal(recreatedZero?.system_prompt_mode, 'zero_inject')
+
+  const restoredMinimal = repo.get('preset_anthropic_official_minimal')
+  assert.equal(restoredMinimal.system_prompt_mode, 'official')
+  assert.equal(restoredMinimal.system_prompt_preset, 'official')
+  assert.equal(restoredMinimal.prompt_mask_mode, 'on')
+  assert.deepEqual(restoredMinimal.allowed_models, ['@anthropic:legacy'])
+  assert.equal(restoredMinimal.members.length, 1)
+  assert.equal(restoredMinimal.members[0].node_id, 'vm-crag-1')
+  assert.equal(restoredMinimal.members[0].prompt_mask_override, 'off')
+
+  const bound = repo.listBindingsByKey(createdKey.id)
+  assert.ok(bound.some((b) => b.pool_id === 'preset_anthropic_official_minimal'))
+  const seedSetting = apiKeyStore.db
+    .prepare('SELECT value FROM settings WHERE key = ?')
+    .get(DEFAULT_PRESET_POOLS_SETTING_KEY)
+  assert.ok(seedSetting?.value)
+})
+
+test('pool prompt_mask_mode and member prompt_mask_override CRUD + validation + provider locking', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sched-m1b-mask-crud-'))
+  const testDb = await openTestDatabase({ dataDir: dir, prefix: 'sched_m1b_mask_crud' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const apiKeyStore = new ApiKeyStore({ dataDir: dir, db: testDb.db })
+  const handler = createSchedulerPoolsHandler({
+    getDb: () => apiKeyStore.db,
+    apiKeyStore,
+    getVms: () => [
+      { id: 'vm-mask-on', name: 'VM On', platform: 'anthropic', prompt_mask_override: 'on' },
+      { id: 'vm-codex-1', name: 'Codex 1', platform: 'openai', family: 'codex', codex_kernel: true },
+    ],
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => [] },
+    json: (_res, status, payload) => ({ status, body: payload }),
+    readBody,
+  })
+  const callPool = async (method, urlPath, body = null) => {
+    const req = makeRequest(method, urlPath, body)
+    const u = new URL(`http://localhost${urlPath}`)
+    return handler(req, {}, u.pathname, u)
+  }
+
+  const badMode = await callPool('POST', '/api/panel/pools', {
+    name: 'Bad Mask Mode Pool',
+    provider_scope: 'anthropic',
+    prompt_mask_mode: 'always',
+  })
+  assert.equal(badMode.status, 400)
+  assert.equal(badMode.body.error.code, 'invalid_prompt_mask_mode')
+
+  const badMember = await callPool('POST', '/api/panel/pools', {
+    name: 'Bad Member Mask Pool',
+    provider_scope: 'anthropic',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'bad' }],
+  })
+  assert.equal(badMember.status, 400)
+  assert.equal(badMember.body.error.code, 'invalid_prompt_mask_override')
+
+  const created = await callPool('POST', '/api/panel/pools', {
+    name: 'Mask Enabled Pool',
+    provider_scope: 'anthropic',
+    prompt_mask_mode: 'on',
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'off' }],
+  })
+  assert.equal(created.status, 201)
+  const pool = created.body.data.pool
+  assert.equal(pool.prompt_mask_mode, 'on')
+  assert.equal(pool.members[0].prompt_mask_override, 'off')
+  assert.equal(pool.members[0].slot_prompt_mask_override, 'on')
+
+  const updated = await callPool('PATCH', `/api/panel/pools/${pool.id}`, {
+    prompt_mask_mode: 'off',
+  })
+  assert.equal(updated.status, 200)
+  assert.equal(updated.body.data.pool.prompt_mask_mode, 'off')
+
+  const putMembers = await callPool('PUT', `/api/panel/pools/${pool.id}/members`, {
+    members: [{ node_type: 'claude_vm', node_id: 'vm-mask-on', prompt_mask_override: 'inherit' }],
+  })
+  assert.equal(putMembers.status, 200)
+  assert.equal(putMembers.body.data.pool.members[0].prompt_mask_override, null)
+  assert.equal(putMembers.body.data.pool.members[0].slot_prompt_mask_override, 'on')
+
+  // OpenAI / Google pools lock prompt_mask_mode to 'off'.
+  const openaiPool = await callPool('POST', '/api/panel/pools', {
+    name: 'OpenAI Locked Mask',
+    provider_scope: 'openai',
+    prompt_mask_mode: 'on',
+    members: [{ node_type: 'codex_vm', node_id: 'vm-codex-1' }],
+  })
+  assert.equal(openaiPool.status, 201)
+  assert.equal(openaiPool.body.data.pool.prompt_mask_mode, 'off')
 })

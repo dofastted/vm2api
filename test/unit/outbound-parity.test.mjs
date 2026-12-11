@@ -3,11 +3,17 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   applyCrsUnofficialPersona,
   isOfficialClaudeCodeTraffic,
   CRS_OFFICIAL_SYSTEM,
 } from '../../src/lib/identity/crs-persona.mjs'
+import {
+  deriveSlotMachineProfile,
+  shouldEnable3OsMachineProfile,
+} from '../../src/lib/identity/slot-machine-profile.mjs'
+import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 import { storeAccountHeaders, resolveCrsHeaders } from '../../src/lib/identity/crs-headers.mjs'
 import { sanitizeInboundBody, defaultSeedPolicy } from '../../src/lib/protocol/seed-policy.mjs'
 import {
@@ -46,7 +52,7 @@ test('CLI hop normalizes markers added after a caller 5m marker', () => {
 test('saved entrypoint overrides stale slot and caller UAs on both outbound boundaries', () => {
   const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
   const routing = { compatibility: { cc_entrypoint: 'cli' } }
-  const identity = { userAgent: 'claude-cli/2.1.321 (external, sdk-cli)' }
+  const identity = { userAgent: 'claude-cli/2.1.337 (external, sdk-cli)' }
   const reqHeaders = { 'user-agent': 'claude-cli/9.9.9 (external, vscode)' }
   for (const slotIdentity of [identity, {}]) {
     for (const entrypoint of ['cli', 'sdk-cli', 'cli']) {
@@ -54,12 +60,12 @@ test('saved entrypoint overrides stale slot and caller UAs on both outbound boun
       const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
       const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
       for (const outbound of [envelope, worker]) {
-        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.321 (external, ${entrypoint})`)
+        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.337 (external, ${entrypoint})`)
         assert.equal(outbound.headers['x-stainless-lang'], 'js')
       }
     }
   }
-  assert.equal(identity.userAgent, 'claude-cli/2.1.321 (external, sdk-cli)')
+  assert.equal(identity.userAgent, 'claude-cli/2.1.337 (external, sdk-cli)')
 })
 
 test('entrypoint selection leaves inference-only credential headers unchanged', () => {
@@ -431,4 +437,62 @@ test('identical server tools are deduped and conflicting names are rejected loca
       }),
     (error) => error.status === 400 && error.body.error.code === 'invalid_tool_name',
   )
+})
+
+test('CC 2.1.337 + CRAG 6.0.17 + KVM SSOT golden baseline stays locked across payload.json, machine profile gating, and KVM kernel.json', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const baseline = JSON.parse(
+    fs.readFileSync(
+      path.join(repoRoot, 'scripts', 'protocol-baseline', 'golden', 'cc-2.1.337-crag-6.0.17-baseline.json'),
+      'utf8',
+    ),
+  )
+  const payload = JSON.parse(fs.readFileSync(path.join(repoRoot, 'deploy', 'payload.json'), 'utf8'))
+
+  assert.equal(payload.crag_release, baseline.crag_release)
+  assert.equal(payload.crag_authorization?.issuer_public_key_id, baseline.authorization_public_key_id)
+  assert.equal(payload.crag_authorization?.payload_key_id, baseline.payload_key_id)
+
+  assert.equal(baseline.kvm_ssot.forbid_3os_machine_profile_on_kvm, true)
+  assert.equal(shouldEnable3OsMachineProfile({ runtime: { type: 'kvm' } }, { forceReseed: true }), false)
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-baseline-kvm-'))
+  try {
+    const staleProfile = deriveSlotMachineProfile({
+      accountUuid: '33333333-4444-4555-8666-777777777777',
+      email: 'baseline-kvm@example.com',
+      osFamily: 'linux',
+    })
+    const written = writeKernelConfig(
+      tmpRoot,
+      {
+        id: 'vm-baseline-kvm',
+        kernel: 'crag-debian13',
+        runtime: { type: 'kvm', mode: 'custom-erofs' },
+        dataplane: 'crag',
+        crag_kernel_version: 'v2',
+        machine_profile: staleProfile,
+        seed_policy: { telemetry_disabled: false },
+      },
+      {
+        routing: { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } },
+        capabilities: ['slot_machine_profile_v1'],
+        token: 'tok-baseline-kvm',
+        publish: false,
+      },
+    )
+    const kernelDoc = JSON.parse(fs.readFileSync(written.configPath, 'utf8'))
+    assert.equal(kernelDoc.runtime_kind, 'kvm')
+    assert.equal(kernelDoc.machine_profile, undefined)
+    assert.equal(kernelDoc.telemetry?.enabled, true)
+    assert.equal(kernelDoc.telemetry?.dmi_dir, undefined)
+    assert.equal(kernelDoc.telemetry?.identity, undefined)
+    if (baseline.kvm_ssot.forbid_apt_and_stale_kernel) {
+      const serialized = JSON.stringify(kernelDoc)
+      assert.equal(serialized.includes('6.1.0-31-amd64'), false)
+      assert.equal(serialized.includes('"apt"'), false)
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
 })

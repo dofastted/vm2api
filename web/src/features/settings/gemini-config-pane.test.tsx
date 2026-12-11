@@ -14,6 +14,12 @@ import {
   resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
 } from './gemini-config-pane'
+import {
+  formatTransportLabel,
+  GoogleAiPlanAccountCard,
+  normalizeGoogleAiPlanStatus,
+  resolveOAuthPollOutcome,
+} from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 
 const slotFixture = vi.hoisted(() => ({
@@ -473,4 +479,91 @@ it('wires GEMINI_INVENTORY_KEY to GET /api/panel/gemini instead of 404 /api/pane
 
   await slotFixture.inventoryQueryFn!({ signal: new AbortController().signal })
   expect(requestedUrls).toEqual(['/api/panel/gemini'])
+})
+
+it('renders Rust Google AI Plan standalone section, endpoints, and per-account transport switcher', () => {
+  expect(normalizeGoogleAiPlanStatus(null)).toBeNull()
+  expect(normalizeGoogleAiPlanStatus({ available: true })).toBeNull()
+  const normalized = normalizeGoogleAiPlanStatus({
+    ok: true,
+    runtime: 'rust',
+    config: {
+      enabled: true,
+      default_transport: 'auto_fallback',
+      user_agent: 'custom-pi/1.0',
+      oauth_client_secret: '********',
+    },
+    ready_account_count: 2,
+    accounts: {
+      'gem-oauth-1': {
+        credential: {
+          bound: true,
+          ready: true,
+          email: 'ultra@example.com',
+          reauth_required: false,
+          has_dpop_key: true,
+        },
+        transport_mode: 'google_ai_plan',
+        effective_transport: 'google_ai_plan',
+        standalone: false,
+      },
+    },
+    standalone_environments: [],
+  })
+  expect(normalized?.runtime).toBe('rust')
+  expect(normalized?.config.user_agent).toBe('custom-pi/1.0')
+  expect(normalized?.endpoints.interactions).toBe(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(normalized?.ready_account_count).toBe(2)
+  expect(formatTransportLabel('inherit')).toBe('继承全局默认')
+  expect(formatTransportLabel('google_ai_plan')).toBe('官方 Google AI Plan')
+  expect(formatTransportLabel('auto_fallback')).toContain('自动回退')
+
+  const paneHtml = renderToStaticMarkup(
+    <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+  )
+  expect(paneHtml).toContain('官方转发链路（Google AI Plan / pi 协议）')
+  expect(paneHtml).toContain('Rust Native')
+  expect(paneHtml).toContain(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
+  expect(paneHtml).toContain('新增独立账号')
+
+  const accountCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard envId='gem-oauth-1' />
+  )
+  expect(accountCardHtml).toContain('本账号请求链路')
+  expect(accountCardHtml).toContain('原生 CRAGGemini')
+  expect(accountCardHtml).toContain('官方 Google AI Plan')
+  expect(accountCardHtml).toContain('优先官方自动回退')
+  expect(accountCardHtml).toContain('开始 Google AI Plan 授权')
+
+  const standaloneCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard
+      envId='gap-standalone-1'
+      standalone
+      title='Ultra-01 (gap-standalone-1)'
+    />
+  )
+  expect(standaloneCardHtml).toContain('独立接入账号')
+  expect(standaloneCardHtml).not.toContain('本账号请求链路')
+
+  // OAuth polling transitions strictly follow session.state (never pre-existing credential.ready).
+  expect(resolveOAuthPollOutcome({ state: 'pending' })).toEqual({
+    kind: 'pending',
+  })
+  expect(resolveOAuthPollOutcome(null)).toEqual({ kind: 'pending' })
+  expect(resolveOAuthPollOutcome({ state: 'completed' })).toEqual({
+    kind: 'completed',
+  })
+  expect(
+    resolveOAuthPollOutcome({ state: 'failed', error: 'missing scope' })
+  ).toEqual({ kind: 'failed', message: 'missing scope' })
+  expect(resolveOAuthPollOutcome({ state: 'expired' })).toEqual({
+    kind: 'expired',
+    message: 'Google AI Plan 授权会话已超时，请重新发起',
+  })
 })

@@ -97,6 +97,7 @@ pub struct AtomicNodeFast {
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
+    pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
@@ -120,6 +121,7 @@ impl Default for AtomicNodeFast {
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
+            quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
@@ -201,6 +203,12 @@ impl AtomicNodeFast {
     }
 
     #[inline]
+    pub fn live_quota_reset_7d_at_ms(&self) -> Option<u64> {
+        let ms = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+        (ms > 0).then_some(ms)
+    }
+
+    #[inline]
     pub fn snapshot_metrics_fast(&self, cap: &NodeCapacityConfig) -> NodeMetricsSnapshot {
         let (in_f, ext, cached_max, flags) = self.load_packed();
         let eff_max = if cached_max == u16::MAX {
@@ -256,6 +264,10 @@ pub struct NodeMutable {
     pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
+    /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
+    /// shared account whose Google AI Plan OAuth is ready) so CRAG seat license expiry does
+    /// not block scheduling without mutating the underlying `crag_license_ok` telemetry bit.
+    pub bypass_crag_license_gate: bool,
     pub temp_unschedulable_until_ms: Option<u64>,
     pub temp_unschedulable_reason: Option<CompactString>,
     /// Set after any telemetry update to `temp_unschedulable_until_ms` (park, clear, or `0`).
@@ -323,6 +335,7 @@ impl Default for NodeMutable {
             daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
+            bypass_crag_license_gate: false,
             temp_unschedulable_until_ms: None,
             temp_unschedulable_reason: None,
             temp_park_live_authoritative: false,
@@ -368,6 +381,19 @@ impl Default for NodeMutable {
 
 impl NodeMutable {
     #[inline]
+    pub fn effective_crag_license_ok(&self) -> bool {
+        self.crag_license_ok || self.bypass_crag_license_gate
+    }
+
+    #[inline]
+    pub fn effective_schedulable(&self) -> bool {
+        self.schedulable
+            || (self.bypass_crag_license_gate
+                && !self.dataplane_locked_unschedulable
+                && is_crag_side_unschedulable_reason(self.unschedulable_reason.as_deref()))
+    }
+
+    #[inline]
     pub fn has_committed_in_flight(&self) -> bool {
         !self.committed_leases.is_empty()
     }
@@ -377,7 +403,7 @@ impl NodeMutable {
         if self.kernel_busy {
             f |= FLAG_KERNEL_BUSY;
         }
-        if !self.schedulable {
+        if !self.effective_schedulable() {
             f |= FLAG_UNSCHEDULABLE;
         }
         if self.permanent_unschedulable {
@@ -389,7 +415,7 @@ impl NodeMutable {
         if !self.proxy_ready {
             f |= FLAG_PROXY_NOT_READY;
         }
-        if !self.crag_license_ok {
+        if !self.effective_crag_license_ok() {
             f |= FLAG_LICENSE_INVALID;
         }
         if self.host_memory_pressure {
@@ -470,6 +496,8 @@ impl NodeMutable {
             (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
         );
+        fast.quota_reset_7d_at_ms
+            .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         let max_recent = self
@@ -574,6 +602,8 @@ impl NodeMutable {
         source: TelemetrySource,
     ) -> bool {
         let mut became_freer = false;
+        let prev_eff_sched = self.effective_schedulable();
+        let prev_eff_lic = self.effective_crag_license_ok();
 
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
@@ -789,6 +819,11 @@ impl NodeMutable {
                 }
                 self.kernel_busy = v;
             }
+        }
+        if (!prev_eff_sched && self.effective_schedulable())
+            || (!prev_eff_lic && self.effective_crag_license_ok())
+        {
+            became_freer = true;
         }
         became_freer
     }
@@ -1084,6 +1119,16 @@ impl NodeRuntimeState {
         Self::default()
     }
 
+    #[inline]
+    pub fn live_quota_reset_7d_at_ms(&self) -> Option<u64> {
+        let (_, _, _, flags) = self.fast.load_packed();
+        if (flags & FLAG_COLD_INSPECT) != 0 {
+            self.inner.lock().quota_reset_7d_at_ms
+        } else {
+            self.fast.live_quota_reset_7d_at_ms()
+        }
+    }
+
     pub fn apply_telemetry_synced(&self, upd: &NodeTelemetryUpdate) -> bool {
         self.apply_telemetry_scoped_synced(upd, false, TelemetrySource::Full)
     }
@@ -1120,6 +1165,18 @@ impl NodeRuntimeState {
         st.model_allowlist_live_authoritative = false;
         st.model_allowlist_live.clear();
         st.sync_fast(&self.fast);
+    }
+
+    pub fn set_bypass_crag_license_gate(&self, bypass: bool) -> bool {
+        let mut st = self.inner.lock();
+        if st.bypass_crag_license_gate == bypass {
+            return false;
+        }
+        let was_ok = st.effective_crag_license_ok() && st.effective_schedulable();
+        st.bypass_crag_license_gate = bypass;
+        let now_ok = st.effective_crag_license_ok() && st.effective_schedulable();
+        st.sync_fast(&self.fast);
+        !was_ok && now_ok
     }
 
     pub fn snapshot_metrics(&self, node_cfg: &BackendNodeConfig) -> NodeMetricsSnapshot {
@@ -1216,6 +1273,38 @@ impl NodeMetricsSnapshot {
     }
 }
 
+/// Returns `true` when `schedulable = false` telemetry stems strictly from CRAGGemini-side
+/// readiness/auth status (e.g. `disabled`, `auth_unverified`, `auth_disabled`, `env_not_ready`,
+/// `oauth_runtime_issue`, `oauth_imported`, `crag_license_invalid`, `env_*`) rather than an
+/// explicit operator disable (`manual_off`, `schedulable_false`, `manual_disabled`), ban, or
+/// proxy failure.
+pub fn is_crag_side_unschedulable_reason(reason: Option<&str>) -> bool {
+    let Some(raw) = reason else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "manual_off" | "schedulable_false" | "manual_disabled"
+        )
+        || lower.contains("ban")
+        || lower.contains("ineligible")
+        || lower.contains("proxy")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "disabled"
+            | "env_not_ready"
+            | "oauth_runtime_issue"
+            | "oauth_imported"
+            | "crag_license_invalid"
+    ) || lower.starts_with("auth_")
+        || lower.starts_with("env_")
+}
+
 pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {
     let lower = reason.unwrap_or("").trim().to_ascii_lowercase();
     lower == "auth_dead"
@@ -1228,6 +1317,12 @@ pub fn is_dataplane_hard_unschedulable_reason(reason: Option<&str>) -> bool {
         || lower.contains("revoked")
         || lower.contains("invalid_grant")
         || lower.contains("hard_fault")
+        || lower.contains("verification_required")
+        || lower.contains("verify_account")
+        || lower.contains("validation_required")
+        || lower.contains("location_unsupported")
+        || lower.contains("ineligible")
+        || lower.contains("client_unsupported")
 }
 
 fn is_quota_park_reason(reason: Option<&str>) -> bool {

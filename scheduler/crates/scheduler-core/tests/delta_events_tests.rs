@@ -90,6 +90,7 @@ fn standby_role_strictly_forbids_persistence_drain() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let err = eng
@@ -118,6 +119,7 @@ fn bootstrap_hydrates_live_sticky_without_dirtying_and_skips_expired() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     assert_eq!(resp.sticky_loaded, 1);
     assert_eq!(
@@ -147,6 +149,7 @@ fn delete_sticky_filters_accurately_and_emits_delete_deltas() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let del = eng.delete_sticky(&StickyQuery {
@@ -178,6 +181,7 @@ fn sync_config_is_monotonic_and_idempotent() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let stale = eng.sync_config(ConfigSyncRequest {
@@ -274,6 +278,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         }],
         ..Default::default()
@@ -324,6 +329,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             updated_at_ms: now,
         }],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     assert_eq!(eng.health().dirty_deltas, 0);
 
@@ -388,6 +394,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Clear commit deltas before testing delete_sticky watermark drain/ACK roundtrip.

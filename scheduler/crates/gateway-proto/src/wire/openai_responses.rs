@@ -2381,6 +2381,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::ThinkingSignature { .. }
             | FlatStreamEvent::TextSignature { .. }
+            | FlatStreamEvent::TextCitation { .. }
             | FlatStreamEvent::SearchResult { .. }
             | FlatStreamEvent::MediaOutput { .. } => {}
             FlatStreamEvent::ThinkingDelta { index, text } => {
