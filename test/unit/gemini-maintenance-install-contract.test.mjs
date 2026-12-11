@@ -185,7 +185,9 @@ original_is_dir = pathlib.Path.is_dir
 def fixture_lstat(p, *args, **kwargs):
     info = list(original_lstat(p, *args, **kwargs))
     info[4] = 1000 if str(p) == untrusted_owner else 0
-    if p == fixture.parent:
+    # The probe walks every ancestor up to /. Model them all as root-owned and not
+    # group/other-writable (the CI runner puts TMPDIR under /tmp, which is 1777).
+    if p != fixture and fixture.is_relative_to(p):
         info[0] &= ~0o022
     return os.stat_result(info)
 def fixture_read_bytes(p):
