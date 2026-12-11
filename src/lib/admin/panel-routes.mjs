@@ -11863,7 +11863,7 @@ export function createPanelHandler(ctx) {
             },
           })
         }
-        const result = proxyPool.importLines(text, {
+        const importOpts = {
           defaultScheme,
           fields: body.proxies || body.entries || null,
           host: body.host,
@@ -11871,7 +11871,13 @@ export function createPanelHandler(ctx) {
           username: body.username ?? body.user,
           password: body.password ?? body.pass,
           ownerUserId: ident.role === 'user' ? req.panelUserId : normalizeOwnerId(body.owner_user_id),
-        })
+        }
+        // Rows an outsider chose (a user's own, or anything through the integration API) must not
+        // point inside this network; admins keep importing loopback / private forwarders.
+        const guarded = ident.role === 'user' || Boolean(importOpts.ownerUserId) || Boolean(req[INTEGRATION_DELEGATED])
+        const result = guarded
+          ? await proxyPool.importLinesGuarded(text, importOpts)
+          : proxyPool.importLines(text, importOpts)
         let bound = null
         let worker = null
         let timezone = null
