@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.10-worker-cc337",
+  "release": "payload-2026.12.10-worker-deps-cc337",
   "crag_release": "payload-2026.12.11-crag-6.0.20",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -65,8 +65,8 @@
     {
       "path": "bin/kin-oauth-auth",
       "asset": "kin-oauth-auth",
-      "size": 11591864,
-      "sha256": "83d300d0f8d8b2406287802a7e5fe48bb11e8320c6f8d4001c47e3462b4b4129"
+      "size": 11923618,
+      "sha256": "e6a8ecb3d4e60d6854cb87e12a531bc16de203bf6451730ab6a56a5717902acd"
     },
     {
       "path": "bin/kin-computer",
@@ -77,26 +77,26 @@
     {
       "path": "bin/kin-worker",
       "asset": "kin-worker",
-      "size": 16353016,
-      "sha256": "552e02af0aae1701d6848aa606a2bbf563f50d57e2fbc219b132bc2a2c4bb548"
+      "size": 16850365,
+      "sha256": "d111d1342cf05af6182ccd0519b74aa7d71a97f63c2d3e3d58aa50c9bb624393"
     },
     {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 6291640,
-      "sha256": "c9198d38766ee2af21e6c98e7728607c0f5641b4f12e6c9b2cfc83f5f2941adf"
+      "size": 9542001,
+      "sha256": "f520e4c007c372febd6506ff0d0687f03bbc0be423da2df498fae667c8f49182"
     },
     {
       "path": "bin/kin-slot-gate",
       "asset": "kin-slot-gate",
-      "size": 5599416,
-      "sha256": "c1da073d67ba3611a58a46fcc4f9c14dca5fb3c637050fa8c35a35d27df33852"
+      "size": 8498145,
+      "sha256": "855dba38128b2cde23724e949ead13a19e146d49fce5cb6cf2db22624e71943d"
     },
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27951936,
-      "sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6"
+      "size": 28086408,
+      "sha256": "984e8b099c646660986dd7ffdc29bfacfd7eacb1b40a54b7d5dfce6c6145215f"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
