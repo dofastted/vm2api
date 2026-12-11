@@ -19021,6 +19021,337 @@ mod tests {
         srv_b.abort();
     }
 
+    /// R4/R5: a ban-triggered switch is queued for `slot_switch_enqueue_buffer_ms` and the new slot
+    /// only receives the request after the full slot-switch sanitize (foreign reasoning blob and
+    /// stale turn state stripped, session headers re-synced).
+    #[tokio::test]
+    async fn switch_queue_dispatch_only_after_full_sanitize() {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const BUFFER_MS: u64 = 120;
+
+        struct VmFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for VmFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound(
+                    path.display().to_string(),
+                ))
+            }
+        }
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        type Captured = Arc<Mutex<Vec<(Instant, BTreeMap<String, String>, String)>>>;
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let a_failed_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let b_captured: Captured = Arc::new(Mutex::new(Vec::new()));
+
+        let a_hits_srv = Arc::clone(&a_hits);
+        let a_failed_srv = Arc::clone(&a_failed_at);
+        let (url_a, srv_a) = spawn_qa_mock_server(move |req| {
+            let hits = Arc::clone(&a_hits_srv);
+            let failed_at = Arc::clone(&a_failed_srv);
+            async move {
+                let _ = req.into_body().collect().await;
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let sse = concat!(
+                        "event: response.output_item.done\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_a_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan a\"}],\"encrypted_content\":\"enc_owner_a_sq_1\"}}\n\n",
+                        "event: response.output_item.done\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_a_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A_OK\"}]}}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                    );
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(http_body_util::Full::new(Bytes::from(sse)))
+                        .unwrap()
+                } else {
+                    *failed_at.lock().unwrap() = Some(Instant::now());
+                    http::Response::builder()
+                        .status(503)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"error":{"type":"server_error","message":"upstream unavailable"}}"#,
+                        )))
+                        .unwrap()
+                }
+            }
+        })
+        .await;
+
+        let b_cap_srv = Arc::clone(&b_captured);
+        let (url_b, srv_b) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&b_cap_srv);
+            async move {
+                let arrived = Instant::now();
+                let mut hdrs_map = BTreeMap::new();
+                for (k, v) in req.headers() {
+                    if let Ok(vs) = v.to_str() {
+                        hdrs_map.insert(k.as_str().to_ascii_lowercase(), vs.to_owned());
+                    }
+                }
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                cap.lock().unwrap().push((
+                    arrived,
+                    hdrs_map,
+                    String::from_utf8_lossy(&body_bytes).into_owned(),
+                ));
+                let sse = concat!(
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_b_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"B_OK\"}]}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                );
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from(sse)))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let make_codex_node = |id: &str, tier: u16| BackendNodeConfig {
+            node_key: NodeKey::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let member = |id: &str, order: i32| PoolMemberConfig {
+            node_key: NodeKey::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            member_order: order,
+            prompt_mask_override: None,
+        };
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-codex-sq"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![make_codex_node("cvm-a", 10), make_codex_node("cvm-b", 5)],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
+                    slot_switch_enqueue_buffer_ms: BUFFER_MS,
+                    members: vec![member("cvm-a", 1), member("cvm-b", 2)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let vm = |id: &str, acct: &str, url: &str| gateway_store::VmRuntimeRecord {
+            vm_id: CompactString::from(id),
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            dataplane: CompactString::const_new("http_mock"),
+            account_id: Some(CompactString::from(acct)),
+            proxy_url: Some(url.to_owned()),
+            schedulable: true,
+            ..Default::default()
+        };
+        let fleet = Arc::new(VmFleetStore {
+            routing: json!({
+                "failover": { "max_account_switches": 3, "max_same_account_retries": 0 }
+            }),
+            vms: vec![
+                vm("cvm-a", "acct-codex-a", &url_a),
+                vm("cvm-b", "acct-codex-b", &url_b),
+            ],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-codex-sq"),
+            status: CompactString::const_new("active"),
+            ..Default::default()
+        };
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sq-1"));
+        hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));
+        hdrs.insert(
+            "x-codex-turn-state",
+            HeaderValue::from_static("stale-turn-state-token"),
+        );
+        let turn = |req_id: &'static str, input: Value| UnifiedRequestContext {
+            request_id: CompactString::const_new(req_id),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: hdrs.clone(),
+            raw_body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "prompt_cache_key": "sess-codex-sq-1",
+                    "input": input
+                }))
+                .unwrap(),
+            ),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let drain = |out: UnifiedExecutionOutcome| async move {
+            match out {
+                UnifiedExecutionOutcome::Stream(mut s) => {
+                    assert_eq!(s.status, StatusCode::OK);
+                    let mut buf = Vec::new();
+                    while let Some(c) = s.body_rx.recv().await {
+                        buf.extend_from_slice(&c);
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                }
+                other => panic!("expected Stream 200 OK, got {other:?}"),
+            }
+        };
+
+        // Turn 1 lands on cvm-a and records `enc_owner_a_sq_1 -> acct-codex-a`.
+        let out_t1 = runner
+            .execute_unified(turn(
+                "req-sq-t1",
+                json!([{ "role": "user", "content": "turn 1" }]),
+            ))
+            .await
+            .unwrap();
+        assert!(drain(out_t1).await.contains("A_OK"));
+
+        // Turn 2: cvm-a answers 503 -> 30s ban -> switch ticket -> buffer -> sanitize -> cvm-b.
+        let out_t2 = runner
+            .execute_unified(turn(
+                "req-sq-t2",
+                json!([
+                    { "role": "user", "content": "turn 1" },
+                    {
+                        "type": "reasoning",
+                        "id": "rs_a_1",
+                        "summary": [{ "type": "summary_text", "text": "plan a" }],
+                        "encrypted_content": "enc_owner_a_sq_1"
+                    },
+                    { "role": "user", "content": "turn 2" }
+                ]),
+            ))
+            .await
+            .unwrap();
+        assert!(drain(out_t2).await.contains("B_OK"));
+
+        assert_eq!(
+            eng.transient_ban_snapshot("codex_vm:cvm-a").1,
+            Some(scheduler_proto::TransientBanCause::Server5xx),
+            "the 503 must ban cvm-a for 30s"
+        );
+        let failed_at = a_failed_at.lock().unwrap().expect("cvm-a answered 503");
+        let b_reqs = b_captured.lock().unwrap();
+        assert_eq!(b_reqs.len(), 1, "exactly one dispatch to the new slot");
+        let (arrived, ref h0, ref b0) = b_reqs[0];
+        assert!(
+            arrived.duration_since(failed_at) >= Duration::from_millis(BUFFER_MS),
+            "the new slot must not be dispatched before the switch enqueue buffer"
+        );
+        let new_sid = h0.get("session-id").expect("session-id present").clone();
+        assert_eq!(h0.get("thread-id"), Some(&new_sid));
+        assert_ne!(new_sid, "old-caller-thread");
+        assert!(!h0.contains_key("x-codex-turn-state"));
+        assert!(
+            !b0.contains("enc_owner_a_sq_1"),
+            "foreign encrypted_content must be stripped before dispatch to the new slot"
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
     #[tokio::test]
     async fn anthropic_raw_sse_pre_commit_ping_then_error_silently_fails_over_to_second_account() {
         use http_body_util::BodyExt;

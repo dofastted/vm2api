@@ -20,8 +20,8 @@ use crate::idle_first::{self, Occupancy};
 use crate::lease::{ActiveLease, CachedLeaseReply, IDEMPOTENCY_TTL_MS};
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState, TransientBanHold};
 use crate::pool_queue::{
-    AdmissionTicket, AdmissionTicketGuard, CooldownWakeupHeap, PoolQueueTable, ReservedSlot,
-    TicketPriority,
+    AdmissionTicket, AdmissionTicketGuard, CooldownWakeupHeap, DepthCounter, PoolQueueTable,
+    ReservedSlot, TicketPriority,
 };
 use crate::session_gate::{GateHoldGuard, SessionGateTable};
 use crate::snapshot::IndexedSnapshot;
@@ -45,9 +45,10 @@ use scheduler_proto::{
     PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome,
     ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
-    SessionOverflowPolicy, StickyBindingDto, StickyDeleteKeyDto, StickyDeleteResponse,
-    StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
-    TelemetryBatchRequest, TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
+    SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
+    StickyDeleteKeyDto, StickyDeleteResponse, StickyListResponse, StickyQuery,
+    StickyResetWatermarkDto, StickyScopeKind, SwitchRequest, TelemetryBatchRequest,
+    TelemetryBatchResponse, TelemetrySource, UnrestRequest, UnrestResponse,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2427,6 +2428,16 @@ impl SchedulerEngine {
         };
 
         let is_gate_overflow = session_gate_overflow_node.is_some();
+        // R5: a SessionGate overflow moves the turn onto a stand-in slot, so it is a slot switch
+        // and waits out the enqueue buffer before it may be dispatched.
+        let slot_switch = if is_gate_overflow {
+            Some(
+                self.enter_slot_switch(start_pool, SlotSwitchCause::SessionGateOverflow)
+                    .await,
+            )
+        } else {
+            None
+        };
         match self
             .plan_and_reserve_holding_gate(
                 &snap,
@@ -2439,6 +2450,7 @@ impl SchedulerEngine {
                 dry_run,
                 t_total,
                 SchedulerEventKind::LeaseAcquired,
+                slot_switch,
             )
             .await
         {
@@ -2486,6 +2498,13 @@ impl SchedulerEngine {
         if hard_unavail {
             self.unbind_sticks_for_unavailable_node(None, &old_lease.node_key);
         }
+
+        // Transient ban is read before any later bookkeeping so the switch cause reflects the
+        // failure that was just applied (R4: ban-triggered switches go through the switch queue).
+        let old_node_banned = self
+            .nodes
+            .get(&old_lease.node_key)
+            .is_some_and(|rt| rt.inner.lock().has_transient_ban());
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
@@ -2589,6 +2608,19 @@ impl SchedulerEngine {
             );
         }
 
+        // R4/R5: the switch ticket waits out the enqueue buffer (after the 4-in-1 reset above)
+        // before it may be dispatched to a new slot.
+        let cause = if old_node_banned {
+            SlotSwitchCause::TransientBan
+        } else if eff_class == scheduler_proto::ErrorClass::RateLimit429
+            || req.failure.http_status == 429
+        {
+            SlotSwitchCause::RateLimited
+        } else {
+            SlotSwitchCause::Failover
+        };
+        let slot_switch = self.enter_slot_switch(start_pool, cause).await;
+
         self.plan_and_reserve_holding_gate(
             &snap,
             start_pool,
@@ -2600,8 +2632,38 @@ impl SchedulerEngine {
             false,
             t_total,
             SchedulerEventKind::LeaseSwitched,
+            Some(slot_switch),
         )
         .await
+    }
+
+    /// R5 enqueue buffer: a slot-switch ticket is not dispatchable until
+    /// `slot_switch_enqueue_buffer_ms` (never less than 1ms) has passed. The ticket sits in no
+    /// queue while buffering, so no handoff can pick it up early.
+    async fn enter_slot_switch(
+        &self,
+        pool: &PoolConfig,
+        cause: SlotSwitchCause,
+    ) -> SlotSwitchExplain {
+        let entered_at_ms = self.now_ms();
+        let buffer_ms = pool.slot_switch_enqueue_buffer_ms.max(1);
+        tokio::time::sleep(Duration::from_millis(buffer_ms)).await;
+        SlotSwitchExplain {
+            cause,
+            buffer_ms,
+            entered_at_ms,
+            dispatchable_at_ms: entered_at_ms.saturating_add(buffer_ms),
+        }
+    }
+
+    /// Slot-switch tickets currently waiting in `pool_id`'s switch lane (R5).
+    pub fn pool_switch_queue_depth(&self, pool_id: &str) -> u32 {
+        self.pool_queues.pool_switch_depth(pool_id)
+    }
+
+    /// Tickets currently counted against `pool_id`'s `queue_max`.
+    pub fn pool_queue_depth(&self, pool_id: &str) -> u32 {
+        self.pool_queues.pool_depth(pool_id)
     }
 
     fn is_node_hard_unavailable(
@@ -3047,7 +3109,9 @@ impl SchedulerEngine {
         dry_run: bool,
         t_total: Instant,
         event_kind: SchedulerEventKind,
+        slot_switch: Option<SlotSwitchExplain>,
     ) -> Result<AcquireResponse, ScheduleError> {
+        let is_slot_switch = slot_switch.is_some();
         let mut explain = DecisionExplain::new(
             &req.request_id,
             snap.config_version(),
@@ -3059,6 +3123,7 @@ impl SchedulerEngine {
             req.session_id_source.clone(),
         );
         explain.session_gate.wait_ms = gate_wait_ms;
+        explain.slot_switch = slot_switch;
 
         if dry_run
             && !req.is_ephemeral_probe
@@ -3969,7 +4034,7 @@ impl SchedulerEngine {
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             if !waitable_pools.is_empty() {
                 if let Some((won_idx, slot)) = self
-                    .wait_joint_pool_queues(&waitable_pools, req, &explain)
+                    .wait_joint_pool_queues(&waitable_pools, req, &explain, is_slot_switch)
                     .await?
                 {
                     let won = &waitable_pools[won_idx];
@@ -4539,9 +4604,10 @@ impl SchedulerEngine {
                 tx,
             });
         }
-        let mut guard = AdmissionTicketGuard::new(queue, ticket_id, false, rx, |slot| {
-            self.rollback_reserved_slot(&slot);
-        });
+        let mut guard =
+            AdmissionTicketGuard::new(queue, ticket_id, DepthCounter::None, rx, |slot| {
+                self.rollback_reserved_slot(&slot);
+            });
 
         // Close enqueue race: try handoff right after publishing ticket.
         self.try_handoff_for_node(node_key);
@@ -4560,11 +4626,16 @@ impl SchedulerEngine {
     /// - Automatic clearing of `transient_tried_nodes` (preserving hard `exclude_nodes`).
     /// - Shared `AtomicBool` claim guard so at most ONE pool can claim the request.
     /// - `<10ms` event-driven `CooldownWakeupHeap` wakeup when any node's 429/529/quota cooldown expires.
+    ///
+    /// Slot-switch tickets (R5) first take the pool's switch lane (`sticky_max_waiting`, wait up
+    /// to `sticky_wait_timeout_ms`); when that lane is full they fall back to the regular
+    /// `queue_max` lane with the regular wait, so a switch is never rejected earlier than before.
     async fn wait_joint_pool_queues(
         &self,
         plans: &[WaitablePoolPlan],
         req: &AcquireRequest,
         explain: &DecisionExplain,
+        is_slot_switch: bool,
     ) -> Result<Option<(usize, ReservedSlot)>, ScheduleError> {
         let mut queued_req = req.clone();
         queued_req.transient_tried_nodes.clear();
@@ -4577,10 +4648,16 @@ impl SchedulerEngine {
 
         for (plan_idx, plan) in plans.iter().enumerate() {
             let queue = self.pool_queues.get_or_create(&plan.pool.id);
-            if !queue.try_acquire_depth_slot(plan.pool.queue_max) {
+            let (counted_in, wait_ms) = if is_slot_switch
+                && queue.try_acquire_switch_depth_slot(plan.pool.sticky_max_waiting)
+            {
+                (DepthCounter::SwitchLane, plan.pool.sticky_wait_timeout_ms)
+            } else if queue.try_acquire_depth_slot(plan.pool.queue_max) {
+                (DepthCounter::Queue, plan.wait_ms)
+            } else {
                 continue;
-            }
-            max_wait_ms = max_wait_ms.max(plan.wait_ms);
+            };
+            max_wait_ms = max_wait_ms.max(wait_ms);
             let priority =
                 if plan.continuing_node.is_some() || !queued_req.continuing_node_keys.is_empty() {
                     TicketPriority::Continuing
@@ -4607,10 +4684,10 @@ impl SchedulerEngine {
                     tx,
                 });
             }
-            let guard = AdmissionTicketGuard::new(queue, ticket_id, true, rx, |slot| {
+            let guard = AdmissionTicketGuard::new(queue, ticket_id, counted_in, rx, |slot| {
                 self.rollback_reserved_slot(&slot);
             });
-            guards.push((plan_idx, plan.wait_ms, guard));
+            guards.push((plan_idx, wait_ms, guard));
         }
 
         if guards.is_empty() {

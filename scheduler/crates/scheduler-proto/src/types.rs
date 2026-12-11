@@ -250,6 +250,35 @@ impl TransientBanCause {
     }
 }
 
+/// Why a request is being moved to another slot (design §13.3/§13.4). Every cause goes
+/// through the `slot_switch_enqueue_buffer_ms` buffer before it becomes dispatchable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotSwitchCause {
+    /// The previous node is under the 30s transient ban (timeout escalation, 5xx, failed probe).
+    TransientBan,
+    /// Cross-account switch after an upstream 429.
+    RateLimited,
+    /// SessionGate overflow onto a stand-in slot while the holder runs a committed long turn.
+    SessionGateOverflow,
+    /// Quality-driven sticky escape (R7).
+    StickyEscape,
+    /// Any other Try Loop switch (transport, auth, request fault, ...).
+    Failover,
+}
+
+impl SlotSwitchCause {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TransientBan => "transient_ban",
+            Self::RateLimited => "rate_limited",
+            Self::SessionGateOverflow => "session_gate_overflow",
+            Self::StickyEscape => "sticky_escape",
+            Self::Failover => "failover",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntraTierStrategy {

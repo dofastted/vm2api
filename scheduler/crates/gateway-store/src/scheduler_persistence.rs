@@ -1598,6 +1598,10 @@ impl SchedulerPersistenceStore {
                 queue_wait_ms: raw_q_wait.clamp(0, 600_000) as u64,
                 recovery_wait_ms: scheduler_proto::default_recovery_wait_ms(),
                 queue_max: raw_q_max.clamp(1, 999) as u32,
+                slot_switch_enqueue_buffer_ms:
+                    scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
+                sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
+                sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,

@@ -1405,3 +1405,378 @@ async fn committed_long_turn_overflows_session_gate_to_stand_in_and_strict_keeps
     release_ok(&engine, r5.lease_id);
     assert_eq!(engine.health().active_session_gates, 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// R4/R5 slot-switch queue: every switch entry waits out `slot_switch_enqueue_buffer_ms` before it
+// becomes dispatchable, and waiting switch tickets use the StickyWait-style switch lane.
+// ---------------------------------------------------------------------------------------------
+
+fn release_ok_lease(eng: &SchedulerEngine, lease_id: LeaseId) {
+    eng.release(ReleaseRequest {
+        lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+}
+
+fn resync_pool(engine: &SchedulerEngine, version: u64, edit: impl FnOnce(&mut PoolConfig)) {
+    let mut snap = engine.config_snapshot().raw.clone();
+    snap.config_version = version;
+    edit(&mut snap.pools[0]);
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: snap,
+            })
+            .applied
+    );
+}
+
+fn switch_req(sid: &str, req_id: &str, version: u64) -> AcquireRequest {
+    let mut next = make_req(req_id, "pool_1", ModelFamily::Claude, sid);
+    next.attempt_no = 2;
+    next.min_config_version = version;
+    next
+}
+
+#[tokio::test]
+async fn switch_enqueue_waits_buffer_before_dispatchable() {
+    const BUFFER_MS: u64 = 80;
+    let buffered = |engine: &SchedulerEngine| {
+        resync_pool(engine, 2, |p| {
+            p.slot_switch_enqueue_buffer_ms = BUFFER_MS;
+            p.session_queue_timeout_ms = 60;
+            p.session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
+        });
+    };
+    let first = |engine: Arc<SchedulerEngine>, sid: &'static str| async move {
+        let mut req = make_req("req_sw_1", "pool_1", ModelFamily::Claude, sid);
+        req.min_config_version = 2;
+        let r = engine.acquire(req).await.unwrap();
+        assert!(
+            r.explain.slot_switch.is_none(),
+            "a fresh acquire is not a slot switch"
+        );
+        r
+    };
+
+    // 1. Ban entry: a 5xx puts the old node under the 30s ban and the switch is buffered.
+    let engine = build_two_node_engine();
+    buffered(&engine);
+    let sid = "550e8400-e29b-41d4-a716-446655440201";
+    let r1 = first(Arc::clone(&engine), sid).await;
+    let t = std::time::Instant::now();
+    let sw = engine
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Server5xx,
+                ..Default::default()
+            },
+            next_attempt: switch_req(sid, "req_sw_1", 2),
+        })
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() >= Duration::from_millis(BUFFER_MS),
+        "ban switch must not be dispatched before the enqueue buffer"
+    );
+    assert_ne!(sw.selected_node.node_key, r1.selected_node.node_key);
+    assert_eq!(
+        engine
+            .transient_ban_snapshot(r1.selected_node.node_key.as_str())
+            .1,
+        Some(TransientBanCause::Server5xx)
+    );
+    let info = sw.explain.slot_switch.clone().expect("switch explain");
+    assert_eq!(info.cause, SlotSwitchCause::TransientBan);
+    assert_eq!(info.buffer_ms, BUFFER_MS);
+    assert_eq!(info.dispatchable_at_ms, info.entered_at_ms + BUFFER_MS);
+    release_ok_lease(&engine, sw.lease_id);
+
+    // 2. Cross-account 429 entry.
+    let engine = build_two_node_engine();
+    buffered(&engine);
+    let sid = "550e8400-e29b-41d4-a716-446655440202";
+    let r1 = first(Arc::clone(&engine), sid).await;
+    let t = std::time::Instant::now();
+    let sw = engine
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 429,
+                error_class: ErrorClass::RateLimit429,
+                retry_after_sec: Some(60),
+                ..Default::default()
+            },
+            next_attempt: switch_req(sid, "req_sw_1", 2),
+        })
+        .await
+        .unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(BUFFER_MS));
+    assert_ne!(sw.selected_node.node_key, r1.selected_node.node_key);
+    assert_eq!(
+        sw.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::RateLimited)
+    );
+    release_ok_lease(&engine, sw.lease_id);
+
+    // 3. Any other Try Loop switch (here a transport failure) is buffered too.
+    let engine = build_two_node_engine();
+    buffered(&engine);
+    let sid = "550e8400-e29b-41d4-a716-446655440203";
+    let r1 = first(Arc::clone(&engine), sid).await;
+    let t = std::time::Instant::now();
+    let sw = engine
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Transport,
+                ..Default::default()
+            },
+            next_attempt: switch_req(sid, "req_sw_1", 2),
+        })
+        .await
+        .unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(BUFFER_MS));
+    assert_eq!(
+        sw.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::Failover)
+    );
+    release_ok_lease(&engine, sw.lease_id);
+
+    // 4. SessionGate overflow entry: the waiter overflows after the 60ms gate wait and then still
+    //    waits out the buffer before it gets the stand-in slot.
+    let engine = build_two_node_engine();
+    buffered(&engine);
+    let sid = "550e8400-e29b-41d4-a716-446655440204";
+    let holder = first(Arc::clone(&engine), sid).await;
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let mut req2 = make_req("req_sw_ovf", "pool_1", ModelFamily::Claude, sid);
+    req2.min_config_version = 2;
+    let t = std::time::Instant::now();
+    let ovf = engine.acquire(req2).await.unwrap();
+    assert!(ovf.stood_in);
+    assert_ne!(ovf.selected_node.node_key, holder.selected_node.node_key);
+    assert!(
+        t.elapsed() >= Duration::from_millis(60 + BUFFER_MS),
+        "overflow must wait the gate window and then the enqueue buffer"
+    );
+    assert_eq!(
+        ovf.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::SessionGateOverflow)
+    );
+    release_ok_lease(&engine, ovf.lease_id);
+    release_ok_lease(&engine, holder.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+
+    // 5. A configured 0ms buffer still never switches instantly (treated as 1ms).
+    let engine = build_two_node_engine();
+    resync_pool(&engine, 2, |p| p.slot_switch_enqueue_buffer_ms = 0);
+    let sid = "550e8400-e29b-41d4-a716-446655440205";
+    let r1 = first(Arc::clone(&engine), sid).await;
+    let sw = engine
+        .switch(SwitchRequest {
+            release_lease_id: r1.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Transport,
+                ..Default::default()
+            },
+            next_attempt: switch_req(sid, "req_sw_1", 2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sw.explain.slot_switch.as_ref().map(|s| s.buffer_ms),
+        Some(1)
+    );
+    release_ok_lease(&engine, sw.lease_id);
+}
+
+/// Four single-seat Claude nodes; `vm2` is held by an unrelated lease so it is the only
+/// seat-waitable node, and every switch failure cools its own node for 60s (beyond the
+/// recovery window).
+fn build_single_seat_engine() -> Arc<SchedulerEngine> {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let node = |id: &str| BackendNodeConfig {
+        node_key: CompactString::from(format!("claude_vm:{id}")),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max_20x")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 1,
+            max_sessions: 16,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+    let member = |id: &str, order: i32| PoolMemberConfig {
+        node_key: CompactString::from(format!("claude_vm:{id}")),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(id),
+        enabled: true,
+        member_role: MemberRole::Active,
+        weight_tier_override: None,
+        sub_weight_override: None,
+        prompt_mask_override: None,
+        member_order: order,
+    };
+    let ids = ["vm1", "vm2", "vm3", "vm4"];
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                provider_scope: ProviderScope::Anthropic,
+                queue_wait_ms: 300,
+                queue_max: 1,
+                sticky_max_waiting: 1,
+                sticky_wait_timeout_ms: 5_000,
+                members: ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| member(id, i as i32 + 1))
+                    .collect(),
+                ..Default::default()
+            }],
+            nodes: ids.iter().map(|id| node(id)).collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    engine
+}
+
+#[tokio::test]
+async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_queue() {
+    let engine = build_single_seat_engine();
+    let acquire_on = |engine: Arc<SchedulerEngine>, sid: &'static str| async move {
+        engine
+            .acquire(make_req(
+                &format!("req_{sid}"),
+                "pool_1",
+                ModelFamily::Claude,
+                sid,
+            ))
+            .await
+            .unwrap()
+    };
+    let leases = [
+        acquire_on(Arc::clone(&engine), "sess-lane-a").await,
+        acquire_on(Arc::clone(&engine), "sess-lane-b").await,
+        acquire_on(Arc::clone(&engine), "sess-lane-c").await,
+        acquire_on(Arc::clone(&engine), "sess-lane-d").await,
+    ];
+    let mut nodes: Vec<_> = leases
+        .iter()
+        .map(|l| l.selected_node.node_key.clone())
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    assert_eq!(nodes.len(), 4, "each single-seat node holds one lease");
+    let switch_429 = |engine: Arc<SchedulerEngine>, lease: LeaseId, sid: &'static str| async move {
+        let mut next = make_req(&format!("req_{sid}"), "pool_1", ModelFamily::Claude, sid);
+        next.attempt_no = 2;
+        engine
+            .switch(SwitchRequest {
+                release_lease_id: lease,
+                failure: FailureReport {
+                    http_status: 429,
+                    error_class: ErrorClass::RateLimit429,
+                    retry_after_sec: Some(60),
+                    ..Default::default()
+                },
+                next_attempt: next,
+            })
+            .await
+    };
+    let wait_depths = |engine: Arc<SchedulerEngine>, switch_lane: u32, queue: u32| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.pool_switch_queue_depth("pool_1") != switch_lane
+                || engine.pool_queue_depth("pool_1") != queue
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("queue depths reached");
+    };
+
+    // a: switch lane (sticky_max_waiting = 1, waits up to 5s).
+    let ha = tokio::spawn(switch_429(
+        Arc::clone(&engine),
+        leases[0].lease_id.clone(),
+        "sess-lane-a",
+    ));
+    wait_depths(Arc::clone(&engine), 1, 0).await;
+    // c: switch lane full -> falls back to the regular capacity lane (queue_max = 1, 300ms).
+    let t_c = std::time::Instant::now();
+    let hc = tokio::spawn(switch_429(
+        Arc::clone(&engine),
+        leases[2].lease_id.clone(),
+        "sess-lane-c",
+    ));
+    wait_depths(Arc::clone(&engine), 1, 1).await;
+    // d: both lanes full -> 429 pool_queue_full.
+    let err_d = switch_429(
+        Arc::clone(&engine),
+        leases[3].lease_id.clone(),
+        "sess-lane-d",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_d.code(), ErrorCode::PoolQueueFull);
+
+    // c times out on the regular wait (not rejected as queue-full) ...
+    let err_c = hc.await.unwrap().unwrap_err();
+    assert_eq!(err_c.code(), ErrorCode::PoolExhausted);
+    assert!(t_c.elapsed() >= Duration::from_millis(300));
+    // ... while a, in the switch lane, is still waiting past the regular 300ms wait.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !ha.is_finished(),
+        "switch lane waits sticky_wait_timeout_ms"
+    );
+    assert_eq!(engine.pool_switch_queue_depth("pool_1"), 1);
+    assert_eq!(engine.pool_queue_depth("pool_1"), 0);
+
+    // Releasing vm2 hands its seat to the waiting switch ticket.
+    release_ok_lease(&engine, leases[1].lease_id.clone());
+    let a = tokio::time::timeout(Duration::from_secs(2), ha)
+        .await
+        .expect("switch ticket wakes on release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.selected_node.node_key, leases[1].selected_node.node_key);
+    assert_eq!(
+        a.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::RateLimited)
+    );
+    assert_eq!(engine.pool_switch_queue_depth("pool_1"), 0);
+    assert_eq!(engine.pool_queue_depth("pool_1"), 0);
+    release_ok_lease(&engine, a.lease_id);
+    assert_eq!(engine.health().active_leases, 0);
+}

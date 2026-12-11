@@ -158,6 +158,19 @@ pub struct DecisionExplain {
     #[serde(default)]
     pub excluded: Vec<ExcludedEntry>,
     pub decide_us: u64,
+    /// Present only when this decision served a slot-switch ticket (R4/R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_switch: Option<SlotSwitchExplain>,
+}
+
+/// Slot-switch ticket timing (engine clock): the ticket entered at `entered_at_ms` and only
+/// became dispatchable after the `buffer_ms` enqueue buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotSwitchExplain {
+    pub cause: SlotSwitchCause,
+    pub buffer_ms: u64,
+    pub entered_at_ms: u64,
+    pub dispatchable_at_ms: u64,
 }
 
 impl DecisionExplain {
@@ -190,6 +203,7 @@ impl DecisionExplain {
             order: Vec::new(),
             excluded: Vec::new(),
             decide_us: 0,
+            slot_switch: None,
         }
     }
 

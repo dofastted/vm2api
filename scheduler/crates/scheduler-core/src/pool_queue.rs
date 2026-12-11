@@ -183,6 +183,9 @@ pub struct PoolAdmissionQueue {
     /// Current queued requests counted against `pool.queue_max` (excludes `only_node` sticky waits
     /// unless configured as full-pool queue).
     pub depth: AtomicU32,
+    /// Slot-switch tickets waiting in the StickyWait-style switch lane, counted against
+    /// `pool.sticky_max_waiting` (R5). Overflowing tickets count in `depth` instead.
+    pub switch_depth: AtomicU32,
     /// Total active waiters (including `only_node` waiters) for ~1ns empty fast-path check.
     pub waiters_count: AtomicU32,
     pub inner: Mutex<QueueInner>,
@@ -198,6 +201,7 @@ impl PoolAdmissionQueue {
     pub fn new() -> Self {
         Self {
             depth: AtomicU32::new(0),
+            switch_depth: AtomicU32::new(0),
             waiters_count: AtomicU32::new(0),
             inner: Mutex::new(QueueInner::default()),
         }
@@ -215,27 +219,63 @@ impl PoolAdmissionQueue {
 
     /// Lock-free CAS increment against `queue_max`.
     pub fn try_acquire_depth_slot(&self, queue_max: u32) -> bool {
-        if queue_max == 0 {
-            return false;
-        }
-        loop {
-            let cur = self.depth.load(Ordering::Acquire);
-            if cur >= queue_max {
-                return false;
-            }
-            if self
-                .depth
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
+        try_acquire_counter(&self.depth, queue_max)
     }
 
     pub fn release_depth_slot(&self) {
         self.depth.fetch_sub(1, Ordering::AcqRel);
     }
+
+    #[inline]
+    pub fn switch_queue_depth(&self) -> u32 {
+        self.switch_depth.load(Ordering::Acquire)
+    }
+
+    /// Lock-free CAS increment of the slot-switch lane against `sticky_max_waiting`.
+    pub fn try_acquire_switch_depth_slot(&self, sticky_max_waiting: u32) -> bool {
+        try_acquire_counter(&self.switch_depth, sticky_max_waiting)
+    }
+
+    pub fn release_switch_depth_slot(&self) {
+        self.switch_depth.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn release_counter(&self, counter: DepthCounter) {
+        match counter {
+            DepthCounter::None => {}
+            DepthCounter::Queue => self.release_depth_slot(),
+            DepthCounter::SwitchLane => self.release_switch_depth_slot(),
+        }
+    }
+}
+
+fn try_acquire_counter(counter: &AtomicU32, max: u32) -> bool {
+    if max == 0 {
+        return false;
+    }
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        if cur >= max {
+            return false;
+        }
+        if counter
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Which depth counter an `AdmissionTicketGuard` holds (released on drop).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DepthCounter {
+    /// Not counted (`only_node` sticky single-node waits).
+    None,
+    /// Counted against `pool.queue_max`.
+    Queue,
+    /// Counted against `pool.sticky_max_waiting` (slot-switch lane, R5).
+    SwitchLane,
 }
 
 /// Registry of per-pool `PoolAdmissionQueue` instances.
@@ -269,6 +309,13 @@ impl PoolQueueTable {
             .clone()
     }
 
+    pub fn pool_switch_depth(&self, pool_id: &str) -> u32 {
+        self.queues
+            .get(pool_id)
+            .map(|q| q.switch_queue_depth())
+            .unwrap_or(0)
+    }
+
     pub fn pool_depth(&self, pool_id: &str) -> u32 {
         self.queues
             .get(pool_id)
@@ -299,7 +346,7 @@ impl PoolQueueTable {
 pub struct AdmissionTicketGuard<F: FnOnce(ReservedSlot)> {
     queue: Arc<PoolAdmissionQueue>,
     ticket_id: u64,
-    counted_in_depth: bool,
+    counted_in: DepthCounter,
     pub rx: oneshot::Receiver<ReservedSlot>,
     completed: bool,
     on_unclaimed: Option<F>,
@@ -309,14 +356,14 @@ impl<F: FnOnce(ReservedSlot)> AdmissionTicketGuard<F> {
     pub fn new(
         queue: Arc<PoolAdmissionQueue>,
         ticket_id: u64,
-        counted_in_depth: bool,
+        counted_in: DepthCounter,
         rx: oneshot::Receiver<ReservedSlot>,
         on_unclaimed: F,
     ) -> Self {
         Self {
             queue,
             ticket_id,
-            counted_in_depth,
+            counted_in,
             rx,
             completed: false,
             on_unclaimed: Some(on_unclaimed),
@@ -331,9 +378,7 @@ impl<F: FnOnce(ReservedSlot)> AdmissionTicketGuard<F> {
 
 impl<F: FnOnce(ReservedSlot)> Drop for AdmissionTicketGuard<F> {
     fn drop(&mut self) {
-        if self.counted_in_depth {
-            self.queue.release_depth_slot();
-        }
+        self.queue.release_counter(self.counted_in);
         self.queue.waiters_count.fetch_sub(1, Ordering::AcqRel);
 
         if self.completed {
