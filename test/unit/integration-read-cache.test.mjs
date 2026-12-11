@@ -170,3 +170,73 @@ test('integration list cache can be switched off', async () => {
   assert.equal(on.covers('/api/panel/dashboard'), true)
   assert.equal(on.covers('/api/panel/vms/vm-1'), false)
 })
+
+test('cached lists go out as stored bytes: fields cut items, ETag answers 304, gzip once', async () => {
+  const { gunzipSync } = await import('node:zlib')
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 's', env: {} })
+  const { token } = store.createToken({ name: 'afo', scopes: ['vms:read'] })
+  let builds = 0
+  const handler = createIntegrationHandler({
+    tokenStore: store,
+    readBody,
+    json: () => assert.fail('cached list should not go through json()'),
+    handlePanel: async (_req, res) => {
+      builds += 1
+      const items = Array.from({ length: 50 }, (_, i) => ({
+        id: `vm-${i}`,
+        status: 'running',
+        fingerprint: 'x'.repeat(200),
+      }))
+      res._integrationJson(res, 200, { ok: true, data: { items, total: items.length } })
+      return true
+    },
+    readCache: { enabled: true },
+  })
+  const call = async (path, headers = {}) => {
+    const out = { headers: {} }
+    const res = {
+      setHeader(k, v) {
+        out.headers[k.toLowerCase()] = v
+      },
+      removeHeader(k) {
+        delete out.headers[k.toLowerCase()]
+      },
+      writeHead(status, h) {
+        out.status = status
+        Object.assign(out.headers, h)
+      },
+      end(b) {
+        out.body = b
+      },
+    }
+    await handler(
+      {
+        method: 'GET',
+        url: path,
+        headers: { authorization: `Bearer ${token}`, ...headers },
+        socket: { remoteAddress: '127.0.0.1' },
+      },
+      res,
+      new URL(`http://127.0.0.1${path}`),
+    )
+    return out
+  }
+  const full = await call('/api/integration/v1/vms', { 'accept-encoding': 'gzip' })
+  assert.equal(full.status, 200)
+  assert.equal(full.headers['content-encoding'], 'gzip')
+  assert.match(full.headers.etag, /^W\/"/)
+  assert.equal(JSON.parse(gunzipSync(full.body)).data.items[0].fingerprint.length, 200)
+
+  const cut = await call('/api/integration/v1/vms?fields=status,nope-x')
+  assert.equal(builds, 1, 'a field list reuses the full copy')
+  const cutBody = JSON.parse(cut.body)
+  assert.deepEqual(cutBody.data.items[0], { id: 'vm-0', status: 'running' })
+  assert.equal(cutBody.data.total, 50)
+  assert.notEqual(cut.headers.etag, full.headers.etag)
+
+  const again = await call('/api/integration/v1/vms?fields=status', { 'if-none-match': cut.headers.etag })
+  assert.equal(again.status, 304)
+  assert.equal(again.body, undefined)
+  const other = await call('/api/integration/v1/vms', { 'if-none-match': cut.headers.etag })
+  assert.equal(other.status, 200)
+})

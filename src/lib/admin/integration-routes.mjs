@@ -25,6 +25,10 @@ import {
   parseAllowedVms,
 } from './key-scope.mjs'
 import { normalizeOwnerId } from './resource-owner.mjs'
+import { createHash } from 'node:crypto'
+import { promisify } from 'node:util'
+import zlib from 'node:zlib'
+import { negotiateEncoding } from '../http/respond.mjs'
 
 export const INTEGRATION_API_PREFIX = '/api/integration/v1'
 export const INTEGRATION_DELEGATED = Symbol.for('vm2api.integrationDelegated')
@@ -645,6 +649,7 @@ export function createIntegrationReadCache({
   const keyOf = (panelPath, url) => {
     const q = new URLSearchParams(url.search)
     q.delete('refresh')
+    q.delete('fields') // a field list is cut from the one full copy, not built apart
     q.sort()
     const qs = q.toString()
     return qs ? `${panelPath}?${qs}` : panelPath
@@ -683,7 +688,7 @@ export function createIntegrationReadCache({
       const age = entry ? Math.max(0, now() - entry.at) : null
       if (entry && !force && age < staleMs) {
         if (age >= freshMs) rebuild(key, load).catch(() => {})
-        return { ...entry, cache: age < freshMs ? 'hit' : 'stale', age }
+        return { ...entry, entry, cache: age < freshMs ? 'hit' : 'stale', age }
       }
       let answer
       try {
@@ -692,11 +697,131 @@ export function createIntegrationReadCache({
         answer = { status: 502, body: errBody('request_failed', String(err?.message || err || 'Request failed')) }
       }
       if (!(answer?.status >= 200 && answer.status < 300) && entry && age < staleMs) {
-        return { ...entry, cache: 'stale-error', age }
+        return { ...entry, entry, cache: 'stale-error', age }
       }
-      return { status: answer.status, body: answer.body, cache: force ? 'bypass' : 'miss', age: null }
+      const fresh = entries.get(key)
+      const own = fresh && fresh.body === answer.body ? fresh : { status: answer.status, body: answer.body }
+      return { status: answer.status, body: answer.body, entry: own, cache: force ? 'bypass' : 'miss', age: null }
     },
   }
+}
+
+const LIST_ARRAYS = ['items', 'environments', 'vms']
+const COMPRESS_MIN_BYTES = 1024
+const gzipAsync = promisify(zlib.gzip)
+const brotliAsync = promisify(zlib.brotliCompress)
+
+/** `?fields=a,b` → sorted unique list (id always kept); '' when absent. */
+export function integrationFieldsParam(url) {
+  const raw = url.searchParams.get('fields')
+  if (!raw) return ''
+  const set = new Set(
+    raw
+      .split(',')
+      .map((f) => f.trim())
+      .filter((f) => /^[A-Za-z0-9_]+$/.test(f)),
+  )
+  if (set.size === 0) return ''
+  set.add('id')
+  return [...set].sort().join(',')
+}
+
+/** Keeps only the listed top-level keys of each list item; the rest of the envelope stays. */
+export function projectListFields(body, fields) {
+  if (!fields || !body?.data || typeof body.data !== 'object') return body
+  const keep = fields.split(',')
+  const data = { ...body.data }
+  let cut = false
+  for (const k of LIST_ARRAYS) {
+    if (!Array.isArray(data[k])) continue
+    cut = true
+    data[k] = data[k].map((it) => {
+      if (!it || typeof it !== 'object') return it
+      const out = {}
+      for (const f of keep) if (Object.hasOwn(it, f)) out[f] = it[f]
+      return out
+    })
+  }
+  return cut ? { ...body, data } : body
+}
+
+/**
+ * One cached answer as it goes on the wire: projected once per field list, serialized once, with a
+ * weak ETag, and compressed once per encoding off the main thread. Kept on the cache entry, so it is
+ * dropped with it.
+ */
+export function integrationListVariant(entry, fields = '') {
+  if (!entry.variants) entry.variants = new Map()
+  let v = entry.variants.get(fields)
+  if (!v) {
+    const body = projectListFields(entry.body, fields)
+    const raw = Buffer.from(JSON.stringify(body), 'utf8')
+    const etag = `W/"${createHash('sha1').update(raw).digest('base64url').slice(0, 22)}"`
+    v = { body, raw, etag, enc: new Map() }
+    entry.variants.set(fields, v)
+  }
+  return v
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false
+  const bare = etag.replace(/^W\//, '')
+  return String(header)
+    .split(',')
+    .some((t) => {
+      const x = t.trim()
+      return x === '*' || x.replace(/^W\//, '') === bare
+    })
+}
+
+async function encodedBytes(v, encoding) {
+  let p = v.enc.get(encoding)
+  if (!p) {
+    p =
+      encoding === 'br'
+        ? brotliAsync(v.raw, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+              [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+              [zlib.constants.BROTLI_PARAM_SIZE_HINT]: v.raw.byteLength,
+            },
+          })
+        : gzipAsync(v.raw, { level: 6 })
+    p = p.catch(() => null)
+    v.enc.set(encoding, p)
+  }
+  return p
+}
+
+/** Writes a cached list: 304 when the caller has it, else the stored bytes. False: not a raw response. */
+async function sendListVariant(req, res, status, v) {
+  if (typeof res?.writeHead !== 'function' || typeof res?.end !== 'function' || !req?.headers) return false
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-cache',
+    etag: v.etag,
+    vary: 'Accept-Encoding',
+  }
+  if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+  if (typeof res.removeHeader === 'function') res.removeHeader('Cache-Control')
+  if (etagMatches(req.headers['if-none-match'], v.etag)) {
+    res.writeHead(304, headers)
+    res.end()
+    return true
+  }
+  let bytes = v.raw
+  const encoding = v.raw.byteLength > COMPRESS_MIN_BYTES ? negotiateEncoding(req.headers['accept-encoding']) : null
+  if (encoding === 'br' || encoding === 'gzip') {
+    const packed = await encodedBytes(v, encoding)
+    if (packed && packed.byteLength < bytes.byteLength) {
+      bytes = packed
+      headers['content-encoding'] = encoding
+    }
+  }
+  headers['content-length'] = String(bytes.byteLength)
+  res.writeHead(status, headers)
+  res.end(bytes)
+  return true
 }
 
 /**
@@ -831,7 +956,14 @@ export function createIntegrationHandler({
         res.setHeader('X-Integration-Cache', out.cache)
         if (out.age != null) res.setHeader('X-Integration-Cache-Age', String(Math.round(out.age / 1000)))
       }
-      json(res, out.status, out.body)
+      if (!(out.status >= 200 && out.status < 300)) {
+        json(res, out.status, out.body)
+        return true
+      }
+      // Pollers ask with If-None-Match and `fields=`: an unchanged list costs a 304, and a page that
+      // needs a few fields no longer receives the whole slot record.
+      const v = integrationListVariant(out.entry, integrationFieldsParam(url))
+      if (!(await sendListVariant(req, res, out.status, v))) json(res, out.status, v.body)
       return true
     }
     if (req.method !== 'GET') lists.clear() // what was just changed shows on the next read
