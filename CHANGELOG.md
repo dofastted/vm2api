@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.172 — 2026-12-11 · 槽位身份查询记住“表里没有”的 id，省掉主线程同步 PG 往返（#3941，接管 #3938）；Gemini host 响应上限由 512 KiB 提到 8 MiB，修复环境数超过约 51 个后的 `gemini_host_protocol_error`（#3929）
+
+- **槽位身份注册表：记住查不到的 id，省掉主线程同步 PG 往返**（#3941，在 #3938 之上接管并补测试）：
+  - 改前：`createSlotIdentityRegistry` 只缓存查到的行，查不到的 id 每次都回库；Gemini 查身份（`slotIdentityOf`、`listEnvironments`、遥测 `pushTelemetryNow`）会先按槽 id 查一次必然落空的 env id，于是每个 env、每一轮都多一次阻塞主线程的同步 PG 往返。作者在生产（2.0.166）60 秒 CPU profile 里记录的数据：同步 PG 往返 `_rpc` 自身占 8.4%，挂上本改动后降到 5.3%（作者自述，我没有核实）。
+  - 改后：`getBySlotId` / `getByRawId` 查不到时把这个 id 记 30 秒；本进程写入经 `cacheRow` 立即清掉；`reload()` 清空；最多记 20000 个，超过就清空。
+  - 影响提示：别的控制器（蓝绿重叠期）写入的新行，最多 30 秒后才在本进程可见（作者在 PR 里写明的取舍）。本进程内所有写 `slot_identities` 的路径我都读过，都经过 `cacheRow`；同步 PG 层出错时是抛异常，不会被当成“查不到”缓存 30 秒。
+- **Gemini host 响应上限 512 KiB → 8 MiB**（#3929）：
+  - 改前：`host-client.mjs` 与 `routes.mjs` 各有一份 512 KiB 字面量；host 里有约 51 个以上 Gemini 环境时，列表响应（作者实测 527,343–541,641 字节）超限，`GET /api/panel/gemini`、`POST /list`、调度器目录刷新与用量探测都返回 `gemini_host_protocol_error`。
+  - 改后：上限为导出常量 `GEMINI_HOST_MAX_RESPONSE_BYTES = 8 MiB`，两处共用；超过 8 MiB 仍报 `gemini_host_protocol_error`。按每个环境约 10 KB 线性外推，约能撑 800 个环境。
+- **验证**（合并提交，v2.0.171 之上仅 #3941、#3929；验证基线 `origin/dev` `ace28fbff`）：
+  - #3941：`npm run test:ci` 302/302；11 个 impact 关联文件加 `gemini-scheduling-status`、`slot-recovery` 与纯 dev 逐文件一致；手破：作者原用例 5 项只拦下 2 项，补 3 条用例后，30 秒过期、20000 上限两项被拦下；“本进程写入清负缓存”与“读取先看缓存”是互相冗余的两条防线，单独去掉任一条行为不变（等价变异），同时去掉两条被拦下 2/2。
+  - #3929：`npm run test:ci` 302/302；`gemini-host` 58/58；33 个 impact 关联文件在本头与纯 dev 上各 28 通过、5 失败且是同样 5 个（`convert-stream`、`gemini-native-eligibility`、`gemini-native-tool-contract`、`gemini-panel-vm-align`、`scheduler-m1a-jev-unified`，都不在 `test:ci` 里，dev 上早就是红的；只比较了文件级退出码）；手破 4/4 拦下。
+  - 未验证：真实控制面上的 CPU profile 复现；有 50 个以上环境的真实 host；Python host 一侧的响应上限；Node 22 容器复跑；全量 `node --test test/unit`。
+
 ## 2.0.171 — 2026-12-11 · Gemini OAuth：只有签发令牌的 client 返回的 `invalid_grant` 才判凭据吊销；死 OAuth 错误码与客户端错配按 `error_code` 阻断调度（#3905，取代 #3902）
 
 - **Gemini OAuth 失效判定：只认签发令牌的 client，并按 `error_code` 阻断**（#3905，在 #3902 之上接管并补测试）：
