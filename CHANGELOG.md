@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.176 — 2026-12-12 · 面板 `codex.user_agent` 现在同样作用于控制面自己发往上游的 Codex 请求（#3955）
+
+- **Codex：面板手填的上游 User-Agent，覆盖控制面自己发往 OpenAI 的请求**（#3955）：
+  - 改前：面板 `codex.user_agent` 只经 `codexKernelRequestOptions` 递给共享内核，只作用于推理请求（HTTP 与 `prefer_websocket` 握手，用钉选的真实内核 0.5.6 实测过，这部分一直是对的）。控制面 Node 侧自己发往上游的请求不读它：OAuth 换票（刷新）与授权码兑换、额度探测与重置券、搜索与生图的直连兜底（`postCodexJson`）、测试对话与目录同步里的 401 换票，都写死 `codex_cli_rs/0.170.0 (linux x86_64)`；额度探测与重置甚至根本不带 `user-agent`，只带 `originator`。
+  - 改后：新增 `codexUserAgentOverride(routing)`（`auto`、空、非字符串返回 null）与 `codexIdentityFromUserAgent(ua)`（取第一个产品标记，与内核 `product_token` 规则一致）。面板手填 UA 时，上述请求都带这个 UA；搜索/生图直连的 `originator` 与 `version` 取自手填 UA 的产品标记（上游校验 originator 与 UA 前缀一致），UA 没有可用产品标记时保留默认值。**面板填 `auto`（默认）时，所有请求头与改前完全一致，没有行为变化。** `docs/PANEL_API.md` 同步说明。
+  - 影响提示：只有手填过 `codex.user_agent` 的实例，OAuth 换票/兑换与额度探测发给 OpenAI 的 UA 会随之改变；手填值写得不规范时（例如没有 `name/version` 形式的首个标记），这几处请求头里的 originator/version 仍用默认值。
+  - **已知边界（本版没修）**：共享内核的账户操作（search / images / usage）沿用该账号**最近一次推理**所用的 UA，这是内核有意设计，不是本版引入。因此内核重启后到该账号第一次推理之前、以及面板改值后到下次推理之前，账户操作仍是内置值或旧值。要修需要给闭源内核的 `AccountEnv` 加 UA 字段并重钉 `deploy/payload.json`，属架构评审边界，本版不动。
+- **验证 #3955**（合并提交，v2.0.175 之上仅 #3955；验证基线 `origin/dev` 400f6ddc3，验证树第一父 == dev、第二父 == PR 头，已用程序核对）：
+  - GitHub Actions 在 PR 头上：`ci`、`backend` 通过（`rust` / `go` / `web` 因改动范围跳过）。
+  - 本地合并树：`biome check` 15 个 `.mjs` 通过；`npm run test:ci` 13 个核心文件 exit 0；PR 触及的 6 个测试文件 `codex-credential-state` 13/13、`codex-models` 15/15、`codex-oauth` 6/6、`codex-route` 9/9、`scheduler-m3-cutover` 10/10、`vm-test-chat-billing` 17/17。
+  - 手破：迁移后对 19 处接线逐项破坏（每处只破一条规则），对应测试文件全部变红、恢复后变绿，涉及额度头构造、探测/重置/重新查询三条路径的换票、搜索直连的 UA/originator/version/调用点、测试对话与目录同步的 401 换票、授权码兑换。一处脚本锚点因格式化没匹配到，脚本报错而不是静默跳过，按真实文本重做后确认被拦下。
+  - 这个 PR 首个提交的 CI 曾红：CI 会跑 PR 改到的测试文件，而 `handle-codex-search`、`openai-quota`、`vm-test-chat-codex` 三个文件在 dev 基线上本来就有红用例（调用已移除的 `openDatabase` / `createDatabase`，或断言过时）。追加提交把这三个文件还原为与 dev 零差异，用例迁入 dev 上全绿的现有文件，不新增测试文件。**这些基线红灯没有修，仍在 dev 上**。
+  - 没有直接用例守住的接线点：`panel-api.mjs` 三处（额度刷新、重置、探测）、`panel-routes.mjs` 五处（导入换票、重新换票、授权码兑换、导入后目录同步、“同步目录”按钮）、`catalog-monitor.mjs` 透传、`handle-codex.mjs` 生图调用点与推理侧换票调用点；它们与已手破的调用点同形，静态核对过位置与数量，但没有被测试直接拦住。
+  - 未验证：没有在 `ph24` 或真实 OpenAI 上游上验证 OAuth 换票/额度探测带手填 UA 的效果；全库 `test/unit`（563 个文件）没有全量运行，只跑了核心集与会 import 被改模块的测试文件。
+
 ## 2.0.175 — 2026-12-11 · Gemini 4 内置费率更新为平价（#3954，接管 #3951），models.dev 与管理员覆盖不再继承内置的长上下文档
 
 - **Gemini 4 内置费率改为平价，并去掉内置层向 models.dev / 覆盖层回填 `tiers`**（#3951 FaneLAU，接管为 #3954）：
