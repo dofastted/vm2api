@@ -88,9 +88,32 @@ def test_license_status_preserves_resource_code():
         assert status["status"] != "unconfigured"
 
 
+def test_license_fingerprint_tracks_every_payload_member():
+    with tempfile.TemporaryDirectory(prefix="gemini-license-fingerprint-") as tmp:
+        root = Path(tmp)
+        host = object.__new__(impl.Host)
+        host.directory = root
+        host.payload = root / "payload"
+        host.payload.mkdir()
+        host.payload_mode = "crag_subscription"
+        host.crag_host_dir = root / "host"
+        env = {"id": "env-1"}
+        members = ("manifest.json", "craggemini", "craggemini.payload.enc", "crag-license-public.pem")
+        for name in members:
+            (host.payload / name).write_bytes(b"v1")
+        seen = host._license_status_fingerprint(env)
+        for name in members:
+            # An in-place swap of one member must not be hidden by a cached license status.
+            (host.payload / name).write_bytes(b"replaced in place")
+            changed = host._license_status_fingerprint(env)
+            assert changed != seen, name
+            seen = changed
+
+
 test_classify_emfile_enfile()
 test_run_craggemini_license_cli_emfile()
 test_license_status_preserves_resource_code()
+test_license_fingerprint_tracks_every_payload_member()
 
 assert "gemini_host_resource_exhausted" in impl.HOST_RESOURCE_ERROR_CODES
 assert "gemini_host_resource_exhausted" not in impl.SANDBOX_ERROR_CODES
