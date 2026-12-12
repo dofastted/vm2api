@@ -1426,7 +1426,7 @@ mod tests {
             // `gemini=false` falls back to Node, or returns 200 when enabled; either way 0 RPM burned.
             assert_ne!(r_gem_ct.status(), StatusCode::TOO_MANY_REQUESTS);
 
-            let r_ct_off = app
+            let r_ct_default = app
                 .clone()
                 .oneshot(
                     http::Request::builder()
@@ -1441,7 +1441,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(r_ct_off.status(), StatusCode::NOT_FOUND);
+            // `count_tokens` defaults to enabled; with no VMs it returns 503 and burns 0 RPM.
+            assert_eq!(r_ct_default.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);

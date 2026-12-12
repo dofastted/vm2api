@@ -3581,6 +3581,68 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
 
+    // 1b. session_affinity_first = true (default): a transient busy spill is still only a stand-in,
+    //     so the home pin stays on vm1 and the next turn goes back there. A fresh session is used so
+    //     no stand-in node is remembered from step 1.
+    let r1b = eng
+        .acquire(base_req(
+            "r1b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1b.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: r1b.lease_id.clone(),
+    });
+    release_ok(&eng, &r1b.lease_id);
+    let mut hold2_req = base_req(
+        "r-hold-2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold2_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder2 = eng.acquire(hold2_req).await.unwrap();
+    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+    let r3b = eng
+        .acquire(base_req(
+            "r3b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3b.selected_node.node_key, "claude_vm:vm2");
+    assert!(r3b.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: r3b.lease_id.clone(),
+    });
+    release_ok(&eng, &r3b.lease_id);
+    release_ok(&eng, &holder2.lease_id);
+    let r3c = eng
+        .acquire(base_req(
+            "r3c",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3c.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &r3c.lease_id);
+
     // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
     //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
     //    busy spill always preserves the home pin as a temporary stand-in.
