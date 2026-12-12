@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.183 — 2026-12-12 · 历史里引用了本次未声明工具的 `tool_reference` 不再把整次请求打成 400（#4013）、Rust 数据面入站闸门拒绝补写终态日志（#4009，接管 #4004）
+
+本版按用户 12-12 “加急处理、修好第一时间合并发版”的要求发出 #4013，并带上 v2.0.182 之后已合入 `dev` 的 #4009。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置。
+
+- **请求历史里的 `tool_reference` 指向本次没有声明的工具时，不再原样上送导致 Anthropic 400**（#4013，dofastted）：
+  - 改前：出站 `tool_reference` 的名字既不在本次出站 `tools[]`、也不在内联 `tool_addition(tool_definition)` 里时，网关原样转发，上游返回 400 `Tool reference '<name>' not found in available tools`，整次请求失败。用户报告的是 `mcp__playwright_browser_navigate`；`ph24` 12-05 有一条 `mcp__TaskStop`（经 rust-kernel-stream）。来源有两类：客户端换了工具集（MCP 断开、子代理、标题 / 压缩等不带工具的旁路请求带着旧历史），以及 Rust `cc_native` 按 `tool_choice` 裁剪了 tools。
+  - 改后：Node 与 Rust 在 Claude 最终出站处按名字精确比对（出站 `tools[]` ∪ 内联 `tool_definition`），对任何工具名通用，没有按工具名的特例：`tool_result.content[]` 里的悬空引用改成文本 `[tool_reference: <name>]`（与 CRAG 6.0.20 的写法相同）；`tool_search_tool_result` 的 `tool_references` 只去掉悬空项，块本身和 `server_tool_use` 的配对保留；悬空的内联 `tool_addition` / `tool_removal` 去掉，因此变空的消息一并去掉。已声明的引用字节不变；Rust 严格直通只在确有悬空引用时才重新序列化，否则仍原样转发原字节。挂点：Node `sealPreparedPayload`（含严格直通）、预构建信封、两条 count_tokens、API Key 出站；Rust `prepare_anthropic_body` 与 `cc_native`（在 `tool_choice` 裁剪之后）。另外 Rust `cc_native` 的内联 `tool_addition(tool_reference)` 不再被错包成 `tool_definition`。Node 与 Rust 共用夹具 `test/fixtures/anthropic-tool-references-golden.json`。
+  - 不变：工具改名 / 还原、`tool_choice` 裁剪的语义；Rust API 直连路径仍不发 `loaded_tools`（初版顺带改了，审查时撤回）。
+  - 验证：`test:ci` 13/13；关联 4 个 Node 文件 194 项 193 过，唯一失败的 `convert-stream`「Step 4 E2E Parity Checklist P-01..P-10」在纯 dev 上同样失败；Rust `fmt --check`、`clippy -D warnings` 通过，`cargo test --workspace --locked` 935 过 0 败。手破：Node 去掉 `sealPreparedPayload` 的整流调用，2 例变红；Rust 去掉 `cc_native` 与严格直通的整流调用，对应用例变红。**未验证**：没有连真实 Anthropic 上游复现原 400 后再验证修复，也没有在 `ph24` 回放。
+- **Rust 数据面入站闸门拒绝（`claude_code_only`、`client_blocked`、Claude Desktop 连接探针）补写终态日志，与 Node 一致**（#4009，接管 #4004，dofastted，修 #3976）：
+  - 改前：这三个提前返回不写 `usage_logs` 和调试日志，调用方收到 403 / 200，面板里查不到记录。
+  - 改后：新增 `record_inbound_gate_log`，三处返回前经 #3673 的统一出口 `enqueue_terminal_usage_with_debug` 写 usage 行（debug 模式另写调试行），不写 attempt 行；`final_state` / `error_code` / `error_message` 与 Node `handle-protocol.mjs` 取值一致，`claude_code_only` 另把判定理由写进 `error_details.fail_reasons`。HTTP 状态码和响应体不变（Rust 响应体的错误码与文案本来就和 Node 不同，本版没改）。
+  - 验证：新用例修复前 0/3、修复后 3/3；`cargo test --workspace --locked` 932 过 0 败。接管时对新函数手破 9 处，作者原用例下存活 4 处（日志关闭守卫、`has_tools`、`user_agent`、`session_id`），补了日志关闭用例和两条断言后只剩 `session_id` 存活。**未验证**：没有在真实 PostgreSQL 与 Claude Code 客户端上看这三类拒绝是否落库。
+
 ## 2.0.182 — 2026-12-12 · count_tokens 默认开启并提供三种校算模式（#4001，接管 #3960）、Gemini 思考参数缺失或非法时回落语义级 auto（#4002，接管 #3753）、Gemini 导入页改成两步流且 Google 授权在页面内走 agy 终端（#4005，接管 #3660），另含文档与测试（#3999、#4000）
 
 本版按用户 12-12 “可以合并发版、3660 尽快合并”的要求发出 #4005，并把 v2.0.181 之后已合入 `dev` 的 #3999、#4000、#4001、#4002 一起带上。**含 2 个行为变化（#4001、#4002）**：按 12-04 的惯例它们本应各自单独发，这一版因为要尽快发出而合并发布，出问题时只能整版回退。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置；`/v1/messages/count_tokens` 升级后默认对外开放，不想开放的实例在路由配置里设 `compatibility.count_tokens: false`。
