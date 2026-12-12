@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.12-crag-6.0.21',
+    label:
+      '6.0.21（推荐）官方最简提示词下，短请求不再自动添加缓存断点，保留显式缓存和长前缀行为（crag#95），密钥零轮换',
+    size: 204047980,
+    manifestSha256: 'af144d75a193e2fff1e00d3d45d85817889299f7c6533885b00853ce1fb49859',
+    sha256: 'd5ad167d50df0bb1a5408700fedef38993104825b139c55ddde01594e365f7d5',
+  },
+  {
     tag: 'payload-2026.12.11-crag-6.0.20',
     label:
-      '6.0.20（推荐）支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换',
+      '6.0.20 支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换',
     size: 204042582,
     manifestSha256: '73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92',
     sha256: '55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5',
