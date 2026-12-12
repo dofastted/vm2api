@@ -332,6 +332,11 @@ fn serialize_sse_frame(event_type: &str, payload: &Value) -> Bytes {
     Bytes::from(format!("event: {event_type}\ndata: {json}\n\n"))
 }
 
+struct StagedPreCommitFrame {
+    bytes: Bytes,
+    evictable: bool,
+}
+
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
     mode: SseMode,
@@ -345,7 +350,7 @@ pub struct SseStreamProcessor {
     keepalive: KeepaliveState,
     pending_verified: Vec<Bytes>,
     pending_verified_bytes: usize,
-    pre_commit_staging: Vec<Bytes>,
+    pre_commit_staging: Vec<StagedPreCommitFrame>,
     pre_commit_staging_bytes: usize,
     pre_commit_error: Option<PreCommitSseError>,
     upstream_headers: BTreeMap<String, String>,
@@ -540,7 +545,7 @@ impl SseStreamProcessor {
         if !self.saw_message_stop && !self.saw_error && !self.persona_maskers.is_empty() {
             let tail_frames = self.flush_all_persona_maskers();
             for f in tail_frames {
-                self.emit_public_frame(f, false).await?;
+                self.emit_public_frame(f, false, false).await?;
             }
         }
 
@@ -568,7 +573,7 @@ impl SseStreamProcessor {
                 let staged = std::mem::take(&mut self.pre_commit_staging);
                 self.pre_commit_staging_bytes = 0;
                 for frame in staged {
-                    self.send_downstream(frame).await?;
+                    self.send_downstream(frame.bytes).await?;
                 }
                 self.outcome.committed = true;
             }
@@ -669,7 +674,7 @@ impl SseStreamProcessor {
             let staged = std::mem::take(&mut self.pre_commit_staging);
             self.pre_commit_staging_bytes = 0;
             for frame in staged {
-                self.send_downstream(frame).await?;
+                self.send_downstream(frame.bytes).await?;
             }
             self.outcome.committed = true;
         } else if self.config.defer_pre_commit_frames && !self.outcome.committed {
@@ -771,7 +776,7 @@ impl SseStreamProcessor {
         // --- ZERO-JSON-PARSE RAW FAST PATH for `content_block_delta` & `ping` ---
         if !self.has_delta_transforms() {
             if meta.event_name == Some("ping") {
-                return self.emit_public_frame(raw_frame, false).await;
+                return self.emit_public_frame(raw_frame, false, true).await;
             }
             let needs_sig_track = self.config.origin_account_id.is_some()
                 && frame_str.contains("\"signature_delta\"");
@@ -779,7 +784,7 @@ impl SseStreamProcessor {
                 && !needs_sig_track
                 && (!self.config.native_handoff || self.tool_indices.is_empty())
             {
-                return self.emit_public_frame(raw_frame, true).await;
+                return self.emit_public_frame(raw_frame, true, false).await;
             }
         }
 
@@ -1063,7 +1068,7 @@ impl SseStreamProcessor {
 
         // 5. Emit any flushed persona tail frames before the current frame.
         for extra in extra_prefix_frames {
-            self.emit_public_frame(extra, true).await?;
+            self.emit_public_frame(extra, true, false).await?;
         }
         if suppress_frame {
             return Ok(());
@@ -1071,12 +1076,14 @@ impl SseStreamProcessor {
 
         // 6. Emit the frame (re-serialize ONCE only if modified; otherwise forward raw bytes!).
         let commit_eligible = is_business_commit_event_name(&event_type);
+        let evictable = !commit_eligible && event_type == "ping";
         let out_bytes = if modified {
             serialize_sse_frame(&event_type, &event)
         } else {
             raw_frame
         };
-        self.emit_public_frame(out_bytes, commit_eligible).await
+        self.emit_public_frame(out_bytes, commit_eligible, evictable)
+            .await
     }
 
     fn merge_observed_token_usage(&mut self, u: &Value) {
@@ -1278,29 +1285,58 @@ impl SseStreamProcessor {
         &mut self,
         frame: Bytes,
         commit_eligible: bool,
+        evictable: bool,
     ) -> Result<(), ProtoError> {
         match self.mode {
             SseMode::Realtime => {
                 if self.config.defer_pre_commit_frames && !self.outcome.committed {
                     if !commit_eligible {
-                        const MAX_PRE_COMMIT_STAGING_FRAMES: usize = 4;
+                        const MAX_PRE_COMMIT_STAGING_PINGS: usize = 4;
                         let max_buf = self.config.max_buffer_bytes.unwrap_or(MAX_BUFFER_BYTES);
-                        if self.pre_commit_staging.len() >= MAX_PRE_COMMIT_STAGING_FRAMES {
-                            let dropped = self.pre_commit_staging.remove(0);
-                            self.pre_commit_staging_bytes =
-                                self.pre_commit_staging_bytes.saturating_sub(dropped.len());
+                        if evictable {
+                            while self
+                                .pre_commit_staging
+                                .iter()
+                                .filter(|f| f.evictable)
+                                .count()
+                                >= MAX_PRE_COMMIT_STAGING_PINGS
+                            {
+                                let Some(idx) =
+                                    self.pre_commit_staging.iter().position(|f| f.evictable)
+                                else {
+                                    break;
+                                };
+                                let dropped = self.pre_commit_staging.remove(idx);
+                                self.pre_commit_staging_bytes = self
+                                    .pre_commit_staging_bytes
+                                    .saturating_sub(dropped.bytes.len());
+                            }
+                        }
+                        while self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
+                            let Some(idx) =
+                                self.pre_commit_staging.iter().position(|f| f.evictable)
+                            else {
+                                break;
+                            };
+                            let dropped = self.pre_commit_staging.remove(idx);
+                            self.pre_commit_staging_bytes = self
+                                .pre_commit_staging_bytes
+                                .saturating_sub(dropped.bytes.len());
                         }
                         if self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
                             return Err(ProtoError::BufferLimitExceeded(max_buf));
                         }
                         self.pre_commit_staging_bytes += frame.len();
-                        self.pre_commit_staging.push(frame);
+                        self.pre_commit_staging.push(StagedPreCommitFrame {
+                            bytes: frame,
+                            evictable,
+                        });
                         return Ok(());
                     }
                     let staged = std::mem::take(&mut self.pre_commit_staging);
                     self.pre_commit_staging_bytes = 0;
                     for prev in staged {
-                        self.send_downstream(prev).await?;
+                        self.send_downstream(prev.bytes).await?;
                     }
                     self.outcome.committed = true;
                     self.send_downstream(frame).await?;
@@ -1489,5 +1525,99 @@ mod tests {
         assert_eq!(outcome.cache_creation_5m_tokens, Some(100));
         assert_eq!(outcome.cache_creation_1h_tokens, Some(400));
         assert_eq!(outcome.service_tier.as_deref(), Some("standard"));
+    }
+
+    #[tokio::test]
+    async fn defer_pre_commit_frames_preserves_non_evictable_frames_and_message_start_across_pings()
+    {
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ping_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n";
+        let raw_ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        let raw_cb_start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+        let raw_cb_delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
+        let raw_stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        // 1. Non-evictable staged frames must never be evicted by >= 4 subsequent pre-commit pings.
+        for ping_count in [6usize, 100usize] {
+            let (tx, mut rx) = mpsc::channel(32);
+            let mut proc = SseStreamProcessor::with_config(
+                SseMode::Realtime,
+                SseTransformPlan::RawFastPath,
+                SseProcessorConfig {
+                    defer_pre_commit_frames: true,
+                    ..SseProcessorConfig::default()
+                },
+                tx,
+            );
+
+            let essential_pre_commit =
+                Bytes::from_static(b"event: custom_init\ndata: {\"ok\":true}\n\n");
+            proc.emit_public_frame(essential_pre_commit.clone(), false, false)
+                .await
+                .unwrap();
+            for _ in 0..ping_count {
+                proc.push_chunk(raw_ping.as_bytes()).await.unwrap();
+            }
+            assert!(
+                !proc.is_committed(),
+                "non-commit staged frames and pings alone must not commit downstream"
+            );
+
+            proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+            assert!(
+                proc.is_committed(),
+                "message_start must flush staged frames"
+            );
+            proc.push_chunk(raw_cb_start.as_bytes()).await.unwrap();
+            proc.push_chunk(raw_cb_delta.as_bytes()).await.unwrap();
+            proc.push_chunk(raw_stop.as_bytes()).await.unwrap();
+            let outcome = proc.finish().await.unwrap();
+            assert!(outcome.terminal_verified);
+
+            let mut frames = Vec::new();
+            while let Ok(chunk) = rx.try_recv() {
+                frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+            }
+            assert_eq!(
+                frames[0],
+                std::str::from_utf8(&essential_pre_commit).unwrap(),
+                "non-evictable staged frame must not be evicted by pings (ping_count={ping_count})"
+            );
+            let delivered_pings = frames.iter().filter(|f| *f == raw_ping).count();
+            assert_eq!(delivered_pings, 4, "staged pings should stay capped at 4");
+            let start_pos = frames.iter().position(|f| f == raw_start).unwrap();
+            assert!(start_pos > 0);
+        }
+
+        // 2. Real Anthropic sequence: message_start -> 6 pings -> content_block_start preserves message_start.
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+        proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+        for _ in 0..6 {
+            proc.push_chunk(raw_ping.as_bytes()).await.unwrap();
+        }
+        proc.push_chunk(raw_cb_start.as_bytes()).await.unwrap();
+        proc.push_chunk(raw_cb_delta.as_bytes()).await.unwrap();
+        proc.push_chunk(raw_stop.as_bytes()).await.unwrap();
+        let outcome = proc.finish().await.unwrap();
+        assert!(outcome.terminal_verified);
+
+        let mut frames = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+        }
+        assert_eq!(frames[0], raw_start);
+        assert_eq!(frames.iter().filter(|f| *f == raw_ping).count(), 6);
+        let joined = frames.concat();
+        assert!(joined.contains("content_block_start"));
+        assert!(joined.contains("content_block_delta"));
+        assert!(joined.contains("message_stop"));
     }
 }

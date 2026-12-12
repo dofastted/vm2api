@@ -3281,6 +3281,7 @@ struct ActionAcquireSpec<'a> {
     transient_tried_nodes: Vec<NodeKey>,
     force_no_queue: bool,
     session_id_override: Option<CompactString>,
+    max_wait_ms: Option<u64>,
 }
 
 fn resolve_action_session_identity(
@@ -3319,6 +3320,7 @@ fn build_action_acquire_request(
         transient_tried_nodes,
         force_no_queue,
         session_id_override,
+        max_wait_ms,
     } = spec;
     let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let default_pool_cs = CompactString::from(default_pool);
@@ -3408,6 +3410,7 @@ fn build_action_acquire_request(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        max_wait_ms,
         ..Default::default()
     }
 }
@@ -4107,6 +4110,8 @@ async fn execute_codex_account_op_with_failover(
     } = spec;
     let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
     let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
+    let action_deadline_ms = dp.failover.config().total_retry_deadline_ms.max(1_000);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
@@ -4128,6 +4133,8 @@ async fn execute_codex_account_op_with_failover(
     let mut attempts_done: u32 = 0;
 
     for attempt_idx in 1..=max_attempts {
+        let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
             dp,
             api_key,
@@ -4144,6 +4151,7 @@ async fn execute_codex_account_op_with_failover(
                 transient_tried_nodes: transient_tried_nodes.clone(),
                 force_no_queue: queue_recovered,
                 session_id_override: session_override.clone(),
+                max_wait_ms: Some(attempt_rem_ms),
             },
         );
         let acquired = if let Some(prev_guard) = active_lease.take() {
@@ -4174,6 +4182,18 @@ async fn execute_codex_account_op_with_failover(
                 prev_exit_id,
                 prev_qh,
             );
+            if attempt_rem_ms == 0 {
+                prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                    return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
             match prev_guard.switch_to(fail, req_acq).await {
                 Ok((next, next_guard)) => {
                     active_lease = Some(next_guard);
@@ -4230,6 +4250,9 @@ async fn execute_codex_account_op_with_failover(
         let acct_ref = codex_account_ref(&vm).to_owned();
         let env_gen = resolve_codex_env_generation(dp, &vm).await;
 
+        let hop_rem = action_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(1));
         let dispatch_res = dp
             .failover
             .codex_client()
@@ -4241,8 +4264,8 @@ async fn execute_codex_account_op_with_failover(
                 Some(request_id.as_str()),
                 Some(outbound_body),
                 &op_headers,
-                fb_timeout,
-                idle_timeout,
+                fb_timeout.min(hop_rem),
+                idle_timeout.min(hop_rem),
             )
             .await;
 
@@ -4848,6 +4871,9 @@ async fn handle_images_inner(
             .resolve_gemini_max_switches(&routing.raw)
             .max(1);
         let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
+        let action_deadline_ms = dp.failover.config().total_retry_deadline_ms.max(1_000);
+        let action_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
 
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
@@ -4866,6 +4892,9 @@ async fn handle_images_inner(
         let mut attempts_done: u32 = 0;
 
         for attempt_idx in 1..=max_attempts {
+            let attempt_rem =
+                action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
             let req_acq = build_action_acquire_request(
                 dp,
                 &api_key,
@@ -4882,6 +4911,7 @@ async fn handle_images_inner(
                     transient_tried_nodes: transient_tried_nodes.clone(),
                     force_no_queue: queue_recovered,
                     session_id_override: None,
+                    max_wait_ms: Some(attempt_rem_ms),
                 },
             );
             let acquired = if let Some(prev_guard) = active_lease.take() {
@@ -4918,6 +4948,18 @@ async fn handle_images_inner(
                     prev_exit_id,
                     prev_qh,
                 );
+                if attempt_rem_ms == 0 {
+                    prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                    if last_outcome.is_some() {
+                        break;
+                    }
+                    return localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "gemini_inference_failed",
+                        "Gemini images retry deadline exceeded",
+                    );
+                }
                 match prev_guard.switch_to(fail, req_acq).await {
                     Ok((next, next_guard)) => {
                         active_lease = Some(next_guard);
@@ -4975,6 +5017,9 @@ async fn handle_images_inner(
                     fwd_hdrs.insert(header::HeaderName::from_static("x-account-id"), hv);
                 }
             }
+            let hop_rem = action_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(1));
             match dp
                 .failover
                 .gemini_client()
@@ -4983,8 +5028,8 @@ async fn handle_images_inner(
                     kind,
                     &outbound,
                     &fwd_hdrs,
-                    fb_timeout,
-                    idle_timeout,
+                    fb_timeout.min(hop_rem),
+                    idle_timeout.min(hop_rem),
                 )
                 .await
             {

@@ -6596,6 +6596,12 @@ impl FailoverRunner {
                 is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
                 model_group: gemini_model_group.as_ref().map(|s| s.to_string()),
                 bypass_model_group_quota: panel_diagnostics && pinned_node_key.is_some(),
+                max_wait_ms: Some(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64,
+                ),
             }
         };
 
@@ -6612,6 +6618,41 @@ impl FailoverRunner {
                         exit_id,
                         ..FailureReport::default()
                     });
+                let switch_rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                if switch_rem_ms == 0 {
+                    let _ = prev_guard.release_failure(ReleaseOutcome::Error, fail_report, None);
+                    if let Some(fail) = last_attempt_failure.take() {
+                        let resp = render_pending_terminal_response(
+                            inbound_proto,
+                            &fail,
+                            panel_diagnostics,
+                            pinned_node_key.is_some(),
+                        );
+                        if let Some(snap) = last_attempt_log_snap.take() {
+                            self.record_terminal_attempt_failure(
+                                &ctx, &facts, log_cfg, started_at, &fail, &resp, snap,
+                            );
+                        }
+                        return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                    }
+                    let sched_err = scheduler_proto::ScheduleError::PoolExhausted {
+                        retry_after_sec: None,
+                        explain: Box::new(scheduler_proto::DecisionExplain::default()),
+                    };
+                    self.record_schedule_rejection(
+                        &ctx,
+                        &facts,
+                        &origin_pool_id,
+                        effective_pre_session_id.as_ref(),
+                        effective_device_id.as_ref(),
+                        started_at,
+                        &sched_err,
+                    );
+                    return Err(GatewayError::Schedule(sched_err));
+                }
                 let next_acq = build_acq_req(
                     attempt_idx as u32,
                     hard_exclude_nodes.clone(),
@@ -7363,6 +7404,7 @@ impl FailoverRunner {
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
+                        Some(deadline),
                     )
                     .await;
 
@@ -7523,7 +7565,9 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered_err));
                         }
                         Err(e) => {
-                            if target_channel == TargetChannel::GoogleAiPlan
+                            let before_deadline = Instant::now() < deadline;
+                            if before_deadline
+                                && target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
                             {
@@ -7537,7 +7581,9 @@ impl FailoverRunner {
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
                             }
-                            if matches!(target_channel, TargetChannel::ApiDirect(_)) {
+                            if before_deadline
+                                && matches!(target_channel, TargetChannel::ApiDirect(_))
+                            {
                                 if let (Some(ep), Some(kid)) = (
                                     ep_rec.as_ref(),
                                     chosen_sub_key.as_ref().and_then(|k| k.key_id.as_ref()),
@@ -9243,7 +9289,26 @@ impl FailoverRunner {
                         let mut pre_commit_verified_outcome: Option<StreamOutcome> = None;
                         let mut committed_first_byte = false;
                         let mut pre_commit_remainder = None;
-                        'pre_commit: while let Some(chunk_res) = up_stream.next_chunk().await {
+                        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                        'pre_commit: loop {
+                            let chunk_res = match tokio::time::timeout_at(
+                                tokio_deadline,
+                                up_stream.next_chunk(),
+                            )
+                            .await
+                            {
+                                Ok(Some(res)) => res,
+                                Ok(None) => break 'pre_commit,
+                                Err(_) => {
+                                    pre_commit_err = Some(UpstreamStreamError::new(
+                                        crate::error::UpstreamTransportKind::Timeout,
+                                        format!(
+                                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                        ),
+                                    ));
+                                    break 'pre_commit;
+                                }
+                            };
                             match chunk_res {
                                 Ok(chunk) => {
                                     // Each line can complete at most one raw SSE frame. Return
@@ -9956,6 +10021,7 @@ impl FailoverRunner {
                         upstream_is_sse,
                         &slot_ctx.account_id,
                         &upstream_model,
+                        deadline,
                     )
                     .await;
 
@@ -10859,6 +10925,7 @@ impl FailoverRunner {
             false,
             None,
             &ResolvedPromptPolicy::default(),
+            None,
         )
         .await
     }
@@ -10969,6 +11036,7 @@ impl FailoverRunner {
         capture_outbound: bool,
         resolved_cache_ttl: Option<ProtoCacheTtl>,
         prompt_policy: &ResolvedPromptPolicy,
+        pre_commit_deadline: Option<Instant>,
     ) -> Result<
         (
             StatusCode,
@@ -10980,13 +11048,30 @@ impl FailoverRunner {
         GatewayError,
     > {
         let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
-        let (fb_timeout_ms, idle_timeout_ms) = if slot_ctx.channel == TargetChannel::GeminiCrag {
-            eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
+        let (raw_fb_timeout_ms, raw_idle_timeout_ms) =
+            if slot_ctx.channel == TargetChannel::GeminiCrag {
+                eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
+            } else {
+                (
+                    eff_cfg.first_byte_timeout_ms,
+                    eff_cfg.stream_idle_timeout_ms,
+                )
+            };
+        let (fb_timeout_ms, idle_timeout_ms) = if let Some(d) = pre_commit_deadline {
+            let rem_ms = d
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            if rem_ms == 0 {
+                return Err(UpstreamStreamError::new(
+                    crate::error::UpstreamTransportKind::Timeout,
+                    "upstream pre-commit deadline exceeded before dispatch".to_owned(),
+                )
+                .into());
+            }
+            (raw_fb_timeout_ms.min(rem_ms.max(1)), raw_idle_timeout_ms)
         } else {
-            (
-                eff_cfg.first_byte_timeout_ms,
-                eff_cfg.stream_idle_timeout_ms,
-            )
+            (raw_fb_timeout_ms, raw_idle_timeout_ms)
         };
         let fb_timeout = Duration::from_millis(fb_timeout_ms);
         let idle_timeout = Duration::from_millis(idle_timeout_ms);
@@ -12499,20 +12584,31 @@ async fn hold_until_first_stream_commit(
     upstream_is_sse: bool,
     origin_account_id: &CompactString,
     upstream_model: &str,
+    deadline: Instant,
 ) -> Result<(Vec<FlatStreamEvent>, bool, SseEventFramer, Vec<u8>), CanonicalStreamError> {
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
     if !upstream_is_sse && !decoder.is_gemini() {
         // Upstream returned a full JSON response instead of SSE (e.g. non-streaming mock):
         // decode once into canonical events and deliver immediately.
-        let bytes = up_stream
-            .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
-            .await
-            .map_err(|e| CanonicalStreamError {
-                code: CompactString::const_new("upstream_stream_error"),
-                message: e.to_string(),
-                status: 502,
-                retryable: true,
-                is_context_length_exceeded: false,
-            })?;
+        let bytes = tokio::time::timeout_at(
+            tokio_deadline,
+            up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+        )
+        .await
+        .map_err(|_| CanonicalStreamError {
+            code: CompactString::const_new("upstream_timeout"),
+            message: "upstream pre-commit deadline exceeded".to_owned(),
+            status: 504,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?
+        .map_err(|e| CanonicalStreamError {
+            code: CompactString::const_new("upstream_stream_error"),
+            message: e.to_string(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?;
         let (evs, _st) = decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
@@ -12534,7 +12630,20 @@ async fn hold_until_first_stream_commit(
     let mut buffered = Vec::new();
 
     loop {
-        match up_stream.next_chunk().await {
+        let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
+        {
+            Ok(opt) => opt,
+            Err(_) => {
+                return Err(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_timeout"),
+                    message: "upstream pre-commit deadline exceeded".to_owned(),
+                    status: 504,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                });
+            }
+        };
+        match next_chunk {
             Some(Ok(chunk)) => {
                 if upstream_is_sse {
                     for (ev_name, data) in framer.push_bytes(&chunk) {
@@ -21166,6 +21275,7 @@ mod tests {
                 bypass_model_group_quota: false,
                 transient_tried_nodes: vec![],
                 is_tool_continuation: false,
+                ..Default::default()
             })
             .await
             .unwrap();

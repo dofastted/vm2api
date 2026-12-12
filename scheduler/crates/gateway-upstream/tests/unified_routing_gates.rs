@@ -1529,4 +1529,202 @@ mod pre_first_frame_failure_exits {
         srv_bad.abort();
         srv_good.abort();
     }
+
+    #[tokio::test]
+    async fn unified_pre_commit_ping_loop_enforces_total_retry_deadline_and_releases_lease() {
+        use scheduler_proto::ProviderScope;
+        use std::time::Duration;
+
+        let make_claude_node = |id: &str, tier: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ping_addr = listener.local_addr().unwrap();
+        let ping_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| async move {
+                                let ping_stream = futures_util::stream::unfold((), |_| async {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                                        ))),
+                                        (),
+                                    ))
+                                });
+                                let boxed: BoxBody<Bytes, Infallible> =
+                                    BodyExt::boxed(StreamBody::new(ping_stream));
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(boxed)
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![make_claude_node("vm-ping", 10)],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 1,
+                    members: vec![make_claude_member("vm-ping", 1)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 1,
+                    "max_total_attempts": 1,
+                    "max_same_account_retries": 0,
+                    "first_byte_timeout_ms": 10000,
+                    "stream_idle_timeout_ms": 10000,
+                    "total_retry_deadline_ms": 120
+                }
+            }),
+            ..Default::default()
+        };
+        fleet.vms.insert(
+            "vm-ping".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-ping"),
+                node_key: CompactString::const_new("claude_vm:vm-ping"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acc-vm-ping")),
+                proxy_url: Some(format!("http://{ping_addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_pre_commit_ping_deadline"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("pre-commit ping loop must obey total_retry_deadline_ms")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("timed-out pre-commit ping loop must return an immediate terminal response");
+        };
+        assert!(
+            resp.status.as_u16() >= 500,
+            "unexpected status: {}",
+            resp.status
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            engine.health().active_leases,
+            0,
+            "lease must be released when pre-commit ping deadline expires"
+        );
+
+        ping_srv.abort();
+    }
 }

@@ -8559,3 +8559,87 @@ async fn joint_queue_expired_explicit_deadline_rejects_cooldown_wakeup_handoff_a
         .expect("no slot leak after expired deadline rejection");
     release_ok(&eng, &follow.lease_id);
 }
+
+#[tokio::test]
+async fn acquire_and_switch_respect_caller_max_wait_ms() {
+    let mut pool = escape_pool("p_dl", &[("claude_vm:n1", "n1")]);
+    pool.queue_max = 4;
+    pool.queue_wait_ms = 5_000;
+    pool.slot_switch_enqueue_buffer_ms = 200;
+
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            1,
+            1,
+        )],
+    );
+
+    // Hold the single slot so a queued acquire would wait 5s without `max_wait_ms`.
+    let hold = eng
+        .acquire(base_req(
+            "hold-dl",
+            "p_dl",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let mut bounded = base_req(
+        "bounded-acq",
+        "p_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-wait",
+        None,
+    );
+    bounded.max_wait_ms = Some(35);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(bounded).await.unwrap_err();
+    assert!(matches!(err, ScheduleError::PoolExhausted { .. }));
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "queue wait exceeded caller max_wait_ms: {:?}",
+        t0.elapsed()
+    );
+
+    // A switch whose remaining caller budget is below the 200ms enqueue buffer fails
+    // immediately instead of sleeping past the caller deadline.
+    let mut next = base_req(
+        "bounded-sw",
+        "p_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-hold",
+        None,
+    );
+    next.attempt_no = 2;
+    next.max_wait_ms = Some(20);
+    let t1 = std::time::Instant::now();
+    let sw_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: hold.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(sw_err, ScheduleError::PoolExhausted { .. }));
+    assert!(
+        t1.elapsed() < Duration::from_millis(120),
+        "switch enqueue buffer slept past caller max_wait_ms: {:?}",
+        t1.elapsed()
+    );
+}
