@@ -20,7 +20,7 @@ use gateway_proto::wire::error_localize::write_error_as;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_proto::{
     InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
-    evaluate_raw_sse_gate, is_count_tokens_enabled, parse_anthropic_inbound,
+    evaluate_raw_sse_gate, parse_anthropic_inbound,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
@@ -408,7 +408,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         && path == "/health"
         && !(role == GatewayRole::Draining && state.handover.is_shutting_down())
     {
-        return handle_healthz(&state, method == Method::HEAD);
+        return handle_public_health(method == Method::HEAD);
     }
 
     let is_admin_or_control = path == "/health"
@@ -465,12 +465,24 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return restore_in_progress_429_response();
     }
 
-    // 3c. Native Leader `GET /health` & `GET /v1/meta` (`src/server.mjs:2705-2744`)
-    if method == Method::GET && path == "/health" {
-        return handle_leader_health(&state);
+    // 3c. Anonymous liveness stays local and minimal. Credential-bearing diagnostics and
+    // metadata are proxied to Node so its shared authentication boundary validates them.
+    if method == Method::GET
+        && path == "/health"
+        && extract_api_key_token(req.headers()).is_none()
+    {
+        return handle_public_health(false);
     }
-    if method == Method::GET && path == "/v1/meta" {
-        return handle_v1_meta(&state);
+    if method == Method::GET
+        && path == "/v1/meta"
+        && extract_api_key_token(req.headers()).is_none()
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiChat,
+            401,
+            "authentication_error",
+            "Missing API key",
+        );
     }
 
     // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
@@ -677,6 +689,13 @@ fn handle_healthz(state: &GatewayHttpState, is_head: bool) -> Response {
     (status, Json(payload)).into_response()
 }
 
+fn handle_public_health(is_head: bool) -> Response {
+    if is_head {
+        return StatusCode::OK.into_response();
+    }
+    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+}
+
 pub(crate) fn is_internal_token_authorized(
     state: &GatewayHttpState,
     headers: &http::HeaderMap,
@@ -864,214 +883,6 @@ fn restore_in_progress_429_response() -> Response {
     resp.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     resp
-}
-
-fn gateway_features_list(count_tokens_enabled: bool) -> Vec<&'static str> {
-    let mut out = vec![
-        "passthrough",
-        "stream",
-        "verified-stream",
-        "protocol-convert",
-        "go-slot-worker",
-        "account-pool-failover",
-        "tools",
-        "client-workspace",
-        "api-direct-kernel",
-        "account_usage",
-    ];
-    if count_tokens_enabled {
-        out.push("count_tokens");
-    }
-    out
-}
-
-fn gateway_capabilities_json() -> serde_json::Value {
-    json!({
-        "runtime": "docker-container",
-        "kernel": "mixed-os-docker",
-        "worker": "go-slot-worker",
-        "client_tools": true,
-        "images": true,
-        "multi_turn_native": true,
-        "sticky": "vm-account",
-        "claude_session": false,
-        "workspace_default": "client",
-        "tool_execution": "client",
-        "forward_default": "relay",
-        "stream_delivery_default": "realtime",
-        "stream_delivery_optional": "verified",
-    })
-}
-
-fn gateway_limitations_json() -> serde_json::Value {
-    json!({
-        "client_tools": "kept in native Messages and executed by the caller",
-        "images": "all native Messages image blocks are forwarded by the Go slot worker",
-        "multi_turn_native": "full Messages history is preserved for every account attempt",
-        "claude_session": "sticky commits only after a terminally verified response",
-        "kernel": "one Docker container and one long-lived Go worker per slot; not a KVM guest",
-        "workspace": "client only; VM/Claude-CLI inference has been removed",
-        "forward": "Rust kernel uses slot egress (SOCKS5 or local) with no Go hop",
-        "oauth": "the Go slot worker Refresher.Ensure is the sole refresh manager and uses the same slot SOCKS5",
-        "realtime_stream": "account failover stops after the first downstream business event; verified mode buffers to message_stop",
-    })
-}
-
-fn read_active_vm_info(project_root: Option<&PathBuf>) -> (Option<String>, Option<String>) {
-    let Some(root) = project_root else {
-        return (None, None);
-    };
-    let active_path = root.join("vms").join("active.json");
-    let Ok(active_raw) = std::fs::read_to_string(&active_path) else {
-        return (None, None);
-    };
-    let Ok(active_json) = serde_json::from_str::<serde_json::Value>(&active_raw) else {
-        return (None, None);
-    };
-    let Some(vm_id) = active_json
-        .get("active_vm")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        return (None, None);
-    };
-    let vm_path = root.join("vms").join(format!("{vm_id}.json"));
-    let email = std::fs::read_to_string(&vm_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("email")
-                .and_then(|e| e.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-    (Some(vm_id), email)
-}
-
-fn read_intercept_rules_count(project_root: Option<&PathBuf>) -> usize {
-    let Some(root) = project_root else {
-        return 0;
-    };
-    let rules_path = root.join("src").join("config").join("intercept-rules.json");
-    let Ok(raw) = std::fs::read_to_string(rules_path) else {
-        return 0;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return 0;
-    };
-    val.get("rules")
-        .and_then(|v| v.as_array())
-        .map_or_else(|| val.as_array().map_or(0, Vec::len), Vec::len)
-}
-
-fn handle_leader_health(state: &GatewayHttpState) -> Response {
-    let count_tokens = state
-        .dataplane
-        .as_ref()
-        .is_none_or(|dp| is_count_tokens_enabled(&dp.fleet_store.routing().raw));
-    let (active_vm, _) = read_active_vm_info(state.runtime_meta.project_root.as_ref());
-    let intercept_rules = read_intercept_rules_count(state.runtime_meta.project_root.as_ref());
-    let stats_json = state
-        .stats
-        .as_ref()
-        .and_then(|s| serde_json::to_value(s.snapshot()).ok())
-        .unwrap_or_else(|| json!({}));
-
-    let api_kernel_bin = state
-        .runtime_meta
-        .project_root
-        .as_ref()
-        .is_some_and(|r| r.join("bin").join("kin-api-kernel").exists());
-    let api_kernel_socket = state
-        .runtime_meta
-        .data_dir
-        .as_ref()
-        .is_some_and(|d| d.join("run").join("api-kernel.sock").exists());
-    let endpoints_count = state.dataplane.as_ref().map_or(0, |dp| {
-        dp.fleet_store
-            .list_api_endpoints()
-            .iter()
-            .filter(|ep| ep.enabled)
-            .count()
-    });
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "service": "vm2api",
-            "base_url": state.runtime_meta.base_url,
-            "rewrite": if state.runtime_meta.rewrite_enabled { "on" } else { "off" },
-            "intercept_rules": intercept_rules,
-            "active_vm": active_vm,
-            "features": gateway_features_list(count_tokens),
-            "capabilities": gateway_capabilities_json(),
-            "limitations": gateway_limitations_json(),
-            "stats": stats_json,
-            "health_probe": state.dataplane.as_ref().map_or(serde_json::Value::Null, |dp| {
-                let hp = gateway_proto::health_probe::HealthProbeConfig::from_routing_json(
-                    &dp.fleet_store.routing().raw,
-                );
-                json!({
-                    "enabled": hp.enabled,
-                    "realtime_probe": hp.realtime_probe,
-                    "cache_default_enabled": hp.cache_default.enabled,
-                })
-            }),
-            "api_kernel": {
-                "bin": api_kernel_bin,
-                "socket": api_kernel_socket,
-                "endpoints": endpoints_count,
-            },
-        })),
-    )
-        .into_response()
-}
-
-fn handle_v1_meta(state: &GatewayHttpState) -> Response {
-    let count_tokens = state
-        .dataplane
-        .as_ref()
-        .is_none_or(|dp| is_count_tokens_enabled(&dp.fleet_store.routing().raw));
-    let (vm_id, vm_email) = read_active_vm_info(state.runtime_meta.project_root.as_ref());
-    let mut endpoints = serde_json::Map::from_iter([
-        ("chat_completions".to_owned(), json!("/v1/chat/completions")),
-        ("responses".to_owned(), json!("/v1/responses")),
-        ("messages".to_owned(), json!("/v1/messages")),
-        ("usage".to_owned(), json!("/v1/usage")),
-        ("me_quota".to_owned(), json!("/v1/me/quota")),
-        ("me_usage".to_owned(), json!("/v1/me/usage")),
-        ("models".to_owned(), json!("/v1/models")),
-        (
-            "intercept_rules".to_owned(),
-            json!("/admin/intercept/rules"),
-        ),
-    ]);
-    if count_tokens {
-        endpoints.insert(
-            "count_tokens".to_owned(),
-            json!("/v1/messages/count_tokens"),
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "base_url": state.runtime_meta.base_url,
-            "rewrite_default": state.runtime_meta.rewrite_enabled,
-            "features": gateway_features_list(count_tokens),
-            "capabilities": gateway_capabilities_json(),
-            "limitations": gateway_limitations_json(),
-            "endpoints": endpoints,
-            "vm": {
-                "id": vm_id,
-                "email": vm_email,
-            },
-        })),
-    )
-        .into_response()
 }
 
 fn reject_overloaded(is_admin: bool, code: &str, message: &str) -> Response {

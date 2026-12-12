@@ -6285,7 +6285,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     });
     let app = build_gateway_router(state);
 
-    // 1) `GET /health` Leader 200 & Standby 429; `GET /v1/meta`; `GET /v1/responses` -> 426
+    // 1) Anonymous health is minimal; metadata requires credentials; Responses GET returns 426.
     let (st_h, _, v_h) = resp_json_and_status(
         app.clone()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
@@ -6294,8 +6294,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     )
     .await;
     assert_eq!(st_h, StatusCode::OK);
-    assert_eq!(v_h["status"], "ok");
-    assert_eq!(v_h["rewrite"], "on");
+    assert_eq!(v_h, json!({ "status": "ok" }));
 
     let (st_meta, _, v_meta) = resp_json_and_status(
         app.clone()
@@ -6304,19 +6303,8 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
             .unwrap(),
     )
     .await;
-    assert_eq!(st_meta, StatusCode::OK);
-    assert_eq!(v_meta["rewrite_default"], true);
-    assert_eq!(v_meta["base_url"], "https://gw.example.com");
-    assert_eq!(
-        v_meta["endpoints"]["count_tokens"],
-        "/v1/messages/count_tokens"
-    );
-    assert!(
-        v_meta["features"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|v| v == "count_tokens")),
-        "features must expose count_tokens by default"
-    );
+    assert_eq!(st_meta, StatusCode::UNAUTHORIZED);
+    assert_eq!(v_meta["error"]["type"], "authentication_error");
 
     let (st_426, _, v_426) = resp_json_and_status(
         app.clone()
@@ -6329,7 +6317,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     assert_eq!(v_426["error"]["code"], "websocket_upgrade_required");
 
     handover.set_role(GatewayRole::Standby);
-    let (st_standby_h, _, _) = resp_json_and_status(
+    let (st_standby_h, _, v_standby_h) = resp_json_and_status(
         app.clone()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
@@ -6337,6 +6325,7 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     )
     .await;
     assert_eq!(st_standby_h, StatusCode::OK);
+    assert_eq!(v_standby_h, json!({ "status": "ok" }));
     let (st_standby, _, v_standby) = resp_json_and_status(
         app.clone()
             .oneshot(Request::get("/v1/meta").body(Body::empty()).unwrap())
