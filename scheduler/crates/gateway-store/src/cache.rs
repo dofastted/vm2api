@@ -494,6 +494,8 @@ pub struct GatewayCache {
     invalidations: AtomicU64,
     invalidate_epoch: Arc<AtomicU64>,
     l1_invalidation_gate: Arc<Mutex<()>>,
+    #[cfg(test)]
+    fail_next_epoch_mget: std::sync::atomic::AtomicBool,
 }
 
 impl GatewayCache {
@@ -544,6 +546,8 @@ impl GatewayCache {
             invalidations: AtomicU64::new(0),
             invalidate_epoch: Arc::new(AtomicU64::new(0)),
             l1_invalidation_gate: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            fail_next_epoch_mget: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1006,6 +1010,7 @@ impl GatewayCache {
                             } else if ep == cur.confirmed_epoch
                                 && !cur.pending_redis_bump
                                 && cur.speculative_epoch.is_none()
+                                && cur.synced_at.is_some()
                             {
                                 cur.synced_at = Some(now);
                             }
@@ -1285,6 +1290,14 @@ impl GatewayCache {
     }
 
     fn is_key_l2_skipped(&self, key: &str) -> bool {
+        self.is_key_l2_skipped_with_before_cleanup_hook(key, || {})
+    }
+
+    fn is_key_l2_skipped_with_before_cleanup_hook<F: FnOnce()>(
+        &self,
+        key: &str,
+        before_cleanup: F,
+    ) -> bool {
         let now = Instant::now();
         {
             let mut global = self.l2_skip_all_until.lock();
@@ -1300,7 +1313,18 @@ impl GatewayCache {
                 return true;
             }
             drop(exp);
-            self.l2_skip_keys_until.remove(key);
+            before_cleanup();
+            let removed = self
+                .l2_skip_keys_until
+                .remove_if(key, |_, current_exp| *current_exp <= Instant::now());
+            if removed.is_none()
+                && self
+                    .l2_skip_keys_until
+                    .get(key)
+                    .is_some_and(|e| *e > Instant::now())
+            {
+                return true;
+            }
         }
         false
     }
@@ -1336,7 +1360,7 @@ impl GatewayCache {
                     cur.confirmed_epoch = next_confirmed;
                     cur.speculative_epoch = None;
                     cur.pending_redis_bump = false;
-                    if advanced || cur.synced_at.is_none() {
+                    if advanced {
                         cur.synced_at = Some(now);
                     }
                     res = (true, advanced);
@@ -1422,15 +1446,15 @@ impl GatewayCache {
         all_cleared
     }
 
-    async fn sync_epochs_from_redis(&self, prefixes: &[String]) {
-        if !self.flush_pending_prefix_bumps(prefixes).await {
-            return;
+    async fn sync_epochs_from_redis(&self, prefixes: &[String]) -> bool {
+        if !self.is_redis_configured() {
+            return true;
         }
-        let Some(mut conn) = self.redis_connection() else {
-            return;
-        };
+        if !self.flush_pending_prefix_bumps(prefixes).await {
+            return false;
+        }
         if prefixes.is_empty() {
-            return;
+            return true;
         }
         let now = Instant::now();
         let ttl = Duration::from_millis(EPOCH_SYNC_TTL_MS);
@@ -1446,7 +1470,14 @@ impl GatewayCache {
             .cloned()
             .collect();
         if stale.is_empty() {
-            return;
+            return true;
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return false;
+        };
+        #[cfg(test)]
+        if self.fail_next_epoch_mget.swap(false, Ordering::AcqRel) {
+            return false;
         }
         let inv_ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let redis_keys: Vec<String> = stale.iter().map(|p| self.epoch_redis_key(p)).collect();
@@ -1458,23 +1489,42 @@ impl GatewayCache {
                     .await
             })
             .await;
-        if let Some(vals) = vals {
-            let fetched_at = Instant::now();
-            self.merge_synced_epochs(
-                stale.into_iter().zip(vals.into_iter().map(|raw| {
-                    raw.as_deref()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0)
-                })),
-                inv_ep_before,
-                fetched_at,
-            );
+        let Some(vals) = vals.filter(|v| v.len() == stale.len()) else {
+            return false;
+        };
+        let fetched_at = Instant::now();
+        self.merge_synced_epochs(
+            stale.into_iter().zip(vals.into_iter().map(|raw| {
+                raw.as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            })),
+            inv_ep_before,
+            fetched_at,
+        );
+        true
+    }
+
+    async fn resolve_redis_key_checked(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+    ) -> Option<String> {
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        if !self.sync_epochs_from_redis(&prefixes).await {
+            return None;
         }
+        let tag = self.compute_epoch_tag_local(key, extra_prefixes);
+        Some(if tag.is_empty() {
+            format!("{}{}", self.key_prefix, key)
+        } else {
+            format!("{}v:{}:{}", self.key_prefix, tag, key)
+        })
     }
 
     pub async fn resolve_redis_key(&self, key: &str, extra_prefixes: &[&str]) -> String {
         let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
-        self.sync_epochs_from_redis(&prefixes).await;
+        let _ = self.sync_epochs_from_redis(&prefixes).await;
         let tag = self.compute_epoch_tag_local(key, extra_prefixes);
         if tag.is_empty() {
             format!("{}{}", self.key_prefix, key)
@@ -1485,12 +1535,17 @@ impl GatewayCache {
 
     /// Local L1 lookup returning raw JSON string.
     pub fn get_l1_raw(&self, key: &str) -> Option<Arc<String>> {
+        if self.is_key_l2_skipped(key) {
+            return None;
+        }
         let now = Instant::now();
         if let Some(entry) = self.l1.get(key) {
             if let Some(exp) = entry.expires_at {
                 if exp <= now {
                     drop(entry);
-                    self.l1.remove(key);
+                    self.l1.remove_if(key, |_, cur| {
+                        cur.expires_at.is_some_and(|e| e <= Instant::now())
+                    });
                     return None;
                 }
             }
@@ -1642,7 +1697,7 @@ impl GatewayCache {
         }
         let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let mut conn = self.redis_connection()?;
-        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        let rkey = self.resolve_redis_key_checked(key, extra_prefixes).await?;
         if self.invalidate_epoch.load(Ordering::Acquire) != ep_before || self.is_key_l2_skipped(key)
         {
             return None;
@@ -1728,7 +1783,9 @@ impl GatewayCache {
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return false;
         }
-        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        let Some(rkey) = self.resolve_redis_key_checked(key, extra_prefixes).await else {
+            return false;
+        };
         let px = l2_ttl.as_millis().max(1) as u64;
         let set_res: Option<()> = self
             .redis_op(async {
@@ -3584,6 +3641,20 @@ mod tests {
                 .is_none(),
             "exact bypass_l2_keys without prefix bump must suppress stale L2 lookup even with Redis connected"
         );
+        peer_cache.set_l1(
+            "dash:exact_only_r16",
+            &"repopulated-l1".to_string(),
+            Duration::from_secs(30),
+        );
+        assert!(peer_cache.get_l1_raw("dash:exact_only_r16").is_none());
+        assert!(peer_cache.get_l1::<String>("dash:exact_only_r16").is_none());
+        assert!(
+            peer_cache
+                .get::<String>("dash:exact_only_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "repopulated L1 must stay suppressed while exact-key skip is active"
+        );
         let exact_ver = peer_cache
             .read_key_version("dash:exact_only_r16", &["dash:"])
             .await
@@ -3903,6 +3974,166 @@ mod tests {
             live_breaker.get_l1::<String>("dash:rev_r16").as_deref(),
             Some("fresh-rev-r16"),
             "late seq 1 must not evict fresh L1 written after seq 2 completed"
+        );
+
+        // 7f-b. Combined: late non-advancing seq 1 completion after partial-epoch synced_at = None must preserve None.
+        let combo_cfg = GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:combo:{}:", uuid::Uuid::new_v4().simple()),
+            circuit_failure_threshold: 2,
+            circuit_cooldowns_ms: vec![120],
+            ..GatewayCacheConfig::default()
+        };
+        let combo_peer = GatewayCache::connect(combo_cfg).await;
+        let mut combo_conn = combo_peer.redis_connection().expect("combo conn");
+        let _: () = redis::cmd("SET")
+            .arg(combo_peer.epoch_redis_key("entity:"))
+            .arg("1")
+            .query_async(&mut combo_conn)
+            .await
+            .expect("combo entity 1");
+        let _: () = redis::cmd("SET")
+            .arg(combo_peer.epoch_redis_key("dash:"))
+            .arg("1")
+            .query_async(&mut combo_conn)
+            .await
+            .expect("combo dash 1");
+        combo_peer.record_l2_error();
+        combo_peer.record_l2_error();
+        let (_, combo_off_ok) = combo_peer
+            .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("combo_off_1"))
+            .await;
+        assert!(!combo_off_ok);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(combo_peer.has_redis());
+
+        let combo_ref = &combo_peer;
+        let combo_key = "dash:combo_at_ep3";
+        let mut combo_conn_hook = combo_peer.redis_connection().expect("combo hook conn");
+        let flushed_combo = combo_peer
+            .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
+                let (_rm, ok2) = combo_ref
+                    .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("combo_on_2"))
+                    .await;
+                assert!(ok2);
+                combo_ref
+                    .set(
+                        combo_key,
+                        &"stale-at-ep3".to_string(),
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                        &["dash:"],
+                    )
+                    .await;
+                combo_ref.delete_l1(combo_key);
+                let _: i64 = redis::cmd("INCR")
+                    .arg(combo_ref.epoch_redis_key("dash:"))
+                    .query_async(&mut combo_conn_hook)
+                    .await
+                    .expect("advance dash epoch to 4");
+                let partial_payload = RemoteInvalidationPayload {
+                    origin: Some("origin-combo".to_string()),
+                    keys: Vec::new(),
+                    prefixes: vec!["entity:".to_string(), "dash:".to_string()],
+                    epochs: BTreeMap::from([("entity:".to_string(), 9)]),
+                    bypass_l2_keys: Vec::new(),
+                    bypass_all_l2: false,
+                    committed_billing_ops: Vec::new(),
+                };
+                combo_ref
+                    .apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
+            })
+            .await;
+        assert!(flushed_combo);
+        assert!(
+            combo_peer
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| !e.pending_redis_bump
+                    && e.confirmed_epoch == 3
+                    && e.synced_at.is_none()),
+            "late non-advancing seq 1 must preserve synced_at = None cleared by partial-epoch payload"
+        );
+        assert!(
+            combo_peer
+                .get::<String>(combo_key, &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "combo get must run MGET (to epoch 4) and miss stale epoch-3 entry"
+        );
+
+        // 7g. Atomic conditional expiry cleanup in is_key_l2_skipped AND failed epoch MGET fails closed to L2 miss.
+        combo_peer
+            .set(
+                "dash:renew_skip_r17",
+                &"stale-renew-r17".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        combo_peer.delete_l1("dash:renew_skip_r17");
+        combo_peer.l2_skip_keys_until.insert(
+            "dash:renew_skip_r17".to_string(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        let skip_after_concurrent_renew =
+            combo_peer.is_key_l2_skipped_with_before_cleanup_hook("dash:renew_skip_r17", || {
+                combo_peer.mark_key_l2_skipped("dash:renew_skip_r17", Duration::from_secs(30));
+            });
+        assert!(
+            skip_after_concurrent_renew,
+            "renewed skip marker must survive expired-entry cleanup"
+        );
+        assert!(
+            combo_peer
+                .l2_skip_keys_until
+                .contains_key("dash:renew_skip_r17")
+        );
+        assert!(
+            combo_peer
+                .get::<String>("dash:renew_skip_r17", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+
+        partial_peer
+            .set(
+                "dash:mget_fail_r17",
+                &"stale-mget-fail".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        partial_peer.delete_l1("dash:mget_fail_r17");
+        assert_eq!(
+            partial_peer
+                .get::<String>("dash:mget_fail_r17", &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("stale-mget-fail")
+        );
+        partial_peer.delete_l1("dash:mget_fail_r17");
+        if let Some(mut e) = partial_peer.epochs.get_mut("dash:") {
+            e.synced_at = None;
+        }
+        partial_peer
+            .fail_next_epoch_mget
+            .store(true, Ordering::Release);
+        assert!(
+            partial_peer
+                .get::<String>("dash:mget_fail_r17", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "failed epoch refresh MGET must fail closed to L2 miss"
+        );
+        assert!(
+            partial_peer
+                .get_l1::<String>("dash:mget_fail_r17")
+                .is_none()
         );
     }
 }

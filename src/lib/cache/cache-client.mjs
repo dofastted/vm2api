@@ -841,7 +841,12 @@ export class MultiTierCacheClient {
               pendingBumpSeq: cur.pendingBumpSeq || 0,
               syncedAt: cur.pendingRedisBump ? 0 : now,
             })
-          } else if (n === (cur.confirmedEpoch || 0) && !cur.pendingRedisBump && cur.speculativeEpoch == null) {
+          } else if (
+            n === (cur.confirmedEpoch || 0) &&
+            !cur.pendingRedisBump &&
+            cur.speculativeEpoch == null &&
+            (cur.syncedAt || 0) > 0
+          ) {
             this._epochs.set(p, {
               ...cur,
               pendingBumpSeq: cur.pendingBumpSeq || 0,
@@ -977,9 +982,9 @@ export class MultiTierCacheClient {
       speculativeEpoch: null,
       pendingRedisBump: false,
       pendingBumpSeq: cur.pendingBumpSeq,
-      syncedAt: advanced ? now : cur.syncedAt || now,
+      syncedAt: advanced ? now : cur.syncedAt || 0,
     })
-    if (bumped) bumped[prefix] = confirmed
+    if (bumped && advanced) bumped[prefix] = confirmed
     return { cleared: true, shouldEvictL1: advanced }
   }
 
@@ -1081,8 +1086,9 @@ export class MultiTierCacheClient {
   }
 
   async _syncEpochsFromRedis(prefixes) {
+    if (!this._isRedisConfigured()) return true
     if (!(await this._flushPendingPrefixBumps(prefixes))) return false
-    if (!this.hasRedis || !prefixes.length) return true
+    if (!Array.isArray(prefixes) || !prefixes.length) return true
     const now = Date.now()
     const syncTtl = this.redisSubReady ? this._epochSyncTtlMs : 0
     const stale = []
@@ -1093,16 +1099,18 @@ export class MultiTierCacheClient {
       }
     }
     if (!stale.length) return true
+    if (!this.hasRedis) return false
     try {
       const invEpBefore = this._invalidationEpoch
       const rKeys = stale.map((p) => this._epochRedisKey(p))
       const vals = await this.redis.mget(...rKeys)
       this._recordRedisSuccess()
+      if (!Array.isArray(vals) || vals.length !== stale.length) return false
       const fetchedAt = Date.now()
       const sameInvEpoch = this._invalidationEpoch === invEpBefore
       for (let i = 0; i < stale.length; i += 1) {
         const p = stale[i]
-        const raw = Array.isArray(vals) ? vals[i] : null
+        const raw = vals[i]
         const ep = Math.max(0, Number.parseInt(String(raw ?? '0'), 10) || 0)
         this._mergeSyncedEpoch(p, ep, fetchedAt, sameInvEpoch)
       }
@@ -1179,6 +1187,16 @@ export class MultiTierCacheClient {
       this._recordRedisFailure()
       return null
     }
+  }
+
+  /** Resolve the epoch-versioned Redis key, returning `null` if an epoch refresh fails. */
+  async _resolveRedisKeyChecked(key, extraPrefixes = null) {
+    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+    if (prefixes.length && !(await this._syncEpochsFromRedis(prefixes))) {
+      return null
+    }
+    const tag = this._computeEpochTagLocal(key, extraPrefixes)
+    return tag ? `${this.prefix}v:${tag}:${key}` : `${this.prefix}${key}`
   }
 
   /** Resolve the epoch-versioned Redis key for a logical cache key. */
@@ -1310,8 +1328,8 @@ export class MultiTierCacheClient {
       const epBefore = this._invalidationEpoch
       let rKey = null
       try {
-        rKey = await this.resolveRedisKey(key, prefixes)
-        if (!this.hasRedis || this._invalidationEpoch !== epBefore || this._isKeyL2Skipped(key)) {
+        rKey = await this._resolveRedisKeyChecked(key, prefixes)
+        if (!rKey || !this.hasRedis || this._invalidationEpoch !== epBefore || this._isKeyL2Skipped(key)) {
           return { hit: false, value: undefined, tier: null }
         }
         const { raw, pttl } = await this._readL2WithPttl(rKey)
@@ -1376,8 +1394,8 @@ export class MultiTierCacheClient {
           const encoded = JSON.stringify(value)
           const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
           if (!(await this._flushPendingPrefixBumps(keyPrefixes))) return false
-          const rKey = await this.resolveRedisKey(key, prefixes)
-          if (!this.hasRedis) return false
+          const rKey = await this._resolveRedisKeyChecked(key, prefixes)
+          if (!rKey || !this.hasRedis) return false
           await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
           this._recordRedisSuccess()
           return true
@@ -1414,8 +1432,8 @@ export class MultiTierCacheClient {
       }
       try {
         const encoded = JSON.stringify(value)
-        const rKey = expectedVersion ? expectedVersion.rKey : await this.resolveRedisKey(key, prefixes)
-        if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
+        const rKey = expectedVersion ? expectedVersion.rKey : await this._resolveRedisKeyChecked(key, prefixes)
+        if (!rKey || !this.hasRedis || this._invalidationEpoch !== invEp) return false
         const res = await this.redis.eval(
           SET_IF_GEN_LUA,
           1 + versionKeys.length,
@@ -1803,13 +1821,14 @@ export class MultiTierCacheClient {
   async mget(keys, { prefixes = null } = {}) {
     if (!this.enabled || !this.hasRedis || !Array.isArray(keys) || !keys.length) return null
     try {
-      const rKeys = await Promise.all(keys.map((k) => this.resolveRedisKey(k, prefixes)))
-      if (!this.hasRedis) return null
+      const epBefore = this._invalidationEpoch
+      const rKeys = await Promise.all(keys.map((k) => this._resolveRedisKeyChecked(k, prefixes)))
+      if (rKeys.some((rk) => !rk) || !this.hasRedis || this._invalidationEpoch !== epBefore) return null
       const rawList = await this.redis.mget(...rKeys)
       this._recordRedisSuccess()
-      if (!Array.isArray(rawList)) return null
+      if (!Array.isArray(rawList) || this._invalidationEpoch !== epBefore) return null
       return rawList.map((raw, idx) => {
-        if (raw == null) return null
+        if (raw == null || this._isKeyL2Skipped(keys[idx])) return null
         try {
           return JSON.parse(raw)
         } catch {
@@ -1910,8 +1929,8 @@ export class MultiTierCacheClient {
   async evalLuaVersioned(script, keys = [], args = [], { prefixes = null } = {}) {
     if (!this.hasRedis) return null
     try {
-      const resolved = await Promise.all(keys.map((k) => this.resolveRedisKey(k, prefixes)))
-      if (!this.hasRedis) return null
+      const resolved = await Promise.all(keys.map((k) => this._resolveRedisKeyChecked(k, prefixes)))
+      if (resolved.some((rk) => !rk) || !this.hasRedis) return null
       const res = await this._execLua(script, resolved, args)
       this._recordRedisSuccess()
       return res

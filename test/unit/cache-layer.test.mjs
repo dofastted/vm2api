@@ -2514,6 +2514,13 @@ return g
       assert.ok(!clientC._epochs.get('dash:')?.pendingRedisBump, 'exact-only bypass must not set dash: pending')
       const exactWhileSkipped = await clientC.get(dashExactKey, { prefixes: ['dash:'] })
       assert.equal(exactWhileSkipped.hit, false, 'exact bypass_l2_keys without prefix bump must skip L2')
+      clientC.setL1(dashExactKey, { v: 'repopulated_l1' }, 30_000)
+      assert.equal(clientC.getL1(dashExactKey).hit, false, 'getL1 must honor exact skip marker')
+      assert.equal(
+        (await clientC.get(dashExactKey, { prefixes: ['dash:'] })).hit,
+        false,
+        'get must suppress repopulated L1 while exact skip marker is active',
+      )
       const freshExactVer = await clientC.readKeyVersion(dashExactKey, ['dash:'])
       const exactRewritten = await clientC.set(
         dashExactKey,
@@ -2736,6 +2743,86 @@ return g
       assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 21)
       assert.equal(clientC._epochs.get('dash:')?.speculativeEpoch, null)
       assert.deepEqual(clientC.l1.get('dash:r16_rev').value, { v: 'fresh_rev' })
+
+      // Combined: late non-advancing seq 1 completion after partial-epoch syncedAt=0 must preserve syncedAt=0
+      await sharedRedis.set(clientC._epochRedisKey('entity:'), '1')
+      await sharedRedis.set(clientC._epochRedisKey('dash:'), '24')
+      clientC._epochs.set('dash:', {
+        epoch: 24,
+        confirmedEpoch: 24,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: 0,
+        syncedAt: Date.now(),
+      })
+      clientC.redisReady = false
+      await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+      clientC.redisReady = true
+
+      const comboSubPrev = clientC.redisSubReady
+      const origPipeCombo = clientC.redis.pipeline.bind(clientC.redis)
+      let comboIntercepted = false
+      const comboKey = 'dash:r17_combo'
+      clientC.redisSubReady = true
+      try {
+        clientC.redis.pipeline = () => {
+          const realPipe = origPipeCombo()
+          if (comboIntercepted) return realPipe
+          comboIntercepted = true
+          const origExec = realPipe.exec.bind(realPipe)
+          realPipe.exec = async () => {
+            const res = await origExec()
+            await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+            const verAt26 = await clientA.readKeyVersion(comboKey, ['dash:'])
+            await clientA.set(comboKey, { v: 'stale_at_26' }, { prefixes: ['dash:'], expectedVersion: verAt26 })
+            await sharedRedis.set(clientC._epochRedisKey('dash:'), '27')
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({
+                origin: clientA.instanceId,
+                keys: [],
+                prefixes: ['entity:', 'dash:'],
+                epochs: { 'entity:': 9 },
+              }),
+            )
+            return res
+          }
+          return realPipe
+        }
+        const comboFlushed = await clientC._flushPendingPrefixBumps(['dash:'])
+        assert.equal(comboFlushed, true)
+        assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
+        assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 26)
+        assert.equal(clientC._epochs.get('dash:')?.syncedAt, 0, 'late seq 1 must preserve syncedAt=0')
+        const comboGet = await clientC.get(comboKey, { prefixes: ['dash:'] })
+        assert.equal(comboGet.hit, false, 'combo get must resync epoch 27 via MGET and miss epoch-26 entry')
+      } finally {
+        clientC.redis.pipeline = origPipeCombo
+        clientC.redisSubReady = comboSubPrev
+      }
+
+      // 11g. Failed epoch refresh MGET fails closed to L2 miss and does not backfill L1
+      const mgetFailKey = 'dash:r17_mget_fail'
+      const mgetFailVer = await clientA.readKeyVersion(mgetFailKey, ['dash:'])
+      await clientA.set(mgetFailKey, { v: 'stale_mget_fail' }, { prefixes: ['dash:'], expectedVersion: mgetFailVer })
+      const mgetPre = await clientC.get(mgetFailKey, { prefixes: ['dash:'] })
+      assert.equal(mgetPre.hit, true)
+      clientC.l1.delete(mgetFailKey)
+
+      const dashEntry11g = clientC._epochs.get('dash:')
+      if (dashEntry11g) dashEntry11g.syncedAt = 0
+      const origMget11g = clientC.redis.mget.bind(clientC.redis)
+      clientC.redis.mget = async () => {
+        throw new Error('simulated MGET failure')
+      }
+      let mgetFailRes
+      try {
+        mgetFailRes = await clientC.get(mgetFailKey, { prefixes: ['dash:'] })
+      } finally {
+        clientC.redis.mget = origMget11g
+      }
+      assert.equal(mgetFailRes.hit, false, 'failed epoch refresh MGET must return miss instead of reading old epoch')
+      assert.equal(mgetFailRes.tier, null)
+      assert.equal(clientC.l1.get(mgetFailKey).hit, false)
     } finally {
       await clientC.close()
     }
