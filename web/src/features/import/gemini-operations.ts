@@ -416,3 +416,237 @@ export function geminiError(error: unknown, fallback: string): GeminiError {
     ? { code: error.code, message: error.message || fallback }
     : { message: fallback }
 }
+
+/** Generate a clean, backend-compliant environment name without requiring user input. */
+export function defaultGeminiEnvName(
+  proxy?: Pick<GeminiProxy, 'id' | 'label' | 'host' | 'port'> | null,
+  suggestedName?: string | null
+): string {
+  const suggested = String(suggestedName || '').trim()
+  if (suggested) return suggested.slice(0, 80)
+
+  const rawHint = String(
+    proxy?.label || geminiProxyAddress(proxy) || proxy?.id || ''
+  ).trim()
+  const slug = rawHint
+    .replace(/[^\p{L}\p{N}._-]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  const base = slug ? `gemini-${slug}-${stamp}` : `gemini-${stamp}`
+  return base.slice(0, 80)
+}
+
+/** Extract `host` & `port` from the first non-empty proxy line for duplicate lookup. */
+export function parseGeminiProxyHint(
+  text: string
+): { host: string; port: string } | null {
+  const line =
+    String(text || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean) || ''
+  if (!line) return null
+  try {
+    if (/^(socks5h?|http):\/\//i.test(line)) {
+      const url = new URL(line)
+      return {
+        host: url.hostname.replace(/^\[|\]$/g, ''),
+        port: url.port || (url.protocol === 'http:' ? '80' : '1080'),
+      }
+    }
+    const bracketed = line.match(/^(\[[^\]]+\]):(\d+)/)
+    if (bracketed) {
+      const url = new URL(`socks5://${bracketed[1]}:${bracketed[2]}`)
+      return { host: url.hostname.slice(1, -1), port: url.port }
+    }
+  } catch {
+    return null
+  }
+  const parts = line.split(':')
+  if (parts.length >= 2 && parts[0] && /^\d+$/.test(parts[1])) {
+    return { host: parts[0], port: parts[1] }
+  }
+  return null
+}
+
+type ProxyImportResponse = {
+  added?: number
+  skipped?: number
+  items?: GeminiProxy[]
+  skip_details?: Array<{ line?: string; reason?: string }>
+}
+
+/**
+ * Import a single SOCKS5 / HTTP proxy without binding a Claude/Codex VM,
+ * falling back to matching an existing pool entry when the server reports `duplicate`.
+ */
+export async function importGeminiProxyText({
+  client,
+  text,
+  seats,
+  createdId,
+}: {
+  client: QueryClient
+  text: string
+  seats?: GeminiSeats | null
+  createdId?: string | null
+}): Promise<{ proxy: GeminiProxy; reused: boolean }> {
+  const trimmed = text.trim()
+  if (!trimmed) {
+    throw new Error('请先粘贴 SOCKS5 或 HTTP 代理地址。')
+  }
+  const resp = await api<ProxyImportResponse>('/api/panel/proxies/import', {
+    method: 'POST',
+    body: JSON.stringify({ text: trimmed }),
+  })
+  await client.invalidateQueries({ queryKey: ['panel', 'proxies'] })
+
+  let pool: GeminiProxy[] = []
+  try {
+    const refreshed = await client.fetchQuery({
+      ...geminiProxyOptions,
+      staleTime: 0,
+    })
+    pool = refreshed?.proxies ?? []
+  } catch {
+    pool =
+      client.getQueryData<{ proxies: GeminiProxy[] }>(
+        geminiProxyOptions.queryKey
+      )?.proxies ?? []
+  }
+
+  const addedItem = resp.items?.[0]
+  if (addedItem?.id) {
+    const resolved = pool.find((p) => p.id === addedItem.id) ?? addedItem
+    if (!pool.some((p) => p.id === resolved.id)) {
+      client.setQueryData<{
+        proxies: GeminiProxy[]
+        config?: { bind_limit_gemini?: number | null }
+      }>(geminiProxyOptions.queryKey, (current) =>
+        current
+          ? { ...current, proxies: [...current.proxies, resolved] }
+          : { proxies: [resolved] }
+      )
+    }
+    if (!isGeminiProxy(resolved)) {
+      throw new Error(
+        '该代理不可用于 Gemini（仅支持启用的 IPv4 或域名 SOCKS5 / HTTP 平台代理）。'
+      )
+    }
+    if (!geminiProxyHasSeat(resolved.id, seats, createdId)) {
+      throw new Error('该代理的 Gemini 席位已满，请更换代理。')
+    }
+    return { proxy: resolved, reused: false }
+  }
+
+  const hint = parseGeminiProxyHint(trimmed)
+  const existing = hint
+    ? pool.find((p) => {
+        const host = String(p.host || '')
+          .replace(/^\[|\]$/g, '')
+          .toLowerCase()
+        const port = String(p.port ?? '').trim()
+        return host === hint.host.toLowerCase() && port === hint.port
+      })
+    : undefined
+
+  if (existing) {
+    if (!isGeminiProxy(existing)) {
+      throw new Error(
+        '该代理已在池中，但当前不可用于 Gemini（需启用的 IPv4 或域名 SOCKS5 / HTTP 平台代理）。'
+      )
+    }
+    if (!geminiProxyHasSeat(existing.id, seats, createdId)) {
+      throw new Error('该代理已在池中，但 Gemini 席位已满。')
+    }
+    return { proxy: existing, reused: true }
+  }
+
+  const reason = resp.skip_details?.[0]?.reason
+  if (reason === 'duplicate') {
+    throw new Error('该代理已在池中，但未在当前可用 Gemini 代理列表中找到。')
+  }
+  throw new Error(
+    reason
+      ? `未能导入代理（${reason}），请检查格式。`
+      : '未能导入代理，请检查格式。'
+  )
+}
+
+export function rebindGeminiProxy(id: string, proxyId: string) {
+  return api<GeminiEnvironment>(`${geminiResource(id)}/proxy`, {
+    method: 'PUT',
+    body: JSON.stringify({ proxy_id: proxyId }),
+  })
+}
+
+export type GeminiOAuthDraft = {
+  id: string
+  proxyId: string
+}
+
+/**
+ * Idempotently ensure a Gemini OAuth environment exists (reusing `draft.id`
+ * on retry and rebinding proxy if changed). The Google login itself runs in the
+ * environment's agy CLI terminal, which the caller opens afterwards.
+ */
+export async function ensureGeminiOAuthImport({
+  client,
+  proxy,
+  draft,
+  onDraft,
+}: {
+  client: QueryClient
+  proxy: GeminiProxy
+  draft: GeminiOAuthDraft | null
+  onDraft: (next: GeminiOAuthDraft) => void
+}): Promise<{ environmentId: string; proxyId: string }> {
+  let envId = draft?.id ?? null
+  if (envId) {
+    if (draft!.proxyId !== proxy.id) {
+      const rebound = await rebindGeminiProxy(envId, proxy.id)
+      onDraft({ id: envId, proxyId: proxy.id })
+      if (rebound && typeof rebound === 'object' && 'id' in rebound) {
+        client.setQueryData<GeminiInventory>(
+          GEMINI_INVENTORY_KEY,
+          (current) =>
+            current && {
+              ...current,
+              environments: current.environments.map((item) =>
+                item.id === rebound.id ? rebound : item
+              ),
+            }
+        )
+      }
+    }
+  } else {
+    const environment = await api<GeminiEnvironment>(
+      `${GEMINI_ROOT}/environments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: defaultGeminiEnvName(proxy),
+          proxy_id: proxy.id,
+          auth_method: 'oauth',
+          telemetry_enabled: null,
+        }),
+      }
+    )
+    envId = environment.id
+    onDraft({ id: envId, proxyId: proxy.id })
+    client.setQueryData<GeminiInventory>(
+      GEMINI_INVENTORY_KEY,
+      (current) =>
+        current && {
+          ...current,
+          payload_state: 'installed',
+          environments: [...current.environments, environment],
+        }
+    )
+  }
+
+  return { environmentId: envId, proxyId: proxy.id }
+}
