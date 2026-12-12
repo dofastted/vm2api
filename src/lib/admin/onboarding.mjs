@@ -4,11 +4,12 @@
  */
 import { normalizePanelRole } from './panel-acl.mjs'
 import { verifyPassword } from './panel-users.mjs'
+import { LEGACY_INSECURE_PANEL_ADMIN_PASSWORD } from '../core/panel-credentials.mjs'
 
 export const ONBOARDING_STATE_KEY = 'onboarding_state'
 export const MASTER_ONBOARDING_USER = '__master__'
-/** docker-entrypoint writes this when VM2API_ADMIN_PASSWORD is empty. */
-export const DEFAULT_ADMIN_PASSWORD = '123456'
+/** Kept only to identify and migrate administrator hashes created by legacy releases. */
+export const DEFAULT_ADMIN_PASSWORD = LEGACY_INSECURE_PANEL_ADMIN_PASSWORD
 
 export const STEPS_BY_ROLE = Object.freeze({
   admin: Object.freeze(['admin_password', 'egress', 'slot_account', 'schedulable', 'api_key', 'first_request']),

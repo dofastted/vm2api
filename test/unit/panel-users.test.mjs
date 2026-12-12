@@ -50,27 +50,22 @@ test('bootstrap seeds env admin once', async (t) => {
   assert.equal(store.authenticate('admin', 'otherpass'), null)
 })
 
-test('bootstrap imports legacy env passwords without relaxing user password validation', async (t) => {
+test('bootstrap rejects the published default and rotates a legacy administrator hash', async (t) => {
   const { store } = await ownedStore(t)
-  for (const [username, password] of [
-    ['admin', '123456'],
-    ['legacy', 'short'],
-  ]) {
-    const admin = store.bootstrapFromEnv({ username, password })
-    assert.equal(admin.role, 'admin')
-    assert.equal(admin.enabled, true)
-    assert.equal(admin.password_hash, undefined)
-    assert.ok(store.list().some((user) => user.id === admin.id))
-    assert.ok(store.authenticate(username, password))
-    assert.notEqual(store.getById(admin.id).password_hash, password)
-    assert.throws(() => store.update(admin.id, { password: 'short' }), /密码至少 8 位/)
+  assert.equal(store.bootstrapFromEnv({ username: 'admin', password: '123456' }), null)
+  assert.equal(store.getByUsername('admin'), null)
 
-    store.update(admin.id, { password: 'changed-admin-pass' })
-    const again = store.bootstrapFromEnv({ username, password })
-    assert.equal(again.id, admin.id)
-    assert.equal(store.authenticate(username, password), null)
-    assert.ok(store.authenticate(username, 'changed-admin-pass'))
-  }
+  const admin = store.bootstrapFromEnv({ username: 'admin', password: 'temporary-admin-pass' })
+  const legacyRecord = { ...store.getById(admin.id), password_hash: hashPassword('123456') }
+  await store.repo.updateAsync(legacyRecord)
+  const migrated = await store.bootstrapFromEnvAsync({ username: 'admin', password: 'generated-admin-password' })
+  assert.equal(migrated.id, admin.id)
+  assert.equal(store.authenticate('admin', '123456'), null)
+  assert.ok(store.authenticate('admin', 'generated-admin-password'))
+
+  const shortLegacy = store.bootstrapFromEnv({ username: 'legacy', password: 'short' })
+  assert.ok(store.authenticate('legacy', 'short'))
+  assert.throws(() => store.update(shortLegacy.id, { password: 'short' }), /密码至少 8 位/)
   assert.throws(() => store.create({ username: 'reader', password: '123456' }), /密码至少 8 位/)
 })
 
@@ -78,12 +73,12 @@ test('bootstrap preserves disabled admins and validates usernames', async (t) =>
   const { store } = await ownedStore(t)
   store.create({ username: 'owner', password: 'owner-pass', role: 'admin' })
   const admin = store.create({ username: 'admin', password: 'admin-pass', role: 'admin', enabled: false })
-  const imported = store.bootstrapFromEnv({ username: 'admin', password: '123456' })
+  const imported = store.bootstrapFromEnv({ username: 'admin', password: 'new-env-admin-pass' })
   assert.equal(imported.id, admin.id)
   assert.equal(imported.enabled, false)
-  assert.equal(store.authenticate('admin', '123456'), null)
+  assert.equal(store.authenticate('admin', 'new-env-admin-pass'), null)
   assert.equal(store.bootstrapFromEnv({ username: 'empty', password: '' }), null)
-  assert.throws(() => store.bootstrapFromEnv({ username: '1bad', password: '123456' }), /用户名/)
+  assert.throws(() => store.bootstrapFromEnv({ username: '1bad', password: 'secure-admin-pass' }), /用户名/)
 })
 
 test('create / authenticate / change password / roles', async (t) => {

@@ -208,7 +208,7 @@ curl -sSLO https://raw.githubusercontent.com/dofastted/vm2api/main/docker-compos
 curl -sSL -o .env https://raw.githubusercontent.com/dofastted/vm2api/main/.env.example
 chmod 600 .env
 
-# 按需修改 .env 中的关键变量（VM2API_API_KEY, VM2API_ADMIN_PASSWORD, VM2API_DB_SECRET）
+# 按需修改 .env 中的关键变量；管理密码留空时首次容器启动会随机生成到 data/.panel-admin-password
 docker compose pull && docker compose up -d
 ```
 
@@ -216,7 +216,7 @@ docker compose pull && docker compose up -d
 
 服务启动后，系统暴露统一服务端口（默认 `8787`）：
 
-- **登录与管理台**：`http://<您的IP>:8787/cc#/login`（亦可用 `http://<您的IP>:8787/console` 进入欢迎页后点「登录」）。默认账号 `admin` / `123456`，或由 `.env` 中 `VM2API_ADMIN_USER` / `VM2API_ADMIN_PASSWORD` 指定。
+- **登录与管理台**：`http://<您的IP>:8787/cc#/login`（亦可用 `http://<您的IP>:8787/console` 进入欢迎页后点「登录」）。管理员用户名默认为 `admin`；一键安装的随机密码在 `/opt/vm2api/.env`，手动 Compose 留空时在 `data/.panel-admin-password`。
 - **服务健康探活**：`GET http://<您的IP>:8787/health`（升级排空期间可能返回 503 `shutting_down`）
 - **Anthropic 协议调用**：`POST http://<您的IP>:8787/v1/messages`
 - **OpenAI 兼容协议**：`POST http://<您的IP>:8787/v1/chat/completions`
@@ -402,7 +402,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 ```
 
 After deployment, access:
-- **Login / console**: `http://<YOUR_IP>:8787/cc#/login` (or `/console` welcome → Sign in). Default `admin` / `123456` unless set in `.env`.
+- **Login / console**: `http://<YOUR_IP>:8787/cc#/login` (or `/console` welcome → Sign in). The username defaults to `admin`; the installer stores a random password in `/opt/vm2api/.env`, while manual Compose bootstrapping stores it in `data/.panel-admin-password`.
 - **Health Check**: `http://<YOUR_IP>:8787/health` (may return 503 `shutting_down` during drain)
 - **API Endpoint**: `POST http://<YOUR_IP>:8787/v1/messages`
 

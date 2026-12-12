@@ -86,7 +86,7 @@ CRAG 历史密钥不匹配且无法安全迁移时，在停槽前拒绝安装。
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
 ```
 
-脚本只下载 `docker-compose.yml` / `.env.example` / `VERSION`（不 clone 仓库），补全 `.env`（`chmod 600`），然后 `docker compose pull && up -d`。`.env` 缺失或 `VM2API_ADMIN_PASSWORD` 为空时写入默认管理台 **`admin` / `123456`**（已有密码不覆盖）。空的 `VM2API_API_KEY` / `VM2API_DB_SECRET` 会生成随机值。登录：`http://<ip>:8787/cc#/login`。以后：
+脚本只下载 `docker-compose.yml` / `.env.example` / `VERSION`（不 clone 仓库），补全 `.env`（`chmod 600`），然后 `docker compose pull && up -d`。`.env` 缺失、管理密码为空或仍是旧版已知默认值时，会为管理员 `admin` 写入随机密码；已有自定义密码不覆盖。空的 `VM2API_API_KEY` / `VM2API_DB_SECRET` 也会生成随机值。登录：`http://<ip>:8787/cc#/login`。以后：
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
@@ -98,7 +98,7 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 
 Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，CRAGGemini 双 Profile 兼容 Antigravity CLI `1.5.20` 与 `1.5.27`（最新标定 `1.5.27`，滚动升级窗口保留 `1.5.20`），见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
 
-首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
+如需自定义密码，可在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。管理员写入用户列表后以数据库密码为准，重启或更新不会被 `.env` 中的旧密码覆盖；旧版已知默认密码在启动和登录边界都会被拒绝。
 
 **ARM64 主机（实验性）**：同一条命令按 `uname -m` 自动选择 `vX.Y.Z-arm64` 控制面镜像并准备 QEMU（slot 仍是 amd64）。`--version` 可带 `-amd64` / `-arm64` 后缀，须与宿主一致。详见 [ARM64.md](ARM64.md)。
 
@@ -109,7 +109,7 @@ mkdir -p /opt/vm2api && cd /opt/vm2api
 curl -sSLO https://raw.githubusercontent.com/dofastted/vm2api/main/docker-compose.yml
 curl -sSL -o .env https://raw.githubusercontent.com/dofastted/vm2api/main/.env.example
 chmod 600 .env
-# 空密码默认 admin / 123456；API key / DB secret 为空时入口会生成
+# 管理密码留空时入口生成随机值到 data/.panel-admin-password；API key / DB secret 为空时也会生成
 
 docker compose pull
 docker compose up -d
@@ -213,7 +213,7 @@ docker exec kin-<槽> curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 ht
 
 ## 上线后
 
-1. 打开 `/cc` 是欢迎页，右上角「登录」进入登录页 `/cc#/login`（未配置时为 `admin` / `123456`）。首次登录回到欢迎页，下方首配清单按真实状态列出改密码、出口、槽位账号、可调度、密钥、首个请求，每步可跳面板或文档；点「跳过引导」后再登录直接进总览，用户菜单「欢迎与引导」可重新打开。
+1. 打开 `/cc` 是欢迎页，右上角「登录」进入登录页 `/cc#/login`（管理员用户名默认为 `admin`，密码由安装流程随机生成或由运维自定义）。首次登录回到欢迎页，下方首配清单按真实状态列出管理密码、出口、槽位账号、可调度、密钥、首个请求，每步可跳面板或文档；点「跳过引导」后再登录直接进总览，用户菜单「欢迎与引导」可重新打开。
 2. 代理池：添加本地出口，或导入 SOCKS5。
 3. 建槽、绑出口、启动。没出口会停在 `stopped`。
 4. 在槽里导入凭证，再用 `sk-vm-…` 或 master key 打 `POST /v1/messages`。
@@ -293,7 +293,7 @@ docker compose up -d --build
 
 **2. 管理台「Missing credentials」/「鉴权失效，请重新登录」**
 
-打开登录页 `http://<ip>:8787/cc#/login`。未配置时账密是 `admin` / `123456`。已有密码：`grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env`。
+打开登录页 `http://<ip>:8787/cc#/login`。管理员用户名默认为 `admin`；一键安装会生成随机密码，可用 `grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env` 查看。手动 Compose 将密码留空时，首次启动生成到 `data/.panel-admin-password`。
 
 ```bash
 # 安装

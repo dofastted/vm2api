@@ -13,6 +13,10 @@ import { notifyPrimaryTablesMutated } from '../db/pg/repo-helper.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
 import { disableTwoFactor, disableTwoFactorAsync } from '../core/panel-2fa.mjs'
+import {
+  LEGACY_INSECURE_PANEL_ADMIN_PASSWORD,
+  isInsecurePanelAdminPassword,
+} from '../core/panel-credentials.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -84,6 +88,12 @@ export function verifyPassword(password, stored) {
   } catch {
     return false
   }
+}
+
+function rotateLegacyAdminPassword(rec, password) {
+  if (rec?.role !== 'admin') return null
+  if (!verifyPassword(LEGACY_INSECURE_PANEL_ADMIN_PASSWORD, rec.password_hash)) return null
+  return { ...rec, password_hash: hashPassword(password), updated_at: nowIso() }
 }
 
 function assertUsername(username) {
@@ -197,9 +207,12 @@ export class PanelUserStore {
 
   bootstrapFromEnv({ username, password } = {}) {
     const name = normalizeUsername(username)
-    if (!name || !password) return null
+    if (!name || !password || isInsecurePanelAdminPassword(password)) return null
     const existing = this.repo.getByUsername(name)
-    if (existing) return publicUserView(existing)
+    if (existing) {
+      const rotated = rotateLegacyAdminPassword(existing, password)
+      return publicUserView(rotated ? this.repo.update(rotated) : existing)
+    }
     // Import the already accepted env credential; new passwords still go through assertPassword.
     try {
       return publicUserView(
@@ -218,7 +231,10 @@ export class PanelUserStore {
     } catch (err) {
       if (isUniqueViolation(err)) {
         const raced = this.repo.getByUsername(name)
-        if (raced) return publicUserView(raced)
+        if (raced) {
+          const rotated = rotateLegacyAdminPassword(raced, password)
+          return publicUserView(rotated ? this.repo.update(rotated) : raced)
+        }
       }
       throw err
     }
@@ -226,9 +242,12 @@ export class PanelUserStore {
 
   async bootstrapFromEnvAsync({ username, password } = {}) {
     const name = normalizeUsername(username)
-    if (!name || !password) return null
+    if (!name || !password || isInsecurePanelAdminPassword(password)) return null
     const existing = await this.repo.getByUsernameAsync(name)
-    if (existing) return publicUserView(existing)
+    if (existing) {
+      const rotated = rotateLegacyAdminPassword(existing, password)
+      return publicUserView(rotated ? await this.repo.updateAsync(rotated) : existing)
+    }
     try {
       return publicUserView(
         await this.repo.insertAsync({
@@ -246,7 +265,10 @@ export class PanelUserStore {
     } catch (err) {
       if (isUniqueViolation(err)) {
         const raced = await this.repo.getByUsernameAsync(name)
-        if (raced) return publicUserView(raced)
+        if (raced) {
+          const rotated = rotateLegacyAdminPassword(raced, password)
+          return publicUserView(rotated ? await this.repo.updateAsync(rotated) : raced)
+        }
       }
       throw err
     }

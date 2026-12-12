@@ -4,6 +4,7 @@ import path from 'node:path'
 import { getCacheRuntime, snapshotCacheMetrics } from '../cache/index.mjs'
 import { getPgPool } from '../db/database.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
+import { isInsecurePanelAdminPassword } from './panel-credentials.mjs'
 
 export function hashKey(key) {
   return crypto.createHash('sha256').update(String(key)).digest('hex')
@@ -1377,6 +1378,8 @@ export function resolveActivePanelSessionSubject(session, rec, configuredAdmin =
  * @returns {{ username: string, role: string, id?: string } | null}
  */
 export function verifyPanelLogin(username, password) {
+  // Reject repository-published credentials before either the DB or env authenticator can accept them.
+  if (isInsecurePanelAdminPassword(password)) return null
   if (_authenticateUser) {
     const rec = _authenticateUser(username, password)
     if (rec) return { username: rec.username, role: rec.role || 'user', id: rec.id }
@@ -1384,7 +1387,7 @@ export function verifyPanelLogin(username, password) {
     if (_lookupRole && _lookupRole(username)) return null
   }
   const admin = getPanelAdmin()
-  if (!admin.password) return null
+  if (!admin.password || isInsecurePanelAdminPassword(admin.password)) return null
   if (!timingSafeEqualStr(String(username || ''), admin.username)) return null
   if (!timingSafeEqualStr(String(password || ''), admin.password)) return null
   return { username: admin.username, role: 'admin', id: null, source: 'env' }

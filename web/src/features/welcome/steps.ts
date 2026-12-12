@@ -26,8 +26,8 @@ export type StepMeta = {
 export const STEP_META: Record<OnboardingStepId, StepMeta> = {
   admin_password: {
     id: 'admin_password',
-    title: '修改默认密码',
-    description: '环境变量里的 123456 不能留到生产。到用户页给管理员换一条。',
+    title: '确认管理密码',
+    description: '确认管理员使用安装时生成的随机密码或自定义强密码。',
     panelTo: '/users',
     panelView: 'users',
     docsPath: 'guide/console/users',

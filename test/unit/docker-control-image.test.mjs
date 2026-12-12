@@ -20,6 +20,21 @@ test('docker entrypoint refreshes kin-api-kernel before Node starts', () => {
   assert.match(entry, /KIN_API_KERNEL_BIN/)
 })
 
+test('administrator bootstrap uses a persisted random secret and rejects the published default', () => {
+  const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
+  assert.match(entry, /ADMIN_PASSWORD_FILE="\$\{ROOT\}\/data\/\.panel-admin-password"/)
+  assert.match(entry, /VM2API_ADMIN_PASSWORD="\$\(rand_hex\)"/)
+  assert.match(entry, /umask 077/)
+  assert.match(entry, /legacy default VM2API_ADMIN_PASSWORD is disabled/)
+  assert.doesNotMatch(entry, /VM2API_ADMIN_PASSWORD=123456/)
+
+  for (const rel of ['.env.example', 'docs/deploy/env.example']) {
+    const template = fs.readFileSync(path.join(root, rel), 'utf8')
+    assert.match(template, /^VM2API_ADMIN_PASSWORD=$/m, rel)
+    assert.doesNotMatch(template, /^VM2API_ADMIN_PASSWORD=123456$/m, rel)
+  }
+})
+
 test('docker entrypoint atomically overwrites claude-code-spec.json on upgrade while preserving operator configs and propagates WRAP_CHANGED on CRAG/CC upgrade', () => {
   const entry = fs.readFileSync(path.join(root, 'scripts/docker-entrypoint.sh'), 'utf8')
   assert.match(entry, /if \[ "\$base" = "claude-code-spec\.json" \]; then/)

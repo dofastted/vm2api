@@ -231,6 +231,22 @@ ensure_env
             self.assertIn("VM2API_REDIS_PORT=6379\n", env_text)
             self.assertIn("VM2API_REDIS_STATE_PORT=6380\n", env_text)
 
+    def test_ensure_env_generates_admin_password_and_replaces_legacy_default(self):
+        generated = "a" * 64
+        cases = (("", generated), ("123456", generated), ("operator-secret", "operator-secret"))
+        for configured, expected in cases:
+            with self.subTest(configured=configured), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / ".env.example").write_text(
+                    f"VM2API_ADMIN_PASSWORD={configured}\nPORT=8787\n", encoding="utf-8"
+                )
+                res = run_defs(
+                    f'INSTALL_DIR="{tmp}"\ngen_secret() {{ printf "%s\\n" "{generated}"; }}\nensure_env\n'
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
+                self.assertIn(f"VM2API_ADMIN_PASSWORD={expected}\n", env_text)
+                self.assertNotIn("VM2API_ADMIN_PASSWORD=123456\n", env_text)
+
     def test_external_database_url_with_local_redis_starts_dual_redis_containers(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".env.example").write_text("PORT=8787\n", encoding="utf-8")
