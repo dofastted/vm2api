@@ -3299,9 +3299,13 @@ async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_dr
 
     let non_stream_hits = Arc::new(AtomicUsize::new(0));
     let non_stream_chunks = Arc::new(AtomicUsize::new(0));
+    let non_2xx_drip_hits = Arc::new(AtomicUsize::new(0));
+    let non_2xx_drip_chunks = Arc::new(AtomicUsize::new(0));
     let stream_hits = Arc::new(AtomicUsize::new(0));
     let ns_hits_srv = Arc::clone(&non_stream_hits);
     let ns_chunks_srv = Arc::clone(&non_stream_chunks);
+    let n2_hits_srv = Arc::clone(&non_2xx_drip_hits);
+    let n2_chunks_srv = Arc::clone(&non_2xx_drip_chunks);
     let st_hits_srv = Arc::clone(&stream_hits);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3310,16 +3314,42 @@ async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_dr
         while let Ok((stream, _)) = listener.accept().await {
             let ns_h = Arc::clone(&ns_hits_srv);
             let ns_c = Arc::clone(&ns_chunks_srv);
+            let n2_h = Arc::clone(&n2_hits_srv);
+            let n2_c = Arc::clone(&n2_chunks_srv);
             let st_h = Arc::clone(&st_hits_srv);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let ns_h = Arc::clone(&ns_h);
                     let ns_c = Arc::clone(&ns_c);
+                    let n2_h = Arc::clone(&n2_h);
+                    let n2_c = Arc::clone(&n2_c);
                     let st_h = Arc::clone(&st_h);
                     async move {
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                        let is_stream_test = v.to_string().contains("committed-stream-test");
+                        let body_s = v.to_string();
+                        if body_s.contains("drip-503-test") {
+                            n2_h.fetch_add(1, Ordering::SeqCst);
+                            let drip_err = stream::unfold((), move |_| {
+                                let n2_c = Arc::clone(&n2_c);
+                                async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                    n2_c.fetch_add(1, Ordering::SeqCst);
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(b" "))),
+                                        (),
+                                    ))
+                                }
+                            });
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header("content-type", "application/json")
+                                    .body(BodyExt::boxed(StreamBody::new(drip_err)))
+                                    .unwrap(),
+                            );
+                        }
+                        let is_stream_test = body_s.contains("committed-stream-test");
                         if !is_stream_test {
                             ns_h.fetch_add(1, Ordering::SeqCst);
                             let drip = stream::unfold((), move |_| {
@@ -3567,7 +3597,46 @@ async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_dr
     );
     assert_eq!(engine.health().active_leases, 0);
 
-    // Clear node timeout penalty, then verify committed streaming (`stream: true`) still runs past 120ms!
+    // 2) Clear node timeout penalty, verify non-2xx dripping error body respects 120ms pre-commit deadline!
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:env-dl"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    let t_n2 = std::time::Instant::now();
+    let n2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "drip-503-test" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n2_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(t_n2.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(non_2xx_drip_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        non_2xx_drip_chunks.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 dripped chunks on non-2xx error body, got {}",
+        non_2xx_drip_chunks.load(Ordering::SeqCst)
+    );
+    assert_eq!(engine.health().active_leases, 0);
+
+    // 3) Clear penalty again, then verify committed streaming (`stream: true`) still runs past 120ms!
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: CompactString::const_new("gemini_env:env-dl"),
         model_scope: None,
@@ -3601,6 +3670,323 @@ async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_dr
     assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(engine.health().active_leases, 0);
+
+    mock_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit_and_finishes_billing()
+ {
+    use futures_util::stream;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    struct SlowBillingAuthStore {
+        key: ApiKeyAuthRecord,
+        active_conc: Arc<AtomicUsize>,
+        billing: Arc<Mutex<Vec<BillingDelta>>>,
+        billing_done: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AuthStore for SlowBillingAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok((raw_key == "sk-slow-billing").then(|| self.key.clone()))
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            let cur = self.active_conc.load(Ordering::SeqCst);
+            if max > 0 && cur >= max as usize {
+                return Err(StoreError::ConcurrencyLimitExceeded {
+                    key_id: key_id.to_owned(),
+                    max,
+                });
+            }
+            self.active_conc.fetch_add(1, Ordering::SeqCst);
+            let active_drop = Arc::clone(&self.active_conc);
+            Ok(ConcurrencyPermit::new(
+                key_id,
+                "slot-1",
+                Some(Box::new(move || {
+                    active_drop.fetch_sub(1, Ordering::SeqCst);
+                })),
+            ))
+        }
+        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            self.billing.lock().unwrap().push(delta);
+            self.billing_done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let dir = temp_test_dir("gap_slow_billing");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let body_s = String::from_utf8_lossy(&bytes);
+                    let sse = if body_s.contains("fast-failed-with-usage") {
+                        concat!(
+                            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-fail\",\"status\":\"failed\",\"usage\":{\"total_input_tokens\":18,\"total_output_tokens\":4}}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    } else {
+                        concat!(
+                            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10}}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    };
+                    let s =
+                        stream::once(
+                            async move { Ok::<_, Infallible>(Frame::data(Bytes::from(sse))) },
+                        );
+                    Ok::<_, Infallible>(
+                        hyper::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(BodyExt::boxed(StreamBody::new(s)))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let fleet = FileBackedTestFleet::new(
+        data_dir.join("routing.json"),
+        json!({
+            "failover": {
+                "max_account_switches": 0,
+                "total_retry_deadline_ms": 150
+            },
+            "gemini": {
+                "official_forward": {
+                    "enabled": true,
+                    "base_url": format!("http://127.0.0.1:{port}/v1beta"),
+                    "header_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 2000
+                }
+            }
+        }),
+    );
+
+    let active_conc = Arc::new(AtomicUsize::new(0));
+    let billing = Arc::new(Mutex::new(Vec::new()));
+    let billing_done = Arc::new(AtomicUsize::new(0));
+    let auth_store: Arc<dyn AuthStore> = Arc::new(SlowBillingAuthStore {
+        key: ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_slow_billing"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            max_concurrency: Some(1),
+            ..Default::default()
+        },
+        active_conc: Arc::clone(&active_conc),
+        billing: Arc::clone(&billing),
+        billing_done: Arc::clone(&billing_done),
+    });
+    let log_sink = Arc::new(TestLogSink::default());
+    let engine = bootstrap_gemini_engine(&["env-sb"]);
+
+    let gap_store = GoogleAiPlanStore::new(data_dir.clone(), None).unwrap();
+    gap_store
+        .save_credential(
+            "env-sb",
+            StoredGoogleAiPlanCredential {
+                access_token: "tok-sb".to_owned(),
+                refresh_token: "rt-sb".to_owned(),
+                expires_at_ms: current_time_ms() + 3_600_000,
+                dpop_key: generate_dpop_key().unwrap(),
+                dpop_nonce: None,
+                granted_scopes: vec!["openid".to_owned()],
+                email: Some("sb@ultra.dev".to_owned()),
+                sub: Some("sub-sb".to_owned()),
+                reauth_required: false,
+                last_error: None,
+                updated_at_ms: current_time_ms(),
+            },
+        )
+        .await
+        .unwrap();
+    let gap_client = GoogleAiPlanClient::new(Arc::clone(&gap_store), fleet.clone());
+    gap_store.sync_standalone_envs_to_scheduler(&engine);
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag_client = Arc::new(CragUdsClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::new(AllowAllLicense),
+    ));
+    let gemini_client = Arc::new(CragGeminiClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::clone(&api_direct),
+    ));
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth_store),
+            fleet.clone(),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag_client),
+            api_direct,
+        )
+        .with_gemini_client(gemini_client)
+        .with_google_ai_plan_client(Arc::clone(&gap_client)),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink: log_sink.clone(),
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all())
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        }),
+    );
+
+    // Request 1 (success): must NOT stall on 600ms billing store, must release lease & concurrency permit!
+    let t1 = std::time::Instant::now();
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-slow-billing")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-ok" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_millis(400),
+        "slow billing stalled response: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+
+    // Request 2 (immediately while req1 billing task is still sleeping): proves max_concurrency=1 permit was freed!
+    let t2 = std::time::Instant::now();
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-slow-billing")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-ok" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert!(t2.elapsed() < std::time::Duration::from_millis(400));
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Request 3 (non-streaming error arm with non-zero usage): also returns within deadline & releases permit!
+    let t3 = std::time::Instant::now();
+    let resp3 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-slow-billing")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-failed-with-usage" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::BAD_GATEWAY);
+    assert!(t3.elapsed() < std::time::Duration::from_millis(400));
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Background billing tasks were detached (not cancelled) and must all finish and land all 3 deltas!
+    let wait_start = std::time::Instant::now();
+    while billing_done.load(Ordering::SeqCst) < 3
+        && wait_start.elapsed() < std::time::Duration::from_millis(1500)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(billing_done.load(Ordering::SeqCst), 3);
+    let recorded = billing.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(
+        recorded
+            .iter()
+            .filter(|d| d.tokens_in == 40 && d.tokens_out == 10)
+            .count()
+            == 2
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|d| d.tokens_in == 18 && d.tokens_out == 4)
+    );
 
     mock_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);

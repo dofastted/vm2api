@@ -8713,6 +8713,7 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     let gem_chunks = Arc::new(AtomicUsize::new(0));
     let gh = Arc::clone(&gem_hits);
     let gc = Arc::clone(&gem_chunks);
+    let gm = Arc::clone(&mode);
     let gem_listener = UnixListener::bind(&gem_sock).unwrap();
     let gem_srv = tokio::spawn(async move {
         let app = Router::new().route(
@@ -8720,8 +8721,17 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
             post(move || {
                 let h = Arc::clone(&gh);
                 let c = Arc::clone(&gc);
+                let m = Arc::clone(&gm);
                 async move {
                     h.fetch_add(1, Ordering::SeqCst);
+                    if m.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"data":[]}"#))
+                            .unwrap();
+                    }
                     let drip = stream::unfold((), move |_| {
                         let c = Arc::clone(&c);
                         async move {
@@ -8798,6 +8808,12 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
                     "first_byte_timeout_ms": 80,
                     "stream_idle_timeout_ms": 5000,
                     "total_retry_deadline_ms": 600
+                },
+                "gemini": {
+                    "failover": {
+                        "first_byte_timeout_ms": 80,
+                        "stream_idle_timeout_ms": 5000
+                    }
                 }
             }),
         })),
@@ -8982,6 +8998,43 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
     assert_eq!(engine.health().active_leases, 0);
 
+    // (a2) Tight Gemini first_byte_timeout_ms=80 inside larger action_deadline=600ms -> inner
+    // transport timeout fires first, maps to HTTP 504 + ErrorClass::Timeout, and releases lease.
+    let t_gem_inner = std::time::Instant::now();
+    let (st_gem_inner, _, gem_inner_body) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/images/generations")
+                    .header("x-api-key", "sk-p2-timeout-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gemini-3.1-flash-image","prompt":"slow-header"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_gem_inner, StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        t_gem_inner.elapsed() < Duration::from_millis(350),
+        "expected inner first_byte_timeout_ms=80 to fire before 400ms mock / 600ms deadline, got {:?}",
+        t_gem_inner.elapsed()
+    );
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 1);
+    let gem_inner_msg = gem_inner_body.to_string().to_ascii_lowercase();
+    assert!(
+        gem_inner_msg.contains("timeout") || gem_inner_msg.contains("timed out"),
+        "expected inner transport timeout message, got: {gem_inner_body}"
+    );
+    assert!(
+        !gem_inner_msg.contains("retry deadline exceeded"),
+        "expected inner timeout rather than outer deadline: {gem_inner_body}"
+    );
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.node_health_snapshot("gemini_env:genv-1").3, 1);
+
     // (b) Switch to dripping body mode + tight total_retry_deadline_ms=120 for Codex & Gemini Actions
     mode.store(1, Ordering::SeqCst);
     *fleet_concrete.routing.write() = Arc::new(RoutingSnapshot {
@@ -9004,6 +9057,13 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     });
     engine.unrest(scheduler_proto::UnrestRequest {
         node_key: CompactString::const_new("codex_vm:cvm-1"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:genv-1"),
         model_scope: None,
         permanent_only: false,
         clear_ban: true,
@@ -9049,7 +9109,7 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     .await;
     assert_eq!(st_gem_drip, StatusCode::GATEWAY_TIMEOUT);
     assert!(t_gem.elapsed() < Duration::from_secs(1));
-    assert_eq!(gem_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gem_hits.load(Ordering::SeqCst), 2);
     assert!(
         gem_chunks.load(Ordering::SeqCst) >= 2,
         "expected >=2 dripped chunks for Gemini Images Action"
