@@ -7499,6 +7499,144 @@ async fn sticky_escape_on_error_rate() {
     release_ok(&eng, &t2.lease_id);
 }
 
+/// Decision 3 (Q4 = B): a full L1 node is NOT a sticky escape. With escape enabled and a free
+/// same-tier node available, the default `SpillImmediately` policy still borrows a stand-in
+/// without waiting and without the slot-switch buffer, keeps L1 and L2 on the home node, and the
+/// session goes back home once the home node is free. The explain reports `SessionSpillBusy`, not
+/// `sticky_escape`.
+#[tokio::test]
+async fn sticky_escape_concurrency_full() {
+    let mut pool = escape_pool(
+        "pool_cf",
+        &[("claude_vm:vm1", "vm1"), ("claude_vm:vm2", "vm2")],
+    );
+    // Large enough that a buffered switch would be unmistakable in the elapsed time.
+    pool.slot_switch_enqueue_buffer_ms = 500;
+    assert!(pool.sticky_escape_enabled);
+    assert_eq!(
+        pool.session_overflow_policy,
+        SessionOverflowPolicy::SpillImmediately
+    );
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![
+            // Home: one seat, so a single other session fills it.
+            node_cfg(
+                "claude_vm:vm1",
+                NodeType::ClaudeVm,
+                "vm1",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            escape_node("claude_vm:vm2", "vm2", 8),
+        ],
+    );
+    pin_session_with_ttft(
+        &eng,
+        "pool_cf",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(1_000),
+    )
+    .await;
+
+    // Another session takes vm1's only seat.
+    let mut hold = base_req(
+        "hold",
+        "pool_cf",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder = eng.acquire(hold).await.unwrap();
+    assert_eq!(holder.selected_node.node_key, "claude_vm:vm1");
+
+    let started = std::time::Instant::now();
+    let t2 = eng
+        .acquire(base_req(
+            "s1-t2",
+            "pool_cf",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    // No wait and no slot-switch buffer.
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "busy spill must not wait out the switch buffer: {:?}",
+        started.elapsed()
+    );
+    assert!(t2.explain.slot_switch.is_none());
+    // A stand-in borrow, not an escape.
+    assert_eq!(t2.selected_node.node_key, "claude_vm:vm2");
+    assert!(t2.stood_in);
+    assert!(t2.keep_session_pin);
+    assert!(t2.preserve_machine_home);
+    assert!(t2.explain.sticky_escape.is_none());
+    assert!(
+        t2.explain
+            .affinity
+            .notes
+            .iter()
+            .any(|n| n.why == AffinityWhy::SessionSpillBusy && n.node == "claude_vm:vm1"),
+        "busy home must be reported as SessionSpillBusy: {:?}",
+        t2.explain.affinity.notes
+    );
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+    release_ok(&eng, &holder.lease_id);
+
+    // Busy is not a failure sample: vm1 only saw s1's turn 1 and the holder, both successful.
+    let q = eng.node_quality("claude_vm:vm1").unwrap();
+    assert_eq!(q.error_rate, 0.0);
+    assert_eq!(q.samples, 2);
+
+    // L1 and L2 both stay on vm1.
+    let ss = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(ss.bindings.len(), 1);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm1");
+    let ms = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m1")),
+        ..Default::default()
+    });
+    assert_eq!(ms.bindings.len(), 1);
+    assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // vm1 is free again: the session goes home as an ordinary L1 hit.
+    let t3 = eng
+        .acquire(base_req(
+            "s1-t3",
+            "pool_cf",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(t3.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(t3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(!t3.stood_in);
+    assert!(t3.explain.sticky_escape.is_none());
+    assert!(t3.explain.slot_switch.is_none());
+    release_ok(&eng, &t3.lease_id);
+}
+
 #[tokio::test]
 async fn sticky_escape_stays_in_priority_group_and_skips_tool_loops_strict_and_disabled() {
     let mut strict = escape_pool(
