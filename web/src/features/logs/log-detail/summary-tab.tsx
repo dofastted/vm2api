@@ -33,7 +33,7 @@ import {
   formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from '@/features/risk/upstream-400'
-import { ThinkingEffortBadge } from '../log-cells'
+import { ThinkingEffortDisplay } from '../log-cells'
 import {
   actualCacheRate,
   cacheCostSplit,
@@ -265,7 +265,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
                   : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
               )}
             >
-              {formatUpstream400ActionLabel(u400Action, errorDetails)}
+              {formatUpstream400ActionLabel(u400Action, details)}
             </span>
           ) : null}
         </div>
@@ -280,18 +280,18 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
                 const tone =
                   item.score < 0.5
                     ? {
-                      fg: 'text-[var(--status-bad)]',
-                      bar: 'bg-[var(--status-bad-solid)]',
-                    }
+                        fg: 'text-[var(--status-bad)]',
+                        bar: 'bg-[var(--status-bad-solid)]',
+                      }
                     : item.score < 0.85
                       ? {
-                        fg: 'text-[var(--status-caution)]',
-                        bar: 'bg-[var(--status-caution-solid)]',
-                      }
+                          fg: 'text-[var(--status-caution)]',
+                          bar: 'bg-[var(--status-caution-solid)]',
+                        }
                       : {
-                        fg: 'text-[var(--status-ok)]',
-                        bar: 'bg-[var(--status-ok-solid)]',
-                      }
+                          fg: 'text-[var(--status-ok)]',
+                          bar: 'bg-[var(--status-ok-solid)]',
+                        }
                 return (
                   <div
                     key={item.id}
@@ -522,9 +522,9 @@ export function SummaryTab({
       </div>
 
       {row.costUsd != null ||
-        totalTokens > 0 ||
-        row.durationMs != null ||
-        rate != null ? (
+      totalTokens > 0 ||
+      row.durationMs != null ||
+      rate != null ? (
         <div className='space-y-2'>
           <h4 className='text-sm font-semibold text-muted-foreground'>
             关键指标
@@ -580,7 +580,7 @@ export function SummaryTab({
       ) : null}
 
       {cacheRate != null &&
-        row.cacheReadInputTokens + (row.cacheCreationInputTokens ?? 0) > 0 ? (
+      row.cacheReadInputTokens + (row.cacheCreationInputTokens ?? 0) > 0 ? (
         <div className='space-y-2'>
           <SectionTitle icon={DatabaseZap} color='text-cyan-600'>
             缓存表现
@@ -618,10 +618,11 @@ export function SummaryTab({
       ) : null}
 
       {row.sessionId ||
-        clientSession ||
-        row.inboundDeviceId ||
-        row.reasoningEffort ||
-        row.requestId ? (
+      clientSession ||
+      row.inboundDeviceId ||
+      row.reasoningEffort ||
+      row.actualReasoningEffort ||
+      row.requestId ? (
         <div className='space-y-2'>
           <h4 className='text-sm font-semibold'>会话信息</h4>
           <div className='divide-y rounded-lg border bg-card'>
@@ -682,12 +683,16 @@ export function SummaryTab({
                 </span>
               </div>
             ) : null}
-            {row.reasoningEffort ? (
+            {row.reasoningEffort || row.actualReasoningEffort ? (
               <div className='flex items-center gap-2 p-3 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   思考强度
                 </span>
-                <ThinkingEffortBadge effort={row.reasoningEffort} />
+                <ThinkingEffortDisplay
+                  effort={row.reasoningEffort}
+                  actualEffort={row.actualReasoningEffort}
+                  actualResponseModel={row.actualResponseModel}
+                />
               </div>
             ) : null}
           </div>
@@ -937,9 +942,9 @@ export function SummaryTab({
       ) : null}
 
       {row.errorMessage ||
-        row.errorCode ||
-        row.upstreamType ||
-        visibleErrorDetails.length > 0 ? (
+      row.errorCode ||
+      row.upstreamType ||
+      visibleErrorDetails.length > 0 ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-rose-600'>
             错误信息

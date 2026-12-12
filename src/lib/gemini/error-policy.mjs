@@ -121,6 +121,8 @@ const CATALOG_INVALIDATING_ERRORS = new Set([
   'gemini_auth_failed',
   'gemini_account_suspended',
   'gemini_account_ineligible',
+  'gemini_account_verification_required',
+  'gemini_location_unsupported',
   'gemini_host_protocol_error',
   'gemini_environment_conflict',
 ])

@@ -391,6 +391,15 @@ export function geminiSlot(
       ? { unschedulable_reason: unschedulableReason }
       : {}),
     unschedulable_text: unschedulableText,
+    ...(environment.health_mode !== undefined
+      ? { health_mode: environment.health_mode }
+      : {}),
+    ...(environment.health_verdict !== undefined
+      ? { health_verdict: environment.health_verdict }
+      : {}),
+    ...(Array.isArray(environment.model_cooldowns)
+      ? { model_cooldowns: environment.model_cooldowns }
+      : {}),
     ...(unschedulableDetail
       ? {
           unschedulable_detail: {

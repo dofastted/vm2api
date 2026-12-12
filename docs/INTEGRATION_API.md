@@ -32,7 +32,7 @@
 | `vms:write` | 创建、启动、停止、删除 VM 槽位；创建、删除 Gemini 环境 |
 | `proxies:read` | 读取 SOCKS5/HTTP 代理池列表（脱敏，不含账密） |
 | `proxies:write` | 导入、探活、绑定、解绑、删除代理 |
-| `credentials:write` | 生成 OAuth 授权链接、换码、导入凭证（Cookie / Setup Token / OAuth JSON / API Key）、Gemini OAuth 授权 |
+| `credentials:write` | 生成 OAuth 授权链接、换码、导入凭证（Cookie / Setup Token / OAuth JSON / API Key）、Gemini OAuth 凭据（Refresh Token / JSON）重新授权 |
 | `endpoints:read` | 读取官方 API Key 渠道列表（脱敏，不含上游明文密钥） |
 | `endpoints:write` | 创建、更新、删除租户/平台归属的官方 API Key 渠道及其密钥条目（响应不回显明文上游密钥） |
 | `keys:read` | 读取受管推理 API Key 列表（脱敏，无明文查看） |
@@ -81,8 +81,8 @@
 | `PATCH` | `/api/integration/v1/gemini/environments/:id/supplier` | `vms:write` | 更新或清除 Gemini 环境的供应商归属标记 |
 | `POST` | `/api/integration/v1/gemini/environments/:id/import` | `credentials:write` | 导入 Gemini 凭证 |
 | `DELETE` | `/api/integration/v1/gemini/environments/:id` | `vms:write` | 删除 Gemini 环境（自动清理关联供应商标记） |
-| `POST` | `/api/integration/v1/gemini/environments/:id/authorization` | `credentials:write` | 发起 Gemini OAuth 授权 |
-| `PUT` | `/api/integration/v1/gemini/environments/:id/authorization` | `credentials:write` | 完成 Gemini OAuth 授权 |
+| `POST` | `/api/integration/v1/gemini/environments/:id/authorization` | `credentials:write` | **已下线，返回 `404 not_found`**。Gemini Google OAuth 登录改走面板里的 agy 终端登录（`terminal-ticket` 的 `login: true` + WebSocket 终端），不再有“发起授权”的服务端接口 |
+| `PUT` | `/api/integration/v1/gemini/environments/:id/authorization` | `credentials:write` | 用 Refresh Token（`1//…`）或含 Refresh Token 的原始凭据 JSON 重新授权已有的 OAuth 环境；请求里没有 Refresh Token 时返回 `400 gemini_oauth_import_invalid`，不再接受 `attempt_id` + `code` 的“完成授权” |
 | `GET` | `/api/integration/v1/suppliers` | `vms:read` | 聚合列出所有供应商归属目录及名下 VM / Gemini 统计 |
 | `GET` | `/api/integration/v1/afo/mode` | `overview:read` | 读取当前 AFO 后端模式与生效能力 |
 | `PATCH` / `PUT` | `/api/integration/v1/afo/mode` | `overview:read` + `vms:write` | 更新非环境变量锁定的 AFO 后端模式配置 |

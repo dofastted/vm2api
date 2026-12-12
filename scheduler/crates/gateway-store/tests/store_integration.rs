@@ -316,6 +316,7 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 outbound_session_id TEXT,
                 scheduler_session_id TEXT,
                 reasoning_effort TEXT,
+                actual_reasoning_effort TEXT,
                 inbound_device_id TEXT,
                 upstream_status INTEGER,
                 upstream_400_message TEXT,
@@ -410,6 +411,22 @@ async fn init_test_pg_schema(pool: &PgPool) {
                 model TEXT,
                 preview TEXT,
                 reason TEXT
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_credential_health_states (
+                node_type TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                axis TEXT NOT NULL,
+                scope_kind TEXT NOT NULL DEFAULT 'account',
+                scope_id TEXT NOT NULL DEFAULT '',
+                channel TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL,
+                observed_at_ms BIGINT NOT NULL,
+                until_ms BIGINT NOT NULL DEFAULT 0,
+                confirm_deadline_ms BIGINT NOT NULL DEFAULT 0,
+                history_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (node_type, node_id, axis, scope_kind, scope_id)
             );
             "#,
         )
@@ -1101,6 +1118,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1120,6 +1139,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         sink.enqueue_usage(UsageLogRow {
             id: format!("u-{i}"),
             request_id: format!("u-{i}"),
+            reasoning_effort: Some("ultra".to_owned()),
+            actual_reasoning_effort: (i == 0).then(|| "xhigh".to_owned()),
             created_at: "2026-12-06T00:00:00Z".to_string(),
             ..Default::default()
         });
@@ -1138,8 +1159,8 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         serde_json::from_str(&truncated).expect("truncated debug payload must be valid JSON");
     assert_eq!(parsed["_truncated"], serde_json::Value::Bool(true));
 
-    // Verify PG UNNEST SQL column counts match 77 / 29 / 3 exactly.
-    assert_eq!(USAGE_LOG_COLUMNS.len(), 77);
+    // Verify PG UNNEST SQL column counts match 78 / 29 / 3 exactly.
+    assert_eq!(USAGE_LOG_COLUMNS.len(), 78);
     assert_eq!(REQUEST_ATTEMPT_COLUMNS.len(), 29);
     assert_eq!(REQUEST_DEBUG_COLUMNS.len(), 3);
     let usage_sql = build_unnest_insert_sql(
@@ -1147,7 +1168,7 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         USAGE_LOG_COLUMNS,
         "ON CONFLICT (request_id) DO NOTHING",
     );
-    assert!(usage_sql.contains("$77::text[]"));
+    assert!(usage_sql.contains("$78::text[]"));
     let att_sql = build_unnest_insert_sql("request_attempts", REQUEST_ATTEMPT_COLUMNS, "");
     assert!(att_sql.contains("$29::text[]"));
 
@@ -1157,6 +1178,23 @@ async fn log_sink_backpressure_drops_debug_before_usage_and_truncates_512k_utf8(
         assert!(!drain.timed_out);
         assert_eq!(drain.usage_flushed, 4);
         assert_eq!(drain.debug_flushed, 0);
+        let client = pg.pool.get().await.unwrap();
+        let rows = client
+            .query(
+                "SELECT reasoning_effort, actual_reasoning_effort FROM usage_logs ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("ultra"));
+            assert_eq!(
+                row.get::<_, Option<String>>(1).as_deref(),
+                (i == 0).then_some("xhigh")
+            );
+        }
+        drop(client);
         pg.cleanup().await;
     }
 }
@@ -1267,6 +1305,7 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
         client
             .batch_execute(
                 "INSERT INTO settings (key, value) VALUES ('refusal_guard_enabled', 'true');
+                 INSERT INTO settings (key, value) VALUES ('refusal_upstream_400_block_enabled', 'false');
                  INSERT INTO settings (key, value) VALUES ('distill_rules', '[{\"id\":\"r1\"}]');
                  INSERT INTO settings (key, value) VALUES ('jev_intercept', '{\"enabled\":true}');
                  INSERT INTO refusal_guards (fingerprint, model, first_seen_at, last_seen_at) VALUES ('fp-abc', 'claude-sonnet-4-6', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
@@ -1289,6 +1328,11 @@ async fn risk_snapshot_store_caches_policy_and_escalates_device_violations() {
     assert_eq!(
         snap.settings.get("refusal_guard_enabled"),
         Some(&serde_json::json!(true))
+    );
+    // The 400-block switch must travel with the other refusal policy keys, or the off setting is inert.
+    assert_eq!(
+        snap.settings.get("refusal_upstream_400_block_enabled"),
+        Some(&serde_json::json!(false))
     );
     assert_eq!(snap.refusal_guards.len(), 1);
     assert_eq!(snap.distill_rules.len(), 1);
@@ -3572,6 +3616,77 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
 }
 
 #[tokio::test]
+async fn credential_health_states_persist_drain_and_load_roundtrip() {
+    let Some(pg) = TestPg::open("cred_health").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let dto_ban = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::default(),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 10_000,
+        until_ms: 310_000,
+        confirm_deadline_ms: 2_110_000,
+        history_json: r#"[{"source":"inference","code":"ban_suspected","observed_at_ms":10000}]"#
+            .to_owned(),
+        updated_at_ms: 10_000,
+    };
+    let dto_cap_expired = scheduler_proto::PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: scheduler_proto::NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+        code: CompactString::const_new("rate_limited"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 70_000,
+        confirm_deadline_ms: 0,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto_ban.clone(), dto_cap_expired.clone()],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
+
+    // At now=80_000, expired capacity is filtered while long-lived ban_suspected remains.
+    let loaded = store.load_credential_health_states(80_000).await.unwrap();
+    assert_eq!(loaded, vec![dto_ban.clone()]);
+
+    // Delete via DrainResponse removes row cleanly.
+    let del_batch = scheduler_proto::DrainResponse {
+        ok: true,
+        credential_health_deletes: vec![scheduler_proto::CredentialHealthDeleteKeyDto {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            node_type: scheduler_proto::NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            axis: CompactString::const_new("credential"),
+            scope_kind: CompactString::const_new("account"),
+            scope_id: CompactString::default(),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(store.persist_drain_batch(&del_batch).await.unwrap(), 1);
+    let after_del = store.load_credential_health_states(80_000).await.unwrap();
+    assert!(after_del.is_empty());
+
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
 async fn f05_post_commit_lease_gen_ack_and_crash_recovery_integration() {
     let (Some(pg), Some(redis_url)) = (TestPg::open("f05ack").await, test_redis_url()) else {
         return;
@@ -4104,6 +4219,27 @@ fn resolve_global_prompt_policy_mirrors_node_compatibility_precedence() {
     }));
     assert_eq!(crag_official.mode, SystemPromptMode::Official);
     assert_eq!(crag_official.preset.as_str(), "official");
+}
+
+#[test]
+fn resolve_credential_health_policy_defaults_enforce_and_honors_overrides() {
+    use scheduler_proto::CredentialHealthMode;
+
+    let def = resolve_credential_health_policy_from_routing(&serde_json::json!({}));
+    assert_eq!(def.claude, CredentialHealthMode::Enforce);
+    assert_eq!(def.codex, CredentialHealthMode::Enforce);
+    assert_eq!(def.gemini, CredentialHealthMode::Enforce);
+
+    let custom = resolve_credential_health_policy_from_routing(&serde_json::json!({
+        "credential_health": {
+            "claude": "off",
+            "codex": "SHADOW",
+            "gemini": "unknown"
+        }
+    }));
+    assert_eq!(custom.claude, CredentialHealthMode::Off);
+    assert_eq!(custom.codex, CredentialHealthMode::Shadow);
+    assert_eq!(custom.gemini, CredentialHealthMode::Enforce);
 }
 
 #[tokio::test]

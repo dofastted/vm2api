@@ -235,9 +235,9 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 `routing.codex.skip_session_gate` 为布尔开关，缺省 `false`，可通过 `PUT /api/panel/routing` 局部保存（例如 `{"codex":{"skip_session_gate":true}}`），热生效；非布尔保存值返回 400，旧配置文件的非法值归一为 `false`。启用后，Codex Responses 及转换到 Responses 的兼容入口（Chat、Completions，以及已允许的跨协议入口）仅在请求 body 与内部会话均未携带 `previous_response_id` 时跳过 Rust SessionGate 的单会话 FIFO；任一处携带该字段仍串行。会话粘性选槽、出站 `outbound_session_id` 与缓存复用保持原样，席位计数、节点并发及子代理上限仍生效。独立搜索和图片入口不受此开关影响。
 
-Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.170.0`。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
+Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.177.3`。面板手动测试的入站 UA 使用解析后的目录客户端版本。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
 
-GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。6.2 两款尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
+GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。`gpt-6.3-astra` 尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
 
 `codex.analytics.enabled` 仍默认关闭。启用后的 `codex_thread_initialized` 使用当前槽内采集的系统、系统版本和架构，不读取内核所在控制面宿主。先执行槽位 `collect-identity`；数据不完整时不发送，不伪造环境或 CLI 工具事件。字段、队列和隐私边界见 [面板 API · OpenAI 传输与隐私](PANEL_API.md#openai-传输与隐私)。
 

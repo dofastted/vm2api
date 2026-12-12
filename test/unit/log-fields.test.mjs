@@ -6,6 +6,8 @@ import {
   extractProviderCorrelation,
   modelMismatch,
   reasoningEffortOf,
+  resolveActualGeminiReasoningEffort,
+  resolveGeminiReasoningEffort,
   sessionIdForLog,
 } from '../../src/lib/protocol/log-fields.mjs'
 
@@ -98,4 +100,67 @@ test('ultra effort suffix and paren notation align with Gemini xhigh audit match
   assert.equal(modelMismatch('gemini-4-neon(ultra)', 'gemini-4-neon-xhigh'), 0)
   assert.equal(modelMismatch('gemini-4-neon-ultra', 'gemini-4-neon-xhigh'), 0)
   assert.equal(modelMismatch('gemini-4-neon(ultra)', 'gemini-4-neon-high'), 1)
+
+  // Requested vs actual effort resolution for ultra/max mapping and tier clamping.
+  assert.equal(
+    resolveGeminiReasoningEffort({
+      inbound: { reasoning: { effort: 'ultra' } },
+      model: 'gemini-4-hydrogen',
+      upstreamModel: 'gemini-4-hydrogen-xhigh',
+    }),
+    'ultra',
+  )
+  assert.equal(
+    resolveActualGeminiReasoningEffort({
+      upstreamModel: 'gemini-4-hydrogen-xhigh',
+      resolvedEffort: 'xhigh',
+    }),
+    'xhigh',
+  )
+  assert.equal(
+    resolveActualGeminiReasoningEffort({
+      upstreamModel: 'gemini-4-carbon-high',
+      resolvedEffort: 'high',
+    }),
+    'high',
+  )
+  // Untiered model relies on clamped outboundBody effort.
+  assert.equal(
+    resolveActualGeminiReasoningEffort({
+      upstreamModel: 'gemini-4-carbon',
+      outboundBody: { reasoning: { effort: 'high' } },
+      resolvedEffort: 'xhigh',
+    }),
+    'high',
+  )
+  // Model-name ultra suffix & paren notation keep requested='ultra' even after parsed/outbound maps to xhigh.
+  assert.equal(
+    resolveGeminiReasoningEffort({
+      inbound: { messages: [{ role: 'user', content: 'hi' }] },
+      parsed: { thinking: { enabled: true, disabled: false, effort: 'xhigh' } },
+      outboundBody: { generationConfig: { thinkingConfig: { thinkingLevel: 'xhigh' } } },
+      model: 'gemini-4-neon(ultra)',
+      upstreamModel: 'gemini-4-neon-xhigh',
+    }),
+    'ultra',
+  )
+  assert.equal(
+    resolveGeminiReasoningEffort({
+      inbound: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      outboundBody: { generationConfig: { thinkingConfig: { thinkingLevel: 'xhigh' } } },
+      model: 'gemini-4-neon-ultra',
+      upstreamModel: 'gemini-4-neon-xhigh',
+    }),
+    'ultra',
+  )
+  // Explicit disabled thinking stays 'none' even when Gemini 3 emits thinkingLevel:'low', includeThoughts:false.
+  assert.equal(
+    resolveActualGeminiReasoningEffort({
+      parsed: { thinking: { disabled: true } },
+      outboundBody: { generationConfig: { thinkingConfig: { thinkingLevel: 'low', includeThoughts: false } } },
+      upstreamModel: 'gemini-3-pro-low',
+      resolvedEffort: 'off',
+    }),
+    'none',
+  )
 })

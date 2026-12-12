@@ -367,6 +367,7 @@ const CANONICAL_RESTRICT_REASONS = new Set([
 const CANONICAL_UNAVAILABLE_REASONS = new Set([
   'disabled',
   'permanent_ban',
+  'ban_suspected',
   'auth_dead',
   'offline',
   'proxy_not_ready',
@@ -408,6 +409,7 @@ export function mapUnavailableReasonCode(rawReason, scheduleState = null) {
   if (!code) return 'disabled'
   if (CANONICAL_UNAVAILABLE_REASONS.has(code)) return code
   if (/^(disabled|schedulable_false|account_disabled|vm_disabled|schedule_off)$/.test(code)) return 'disabled'
+  if (/ban_suspected/.test(code)) return 'ban_suspected'
   if (/permanent_ban|account_suspended|organization_disabled|account_tos_disabled|tos_disabled/.test(code)) {
     return 'permanent_ban'
   }

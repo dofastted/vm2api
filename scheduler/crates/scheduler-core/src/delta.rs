@@ -9,8 +9,9 @@
 use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
-    DailySessionCreationDto, DrainResponse, NodePenaltyDto, PenaltyDeleteKeyDto, StickyBindingDto,
-    StickyDeleteKeyDto, StickyResetWatermarkDto,
+    CredentialHealthDeleteKeyDto, DailySessionCreationDto, DrainResponse, NodeKey, NodePenaltyDto,
+    PenaltyDeleteKeyDto, PersistedCredentialHealthDto, StickyBindingDto, StickyDeleteKeyDto,
+    StickyResetWatermarkDto,
 };
 use std::collections::HashMap;
 
@@ -24,6 +25,20 @@ enum StickyDeltaOp {
 enum PenaltyDeltaOp {
     Upsert(NodePenaltyDto),
     Delete(PenaltyDeleteKeyDto),
+}
+
+#[derive(Clone, Debug)]
+enum CredentialHealthDeltaOp {
+    Upsert(PersistedCredentialHealthDto),
+    Delete(CredentialHealthDeleteKeyDto),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct CredentialHealthKey {
+    node_key: NodeKey,
+    axis: CompactString,
+    scope_kind: CompactString,
+    scope_id: CompactString,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +61,7 @@ enum BatchMarker {
     Penalty(PenaltyDeleteKeyDto, u64),
     ResetWatermark(CompactString, u64),
     DailySessionCreation(DailyCreationKey, u64),
+    CredentialHealth(CredentialHealthKey, u64),
 }
 
 #[derive(Default)]
@@ -56,6 +72,7 @@ struct DeltaState {
     penalties: HashMap<PenaltyDeleteKeyDto, Versioned<PenaltyDeltaOp>>,
     reset_watermarks: HashMap<CompactString, Versioned<StickyResetWatermarkDto>>,
     daily_session_creations: HashMap<DailyCreationKey, Versioned<DailySessionCreationDto>>,
+    credential_health: HashMap<CredentialHealthKey, Versioned<CredentialHealthDeltaOp>>,
     inflight_batches: HashMap<u64, Vec<BatchMarker>>,
 }
 
@@ -75,6 +92,7 @@ impl DirtyDeltaRing {
             + g.penalties.len()
             + g.reset_watermarks.len()
             + g.daily_session_creations.len()
+            + g.credential_health.len()
     }
 
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
@@ -169,6 +187,44 @@ impl DirtyDeltaRing {
             .insert(key, Versioned { rev, op: dto });
     }
 
+    pub fn record_credential_health_upsert(&self, dto: PersistedCredentialHealthDto) {
+        let key = CredentialHealthKey {
+            node_key: dto.node_key.clone(),
+            axis: dto.axis.clone(),
+            scope_kind: dto.scope_kind.clone(),
+            scope_id: dto.scope_id.clone(),
+        };
+        let mut g = self.inner.lock();
+        g.next_rev += 1;
+        let rev = g.next_rev;
+        g.credential_health.insert(
+            key,
+            Versioned {
+                rev,
+                op: CredentialHealthDeltaOp::Upsert(dto),
+            },
+        );
+    }
+
+    pub fn record_credential_health_delete(&self, key_dto: CredentialHealthDeleteKeyDto) {
+        let key = CredentialHealthKey {
+            node_key: key_dto.node_key.clone(),
+            axis: key_dto.axis.clone(),
+            scope_kind: key_dto.scope_kind.clone(),
+            scope_id: key_dto.scope_id.clone(),
+        };
+        let mut g = self.inner.lock();
+        g.next_rev += 1;
+        let rev = g.next_rev;
+        g.credential_health.insert(
+            key,
+            Versioned {
+                rev,
+                op: CredentialHealthDeltaOp::Delete(key_dto),
+            },
+        );
+    }
+
     /// Acknowledge an optional previous `ack_batch_id` and optionally drain up to `max_items`.
     pub fn drain(
         &self,
@@ -205,6 +261,11 @@ impl DirtyDeltaRing {
                                 g.daily_session_creations.remove(&k);
                             }
                         }
+                        BatchMarker::CredentialHealth(k, rev) => {
+                            if g.credential_health.get(&k).is_some_and(|v| v.rev == rev) {
+                                g.credential_health.remove(&k);
+                            }
+                        }
                     }
                 }
             }
@@ -220,10 +281,13 @@ impl DirtyDeltaRing {
                 penalty_deletes: Vec::new(),
                 sticky_reset_watermarks: Vec::new(),
                 daily_session_creations: Vec::new(),
+                credential_health_upserts: Vec::new(),
+                credential_health_deletes: Vec::new(),
                 remaining: g.sticky.len()
                     + g.penalties.len()
                     + g.reset_watermarks.len()
-                    + g.daily_session_creations.len(),
+                    + g.daily_session_creations.len()
+                    + g.credential_health.len(),
             };
         }
 
@@ -233,6 +297,8 @@ impl DirtyDeltaRing {
         let mut penalty_deletes = Vec::new();
         let mut sticky_reset_watermarks = Vec::new();
         let mut daily_session_creations = Vec::new();
+        let mut credential_health_upserts = Vec::new();
+        let mut credential_health_deletes = Vec::new();
         let mut markers = Vec::new();
         let mut taken = 0usize;
 
@@ -278,6 +344,18 @@ impl DirtyDeltaRing {
             taken += 1;
         }
 
+        for (k, v) in &g.credential_health {
+            if taken >= max_items {
+                break;
+            }
+            match &v.op {
+                CredentialHealthDeltaOp::Upsert(dto) => credential_health_upserts.push(dto.clone()),
+                CredentialHealthDeltaOp::Delete(dk) => credential_health_deletes.push(dk.clone()),
+            }
+            markers.push(BatchMarker::CredentialHealth(k.clone(), v.rev));
+            taken += 1;
+        }
+
         let batch_id = if markers.is_empty() {
             None
         } else {
@@ -296,7 +374,8 @@ impl DirtyDeltaRing {
         let total_pending = g.sticky.len()
             + g.penalties.len()
             + g.reset_watermarks.len()
-            + g.daily_session_creations.len();
+            + g.daily_session_creations.len()
+            + g.credential_health.len();
         DrainResponse {
             ok: true,
             batch_id,
@@ -306,6 +385,8 @@ impl DirtyDeltaRing {
             penalty_deletes,
             sticky_reset_watermarks,
             daily_session_creations,
+            credential_health_upserts,
+            credential_health_deletes,
             remaining: total_pending.saturating_sub(taken),
         }
     }

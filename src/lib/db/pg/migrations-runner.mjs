@@ -82,10 +82,23 @@ async function connectWithRetry(pool, { maxAttempts = 10, baseDelayMs = 300 } = 
   throw lastErr
 }
 
-async function acquireAdvisoryLock(client, { timeoutMs = 30_000 } = {}) {
+// 'global' (the default) is one lock for the whole database, which also keeps two releases
+// of the control plane that disagree on the key from migrating at once during a blue-green
+// switch. 'schema' locks only the schema being migrated: for callers that own a fresh schema,
+// like the unit tests, which otherwise queue every migration in the run behind one lock.
+// Such a schema has no other readers or writers, so its indexes are built without
+// CONCURRENTLY: a concurrent build waits for every older transaction in the database, and
+// two of them in different schemas can wait for each other until PostgreSQL calls it a deadlock.
+async function lockKeyFor(client, lockScope) {
+  if (lockScope !== 'schema') return MIGRATION_LOCK_KEY
+  const res = await client.query('SELECT current_schema() AS schema')
+  return `${MIGRATION_LOCK_KEY}:${res.rows?.[0]?.schema ?? ''}`
+}
+
+async function acquireAdvisoryLock(client, key, { timeoutMs = 30_000 } = {}) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [MIGRATION_LOCK_KEY])
+    const res = await client.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked', [key])
     if (res.rows?.[0]?.locked) return true
     if (Date.now() >= deadline) {
       throw new Error('timed out waiting for PostgreSQL schema migration advisory lock')
@@ -94,9 +107,9 @@ async function acquireAdvisoryLock(client, { timeoutMs = 30_000 } = {}) {
   }
 }
 
-async function releaseAdvisoryLock(client) {
+async function releaseAdvisoryLock(client, key) {
   try {
-    await client.query('SELECT pg_advisory_unlock(hashtext($1))', [MIGRATION_LOCK_KEY])
+    await client.query('SELECT pg_advisory_unlock(hashtext($1))', [key])
   } catch {}
 }
 
@@ -129,6 +142,12 @@ function parseConcurrentCreateIndex(stmt) {
   const name = m[3] || (m[4] ? m[4].toLowerCase() : null)
   if (!name) return null
   return { schema, name }
+}
+
+// The same CREATE INDEX built plainly. The keyword is removed from the statement itself,
+// after its leading comments: a comment above it may say CONCURRENTLY too (024, 026 do).
+function withoutConcurrently(stmt) {
+  return stripLeadingSqlComments(stmt).replace(/^(\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+)CONCURRENTLY\s+/i, '$1')
 }
 
 function quotePgIdent(ident) {
@@ -194,6 +213,7 @@ export async function applyPgMigrations(
     lockTimeoutMs,
     maxLockRetries = DEFAULT_MAX_LOCK_RETRIES,
     lockRetryDelayMs = DEFAULT_LOCK_RETRY_DELAY_MS,
+    lockScope = 'global',
   } = {},
 ) {
   const files = listPgMigrationFiles(migrationsDir)
@@ -201,8 +221,10 @@ export async function applyPgMigrations(
   const effectiveMaxLockRetries = Math.max(0, Number.isFinite(maxLockRetries) ? Math.trunc(maxLockRetries) : 0)
   const client = await connectWithRetry(pool, { maxAttempts, baseDelayMs })
   let advisoryLocked = false
+  let lockKey = MIGRATION_LOCK_KEY
   try {
-    advisoryLocked = await acquireAdvisoryLock(client)
+    lockKey = await lockKeyFor(client, lockScope)
+    advisoryLocked = await acquireAdvisoryLock(client, lockKey)
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
@@ -263,7 +285,7 @@ export async function applyPgMigrations(
                 }
               }
               try {
-                await client.query(stmt)
+                await client.query(idxTarget && lockScope === 'schema' ? withoutConcurrently(stmt) : stmt)
                 break
               } catch (err) {
                 if (effectiveLockTimeoutMs > 0 && isLockTimeoutError(err) && attempt < effectiveMaxLockRetries) {
@@ -330,7 +352,7 @@ export async function applyPgMigrations(
     return results
   } finally {
     if (advisoryLocked) {
-      await releaseAdvisoryLock(client)
+      await releaseAdvisoryLock(client, lockKey)
     }
     client.release()
   }

@@ -48,6 +48,7 @@ import {
   ResetAt,
 } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
+import { HealthScopePills } from '@/features/vm/health-status-badges'
 import { KernelFeatTags } from '@/features/vm/kernel-feat-tags'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
@@ -55,6 +56,7 @@ import { proxyHealthOf } from '@/features/vm/proxy-health'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
@@ -187,6 +189,7 @@ function money(value: unknown): number {
 }
 
 export function VmStatusBoard(props: Props) {
+  const perms = useVmPerms()
   const {
     vm,
     kernel,
@@ -263,6 +266,11 @@ export function VmStatusBoard(props: Props) {
                 cls: vmRunning(vm) ? 'ok' : 'off',
               }}
               variant='pill'
+            />
+            <HealthScopePills
+              vm={vm}
+              canRecover={Boolean(perms.power || perms.admin)}
+              canUnban={Boolean(perms.admin)}
             />
           </div>
           <div className='mt-4 divide-y'>

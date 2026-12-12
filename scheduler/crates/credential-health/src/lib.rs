@@ -1,0 +1,957 @@
+//! Pure account-channel health reducer; no scheduling or persistence side effects.
+
+pub mod adapters;
+pub mod breaker;
+mod model;
+pub use model::*;
+
+use std::collections::BTreeMap;
+
+use ReasonCode::*;
+
+const RETRY_MS: u64 = 60_000;
+const MAX_WIRE_MS: u64 = 9_007_199_254_740_991;
+const HISTORY: usize = 3;
+pub const BAN_SUSPECT_QUARANTINE_MS: u64 = 300_000;
+pub const BAN_SUSPECT_CONFIRM_WINDOW_MS: u64 = 1_800_000;
+pub const LONG_LIVED_CAPACITY_THRESHOLD_MS: u64 = 60_000;
+
+#[derive(Clone, Copy)]
+enum Effect {
+    Clear(Axis),
+    Action(UserAction),
+    AuthProbe,
+    SuspectedBan,
+    Revoked,
+    Banned,
+    Capacity,
+    Path(PathFault),
+}
+
+impl Effect {
+    fn axis(self) -> Axis {
+        match self {
+            Self::Clear(axis) => axis,
+            Self::Action(_)
+            | Self::AuthProbe
+            | Self::SuspectedBan
+            | Self::Revoked
+            | Self::Banned => Axis::Credential,
+            Self::Capacity => Axis::Capacity,
+            Self::Path(_) => Axis::Path,
+        }
+    }
+}
+
+fn effect(code: ReasonCode) -> Option<Effect> {
+    Some(match code {
+        InferenceSucceeded | CredentialValidated | CredentialReplaced => {
+            Effect::Clear(Axis::Credential)
+        }
+        PathRestored => Effect::Clear(Axis::Path),
+        CapacityAvailable => Effect::Clear(Axis::Capacity),
+        Reauth => Effect::Action(UserAction::Reauth),
+        VerifyAccount => Effect::Action(UserAction::VerifyAccount),
+        LocationUnsupported => Effect::Action(UserAction::ChangeLocation),
+        ClientUnsupported => Effect::Action(UserAction::ChangeClient),
+        AccountIneligible => Effect::Action(UserAction::CheckEligibility),
+        AuthRejected => Effect::AuthProbe,
+        BanSuspected => Effect::SuspectedBan,
+        CredentialRevoked => Effect::Revoked,
+        AccountBanned => Effect::Banned,
+        RateLimited | QuotaExhausted | Overloaded => Effect::Capacity,
+        KernelBusy => Effect::Path(PathFault::KernelBusy),
+        HostAdmission => Effect::Path(PathFault::HostAdmission),
+        ProxyEgress => Effect::Path(PathFault::ProxyEgress),
+        Timeout => Effect::Path(PathFault::Timeout),
+        Transport => Effect::Path(PathFault::Transport),
+        BreakerOpen => Effect::Path(PathFault::BreakerOpen),
+        OperatorPaused => return None,
+    })
+}
+
+fn polarity(effect: Effect) -> u8 {
+    match effect {
+        Effect::Banned => 3,
+        Effect::Revoked => 2,
+        Effect::Clear(_) => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    current: Evidence,
+    until_ms: u64,
+    confirm_deadline_ms: u64,
+    history: Vec<Evidence>,
+    http_status: Option<u16>,
+    message: Option<String>,
+    action_url: Option<String>,
+    strike_timestamps_ms: Vec<u64>,
+    strike_threshold: u8,
+    strike_window_ms: u64,
+}
+
+fn sanitize_message(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let trimmed: String = collapsed.chars().take(240).collect();
+    Some(trimmed)
+}
+
+fn push_history(history: &mut Vec<Evidence>, evidence: Evidence) {
+    if history.len() == HISTORY {
+        history.remove(0);
+    }
+    history.push(evidence);
+}
+
+fn strike_progress(entry: &Entry) -> Option<StrikeProgress> {
+    if entry.strike_threshold >= 2 && !entry.strike_timestamps_ms.is_empty() {
+        Some(StrikeProgress {
+            count: entry.strike_timestamps_ms.len().min(u8::MAX as usize) as u8,
+            threshold: entry.strike_threshold,
+            window_ms: entry.strike_window_ms,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthState {
+    channel: Channel,
+    entries: BTreeMap<(Axis, Scope), Entry>,
+    operator_pause: Option<OperatorPause>,
+}
+
+impl HealthState {
+    pub fn new(channel: Channel) -> Self {
+        Self {
+            channel,
+            entries: BTreeMap::new(),
+            operator_pause: None,
+        }
+    }
+
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    pub fn operator_pause(&self) -> Option<OperatorPause> {
+        self.operator_pause
+    }
+
+    pub fn with_operator_pause(mut self, pause: Option<OperatorPause>) -> Self {
+        self.operator_pause = pause;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Accepted {
+    pub axis: Axis,
+    pub scope: Scope,
+    pub evidence: Evidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub state: HealthState,
+    pub events: Vec<Accepted>,
+}
+
+fn can_replace(
+    previous_entry: &Entry,
+    incoming: Evidence,
+    incoming_effect: Effect,
+    strike_based: bool,
+) -> bool {
+    use std::cmp::Ordering::*;
+
+    let previous = previous_entry.current;
+    let Some(previous_effect) = effect(previous.code) else {
+        return false;
+    };
+    let strength = incoming.source.strength().cmp(&previous.source.strength());
+    let order = incoming.observed_at_ms.cmp(&previous.observed_at_ms);
+    if order == Less {
+        return false;
+    }
+    if incoming.code == CredentialReplaced {
+        return order == Greater;
+    }
+    if previous.code == AccountBanned {
+        return false;
+    }
+    if previous.code == CredentialRevoked {
+        return incoming.code == AccountBanned && (order == Greater || strength != Less);
+    }
+    if previous.code == BanSuspected {
+        return match incoming.code {
+            BanSuspected => {
+                if strike_based {
+                    order == Greater || (order == Equal && strength != Less)
+                } else if incoming.observed_at_ms < previous_entry.until_ms {
+                    false
+                } else if incoming.observed_at_ms <= previous_entry.confirm_deadline_ms {
+                    strength != Less
+                } else {
+                    order == Greater
+                }
+            }
+            AccountBanned | CredentialRevoked => order == Greater || strength != Less,
+            _ if matches!(incoming_effect, Effect::Clear(Axis::Credential)) => {
+                incoming.observed_at_ms >= previous_entry.until_ms && strength != Less
+            }
+            _ if matches!(incoming_effect, Effect::Action(_)) => {
+                incoming.observed_at_ms >= previous_entry.until_ms
+                    && (order == Greater || strength != Less)
+            }
+            _ => false,
+        };
+    }
+    match (order, previous_effect, incoming_effect) {
+        (Equal, _, _) => {
+            (
+                incoming.source.strength(),
+                polarity(incoming_effect),
+                incoming.code,
+            ) > (
+                previous.source.strength(),
+                polarity(previous_effect),
+                previous.code,
+            )
+        }
+        (Greater, _, Effect::Clear(_))
+            if incoming.source == Source::Refresh
+                && incoming.code == CredentialValidated
+                && previous.code == AuthRejected =>
+        {
+            true
+        }
+        (Greater, Effect::Clear(_), _) => true,
+        (Greater, _, Effect::Clear(_)) => strength != Less,
+        (Greater, _, _) => true,
+        (Less, _, _) => false,
+    }
+}
+
+pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> Transition {
+    let mut events = Vec::new();
+    if state.channel != observation.channel
+        || observation.observed_at_ms > now_ms
+        || now_ms > MAX_WIRE_MS
+        || observation.source == Source::Timer
+    {
+        return Transition { state, events };
+    }
+
+    let source = observation.source;
+    let observed_at_ms = observation.observed_at_ms;
+    for signal in observation.signals {
+        if signal.code == InferenceSucceeded && source != Source::Inference
+            || signal.code == CredentialReplaced
+                && !matches!(source, Source::Refresh | Source::Inference)
+        {
+            continue;
+        }
+        if signal.code == InferenceSucceeded {
+            accept(
+                &mut state,
+                Signal::account(PathRestored),
+                source,
+                observed_at_ms,
+                &mut events,
+            );
+        }
+        if source == Source::Inference
+            && matches!(signal.code, RateLimited | QuotaExhausted | Overloaded)
+        {
+            let expired_quarantine = state
+                .entries
+                .get(&(Axis::Credential, Scope::Account))
+                .is_some_and(|held| {
+                    held.current.code == BanSuspected && held.until_ms <= observed_at_ms
+                });
+            if expired_quarantine {
+                accept(
+                    &mut state,
+                    Signal::account(CredentialValidated),
+                    source,
+                    observed_at_ms,
+                    &mut events,
+                );
+            }
+        }
+        accept(&mut state, signal, source, observed_at_ms, &mut events);
+    }
+    Transition { state, events }
+}
+
+/// Reset state for a newly imported/replaced credential, clearing prior credential faults and capacity windows.
+pub fn reset_for_new_credential(
+    channel: Channel,
+    source: Source,
+    observed_at_ms: u64,
+    now_ms: u64,
+) -> Transition {
+    let state = HealthState::new(channel);
+    if !matches!(source, Source::Refresh | Source::Inference)
+        || observed_at_ms > now_ms
+        || now_ms > MAX_WIRE_MS
+    {
+        return Transition {
+            state,
+            events: Vec::new(),
+        };
+    }
+    apply(
+        state,
+        Observation {
+            channel,
+            source,
+            observed_at_ms,
+            signals: vec![Signal::account(CredentialReplaced)],
+        },
+        now_ms,
+    )
+}
+
+/// Explicit operator unban clearing `AccountBanned` or `BanSuspected` (ordinary inference/refresh cannot).
+pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) -> Transition {
+    let mut events = Vec::new();
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+        return Transition { state, events };
+    }
+    let key = (Axis::Credential, Scope::Account);
+    let can_clear = match state.entries.get(&key) {
+        None => true,
+        Some(held) => {
+            matches!(held.current.code, AccountBanned | BanSuspected)
+                && observed_at_ms >= held.current.observed_at_ms
+        }
+    };
+    if !can_clear {
+        return Transition { state, events };
+    }
+    let evidence = Evidence {
+        source: Source::Refresh,
+        code: CredentialValidated,
+        observed_at_ms,
+    };
+    let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+    let entry = state.entries.entry(key).or_insert_with(|| Entry {
+        current: evidence,
+        until_ms,
+        confirm_deadline_ms: 0,
+        history: Vec::with_capacity(HISTORY),
+        http_status: None,
+        message: None,
+        action_url: None,
+        strike_timestamps_ms: Vec::new(),
+        strike_threshold: 0,
+        strike_window_ms: 0,
+    });
+    entry.current = evidence;
+    entry.until_ms = until_ms;
+    entry.confirm_deadline_ms = 0;
+    entry.http_status = None;
+    entry.message = None;
+    entry.action_url = None;
+    entry.strike_timestamps_ms.clear();
+    entry.strike_threshold = 0;
+    entry.strike_window_ms = 0;
+    push_history(&mut entry.history, evidence);
+    events.push(Accepted {
+        axis: Axis::Credential,
+        scope: Scope::Account,
+        evidence,
+    });
+    Transition { state, events }
+}
+
+/// Clear capacity, path, and recoverable credential faults (keeping banned/revoked/action-required unless `clear_ban`).
+pub fn clear_recoverable(
+    mut state: HealthState,
+    clear_ban: bool,
+    observed_at_ms: u64,
+    now_ms: u64,
+) -> Transition {
+    let mut events = Vec::new();
+    if observed_at_ms > now_ms || now_ms > MAX_WIRE_MS {
+        return Transition { state, events };
+    }
+    state
+        .entries
+        .retain(|(axis, _), _| *axis != Axis::Capacity && *axis != Axis::Path);
+    let key = (Axis::Credential, Scope::Account);
+    if let Some(held) = state.entries.get(&key) {
+        let should_clear = match held.current.code {
+            AuthRejected | BanSuspected => true,
+            AccountBanned | CredentialRevoked | Reauth | VerifyAccount | LocationUnsupported
+            | ClientUnsupported | AccountIneligible => clear_ban,
+            _ => false,
+        };
+        if should_clear && held.current.observed_at_ms <= observed_at_ms {
+            let evidence = Evidence {
+                source: Source::Refresh,
+                code: CredentialValidated,
+                observed_at_ms,
+            };
+            let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+            state.entries.insert(
+                key,
+                Entry {
+                    current: evidence,
+                    until_ms,
+                    confirm_deadline_ms: 0,
+                    history: vec![evidence],
+                    http_status: None,
+                    message: None,
+                    action_url: None,
+                    strike_timestamps_ms: Vec::new(),
+                    strike_threshold: 0,
+                    strike_window_ms: 0,
+                },
+            );
+            events.push(Accepted {
+                axis: Axis::Credential,
+                scope: Scope::Account,
+                evidence,
+            });
+        }
+    }
+    Transition { state, events }
+}
+
+/// Quarantine guard: refuse control-plane re-enable while quarantined.
+pub fn can_accept_control_plane_enable(state: &HealthState, now_ms: u64) -> bool {
+    !verdict(state, now_ms).quarantined
+}
+
+fn accept(
+    state: &mut HealthState,
+    signal: Signal,
+    source: Source,
+    observed_at_ms: u64,
+    events: &mut Vec<Accepted>,
+) {
+    let Some(effect) = effect(signal.code) else {
+        return;
+    };
+    let axis = effect.axis();
+    let scope = match (axis, signal.code) {
+        (Axis::Capacity, Overloaded) => Scope::Account,
+        (Axis::Capacity, _) => signal.scope,
+        _ => Scope::Account,
+    };
+    let key = (axis, scope.clone());
+    let strike_based =
+        signal.code == BanSuspected && signal.strike_threshold.is_some_and(|t| t >= 2);
+    let evidence = Evidence {
+        source,
+        code: signal.code,
+        observed_at_ms,
+    };
+    if state
+        .entries
+        .get(&key)
+        .is_some_and(|entry| !can_replace(entry, evidence, effect, strike_based))
+    {
+        return;
+    }
+
+    let cleaned_message = sanitize_message(signal.message);
+
+    if signal.code == CredentialReplaced {
+        state
+            .entries
+            .retain(|(k_axis, _), _| *k_axis != Axis::Capacity);
+        let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+        state.entries.insert(
+            key,
+            Entry {
+                current: evidence,
+                until_ms,
+                confirm_deadline_ms: 0,
+                history: vec![evidence],
+                http_status: signal.http_status,
+                message: cleaned_message,
+                action_url: signal.action_url,
+                strike_timestamps_ms: Vec::new(),
+                strike_threshold: 0,
+                strike_window_ms: 0,
+            },
+        );
+        events.push(Accepted {
+            axis,
+            scope,
+            evidence,
+        });
+        return;
+    }
+
+    if signal.code == BanSuspected {
+        if let Some(threshold) = signal.strike_threshold.filter(|&t| t >= 2) {
+            let window_ms = signal.strike_window_ms.unwrap_or(10_800_000).max(1);
+            let min_ts = observed_at_ms.saturating_sub(window_ms);
+            let mut timestamps: Vec<u64> = state
+                .entries
+                .get(&key)
+                .filter(|held| held.current.code == BanSuspected && held.strike_threshold >= 2)
+                .map(|held| {
+                    held.strike_timestamps_ms
+                        .iter()
+                        .copied()
+                        .filter(|&ts| ts >= min_ts)
+                        .collect()
+                })
+                .unwrap_or_default();
+            timestamps.push(observed_at_ms);
+
+            if timestamps.len() >= threshold as usize {
+                let ban_evidence = Evidence {
+                    source,
+                    code: AccountBanned,
+                    observed_at_ms,
+                };
+                let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+                let entry = state.entries.entry(key).or_insert_with(|| Entry {
+                    current: ban_evidence,
+                    until_ms,
+                    confirm_deadline_ms: 0,
+                    history: Vec::with_capacity(HISTORY),
+                    http_status: None,
+                    message: None,
+                    action_url: None,
+                    strike_timestamps_ms: Vec::new(),
+                    strike_threshold: 0,
+                    strike_window_ms: 0,
+                });
+                entry.current = ban_evidence;
+                entry.until_ms = until_ms;
+                entry.confirm_deadline_ms = 0;
+                entry.http_status = signal.http_status;
+                entry.message = cleaned_message;
+                entry.action_url = signal.action_url;
+                entry.strike_timestamps_ms = timestamps;
+                entry.strike_threshold = threshold;
+                entry.strike_window_ms = window_ms;
+                push_history(&mut entry.history, ban_evidence);
+                events.push(Accepted {
+                    axis,
+                    scope,
+                    evidence: ban_evidence,
+                });
+                return;
+            }
+
+            let until_ms = signal
+                .until_ms
+                .unwrap_or_else(|| observed_at_ms.saturating_add(BAN_SUSPECT_QUARANTINE_MS))
+                .min(MAX_WIRE_MS);
+            let confirm_deadline_ms = observed_at_ms.saturating_add(window_ms).min(MAX_WIRE_MS);
+            let entry = state.entries.entry(key).or_insert_with(|| Entry {
+                current: evidence,
+                until_ms,
+                confirm_deadline_ms,
+                history: Vec::with_capacity(HISTORY),
+                http_status: None,
+                message: None,
+                action_url: None,
+                strike_timestamps_ms: Vec::new(),
+                strike_threshold: 0,
+                strike_window_ms: 0,
+            });
+            entry.current = evidence;
+            entry.until_ms = until_ms;
+            entry.confirm_deadline_ms = confirm_deadline_ms;
+            entry.http_status = signal.http_status;
+            entry.message = cleaned_message;
+            entry.action_url = signal.action_url;
+            entry.strike_timestamps_ms = timestamps;
+            entry.strike_threshold = threshold;
+            entry.strike_window_ms = window_ms;
+            push_history(&mut entry.history, evidence);
+            events.push(Accepted {
+                axis,
+                scope,
+                evidence,
+            });
+            return;
+        }
+
+        let upgrade_to_ban = state.entries.get(&key).is_some_and(|held| {
+            held.current.code == BanSuspected
+                && held.strike_threshold < 2
+                && held.until_ms <= observed_at_ms
+                && observed_at_ms <= held.confirm_deadline_ms
+        });
+        if upgrade_to_ban {
+            let ban_evidence = Evidence {
+                source,
+                code: AccountBanned,
+                observed_at_ms,
+            };
+            let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+            let entry = state.entries.entry(key).or_insert_with(|| Entry {
+                current: ban_evidence,
+                until_ms,
+                confirm_deadline_ms: 0,
+                history: Vec::with_capacity(HISTORY),
+                http_status: None,
+                message: None,
+                action_url: None,
+                strike_timestamps_ms: Vec::new(),
+                strike_threshold: 0,
+                strike_window_ms: 0,
+            });
+            entry.current = ban_evidence;
+            entry.until_ms = until_ms;
+            entry.confirm_deadline_ms = 0;
+            entry.http_status = signal.http_status;
+            entry.message = cleaned_message;
+            entry.action_url = signal.action_url;
+            entry.strike_timestamps_ms.clear();
+            entry.strike_threshold = 0;
+            entry.strike_window_ms = 0;
+            push_history(&mut entry.history, ban_evidence);
+            events.push(Accepted {
+                axis,
+                scope,
+                evidence: ban_evidence,
+            });
+            return;
+        }
+    }
+
+    let (mut until_ms, confirm_deadline_ms) = if signal.code == BanSuspected {
+        let until_ms = signal
+            .until_ms
+            .unwrap_or_else(|| observed_at_ms.saturating_add(BAN_SUSPECT_QUARANTINE_MS))
+            .min(MAX_WIRE_MS);
+        let confirm_deadline_ms = until_ms
+            .saturating_add(BAN_SUSPECT_CONFIRM_WINDOW_MS)
+            .min(MAX_WIRE_MS);
+        (until_ms, confirm_deadline_ms)
+    } else {
+        (
+            signal
+                .until_ms
+                .unwrap_or_else(|| observed_at_ms.saturating_add(RETRY_MS))
+                .min(MAX_WIRE_MS),
+            0,
+        )
+    };
+    // A newer report never shortens a capacity window already held for the same scope: a late or already-expired
+    // report must not release a slot that an earlier report says is still limited. (A window that already ended
+    // stays ended either way, because the verdict skips expired windows.)
+    if matches!(effect, Effect::Capacity) {
+        if let Some(held) = state.entries.get(&key) {
+            if matches!(self::effect(held.current.code), Some(Effect::Capacity)) {
+                until_ms = until_ms.max(held.until_ms);
+            }
+        }
+    }
+    let entry = state.entries.entry(key).or_insert_with(|| Entry {
+        current: evidence,
+        until_ms,
+        confirm_deadline_ms,
+        history: Vec::with_capacity(HISTORY),
+        http_status: None,
+        message: None,
+        action_url: None,
+        strike_timestamps_ms: Vec::new(),
+        strike_threshold: 0,
+        strike_window_ms: 0,
+    });
+    entry.current = evidence;
+    entry.until_ms = until_ms;
+    entry.confirm_deadline_ms = confirm_deadline_ms;
+    entry.http_status = signal.http_status;
+    entry.message = cleaned_message;
+    entry.action_url = signal.action_url;
+    entry.strike_timestamps_ms.clear();
+    entry.strike_threshold = 0;
+    entry.strike_window_ms = 0;
+    push_history(&mut entry.history, evidence);
+    events.push(Accepted {
+        axis,
+        scope,
+        evidence,
+    });
+}
+
+pub fn is_long_lived_entry(
+    code: ReasonCode,
+    observed_at_ms: u64,
+    until_ms: u64,
+    now_ms: u64,
+) -> bool {
+    match code {
+        AccountBanned | CredentialRevoked | BanSuspected | Reauth | VerifyAccount
+        | LocationUnsupported | ClientUnsupported | AccountIneligible => true,
+        RateLimited | QuotaExhausted | Overloaded => {
+            until_ms > now_ms
+                && until_ms.saturating_sub(observed_at_ms) > LONG_LIVED_CAPACITY_THRESHOLD_MS
+        }
+        _ => false,
+    }
+}
+
+pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<PersistedHealthSlot> {
+    state
+        .entries
+        .iter()
+        .filter(|(_, entry)| {
+            is_long_lived_entry(
+                entry.current.code,
+                entry.current.observed_at_ms,
+                entry.until_ms,
+                now_ms,
+            )
+        })
+        .map(|((axis, scope), entry)| PersistedHealthSlot {
+            channel: state.channel,
+            axis: *axis,
+            scope: scope.clone(),
+            code: entry.current.code,
+            source: entry.current.source,
+            observed_at_ms: entry.current.observed_at_ms,
+            until_ms: entry.until_ms,
+            confirm_deadline_ms: entry.confirm_deadline_ms,
+            history: entry.history.clone(),
+        })
+        .collect()
+}
+
+pub fn hydrate_from_persisted(
+    channel: Channel,
+    slots: &[PersistedHealthSlot],
+    now_ms: u64,
+) -> HealthState {
+    let mut state = HealthState::new(channel);
+    if now_ms > MAX_WIRE_MS {
+        return state;
+    }
+    for slot in slots {
+        if slot.channel != channel || slot.observed_at_ms > MAX_WIRE_MS {
+            continue;
+        }
+        let Some(eff) = effect(slot.code) else {
+            continue;
+        };
+        if eff.axis() != slot.axis {
+            continue;
+        }
+        if !is_long_lived_entry(slot.code, slot.observed_at_ms, slot.until_ms, now_ms) {
+            continue;
+        }
+        let scope = match (slot.axis, slot.code) {
+            (Axis::Capacity, Overloaded) => Scope::Account,
+            (Axis::Capacity, _) => slot.scope.clone(),
+            _ => Scope::Account,
+        };
+        let evidence = Evidence {
+            source: slot.source,
+            code: slot.code,
+            observed_at_ms: slot.observed_at_ms,
+        };
+        let mut history = if slot.history.is_empty() {
+            vec![evidence]
+        } else {
+            let start = slot.history.len().saturating_sub(HISTORY);
+            slot.history[start..].to_vec()
+        };
+        if history.last().copied() != Some(evidence) {
+            if history.len() == HISTORY {
+                history.remove(0);
+            }
+            history.push(evidence);
+        }
+        let until_ms = slot.until_ms.min(MAX_WIRE_MS);
+        let confirm_deadline_ms = if slot.code == BanSuspected {
+            slot.confirm_deadline_ms
+                .max(until_ms.saturating_add(BAN_SUSPECT_CONFIRM_WINDOW_MS))
+                .min(MAX_WIRE_MS)
+        } else {
+            0
+        };
+        let key = (slot.axis, scope);
+        let replace = state
+            .entries
+            .get(&key)
+            .is_none_or(|prev| can_replace(prev, evidence, eff, false));
+        if replace {
+            state.entries.insert(
+                key,
+                Entry {
+                    current: evidence,
+                    until_ms,
+                    confirm_deadline_ms,
+                    history,
+                    http_status: None,
+                    message: None,
+                    action_url: None,
+                    strike_timestamps_ms: Vec::new(),
+                    strike_threshold: 0,
+                    strike_window_ms: 0,
+                },
+            );
+        }
+    }
+    state
+}
+
+pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
+    let mut credential = CredentialState::Unknown;
+    let mut capacity = Vec::new();
+    let mut path = PathState::Ok;
+    let mut findings = Vec::new();
+    for ((axis, scope), entry) in &state.entries {
+        let code = entry.current.code;
+        let Some(effect) = effect(code) else { continue };
+        let until_ms = entry.until_ms;
+        let (severity, recovery) = match effect {
+            Effect::Clear(Axis::Credential) => {
+                credential = CredentialState::Valid;
+                continue;
+            }
+            Effect::Clear(_) => continue,
+            Effect::Action(action) => {
+                credential = CredentialState::NeedsUserAction { action };
+                (Severity::ActionRequired, Recovery::UserAction { action })
+            }
+            Effect::AuthProbe => (
+                Severity::Temporary,
+                Recovery::Probe {
+                    next_probe_at_ms: until_ms,
+                },
+            ),
+            Effect::SuspectedBan => {
+                credential = CredentialState::SuspectedBan {
+                    until_ms,
+                    confirm_deadline_ms: entry.confirm_deadline_ms,
+                };
+                (
+                    Severity::Temporary,
+                    Recovery::Probe {
+                        next_probe_at_ms: until_ms,
+                    },
+                )
+            }
+            Effect::Revoked => {
+                credential = CredentialState::Revoked;
+                (
+                    Severity::ActionRequired,
+                    Recovery::UserAction {
+                        action: UserAction::NewCredential,
+                    },
+                )
+            }
+            Effect::Banned => {
+                credential = CredentialState::Banned;
+                (Severity::Terminal, Recovery::Manual)
+            }
+            Effect::Capacity if until_ms <= now_ms => continue,
+            Effect::Capacity => {
+                capacity.push(match code {
+                    RateLimited => CapacityState::RateLimited {
+                        scope: scope.clone(),
+                        until_ms,
+                    },
+                    QuotaExhausted => CapacityState::QuotaExhausted {
+                        scope: scope.clone(),
+                        until_ms,
+                    },
+                    _ => CapacityState::Overloaded { until_ms },
+                });
+                (Severity::Temporary, Recovery::Auto { until_ms })
+            }
+            Effect::Path(fault) => {
+                path = PathState::Fault { fault };
+                (
+                    Severity::Temporary,
+                    Recovery::Probe {
+                        next_probe_at_ms: until_ms,
+                    },
+                )
+            }
+        };
+        findings.push(Finding {
+            axis: *axis,
+            code,
+            severity,
+            scope: scope.clone(),
+            since: entry.current.observed_at_ms,
+            recovery,
+            evidence: entry.history.clone(),
+            http_status: entry.http_status,
+            message: entry.message.clone(),
+            action_url: entry.action_url.clone(),
+            strikes: strike_progress(entry),
+        });
+    }
+    let operator_pause = state
+        .operator_pause
+        .filter(|pause| pause.since <= now_ms && now_ms < pause.until_ms);
+    if let Some(pause) = operator_pause {
+        findings.push(Finding {
+            axis: Axis::Operator,
+            code: OperatorPaused,
+            severity: Severity::Temporary,
+            scope: Scope::Account,
+            since: pause.since,
+            recovery: Recovery::Auto {
+                until_ms: pause.until_ms,
+            },
+            evidence: vec![],
+            http_status: None,
+            message: None,
+            action_url: None,
+            strikes: None,
+        });
+    }
+    let schedulability = if findings
+        .iter()
+        .any(|finding| finding.scope == Scope::Account)
+    {
+        Schedulability::Blocked
+    } else if findings.is_empty() {
+        Schedulability::Eligible
+    } else {
+        Schedulability::Restricted {
+            scopes: findings
+                .iter()
+                .map(|finding| finding.scope.clone())
+                .collect(),
+        }
+    };
+    if capacity.is_empty() {
+        capacity.push(CapacityState::Ok);
+    }
+    let quarantined = matches!(
+        credential,
+        CredentialState::SuspectedBan { .. }
+            | CredentialState::NeedsUserAction { .. }
+            | CredentialState::Revoked
+            | CredentialState::Banned
+    );
+    Verdict {
+        credential,
+        quarantined,
+        capacity,
+        path,
+        operator_pause,
+        schedulability,
+        findings,
+    }
+}
+
+#[cfg(test)]
+mod tests;

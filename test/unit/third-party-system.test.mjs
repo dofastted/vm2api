@@ -1111,3 +1111,119 @@ test('fixed-official officialTraffic=false strips CC 2.1.337, future CC, and sta
     assert.deepEqual(res.body.messages, [{ role: 'user', content: 'hi' }])
   }
 })
+
+// Claude Code 2.1.337 sends hook additionalContext, `# Language`, the date and tool notes in the
+// same role=system text block as `# Environment` (shape captured from a real 2.1.337 request).
+const CC337_ENV =
+  '# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /tmp/hookshape\n - Is a git repository: true\n - Platform: linux\n - Shell: bash\n - OS Version: Linux 6.18.58.1-microsoft-standard-WSL2\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.'
+const CC337_MODEL_LINE =
+  'You are powered by the model named Haiku 5.5. The exact model ID is group/auto-claude-haiku-5-5:high. Assistant knowledge cutoff is June 2026.'
+const CC337_CALLER = [
+  'SessionStart hook additional context: HOOKCTX-4242 会话启动注入',
+  '# Language\nAlways respond in Chinese.',
+  'UserPromptSubmit hook additional context: UPSCTX-5353 提交时注入',
+  "Today's date is 2026-12-12.",
+  '# Advisor Tool\n\nYou have access to an `advisor` tool backed by a stronger reviewer model.',
+]
+const CC337_TURN = [
+  CC337_CALLER[0],
+  CC337_ENV,
+  CC337_MODEL_LINE,
+  CC337_CALLER[1],
+  '<total_tokens>15000000 tokens left</total_tokens>',
+  ...CC337_CALLER.slice(2),
+].join('\n\n')
+
+test('fixed-official officialTraffic=false: a CC 2.1.337 role=system turn loses only its environment section, the rest moves to the user turn', () => {
+  const kept = wrap(CC337_CALLER.join('\n\n'))
+  const res = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-haiku-5-5',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'ok?' }] },
+        { role: 'system', content: [{ type: 'text', text: CC337_TURN }], output_config: { effort: 'medium' } },
+      ],
+    },
+    { officialTraffic: false },
+  )
+  assert.deepEqual(res.body.messages, [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'ok?' },
+        { type: 'text', text: kept },
+      ],
+    },
+    { role: 'system', content: [], output_config: { effort: 'medium' } },
+  ])
+  // Idempotent: the relocated history is left as is on the next request.
+  assert.equal(dedupAndRelocateSystemForFixedOfficial(res.body, { officialTraffic: false }).body, res.body)
+
+  // The same block in top-level system, on both the fixed-official and the greedy path.
+  const top = dedupAndRelocateSystemForFixedOfficial(
+    {
+      model: 'claude-haiku-5-5',
+      system: [{ type: 'text', text: CC337_TURN }],
+      messages: [{ role: 'user', content: 'go' }],
+    },
+    { officialTraffic: false },
+  )
+  assert.deepEqual(top.body.messages[0].content, [
+    { type: 'text', text: kept },
+    { type: 'text', text: 'go' },
+  ])
+  const greedy = relocateThirdPartySystem({ system: CC337_TURN, messages: [{ role: 'user', content: 'go' }] })
+  assert.deepEqual(greedy.body.messages[0].content, [
+    { type: 'text', text: kept },
+    { type: 'text', text: 'go' },
+  ])
+
+  const relocate = (text) =>
+    dedupAndRelocateSystemForFixedOfficial(
+      {
+        model: 'claude-haiku-5-5',
+        messages: [
+          { role: 'user', content: 'go' },
+          { role: 'system', content: text },
+        ],
+      },
+      { officialTraffic: false },
+    ).body.messages
+  // Nothing but the environment, its model line and the budget counter: the whole turn drops.
+  assert.deepEqual(relocate([CC337_ENV, CC337_MODEL_LINE, '<total_tokens>1 tokens left</total_tokens>'].join('\n\n')), [
+    { role: 'user', content: 'go' },
+  ])
+  // Official prompt prose around the environment is still all boilerplate, section by section or not.
+  assert.deepEqual(relocate(`${OFFICIAL_321_FULL_AGENT_PROMPT}\n\n${CC337_ENV}`), [{ role: 'user', content: 'go' }])
+  // A caller section that merely reuses the `# Environment` heading stays.
+  const custom = '# Environment\nRun everything inside the dev container.'
+  assert.deepEqual(relocate(`${CC337_ENV}\n\n${custom}`), [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'go' },
+        { type: 'text', text: wrap(custom) },
+      ],
+    },
+  ])
+  // The model line goes only as the tail of the environment section.
+  assert.deepEqual(relocate(`${CC337_ENV}\n\n${CC337_CALLER[0]}\n\n${CC337_MODEL_LINE}`), [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'go' },
+        { type: 'text', text: wrap(`${CC337_CALLER[0]}\n\n${CC337_MODEL_LINE}`) },
+      ],
+    },
+  ])
+  // A third-party clone prompt is never boilerplate, so it moves verbatim, environment included.
+  assert.deepEqual(relocate(`${AGENT}\n\n${CC337_ENV}`), [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'go' },
+        { type: 'text', text: wrap(`${AGENT}\n\n${CC337_ENV}`) },
+      ],
+    },
+  ])
+})

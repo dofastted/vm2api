@@ -3,6 +3,10 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import {
+  verdictPrimaryView,
+  type VerdictPrimaryView,
+} from '@/lib/health-verdict'
 import { isCodexVm } from '@/lib/vm-kind'
 
 export const MAIN_POOL_LABELS: Readonly<Record<MainPoolKind, string>> = {
@@ -40,6 +44,7 @@ export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
 export const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   disabled: '调度关',
   permanent_ban: '账号封禁',
+  ban_suspected: '疑似封禁(复核中)',
   auth_dead: '凭证失效',
   offline: '已离线',
   proxy_not_ready: '代理不可用',
@@ -378,7 +383,31 @@ export function vmCooldownTitle(vm: Vm): string {
   return `冷却中 ${wait}${cool.reason ? ` · ${cool.reason}` : ''}`
 }
 
+function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
+  if (vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
+  return verdictPrimaryView(vm.health_verdict)
+}
+
+function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
+  if (v.availability === 'unavailable') return v.tone
+  if (!vm.has_token && !vm.gemini) {
+    return { key: 'none', text: '无凭证', cls: 'none' }
+  }
+  if (vm.schedule_state === 'off' || vm.schedulable === false) {
+    return { key: 'off', text: '调度关', cls: 'off' }
+  }
+  return null
+}
+
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  const v = enforcedVerdictView(vm)
+  if (v && vm) {
+    const blocked = enforcedBlockedTone(vm, v)
+    if (blocked) return { ...blocked, label: blocked.text }
+    return v.restricted
+      ? v.tone
+      : { key: 'pool', text: '可用', label: '可用', cls: 'ok' }
+  }
   if (vm?.gemini)
     return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return invalidCredTone(vm)
@@ -543,6 +572,14 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
   if (!vm) return 'unavailable'
+  const v = enforcedVerdictView(vm)
+  if (v) {
+    if (v.availability === 'unavailable') return 'unavailable'
+    if (!vm.has_token && !vm.gemini) return 'unavailable'
+    if (vm.schedule_state === 'off' || vm.schedulable === false)
+      return 'unavailable'
+    return 'available'
+  }
   if (
     vm.availability_state === 'available' ||
     vm.availability_state === 'unavailable'
@@ -568,6 +605,8 @@ export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
 /** 受限标记：仅在「可用」内成立（不可用恒为 false），用于自动沉底与展示受限原因标签。 */
 export function isRestrictedSchedule(vm: Vm | undefined): boolean {
   if (!vm || availabilityStateOf(vm) === 'unavailable') return false
+  const v = enforcedVerdictView(vm)
+  if (v) return v.restricted || seatsFullTone(vm) != null
   if (vm.gemini) {
     return (
       vm.restricted === true ||
@@ -599,6 +638,11 @@ export const isVmRestricted = isRestrictedSchedule
 
 export function restrictionBadgeText(vm: Vm | undefined): string | null {
   if (!vm || !isRestrictedSchedule(vm)) return null
+  const v = enforcedVerdictView(vm)
+  if (v) {
+    if (v.badgeText) return v.badgeText
+    return seatsFullTone(vm)?.text ?? null
+  }
   if (vm.restriction_text?.trim()) return vm.restriction_text.trim()
   if (vm.gemini) {
     const g = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
@@ -788,6 +832,14 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  const v = enforcedVerdictView(vm)
+  if (v && vm) {
+    const blocked = enforcedBlockedTone(vm, v)
+    if (blocked) return blocked
+    return v.restricted
+      ? v.tone
+      : seatsFullTone(vm) || { key: 'pool', text: '在池', cls: 'ok' }
+  }
   if (vm?.gemini)
     return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   // 吊销 / 废票先判：它可能同时带着 off / quota 的 availability.key，照 key

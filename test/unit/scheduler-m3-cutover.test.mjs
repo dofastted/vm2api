@@ -14,6 +14,7 @@ import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { ApiScheduler } from '../../src/lib/pool/api-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { CODEX_APP_VERSION } from '../../src/lib/protocol/codex-models.mjs'
 import { handleCodexProtocol, handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
@@ -877,6 +878,54 @@ test('M3 Acceptance #5 & #6: Anthropic Official vs Zero-Inject prompt isolation,
 // ===========================================================================
 // 7. D4 Fail-Closed HTTP 503 scheduler_unavailable across ALL 4 planes + WS
 // ===========================================================================
+
+test('M3 Codex search direct fallback sends the panel codex.user_agent (originator/version from its product token) and keeps built-ins for auto', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-codex-ua-'))
+  fs.mkdirSync(path.join(root, 'run'), { recursive: true })
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeCodexVm(root, 'codex-ua', { priority: 8 })
+  const { rt } = await startRuntime(t, { projectRoot: root })
+  let seq = 0
+  const sentFor = async (codex) => {
+    const calls = []
+    const res = makeRes()
+    await handleCodexSearch({
+      req: { headers: { 'user-agent': 'codex_exec/0.160.1' } },
+      res,
+      body: { id: `ua-${(seq += 1)}`, model: 'gpt-6.1-sol', commands: { search_query: [{ q: 'ua' }] } },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: jsonResponder,
+      routing: { codex },
+      projectRoot: root,
+      schedulerRuntime: rt,
+      ops: {
+        fetchImpl: async (_url, init) => {
+          calls.push(init.headers)
+          return { status: 200, headers: new Map(), text: async () => JSON.stringify({ output: 'ok' }) }
+        },
+      },
+    })
+    assert.equal(res.statusCode, 200)
+    assert.equal(calls.length, 1)
+    return calls[0]
+  }
+  const panel = await sentFor({ user_agent: 'panel-ua/9.9.9 (x)' })
+  assert.equal(panel['user-agent'], 'panel-ua/9.9.9 (x)')
+  assert.equal(panel.originator, 'panel-ua')
+  assert.equal(panel.version, '9.9.9')
+  // No product token: the header follows the panel, originator/version keep the defaults.
+  const bare = await sentFor({ user_agent: 'bare ua' })
+  assert.equal(bare['user-agent'], 'bare ua')
+  assert.equal(bare.originator, 'codex_cli_rs')
+  assert.equal(bare.version, CODEX_APP_VERSION)
+  for (const codex of [{ user_agent: 'auto' }, {}]) {
+    const sent = await sentFor(codex)
+    assert.match(sent['user-agent'], /^codex_cli_rs\//)
+    assert.equal(sent.originator, 'codex_cli_rs')
+    assert.equal(sent.version, CODEX_APP_VERSION)
+  }
+})
 
 test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-After: 1, zero Node fallback) across all 4 planes and WS', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-failclosed-'))

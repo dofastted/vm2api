@@ -177,6 +177,15 @@ export function isLegacySlotWithoutMachineProfile(vm) {
  * `machine_profile_mode: '3os'`, or `options.optIn / options.forceReseed`).
  */
 export function shouldEnable3OsMachineProfile(vm, options = {}) {
+  if (
+    vm &&
+    typeof vm === 'object' &&
+    String(vm?.runtime?.type || '')
+      .trim()
+      .toLowerCase() === 'kvm'
+  ) {
+    return false
+  }
   const opts = options && typeof options === 'object' ? options : {}
   if (opts.optIn === true || opts.allowLegacyMigration === true || opts.forceReseed === true) {
     return true

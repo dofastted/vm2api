@@ -33,7 +33,7 @@ pub struct PassiveUpstreamSignals {
 }
 
 /// Retry/failover classification of an upstream HTTP response.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UpstreamHttpClassification {
     pub error_class: ErrorClass,
     pub retryable: bool,
@@ -42,6 +42,11 @@ pub struct UpstreamHttpClassification {
     pub refusal: bool,
     pub reason: CompactString,
     pub retry_after_sec: Option<u64>,
+    pub wording_only_ban: bool,
+    pub upstream_reason: Option<CompactString>,
+    pub action_url: Option<String>,
+    pub html_or_edge_403: bool,
+    pub quota_exhausted_confirmed: Option<bool>,
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -180,25 +185,311 @@ pub(crate) fn parse_http_date_ms(input: &str) -> Option<u64> {
     None
 }
 
-/// Parse `retry-after` header (numeric seconds, RFC3339 timestamp, or RFC 9110 HTTP-date relative to `now_ms`).
+/// Parse `retry-after` / `retry-after-ms` header (numeric seconds/ms, RFC3339 timestamp,
+/// or RFC 9110 HTTP-date relative to `now_ms`), falling back to spent Codex window reset headers.
 pub fn parse_retry_after_sec(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
-    let raw = header_str(headers, "retry-after")?;
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = raw.parse::<f64>() {
-        if secs.is_finite() && secs > 0.0 {
-            return Some((secs.ceil() as u64).max(1));
+    if let Some(raw) = header_str(headers, "retry-after") {
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Some((secs.ceil() as u64).max(1));
+            }
+            return None;
+        }
+        if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
+            if target_ms > now_ms {
+                return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+            }
+            return None;
         }
         return None;
     }
-    if let Some(target_ms) = parse_rfc3339_ms(raw).or_else(|| parse_http_date_ms(raw)) {
-        if target_ms > now_ms {
-            return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+    if let Some(ms) = parse_retry_after_ms_only(headers) {
+        return Some(ms.div_ceil(1000).max(1));
+    }
+    for role in ["secondary", "primary"] {
+        let used_name = format!("x-codex-{role}-used-percent");
+        if parse_percent_100_header(headers, &used_name).is_some_and(|p| p >= 100.0) {
+            let reset_after_name = format!("x-codex-{role}-reset-after-seconds");
+            if let Some(sec_raw) = header_str(headers, &reset_after_name) {
+                if let Ok(sec) = sec_raw.parse::<f64>() {
+                    if sec.is_finite() && sec > 0.0 {
+                        return Some((sec.ceil() as u64).max(1));
+                    }
+                }
+            }
+            let reset_at_name = format!("x-codex-{role}-reset-at");
+            if let Some(target_ms) = parse_reset_ms_header(headers, &reset_at_name) {
+                if target_ms > now_ms {
+                    return Some(((target_ms - now_ms).div_ceil(1000)).max(1));
+                }
+            }
         }
-        return None;
     }
     None
+}
+
+fn parse_retry_after_ms_only(headers: &HeaderMap) -> Option<u64> {
+    for name in ["retry-after-ms", "x-retry-after-ms"] {
+        if let Some(raw) = header_str(headers, name) {
+            if let Ok(ms) = raw.parse::<f64>() {
+                if ms.is_finite() && ms > 0.0 {
+                    return Some((ms.ceil() as u64).max(1));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_percent_100_header(headers: &HeaderMap, name: &str) -> Option<f32> {
+    let raw = header_str(headers, name)?;
+    let v: f32 = raw.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(v.clamp(0.0, 100.0))
+}
+
+fn parse_go_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let bytes = s.as_bytes();
+    let mut total_ms = 0.0f64;
+    let mut matched = false;
+    while idx < bytes.len() {
+        let num_start = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+            idx += 1;
+        }
+        if idx == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..idx].parse().ok()?;
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let mult_ms = match &s[unit_start..idx] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult_ms;
+        matched = true;
+    }
+    if matched && total_ms.is_finite() && total_ms > 0.0 {
+        Some((total_ms.ceil() as u64).max(1))
+    } else {
+        None
+    }
+}
+
+fn parse_unix_timestamp_ms_val(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_f64() {
+        if !n.is_finite() || n <= 0.0 {
+            return None;
+        }
+        let val = n.trunc() as u64;
+        return Some(if val < 10_000_000_000 {
+            val.saturating_mul(1000)
+        } else {
+            val
+        });
+    }
+    v.as_str().and_then(parse_rfc3339_ms)
+}
+
+/// Extract `(retry_after_ms, resets_at_ms, failoverable)` from Codex / CRAGGemini JSON error bodies.
+pub fn parse_body_retry_and_reset_ms(
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> (Option<u64>, Option<u64>, Option<bool>) {
+    let Some(raw) = body_snippet.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return (None, None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (None, None, None);
+    };
+    let err_obj = val.get("error").filter(|v| v.is_object()).unwrap_or(&val);
+
+    let mut retry_ms: Option<u64> = None;
+    let mut resets_at_ms: Option<u64> = None;
+    let mut failoverable: Option<bool> = err_obj.get("failoverable").and_then(|v| v.as_bool());
+
+    let mut consider_retry_ms = |ms: u64| {
+        if ms > 0 {
+            retry_ms = Some(retry_ms.map_or(ms, |prev| prev.max(ms)));
+        }
+    };
+
+    for container in [&val, err_obj] {
+        for key in ["retry_after_ms", "retryAfterMs"] {
+            if let Some(ms) = container
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|m| m.is_finite() && *m > 0.0)
+            {
+                consider_retry_ms(ms.ceil() as u64);
+            }
+        }
+        for key in ["retry_after", "retryAfter", "resets_in_seconds"] {
+            if let Some(sec) = container
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|s| s.is_finite() && *s > 0.0)
+            {
+                consider_retry_ms((sec * 1000.0).ceil() as u64);
+            }
+        }
+        if let Some(ts_ms) = container
+            .get("resets_at")
+            .and_then(parse_unix_timestamp_ms_val)
+        {
+            resets_at_ms = Some(resets_at_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+            if ts_ms > now_ms {
+                consider_retry_ms(ts_ms - now_ms);
+            }
+        }
+    }
+
+    if let Some(details) = err_obj.get("details").and_then(|d| d.as_array()) {
+        for item in details {
+            if let Some(rd_ms) = item
+                .get("retryDelay")
+                .and_then(|v| v.as_str())
+                .and_then(parse_go_duration_ms)
+            {
+                consider_retry_ms(rd_ms);
+            }
+            if let Some(meta) = item.get("metadata").and_then(|m| m.as_object()) {
+                if let Some(fb) = meta.get("failoverable").and_then(|v| {
+                    v.as_bool().or_else(|| {
+                        v.as_str().and_then(|s| {
+                            if s.eq_ignore_ascii_case("true") || s == "1" {
+                                Some(true)
+                            } else if s.eq_ignore_ascii_case("false") || s == "0" {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                }) {
+                    failoverable = Some(fb);
+                }
+                if let Some(ms) = meta
+                    .get("retryAfterMs")
+                    .or_else(|| meta.get("retry_after_ms"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|m| m.is_finite() && *m > 0.0)
+                {
+                    consider_retry_ms(ms.ceil() as u64);
+                }
+                if let Some(qd_ms) = meta
+                    .get("quotaResetDelay")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_go_duration_ms)
+                {
+                    consider_retry_ms(qd_ms);
+                }
+                if let Some(ts_ms) = meta
+                    .get("quotaResetTimeStamp")
+                    .and_then(parse_unix_timestamp_ms_val)
+                {
+                    resets_at_ms = Some(resets_at_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+                    if ts_ms > now_ms {
+                        consider_retry_ms(ts_ms - now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    if resets_at_ms.is_none() {
+        if let Some(ms) = retry_ms.filter(|&m| m > 0 && now_ms > 0) {
+            resets_at_ms = Some(now_ms.saturating_add(ms));
+        }
+    }
+
+    (retry_ms, resets_at_ms, failoverable)
+}
+
+/// Read `x-should-failover` HTTP header or `CRAGGemini` `metadata.failoverable` boolean.
+pub fn should_failover_header_or_body(
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+) -> Option<bool> {
+    if let Some(raw) = header_str(headers, "x-should-failover") {
+        if raw.eq_ignore_ascii_case("true") || raw == "1" {
+            return Some(true);
+        }
+        if raw.eq_ignore_ascii_case("false") || raw == "0" {
+            return Some(false);
+        }
+    }
+    parse_body_retry_and_reset_ms(body_snippet, 0).2
+}
+
+/// Extract Codex passive rate-limit headers (`x-codex-{primary,secondary}-*`).
+pub fn parse_codex_ratelimit_headers(
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> Option<PassiveQuotaHeaders> {
+    let mut q = PassiveQuotaHeaders::default();
+    let mut seen = false;
+    for role in ["primary", "secondary"] {
+        let used_name = format!("x-codex-{role}-used-percent");
+        let min_name = format!("x-codex-{role}-window-minutes");
+        let reset_at_name = format!("x-codex-{role}-reset-at");
+        let reset_after_name = format!("x-codex-{role}-reset-after-seconds");
+
+        let used_pct = parse_percent_100_header(headers, &used_name);
+        let window_min = header_str(headers, &min_name).and_then(|s| s.parse::<u64>().ok());
+        let reset_ms = parse_reset_ms_header(headers, &reset_at_name).or_else(|| {
+            let sec: f64 = header_str(headers, &reset_after_name)?.parse().ok()?;
+            if !sec.is_finite() || sec <= 0.0 || now_ms == 0 {
+                return None;
+            }
+            Some(now_ms.saturating_add((sec * 1000.0).ceil() as u64))
+        });
+
+        if used_pct.is_none() && reset_ms.is_none() {
+            continue;
+        }
+        seen = true;
+
+        // Classify by actual positive `window-minutes` (<= 720 -> 5h, >= 4320 -> 7d);
+        // without minutes, `primary` defaults to 7d and `secondary` to 5h (`codex-usage.mjs`).
+        let is_5h = match window_min.filter(|&m| m > 0) {
+            Some(m) if m <= 720 => true,
+            Some(m) if m >= 4320 => false,
+            _ => role == "secondary",
+        };
+        if is_5h {
+            if used_pct.is_some() {
+                q.quota_util_5h_pct = used_pct;
+            }
+            if reset_ms.is_some() {
+                q.quota_reset_5h_at_ms = reset_ms;
+            }
+        } else {
+            if used_pct.is_some() {
+                q.quota_util_7d_pct = used_pct;
+            }
+            if reset_ms.is_some() {
+                q.quota_reset_7d_at_ms = reset_ms;
+            }
+        }
+    }
+    seen.then_some(q)
 }
 
 /// Extract Anthropic passive unified rate-limit headers (`anthropic-ratelimit-unified-*`).
@@ -228,9 +519,27 @@ pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQ
 
 /// Convert passive quota headers to `scheduler_proto::QuotaHeaders` for failure/release reports.
 pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
-    let parsed = parse_anthropic_ratelimit_headers(headers);
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    to_scheduler_quota_headers_with_context(headers, None, 0)
+}
+
+/// Body- and clock-aware quota extraction supporting Anthropic, Codex (`x-codex-*` & JSON), and Gemini (`RetryInfo` / `quotaResetTimeStamp`).
+pub fn to_scheduler_quota_headers_with_context(
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> Option<QuotaHeaders> {
+    let anth = parse_anthropic_ratelimit_headers(headers);
+    let codex = parse_codex_ratelimit_headers(headers, now_ms);
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+        || codex
+            .as_ref()
+            .and_then(|c| c.quota_util_5h_pct)
+            .is_some_and(|p| p >= 100.0);
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+        || codex
+            .as_ref()
+            .and_then(|c| c.quota_util_7d_pct)
+            .is_some_and(|p| p >= 100.0);
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -238,12 +547,32 @@ pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
         is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d_oi-status")
             || rep_claim.contains("seven_day_overage_included")
             || rep_claim.contains("7d_oi");
+    let fable_util_pct = parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
     let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
-    if parsed.is_none() && !rejected_fable_7d && fable_reset_ms.is_none() {
+    let (body_retry_ms, body_reset_ms, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
+    let header_retry_ms = parse_retry_after_ms_only(headers);
+
+    if anth.is_none()
+        && codex.is_none()
+        && !rejected_fable_7d
+        && fable_util_pct.is_none()
+        && fable_reset_ms.is_none()
+        && body_reset_ms.is_none()
+        && header_retry_ms.is_none()
+        && body_retry_ms.is_none()
+    {
         return None;
     }
-    let p = parsed.unwrap_or_default();
-    let resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
+
+    let a = anth.unwrap_or_default();
+    let c = codex.unwrap_or_default();
+    let p = PassiveQuotaHeaders {
+        quota_util_5h_pct: a.quota_util_5h_pct.or(c.quota_util_5h_pct),
+        quota_util_7d_pct: a.quota_util_7d_pct.or(c.quota_util_7d_pct),
+        quota_reset_5h_at_ms: a.quota_reset_5h_at_ms.or(c.quota_reset_5h_at_ms),
+        quota_reset_7d_at_ms: a.quota_reset_7d_at_ms.or(c.quota_reset_7d_at_ms),
+    };
+    let mut resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
         fable_reset_ms
             .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
     } else {
@@ -254,14 +583,28 @@ pub fn to_scheduler_quota_headers(headers: &HeaderMap) -> Option<QuotaHeaders> {
             (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
         }
     };
+    if resets_at_ms.is_none() {
+        resets_at_ms = body_reset_ms.or_else(|| {
+            header_retry_ms
+                .filter(|&ms| ms > 0 && now_ms > 0)
+                .map(|ms| now_ms.saturating_add(ms))
+        });
+    }
     Some(QuotaHeaders {
         quota_util_5h_pct: p.quota_util_5h_pct,
         quota_util_7d_pct: p.quota_util_7d_pct,
         resets_at_ms,
+        rejected_5h,
+        rejected_7d,
+        rejected_fable_7d,
+        quota_util_fable_7d_pct: fable_util_pct,
+        reset_5h_at_ms: p.quota_reset_5h_at_ms,
+        reset_7d_at_ms: p.quota_reset_7d_at_ms,
+        reset_fable_7d_at_ms: fable_reset_ms,
     })
 }
 
-fn is_proxy_edge_403(text_lower: &str) -> bool {
+pub(crate) fn is_proxy_edge_403(text_lower: &str) -> bool {
     text_lower.contains("<html")
         || text_lower.contains("<!doctype")
         || text_lower.contains("cloudflare")
@@ -273,23 +616,163 @@ fn is_proxy_edge_403(text_lower: &str) -> bool {
         || text_lower.contains("challenge-platform")
 }
 
-fn is_org_disabled(text_lower: &str) -> bool {
+pub(crate) fn is_deactivated_workspace(text_lower: &str) -> bool {
+    text_lower.contains("deactivated_workspace")
+        || text_lower.contains("workspace_deactivated")
+        || text_lower.contains("account_deactivated")
+}
+
+pub(crate) fn is_credit_balance_error(text_lower: &str) -> bool {
+    text_lower.contains("credit balance is too low") || text_lower.contains("credit balance")
+}
+
+pub(crate) fn is_identity_verification_required(text_lower: &str) -> bool {
+    text_lower.contains("identity verification is required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("validation_required")
+}
+
+pub(crate) fn is_openai_unauthorized_detail(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return false;
+    };
+    map.len() == 1
+        && map
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("unauthorized"))
+}
+
+pub(crate) fn extract_google_action_url(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    while let Some(idx) = rest.find("https://") {
+        let candidate_slice = &rest[idx..];
+        let end = candidate_slice
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ')' | ']' | '}' | ',' | '>')
+            })
+            .unwrap_or(candidate_slice.len());
+        let candidate = candidate_slice[..end].trim_end_matches('.');
+        if candidate.len() <= 2048 && !candidate.contains('#') {
+            let after_scheme = &candidate["https://".len()..];
+            let (authority, path_and_query) = match after_scheme.find('/') {
+                Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+                None => (after_scheme, ""),
+            };
+            if !authority.is_empty() && !authority.contains('@') {
+                if authority.eq_ignore_ascii_case("accounts.google.com")
+                    || authority.eq_ignore_ascii_case("support.google.com")
+                {
+                    return Some(candidate.to_owned());
+                }
+                if authority.eq_ignore_ascii_case("forms.gle") && !path_and_query.contains('?') {
+                    if let Some(slug) = path_and_query.strip_prefix('/') {
+                        if (6..=64).contains(&slug.len())
+                            && slug
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        {
+                            return Some(candidate.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        rest = &candidate_slice["https://".len()..];
+    }
+    None
+}
+
+pub(crate) fn parse_codex_quota_exhausted_confirmed(headers: &HeaderMap) -> Option<bool> {
+    let mut seen = false;
+    let mut exhausted = false;
+    for name in [
+        "x-codex-primary-used-percent",
+        "x-codex-secondary-used-percent",
+    ] {
+        if let Some(raw) = header_str(headers, name) {
+            if let Ok(val) = raw.parse::<f64>() {
+                if val.is_finite() {
+                    seen = true;
+                    if val >= 100.0 {
+                        exhausted = true;
+                    }
+                }
+            }
+        }
+    }
+    seen.then_some(exhausted)
+}
+
+pub(crate) fn parse_openai_429_reset_after_sec(raw: &str, now_ms: u64) -> Option<u64> {
+    const MAX_RETRY_SEC: u64 = 30 * 86_400;
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return None;
+    };
+    let err = val.get("error")?.as_object()?;
+    let err_type = err.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if err_type != "usage_limit_reached" && err_type != "rate_limit_exceeded" {
+        return None;
+    }
+    let parse_num = |v: Option<&serde_json::Value>| -> Option<u64> {
+        let v = v?;
+        if let Some(n) = v.as_f64() {
+            (n.is_finite() && n > 0.0).then_some(n.ceil() as u64)
+        } else if let Some(s) = v.as_str() {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .map(|n| n.ceil() as u64)
+        } else {
+            None
+        }
+    };
+    if let Some(reset_at_sec) = parse_num(err.get("resets_at")) {
+        let target_ms = reset_at_sec.saturating_mul(1000);
+        if target_ms > now_ms {
+            return Some(((target_ms - now_ms).div_ceil(1000)).clamp(1, MAX_RETRY_SEC));
+        }
+        return None;
+    }
+    parse_num(err.get("resets_in_seconds")).map(|s| s.clamp(1, MAX_RETRY_SEC))
+}
+
+pub(crate) fn is_org_disabled(text_lower: &str) -> bool {
     text_lower.contains("organization has been disabled")
         || text_lower.contains("oauth authentication is currently not allowed")
-        || text_lower.contains("account_deactivated")
-        || text_lower.contains("workspace_deactivated")
+        || is_deactivated_workspace(text_lower)
         || (text_lower.contains("organization")
             && (text_lower.contains("blocked")
                 || text_lower.contains("banned")
                 || text_lower.contains("disabled")))
 }
 
-fn is_grant_revoked(text_lower: &str) -> bool {
+pub(crate) fn is_grant_revoked(text_lower: &str) -> bool {
     text_lower.contains("invalid_grant")
         || text_lower.contains("token has been revoked")
         || text_lower.contains("token_revoked")
+        || text_lower.contains("token_invalidated")
+        || text_lower.contains("refresh_token_reused")
         || text_lower.contains("invalidated oauth token")
         || text_lower.contains("oauth_revoked")
+}
+
+fn is_model_not_found_404(text_lower: &str) -> bool {
+    text_lower.contains("model_not_found")
+        || text_lower.contains("unsupported_model")
+        || (text_lower.contains("model")
+            && (text_lower.contains("does not exist")
+                || text_lower.contains("not found")
+                || text_lower.contains("not supported")))
 }
 
 pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
@@ -311,6 +794,74 @@ pub(crate) fn is_google_permanent_ban_text(text_lower: &str) -> bool {
         || text_lower.contains("account is banned")
 }
 
+pub(crate) fn is_structured_permanent_ban_code(text_lower: &str) -> bool {
+    text_lower.contains("organization_disabled")
+        || text_lower.contains("account_deactivated")
+        || text_lower.contains("workspace_deactivated")
+        || text_lower.contains("deactivated_workspace")
+        || text_lower.contains("tos_violation")
+        || text_lower.contains("account_suspended")
+        || text_lower.contains("account_tos_disabled")
+        || text_lower.contains("gemini_account_suspended")
+        || text_lower.contains("gemini_account_ineligible")
+        || text_lower.contains("account_ineligible")
+}
+
+fn auth_dead_classification_reason(raw: &str, text_lower: &str) -> CompactString {
+    if text_lower.contains("deactivated_workspace") || text_lower.contains("workspace_deactivated")
+    {
+        CompactString::const_new("deactivated_workspace")
+    } else if text_lower.contains("token_invalidated") {
+        CompactString::const_new("token_invalidated")
+    } else if is_openai_unauthorized_detail(raw) {
+        CompactString::const_new("unauthorized_detail")
+    } else if is_org_disabled(text_lower) {
+        CompactString::const_new("organization_disabled")
+    } else if is_credit_balance_error(text_lower) {
+        CompactString::const_new("credit_balance")
+    } else if is_identity_verification_required(text_lower) {
+        CompactString::const_new("verification_required")
+    } else {
+        CompactString::const_new("auth_dead")
+    }
+}
+
+pub(crate) fn is_wording_only_ban_text(text_lower: &str) -> bool {
+    is_permanent_ban_text(text_lower)
+        && !is_grant_revoked(text_lower)
+        && !is_structured_permanent_ban_code(text_lower)
+}
+
+pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<CompactString> {
+    if text_lower.contains("validation_required")
+        || text_lower.contains("gemini_account_verification_required")
+        || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+    {
+        Some(CompactString::const_new("VALIDATION_REQUIRED"))
+    } else if text_lower.contains("tos_violation")
+        || text_lower.contains("account_tos_disabled")
+        || text_lower.contains("terms of service")
+        || text_lower.contains("违反服务条款")
+    {
+        Some(CompactString::const_new("TOS_VIOLATION"))
+    } else if text_lower.contains("gemini_account_suspended")
+        || text_lower.contains("account_suspended")
+    {
+        Some(CompactString::const_new("ACCOUNT_SUSPENDED"))
+    } else if text_lower.contains("unsupported_region")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("unsupported location")
+    {
+        Some(CompactString::const_new("UNSUPPORTED_REGION"))
+    } else if text_lower.contains("unsupported_client") {
+        Some(CompactString::const_new("UNSUPPORTED_CLIENT"))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_permanent_ban_text(text_lower: &str) -> bool {
     is_org_disabled(text_lower)
         || is_grant_revoked(text_lower)
@@ -322,6 +873,10 @@ fn is_google_auth_dead_403(text_lower: &str) -> bool {
         || text_lower.contains("validation_required")
         || text_lower.contains("gemini_account_verification_required")
         || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("unsupported location")
         || text_lower.contains("reauth_required")
         || text_lower.contains("permission_denied")
 }
@@ -334,6 +889,9 @@ fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
         || text_lower.contains("credential needs refresh")
         || text_lower.contains("slot has no credential")
         || text_lower.contains("credential_required")
+        || text_lower.contains("token_expired")
+        || text_lower.contains("jwt expired")
+        || text_lower.contains("token has expired")
 }
 
 fn is_plan_limit_text(text_lower: &str) -> bool {
@@ -392,13 +950,30 @@ pub fn parse_passive_upstream_signals(
     body_snippet: Option<&str>,
     now_ms: u64,
 ) -> PassiveUpstreamSignals {
-    let base_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
+    let anth_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
+    let codex_quota = parse_codex_ratelimit_headers(headers, now_ms).unwrap_or_default();
+    let base_quota = PassiveQuotaHeaders {
+        quota_util_5h_pct: anth_quota
+            .quota_util_5h_pct
+            .or(codex_quota.quota_util_5h_pct),
+        quota_util_7d_pct: anth_quota
+            .quota_util_7d_pct
+            .or(codex_quota.quota_util_7d_pct),
+        quota_reset_5h_at_ms: anth_quota
+            .quota_reset_5h_at_ms
+            .or(codex_quota.quota_reset_5h_at_ms),
+        quota_reset_7d_at_ms: anth_quota
+            .quota_reset_7d_at_ms
+            .or(codex_quota.quota_reset_7d_at_ms),
+    };
     let quota_fable_util_7d_pct =
         parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
     let quota_reset_fable_at_ms =
         parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
-    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status");
-    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status");
+    let rejected_5h = is_rejected_status_header(headers, "anthropic-ratelimit-unified-5h-status")
+        || codex_quota.quota_util_5h_pct.is_some_and(|p| p >= 100.0);
+    let rejected_7d = is_rejected_status_header(headers, "anthropic-ratelimit-unified-7d-status")
+        || codex_quota.quota_util_7d_pct.is_some_and(|p| p >= 100.0);
     let rep_claim = header_str(headers, "anthropic-ratelimit-unified-representative-claim")
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -407,23 +982,23 @@ pub fn parse_passive_upstream_signals(
             || rep_claim.contains("seven_day_overage_included")
             || rep_claim.contains("7d_oi");
     let short_window_limited = has_short_window_zero(headers);
-    let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+    let (body_retry_ms, _, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
+    let retry_after_sec = parse_retry_after_sec(headers, now_ms)
+        .or_else(|| body_retry_ms.map(|ms| ms.div_ceil(1000).max(1)));
 
     let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
     let code = status.as_u16();
     let overloaded = code == 529 || (code >= 500 && is_overloaded_text(&text_lower));
     let refusal = (code == 400 || code == 422 || code == 200) && is_refusal_text(&text_lower);
 
-    let (auth_dead, auth_dead_reason) =
-        if is_org_disabled(&text_lower) && matches!(code, 400 | 401 | 403) {
-            (true, Some(CompactString::const_new("auth_dead")))
-        } else if code == 401 {
-            if is_unconfirmed_auth_failure(&text_lower) {
-                (false, None)
-            } else {
-                (true, Some(CompactString::const_new("auth_dead")))
-            }
-        } else if code == 403
+    let auth_dead_hit = ((is_org_disabled(&text_lower) || is_deactivated_workspace(&text_lower))
+        && matches!(code, 400..=403))
+        || (code == 400
+            && (is_credit_balance_error(&text_lower)
+                || is_identity_verification_required(&text_lower)))
+        || (code == 401 && !is_unconfirmed_auth_failure(&text_lower))
+        || (code == 402 && is_credit_balance_error(&text_lower))
+        || (code == 403
             && !text_lower.trim().is_empty()
             && !is_proxy_edge_403(&text_lower)
             && !is_license_error_text(&text_lower)
@@ -433,12 +1008,22 @@ pub fn parse_passive_upstream_signals(
                 || text_lower.contains("permission_error")
                 || text_lower.contains("forbidden")
                 || text_lower.contains("invalid x-api-key")
-                || text_lower.contains("invalid api key"))
+                || text_lower.contains("invalid api key")));
+    let (auth_dead, auth_dead_reason) = if auth_dead_hit {
+        let reason = if is_identity_verification_required(&text_lower) {
+            CompactString::const_new("verification_required")
+        } else if text_lower.contains("location_unsupported")
+            || text_lower.contains("unsupported location")
+            || text_lower.contains("unsupported_region")
         {
-            (true, Some(CompactString::const_new("auth_dead")))
+            CompactString::const_new("location_unsupported")
         } else {
-            (false, None)
+            CompactString::const_new("auth_dead")
         };
+        (true, Some(reason))
+    } else {
+        (false, None)
+    };
 
     PassiveUpstreamSignals {
         quota: base_quota,
@@ -464,7 +1049,8 @@ pub fn classify_upstream_http_response(
     now_ms: u64,
 ) -> UpstreamHttpClassification {
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
-    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let raw = body_snippet.unwrap_or("");
+    let text_lower = raw.to_ascii_lowercase();
     let code = status.as_u16();
 
     if signals.refusal {
@@ -476,6 +1062,7 @@ pub fn classify_upstream_http_response(
             refusal: true,
             reason: CompactString::const_new("content_policy_refusal"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -488,23 +1075,34 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("crag_license_denied"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
     if signals.auth_dead {
-        let error_class = if is_permanent_ban_text(&text_lower) {
+        let unauthorized_detail = is_openai_unauthorized_detail(raw);
+        let is_perm = is_permanent_ban_text(&text_lower)
+            || is_deactivated_workspace(&text_lower)
+            || unauthorized_detail;
+        let error_class = if is_perm {
             ErrorClass::PermanentBan
         } else {
             ErrorClass::AuthError
         };
+        let reason = auth_dead_classification_reason(raw, &text_lower);
         return UpstreamHttpClassification {
             error_class,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason: CompactString::const_new("auth_dead"),
+            reason,
             retry_after_sec: signals.retry_after_sec,
+            wording_only_ban: is_perm
+                && !unauthorized_detail
+                && is_wording_only_ban_text(&text_lower),
+            upstream_reason: extract_structured_upstream_reason(&text_lower),
+            ..Default::default()
         };
     }
 
@@ -524,6 +1122,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("upstream_400"),
             retry_after_sec: None,
+            ..Default::default()
         },
         401 => UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
@@ -533,6 +1132,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("oauth_unconfirmed"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
         403 if is_proxy_edge_403(&text_lower) => UpstreamHttpClassification {
             error_class: ErrorClass::Transport,
@@ -542,6 +1142,8 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("proxy_edge_403"),
             retry_after_sec: signals.retry_after_sec,
+            html_or_edge_403: true,
+            ..Default::default()
         },
         403 => {
             let empty_body = text_lower.trim().is_empty();
@@ -557,6 +1159,7 @@ pub fn classify_upstream_http_response(
                     "upstream_403"
                 }),
                 retry_after_sec: signals.retry_after_sec,
+                ..Default::default()
             }
         }
         408 | 504 => UpstreamHttpClassification {
@@ -567,6 +1170,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("provider_timeout"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
         409 if text_lower.contains("principal_identity_drift") => UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
@@ -576,6 +1180,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("principal_identity_drift"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
         429 => {
             let account_exhausted =
@@ -599,7 +1204,11 @@ pub fn classify_upstream_http_response(
                 } else {
                     "rate_limited_429"
                 }),
-                retry_after_sec: signals.retry_after_sec,
+                retry_after_sec: signals
+                    .retry_after_sec
+                    .or_else(|| parse_openai_429_reset_after_sec(raw, now_ms)),
+                quota_exhausted_confirmed: parse_codex_quota_exhausted_confirmed(headers),
+                ..Default::default()
             }
         }
         529 => UpstreamHttpClassification {
@@ -610,6 +1219,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("provider_overloaded"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
         503 if is_runtime_queue_full_text(&text_lower) => UpstreamHttpClassification {
             error_class: ErrorClass::KernelBusy,
@@ -619,6 +1229,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("runtime_queue_full"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
         500..=599 => {
             if text_lower.contains("acp_models_uninitialized") {
@@ -633,6 +1244,7 @@ pub fn classify_upstream_http_response(
                     refusal: false,
                     reason: CompactString::const_new("acp_models_uninitialized"),
                     retry_after_sec: signals.retry_after_sec,
+                    ..Default::default()
                 }
             } else if text_lower.contains("acp_worker_draining") {
                 UpstreamHttpClassification {
@@ -643,6 +1255,7 @@ pub fn classify_upstream_http_response(
                     refusal: false,
                     reason: CompactString::const_new("acp_worker_draining"),
                     retry_after_sec: signals.retry_after_sec,
+                    ..Default::default()
                 }
             } else if signals.overloaded {
                 UpstreamHttpClassification {
@@ -653,6 +1266,7 @@ pub fn classify_upstream_http_response(
                     refusal: false,
                     reason: CompactString::const_new("provider_overloaded"),
                     retry_after_sec: signals.retry_after_sec,
+                    ..Default::default()
                 }
             } else {
                 UpstreamHttpClassification {
@@ -663,9 +1277,20 @@ pub fn classify_upstream_http_response(
                     refusal: false,
                     reason: CompactString::const_new("upstream_5xx"),
                     retry_after_sec: signals.retry_after_sec,
+                    ..Default::default()
                 }
             }
         }
+        404 if is_model_not_found_404(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::Client4xx,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("model_not_found"),
+            retry_after_sec: None,
+            ..Default::default()
+        },
         404 | 405 | 413 | 415 | 422 => UpstreamHttpClassification {
             error_class: ErrorClass::Client4xx,
             retryable: false,
@@ -674,6 +1299,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("upstream_4xx"),
             retry_after_sec: None,
+            ..Default::default()
         },
         _ => UpstreamHttpClassification {
             error_class: ErrorClass::Unknown,
@@ -683,6 +1309,7 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("upstream_error"),
             retry_after_sec: signals.retry_after_sec,
+            ..Default::default()
         },
     }
 }
@@ -810,6 +1437,8 @@ fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_account_verification_required")
         || text_lower.contains("validation_required")
         || text_lower.contains("verification_required")
+        || text_lower.contains("requires verification")
+        || text_lower.contains("verify your account")
         || text_lower.contains("reauth_required")
         || text_lower.contains("gemini_location_unsupported")
         || text_lower.contains("user location is not supported")
@@ -878,6 +1507,7 @@ pub fn classify_gemini_upstream_response(
             refusal: true,
             reason: CompactString::const_new("gemini_content_rejected"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -890,6 +1520,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("crag_license_denied"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -902,6 +1533,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("context_length_exceeded"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -914,18 +1546,36 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_account_suspended"),
             retry_after_sec,
+            wording_only_ban: is_wording_only_ban_text(&text_lower),
+            upstream_reason: extract_structured_upstream_reason(&text_lower),
+            action_url: extract_google_action_url(raw),
+            ..Default::default()
         };
     }
 
     if is_gemini_auth_switch_text(&text_lower) {
+        let reason = if is_identity_verification_required(&text_lower) {
+            CompactString::const_new("gemini_account_verification_required")
+        } else if text_lower.contains("location_unsupported")
+            || text_lower.contains("unsupported location")
+            || text_lower.contains("unsupported_region")
+        {
+            CompactString::const_new("gemini_location_unsupported")
+        } else {
+            CompactString::const_new("gemini_auth_failed")
+        };
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason: CompactString::const_new("gemini_auth_failed"),
+            reason,
             retry_after_sec,
+            wording_only_ban: false,
+            upstream_reason: extract_structured_upstream_reason(&text_lower),
+            action_url: extract_google_action_url(raw),
+            ..Default::default()
         };
     }
 
@@ -938,6 +1588,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_model_unavailable"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -950,6 +1601,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_operation_busy"),
             retry_after_sec,
+            ..Default::default()
         };
     }
 
@@ -962,6 +1614,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_proxy_error"),
             retry_after_sec,
+            ..Default::default()
         };
     }
 
@@ -974,6 +1627,21 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_inference_timeout"),
             retry_after_sec,
+            ..Default::default()
+        };
+    }
+
+    if code == 503 && text_lower.contains("model_capacity_exhausted") {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Server5xx,
+            retryable: true,
+            retry_same_account: true,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("model_capacity_exhausted"),
+            retry_after_sec,
+            upstream_reason: Some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
+            ..Default::default()
         };
     }
 
@@ -998,6 +1666,7 @@ pub fn classify_gemini_upstream_response(
                 "gemini_rate_limit_429"
             }),
             retry_after_sec,
+            ..Default::default()
         };
     }
 
@@ -1010,6 +1679,7 @@ pub fn classify_gemini_upstream_response(
             refusal: false,
             reason: CompactString::const_new("gemini_invalid_request"),
             retry_after_sec: None,
+            ..Default::default()
         };
     }
 
@@ -1033,6 +1703,7 @@ pub fn classify_gemini_upstream_response(
                 "gemini_upstream_unavailable"
             }),
             retry_after_sec,
+            ..Default::default()
         };
     }
 
@@ -1072,7 +1743,9 @@ pub fn apply_passive_quota_headers(
     node_key: NodeKey,
     headers: &HeaderMap,
 ) -> Option<TelemetryBatchResponse> {
-    let parsed = parse_anthropic_ratelimit_headers(headers)?;
+    let now_ms = engine.now_ms();
+    let parsed = parse_anthropic_ratelimit_headers(headers)
+        .or_else(|| parse_codex_ratelimit_headers(headers, now_ms))?;
     let upd = NodeTelemetryUpdate {
         node_key,
         quota_util_5h_pct: parsed.quota_util_5h_pct,
@@ -1121,12 +1794,17 @@ pub fn apply_upstream_response_telemetry(
             None
         });
 
+    let mode = engine.credential_health_mode_for(&node_key);
+    let suppress_wording_ban_lock = mode == scheduler_proto::CredentialHealthMode::Enforce
+        && body_snippet.is_some_and(|b| is_wording_only_ban_text(&b.to_ascii_lowercase()));
+    let effective_auth_dead = signals.auth_dead && !suppress_wording_ban_lock;
+
     let has_any = util_5h.is_some()
         || util_7d.is_some()
         || util_fable_7d.is_some()
         || signals.quota.quota_reset_5h_at_ms.is_some()
         || signals.quota.quota_reset_7d_at_ms.is_some()
-        || signals.auth_dead;
+        || effective_auth_dead;
 
     if !has_any {
         return None;
@@ -1134,8 +1812,12 @@ pub fn apply_upstream_response_telemetry(
 
     let upd = NodeTelemetryUpdate {
         node_key,
-        schedulable: if signals.auth_dead { Some(false) } else { None },
-        unschedulable_reason: if signals.auth_dead {
+        schedulable: if effective_auth_dead {
+            Some(false)
+        } else {
+            None
+        },
+        unschedulable_reason: if effective_auth_dead {
             Some(Some(
                 signals
                     .auth_dead_reason
@@ -1536,5 +2218,179 @@ mod tests {
         assert_eq!(sse.error_class, ErrorClass::RateLimit429);
         assert!(sse.retryable);
         assert_eq!(sse.retry_after_sec, Some(9));
+    }
+
+    #[test]
+    fn distinguishes_wording_only_ban_from_structured_permanent_ban() {
+        let headers = HeaderMap::new();
+        let prose = classify_upstream_http_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(r#"{"error":{"message":"This organization has been disabled."}}"#),
+            0,
+        );
+        assert_eq!(prose.error_class, ErrorClass::PermanentBan);
+        assert!(prose.wording_only_ban);
+
+        let structured = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(
+                r#"{"error":{"code":"gemini_account_suspended","message":"Terms of Service violation"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(structured.error_class, ErrorClass::PermanentBan);
+        assert!(!structured.wording_only_ban);
+        assert_eq!(structured.upstream_reason.as_deref(), Some("TOS_VIOLATION"));
+    }
+
+    #[test]
+    fn aligns_claude_400_codex_401_402_429_and_gemini_503_classifications() {
+        let headers = HeaderMap::new();
+
+        // Claude 400 credit balance / verification required
+        let cb = classify_upstream_http_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            ),
+            0,
+        );
+        assert_eq!(cb.error_class, ErrorClass::AuthError);
+        assert!(cb.auth_dead);
+        assert_eq!(cb.reason.as_str(), "credit_balance");
+
+        let iv = classify_upstream_http_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Some(
+                r#"{"type":"error","error":{"message":"Identity verification is required before using this workspace."}}"#,
+            ),
+            0,
+        );
+        assert_eq!(iv.error_class, ErrorClass::AuthError);
+        assert!(iv.auth_dead);
+        assert_eq!(iv.reason.as_str(), "verification_required");
+
+        // OpenAI 402 deactivated_workspace -> PermanentBan (not wording-only)
+        let dw = classify_upstream_http_response(
+            StatusCode::PAYMENT_REQUIRED,
+            &headers,
+            Some(r#"{"detail":{"code":"deactivated_workspace"}}"#),
+            0,
+        );
+        assert_eq!(dw.error_class, ErrorClass::PermanentBan);
+        assert!(!dw.wording_only_ban);
+        assert_eq!(dw.reason.as_str(), "deactivated_workspace");
+
+        // OpenAI 401 token_invalidated / {"detail":"Unauthorized"}
+        let ti = classify_upstream_http_response(
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"error":{"code":"token_invalidated"}}"#),
+            0,
+        );
+        assert_eq!(ti.error_class, ErrorClass::PermanentBan);
+        assert!(!ti.wording_only_ban);
+        assert_eq!(ti.reason.as_str(), "token_invalidated");
+
+        let ud = classify_upstream_http_response(
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            Some(r#"{"detail": "Unauthorized"}"#),
+            0,
+        );
+        assert_eq!(ud.error_class, ErrorClass::PermanentBan);
+        assert!(!ud.wording_only_ban);
+        assert_eq!(ud.reason.as_str(), "unauthorized_detail");
+
+        // Codex x-codex-primary-used-percent < 100 + body resets_at
+        let mut h_codex = HeaderMap::new();
+        h_codex.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("42"),
+        );
+        let r429 = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_codex,
+            Some(r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":600}}"#),
+            1_000_000,
+        );
+        assert_eq!(r429.quota_exhausted_confirmed, Some(false));
+        assert_eq!(r429.retry_after_sec, Some(600));
+
+        h_codex.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        let r429_full = classify_upstream_http_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &h_codex,
+            None,
+            1_000_000,
+        );
+        assert_eq!(r429_full.quota_exhausted_confirmed, Some(true));
+
+        // Gemini 503 MODEL_CAPACITY_EXHAUSTED -> Server5xx, retry_same_account, not RateLimit429
+        let g503 = classify_gemini_upstream_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            Some(
+                r#"{"error":{"status":"UNAVAILABLE","message":"MODEL_CAPACITY_EXHAUSTED","details":[{"retryDelay":"5s"}]}}"#,
+            ),
+            0,
+        );
+        assert_eq!(g503.error_class, ErrorClass::Server5xx);
+        assert!(g503.retry_same_account);
+        assert_eq!(
+            g503.upstream_reason.as_deref(),
+            Some("MODEL_CAPACITY_EXHAUSTED")
+        );
+
+        // Gemini 403 VALIDATION_REQUIRED URL extraction
+        let g403 = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(
+                r#"{"error":{"message":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/signin/continue?sarp=1"}}"#,
+            ),
+            0,
+        );
+        assert_eq!(
+            g403.action_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?sarp=1")
+        );
+
+        // Selected upstream account requires verification -> verification_required + VALIDATION_REQUIRED
+        let req_verify_body = r#"{"error":{"code":"gemini_account_verification_required","message":"The selected upstream account requires verification."}}"#;
+        let gverify = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(req_verify_body),
+            0,
+        );
+        assert_eq!(gverify.error_class, ErrorClass::AuthError);
+        assert!(gverify.auth_dead);
+        assert_eq!(
+            gverify.reason.as_str(),
+            "gemini_account_verification_required"
+        );
+        assert_eq!(
+            gverify.upstream_reason.as_deref(),
+            Some("VALIDATION_REQUIRED")
+        );
+        let passive_verify = parse_passive_upstream_signals(
+            StatusCode::FORBIDDEN,
+            &headers,
+            Some(req_verify_body),
+            0,
+        );
+        assert!(passive_verify.auth_dead);
+        assert_eq!(
+            passive_verify.auth_dead_reason.as_deref(),
+            Some("verification_required")
+        );
     }
 }

@@ -14,6 +14,8 @@ import { SEAT_CAP_MAX } from '@/components/scheduler-viz'
 import { SETTINGS_TAB_LABELS, type SettingsTabId } from './navigation'
 import {
   cchEnabledFromCompat,
+  countTokensEnabledFromCompat,
+  countTokensModeFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
@@ -57,7 +59,7 @@ export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
 }
 
 export const FAILOVER_DEFAULTS = {
-  max_accounts_per_request: 3,
+  max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,
@@ -478,6 +480,8 @@ export function buildRoutingSavePayload(
     body.compatibility = {
       ...compat,
       cache_ttl: cacheTtlFromCompat(compat),
+      count_tokens: countTokensEnabledFromCompat(compat),
+      count_tokens_mode: countTokensModeFromCompat(compat),
       detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
       claude_code_only: compat.claude_code_only === true,
       official_cc_passthrough: compat.official_cc_passthrough === true,

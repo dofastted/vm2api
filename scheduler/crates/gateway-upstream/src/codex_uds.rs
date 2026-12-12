@@ -694,6 +694,7 @@ impl CodexUdsClient {
         } else {
             1
         };
+        let sent_gen = Some(effective_gen.max(1));
         let path = format!("/internal/v1/accounts/{acct_clean}/ops/{op_clean}");
         let mut env_obj = serde_json::Map::new();
         env_obj.insert(
@@ -717,7 +718,7 @@ impl CodexUdsClient {
             );
         }
         let envelope_bytes = Bytes::from(
-            serde_json::to_vec(&serde_json::Value::Object(env_obj)).map_err(|e| {
+            serde_json::to_vec(&serde_json::Value::Object(env_obj.clone())).map_err(|e| {
                 GatewayError::Upstream(format!("serialize codex account op envelope: {e}"))
             })?,
         );
@@ -770,15 +771,73 @@ impl CodexUdsClient {
             });
         }
 
-        self.send_uds_post_bytes_resolved(
-            vm,
-            &target,
-            &path,
-            envelope_bytes,
-            first_byte_timeout,
-            stream_idle_timeout,
-        )
-        .await
+        let mut resp = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                &path,
+                envelope_bytes,
+                first_byte_timeout,
+                stream_idle_timeout,
+            )
+            .await?;
+
+        // Parity with `dispatch_responses`: strictly retry once when shared ABI2 returns
+        // 409 `account_generation_mismatch` with `x-kin-upstream-sent: 0`.
+        if target.is_shared
+            && resp.status == StatusCode::CONFLICT
+            && header_upstream_sent_is_zero(&resp.headers)
+        {
+            let err_bytes = resp
+                .body
+                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            if body_is_account_generation_mismatch(&err_bytes) {
+                if let Some(next_gen) = self
+                    .resolve_shared_account_generation(
+                        &target.socket_path,
+                        target.token.as_deref(),
+                        acct_clean,
+                        true,
+                    )
+                    .await
+                {
+                    if next_gen >= 1 && Some(next_gen) != sent_gen {
+                        env_obj.insert(
+                            "env_generation".to_owned(),
+                            serde_json::Value::from(next_gen),
+                        );
+                        let retry_bytes = Bytes::from(
+                            serde_json::to_vec(&serde_json::Value::Object(env_obj)).map_err(
+                                |e| {
+                                    GatewayError::Upstream(format!(
+                                        "serialize codex account op envelope: {e}"
+                                    ))
+                                },
+                            )?,
+                        );
+                        return self
+                            .send_uds_post_bytes_resolved(
+                                vm,
+                                &target,
+                                &path,
+                                retry_bytes,
+                                first_byte_timeout,
+                                stream_idle_timeout,
+                            )
+                            .await;
+                    }
+                }
+            }
+            return Ok(CodexUpstreamResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body: CodexBodyStream::Buffered(Some(err_bytes)),
+            });
+        }
+
+        Ok(resp)
     }
 
     async fn send_uds_post_bytes_resolved(

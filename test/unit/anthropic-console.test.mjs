@@ -16,6 +16,7 @@ import {
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { authorizePanelRoute, canViewPage } from '../../src/lib/admin/panel-acl.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const endpoint = {
   id: 'ep_1',
@@ -80,7 +81,8 @@ test('stored OpenAI key retains its protocol for testing without exposing its se
 
 test('saving fetched models merges against current endpoint aliases on the server', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-model-merge-'))
-  const store = new ApiEndpointStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ prefix: 'api_model_merge' })
+  const store = new ApiEndpointStore({ db: testDb.db })
   const endpoint = store.create({ base_url: 'https://relay.example', models: [{ name: 'm1', alias: 'custom-alias' }] })
   const response = {}
   const scheduler = new ApiScheduler()
@@ -125,6 +127,7 @@ test('saving fetched models merges against current endpoint aliases on the serve
       ['custom-alias', 'm2'],
     )
   } finally {
+    await testDb.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -496,9 +499,14 @@ test('anthropic console is admin-only', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/messages', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/anthropic/messages', 'admin').ok, true)
 })
-test('saved Anthropic row reloads its proxy and can test or fetch models without retyping the key', async () => {
+test('saved Anthropic row reloads its proxy and can test or fetch models without retyping the key', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-console-row-'))
-  const store = new ApiEndpointStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ prefix: 'kin_console_row' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const store = new ApiEndpointStore({ db: testDb.db })
   const proxyPool = {
     getProxyByIdWithAuth(id) {
       return id === 'px-1' ? { url: 'socks5://10.0.0.8:1080' } : null
@@ -558,7 +566,7 @@ test('saved Anthropic row reloads its proxy and can test or fetch models without
   const savedKey = response.body.item.api_key_entries[0]
   assert.equal(savedKey.proxy_id, 'px-1')
 
-  const reloaded = new ApiEndpointStore({ dataDir: dir }).list()
+  const reloaded = new ApiEndpointStore({ db: testDb.db }).list()
   assert.equal(reloaded[0].api_key_entries[0].proxy_id, 'px-1')
   assert.equal(reloaded[0].api_key_entries[0].api_key.includes('sk-ant-saved'), false)
 
@@ -728,7 +736,7 @@ test('Gemini console fetches models via /v1beta/models and falls back to /v1/mod
               object: 'list',
               data: [
                 { id: 'gemini-4-neon-low', object: 'model', owned_by: 'google' },
-                { id: 'ag-claude-sonnet-4-6', object: 'model', owned_by: 'anthropic' },
+                { id: 'anti-claude-sonnet-4-6', object: 'model', owned_by: 'anthropic' },
               ],
             }),
           ),
@@ -740,7 +748,7 @@ test('Gemini console fetches models via /v1beta/models and falls back to /v1/mod
   assert.deepEqual(fallbackUrls, ['https://kin.example.com/v1beta/models', 'https://kin.example.com/v1/models'])
   assert.deepEqual(
     fallbackRes.models.map((m) => m.name),
-    ['gemini-4-neon-low', 'ag-claude-sonnet-4-6'],
+    ['gemini-4-neon-low', 'anti-claude-sonnet-4-6'],
   )
 })
 
@@ -818,8 +826,12 @@ test('Gemini console probes native /v1beta generateContent with x-goog-api-key a
 
 test('panel /api/panel/api-endpoints defaults body_policy to caller and persists single-field PATCH toggles across reload', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-console-body-policy-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  let store = new ApiEndpointStore({ dataDir: dir })
+  const testDb = await openTestDatabase({ prefix: 'kin_console_body_policy' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  let store = new ApiEndpointStore({ db: testDb.db })
   let schedulerReloads = 0
   const response = {}
   const makeHandler = (currentStore) =>
@@ -876,8 +888,7 @@ test('panel /api/panel/api-endpoints defaults body_policy to caller and persists
   assert.equal(response.body.item.api_key_entries[0].id, keyId)
   assert.equal(schedulerReloads, 2)
 
-  store.db.close()
-  store = new ApiEndpointStore({ dataDir: dir })
+  store = new ApiEndpointStore({ db: testDb.db })
   assert.equal(store.getRaw(createdId).body_policy, 'persona')
 
   handlePanel = makeHandler(store)
@@ -887,8 +898,6 @@ test('panel /api/panel/api-endpoints defaults body_policy to caller and persists
   assert.equal(response.status, 200)
   assert.equal(response.body.item.body_policy, 'caller')
 
-  store.db.close()
-  store = new ApiEndpointStore({ dataDir: dir })
+  store = new ApiEndpointStore({ db: testDb.db })
   assert.equal(store.getRaw(createdId).body_policy, 'caller')
-  store.db.close()
 })

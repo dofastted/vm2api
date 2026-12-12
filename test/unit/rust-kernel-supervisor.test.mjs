@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { deriveSlotMachineProfile } from '../../src/lib/identity/slot-machine-profile.mjs'
 import { clusterProbeMs, writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
 
 test('clusterProbeMs keeps the local budget for local slots', () => {
@@ -285,6 +286,84 @@ test('writeKernelConfig gates default mode_b_builder_profile for legacy crag-v2 
     assert.equal(doc4.mode_b_builder_profile, undefined)
     assert.equal(doc4.mode_b_max_builders, undefined)
     assert.equal(w4.sessionPolicyChanged, true)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('writeKernelConfig omits machine_profile, dmi_dir, and stale workstation identity for KVM slots while preserving Docker behavior', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-ssot-kernel-'))
+  try {
+    const staleProfile = deriveSlotMachineProfile({
+      accountUuid: '22222222-3333-4444-8555-666666666666',
+      email: 'kvm-ssot@example.com',
+      osFamily: 'linux',
+    })
+    const routing = { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } }
+
+    // 1. KVM slot with stale machine_profile & telemetry enabled -> clean KVM SSOT
+    const kvmVm = {
+      id: 'vm-kvm-32',
+      kernel: 'crag-debian13',
+      runtime: { type: 'kvm', mode: 'custom-erofs' },
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      machine_profile: staleProfile,
+      seed_policy: { telemetry_disabled: false },
+    }
+    const wKvm = writeKernelConfig(root, kvmVm, {
+      routing,
+      capabilities: ['slot_machine_profile_v1'],
+      token: 'tok-kvm-ssot',
+      publish: false,
+    })
+    const kvmDoc = JSON.parse(fs.readFileSync(wKvm.configPath, 'utf8'))
+    assert.equal(kvmDoc.runtime_kind, 'kvm')
+    assert.equal(kvmDoc.machine_profile, undefined)
+    assert.equal(kvmDoc.telemetry?.enabled, true)
+    assert.equal(kvmDoc.telemetry?.dmi_dir, undefined)
+    assert.equal(kvmDoc.telemetry?.identity, undefined)
+    assert.equal(JSON.stringify(kvmDoc).includes('6.1.0-31-amd64'), false)
+    assert.equal(JSON.stringify(kvmDoc).includes('/etc/kin-dmi'), false)
+
+    // 2. Docker slot without machine_profile keeps legacy dmi_dir + workstation identity
+    const dockerLegacyVm = {
+      id: 'vm-docker-legacy',
+      runtime: { type: 'docker' },
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      seed_policy: { telemetry_disabled: false },
+    }
+    const wDockerLegacy = writeKernelConfig(root, dockerLegacyVm, {
+      routing,
+      token: 'tok-docker-legacy',
+      publish: false,
+    })
+    const dockerLegacyDoc = JSON.parse(fs.readFileSync(wDockerLegacy.configPath, 'utf8'))
+    assert.equal(dockerLegacyDoc.runtime_kind, 'docker')
+    assert.equal(dockerLegacyDoc.telemetry?.enabled, true)
+    assert.equal(dockerLegacyDoc.telemetry?.dmi_dir, '/etc/kin-dmi')
+    assert.equal(dockerLegacyDoc.telemetry?.identity?.enabled, true)
+
+    // 3. Docker slot with machine_profile keeps machine_profile + profile telemetry identity
+    const dockerMpVm = {
+      id: 'vm-docker-mp',
+      runtime: { type: 'docker' },
+      dataplane: 'crag',
+      crag_kernel_version: 'v2',
+      machine_profile: staleProfile,
+      seed_policy: { telemetry_disabled: false },
+    }
+    const wDockerMp = writeKernelConfig(root, dockerMpVm, {
+      routing,
+      capabilities: ['slot_machine_profile_v1'],
+      token: 'tok-docker-mp',
+      publish: false,
+    })
+    const dockerMpDoc = JSON.parse(fs.readFileSync(wDockerMp.configPath, 'utf8'))
+    assert.equal(dockerMpDoc.machine_profile?.device_id, staleProfile.device_id)
+    assert.equal(dockerMpDoc.telemetry?.enabled, true)
+    assert.equal(dockerMpDoc.telemetry?.identity?.enabled, true)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

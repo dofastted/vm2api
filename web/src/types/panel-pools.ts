@@ -14,6 +14,7 @@ export type RestrictReason =
 export type UnavailableReason =
   | 'disabled'
   | 'permanent_ban'
+  | 'ban_suspected'
   | 'auth_dead'
   | 'offline'
   | 'proxy_not_ready'

@@ -10,7 +10,13 @@ import { upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, markUnschedulable, persistCodexUsage } from '../vm/vm-registry.mjs'
-import { isCodexProtocolAllowed, isCodexVm, normalizeCodexRouting } from './codex-route.mjs'
+import {
+  codexIdentityFromUserAgent,
+  codexUserAgentOverride,
+  isCodexProtocolAllowed,
+  isCodexVm,
+  normalizeCodexRouting,
+} from './codex-route.mjs'
 import { keyAllowsVm, keyScopeFromRequest, vmPoolDenial } from '../admin/key-scope.mjs'
 import { ownerScopeFromRequest, pinnedVmIdFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { restrictCodexClient } from './codex-restriction.mjs'
@@ -81,7 +87,7 @@ import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { applyOpenaiWashLog } from './openai-wash.mjs'
 import { canonicalImageToolModel, imageGenerationTools } from './image-tool-models.mjs'
 import { isImageToolModelEnabled } from './gpt-model-policy.mjs'
-import { sessionIdForLog } from './log-fields.mjs'
+import { reasoningEffortOf, sessionIdForLog } from './log-fields.mjs'
 import { redactHeaders } from '../admin/request-log.mjs'
 import {
   extractCallerSession,
@@ -1397,6 +1403,12 @@ export async function handleCodexProtocol({
         outboundSessionId,
         sessionMode,
       )
+      const outboundEffort = reasoningEffortOf(outboundBody)
+      if (outboundEffort) {
+        logBag.actual_reasoning_effort = outboundEffort
+      } else if (logBag.reasoning_effort === 'none') {
+        logBag.actual_reasoning_effort = 'none'
+      }
       const outboundHeaders = codexKernelHeaders(req.headers, outboundBody, session)
       if (captureOutbound) logBag.outbound_body = outboundBody
       logBag.outbound_headers = redactHeaders(outboundHeaders)
@@ -1626,6 +1638,7 @@ export async function handleCodexProtocol({
           proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
           fetchImpl: ops.fetchImpl,
           refresh: ops.refreshCodexAccessToken,
+          userAgent: codexUserAgentOverride(routing) || undefined,
         })
         if (heal.grantDead) {
           // The token endpoint answered revocation: park the slot through the grant-dead branch
@@ -1919,16 +1932,16 @@ function searchCredentials(projectRoot, vm) {
 async function rotateCodexAccessForRequest(
   projectRoot,
   vm,
-  { proxyUrl, fetchImpl, refresh = refreshCodexAccessToken } = {},
+  { proxyUrl, fetchImpl, refresh = refreshCodexAccessToken, userAgent } = {},
 ) {
   const used = searchCredentials(projectRoot, vm).access
-  const next = await refreshSearchAccess(projectRoot, vm, used, { proxyUrl, fetchImpl, refresh })
+  const next = await refreshSearchAccess(projectRoot, vm, used, { proxyUrl, fetchImpl, refresh, userAgent })
   if (typeof next === 'string' && next.startsWith('grant-dead:')) return { rotated: false, grantDead: true }
   if (!next || next === used) return { rotated: false }
   return { rotated: true }
 }
 
-function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh }) {
+function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl, refresh, userAgent }) {
   const now = searchCredentials(projectRoot, vm)
   if (now.access && now.access !== usedAccess) return now.access
   if (!now.refresh) return ''
@@ -1937,7 +1950,7 @@ function refreshSearchAccess(projectRoot, vm, usedAccess, { proxyUrl, fetchImpl,
     pending = withCredentialRefreshLock(`codex:${vm.id}`, async () => {
       const again = searchCredentials(projectRoot, vm)
       if (again.access && again.access !== usedAccess) return again.access
-      const tok = await refresh({ refreshToken: again.refresh || now.refresh, proxyUrl, fetchImpl })
+      const tok = await refresh({ refreshToken: again.refresh || now.refresh, proxyUrl, fetchImpl, userAgent })
       if (!tok?.ok && tok?.error === 'oauth_revoked') return `grant-dead:${tok.error}`
       if (!tok?.ok || !tok.access_token) return ''
       const latest = readCodexAccounts(projectRoot, vm.id)[0] || {}
@@ -1980,19 +1993,23 @@ async function postCodexJson({
   extraHeaders = {},
   fetchImpl,
   refresh = refreshCodexAccessToken,
+  userAgent,
 }) {
   const proxyUrl = hostProxyUrlForVm(vm)
   if (!fetchImpl && !proxyUrl && !isLocalEgressProxy(vm.proxy)) return { status: 0, error: 'proxy_required' }
   const doFetch = fetchImpl || makeProxyFetch(proxyUrl, timeoutMs, { maxMs: timeoutMs })
   const creds = searchCredentials(projectRoot, vm)
+  // The upstream checks that originator matches the User-Agent prefix, so a panel override
+  // brings its own originator/version; a User-Agent without a product token keeps the defaults.
+  const custom = userAgent ? codexIdentityFromUserAgent(userAgent) : null
   const send = async (access) => {
     const headers = {
       authorization: `Bearer ${access}`,
       'content-type': 'application/json',
       accept: 'application/json',
-      originator: CODEX_CATALOG_ORIGINATOR,
-      'user-agent': CODEX_USER_AGENT,
-      version: CODEX_APP_VERSION,
+      originator: custom?.originator || CODEX_CATALOG_ORIGINATOR,
+      'user-agent': userAgent || CODEX_USER_AGENT,
+      version: custom?.version || CODEX_APP_VERSION,
     }
     if (creds.accountId) headers['chatgpt-account-id'] = creds.accountId
     if (turnMetadata) headers['x-codex-turn-metadata'] = turnMetadata
@@ -2018,7 +2035,7 @@ async function postCodexJson({
     )
     if (preCls?.grantDead) return { ...out, grantDead: true }
     if (preCls?.organizationDisabled || preCls?.refusal || preCls?.proxyEdgeForbidden) return out
-    const access = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh })
+    const access = await refreshSearchAccess(projectRoot, vm, creds.access, { proxyUrl, fetchImpl, refresh, userAgent })
     if (typeof access === 'string' && access.startsWith('grant-dead:')) {
       try {
         persistCodexCredentialState(projectRoot, vm.id, { error: 'oauth_revoked' })
@@ -2460,6 +2477,7 @@ export async function handleCodexSearch({
             turnMetadata,
             fetchImpl: ops.fetchImpl,
             refresh: ops.refresh,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           }))
       } finally {
         releaseSearchObs()
@@ -2850,6 +2868,7 @@ export async function handleCodexImages({
             extraHeaders,
             fetchImpl: ops.fetchImpl,
             refresh: ops.refresh,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           }))
       } finally {
         releaseImagesObs()

@@ -370,7 +370,10 @@ function hasDrainItems(batch) {
     batch.sticky_upserts?.length ||
       batch.sticky_deletes?.length ||
       batch.penalty_upserts?.length ||
-      batch.penalty_deletes?.length,
+      batch.penalty_deletes?.length ||
+      batch.sticky_reset_watermarks?.length ||
+      batch.credential_health_upserts?.length ||
+      batch.credential_health_deletes?.length,
   )
 }
 
@@ -1429,6 +1432,43 @@ export class SchedulerClient {
       signal,
       allowRetry: true,
     })
+  }
+
+  async observeHealth(payload, { timeoutMs = DEFAULT_TIMEOUTS.pushTelemetry, signal } = {}) {
+    return this.#requestWithReconnect('POST', '/internal/v1/health/observe', payload, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async notifyCredentialReplaced(payload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
+    return this.#requestWithReconnect('POST', '/internal/v1/health/credential-replaced', payload, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async healthShadowReport({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
+    return this.#requestWithReconnect('GET', '/internal/v1/health/shadow-report', null, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async resetHealthBreaker(platform, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
+    return this.#requestWithReconnect(
+      'POST',
+      '/internal/v1/health/breaker/reset',
+      { platform: String(platform || '').trim() },
+      {
+        timeoutMs,
+        signal,
+        allowRetry: true,
+      },
+    )
   }
 
   async liveSnapshot({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {

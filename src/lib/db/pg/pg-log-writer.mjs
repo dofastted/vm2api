@@ -93,6 +93,7 @@ const USAGE_LOG_COLUMN_SPECS = Object.freeze([
   ['outbound_session_id', 'text'],
   ['scheduler_session_id', 'text'],
   ['reasoning_effort', 'text'],
+  ['actual_reasoning_effort', 'text'],
   ['inbound_device_id', 'text'],
   ['upstream_status', 'integer'],
   ['upstream_400_message', 'text'],

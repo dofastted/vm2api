@@ -2182,3 +2182,29 @@ test('sqlite-pool evicts failed reader workers, respawns live replacements, and 
     else process.env.VM2API_PG_READ_WORKERS = prevWorkers
   }
 })
+
+test('listBatch projects actualReasoningEffort alongside reasoningEffort and keeps historical NULL rows null', () => {
+  const db = freshDb()
+  seed(db, [
+    {
+      model: 'gemini-4-hydrogen',
+      upstream_model: 'gemini-4-hydrogen',
+      reasoning_effort: 'ultra',
+      actual_reasoning_effort: 'xhigh',
+    },
+    {
+      model: 'gemini-4-carbon',
+      upstream_model: 'gemini-4-carbon-high',
+      reasoning_effort: 'ultra',
+      actual_reasoning_effort: null,
+    },
+  ])
+  const view = new UsageLogsView(db)
+  const logs = view.listBatch({ limit: 10 }).logs
+  const hydrogen = logs.find((r) => r.model === 'gemini-4-hydrogen')
+  const carbon = logs.find((r) => r.model === 'gemini-4-carbon')
+  assert.equal(hydrogen?.reasoningEffort, 'ultra')
+  assert.equal(hydrogen?.actualReasoningEffort, 'xhigh')
+  assert.equal(carbon?.reasoningEffort, 'ultra')
+  assert.equal(carbon?.actualReasoningEffort, null)
+})

@@ -20,6 +20,7 @@ import {
   ensureVmSlotMachineProfile,
   nativeCcProjectSlug,
   projectProfileToVmFingerprint,
+  shouldEnable3OsMachineProfile,
   toPublicSlotMachineProfile,
 } from '../../src/lib/identity/slot-machine-profile.mjs'
 import {
@@ -1802,5 +1803,40 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
     assert.equal(turn2Other[9].tool_use_id, turn2Other[8].id)
     assert.equal(turn2Other[11].tool_use_id, turn2Other[10].id)
     assert.equal(turn2Other[13].tool_use_id, turn2Other[12].id)
+  })
+
+  it('KVM SSOT: shouldEnable3OsMachineProfile and ensureVmSlotMachineProfile never synthesize 3-OS profiles for KVM slots', () => {
+    const kvmVm = {
+      id: 'vm-kvm-ssot',
+      runtime: { type: 'kvm', mode: 'custom-erofs' },
+      machine_profile_opt_in: true,
+      machine_profile_mode: '3os',
+    }
+    assert.equal(shouldEnable3OsMachineProfile(kvmVm), false)
+    assert.equal(shouldEnable3OsMachineProfile(kvmVm, { optIn: true }), false)
+    assert.equal(shouldEnable3OsMachineProfile(kvmVm, { forceReseed: true }), false)
+    assert.equal(shouldEnable3OsMachineProfile(kvmVm, { allowLegacyMigration: true }), false)
+
+    const ensured = ensureVmSlotMachineProfile(
+      kvmVm,
+      { accountUuid: '11111111-2222-4333-8444-555555555555', email: 'kvm@example.com' },
+      { forceReseed: true, optIn: true },
+    )
+    assert.equal(ensured.profile, null)
+    assert.equal(kvmVm.machine_profile, undefined)
+
+    // Docker slots keep existing 3-OS opt-in behavior intact
+    const dockerVm = {
+      id: 'vm-docker-keep',
+      runtime: { type: 'docker' },
+      machine_profile_opt_in: true,
+    }
+    assert.equal(shouldEnable3OsMachineProfile(dockerVm), true)
+    const dockerEnsured = ensureVmSlotMachineProfile(
+      dockerVm,
+      { accountUuid: '11111111-2222-4333-8444-555555555555', email: 'docker@example.com' },
+      { forceReseed: true },
+    )
+    assert.ok(dockerEnsured.profile)
   })
 })

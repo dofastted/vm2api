@@ -1930,6 +1930,7 @@ impl UpstreamEventDecoder for GoogleInteractionsUpstreamEventDecoder {
                         cache_creation_5m_tokens: None,
                         cache_creation_1h_tokens: None,
                         reasoning_tokens: Some(thought),
+                        ..FlatUsage::default()
                     }));
                 }
 

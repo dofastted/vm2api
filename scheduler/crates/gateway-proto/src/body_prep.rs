@@ -6,8 +6,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::error::ProtoError;
 use crate::inbound::{
-    AnthropicInboundRequest, OfficialCcTier, is_official_claude_tool_name_with_spec,
-    is_official_environment_block, text_matches_clone_signature,
+    AnthropicInboundRequest, OfficialCcTier, is_official_environment_block,
+    text_matches_clone_signature,
 };
 use crate::spec::{ClaudeCodeSpec, current_spec};
 use crate::tool_id::{
@@ -751,7 +751,7 @@ fn stamp_ephemeral_if_missing(node: &mut Value, ttl: CacheTtl) {
     }
 }
 
-fn min_cacheable_tokens(model: &str) -> usize {
+pub fn min_cacheable_tokens(model: &str) -> usize {
     let id = model.trim().to_ascii_lowercase();
     let id = id.strip_suffix("[1m]").unwrap_or(&id);
     if id.contains("opus-4-6")
@@ -769,7 +769,14 @@ fn min_cacheable_tokens(model: &str) -> usize {
         || id.contains("mythos-preview")
     {
         2048
-    } else if id.contains("opus-5") || id.contains("fable-5") || id.contains("mythos-5") {
+    } else if id.contains("opus-5")
+        || id.contains("fable-5")
+        || id.contains("mythos-5")
+        || id.contains("sonnet-5-5")
+        || id.contains("sonnet-5.5")
+        || id.contains("haiku-5-5")
+        || id.contains("haiku-5.5")
+    {
         512
     } else {
         1024
@@ -1271,26 +1278,28 @@ fn has_valid_three_segment_mcp_name(name: &str) -> bool {
             .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
 }
 
-/// Sanitize a non-official caller tool name into a valid 3-segment `mcp__ext__<sanitized_name>`
-/// Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`). Never emits 2-segment `mcp__<Tool>`.
-pub fn sanitize_mcp_ext_tool_name(raw: &str) -> String {
-    const PREFIX: &str = "mcp__ext__";
-    const MAX_SUFFIX: usize = 64 - PREFIX.len();
-    let mut suffix = String::with_capacity(raw.len().min(MAX_SUFFIX));
+/// Sanitize an invalid caller tool name into a valid flat Anthropic identifier
+/// (`^[A-Za-z0-9_-]{1,64}$`), mapping disallowed characters to `'_'`, capping length
+/// at 64 bytes (fallback `"tool"` if empty), and collapsing malformed leading `"mcp__"`
+/// to `"mcp_"` when it does not form 3 valid non-empty `__`-delimited segments.
+pub fn sanitize_flat_anthropic_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
     for ch in raw.chars() {
-        if suffix.len() >= MAX_SUFFIX {
+        if out.len() >= 64 {
             break;
         }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            suffix.push(ch);
+            out.push(ch);
         } else {
-            suffix.push('_');
+            out.push('_');
         }
     }
-    if suffix.is_empty() {
-        suffix.push_str("tool");
+    if out.is_empty() {
+        out.push_str("tool");
+    } else if out.starts_with("mcp__") && !has_valid_three_segment_mcp_name(&out) {
+        out = format!("mcp_{}", &out[5..]);
     }
-    format!("{PREFIX}{suffix}")
+    out
 }
 
 pub fn wire_tool_name(
@@ -1312,42 +1321,31 @@ pub fn wire_tool_name(
     )
 }
 
-/// Compute the wire tool name using `spec`:
-/// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers.
-/// - When `verified_official_direct` is true (`OfficialDirect` or `OfficialAuxiliary`) AND
-///   `spec.tools.official_tool_rewrite_policy == "passthrough_verified_direct"` AND `name`
-///   matches `^[A-Za-z0-9_-]{1,64}$`, skips `mcp__ext__` rewriting.
-/// - Preserves official PascalCase CC builtins / provider server tools on official traffic.
-/// - Otherwise maps every non-official caller tool bi-directionally to valid 3-segment
-///   `mcp__ext__<sanitized_name>` when `rewrite_tools == true`.
+/// Compute the flat wire tool name using `spec`:
+/// - Returns `name` verbatim when empty or `!rewrite_tools`.
+/// - Preserves valid 3-segment `mcp__<server>__<tool>` identifiers.
+/// - Preserves any valid non-`mcp__` Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`) 1:1.
+/// - Otherwise sanitizes invalid / overlong / malformed-2-segment names via
+///   [`sanitize_flat_anthropic_tool_name`].
 pub fn wire_tool_name_with_spec(
     name: &str,
-    official: bool,
-    verified_official_direct: bool,
+    _official: bool,
+    _verified_official_direct: bool,
     rewrite_tools: bool,
-    tool: Option<&Value>,
-    allow_classifier_tool: bool,
-    spec: &ClaudeCodeSpec,
+    _tool: Option<&Value>,
+    _allow_classifier_tool: bool,
+    _spec: &ClaudeCodeSpec,
 ) -> String {
-    if name.is_empty() || has_valid_three_segment_mcp_name(name) {
+    if name.is_empty() || !rewrite_tools {
         return name.to_owned();
     }
-    if verified_official_direct
-        && spec.passthrough_verified_direct_tools()
-        && is_valid_anthropic_tool_name(name)
-    {
+    if has_valid_three_segment_mcp_name(name) {
         return name.to_owned();
     }
-    if !rewrite_tools {
+    if !name.starts_with("mcp__") && is_valid_anthropic_tool_name(name) {
         return name.to_owned();
     }
-    if official
-        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
-        && is_valid_anthropic_tool_name(name)
-    {
-        return name.to_owned();
-    }
-    sanitize_mcp_ext_tool_name(name)
+    sanitize_flat_anthropic_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
@@ -3221,10 +3219,129 @@ pub struct PreparedAnthropicBody {
     pub stripped_tool_beta_fields: Vec<String>,
 }
 
+pub fn rectify_anthropic_tool_references(
+    messages: &[Value],
+    tools: &[Value],
+) -> Option<Vec<Value>> {
+    let mut declared: HashSet<&str> = tools.iter().filter_map(tool_definition_name).collect();
+    for block in messages.iter().filter_map(message_blocks).flatten() {
+        if block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition" {
+            declared.extend(tool_definition_name(&block["tool"]["definition"]));
+        }
+    }
+
+    let dangling = |name: Option<&str>| name.is_some_and(|name| !declared.contains(name));
+    let mut changed = None;
+    for (message_idx, message) in messages.iter().enumerate().rev() {
+        let Some(content) = message_blocks(message) else {
+            continue;
+        };
+        for (block_idx, block) in content.iter().enumerate().rev() {
+            let stale_result_ref = |inner: &Value| {
+                inner["type"] == "tool_reference" && dangling(inner["tool_name"].as_str())
+            };
+            let replacement = match block["type"].as_str() {
+                Some("tool_addition" | "tool_removal")
+                    if block["tool"]["type"] == "tool_reference" =>
+                {
+                    if !dangling(
+                        block["tool"]["name"]
+                            .as_str()
+                            .or_else(|| block["tool"]["tool_name"].as_str()),
+                    ) {
+                        continue;
+                    }
+                    None
+                }
+                Some("tool_removal" | "tool_reference")
+                    if dangling(block["tool_name"].as_str()) =>
+                {
+                    None
+                }
+                Some("tool_result") => {
+                    let Some(inner) = block["content"]
+                        .as_array()
+                        .filter(|inner| inner.iter().any(stale_result_ref))
+                    else {
+                        continue;
+                    };
+                    let mut new_block = block.clone();
+                    new_block["content"] = Value::Array(inner.iter().map(|inner| {
+                        if stale_result_ref(inner) {
+                            let name = inner["tool_name"].as_str().unwrap_or_default();
+                            serde_json::json!({"type": "text", "text": format!("[tool_reference: {name}]")})
+                        } else {
+                            inner.clone()
+                        }
+                    }).collect());
+                    Some(new_block)
+                }
+                Some("tool_search_tool_result") => {
+                    let filter_refs = |refs: &Value| {
+                        let refs = refs.as_array()?;
+                        let stale = |reference: &Value| dangling(reference["tool_name"].as_str());
+                        refs.iter().any(stale).then(|| {
+                            Value::Array(
+                                refs.iter()
+                                    .filter(|reference| !stale(reference))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        })
+                    };
+                    let direct = filter_refs(&block["tool_references"]);
+                    let nested = filter_refs(&block["content"]["tool_references"]);
+                    if direct.is_none() && nested.is_none() {
+                        continue;
+                    }
+                    let mut new_block = block.clone();
+                    if let Some(refs) = direct {
+                        new_block["tool_references"] = refs;
+                    }
+                    if let Some(refs) = nested {
+                        new_block["content"]["tool_references"] = refs;
+                    }
+                    Some(new_block)
+                }
+                _ => continue,
+            };
+            let outbound = changed.get_or_insert_with(|| messages.to_vec());
+            let target = &mut outbound[message_idx]["content"];
+            if let Some(new_block) = replacement {
+                target[block_idx] = new_block;
+            } else if let Some(content) = target.as_array_mut() {
+                content.remove(block_idx);
+                if content.is_empty() {
+                    outbound.remove(message_idx);
+                }
+            }
+        }
+    }
+    if let Some(outbound) = &mut changed {
+        if outbound.is_empty() {
+            outbound.push(serde_json::json!({"role": "user", "content": "Continue."}));
+        }
+    }
+    changed
+}
+
+fn message_blocks(message: &Value) -> Option<&Vec<Value>> {
+    message.get("content").and_then(Value::as_array)
+}
+
+fn tool_definition_name(value: &Value) -> Option<&str> {
+    value.get("name").and_then(Value::as_str)
+}
+
+fn rectified_body_messages(body: &Value) -> Option<Vec<Value>> {
+    rectify_anthropic_tool_references(
+        body["messages"].as_array()?,
+        body["tools"].as_array().map_or(&[], Vec::as_slice),
+    )
+}
+
 /// Prepare an inbound Anthropic `/v1/messages` request for upstream dispatch.
-/// When `opts.strict_passthrough == true`, enforces fail-closed `reject_unrepresentable` check
-/// and returns `req.raw_body_bytes.clone()` verbatim with ZERO cloning of `body_json`,
-/// ZERO mutation, and ZERO re-serialization!
+/// Strict passthrough forwards raw bytes unless dangling tool references need repair.
 pub fn prepare_anthropic_body(
     req: &AnthropicInboundRequest,
     opts: &AnthropicBodyPrepOptions,
@@ -3233,9 +3350,18 @@ pub fn prepare_anthropic_body(
 
     if opts.strict_passthrough {
         assert_no_unrepresentable_fields(&req.body_json, &spec)?;
+        let messages = rectified_body_messages(&req.body_json);
+        let mutated = messages.is_some();
+        let body_bytes = if let Some(messages) = messages {
+            let mut body = req.body_json.clone();
+            body["messages"] = Value::Array(messages);
+            Bytes::from(serde_json::to_vec(&body)?)
+        } else {
+            req.raw_body_bytes.clone()
+        };
         return Ok(PreparedAnthropicBody {
-            body_bytes: req.raw_body_bytes.clone(),
-            mutated: false,
+            body_bytes,
+            mutated,
             tool_name_reverse: BTreeMap::new(),
             resolved_cache_ttl: body_cache_ttl(&req.body_json).unwrap_or(opts.cache_ttl),
             thinking_filtered: ThinkingFilterStats::default(),
@@ -3329,6 +3455,9 @@ pub fn prepare_anthropic_body(
         false,
     );
 
+    if let Some(messages) = rectified_body_messages(&body) {
+        body["messages"] = Value::Array(messages);
+    }
     let serialized = serde_json::to_vec(&body)?;
     Ok(PreparedAnthropicBody {
         body_bytes: Bytes::from(serialized),

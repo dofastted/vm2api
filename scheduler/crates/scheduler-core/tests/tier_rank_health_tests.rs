@@ -1,4 +1,5 @@
 use compact_str::CompactString;
+use scheduler_core::node_state::TransientBanHold;
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use scheduler_proto::*;
 use std::collections::HashMap;
@@ -94,6 +95,7 @@ fn req(req_id: &str, pool_id: &str, model: &str, sid: &str) -> AcquireRequest {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
@@ -111,6 +113,7 @@ fn release_ok(eng: &SchedulerEngine, lid: &str) {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 }
 
@@ -136,6 +139,7 @@ fn boot_pool(
         initial_telemetry: telemetry,
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng
 }
@@ -235,6 +239,94 @@ async fn member_weight_override_and_auto_7d_reset_tier() {
 }
 
 #[tokio::test]
+async fn live_7d_reset_telemetry_drives_auto_weight_tier_in_explain_acquire_and_live() {
+    let day_ms = AUTO_WEIGHT_TIER_DAY_MS;
+    let mut n_soon = node_cfg("claude_vm:soon", "soon", 1, 10, 4, 4);
+    n_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_soon.auto_weight_tier = Some(1);
+
+    let mut n_mid = node_cfg("claude_vm:mid", "mid", 1, 10, 4, 4);
+    n_mid.weight_tier_mode = WeightTierMode::Auto7dReset;
+    n_mid.auto_weight_tier = Some(1);
+
+    let mut n_flat = node_cfg("claude_vm:flat", "flat", 1, 10, 4, 4);
+    n_flat.weight_tier_mode = WeightTierMode::Manual;
+    n_flat.auto_weight_tier = None;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![
+            member("claude_vm:flat", "flat", MemberRole::Active, 1),
+            member("claude_vm:mid", "mid", MemberRole::Active, 2),
+            member("claude_vm:soon", "soon", MemberRole::Active, 3),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![n_flat, n_mid, n_soon],
+        vec![],
+    );
+    let now = eng.now_ms();
+    let reset_soon = now + 6 * 3_600_000; // < 24h -> tier 7
+    let reset_mid = now + 3 * day_ms + 3_600_000; // 3d remaining -> tier 4
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:soon"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:mid"),
+                    quota_reset_7d_at_ms: Some(Some(reset_mid)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:flat"),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+            ],
+        },
+    );
+
+    let exp = eng.explain(req("e_auto", "p1", "m", "s1")).await.unwrap();
+    assert_eq!(exp.explain.order[0].node, "claude_vm:soon");
+    assert_eq!(exp.explain.order[0].tier, 7);
+    assert_eq!(exp.explain.order[1].node, "claude_vm:mid");
+    assert_eq!(exp.explain.order[1].tier, 4);
+    assert_eq!(exp.explain.order[2].node, "claude_vm:flat");
+    assert_eq!(exp.explain.order[2].tier, 1);
+
+    let acq = eng.acquire(req("a_auto", "p1", "m", "s2")).await.unwrap();
+    assert_eq!(acq.selected_node.node_key, "claude_vm:soon");
+    assert_eq!(acq.selected_node.effective_weight_tier, 7);
+    release_ok(&eng, &acq.lease_id);
+
+    let live = eng.live_snapshot();
+    let live_soon = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:soon")
+        .expect("soon node in live_snapshot");
+    assert_eq!(live_soon.weight_tier, 7);
+    assert_eq!(live_soon.quota_reset_7d_at_ms, Some(reset_soon));
+    let live_flat = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:flat")
+        .expect("flat node in live_snapshot");
+    assert_eq!(live_flat.weight_tier, 1);
+    assert_eq!(live_flat.quota_reset_7d_at_ms, Some(reset_soon));
+}
+
+#[tokio::test]
 async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
     let pool = PoolConfig {
         id: CompactString::const_new("p1"),
@@ -278,6 +370,7 @@ async fn health_sub_buckets_order_healthy_before_soft_quota_before_sunk() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Even across 10 consecutive acquires, SWRR MUST NEVER rotate soft(1) or sunk(2) ahead of ok(0)!
@@ -809,6 +902,7 @@ async fn request_faults_never_cool_or_sink_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
 
@@ -856,6 +950,7 @@ async fn model_level_cooldown_only_blocks_failed_model_not_other_models() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // opus routes to n2
@@ -910,6 +1005,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
@@ -933,6 +1029,7 @@ async fn long_node_cooldown_and_permanent_ban_persist_to_delta_ring() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(eng.node_health_snapshot("claude_vm:n2").2);
 }
@@ -992,6 +1089,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: a2,
         })
@@ -1020,6 +1118,7 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: a3,
         })
@@ -1030,11 +1129,13 @@ async fn poison_request_rollback_across_two_healthy_nodes_and_releases_session_g
     assert_eq!(err.code(), ErrorCode::PoisonAbort);
     assert_eq!(err.http_status_code(), 422);
 
-    // BOTH n1 and n2 MUST have their cooldowns & failure counts rolled back to 0!
+    // BOTH n1 and n2 MUST have their cooldowns, 30s transient bans & failure counts rolled back!
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").0, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n1").3, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n2").0, 0);
     assert_eq!(eng.node_health_snapshot("claude_vm:n2").3, 0);
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2"), (0, None, None));
 
     // And queued R2 MUST wake immediately because PoisonAbort dropped GateHoldGuard!
     let r_follow = tokio::time::timeout(Duration::from_secs(1), h_r2)
@@ -1172,6 +1273,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1st request gets single probe on `soon` (at most 1 cooled candidate admitted per call)
@@ -1209,6 +1311,7 @@ async fn all_cooled_probe_one_allows_single_soonest_probe_and_recovers_on_succes
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     eng.commit(CommitRequest {
         lease_id: p1.lease_id.clone(),
@@ -1255,6 +1358,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(
         eng.acquire(req("r2", "p1", "m", "s2"))
@@ -1269,6 +1373,7 @@ async fn admin_unrest_clears_cooldown_sink_permanent_and_wakes_waiters() {
         node_key: CompactString::const_new("claude_vm:n1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(u.ok);
     assert!(u.cleared_cooldowns >= 1);
@@ -1492,6 +1597,7 @@ async fn controller_epoch_bootstrap_reaps_orphan_leases_and_session_gates() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     assert_eq!(boot2.orphans_reaped, 1);
@@ -1604,6 +1710,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(rel1.released);
     let rel2 = eng.release(ReleaseRequest {
@@ -1619,6 +1726,7 @@ async fn commit_is_idempotent_and_handles_unknown_lease() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(!rel2.released);
 }
@@ -1667,6 +1775,7 @@ async fn hard_failure_before_commit_unbinds_stale_session_stick() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(eng.query_sticky(&StickyQuery::default()).total, 0);
 }
@@ -1706,6 +1815,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // Probe fails with 500 -> ladder step stays 0 (30s, NOT escalated to 60s/120s)!
@@ -1724,6 +1834,7 @@ async fn probe_one_failure_does_not_amplify_backoff_ladder() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let cd_until = eng.node_health_snapshot("claude_vm:n1").0;
     let remaining = cd_until.saturating_sub(scheduler_core::now_ms());
@@ -1863,6 +1974,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let mut pa = req("pa", "p1", "m", "sa");
@@ -1882,6 +1994,7 @@ async fn sink_429_multiple_nodes_ordered_by_sink_seq_and_cleared_on_ok() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Older sink (`b`, seq=1) must be picked before newer sink (`a`, seq=2)!
@@ -1934,9 +2047,11 @@ async fn quota_headers_on_release_move_node_into_soft_quota_sub_bucket() {
             quota_util_5h_pct: Some(89.5),
             quota_util_7d_pct: None,
             resets_at_ms: None,
+            ..Default::default()
         }),
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // `a` is now in sub_bucket=1 (>=85%), so `b` (sub_bucket=0) wins despite lower sub_weight!
@@ -2016,6 +2131,7 @@ async fn release_400_without_error_class_never_cools_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
@@ -2087,6 +2203,7 @@ async fn aborted_timeout_and_request_fault_releases_keep_session_stick() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         let sticks = eng.query_sticky(&StickyQuery {
             scope_kind: Some(StickyScopeKind::Session),
@@ -2107,6 +2224,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
         let pool = PoolConfig {
             id: CompactString::const_new("p1"),
             members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+            recovery_wait_ms: 0,
             ..Default::default()
         };
         let eng = boot_pool(
@@ -2115,7 +2233,8 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
             vec![],
         );
-        // 1st pre-commit timeout applies model-scoped cooldown + sink (not whole-node cooldown yet).
+        // 1st pre-commit timeout applies a model-scoped cooldown only (no sink, no 30s node ban,
+        // ted's Q3 = B; not a whole-node cooldown yet).
         let lease = eng
             .acquire(req("timeout-1", "p1", "m", "s1"))
             .await
@@ -2133,13 +2252,15 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         let before_model = eng.node_health_snapshot("claude_vm:n1");
         assert_eq!(
             before_model.0, 0,
             "1st pre-commit timeout stays model-scoped"
         );
-        assert!(before_model.1 > 0 && before_model.3 == 1);
+        assert!(before_model.1 == 0 && before_model.3 == 1);
+        assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").0, 0);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
 
         let probe_m = eng
@@ -2159,48 +2280,47 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert_eq!(eng.node_health_snapshot("claude_vm:n1"), before_model);
         assert_eq!(eng.live_snapshot().nodes[0].active_model_cooldowns, 1);
 
-        // Fresh engine for whole-node cooldown probe check (3 consecutive pre-commit timeouts).
+        // Fresh engine for the whole-node cooldown probeOne check. A node-level timeout escalation
+        // now also bans the node for 30s (Unavailable, never probeOne-eligible, design §13.2), so
+        // the probe-able whole-node cooldown is driven by a Transport fault (cooldown + sink).
         let eng_node = boot_pool(
             EngineOptions::default(),
             PoolConfig {
                 id: CompactString::const_new("p1"),
                 members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+                recovery_wait_ms: 0,
                 ..Default::default()
             },
             vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4)],
             vec![],
         );
-        for idx in 1..=3 {
-            let l = eng_node
-                .acquire(req(
-                    &format!("timeout-{idx}"),
-                    "p1",
-                    &format!("m{idx}"),
-                    "s1",
-                ))
-                .await
-                .unwrap();
-            eng_node.release(ReleaseRequest {
-                lease_id: l.lease_id,
-                outcome: ReleaseOutcome::Timeout,
-                http_status: Some(504),
-                error_class: Some(ErrorClass::Timeout),
-                error_signature: None,
-                error_message: None,
-                retry_after_sec: None,
-                ttft_ms: None,
-                tokens_used: None,
-                quota_headers: None,
-                cooldown_scope: None,
-                exit_id: None,
-            });
-        }
+        let l = eng_node
+            .acquire(req("transport-1", "p1", "m1", "s1"))
+            .await
+            .unwrap();
+        eng_node.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            exit_id: None,
+            ..Default::default()
+        });
         let before = eng_node.node_health_snapshot("claude_vm:n1");
-        assert!(before.0 > 0, "3 consecutive timeouts cool the whole node");
+        assert!(before.0 > 0, "a transport fault cools the whole node");
+        assert_eq!(eng_node.transient_ban_snapshot("claude_vm:n1").0, 0);
 
         let probe = eng_node
             .acquire(req(&format!("probe-{i}"), "p1", "m", "s1"))
@@ -2219,6 +2339,7 @@ async fn request_protocol_failure_does_not_clear_an_existing_cooldown_or_amplify
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert_eq!(eng_node.node_health_snapshot("claude_vm:n1"), before);
     }
@@ -2273,6 +2394,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let active_cd = eng.node_health_snapshot("gemini_env:n1").0;
     assert!(active_cd > scheduler_core::now_ms() + 100_000);
@@ -2289,6 +2411,8 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
     // 2. Ratchet decay on normal traffic: ratchet `n2` up to step 3 via 1s cooldowns, let the 1s
     //    cooldown expire naturally (so normal traffic acquires `n2` with `is_probe_one == false`),
     //    and confirm `commit()`/`release(Ok)` resets `node_cooldown_step` back to 0 (30s, not 300s)!
+    //    The ratchet is driven by Transport faults: a 5xx now also bans the node for a fixed 30s,
+    //    which would outlast the 1s cooldown this step relies on.
     for idx in 0..3 {
         let mut pin = gem_req(&format!("step_{idx}"), &format!("ss_{idx}"));
         pin.is_admin_diagnostic = true;
@@ -2297,9 +2421,9 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         eng.release(ReleaseRequest {
             lease_id: l.lease_id,
             outcome: ReleaseOutcome::Error,
-            http_status: Some(500),
-            error_class: Some(ErrorClass::Server5xx),
-            error_signature: None,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
             error_message: Some("transient".to_owned()),
             retry_after_sec: Some(1),
             ttft_ms: None,
@@ -2307,6 +2431,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     tokio::time::sleep(Duration::from_millis(1_050)).await;
@@ -2339,6 +2464,7 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let rem_ms = eng
         .node_health_snapshot("gemini_env:n2")
@@ -2402,6 +2528,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(
         eng.node_health_snapshot("gemini_env:g1"),
@@ -2416,8 +2543,9 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         .unwrap();
     assert_eq!(g1_live.active_model_cooldowns, 0);
 
-    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown + sink on `g1`,
-    //    WITHOUT locking `g1` across other models (`ag-claude-sonnet-4-5`) or all 64 slots!
+    // 2. 1st pre-commit Timeout on `gemini-2.5-pro`: model-scoped 10s cooldown on `g1` (no sink,
+    //    no 30s node ban since ted's Q3 = B), WITHOUT locking `g1` across other models
+    //    (`ag-claude-sonnet-4-5`) or all 64 slots!
     let pre1 = eng
         .acquire(gem_req("pre_1", "gemini-2.5-pro", "sess_pre1"))
         .await
@@ -2436,10 +2564,19 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let h1 = eng.node_health_snapshot("gemini_env:g1");
     assert_eq!(h1.0, 0, "1st pre-commit timeout must NOT lock entire node");
-    assert!(h1.1 > 0, "1st pre-commit timeout must demote sink_seq");
+    assert_eq!(
+        h1.1, 0,
+        "model-level pre-commit timeout no longer sinks the node"
+    );
+    assert_eq!(
+        eng.transient_ban_snapshot("gemini_env:g1").0,
+        0,
+        "model-level pre-commit timeout must NOT start the 30s node ban"
+    );
     assert_eq!(h1.3, 1);
 
     // Same model steers to `g2` (`ModelCooldown`), while sibling model `ag-claude-sonnet-4-5` STILL uses tier-9 `g1`!
@@ -2458,7 +2595,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
     release_ok(&eng, &pro_next.lease_id);
 
     let sibling_model = eng
-        .acquire(gem_req("sib_1", "ag-claude-sonnet-4-5", "sess_sib1"))
+        .acquire(gem_req("sib_1", "anti-claude-sonnet-4-5", "sess_sib1"))
         .await
         .unwrap();
     assert_eq!(
@@ -2479,6 +2616,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 3. 2nd pre-commit Timeout keeps `node_cooldown_until_ms == 0`; 3rd escalates to whole-node cooldown!
@@ -2500,12 +2638,13 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").0, 0);
     assert_eq!(eng.node_health_snapshot("gemini_env:g1").3, 2);
 
     let pre3 = eng
-        .acquire(gem_req("pre_3", "ag-claude-sonnet-4-5", "sess_pre3"))
+        .acquire(gem_req("pre_3", "anti-claude-sonnet-4-5", "sess_pre3"))
         .await
         .unwrap();
     assert_eq!(pre3.selected_node.node_key, "gemini_env:g1");
@@ -2522,6 +2661,7 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let h3 = eng.node_health_snapshot("gemini_env:g1");
     assert!(
@@ -2529,6 +2669,11 @@ async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_
         "3rd consecutive pre-commit timeout must escalate to whole-node cooldown"
     );
     assert_eq!(h3.3, 3);
+    let ban3 = eng.transient_ban_snapshot("gemini_env:g1");
+    assert!(
+        ban3.0 > 0 && ban3.1 == Some(TransientBanCause::Timeout),
+        "node-level escalation bans the whole node for 30s: {ban3:?}"
+    );
 
     let after_esc = eng
         .acquire(gem_req("sib_after", "gemini-2.0-flash", "sess_after"))
@@ -2603,6 +2748,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
@@ -2638,6 +2784,7 @@ async fn upstream_503_no_capacity_applies_short_model_overload_without_node_cool
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     let drained = eng.drain_persistence(DrainRequest::default()).unwrap();
     assert!(
@@ -2701,6 +2848,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let gem_req = |rid: &str, model: &str, sid: &str| AcquireRequest {
@@ -2741,6 +2889,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 1. Keep one healthy HTTP 200 stream committed and actively in-flight on g1 (`committed_in_flight == 1`)
@@ -2755,7 +2904,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
 
     // 3 consecutive pre-commit timeouts arrive while `healthy_stream` is still streaming in flight:
     // MUST remain model-scoped (zero whole-node cooldown on g1)!
-    for (idx, model) in ["gemini-2.5-pro", "ag-claude-opus-4-6", "gemini-3-pro"]
+    for (idx, model) in ["gemini-2.5-pro", "anti-claude-opus-4-6", "gemini-3-pro"]
         .into_iter()
         .enumerate()
     {
@@ -2781,12 +2930,23 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert_eq!(
         eng.node_health_snapshot("gemini_env:g1").0,
         0,
         "must NOT escalate to whole-node cooldown while a committed healthy request is in flight"
+    );
+    assert_eq!(
+        eng.node_health_snapshot("gemini_env:g1").1,
+        0,
+        "model-level pre-commit timeouts no longer sink the node"
+    );
+    assert_eq!(
+        eng.transient_ban_snapshot("gemini_env:g1").0,
+        0,
+        "model-level pre-commit timeouts must NOT start the 30s node ban"
     );
     let sib_still_open = eng
         .acquire(gem_req("sib_open", "gemini-2.0-flash", "s_sib_open"))
@@ -2806,6 +2966,7 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Release the healthy stream (`committed_in_flight` -> 0); now 3 pre-commit timeouts DO escalate!
@@ -2833,38 +2994,50 @@ async fn pre_commit_timeouts_stay_model_scoped_while_healthy_committed_stream_is
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert!(
         eng.node_health_snapshot("gemini_env:g1").0 > 0,
         "3 consecutive pre-commit timeouts with zero committed_in_flight must escalate to node cooldown"
     );
+    assert!(
+        eng.transient_ban_snapshot("gemini_env:g1").0 > 0,
+        "node-level escalation bans g1 for 30s"
+    );
 
-    // 2. Cool g2 as well (so both g1 and g2 are cooled), mark soonest-cooled g1 `kernel_busy = true`:
-    //    `probeOne` must skip `kernel_busy` g1 and probe free g2 instead of failing with PoolExhausted!
-    for idx in 0..3 {
-        let l = eng
-            .acquire(gem_req(
-                &format!("cool_g2_{idx}"),
-                &format!("g2_m_{idx}"),
-                &format!("s_g2_{idx}"),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(l.selected_node.node_key, "gemini_env:g2");
+    // 2. probeOne vs kernel_busy. A 30s transient ban is Unavailable and never probeOne-eligible
+    //    (design §13.2), so this half drives probe-able node cooldowns with Transport faults
+    //    (cooldown + sink, no ban) after clearing g1's escalation: cool g1 (soonest) and g2, mark
+    //    g1 `kernel_busy = true`: `probeOne` must skip `kernel_busy` g1 and probe free g2 instead
+    //    of failing with PoolExhausted!
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:g1"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: false,
+        credential_replaced: false,
+    });
+    for (node, retry_after) in [("gemini_env:g1", 30), ("gemini_env:g2", 60)] {
+        let mut pin = gem_req(&format!("cool_{node}"), "g_m", &format!("s_cool_{node}"));
+        pin.is_admin_diagnostic = true;
+        pin.pin_node_key = Some(CompactString::from(node));
+        let l = eng.acquire(pin).await.unwrap();
+        assert_eq!(l.selected_node.node_key, node);
         eng.release(ReleaseRequest {
             lease_id: l.lease_id,
-            outcome: ReleaseOutcome::Timeout,
-            http_status: Some(504),
-            error_class: Some(ErrorClass::Timeout),
-            error_signature: Some("gemini_inference_timeout".to_owned()),
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(502),
+            error_class: Some(ErrorClass::Transport),
+            error_signature: Some("proxy_transport_failure".to_owned()),
             error_message: None,
-            retry_after_sec: Some(60),
+            retry_after_sec: Some(retry_after),
             ttft_ms: None,
             tokens_used: None,
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     eng.update_telemetry(TelemetryBatchRequest {
@@ -2946,6 +3119,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
         });
         let _ = tokio::join!(tc, tr);
@@ -2975,6 +3149,7 @@ async fn concurrent_commit_and_release_never_leaks_committed_in_flight_or_blocks
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
     }
     assert!(
@@ -3021,6 +3196,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let gem_req = |rid: &str, sid: &str| AcquireRequest {
@@ -3061,6 +3237,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     };
 
     // 1. Bind session s1 to g1 via an initial successful turn.
@@ -3095,6 +3272,7 @@ async fn gemini_quota_exhausted_cooldown_refuses_probe_one_until_expiry() {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             },
             next_attempt: AcquireRequest {
                 attempt_no: 2,
@@ -3198,6 +3376,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         }],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let pin_req = |rid: &str, nk: &str, sid: &str| {
@@ -3230,6 +3409,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     // Soft 429 sink (no active cooldown: retry_after_sec=None) on t9_429_soft
     let l_soft = eng
@@ -3249,6 +3429,7 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // Verify /live 2-state ordering: Tier-8 unrestricted ranks #0; ALL 5 Tier-9 restricted nodes sink below it!
@@ -3305,11 +3486,13 @@ async fn global_restricted_band_sinks_tier9_below_tier8_and_manual_clock_recover
         node_key: CompactString::const_new("claude_vm:t9_429_soft"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     eng.unrest(UnrestRequest {
         node_key: CompactString::const_new("claude_vm:t9_429_cd"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
 
     let live2 = eng.live_snapshot();
@@ -3387,6 +3570,7 @@ async fn balanced_fill_cache_first_strict_priority_and_weight_invariants() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut w30 = 0usize;
@@ -3669,6 +3853,7 @@ async fn pool_admission_queue_priority_queue_max_cancel_relay_and_dynamic_retry_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     // Drain probeOne slot first so second request hits pure PoolExhausted
     let probe = eng
@@ -3750,6 +3935,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. First probeOne is admitted on `soon`, then fails quickly (e.g. 529 / 500)
@@ -3772,6 +3958,7 @@ async fn probe_one_throttles_serial_retries_within_1s_and_allows_after_interval_
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. Serial 2nd request within <1000ms MUST be throttled (even though `slow` is now soonest!)
@@ -3895,6 +4082,7 @@ async fn probe_one_switch_within_all_cooled_pool_is_throttled_within_1s() {
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let p1 = eng
@@ -3979,6 +4167,7 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
 
     // Node-wide cooldown must remain 0; live snapshot must expose `group:gemini` cooldown.
@@ -4005,9 +4194,9 @@ async fn gemini_quota_exhausted_group_scope_isolates_3p_and_blocks_argon_and_pro
         drained.penalty_upserts
     );
 
-    // 2. 3P model (`ag-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
+    // 2. 3P model (`anti-claude-sonnet-4-6`, group `3p`) on the SAME account MUST still route cleanly!
     let l_3p = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .expect("3p quota group must not be blocked by group:gemini quota_exhausted");
     assert_eq!(l_3p.selected_node.node_key, "gemini_env:g1");
@@ -4077,7 +4266,7 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
 
     // 1. A third-party model exhausts the weekly `3p` bucket ("Individual quota reached", ~72h reset).
     let l1 = eng
-        .acquire(gem_req("r_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("r_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
@@ -4094,6 +4283,7 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:3p")),
         exit_id: None,
+        ..Default::default()
     });
 
     // 2. No node-wide cooldown: only `group:3p` is cooled, and its long cooldown persists with that scope.
@@ -4205,6 +4395,7 @@ async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_coo
         quota_headers: None,
         cooldown_scope: None, // inferred as group:gemini from lease.quota_group
         exit_id: None,
+        ..Default::default()
     });
     assert!(
         eng.node_health_snapshot("gemini_env:g1").1 > 0,
@@ -4214,7 +4405,7 @@ async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_coo
 
     // 2. 3P request is unaffected (routes normally, not ProbeOne).
     let l_3p = eng
-        .acquire(gem_req("rl_3p", "ag-claude-sonnet-4-6", "3p", "s_3p"))
+        .acquire(gem_req("rl_3p", "anti-claude-sonnet-4-6", "3p", "s_3p"))
         .await
         .unwrap();
     assert_ne!(l_3p.explain.affinity.why, Some(AffinityWhy::ProbeOne));
@@ -4287,6 +4478,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
     let until_before = eng
         .live_snapshot()
@@ -4318,6 +4510,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("group:gemini")),
         exit_id: None,
+        ..Default::default()
     });
     let after = eng
         .live_snapshot()
@@ -4332,7 +4525,7 @@ async fn cooldown_anti_regression_never_shortens_longer_quota_lock() {
 }
 
 #[tokio::test]
-async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket_2() {
+async fn server5xx_zero_retry_after_bans_node_30s_while_transport_still_sinks_to_bucket_2() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 8, 10, 8, 16);
     g1.node_type = NodeType::GeminiEnv;
     g1.provider = Provider::Google;
@@ -4379,6 +4572,7 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     let (cd_until, sink_seq, _perm, fails) = eng.node_health_snapshot("gemini_env:g1");
@@ -4386,22 +4580,31 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         cd_until, 0,
         "retry_after_sec=0 must not stamp an expired node cooldown"
     );
-    assert!(
-        sink_seq > 0,
-        "Server5xx with retry_after_sec=0 MUST bump sink_seq"
-    );
+    assert_eq!(sink_seq, 0, "Server5xx bans instead of sinking (§12-1)");
     assert_eq!(fails, 1);
+    let (ban_until, ban_cause, _) = eng.transient_ban_snapshot("gemini_env:g1");
+    assert!(
+        ban_until >= scheduler_core::now_ms() + 29_000,
+        "Server5xx with retry_after_sec=0 MUST still ban the node for 30s"
+    );
+    assert_eq!(ban_cause, Some(TransientBanCause::Server5xx));
 
-    // Subsequent requests MUST prefer healthy g2 (sub_bucket 0) over sunk g1 (sub_bucket 2).
+    // Subsequent requests MUST go to healthy g2; banned g1 is Unavailable (not ranked at all).
     for i in 0..4 {
         let next = eng
             .acquire(gem_req(&format!("s5_next_{i}"), &format!("sn_{i}")))
             .await
             .unwrap();
         assert_eq!(next.selected_node.node_key, "gemini_env:g2");
-        assert_eq!(next.explain.order[0].sub_bucket, 0);
-        assert_eq!(next.explain.order[1].sub_bucket, 2);
-        assert!(next.explain.order[1].sunk);
+        assert!(next.explain.order.iter().all(|o| o.node != "gemini_env:g1"));
+        assert!(
+            next.explain
+                .excluded
+                .iter()
+                .any(|e| e.node == "gemini_env:g1"
+                    && e.reason == ExcludeReason::NodeCooldown
+                    && e.detail.starts_with("transient_ban(cause=server_5xx"))
+        );
         release_ok(&eng, &next.lease_id);
     }
 
@@ -4421,6 +4624,7 @@ async fn server5xx_and_transport_with_zero_retry_after_still_sink_node_to_bucket
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
     assert!(
         eng.node_health_snapshot("gemini_env:g2").1 > 0,
@@ -4480,7 +4684,17 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
     );
 
     // 2. Idle-first placement applies to GeminiEnv: hold an active session on g2,
-    //    then an unbound session must prefer idle g1 over occupied g2.
+    //    then an unbound session must prefer idle g1 over occupied g2. Both accounts get the
+    //    same quota headroom first: R6 ranks a new session by headroom before the intra-tier
+    //    strategy (idle-first included), so unequal headroom would test R6 instead of idle-first.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("gemini_env:g1"),
+            quota_util_5h_pct: Some(0.0),
+            ..Default::default()
+        }],
+    });
     let mut r1 = req("if_1", "p_gem_live", "gemini-3.1-pro", "sess_a");
     r1.model_family = ModelFamily::Gemini;
     r1.protocol = CompactString::const_new("google");
@@ -4550,6 +4764,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 2. When `dataplane_owned` is empty (default), legacy `Full` telemetry writes everything.
@@ -4650,6 +4865,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         node_key: CompactString::const_new("claude_vm:vm1"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest.ok);
     let snap_post_unrest = eng.live_snapshot();
@@ -4752,6 +4968,7 @@ async fn aborted_release_with_error_message_never_cools_or_sinks_node() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
         assert!(rel.ok && rel.released);
     }
@@ -4800,6 +5017,7 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     let mut r1 = req("iq_1", "p_gem_star", "gemini-3.1-pro", "sess_iq_1");
@@ -4822,6 +5040,7 @@ async fn gemini_explicit_star_quota_exhausted_cools_entire_node_across_all_model
         quota_headers: None,
         cooldown_scope: Some(CompactString::const_new("*")),
         exit_id: None,
+        ..Default::default()
     });
 
     let snap = eng.live_snapshot();
@@ -4907,6 +5126,7 @@ async fn google_auth_dead_node_never_probes_and_evicts_sticky_sessions() {
         quota_headers: None,
         cooldown_scope: None,
         exit_id: None,
+        ..Default::default()
     });
 
     assert_eq!(
@@ -5189,6 +5409,7 @@ async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
@@ -5333,6 +5554,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -5412,6 +5634,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         node_key: CompactString::const_new("claude_vm:vm31"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest.ok);
     assert!(unrest.cleared_cooldowns >= 1);
@@ -5444,6 +5667,7 @@ async fn control_plane_oauth_revoked_recovers_via_telemetry_and_unrest_without_o
         node_key: CompactString::const_new("claude_vm:vm31"),
         model_scope: None,
         permanent_only: false,
+        ..Default::default()
     });
     assert!(unrest_manual.ok);
     let snap_manual = eng.live_snapshot();
@@ -5494,6 +5718,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
 
     // 1. Acquire `claude-fable-5-2` on primary tier-1 `vm1` and report 7d_oi Fable weekly limit 429.
@@ -5521,9 +5746,11 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
             quota_util_5h_pct: Some(0.0),
             quota_util_7d_pct: Some(55.0),
             resets_at_ms: Some(now_ms + 100_249_000),
+            ..Default::default()
         }),
         cooldown_scope: Some(CompactString::const_new("group:fable")),
         exit_id: None,
+        ..Default::default()
     });
 
     let snap = eng.live_snapshot();
@@ -5605,6 +5832,7 @@ async fn fable_7d_oi_quota_exhausted_cools_only_fable_family_and_keeps_opus_sonn
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     let haiku_after = eng_restarted
         .acquire(req(
@@ -5668,6 +5896,7 @@ fn boot_fable_scope_engine(
         initial_telemetry: vec![],
         sticky_reset_watermarks: vec![],
         daily_session_creations: vec![],
+        ..Default::default()
     });
     (eng, clock)
 }
@@ -5700,9 +5929,11 @@ async fn fable_429_on_vm1(
             quota_util_5h_pct: Some(0.0),
             quota_util_7d_pct: Some(55.0),
             resets_at_ms: Some(now_ms + 100_249_000),
+            ..Default::default()
         }),
         cooldown_scope: cooldown_scope.map(CompactString::from),
         exit_id: None,
+        ..Default::default()
     });
     let snap = eng.live_snapshot();
     let n1 = snap
@@ -5842,4 +6073,1447 @@ async fn fable_family_cooldown_is_cleared_by_a_later_successful_fable_request() 
         "expected a group:fable penalty delete, got {:?}",
         second.penalty_deletes
     );
+}
+
+#[tokio::test]
+async fn verification_required_dataplane_lock_survives_control_plane_telemetry_overwrites() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 4, 8);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 0);
+    m1.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        main_pool: Some(scheduler_proto::MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        unbound_idle_first_window_seconds: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+    eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("verification_required"))),
+                ..Default::default()
+            }],
+        },
+    );
+
+    // ControlPlane sync attempts to flip `schedulable = true` back -> DataPlane lock must hold!
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g1"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            }],
+        },
+    );
+
+    let live = eng.live_snapshot();
+    let g1_live = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert!(!g1_live.schedulable);
+    assert_eq!(
+        g1_live.unschedulable_reason.as_deref(),
+        Some("verification_required")
+    );
+
+    let mut gem_req = req("req_vr", "__virtual_gemini__", "gemini-2.5-pro", "sess_vr");
+    gem_req.model_family = ModelFamily::Gemini;
+    gem_req.protocol = CompactString::const_new("gemini");
+    gem_req.no_queue = true;
+    assert!(eng.acquire(gem_req).await.is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// R1 / R2: 30s transient ban for Timeout / Server5xx and its recovery-gated expiry
+// (design §12-1 / §13.2; ted's Q1 = B half-open probe, Q2, Q3 = B).
+// ---------------------------------------------------------------------------------------------
+
+const BAN_T0: u64 = 1_800_000_000_000;
+
+/// Two same-tier Claude nodes (`n1`, `n2`) in `p_ban` with a manual clock; no queueing so an
+/// excluded node shows up as an immediate decision.
+fn boot_ban_engine(
+    mode: CredentialHealthMode,
+) -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_ban"),
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                members: vec![
+                    member("claude_vm:n1", "n1", MemberRole::Active, 1),
+                    member("claude_vm:n2", "n2", MemberRole::Active, 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg("claude_vm:n1", "n1", 8, 10, 4, 8),
+                node_cfg("claude_vm:n2", "n2", 8, 10, 4, 8),
+            ],
+            credential_health: CredentialHealthPolicy {
+                claude: mode,
+                codex: mode,
+                gemini: mode,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    (eng, clock)
+}
+
+/// Admin-diagnostic request pinned to `node` (bypasses the ban, used to seed failures).
+fn ban_pin_req(rid: &str, model: &str, node: &str) -> AcquireRequest {
+    let mut r = req(rid, "p_ban", model, &format!("s_{rid}"));
+    r.is_admin_diagnostic = true;
+    r.pin_node_key = Some(CompactString::from(node));
+    r
+}
+
+fn ban_req(rid: &str) -> AcquireRequest {
+    req(rid, "p_ban", "claude-sonnet-4", &format!("s_{rid}"))
+}
+
+fn release_err(
+    eng: &SchedulerEngine,
+    lid: &str,
+    class: ErrorClass,
+    status: u16,
+    retry_after_sec: Option<u64>,
+) {
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lid),
+        outcome: if class == ErrorClass::Timeout {
+            ReleaseOutcome::Timeout
+        } else {
+            ReleaseOutcome::Error
+        },
+        http_status: Some(status),
+        error_class: Some(class),
+        error_signature: None,
+        error_message: None,
+        retry_after_sec,
+        ..Default::default()
+    });
+}
+
+async fn seed_failure(
+    eng: &SchedulerEngine,
+    rid: &str,
+    model: &str,
+    node: &str,
+    class: ErrorClass,
+    status: u16,
+    retry_after_sec: Option<u64>,
+) {
+    let l = eng.acquire(ban_pin_req(rid, model, node)).await.unwrap();
+    assert_eq!(l.selected_node.node_key, node);
+    release_err(eng, &l.lease_id, class, status, retry_after_sec);
+}
+
+fn excluded_detail(acq: &AcquireResponse, node: &str) -> Option<String> {
+    acq.explain
+        .excluded
+        .iter()
+        .find(|e| e.node == node)
+        .map(|e| e.detail.clone())
+}
+
+/// Escalate `n1` to a node-level timeout ban: 3 consecutive pre-commit timeouts (Q3 = B: the
+/// first two stay model-scoped with no ban).
+async fn escalate_timeout_ban(eng: &SchedulerEngine) {
+    for idx in 1..=3 {
+        seed_failure(
+            eng,
+            &format!("to{idx}"),
+            &format!("m{idx}"),
+            "claude_vm:n1",
+            ErrorClass::Timeout,
+            504,
+            None,
+        )
+        .await;
+        let banned = eng.transient_ban_snapshot("claude_vm:n1").0 != 0;
+        assert_eq!(
+            banned,
+            idx == 3,
+            "only the node-level escalation bans (idx={idx})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn timeout_bans_node_30s_then_unbans_only_when_recovery_clear() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    escalate_timeout_ban(&eng).await;
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 30_000, Some(TransientBanCause::Timeout), None)
+    );
+
+    // Inside the window n1 is Unavailable: traffic goes to n2 and n1 is never ranked.
+    let a = eng.acquire(ban_req("a")).await.unwrap();
+    assert_eq!(a.selected_node.node_key, "claude_vm:n2");
+    assert!(a.explain.order.iter().all(|o| o.node != "claude_vm:n1"));
+    assert!(
+        excluded_detail(&a, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("transient_ban(cause=timeout,left_ms=30000"))
+    );
+    release_ok(&eng, &a.lease_id);
+
+    clock.set(BAN_T0 + 29_999);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").2, None);
+
+    // Window over, but credential-health still holds the Account-scoped `upstream_timeout`
+    // finding (`Recovery::Probe`): NOT released, the node turns half-open.
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let (until, _, hold) = eng.transient_ban_snapshot("claude_vm:n1");
+    assert_eq!(
+        until,
+        BAN_T0 + 30_000,
+        "the ban is not released while a probe is pending"
+    );
+    assert_eq!(hold, Some(TransientBanHold::HalfOpen));
+
+    // Even with healthy n2 in the same tier, one real request probes n1 (ranked first in its
+    // own group); a successful first byte releases the ban.
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n1");
+    eng.commit(CommitRequest {
+        lease_id: probe.lease_id.clone(),
+    });
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (0, None, None),
+        "probe success releases the ban"
+    );
+    // The committed success also cleared the credential-health path finding, so the next ban
+    // (a 5xx, which leaves no finding) is released as soon as its 30s window ends.
+    release_ok(&eng, &probe.lease_id);
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").0,
+        BAN_T0 + 60_000
+    );
+    clock.set(BAN_T0 + 60_000);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    let after = eng.acquire(ban_req("after")).await.unwrap();
+    assert!(after.explain.order.iter().any(|o| o.node == "claude_vm:n1"));
+    release_ok(&eng, &after.lease_id);
+}
+
+/// Bring `n1` to a half-open ban at `BAN_T0 + 30_000` (enforce, timeout escalation).
+async fn half_open_n1(eng: &SchedulerEngine, clock: &scheduler_core::ManualClock) {
+    escalate_timeout_ban(eng).await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+}
+
+#[tokio::test]
+async fn half_open_probe_admits_one_request_at_a_time_and_waits_1s_between_probes() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+
+    // Concurrent requests: exactly one probes n1, the rest go to n2.
+    let p1 = eng.acquire(ban_req("p1")).await.unwrap();
+    assert_eq!(p1.selected_node.node_key, "claude_vm:n1");
+    for i in 0..3 {
+        let other = eng.acquire(ban_req(&format!("c{i}"))).await.unwrap();
+        assert_eq!(other.selected_node.node_key, "claude_vm:n2");
+        assert!(
+            excluded_detail(&other, "claude_vm:n1")
+                .is_some_and(|d| d.contains("half_open,probe_in_flight")),
+            "{:?}",
+            other.explain.excluded
+        );
+        release_ok(&eng, &other.lease_id);
+    }
+
+    // A probe still in flight after the 1s spacing has passed keeps the node closed.
+    clock.set(BAN_T0 + 31_500);
+    let slow = eng.acquire(ban_req("slow")).await.unwrap();
+    assert_eq!(slow.selected_node.node_key, "claude_vm:n2");
+    assert!(excluded_detail(&slow, "claude_vm:n1").is_some_and(|d| d.contains("probe_in_flight")));
+    release_ok(&eng, &slow.lease_id);
+
+    // The probe ends inconclusively (aborted): the next probe may go (>= 1s since the last).
+    eng.release(ReleaseRequest {
+        lease_id: p1.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    let p2 = eng.acquire(ban_req("p2")).await.unwrap();
+    assert_eq!(p2.selected_node.node_key, "claude_vm:n1");
+    eng.release(ReleaseRequest {
+        lease_id: p2.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    // ... but never sooner than 1s after the previous probe started.
+    clock.set(BAN_T0 + 32_499);
+    let early = eng.acquire(ban_req("early")).await.unwrap();
+    assert_eq!(early.selected_node.node_key, "claude_vm:n2");
+    assert!(
+        excluded_detail(&early, "claude_vm:n1")
+            .is_some_and(|d| d.contains("half_open,probe_throttled_ms=1"))
+    );
+    release_ok(&eng, &early.lease_id);
+
+    clock.set(BAN_T0 + 32_500);
+    let p3 = eng.acquire(ban_req("p3")).await.unwrap();
+    assert_eq!(p3.selected_node.node_key, "claude_vm:n1");
+    eng.commit(CommitRequest {
+        lease_id: p3.lease_id.clone(),
+    });
+    release_ok(&eng, &p3.lease_id);
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+#[tokio::test]
+async fn half_open_probe_failure_rebans_node_30s() {
+    // (a) A Transport probe failure re-bans (Transport alone would only sink).
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+    let p = eng.acquire(ban_req("pa")).await.unwrap();
+    assert_eq!(p.selected_node.node_key, "claude_vm:n1");
+    release_err(&eng, &p.lease_id, ErrorClass::Transport, 502, Some(0));
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 60_000, Some(TransientBanCause::Timeout), None),
+        "a failed probe bans the node for another 30s"
+    );
+    let next = eng.acquire(ban_req("na")).await.unwrap();
+    assert_eq!(next.selected_node.node_key, "claude_vm:n2");
+    release_ok(&eng, &next.lease_id);
+
+    // (b) A pre-commit Timeout probe failure re-bans even while a committed healthy stream is in
+    //     flight on the node (Q3's model-level staging does not apply to the probe). The stream
+    //     is opened first; a model-level timeout leaves the Account probe finding, a 5xx bans.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let stream = eng
+        .acquire(ban_pin_req("stream", "m_stream", "claude_vm:n1"))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: stream.lease_id.clone(),
+    });
+    seed_failure(
+        &eng,
+        "to_b",
+        "m_t",
+        "claude_vm:n1",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1").0, 0);
+    seed_failure(
+        &eng,
+        "s5_b",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    let p = eng.acquire(ban_req("pb")).await.unwrap();
+    assert_eq!(p.selected_node.node_key, "claude_vm:n1");
+    release_err(&eng, &p.lease_id, ErrorClass::Timeout, 504, None);
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 60_000, Some(TransientBanCause::Server5xx), None)
+    );
+    release_ok(&eng, &stream.lease_id);
+}
+
+#[tokio::test]
+async fn server5xx_ban_expiry_keeps_unavailable_while_cooldown_or_probe_pending() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    // n1: 5xx with Retry-After 90s -> 30s ban + 90s node cooldown, no credential finding.
+    seed_failure(
+        &eng,
+        "s5a",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    // n2: one model-level timeout (Account `upstream_timeout` finding, no ban), then a 5xx ban.
+    seed_failure(
+        &eng,
+        "to_b",
+        "m_t",
+        "claude_vm:n2",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2").0, 0);
+    seed_failure(
+        &eng,
+        "s5b",
+        "m",
+        "claude_vm:n2",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    for n in ["claude_vm:n1", "claude_vm:n2"] {
+        assert_eq!(
+            eng.transient_ban_snapshot(n),
+            (BAN_T0 + 30_000, Some(TransientBanCause::Server5xx), None)
+        );
+    }
+
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    // n1: no finding -> ban released, but its own 90s cooldown keeps it Unavailable.
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    // n2: probe pending -> half-open (not released).
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n2").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n2");
+    assert!(
+        excluded_detail(&probe, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("cooldown_left_ms=60000")),
+        "{:?}",
+        probe.explain.excluded
+    );
+    // While the single probe is in flight n2 takes nothing else; the only other route is the
+    // pre-existing all-cooled probeOne onto n1's plain cooldown (the ban there is released).
+    let second = eng.acquire(ban_req("second")).await.unwrap();
+    assert_eq!(second.selected_node.node_key, "claude_vm:n1");
+    assert_eq!(second.explain.affinity.why, Some(AffinityWhy::ProbeOne));
+    assert!(
+        excluded_detail(&second, "claude_vm:n2").is_some_and(|d| d.contains("probe_in_flight"))
+    );
+    for lid in [probe.lease_id, second.lease_id] {
+        eng.release(ReleaseRequest {
+            lease_id: lid,
+            outcome: ReleaseOutcome::Aborted,
+            ..Default::default()
+        });
+    }
+
+    clock.set(BAN_T0 + 90_000);
+    eng.reap_expired();
+    let n1_ok = eng.acquire(ban_req("n1_ok")).await.unwrap();
+    assert!(n1_ok.explain.order.iter().any(|o| o.node == "claude_vm:n1"));
+    assert!(excluded_detail(&n1_ok, "claude_vm:n1").is_none());
+    release_ok(&eng, &n1_ok.lease_id);
+}
+
+#[tokio::test]
+async fn ban_expiry_with_user_action_recovery_stays_banned() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    // Two leases on n1: a 5xx bans it, then a verification-required failure records an
+    // Account-scoped `Recovery::UserAction` finding.
+    let a = eng
+        .acquire(ban_pin_req("a", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    let b = eng
+        .acquire(ban_pin_req("b", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    release_err(&eng, &a.lease_id, ErrorClass::Server5xx, 502, Some(0));
+    eng.release(ReleaseRequest {
+        lease_id: b.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("verification_required".to_owned()),
+        error_message: Some("account verification required".to_owned()),
+        ..Default::default()
+    });
+
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (
+            BAN_T0 + 30_000,
+            Some(TransientBanCause::Server5xx),
+            Some(TransientBanHold::Held("user_action"))
+        )
+    );
+    // Re-evaluated on every sweep, but never released while the user action is pending.
+    clock.set(BAN_T0 + 300_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::Held("user_action"))
+    );
+    let r = eng.acquire(ban_req("r")).await.unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:n2");
+    assert!(excluded_detail(&r, "claude_vm:n1").is_some());
+    release_ok(&eng, &r.lease_id);
+
+    // A refresh alone cannot clear the quarantined user-action finding; replacing the credential
+    // (the user action) is what lifts it, together with the ban.
+    eng.observe_health(HealthObserveRequest {
+        node_key: CompactString::const_new("claude_vm:n1"),
+        channel: None,
+        source: CompactString::const_new("refresh"),
+        observed_at_ms: None,
+        http_status: Some(200),
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 301_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::Held("user_action"))
+    );
+    eng.credential_replaced(HealthCredentialReplacedRequest {
+        node_key: CompactString::const_new("claude_vm:n1"),
+        channel: None,
+        source: None,
+        observed_at_ms: None,
+    });
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+fn excluded_ban(acq: &AcquireResponse, node: &str) -> Option<TransientBanExplain> {
+    acq.explain
+        .excluded
+        .iter()
+        .find(|e| e.node == node)
+        .and_then(|e| e.transient_ban.clone())
+}
+
+fn ban_explain(
+    cause: TransientBanCause,
+    recovery: BanRecoveryState,
+    until_ms: Option<u64>,
+    reason: Option<&'static str>,
+) -> Option<TransientBanExplain> {
+    Some(TransientBanExplain {
+        cause: Some(cause),
+        recovery,
+        until_ms,
+        reason: reason.map(CompactString::const_new),
+    })
+}
+
+/// R9: an excluded banned node carries its ban expiry and recovery verdict as a structured
+/// `transient_ban` block (the legacy `detail` string is unchanged); other exclusions carry none.
+#[tokio::test]
+async fn explain_reports_transient_ban_expiry_and_recovery_verdict() {
+    // enforce: window -> pending -> half-open (probe in flight, then throttled).
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    escalate_timeout_ban(&eng).await;
+    let a = eng.acquire(ban_req("a")).await.unwrap();
+    assert_eq!(a.selected_node.node_key, "claude_vm:n2");
+    assert_eq!(
+        excluded_ban(&a, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::Window,
+            Some(BAN_T0 + 30_000),
+            None
+        )
+    );
+    assert!(
+        excluded_detail(&a, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("transient_ban(cause=timeout,left_ms=30000"))
+    );
+    // The read-only `/explain` dry-run reports the same block.
+    let dry = eng.explain(ban_req("a-dry")).await.unwrap();
+    assert_eq!(
+        dry.explain
+            .excluded
+            .iter()
+            .find(|e| e.node == "claude_vm:n1")
+            .and_then(|e| e.transient_ban.clone()),
+        excluded_ban(&a, "claude_vm:n1")
+    );
+    release_ok(&eng, &a.lease_id);
+
+    // Window over: the read-only dry-run does not resolve the expiry, so it reports `pending`
+    // (a real acquire resolves due bans first, see below).
+    clock.set(BAN_T0 + 30_000);
+    let pending = eng.explain(ban_req("pending")).await.unwrap();
+    assert_eq!(
+        pending
+            .explain
+            .excluded
+            .iter()
+            .find(|e| e.node == "claude_vm:n1")
+            .and_then(|e| e.transient_ban.clone()),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::Pending,
+            None,
+            None
+        )
+    );
+
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n1");
+    assert!(excluded_ban(&probe, "claude_vm:n1").is_none());
+    let other = eng.acquire(ban_req("other")).await.unwrap();
+    assert_eq!(
+        excluded_ban(&other, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::HalfOpenProbeInFlight,
+            None,
+            None
+        )
+    );
+    release_ok(&eng, &other.lease_id);
+    eng.release(ReleaseRequest {
+        lease_id: probe.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 30_400);
+    let throttled = eng.acquire(ban_req("throttled")).await.unwrap();
+    assert_eq!(
+        excluded_ban(&throttled, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::HalfOpenThrottled,
+            Some(BAN_T0 + 31_000),
+            None
+        )
+    );
+    release_ok(&eng, &throttled.lease_id);
+
+    // enforce: held on a user-action finding.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let a = eng
+        .acquire(ban_pin_req("ha", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    let b = eng
+        .acquire(ban_pin_req("hb", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    release_err(&eng, &a.lease_id, ErrorClass::Server5xx, 502, Some(0));
+    eng.release(ReleaseRequest {
+        lease_id: b.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("verification_required".to_owned()),
+        error_message: Some("account verification required".to_owned()),
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let held = eng.acquire(ban_req("held")).await.unwrap();
+    assert_eq!(held.selected_node.node_key, "claude_vm:n2");
+    // The credential lock excludes n1 first; the entry still carries the ban's verdict.
+    let entry = held
+        .explain
+        .excluded
+        .iter()
+        .find(|e| e.node == "claude_vm:n1")
+        .unwrap();
+    assert_eq!(entry.reason, ExcludeReason::NotSchedulable);
+    assert_eq!(entry.detail, "verification_required");
+    assert_eq!(
+        excluded_ban(&held, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Server5xx,
+            BanRecoveryState::Held,
+            None,
+            Some("user_action")
+        )
+    );
+    release_ok(&eng, &held.lease_id);
+
+    // off: the Q2 fallback waits out the node's own Retry-After cooldown.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Off);
+    seed_failure(
+        &eng,
+        "w5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let waiting = eng.acquire(ban_req("waiting")).await.unwrap();
+    assert_eq!(waiting.selected_node.node_key, "claude_vm:n2");
+    assert_eq!(
+        excluded_ban(&waiting, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Server5xx,
+            BanRecoveryState::Waiting,
+            Some(BAN_T0 + 90_000),
+            Some("node_cooldown")
+        )
+    );
+    release_ok(&eng, &waiting.lease_id);
+
+    // A plain (non-ban) exclusion carries no ban block, and its JSON has no `transient_ban` key.
+    clock.set(BAN_T0 + 90_000);
+    eng.reap_expired();
+    let mut scoped = ban_req("scoped");
+    scoped.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:n2")];
+    let scoped = eng.acquire(scoped).await.unwrap();
+    let entry = scoped
+        .explain
+        .excluded
+        .iter()
+        .find(|e| e.node == "claude_vm:n1")
+        .expect("n1 excluded by key scope");
+    assert_eq!(entry.reason, ExcludeReason::KeyScopeFiltered);
+    assert!(entry.transient_ban.is_none());
+    assert!(
+        serde_json::to_value(entry)
+            .unwrap()
+            .get("transient_ban")
+            .is_none()
+    );
+    release_ok(&eng, &scoped.lease_id);
+}
+
+#[tokio::test]
+async fn half_open_ban_is_released_by_sweep_once_another_success_clears_the_probe_finding() {
+    // The sweep re-evaluates expired bans every tick: a half-open node whose `Recovery::Probe`
+    // finding is cleared by a committed success that is NOT the probe (a stream that started
+    // before the ban) is released on the next sweep without waiting for a probe.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let stream = eng
+        .acquire(ban_pin_req("stream", "m_stream", "claude_vm:n1"))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: stream.lease_id.clone(),
+    });
+    seed_failure(
+        &eng,
+        "to",
+        "m_t",
+        "claude_vm:n1",
+        ErrorClass::Timeout,
+        504,
+        None,
+    )
+    .await;
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        502,
+        Some(0),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen)
+    );
+    release_ok(&eng, &stream.lease_id);
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1").2,
+        Some(TransientBanHold::HalfOpen),
+        "a non-probe success does not release the ban by itself"
+    );
+    clock.set(BAN_T0 + 31_000);
+    eng.reap_expired();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+}
+
+#[tokio::test]
+async fn ban_expiry_in_off_mode_uses_scheduler_cooldown_fallback() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Off);
+    // off: no credential-health probe, so a timeout escalation is released at expiry.
+    escalate_timeout_ban(&eng).await;
+    // 5xx with Retry-After 90s on n2: the ban waits for the node cooldown, then releases.
+    seed_failure(
+        &eng,
+        "s5",
+        "m",
+        "claude_vm:n2",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    // Resolved through the cooldown wakeup heap alone (armed at the ban's own expiry).
+    clock.set(BAN_T0 + 30_000);
+    eng.process_due_cooldown_wakeups();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n2"),
+        (BAN_T0 + 90_000, Some(TransientBanCause::Server5xx), None),
+        "off/shadow fallback keeps the ban until the node cooldown ends"
+    );
+    clock.set(BAN_T0 + 90_000);
+    eng.process_due_cooldown_wakeups();
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:n2"), (0, None, None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn half_open_probe_is_exclusive_under_concurrent_acquires() {
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    half_open_n1(&eng, &clock).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let eng = Arc::clone(&eng);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.acquire(ban_req(&format!("cc{i}"))).await
+        }));
+    }
+    let mut on_n1 = 0;
+    for h in handles {
+        if let Ok(acq) = h.await.unwrap() {
+            if acq.selected_node.node_key == "claude_vm:n1" {
+                on_n1 += 1;
+            }
+        }
+    }
+    assert_eq!(
+        on_n1, 1,
+        "exactly one concurrent request may probe the half-open node"
+    );
+}
+
+#[tokio::test]
+async fn fleet_breaker_downgraded_ban_signal_sinks_without_transient_ban() {
+    // 6 distinct Claude nodes report an account ban: the 6th trips the fleet breaker
+    // (threshold 5 for <= 50 nodes) and its ban-class signal is downgraded to a transient fault.
+    // That downgrade is not a real 5xx: it keeps the sink-only penalty and starts no 30s ban.
+    let nodes: Vec<String> = (1..=6).map(|i| format!("claude_vm:f{i}")).collect();
+    let eng = boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_fleet"),
+            queue_wait_ms: 0,
+            members: nodes
+                .iter()
+                .enumerate()
+                .map(|(i, nk)| member(nk, &nk[10..], MemberRole::Active, i as i32 + 1))
+                .collect(),
+            ..Default::default()
+        },
+        nodes
+            .iter()
+            .map(|nk| node_cfg(nk, &nk[10..], 8, 10, 4, 8))
+            .collect(),
+        vec![],
+    );
+    for (i, nk) in nodes.iter().enumerate() {
+        let mut r = req(&format!("ban{i}"), "p_fleet", "m", &format!("sb{i}"));
+        r.is_admin_diagnostic = true;
+        r.pin_node_key = Some(CompactString::from(nk.as_str()));
+        let l = eng.acquire(r).await.unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: l.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(403),
+            error_class: Some(ErrorClass::PermanentBan),
+            error_signature: Some("account_banned".to_owned()),
+            error_message: Some("account banned".to_owned()),
+            ..Default::default()
+        });
+    }
+    let (_, sink, perm, _) = eng.node_health_snapshot("claude_vm:f6");
+    assert!(!perm, "the breaker downgrades the 6th ban signal");
+    assert!(
+        sink > 0,
+        "the downgraded signal keeps the sink-only penalty"
+    );
+    assert_eq!(eng.transient_ban_snapshot("claude_vm:f6"), (0, None, None));
+    assert!(eng.node_health_snapshot("claude_vm:f1").2);
+}
+
+#[tokio::test]
+async fn transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding() {
+    // A ban is a slot switch (§12-3 / §13.3): other sessions pinned to the banned node lose their
+    // L1 session pin; the L2 device binding stays until `expires_at_ms`.
+    let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let mut ra = ban_req("sa");
+    ra.machine_id = Some(CompactString::const_new("m_a"));
+    let a = eng.acquire(ra).await.unwrap();
+    let home = a.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: a.lease_id.clone(),
+    });
+    release_ok(&eng, &a.lease_id);
+    let count = |scope| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(scope),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .filter(|b| b.node_key == home)
+        .count()
+    };
+    assert_eq!(
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine)
+        ),
+        (1, 1)
+    );
+    seed_failure(&eng, "s5", "m", &home, ErrorClass::Server5xx, 502, Some(0)).await;
+    assert!(eng.transient_ban_snapshot(&home).0 > 0);
+    assert_eq!(
+        (
+            count(StickyScopeKind::Session),
+            count(StickyScopeKind::Machine)
+        ),
+        (0, 1)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// R6: a new session (no L1 hit, not Continuing) starts on the slot with the most quota headroom
+// inside its own `(restricted_band, member_role, weight_tier)` group.
+// ---------------------------------------------------------------------------------------------
+
+fn quota_telemetry(node_key: &str, pct_5h: f32) -> NodeTelemetryUpdate {
+    NodeTelemetryUpdate {
+        node_key: CompactString::from(node_key),
+        quota_util_5h_pct: Some(pct_5h),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn new_session_prefers_higher_quota_headroom_within_tier_and_band() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_hr"),
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                members: vec![
+                    member("claude_vm:n1", "n1", MemberRole::Active, 1),
+                    member("claude_vm:n2", "n2", MemberRole::Active, 2),
+                    member("claude_vm:n3", "n3", MemberRole::Active, 3),
+                    member("claude_vm:n4", "n4", MemberRole::Active, 4),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg("claude_vm:n1", "n1", 8, 10, 4, 4),
+                node_cfg("claude_vm:n2", "n2", 8, 10, 4, 4),
+                node_cfg("claude_vm:n3", "n3", 8, 10, 4, 4),
+                node_cfg("claude_vm:n4", "n4", 8, 10, 4, 4),
+            ],
+            ..Default::default()
+        },
+        initial_telemetry: vec![
+            quota_telemetry("claude_vm:n1", 20.0),
+            quota_telemetry("claude_vm:n2", 50.0),
+            quota_telemetry("claude_vm:n3", 70.0),
+        ],
+        ..Default::default()
+    });
+    // n4 has the most headroom (no usage) but sits in restricted_band 1 after a soft 429 sink.
+    let mut seed = req("hr_seed", "p_hr", "claude-sonnet-4", "s_hr_seed");
+    seed.is_admin_diagnostic = true;
+    seed.pin_node_key = Some(CompactString::const_new("claude_vm:n4"));
+    let seeded = eng.acquire(seed).await.unwrap();
+    release_err(
+        &eng,
+        &seeded.lease_id,
+        ErrorClass::RateLimit429,
+        429,
+        Some(1),
+    );
+    clock.advance_ms(2_000);
+
+    // (a) Sequential new sessions (released in between) all start on n1: SWRR only rotates
+    //     peers with the same headroom, so it never moves a new session to n2/n3.
+    for i in 0..3 {
+        let r = eng
+            .acquire(req(
+                &format!("hr_a{i}"),
+                "p_hr",
+                "claude-sonnet-4",
+                &format!("s_hr_a{i}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.selected_node.node_key, "claude_vm:n1", "new session #{i}");
+        assert_eq!(
+            r.explain.order.last().map(|o| o.node.as_str()),
+            Some("claude_vm:n4"),
+            "the soft-429 band-1 node ranks below every band-0 node despite its headroom"
+        );
+        release_ok(&eng, &r.lease_id);
+    }
+
+    // (b) Held new sessions: headroom ranks ahead of load, so n1 keeps taking them.
+    let h1 = eng
+        .acquire(req("hr_b1", "p_hr", "claude-sonnet-4", "s_hr_b1"))
+        .await
+        .unwrap();
+    let h2 = eng
+        .acquire(req("hr_b2", "p_hr", "claude-sonnet-4", "s_hr_b2"))
+        .await
+        .unwrap();
+    assert_eq!(h1.selected_node.node_key, "claude_vm:n1");
+    assert_eq!(h2.selected_node.node_key, "claude_vm:n1");
+
+    // (c) A Continuing request is not a new session: the pool's Balanced load order applies
+    //     (n1 is loaded, so the idle n2 wins).
+    let mut cont = req("hr_c", "p_hr", "claude-sonnet-4", "s_hr_c");
+    cont.continuing_node_keys = vec![CompactString::const_new("claude_vm:gone")];
+    let c = eng.acquire(cont).await.unwrap();
+    assert_eq!(c.selected_node.node_key, "claude_vm:n2");
+
+    // (e) A session with an L1 stick that spills off its busy home is not a new session either:
+    //     with n2 loaded by (c), load order picks the idle n3 rather than the higher-headroom n2.
+    let l1_first = eng
+        .acquire(req("hr_e0", "p_hr", "claude-sonnet-4", "s_hr_e"))
+        .await
+        .unwrap();
+    assert_eq!(l1_first.selected_node.node_key, "claude_vm:n1");
+    eng.commit(CommitRequest {
+        lease_id: l1_first.lease_id.clone(),
+    });
+    release_ok(&eng, &l1_first.lease_id);
+    let busy = |on: bool| TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:n1"),
+            kernel_busy: Some(on),
+            ..Default::default()
+        }],
+    };
+    eng.update_telemetry(busy(true));
+    let spilled = eng
+        .acquire(req("hr_e1", "p_hr", "claude-sonnet-4", "s_hr_e"))
+        .await
+        .unwrap();
+    assert_eq!(spilled.selected_node.node_key, "claude_vm:n3");
+    eng.update_telemetry(busy(false));
+    for l in [&h1, &h2, &c, &spilled] {
+        release_ok(&eng, &l.lease_id);
+    }
+
+    // (d) Inside restricted_band 1 (soft quota warning >= 85%) new sessions also prefer headroom.
+    let eng_b1 = boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_hr_b1"),
+            queue_wait_ms: 0,
+            members: vec![
+                member("claude_vm:q2", "q2", MemberRole::Active, 1),
+                member("claude_vm:q1", "q1", MemberRole::Active, 2),
+            ],
+            ..Default::default()
+        },
+        vec![
+            node_cfg("claude_vm:q1", "q1", 8, 10, 4, 4),
+            node_cfg("claude_vm:q2", "q2", 8, 10, 4, 4),
+        ],
+        vec![
+            quota_telemetry("claude_vm:q1", 86.0),
+            quota_telemetry("claude_vm:q2", 90.0),
+        ],
+    );
+    let b1 = eng_b1
+        .acquire(req("hr_d1", "p_hr_b1", "claude-sonnet-4", "s_hr_d1"))
+        .await
+        .unwrap();
+    let b2 = eng_b1
+        .acquire(req("hr_d2", "p_hr_b1", "claude-sonnet-4", "s_hr_d2"))
+        .await
+        .unwrap();
+    assert_eq!(b1.selected_node.node_key, "claude_vm:q1");
+    assert_eq!(b2.selected_node.node_key, "claude_vm:q1");
+    release_ok(&eng_b1, &b1.lease_id);
+    release_ok(&eng_b1, &b2.lease_id);
+}
+
+#[tokio::test]
+async fn headroom_never_crosses_weight_tier() {
+    let eng = boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_hr_tier"),
+            queue_wait_ms: 0,
+            members: vec![
+                member("claude_vm:lo", "lo", MemberRole::Active, 1),
+                member("claude_vm:hi", "hi", MemberRole::Active, 2),
+            ],
+            ..Default::default()
+        },
+        vec![
+            node_cfg("claude_vm:lo", "lo", 8, 10, 2, 2),
+            node_cfg("claude_vm:hi", "hi", 9, 10, 2, 2),
+        ],
+        vec![
+            quota_telemetry("claude_vm:hi", 84.0),
+            quota_telemetry("claude_vm:lo", 0.0),
+        ],
+    );
+    // Tier 9 with 16% headroom beats tier 8 with 100% headroom until tier 9 is full.
+    let a = eng
+        .acquire(req("tier_1", "p_hr_tier", "claude-sonnet-4", "s_tier_1"))
+        .await
+        .unwrap();
+    let b = eng
+        .acquire(req("tier_2", "p_hr_tier", "claude-sonnet-4", "s_tier_2"))
+        .await
+        .unwrap();
+    assert_eq!(a.selected_node.node_key, "claude_vm:hi");
+    assert_eq!(b.selected_node.node_key, "claude_vm:hi");
+    let c = eng
+        .acquire(req("tier_3", "p_hr_tier", "claude-sonnet-4", "s_tier_3"))
+        .await
+        .unwrap();
+    assert_eq!(c.selected_node.node_key, "claude_vm:lo");
+    for l in [&a, &b, &c] {
+        release_ok(&eng, &l.lease_id);
+    }
+}
+
+#[tokio::test]
+async fn new_session_headroom_applies_to_every_intra_tier_strategy_but_keeps_l2_machine_home() {
+    let two_node_pool = |pool_id: &'static str,
+                         strategy: IntraTierStrategy,
+                         a: (&'static str, u32, f32),
+                         b: (&'static str, u32, f32)| {
+        let key = |id: &str| format!("claude_vm:{id}");
+        boot_pool(
+            EngineOptions::default(),
+            PoolConfig {
+                id: CompactString::const_new(pool_id),
+                intra_tier_strategy: strategy,
+                queue_wait_ms: 0,
+                members: vec![
+                    member(&key(a.0), a.0, MemberRole::Active, 1),
+                    member(&key(b.0), b.0, MemberRole::Active, 2),
+                ],
+                ..Default::default()
+            },
+            vec![
+                node_cfg(&key(a.0), a.0, 8, a.1, 4, 4),
+                node_cfg(&key(b.0), b.0, 8, b.1, 4, 4),
+            ],
+            vec![
+                quota_telemetry(&key(a.0), a.2),
+                quota_telemetry(&key(b.0), b.2),
+            ],
+        )
+    };
+
+    // Fill would pack the heavier `fa` first; a new session starts on `fb` (90% headroom).
+    let eng = two_node_pool(
+        "p_fill",
+        IntraTierStrategy::Fill,
+        ("fa", 20, 60.0),
+        ("fb", 10, 10.0),
+    );
+    let r = eng
+        .acquire(req("fill_1", "p_fill", "claude-sonnet-4", "s_fill_1"))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:fb");
+    release_ok(&eng, &r.lease_id);
+
+    // Ordered would take `oa` (member_order 1); a new session starts on `ob`.
+    let eng = two_node_pool(
+        "p_ord",
+        IntraTierStrategy::Ordered,
+        ("oa", 10, 60.0),
+        ("ob", 10, 10.0),
+    );
+    let r = eng
+        .acquire(req("ord_1", "p_ord", "claude-sonnet-4", "s_ord_1"))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:ob");
+    release_ok(&eng, &r.lease_id);
+
+    // CacheFirst idle-first would avoid `cb` (occupied by another conversation); headroom ranks
+    // ahead of idle-first for a new session.
+    let eng = two_node_pool(
+        "p_cf",
+        IntraTierStrategy::CacheFirst,
+        ("ca", 10, 60.0),
+        ("cb", 10, 10.0),
+    );
+    let other = eng
+        .acquire(req("cf_other", "p_cf", "claude-sonnet-4", "s_cf_other"))
+        .await
+        .unwrap();
+    assert_eq!(other.selected_node.node_key, "claude_vm:cb");
+    eng.commit(CommitRequest {
+        lease_id: other.lease_id.clone(),
+    });
+    release_ok(&eng, &other.lease_id);
+    let r = eng
+        .acquire(req("cf_new", "p_cf", "claude-sonnet-4", "s_cf_new"))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:cb");
+    release_ok(&eng, &r.lease_id);
+
+    // CacheFirst L2 machine home outranks headroom (R3 keeps device stickiness until expiry).
+    let eng = two_node_pool(
+        "p_home",
+        IntraTierStrategy::CacheFirst,
+        ("ha", 10, 0.0),
+        ("hb", 10, 50.0),
+    );
+    let mut first = req("home_0", "p_home", "claude-sonnet-4", "s_home_0");
+    first.machine_id = Some(CompactString::const_new("dev-hr"));
+    let r0 = eng.acquire(first).await.unwrap();
+    assert_eq!(r0.selected_node.node_key, "claude_vm:ha");
+    eng.commit(CommitRequest {
+        lease_id: r0.lease_id.clone(),
+    });
+    release_ok(&eng, &r0.lease_id);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![quota_telemetry("claude_vm:ha", 60.0)],
+    });
+    let mut again = req("home_1", "p_home", "claude-sonnet-4", "s_home_1");
+    again.machine_id = Some(CompactString::const_new("dev-hr"));
+    let r1 = eng.acquire(again).await.unwrap();
+    assert_eq!(
+        r1.selected_node.node_key, "claude_vm:ha",
+        "a live L2 machine home keeps the device on its account even with less headroom"
+    );
+    release_ok(&eng, &r1.lease_id);
+}
+
+/// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses
+/// (`max_subagents_per_session = 0` is only checked when reserving), plus one Tier-5 node that
+/// takes the subagent request.
+fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
+    let mut nodes = Vec::new();
+    let mut members = Vec::new();
+    for i in 0..deny {
+        let key = format!("claude_vm:deny{i:02}");
+        let id = format!("deny{i:02}");
+        let mut n = node_cfg(&key, &id, 10, 10, 4, 4);
+        n.capacity.max_subagents_per_session = Some(0);
+        nodes.push(n);
+        members.push(member(&key, &id, MemberRole::Active, i as i32 + 1));
+    }
+    nodes.push(node_cfg("claude_vm:ok", "ok", 5, 10, 4, 4));
+    members.push(member("claude_vm:ok", "ok", MemberRole::Active, 1_000));
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_budget"),
+        unbound_idle_first_window_seconds: 0,
+        members,
+        ..Default::default()
+    };
+    boot_pool(EngineOptions::default(), pool, nodes, vec![])
+}
+
+fn subagent_req(rid: &str) -> AcquireRequest {
+    let mut r = req(
+        rid,
+        "p_budget",
+        "claude-sonnet-4-6",
+        &format!("child-{rid}"),
+    );
+    r.parent_session_id = Some(CompactString::const_new("parent-x"));
+    r.no_queue = true;
+    r
+}
+
+#[tokio::test]
+async fn selection_probe_budget_caps_at_64() {
+    assert_eq!(scheduler_core::engine::SELECTION_PROBE_LIMIT, 64);
+
+    // 63 refusing nodes + the Tier-5 node = 64 distinct probes: still inside the budget, even
+    // though the LRU-evict pass re-probes all 63 (re-probes do not consume budget).
+    let eng = probe_budget_engine(63);
+    let ok = eng.acquire(subagent_req("b63")).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    release_ok(&eng, &ok.lease_id);
+
+    // 64 refusing nodes spend the whole budget: the 65th candidate is "no candidate this
+    // round", so the request exhausts instead of probing further.
+    let eng = probe_budget_engine(64);
+    match eng.acquire(subagent_req("b64")).await {
+        Err(ScheduleError::PoolExhausted { .. }) => {}
+        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+    }
+    // Same pool without the refusing nodes in the way: the Tier-5 node is reservable.
+    let mut direct = subagent_req("b64-direct");
+    direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
+    let ok = eng.acquire(direct).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    release_ok(&eng, &ok.lease_id);
+}
+
+/// R9: `probe_budget_used` counts the distinct nodes probed by the decision (R8), on success and
+/// on exhaustion alike, and in the read-only dry-run.
+#[tokio::test]
+async fn explain_reports_probe_budget_used() {
+    let eng = probe_budget_engine(63);
+    let ok = eng.acquire(subagent_req("u63")).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    assert_eq!(ok.explain.probe_budget_used, 64);
+    release_ok(&eng, &ok.lease_id);
+    let dry = eng.explain(subagent_req("u63-dry")).await.unwrap();
+    assert_eq!(dry.explain.probe_budget_used, 64);
+
+    let eng = probe_budget_engine(64);
+    match eng.acquire(subagent_req("u64")).await {
+        Err(ScheduleError::PoolExhausted { explain, .. }) => {
+            assert_eq!(explain.probe_budget_used, 64)
+        }
+        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+    }
+    let mut direct = subagent_req("u64-direct");
+    direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
+    let ok = eng.acquire(direct).await.unwrap();
+    assert_eq!(ok.explain.probe_budget_used, 1);
+    release_ok(&eng, &ok.lease_id);
+}
+
+/// R9: the only admitted node refuses this request with free seats (no seat to wait for) while
+/// another node's 429 cooldown ends inside the recovery window: a recovery wait, not capacity.
+#[tokio::test]
+async fn explain_queue_kind_is_recovery_when_admitted_nodes_have_no_waitable_seat() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let mut deny = node_cfg("claude_vm:deny", "deny", 10, 10, 4, 4);
+    deny.capacity.max_subagents_per_session = Some(0);
+    // An API endpoint's 429 is a real (short) node cooldown, not just a sink.
+    let mut cool = node_cfg("api_endpoint:cool", "cool", 10, 10, 4, 4);
+    cool.node_type = NodeType::ApiEndpoint;
+    let mut cool_member = member("api_endpoint:cool", "cool", MemberRole::Active, 2);
+    cool_member.node_type = NodeType::ApiEndpoint;
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_rq"),
+                unbound_idle_first_window_seconds: 0,
+                queue_max: 4,
+                queue_wait_ms: 2_500,
+                recovery_wait_ms: 2_500,
+                members: vec![
+                    member("claude_vm:deny", "deny", MemberRole::Active, 1),
+                    cool_member,
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![deny, cool],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut seed = req("rq_seed", "p_rq", "claude-sonnet-4", "s_rq_seed");
+    seed.api_key_scope.allowed_node_keys = vec![CompactString::const_new("api_endpoint:cool")];
+    let l = eng.acquire(seed).await.unwrap();
+    release_err(&eng, &l.lease_id, ErrorClass::RateLimit429, 429, Some(1));
+
+    let mut sub = req("rq_sub", "p_rq", "claude-sonnet-4", "child-rq");
+    sub.parent_session_id = Some(CompactString::const_new("parent-rq"));
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(sub).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished(), "the subagent waits for the cooldown");
+    clock.set(BAN_T0 + 1_100);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("api_endpoint:cool"),
+            ..Default::default()
+        }],
+    });
+    let acq = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("recovery wake")
+        .unwrap()
+        .unwrap();
+    assert_eq!(acq.selected_node.node_key, "api_endpoint:cool");
+    assert_eq!(acq.explain.queue_kind, Some(QueueKind::Recovery));
+    release_ok(&eng, &acq.lease_id);
 }

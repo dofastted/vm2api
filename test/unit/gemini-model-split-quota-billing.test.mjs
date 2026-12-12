@@ -391,7 +391,7 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   const claude = classifyAntigravityModel('claude-sonnet-4-6-high')
   assert.deepEqual(claude, {
     id: 'claude-sonnet-4-6-high',
-    public_id: 'ag-claude-sonnet-4-6',
+    public_id: 'anti-claude-sonnet-4-6',
     provider: 'anthropic',
     owned_by: 'anthropic',
     quota_group: '3p',
@@ -400,7 +400,7 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   const opusThinking = classifyAntigravityModel('claude-opus-4-6-thinking')
   assert.deepEqual(opusThinking, {
     id: 'claude-opus-4-6-thinking',
-    public_id: 'ag-claude-opus-4-6',
+    public_id: 'anti-claude-opus-4-6',
     provider: 'anthropic',
     owned_by: 'anthropic',
     quota_group: '3p',
@@ -415,10 +415,11 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
     quota_group: '3p',
   })
 
-  // Routing boundary for `all` keys: ONLY gemini-*, ag-*, and known Gemini aliases (`nano-banana-2`) route to Antigravity.
+  // Routing boundary for `all` keys: ONLY gemini-*, anti-claude-*, ag-* (non-Claude), and known Gemini aliases (`nano-banana-2`) route to Antigravity.
   assert.equal(isAntigravityRoutedModel('gemini-4-neon'), true)
   assert.equal(isAntigravityRoutedModel('nano-banana-2'), true)
-  assert.equal(isAntigravityRoutedModel('ag-claude-sonnet-4-6-high'), true)
+  assert.equal(isAntigravityRoutedModel('anti-claude-sonnet-4-6-high'), true)
+  assert.equal(isAntigravityRoutedModel('ag-claude-sonnet-4-6-high'), false)
   assert.equal(isAntigravityRoutedModel('ag-gpt-oss-120b-medium'), true)
   assert.equal(isAntigravityRoutedModel('claude-sonnet-4-6'), false)
   assert.equal(isAntigravityRoutedModel('claude-opus-4-6'), false)
@@ -441,18 +442,17 @@ test('model-catalog SSOT splits Google/Anthropic/OpenAI families and enforces ag
   assert.equal(nb2Hit?.upstreamModel, 'gemini-3.1-flash-image')
   assert.equal(resolveUpstreamModel('gemini-4-neon-disabled', rawModels, { allowUnprefixedNonGemini: true }), null)
   assert.equal(resolveUpstreamModel('tab_flash_lite_preview', rawModels, { allowUnprefixedNonGemini: true }), null)
-  const hitPrefixed = resolveUpstreamModel('ag-claude-sonnet-4-6-high', rawModels, {
+  const hitPrefixed = resolveUpstreamModel('anti-claude-sonnet-4-6-high', rawModels, {
     allowUnprefixedNonGemini: false,
   })
-  assert.equal(hitPrefixed.publicId, 'ag-claude-sonnet-4-6')
+  assert.equal(hitPrefixed.publicId, 'anti-claude-sonnet-4-6')
   assert.equal(hitPrefixed.upstreamModel, 'claude-sonnet-4-6-high')
   assert.equal(hitPrefixed.quotaGroup, '3p')
+  assert.equal(resolveUpstreamModel('ag-claude-sonnet-4-6-high', rawModels, { allowUnprefixedNonGemini: true }), null)
 
-  // `all` keys (allowUnprefixedNonGemini: false) never resolve bare `claude-*`.
+  // Bare `claude-*` must NEVER route to Antigravity even when allowUnprefixedNonGemini is true.
   assert.equal(resolveUpstreamModel('claude-sonnet-4-6-high', rawModels, { allowUnprefixedNonGemini: false }), null)
-  // Dedicated `gemini` keys remain backwards-compatible with bare slugs.
-  const hitLegacy = resolveUpstreamModel('claude-sonnet-4-6-high', rawModels, { allowUnprefixedNonGemini: true })
-  assert.equal(hitLegacy.upstreamModel, 'claude-sonnet-4-6-high')
+  assert.equal(resolveUpstreamModel('claude-sonnet-4-6-high', rawModels, { allowUnprefixedNonGemini: true }), null)
 })
 
 test('scheduler isolates 3p 429 cooldown from gemini quota group and automatically fails over across accounts', async () => {
@@ -517,10 +517,13 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
         calls.push({ id: payload.id, model: payload.model })
         // env-a returns 429 ONLY for claude-sonnet-4-6-high (3p bucket)
         if (payload.id === 'env-a' && payload.model === 'claude-sonnet-4-6-high') {
-          return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: '3p quota exhausted' })], {
-            statusCode: 429,
-            contentType: 'application/json',
-          })
+          return sseResponse(
+            [JSON.stringify({ code: 'gemini_quota_exhausted', message: 'Individual quota reached for 3p model' })],
+            {
+              statusCode: 429,
+              contentType: 'application/json',
+            },
+          )
         }
         return sseResponse([
           `data: ${JSON.stringify({
@@ -534,27 +537,27 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
       resolveProxy: () => 'socks5h://192.0.2.10:1080',
     })
 
-    // Catalog splits models into Google vs ag- prefixed Anthropic with Anthropic-aligned capabilities and accurate owned_by.
+    // Catalog splits models into Google vs anti- prefixed Anthropic with Anthropic-aligned capabilities and accurate owned_by.
     const catalog = await scheduler.catalog()
     assert.deepEqual(
       catalog.models.map((m) => ({ id: m.id, object: m.object, type: m.type, owned_by: m.owned_by })),
       [
         { id: 'gemini-4-neon', object: 'model', type: 'model', owned_by: 'google' },
-        { id: 'ag-claude-sonnet-4-6', object: 'model', type: 'model', owned_by: 'anthropic' },
+        { id: 'anti-claude-sonnet-4-6', object: 'model', type: 'model', owned_by: 'anthropic' },
       ],
     )
     assert.equal(catalog.models[0].capabilities.thinking.supported, true)
     assert.equal(catalog.models[0].capabilities.effort.supported, true)
     assert.ok(catalog.models[0].max_input_tokens > 0)
 
-    // 1. Call ag-claude-sonnet-4-6-high -> env-a hits 429 -> seamlessly fails over to env-b with folded publicId & stripped upstream slug!
+    // 1. Call anti-claude-sonnet-4-6-high -> env-a hits 429 -> seamlessly fails over to env-b with folded publicId & stripped upstream slug!
     const turn1 = await scheduler.stream({
-      model: 'ag-claude-sonnet-4-6-high',
-      geminiBody: { model: 'ag-claude-sonnet-4-6-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      model: 'anti-claude-sonnet-4-6-high',
+      geminiBody: { model: 'anti-claude-sonnet-4-6-high', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       apiKeyRecord: { id: 'k-all', group_type: 'all' },
     })
     assert.equal(turn1.account_id, 'env-b')
-    assert.equal(turn1.model, 'ag-claude-sonnet-4-6')
+    assert.equal(turn1.model, 'anti-claude-sonnet-4-6')
     assert.equal(turn1.upstream_model, 'claude-sonnet-4-6-high')
     assert.equal(turn1.text, 'reply-from-env-b')
     assert.deepEqual(calls, [
@@ -562,10 +565,10 @@ test('scheduler isolates 3p 429 cooldown from gemini quota group and automatical
       { id: 'env-b', model: 'claude-sonnet-4-6-high' },
     ])
 
-    // 2. Second call to ag-claude-sonnet-4-6-high within cooldown skips env-a completely (0 wasted 429 hits).
+    // 2. Second call to anti-claude-sonnet-4-6-high within cooldown skips env-a completely (0 wasted 429 hits).
     clock += 5_000
     const turn2 = await scheduler.stream({
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi 2' }] }] },
       apiKeyRecord: { id: 'k-all', group_type: 'all' },
     })
@@ -658,7 +661,7 @@ test('scheduler skips proactively exhausted accounts and fails over on verificat
     })
 
     const turn = await scheduler.stream({
-      model: 'ag-claude-sonnet-4-6-high',
+      model: 'anti-claude-sonnet-4-6-high',
       geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
       apiKeyRecord: { id: 'k-all', group_type: 'all' },
     })
@@ -677,7 +680,7 @@ test('Gemini builtin pricing & ag- prefix cost resolution cover Google, Anthropi
     backgroundRefresh: false,
   })
   try {
-    // Google Gemini base + effort suffix + long-context tier
+    // Google Gemini 4 base + effort suffix (flat across 1M context, no >200K tier)
     const neon = resolvePrice('gemini-4-neon-high')
     assert.equal(neon.platform, 'google')
     assert.equal(neon.id, 'gemini-4-neon')
@@ -686,18 +689,32 @@ test('Gemini builtin pricing & ag- prefix cost resolution cover Google, Anthropi
       'gemini-4-neon-high',
     )
     assert.equal(neonCost.known, true)
-    assert.equal(neonCost.long_context, true)
-    assert.equal(neonCost.input_cost, 4)
-    assert.equal(neonCost.output_cost, 18)
-    assert.equal(neonCost.cache_read_cost, 0.4)
+    assert.equal(neonCost.long_context, false)
+    assert.equal(neonCost.input_cost, 3)
+    assert.equal(neonCost.output_cost, 15)
+    assert.equal(neonCost.cache_read_cost, 0.15)
 
-    // Antigravity-prefixed Anthropic Claude reuses exact Anthropic rate table
+    // Tiered Gemini 3.1 Pro still triggers the >200K long-context band
+    const gemini31Cost = calculateCost(
+      { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_tokens: 1_000_000 },
+      'gemini-3.1-pro',
+    )
+    assert.equal(gemini31Cost.known, true)
+    assert.equal(gemini31Cost.long_context, true)
+    assert.equal(gemini31Cost.input_cost, 4)
+    assert.equal(gemini31Cost.output_cost, 18)
+    assert.equal(gemini31Cost.cache_read_cost, 0.4)
+
+    // Antigravity-prefixed Anthropic Claude (anti-* and legacy ag-*) reuses exact Anthropic rate table
+    const antiClaude = resolvePrice('anti-claude-sonnet-4-6-high')
+    assert.equal(antiClaude.platform, 'anthropic')
+    assert.equal(antiClaude.id, 'claude-sonnet-4-6')
     const agClaude = resolvePrice('ag-claude-sonnet-4-6-high')
     assert.equal(agClaude.platform, 'anthropic')
     assert.equal(agClaude.id, 'claude-sonnet-4-6')
     const agClaudeCost = calculateCost(
       { input_tokens: 1_000_000, output_tokens: 1_000_000 },
-      'ag-claude-sonnet-4-6-high',
+      'anti-claude-sonnet-4-6-high',
     )
     assert.equal(agClaudeCost.known, true)
     assert.equal(agClaudeCost.input_cost, 3)
@@ -807,16 +824,16 @@ test('Gemini public handler records requestLog once on direct calls and populate
       makeReq({
         url: '/v1/messages',
         groupType: 'all',
-        body: { model: 'ag-claude-sonnet-4-6-high', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        body: { model: 'anti-claude-sonnet-4-6-high', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
       }),
       res2,
       { logBag: externalLogBag },
     )
     assert.equal(res2.statusCode, 200)
-    assert.equal(res2.jsonBody().model, 'ag-claude-sonnet-4-6')
+    assert.equal(res2.jsonBody().model, 'anti-claude-sonnet-4-6')
     assert.equal(started.length, 1)
     assert.equal(finished.length, 1)
-    assert.equal(externalLogBag.model, 'ag-claude-sonnet-4-6')
+    assert.equal(externalLogBag.model, 'anti-claude-sonnet-4-6')
     assert.equal(externalLogBag.upstream_model, 'claude-sonnet-4-6-high')
     assert.equal(externalLogBag.vm_id, 'gemini:env-1')
   } finally {
@@ -935,7 +952,7 @@ test('group quota rejects all exhausted accounts before acquisition, preserves 3
   assert.equal(logBag.upstream_status ?? null, null)
   assert.equal(acquisitions, 0)
   assert.equal(calls, 0)
-  assert.equal((await scheduler.stream({ ...params, model: 'ag-claude-sonnet-4-6-high' })).account_id, env.id)
+  assert.equal((await scheduler.stream({ ...params, model: 'anti-claude-sonnet-4-6-high' })).account_id, env.id)
   env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
   scheduler.invalidateCatalogCache()
   assert.equal((await scheduler.stream(params)).account_id, env.id)

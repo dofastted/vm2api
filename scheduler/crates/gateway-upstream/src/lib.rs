@@ -474,6 +474,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("acquire should succeed");
@@ -790,6 +791,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -2663,7 +2665,7 @@ mod tests {
         );
 
         let raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
+            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}},{"name":"bad tool!","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
         );
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let ctx = sample_ctx("req-nh-1")
@@ -2677,23 +2679,24 @@ mod tests {
         let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
         wait_until_zero_leases(&engine, 1000).await;
 
-        // 1. Upstream received prepared body (tool rewritten to mcp__* and eager_input_streaming injected).
+        // 1. Upstream received prepared body (valid tool passed flat 1:1, invalid sanitized, eager_input_streaming injected).
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
         let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
-        assert!(
-            sent_tool_name.starts_with("mcp__"),
-            "expected mcp__ tool rewrite in prepared body, got {sent_tool_name}"
+        assert_eq!(
+            sent_tool_name, "my_custom_tool",
+            "expected flat 1:1 passthrough for valid custom tool, got {sent_tool_name}"
         );
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
 
         // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
         assert!(!downstream.contains("kin_outbound_headers"));
         assert!(!downstream.contains("kin_provider_result"));
-        // 3. Downstream tool name is restored back to `my_custom_tool` via StatefulTransform!
+        // 3. Downstream tool name matches `my_custom_tool`!
         assert!(
             downstream.contains("\"name\":\"my_custom_tool\""),
-            "expected restored tool name in downstream SSE, got: {downstream}"
+            "expected tool name in downstream SSE, got: {downstream}"
         );
 
         // 4. Authoritative billing from `kin_provider_result` (2000 in / 1000 out -> $0.006 + $0.015 = $0.021).
@@ -2959,9 +2962,13 @@ mod tests {
                             *body_store.lock().unwrap() = bytes.to_vec();
                             let parsed: serde_json::Value =
                                 serde_json::from_slice(&bytes).unwrap_or_default();
-                            let wire_tool_name = parsed["tools"][0]["name"]
+                            let wire_tool_0 = parsed["tools"][0]["name"]
                                 .as_str()
-                                .unwrap_or("mcp__custom_calc")
+                                .unwrap_or("custom_calc")
+                                .to_owned();
+                            let wire_tool_1 = parsed["tools"][1]["name"]
+                                .as_str()
+                                .unwrap_or("bad_tool_")
                                 .to_owned();
                             let mapped_tool_id = parsed["messages"][1]["content"][0]["id"]
                                 .as_str()
@@ -2978,14 +2985,14 @@ mod tests {
                                     {
                                         "type": "tool_use",
                                         "id": mapped_tool_id,
-                                        "name": wire_tool_name,
+                                        "name": wire_tool_0,
                                         "input": {"x": 1}
                                     },
                                     {
                                         "type": "tool_addition",
                                         "tool": {
                                             "type": "tool_definition",
-                                            "definition": {"name": wire_tool_name}
+                                            "definition": {"name": wire_tool_1}
                                         }
                                     }
                                 ],
@@ -3038,7 +3045,7 @@ mod tests {
 
         let orig_tool_id = "toolu_01ABCDEFGHIJKLMNOPQRSTUV";
         let raw = Bytes::from(format!(
-            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
+            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}},{{"name":"bad tool!","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
         ));
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let opts = gateway_proto::AnthropicBodyPrepOptions {
@@ -3053,17 +3060,18 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten 3-segment tool name (`mcp__ext__custom_calc`) & anonymized Feistel ID.
+        // Upstream received flat passthrough `custom_calc`, sanitized `bad_tool_`, & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "custom_calc");
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
         );
         assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
 
-        // Downstream non-streaming 2xx JSON has BOTH tool name and Feistel tool ID restored!
+        // Downstream non-streaming 2xx JSON restores BOTH sanitized tool name (`bad tool!`) and Feistel tool ID!
         let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
         let downstream_json: serde_json::Value =
             serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
@@ -3071,7 +3079,7 @@ mod tests {
         assert_eq!(downstream_json["content"][0]["id"], orig_tool_id);
         assert_eq!(
             downstream_json["content"][1]["tool"]["definition"]["name"],
-            "custom_calc"
+            "bad tool!"
         );
         assert_eq!(engine.health().active_leases, 0);
         server_task.abort();
@@ -3947,7 +3955,7 @@ mod tests {
             ),
             Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Conversely, a `group_type == "gemini"` key routes `claude-sonnet-4-6` into `GeminiEnv`!
+        // Even on a `group_type == "gemini"` key, bare `claude-*` MUST stay on `ModelFamily::Claude`!
         assert_eq!(
             classify_model_family_for_request(
                 &InboundEndpointKind::AnthropicMessages,
@@ -3956,10 +3964,26 @@ mod tests {
                 None,
                 &empty_routing,
             ),
-            Some((ModelFamily::Gemini, "__virtual_gemini__"))
+            Some((ModelFamily::Claude, "__virtual_claude__"))
         );
-        // Explicit `ag-` prefix and `nano-banana-2` always route into `GeminiEnv` across protocols.
-        for model in ["ag-claude-sonnet-4-6", "nano-banana-2", "gemini-2.5-pro"] {
+        // Legacy `ag-claude-*` must be strictly rejected (`None`).
+        assert_eq!(
+            classify_model_family_for_request(
+                &InboundEndpointKind::AnthropicMessages,
+                "ag-claude-sonnet-4-6",
+                &gemini_scoped_key,
+                None,
+                &empty_routing,
+            ),
+            None
+        );
+        // Explicit `anti-claude-*`, `ag-gpt-*`, `nano-banana-2`, and `gemini-*` route into `GeminiEnv`.
+        for model in [
+            "anti-claude-sonnet-4-6",
+            "ag-gpt-oss-120b-medium",
+            "nano-banana-2",
+            "gemini-2.5-pro",
+        ] {
             assert_eq!(
                 classify_model_family_for_request(
                     &InboundEndpointKind::OpenAiChatCompletions,
@@ -4253,6 +4277,8 @@ mod tests {
             pools: vec![
                 PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
+                    queue_wait_ms: 0,
+                    recovery_wait_ms: 0,
                     members: vec![
                         PoolMemberConfig {
                             node_key: CompactString::const_new("gemini_env:genv-a"),
@@ -4563,11 +4589,13 @@ mod tests {
             node_key: CompactString::const_new("gemini_env:genv-a"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("gemini_env:genv-b"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
@@ -4715,6 +4743,204 @@ mod tests {
         cvm_srv.abort();
     }
 
+    async fn run_inbound_gate(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+        log_mode: &'static str,
+    ) -> (serde_json::Value, Arc<MockLogSink>) {
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": true,
+                    "blocked_clients": { "openclaw": true }
+                },
+                "logging": { "mode": log_mode }
+            }),
+            ..MockFleetStore::default()
+        });
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            sample_engine_with_claude_vm(),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(request_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from_static(raw_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("k_managed"),
+                    role: CompactString::const_new("user"),
+                    rate_multiplier: 1.0,
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rendered) = outcome else {
+            panic!("expected immediate response from inbound gate");
+        };
+        assert_eq!(rendered.status, status);
+        let body = serde_json::from_slice(&rendered.body).unwrap();
+        (body, log_sink)
+    }
+
+    async fn assert_inbound_gate_log(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+    ) -> (UsageLogRow, serde_json::Value) {
+        let (body, log_sink) =
+            run_inbound_gate(request_id, headers, raw_body, status, "debug").await;
+        let usage_rows = log_sink.usage.lock().unwrap();
+        assert_eq!(usage_rows.len(), 1, "missing usage row for {request_id}");
+        let usage = &usage_rows[0];
+        assert_eq!(usage.request_id, request_id);
+        assert_eq!(usage.status, Some(i32::from(status.as_u16())));
+        assert!(log_sink.attempts.lock().unwrap().is_empty());
+        let debug_rows = log_sink.debug.lock().unwrap();
+        assert_eq!(debug_rows.len(), 1);
+        assert_eq!(debug_rows[0].request_id, request_id);
+        let debug: serde_json::Value = serde_json::from_str(&debug_rows[0].record_json).unwrap();
+        assert_eq!(debug["inbound_body"]["model"], "claude-haiku-4-5");
+        assert_eq!(debug["response"]["status"], status.as_u16());
+        (usage.clone(), body)
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_claude_code_only_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_cco",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        assert_eq!(usage.final_state.as_deref(), Some("claude_code_only"));
+        assert_eq!(usage.error_code.as_deref(), Some("claude_code_only"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。")
+        );
+        let details: serde_json::Value =
+            serde_json::from_str(usage.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details["fail_reasons"],
+            serde_json::json!(["invalid_user_id"])
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_blocked_client_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_client_blocked",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"mcp__openclaw__search","input_schema":{"type":"object"}}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "blocked_client");
+        assert_eq!(usage.final_state.as_deref(), Some("client_blocked"));
+        assert_eq!(usage.error_code.as_deref(), Some("client_blocked"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前不支持 OpenClaw 客户端调用 Claude 模型。")
+        );
+        assert_eq!(usage.has_tools, Some(1));
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_desktop_connection_probe() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (usage, body) = assert_inbound_gate_log(
+            "req_desktop_probe",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(body["content"][0]["text"], "OK");
+        assert_eq!(
+            usage.final_state.as_deref(),
+            Some("desktop-connection-probe")
+        );
+        assert_eq!(usage.via.as_deref(), Some("desktop-connection-probe"));
+        assert_eq!(usage.error_code, None);
+        assert_eq!(usage.error_message, None);
+        assert_eq!(usage.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(usage.attempt_count, Some(0));
+        assert_eq!(usage.upstream_status, None);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.user_agent.as_deref(),
+            Some("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_off_mode_writes_nothing() {
+        // `logging.mode = off` only silences the log: the reject / local probe answer is unchanged.
+        let (body, log_sink) = run_inbound_gate(
+            "req_cco_off",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+            "off",
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (probe, probe_sink) = run_inbound_gate(
+            "req_probe_off",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+            "off",
+        )
+        .await;
+        assert_eq!(probe["content"][0]["text"], "OK");
+        for sink in [&log_sink, &probe_sink] {
+            assert!(sink.usage.lock().unwrap().is_empty());
+            assert!(sink.debug.lock().unwrap().is_empty());
+            assert!(sink.attempts.lock().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
         // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;
@@ -4804,6 +5030,7 @@ mod tests {
                 "compatibility": {
                     "claude_code_only": true,
                     "count_tokens": true,
+                    "count_tokens_mode": "passthrough",
                     "blocked_clients": { "openclaw": true }
                 },
                 "anthropic": {
@@ -4976,6 +5203,191 @@ mod tests {
         assert!(
             cache_stats.system_hits >= 1 && cache_stats.turns_reused >= 1,
             "expected SanitizerPrefixCache system_hits >= 1 and turns_reused >= 1, got: {cache_stats:?}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn count_tokens_modes_calibrated_local_and_passthrough() {
+        use http::{HeaderMap, StatusCode};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let ct_hits = Arc::new(AtomicUsize::new(0));
+        let ct_hits_srv = Arc::clone(&ct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&ct_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async {
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(
+                                                            br#"{"input_tokens":4500}"#,
+                                                        ),
+                                                    ))
+                                                },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = sample_engine_with_claude_vm();
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                virtual_cwd: Some("/workspace/slot-vm1".to_owned()),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let managed_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_ct_modes"),
+            role: CompactString::const_new("user"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let mk_req = |id: &str, body: &'static [u8]| UnifiedRequestContext {
+            request_id: CompactString::from(id),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(body),
+            api_key: managed_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1) Default open + calibrated mode: hits upstream (4500), deducts injected 4-block overhead -> << 4500
+        let res_cal = runner
+            .execute_unified(mk_req(
+                "req_cal",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(cal_resp) = res_cal else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(cal_resp.status, StatusCode::OK);
+        let cal_json: serde_json::Value = serde_json::from_slice(&cal_resp.body).unwrap();
+        let cal_tokens = cal_json["input_tokens"].as_u64().unwrap();
+        assert!(
+            cal_tokens > 0 && cal_tokens < 3000,
+            "calibrated count_tokens must deduct injected official prompt overhead from 4500, got {cal_tokens}"
+        );
+        assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
+
+        // 2) `local` mode: zero upstream hits, CJK estimate == 13
+        let mut fleet_local = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false,
+                    "count_tokens": true,
+                    "count_tokens_mode": "local"
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet_local.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_local_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_local);
+        let runner_local = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_local_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_local_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let res_local = runner_local
+            .execute_unified(mk_req(
+                "req_local",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(local_resp) = res_local else {
+            panic!("expected immediate local response");
+        };
+        assert_eq!(local_resp.status, StatusCode::OK);
+        let local_json: serde_json::Value = serde_json::from_slice(&local_resp.body).unwrap();
+        assert_eq!(local_json["input_tokens"].as_u64(), Some(13));
+        assert_eq!(
+            ct_hits.load(Ordering::SeqCst),
+            1,
+            "local mode must not dial upstream"
         );
 
         srv.abort();
@@ -5342,13 +5754,25 @@ mod tests {
             }
         }
 
+        #[derive(Clone, Copy, PartialEq)]
+
+        enum Expect {
+            FailoverOk,
+
+            /// Opt-in Gemini 429 stop-loss after two distinct accounts (dev #3825).
+            StopLoss,
+
+            /// Upstream metadata `failoverable: false` stops without a switch or ban (#3755).
+            StopNoSwitch,
+        }
+
         struct Case {
             name: &'static str,
             status: StatusCode,
             content_type: &'static str,
             body: &'static [u8],
             stream_req: bool,
-            expect_failover_ok: bool,
+            expect: Expect,
         }
         let cases = [
             Case {
@@ -5357,7 +5781,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached. Resets in 157h."}}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_msg",
@@ -5365,7 +5789,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_quota_exhausted","upstream_status":429,"message":"account genv-a is in active quota_exhausted cooldown for model gemini-2.5-pro (consecutive=1, retry_after=120s)"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_flag",
@@ -5373,7 +5797,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_quota_exhausted","cooldown_fast_fail":true,"upstream_status":429,"message":"cooling down"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_cooldown_fast_fail_code_only",
@@ -5381,7 +5805,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"cooldown_fast_fail","error":"cooling down","status":429}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_pool_overloaded_code_only",
@@ -5389,7 +5813,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"code":"gemini_pool_overloaded","message":"busy"}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_nested_session_queue_timeout_code_only",
@@ -5397,7 +5821,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":"session_queue_timeout","message":"queue full"}}"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_quoted_cooldown_flag_in_message_still_bans",
@@ -5405,7 +5829,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted; quoted \"cooldown_fast_fail\":true"}}"#,
                 stream_req: false,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_raw_envelope_individual_quota",
@@ -5413,7 +5837,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"error\":\"Individual quota reached. Resets in 10h.\",\"status\":429,\"upstream_status\":429,\"message\":\"Individual quota reached. Resets in 10h.\"}\n\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_raw_envelope_cooldown_eof_no_blank_line",
@@ -5421,7 +5845,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"cooldown_fast_fail\":true,\"status\":429,\"upstream_status\":429,\"error\":\"cooling down\"}\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_raw_envelope_real_google_429_bans",
@@ -5429,7 +5853,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"code\":\"gemini_quota_exhausted\",\"error\":\"Resource has been exhausted (e.g. check quota).\",\"status\":429,\"upstream_status\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\"}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_quoted_cooldown_flag_in_message_still_bans",
@@ -5437,7 +5861,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted; quoted \\\"cooldown_fast_fail\\\":true\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_json_literal_cooldown_message_still_bans",
@@ -5445,7 +5869,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"{\\\"cooldown_fast_fail\\\":true}\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
             },
             Case {
                 name: "sse_object_error_type_plus_exempt_code_fails_over",
@@ -5453,7 +5877,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"code\":\"cooldown_fast_fail\",\"status\":429,\"message\":\"cooling down\"}}\n\n",
                 stream_req: true,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_nonstream_object_error_status_plus_upstream_exempt_code_fails_over",
@@ -5461,7 +5885,7 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"upstream_code\":\"pool_exhausted\",\"message\":\"busy\"}}\n\n",
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "http_json_array_cooldown_code_only",
@@ -5469,7 +5893,7 @@ mod tests {
                 content_type: "application/json",
                 body: br#"[{"code":"cooldown_fast_fail","error":"cooling down"}]"#,
                 stream_req: false,
-                expect_failover_ok: true,
+                expect: Expect::FailoverOk,
             },
             Case {
                 name: "sse_nonstream_real_google_429_bans",
@@ -5477,7 +5901,15 @@ mod tests {
                 content_type: "text/event-stream",
                 body: b"event: error\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource has been exhausted (e.g. check quota).\"}}\n\n",
                 stream_req: false,
-                expect_failover_ok: false,
+                expect: Expect::StopLoss,
+            },
+            Case {
+                name: "http_metadata_failoverable_false_stops_without_ban",
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Stopped by kernel metadata","details":[{"metadata":{"failoverable":"false"}}]}}"#,
+                stream_req: false,
+                expect: Expect::StopNoSwitch,
             },
         ];
 
@@ -5487,7 +5919,7 @@ mod tests {
             content_type: a_ct,
             body: a_body,
             stream_req: is_stream,
-            expect_failover_ok,
+            expect,
         } in cases
         {
             let a_hits = Arc::new(AtomicUsize::new(0));
@@ -5529,17 +5961,17 @@ mod tests {
 
             let b_hits = Arc::new(AtomicUsize::new(0));
             let b_hits_srv = Arc::clone(&b_hits);
-            let b_status = if expect_failover_ok {
+            let b_status = if expect == Expect::FailoverOk {
                 StatusCode::OK
             } else {
                 a_status
             };
-            let b_ct = if expect_failover_ok {
+            let b_ct = if expect == Expect::FailoverOk {
                 "text/event-stream"
             } else {
                 a_ct
             };
-            let b_body = if expect_failover_ok {
+            let b_body = if expect == Expect::FailoverOk {
                 Bytes::from_static(
                     b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK_FROM_B\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
                 )
@@ -5725,7 +6157,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            if expect_failover_ok {
+            if expect == Expect::FailoverOk {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
                     b_hits.load(Ordering::SeqCst),
@@ -5765,6 +6197,32 @@ mod tests {
                         panic!("{name}: unexpected FallbackToNode");
                     }
                 }
+            } else if expect == Expect::StopNoSwitch {
+                assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
+                assert_eq!(
+                    b_hits.load(Ordering::SeqCst),
+                    0,
+                    "{name}: non-failoverable 429 must not fail over"
+                );
+                assert_eq!(
+                    risk_store.bans.lock().unwrap().len(),
+                    0,
+                    "{name}: must never write 10m ban on a non-failoverable 429"
+                );
+                let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                    panic!("{name}: expected Immediate 429 pool_rate_limited");
+                };
+                assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS, "{name}");
+                assert!(
+                    String::from_utf8_lossy(&resp.body)
+                        .contains(crate::unified::CLIENT_POOL_RATE_LIMITED_MESSAGE),
+                    "{name}"
+                );
+                assert_eq!(
+                    log_sink.attempts.lock().unwrap().len(),
+                    1,
+                    "{name}: non-failoverable 429 must enqueue one RequestAttemptRow"
+                );
             } else {
                 assert_eq!(a_hits.load(Ordering::SeqCst), 1, "{name}: genv-a hit");
                 assert_eq!(
@@ -6662,6 +7120,7 @@ mod tests {
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
                 daily_session_creations: vec![],
+                ..Default::default()
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6702,6 +7161,7 @@ mod tests {
                     is_fable_model: false,
                     model_group: None,
                     bypass_model_group_quota: false,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -6718,6 +7178,7 @@ mod tests {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let mut fleet = MockFleetStore {
@@ -8049,7 +8510,10 @@ mod tests {
             panic!("expected generic stream");
         };
         let _ = chat_stream.body_rx.recv().await.unwrap();
-        assert_eq!(engine.health().active_session_gates, 1);
+        // Derived stateless Claude sessions decouple cache affinity from strict SessionGate FIFO
+        // by default (matching Gemini & Codex), while holding an active lease.
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 0);
 
         // 6. [BUG-Q5 + Q6] A second concurrent OpenAI Chat request sharing the SAME `"user"`
         //    field (`shared-tenant-user-99`) AND same opening prompt, but DIFFERENT system prompt,
@@ -8084,8 +8548,40 @@ mod tests {
         .expect("second workspace must succeed");
         assert!(matches!(chat_out_2, UnifiedExecutionOutcome::Immediate(_)));
 
-        // Drop generic stream client -> immediate release via `tx.closed()`.
+        // Drop generic stream client -> immediate lease release via `tx.closed()`.
         drop(chat_stream.body_rx);
+        wait_until_zero_leases(&engine, 500).await;
+        assert_eq!(engine.health().active_session_gates, 0);
+
+        // 6b. Explicit `x-session-id` on generic OpenAI Chat -> Anthropic stream holds SessionGate
+        //     and releases BOTH lease & SessionGate immediately when client disconnects.
+        let mut explicit_hdrs = HeaderMap::new();
+        explicit_hdrs.insert(
+            "x-session-id",
+            HeaderValue::from_static("explicit-generic-chat-sid-1"),
+        );
+        let chat_out_explicit = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-chat-generic-explicit"),
+                endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+                method: "POST".to_owned(),
+                path: "/v1/chat/completions".to_owned(),
+                headers: explicit_hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&chat_body).unwrap()),
+                api_key: sample_api_key(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut explicit_stream) = chat_out_explicit else {
+            panic!("expected generic explicit stream");
+        };
+        let _ = explicit_stream.body_rx.recv().await.unwrap();
+        assert_eq!(engine.health().active_leases, 1);
+        assert_eq!(engine.health().active_session_gates, 1);
+        drop(explicit_stream.body_rx);
         wait_until_zero_leases(&engine, 500).await;
         assert_eq!(engine.health().active_session_gates, 0);
 

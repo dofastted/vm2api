@@ -1,29 +1,10 @@
 import { useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import {
-  Check,
-  Copy,
-  Fingerprint,
-  Globe,
-  Monitor,
-  RotateCcw,
-} from 'lucide-react'
+import { Check, Copy, Fingerprint, Globe, Monitor } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
 import type {
   GeminiComputerGeo,
   GeminiComputerProfile,
@@ -34,7 +15,6 @@ import {
   type GeminiProxy,
   type GeminiTelemetryOverride,
   patchGeminiEnvironmentTelemetry,
-  resetGeminiEnvironmentFingerprint,
   syncGeminiEnvironment,
   unwrapGeminiEnvironment,
   useGeminiMutation,
@@ -280,7 +260,6 @@ export function GeminiIdentitySection({
   globalTelemetryEnabled?: boolean
 }) {
   const client = useQueryClient()
-  const [resetDialogOpen, setResetDialogOpen] = useState(false)
 
   const override = resolveTelemetryOverride(environment.telemetry_enabled)
   const effectiveTelemetry = resolveEffectiveTelemetry(
@@ -306,21 +285,6 @@ export function GeminiIdentitySection({
       toast.error(err.message || '更新单账号 Clearcut 遥测失败'),
   })
 
-  const resetFingerprint = useGeminiMutation({
-    mutationFn: () => resetGeminiEnvironmentFingerprint(environment.id),
-    onSuccess: async (payload) => {
-      const updated = unwrapGeminiEnvironment(payload)
-      if (updated) {
-        await syncGeminiEnvironment(client, updated)
-      } else {
-        await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      }
-      setResetDialogOpen(false)
-      toast.success('已重置硬件指纹并同步宿主环境')
-    },
-    onError: (err: Error) => toast.error(err.message || '重置硬件指纹失败'),
-  })
-
   const profile = environment.computer_profile ?? null
   const device = profile?.device ?? null
   const egress = resolveEgressSummary(profile, proxy)
@@ -333,8 +297,7 @@ export function GeminiIdentitySection({
     device?.device_fingerprint ||
     device?.source_profile
   )
-  const controlsDisabled =
-    busy || updateTelemetry.isPending || resetFingerprint.isPending
+  const controlsDisabled = busy || updateTelemetry.isPending
 
   return (
     <section
@@ -358,45 +321,6 @@ export function GeminiIdentitySection({
             {effectiveTelemetry ? '遥测生效：开启' : '遥测生效：关闭'}
           </Badge>
         </div>
-        <AlertDialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
-          <AlertDialogTrigger asChild>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='h-7 gap-1 px-2.5 text-xs'
-              disabled={controlsDisabled}
-            >
-              <RotateCcw className='size-3' />
-              重置硬件指纹
-            </Button>
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>确认重置硬件指纹？</AlertDialogTitle>
-              <AlertDialogDescription>
-                将为账号「{environment.name || environment.id}
-                」重新生成一套全新的原生 {platformLabel} 电脑特征（hostname、MAC
-                地址、硬件标识）与新的{' '}
-                installation_id，并重载宿主实例；绑定的出口代理与地理配置保持不变。
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={resetFingerprint.isPending}>
-                取消
-              </AlertDialogCancel>
-              <AlertDialogAction
-                disabled={resetFingerprint.isPending}
-                onClick={(event) => {
-                  event.preventDefault()
-                  resetFingerprint.mutate(undefined)
-                }}
-              >
-                {resetFingerprint.isPending ? '重置中…' : '确认重置'}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
       </div>
 
       <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2.5'>
@@ -538,8 +462,7 @@ export function GeminiIdentitySection({
         </div>
       ) : (
         <p className='rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground'>
-          尚未生成原生 Windows
-          电脑指纹摘要；刷新账号或点击「重置硬件指纹」后自动生成。
+          尚未生成原生 Windows 电脑指纹摘要；刷新账号后自动生成。
         </p>
       )}
     </section>

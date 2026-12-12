@@ -115,6 +115,7 @@ impl LeaseGuard {
             quota_headers,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         })
     }
 
@@ -133,6 +134,7 @@ impl LeaseGuard {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         })
     }
 
@@ -161,6 +163,11 @@ impl LeaseGuard {
             quota_headers: failure.quota_headers,
             cooldown_scope: failure.cooldown_scope,
             exit_id,
+            wording_only_ban: failure.wording_only_ban,
+            upstream_reason: failure.upstream_reason,
+            action_url: failure.action_url,
+            html_or_edge_403: failure.html_or_edge_403,
+            quota_exhausted_confirmed: failure.quota_exhausted_confirmed,
         })
     }
 
@@ -221,6 +228,7 @@ impl Drop for LeaseGuard {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: self.exit_id.take(),
+                ..Default::default()
             });
         }
     }
@@ -299,6 +307,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine
     }
@@ -335,6 +344,7 @@ mod tests {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
 
         let acq2: AcquireRequest = serde_json::from_value(serde_json::json!({
@@ -368,6 +378,7 @@ mod tests {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         });
 
         // Because both guards propagated the same `proxy-exit-shared` exit_id, PoisonTracker

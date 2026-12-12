@@ -54,8 +54,8 @@ pub const SETTING_KEY_CREDENTIALS: &str = "google_ai_plan_credentials";
 pub const SETTING_KEY_STANDALONE_ENVS: &str = "google_ai_plan_envs";
 pub const SETTING_KEY_GEMINI_SLOT_PREFS: &str = "gemini_slot_prefs";
 
-/// Proactive token refresh lead time (5 minutes before access token expiry, matching pi#12614).
-pub const PROACTIVE_REFRESH_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// Proactive token refresh lead time (1 minute before access token expiry).
+pub const PROACTIVE_REFRESH_WINDOW_MS: u64 = 60 * 1000;
 
 const HKDF_INFO: &[u8] = b"vm2api-google-ai-plan-cred-v1";
 const HKDF_SALT: &[u8] = b"vm2api-google-ai-plan-salt-v1";
@@ -684,7 +684,7 @@ impl GoogleAiPlanStore {
             .clone()
     }
 
-    /// Returns a valid OAuth Bearer access token for `env_id`, proactively refreshing 5 minutes
+    /// Returns a valid OAuth Bearer access token for `env_id`, proactively refreshing 1 minute
     /// before expiry under a per-account async lock so concurrent requests never double-refresh.
     pub async fn get_valid_access_token(
         &self,
@@ -2865,6 +2865,118 @@ mod tests {
         assert_eq!(
             store.resolve_effective_transport("solo-eff", &disabled_cfg),
             GoogleAiPlanDefaultTransport::GoogleAiPlan
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proactive_refresh_only_within_one_minute_before_expiry() {
+        let dir = temp_data_dir("proactive-window");
+        let store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+        let token_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&token_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            let body = json!({
+                                "access_token": format!("refreshed-tok-{n}"),
+                                "expires_in": 3600
+                            })
+                            .to_string();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        store.set_token_url_override(Some(format!("http://127.0.0.1:{port}/token")));
+        let cfg = GoogleAiPlanConfig::default()
+            .apply_validated_patch(&json!({
+                "oauth_client_id": "test-win-cid",
+                "oauth_client_secret": "test-win-csec"
+            }))
+            .unwrap();
+        let http_client = reqwest::Client::new();
+
+        // 90s before expiry: outside 1-minute window -> must reuse existing token with 0 /token hits.
+        store
+            .save_credential(
+                "env-win",
+                StoredGoogleAiPlanCredential {
+                    access_token: "fresh-90s-tok".to_owned(),
+                    refresh_token: "rt-win".to_owned(),
+                    expires_at_ms: current_time_ms().saturating_add(90_000),
+                    dpop_key: generate_dpop_key().unwrap(),
+                    dpop_nonce: None,
+                    granted_scopes: vec!["openid".to_owned()],
+                    email: Some("win@ultra.test".to_owned()),
+                    sub: None,
+                    reauth_required: false,
+                    last_error: None,
+                    updated_at_ms: current_time_ms(),
+                },
+            )
+            .await
+            .unwrap();
+        let tok_outside = store
+            .get_valid_access_token("env-win", &http_client, &cfg, false)
+            .await
+            .unwrap();
+        assert_eq!(tok_outside, "fresh-90s-tok");
+        assert_eq!(
+            token_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "token expiring in 90s MUST NOT refresh outside 60s window"
+        );
+
+        // 45s before expiry: inside 1-minute window -> proactively refreshes once.
+        store
+            .save_credential(
+                "env-win",
+                StoredGoogleAiPlanCredential {
+                    access_token: "expiring-45s-tok".to_owned(),
+                    refresh_token: "rt-win".to_owned(),
+                    expires_at_ms: current_time_ms().saturating_add(45_000),
+                    dpop_key: generate_dpop_key().unwrap(),
+                    dpop_nonce: None,
+                    granted_scopes: vec!["openid".to_owned()],
+                    email: Some("win@ultra.test".to_owned()),
+                    sub: None,
+                    reauth_required: false,
+                    last_error: None,
+                    updated_at_ms: current_time_ms(),
+                },
+            )
+            .await
+            .unwrap();
+        let tok_inside = store
+            .get_valid_access_token("env-win", &http_client, &cfg, false)
+            .await
+            .unwrap();
+        assert_eq!(tok_inside, "refreshed-tok-1");
+        assert_eq!(
+            token_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "token expiring in 45s MUST proactively refresh inside 60s window"
         );
 
         let _ = fs::remove_dir_all(&dir);

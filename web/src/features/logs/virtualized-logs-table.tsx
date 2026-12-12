@@ -432,7 +432,11 @@ function LogRow({
           style={columnStyles.reasoningEffort}
           className='logs-text-mono relative z-20 overflow-visible px-1.5 font-mono'
         >
-          <ThinkingEffortDisplay effort={row.reasoningEffort} />
+          <ThinkingEffortDisplay
+            effort={row.reasoningEffort}
+            actualEffort={row.actualReasoningEffort}
+            actualResponseModel={row.actualResponseModel}
+          />
         </div>
       )}
       {hidden('tokens') ? null : (
@@ -792,8 +796,12 @@ function MobileLogRow({
               <ArrowRight className='h-2.5 w-2.5' />
             </Badge>
           ) : null}
-          {row.reasoningEffort ? (
-            <ThinkingEffortBadge effort={row.reasoningEffort} />
+          {row.reasoningEffort || row.actualReasoningEffort ? (
+            <ThinkingEffortBadge
+              effort={row.reasoningEffort}
+              actualEffort={row.actualReasoningEffort}
+              actualResponseModel={row.actualResponseModel}
+            />
           ) : null}
         </div>
         {hidden('provider') ? null : (
@@ -1331,7 +1339,7 @@ export function VirtualizedLogsTable({
                   <HeadCell
                     col='reasoningEffort'
                     style={columnStyles.reasoningEffort}
-                    title='发往槽位的思考强度，含模型缺省'
+                    title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
                     isResizing={resizingCol === 'reasoningEffort'}
                     onResizePointerDown={handleResizePointerDown}
                     onResizeDoubleClick={handleResizeDoubleClick}

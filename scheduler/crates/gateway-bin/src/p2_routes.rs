@@ -1327,6 +1327,7 @@ fn default_claude_seed_models() -> Vec<Value> {
 fn default_gpt_seed_models() -> Vec<Value> {
     let mut out = Vec::new();
     for (id, display) in [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
         ("gpt-6.2-astra", "GPT-6.2 Astra"),
         ("gpt-6.2-sol", "GPT-6.2 Sol"),
         ("gpt-6-astra", "GPT-6 Astra"),
@@ -1432,18 +1433,18 @@ fn default_gemini_seed_models() -> Vec<Value> {
         ),
         ("gemini-3.1-flash-image", "Nano Banana 2", false, &[]),
         (
-            "ag-claude-opus-4-6",
+            "anti-claude-opus-4-6",
             "Claude Opus 4.6",
             true,
             &["low", "medium", "high", "xhigh"],
         ),
         (
-            "ag-claude-sonnet-4-6",
+            "anti-claude-sonnet-4-6",
             "Claude Sonnet 4.6",
             true,
             &["low", "medium", "high"],
         ),
-        ("ag-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
+        ("anti-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
         (
             "ag-gpt-oss-120b-medium",
             "GPT-OSS 120B (Medium)",
@@ -1454,7 +1455,7 @@ fn default_gemini_seed_models() -> Vec<Value> {
     entries
         .iter()
         .map(|(id, display_name, thinking, efforts)| {
-            let owned_by = if id.starts_with("ag-claude-") {
+            let owned_by = if id.starts_with("anti-claude-") {
                 "anthropic"
             } else if id.starts_with("ag-gpt-") {
                 "openai"
@@ -1470,7 +1471,7 @@ fn default_gemini_seed_models() -> Vec<Value> {
                 "type": "model",
                 "display_name": display_name,
                 "owned_by": owned_by,
-                "family": if id.starts_with("ag-") { "antigravity" } else { "gemini" },
+                "family": if id.starts_with("anti-") || id.starts_with("ag-") { "antigravity" } else { "gemini" },
                 "enabled": true,
                 "source": "gemini-model-policy",
                 "capabilities": {
@@ -1515,15 +1516,29 @@ fn models_from_policy_setting(
         if cfg_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
+        let eff_id_owned: Option<String> = if source_name == "gemini-model-policy" {
+            if let Some(suffix) = id.strip_prefix("ag-claude-") {
+                let migrated = format!("anti-claude-{suffix}");
+                if models_obj.contains_key(&migrated) {
+                    continue;
+                }
+                Some(migrated)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_id = eff_id_owned.as_deref().unwrap_or(id.as_str());
         let family = cfg_obj
             .get("family")
             .and_then(Value::as_str)
             .unwrap_or(default_family);
-        let owned_by = if id.starts_with("ag-claude-") || family == "claude" {
+        let owned_by = if eff_id.starts_with("anti-claude-") || family == "claude" {
             "anthropic"
-        } else if family == "codex" || id.starts_with("ag-gpt-") || family == "openai" {
+        } else if family == "codex" || eff_id.starts_with("ag-gpt-") || family == "openai" {
             "openai"
-        } else if family == "gemini" || id.starts_with("gemini-") {
+        } else if family == "gemini" || eff_id.starts_with("gemini-") {
             "google"
         } else {
             default_owned_by
@@ -1532,10 +1547,10 @@ fn models_from_policy_setting(
             .get("display_name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(id.as_str());
+            .unwrap_or(eff_id);
         let sort = cfg_obj.get("sort").and_then(Value::as_i64).unwrap_or(100);
         let mut item = json!({
-            "id": id,
+            "id": eff_id,
             "object": "model",
             "type": "model",
             "display_name": display_name,
@@ -1669,7 +1684,10 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 || lower.starts_with("o4")
         }
         NodeType::GeminiEnv => {
-            lower.starts_with("gemini-") || lower.starts_with("ag-") || lower == "nano-banana-2"
+            lower.starts_with("gemini-")
+                || lower.starts_with("anti-claude-")
+                || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+                || lower == "nano-banana-2"
         }
         NodeType::ApiEndpoint => {
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
@@ -1678,7 +1696,10 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
             } else if proto.eq_ignore_ascii_case("openai") {
                 lower.starts_with("gpt-") || lower.starts_with("codex-")
             } else if proto.eq_ignore_ascii_case("gemini") {
-                lower.starts_with("gemini-") || lower.starts_with("ag-") || lower == "nano-banana-2"
+                lower.starts_with("gemini-")
+                    || lower.starts_with("anti-claude-")
+                    || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+                    || lower == "nano-banana-2"
             } else {
                 true
             }
@@ -2708,6 +2729,7 @@ pub async fn handle_user_usage(
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         }
     };
 
@@ -3256,6 +3278,8 @@ struct ActionAcquireSpec<'a> {
     default_pool: &'static str,
     jev_downgrade_pool_id: Option<CompactString>,
     exclude_nodes: Vec<NodeKey>,
+    transient_tried_nodes: Vec<NodeKey>,
+    force_no_queue: bool,
     session_id_override: Option<CompactString>,
 }
 
@@ -3292,6 +3316,8 @@ fn build_action_acquire_request(
         default_pool,
         jev_downgrade_pool_id,
         exclude_nodes,
+        transient_tried_nodes,
+        force_no_queue,
         session_id_override,
     } = spec;
     let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
@@ -3331,9 +3357,12 @@ fn build_action_acquire_request(
     } else {
         Vec::new()
     };
-    let no_queue = !header_trimmed(headers, "x-vm2api-queue")
-        .or_else(|| header_trimmed(headers, "x-allow-queue"))
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let no_queue = force_no_queue
+        || header_trimmed(headers, "x-no-queue")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || header_trimmed(headers, "x-vm2api-queue")
+            .or_else(|| header_trimmed(headers, "x-allow-queue"))
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
     let (session_id, is_ephemeral_probe) =
         resolve_action_session_identity(headers, session_id_override, &request_id);
 
@@ -3367,6 +3396,7 @@ fn build_action_acquire_request(
         is_admin_diagnostic: false,
         pin_node_key: None,
         exclude_nodes,
+        transient_tried_nodes,
         keep_pin_on_model_gate: false,
         model_gated_node_keys: Vec::new(),
         skip_session_gate: false,
@@ -3378,12 +3408,31 @@ fn build_action_acquire_request(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
+        ..Default::default()
     }
 }
 
 fn schedule_error_to_response(err: ScheduleError) -> Response {
-    let status = err.http_status_code();
-    let (code_str, details_json) = summarize_schedule_error(&err);
+    let is_model_unsupported = matches!(
+        &err,
+        ScheduleError::PoolExhausted { explain, .. }
+            if !explain.excluded.is_empty()
+                && explain.order.is_empty()
+                && explain
+                    .excluded
+                    .iter()
+                    .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
+    );
+    let is_queue_full = matches!(&err, ScheduleError::PoolQueueFull { .. });
+    let (status, code_str) = if is_model_unsupported {
+        (404, "model_not_found".to_owned())
+    } else if is_queue_full {
+        (503, "pool_capacity_exhausted".to_owned())
+    } else {
+        let (orig_code, _) = summarize_schedule_error(&err);
+        (err.http_status_code(), orig_code)
+    };
+    let (_, details_json) = summarize_schedule_error(&err);
     let body = json!({
         "error": {
             "type": if status == 403 { "permission_error" } else if status == 429 { "rate_limit_error" } else if status >= 500 { "api_error" } else { "invalid_request_error" },
@@ -3397,7 +3446,8 @@ fn schedule_error_to_response(err: ScheduleError) -> Response {
         Json(body),
     )
         .into_response();
-    if let Some(sec) = err.retry_after_sec() {
+    let retry_after = err.retry_after_sec().or_else(|| is_queue_full.then_some(1));
+    if let Some(sec) = retry_after {
         if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, hv);
         }
@@ -3443,11 +3493,13 @@ fn action_failure_report(
     msg: Option<&str>,
     retry_after: Option<u64>,
     exit_id: Option<String>,
+    quota_headers: Option<scheduler_proto::QuotaHeaders>,
 ) -> FailureReport {
     let error_class = match status {
         429 => ErrorClass::RateLimit429,
         529 => ErrorClass::Overloaded529,
         401 | 403 => ErrorClass::AuthError,
+        402 => ErrorClass::QuotaExhausted,
         400..=499 => ErrorClass::Client4xx,
         0 => ErrorClass::Transport,
         _ => ErrorClass::Server5xx,
@@ -3458,9 +3510,10 @@ fn action_failure_report(
         error_signature: code.map(str::to_owned),
         error_message: msg.map(str::to_owned),
         retry_after_sec: retry_after,
-        quota_headers: None,
+        quota_headers,
         cooldown_scope: None,
         exit_id,
+        ..Default::default()
     }
 }
 
@@ -3475,6 +3528,88 @@ fn parse_retry_after_header(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
+}
+
+fn classify_action_failed_node(
+    node_key: NodeKey,
+    status_u16: u16,
+    queue_recovered: bool,
+    counts: &std::collections::HashMap<NodeKey, usize>,
+    hard: &mut Vec<NodeKey>,
+    transient: &mut Vec<NodeKey>,
+) {
+    let is_hard = matches!(status_u16, 401 | 403 | 404);
+    let repeat_exhausted = queue_recovered || counts.get(&node_key).copied().unwrap_or(0) >= 2;
+    if is_hard || repeat_exhausted {
+        if !hard.contains(&node_key) {
+            hard.push(node_key);
+        }
+    } else if !transient.contains(&node_key) {
+        transient.push(node_key);
+    }
+}
+
+fn build_sanitized_codex_op_headers(
+    headers: &HeaderMap,
+    sanitize_identity: bool,
+    vm_id: &str,
+) -> BTreeMap<String, String> {
+    let mut op_headers = BTreeMap::new();
+    if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata") {
+        let clean_meta = if sanitize_identity {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&v) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    for k in [
+                        "turn_id",
+                        "thread_id",
+                        "session_id",
+                        "window_id",
+                        "installation_id",
+                    ] {
+                        obj.remove(k);
+                    }
+                }
+                serde_json::to_string(&parsed).unwrap_or(v)
+            } else {
+                v
+            }
+        } else {
+            v
+        };
+        op_headers.insert("x-codex-turn-metadata".to_owned(), clean_meta);
+    }
+    if let Some(v) = header_trimmed(headers, "x-codex-image-turn-id") {
+        let turn_val = if sanitize_identity {
+            gateway_proto::uuid_from_seed(&format!("codex-image-turn:{v}:{vm_id}")).to_string()
+        } else {
+            v
+        };
+        op_headers.insert("x-codex-image-turn-id".to_owned(), turn_val);
+    }
+    op_headers
+}
+
+fn desensitize_action_terminal_outcome(
+    status: StatusCode,
+    headers: &mut HeaderMap,
+    payload: &mut Value,
+    panel_diagnostics: bool,
+) -> StatusCode {
+    if panel_diagnostics || !matches!(status.as_u16(), 429 | 529) {
+        return status;
+    }
+    let ra = parse_retry_after_header(headers).unwrap_or(5).max(1);
+    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+        headers.insert(header::RETRY_AFTER, hv);
+    }
+    *payload = json!({
+        "error": {
+            "type": "api_error",
+            "code": "pool_capacity_exhausted",
+            "message": "All candidate upstream capacity is currently saturated; please retry shortly.",
+        }
+    });
+    StatusCode::SERVICE_UNAVAILABLE
 }
 
 fn prepare_redacted_action_body(
@@ -3968,24 +4103,28 @@ async fn execute_codex_account_op_with_failover(
         model,
         outbound_body,
         jev_downgrade_pool_id,
-        mut exclude_nodes,
+        exclude_nodes,
     } = spec;
     let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
-    let max_attempts = max_switches.saturating_add(1).min(8);
+    let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
-    let mut op_headers = BTreeMap::new();
-    if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata") {
-        op_headers.insert("x-codex-turn-metadata".to_owned(), v);
-    }
-    if let Some(v) = header_trimmed(headers, "x-codex-image-turn-id") {
-        op_headers.insert("x-codex-image-turn-id".to_owned(), v);
-    }
-
+    let mut hard_exclude_nodes = exclude_nodes;
+    let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
+    let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
+        std::collections::HashMap::new();
+    let mut queue_recovered = false;
     let mut active_lease: Option<LeaseGuard> = None;
-    let mut last_outcome: Option<(StatusCode, HeaderMap, Value, String, String)> = None;
+    let mut last_outcome: Option<(
+        StatusCode,
+        HeaderMap,
+        Value,
+        String,
+        String,
+        Option<scheduler_proto::QuotaHeaders>,
+    )> = None;
     let mut attempts_done: u32 = 0;
 
     for attempt_idx in 1..=max_attempts {
@@ -4001,14 +4140,16 @@ async fn execute_codex_account_op_with_failover(
                 model,
                 default_pool: "__virtual_codex__",
                 jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
-                exclude_nodes: exclude_nodes.clone(),
+                exclude_nodes: hard_exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried_nodes.clone(),
+                force_no_queue: queue_recovered,
                 session_id_override: session_override.clone(),
             },
         );
         let acquired = if let Some(prev_guard) = active_lease.take() {
-            let (st_code, fail_code, fail_msg, ra) = last_outcome
+            let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                 .as_ref()
-                .map(|(st, hdrs, val, _, _)| {
+                .map(|(st, hdrs, val, _, _, qh)| {
                     (
                         st.as_u16(),
                         val.get("error")
@@ -4020,9 +4161,10 @@ async fn execute_codex_account_op_with_failover(
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         parse_retry_after_header(hdrs),
+                        qh.clone(),
                     )
                 })
-                .unwrap_or((502, Some("upstream_transport".to_owned()), None, None));
+                .unwrap_or((502, Some("upstream_transport".to_owned()), None, None, None));
             let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
             let fail = action_failure_report(
                 st_code,
@@ -4030,6 +4172,7 @@ async fn execute_codex_account_op_with_failover(
                 fail_msg.as_deref(),
                 ra,
                 prev_exit_id,
+                prev_qh,
             );
             match prev_guard.switch_to(fail, req_acq).await {
                 Ok((next, next_guard)) => {
@@ -4037,7 +4180,7 @@ async fn execute_codex_account_op_with_failover(
                     next
                 }
                 Err(sched_err) => {
-                    if let Some((st, hdrs, val, vm_id, acct_id)) = last_outcome.take() {
+                    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
                         return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
                     }
                     return Err(schedule_error_to_response(sched_err));
@@ -4059,7 +4202,12 @@ async fn execute_codex_account_op_with_failover(
 
         attempts_done = attempt_idx as u32;
         let node = &acquired.selected_node;
-        exclude_nodes.push(node.node_key.clone());
+        *node_attempt_counts
+            .entry(node.node_key.clone())
+            .or_insert(0) += 1;
+        if acquired.explain.affinity.why == Some(scheduler_proto::AffinityWhy::PoolFullQueueWake) {
+            queue_recovered = true;
+        }
         let vm = dp
             .fleet_store
             .get_vm(node.node_id.as_str())
@@ -4074,6 +4222,11 @@ async fn execute_codex_account_op_with_failover(
         if let Some(ref mut guard) = active_lease {
             guard.set_exit_id(vm_exit_id.clone());
         }
+        let op_headers = build_sanitized_codex_op_headers(
+            headers,
+            attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            &vm_id,
+        );
         let acct_ref = codex_account_ref(&vm).to_owned();
         let env_gen = resolve_codex_env_generation(dp, &vm).await;
 
@@ -4107,13 +4260,30 @@ async fn execute_codex_account_op_with_failover(
                             e.to_string(),
                         )
                     })?;
+                let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                let qh = if !resp.status.is_success() {
+                    let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                        &dp.engine,
+                        node.node_key.clone(),
+                        resp.status,
+                        &resp.headers,
+                        Some(&raw_text),
+                    );
+                    gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                        &resp.headers,
+                        Some(&raw_text),
+                        dp.engine.now_ms(),
+                    )
+                } else {
+                    None
+                };
                 let parsed: Value = match serde_json::from_slice(&raw) {
                     Ok(v) => v,
                     Err(_) if resp.status == StatusCode::SERVICE_UNAVAILABLE => json!({
                         "error": {
                             "type": "api_error",
                             "code": "upstream_503",
-                            "message": String::from_utf8_lossy(&raw).chars().take(300).collect::<String>(),
+                            "message": raw_text.chars().take(300).collect::<String>(),
                         }
                     }),
                     Err(_) => {
@@ -4126,6 +4296,7 @@ async fn execute_codex_account_op_with_failover(
                                     None,
                                     None,
                                     vm_exit_id.clone(),
+                                    qh,
                                 ),
                                 None,
                             );
@@ -4142,9 +4313,14 @@ async fn execute_codex_account_op_with_failover(
                     }
                 };
 
-                if !is_failoverable_action_status(resp.status) || attempt_idx == max_attempts {
+                let can_failover = is_failoverable_action_status(resp.status)
+                    && gateway_upstream::quota_headers::should_failover_header_or_body(
+                        &resp.headers,
+                        Some(&raw_text),
+                    ) != Some(false);
+                if !can_failover || attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
-                        if !is_failoverable_action_status(resp.status) {
+                        if resp.status.is_success() || !is_failoverable_action_status(resp.status) {
                             guard.commit();
                             guard.release_ok(None, None, None);
                         } else {
@@ -4161,6 +4337,7 @@ async fn execute_codex_account_op_with_failover(
                                     None,
                                     ra,
                                     vm_exit_id.clone(),
+                                    qh,
                                 ),
                                 None,
                             );
@@ -4175,7 +4352,15 @@ async fn execute_codex_account_op_with_failover(
                         attempts_done,
                     ));
                 }
-                last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_ref));
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    resp.status.as_u16(),
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
+                last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_ref, qh));
             }
             Err(e) => {
                 if attempt_idx == max_attempts {
@@ -4188,6 +4373,7 @@ async fn execute_codex_account_op_with_failover(
                                 Some(&e.to_string()),
                                 None,
                                 vm_exit_id.clone(),
+                                None,
                             ),
                             None,
                         );
@@ -4199,6 +4385,14 @@ async fn execute_codex_account_op_with_failover(
                         e.to_string(),
                     ));
                 }
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    502,
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
                 last_outcome = Some((
                     StatusCode::BAD_GATEWAY,
                     HeaderMap::new(),
@@ -4211,12 +4405,13 @@ async fn execute_codex_account_op_with_failover(
                     }),
                     vm_id,
                     acct_ref,
+                    None,
                 ));
             }
         }
     }
 
-    if let Some((st, hdrs, val, vm_id, acct_id)) = last_outcome {
+    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome {
         Ok((st, hdrs, val, vm_id, acct_id, attempts_done))
     } else {
         Err(localized_error_response(
@@ -4358,7 +4553,7 @@ async fn handle_alpha_search_inner(
             Err(resp) => return resp,
         };
 
-    let (status, up_headers, mut payload, vm_id, account_id, attempts) =
+    let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
             &api_key,
@@ -4382,6 +4577,14 @@ async fn handle_alpha_search_inner(
     if redaction_enabled {
         NativeRedactor::restore_json_value(&mut payload, &id_map);
     }
+    let panel_diagnostics =
+        gateway_upstream::unified::is_panel_diagnostics_request(&api_key, &parts.headers);
+    status = desensitize_action_terminal_outcome(
+        status,
+        &mut up_headers,
+        &mut payload,
+        panel_diagnostics,
+    );
     let err_code = if status.is_success() {
         None
     } else {
@@ -4644,11 +4847,22 @@ async fn handle_images_inner(
             .config()
             .resolve_gemini_max_switches(&routing.raw)
             .max(1);
-        let max_attempts = max_switches.saturating_add(1).min(8);
+        let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
 
-        let mut exclude_nodes: Vec<NodeKey> = Vec::new();
+        let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
+        let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
+        let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
+            std::collections::HashMap::new();
+        let mut queue_recovered = false;
         let mut active_lease: Option<LeaseGuard> = None;
-        let mut last_outcome: Option<(StatusCode, HeaderMap, Value, String, String)> = None;
+        let mut last_outcome: Option<(
+            StatusCode,
+            HeaderMap,
+            Value,
+            String,
+            String,
+            Option<scheduler_proto::QuotaHeaders>,
+        )> = None;
         let mut attempts_done: u32 = 0;
 
         for attempt_idx in 1..=max_attempts {
@@ -4664,14 +4878,16 @@ async fn handle_images_inner(
                     model: &effective_model,
                     default_pool: "__virtual_gemini__",
                     jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
-                    exclude_nodes: exclude_nodes.clone(),
+                    exclude_nodes: hard_exclude_nodes.clone(),
+                    transient_tried_nodes: transient_tried_nodes.clone(),
+                    force_no_queue: queue_recovered,
                     session_id_override: None,
                 },
             );
             let acquired = if let Some(prev_guard) = active_lease.take() {
-                let (st_code, fail_code, fail_msg, ra) = last_outcome
+                let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                     .as_ref()
-                    .map(|(st, hdrs, val, _, _)| {
+                    .map(|(st, hdrs, val, _, _, qh)| {
                         (
                             st.as_u16(),
                             val.get("error")
@@ -4683,9 +4899,16 @@ async fn handle_images_inner(
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
                             parse_retry_after_header(hdrs),
+                            qh.clone(),
                         )
                     })
-                    .unwrap_or((502, Some("gemini_inference_failed".to_owned()), None, None));
+                    .unwrap_or((
+                        502,
+                        Some("gemini_inference_failed".to_owned()),
+                        None,
+                        None,
+                        None,
+                    ));
                 let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
                 let fail = action_failure_report(
                     st_code,
@@ -4693,6 +4916,7 @@ async fn handle_images_inner(
                     fail_msg.as_deref(),
                     ra,
                     prev_exit_id,
+                    prev_qh,
                 );
                 match prev_guard.switch_to(fail, req_acq).await {
                     Ok((next, next_guard)) => {
@@ -4722,7 +4946,14 @@ async fn handle_images_inner(
 
             attempts_done = attempt_idx as u32;
             let node = &acquired.selected_node;
-            exclude_nodes.push(node.node_key.clone());
+            *node_attempt_counts
+                .entry(node.node_key.clone())
+                .or_insert(0) += 1;
+            if acquired.explain.affinity.why
+                == Some(scheduler_proto::AffinityWhy::PoolFullQueueWake)
+            {
+                queue_recovered = true;
+            }
             let vm_rec = dp.fleet_store.get_vm(node.node_id.as_str());
             let vm_exit_id = vm_rec.as_deref().and_then(VmRuntimeRecord::exit_id);
             if let Some(ref mut guard) = active_lease {
@@ -4774,18 +5005,42 @@ async fn handle_images_inner(
                         Ok(b) => b,
                         Err(r) => return r,
                     };
+                    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                    let qh = if !resp.status.is_success() {
+                        let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                            &dp.engine,
+                            node.node_key.clone(),
+                            resp.status,
+                            &resp.headers,
+                            Some(&raw_text),
+                        );
+                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                            &resp.headers,
+                            Some(&raw_text),
+                            dp.engine.now_ms(),
+                        )
+                    } else {
+                        None
+                    };
                     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
                         json!({
                             "error": {
                                 "type": if resp.status.is_server_error() { "server_error" } else { "invalid_request_error" },
                                 "code": "gemini_inference_failed",
-                                "message": String::from_utf8_lossy(&raw).chars().take(300).collect::<String>(),
+                                "message": raw_text.chars().take(300).collect::<String>(),
                             }
                         })
                     });
-                    if !is_failoverable_action_status(resp.status) || attempt_idx == max_attempts {
+                    let can_failover = is_failoverable_action_status(resp.status)
+                        && gateway_upstream::quota_headers::should_failover_header_or_body(
+                            &resp.headers,
+                            Some(&raw_text),
+                        ) != Some(false);
+                    if !can_failover || attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
-                            if !is_failoverable_action_status(resp.status) {
+                            if resp.status.is_success()
+                                || !is_failoverable_action_status(resp.status)
+                            {
                                 guard.commit();
                                 guard.release_ok(None, None, None);
                             } else {
@@ -4802,15 +5057,25 @@ async fn handle_images_inner(
                                         None,
                                         ra,
                                         vm_exit_id.clone(),
+                                        qh.clone(),
                                     ),
                                     None,
                                 );
                             }
                         }
-                        last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id));
+                        last_outcome =
+                            Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
                         break;
                     }
-                    last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id));
+                    classify_action_failed_node(
+                        node.node_key.clone(),
+                        resp.status.as_u16(),
+                        queue_recovered,
+                        &node_attempt_counts,
+                        &mut hard_exclude_nodes,
+                        &mut transient_tried_nodes,
+                    );
+                    last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
                 }
                 Err(e) => {
                     if attempt_idx == max_attempts {
@@ -4823,6 +5088,7 @@ async fn handle_images_inner(
                                     Some(&e.to_string()),
                                     None,
                                     vm_exit_id.clone(),
+                                    None,
                                 ),
                                 None,
                             );
@@ -4834,6 +5100,14 @@ async fn handle_images_inner(
                             e.to_string(),
                         );
                     }
+                    classify_action_failed_node(
+                        node.node_key.clone(),
+                        502,
+                        queue_recovered,
+                        &node_attempt_counts,
+                        &mut hard_exclude_nodes,
+                        &mut transient_tried_nodes,
+                    );
                     last_outcome = Some((
                         StatusCode::BAD_GATEWAY,
                         HeaderMap::new(),
@@ -4846,12 +5120,14 @@ async fn handle_images_inner(
                         }),
                         vm_id,
                         acct_id,
+                        None,
                     ));
                 }
             }
         }
 
-        let Some((status, up_headers, mut payload, vm_id, acct_id)) = last_outcome else {
+        let Some((mut status, mut up_headers, mut payload, vm_id, acct_id, _)) = last_outcome
+        else {
             return localized_error_response(
                 WireProtocol::OpenAiResponses,
                 502,
@@ -4862,6 +5138,14 @@ async fn handle_images_inner(
         if redaction_enabled {
             NativeRedactor::restore_json_value(&mut payload, &id_map);
         }
+        let panel_diagnostics =
+            gateway_upstream::unified::is_panel_diagnostics_request(&api_key, &parts.headers);
+        status = desensitize_action_terminal_outcome(
+            status,
+            &mut up_headers,
+            &mut payload,
+            panel_diagnostics,
+        );
         let usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
         let err_code = if status.is_success() {
             None
@@ -5032,7 +5316,7 @@ async fn handle_images_inner(
     } else {
         "images_generate"
     };
-    let (status, up_headers, mut payload, vm_id, account_id, attempts) =
+    let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
             &api_key,
@@ -5056,6 +5340,14 @@ async fn handle_images_inner(
     if redaction_enabled {
         NativeRedactor::restore_json_value(&mut payload, &id_map);
     }
+    let panel_diagnostics =
+        gateway_upstream::unified::is_panel_diagnostics_request(&api_key, &parts.headers);
+    status = desensitize_action_terminal_outcome(
+        status,
+        &mut up_headers,
+        &mut payload,
+        panel_diagnostics,
+    );
     let usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
     let err_code = if status.is_success() {
         None
@@ -5116,6 +5408,14 @@ async fn handle_images_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
+        let models = default_gpt_seed_models();
+        assert_eq!(models[0]["id"], "gpt-6.3-astra");
+        assert_eq!(models[0]["display_name"], "GPT-6.3 Astra");
+        assert_eq!(models[0]["enabled"], true);
+    }
 
     #[test]
     fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and_extracts_search_queries()
@@ -5576,6 +5876,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             };
             if let Ok(exp) = engine.explain(req).await {
                 if let Some(sel) = exp.selected_node {
@@ -5662,6 +5963,7 @@ mod tests {
                 is_fable_model: false,
                 model_group: None,
                 bypass_model_group_quota: false,
+                ..Default::default()
             })
             .await
             .expect("pool_gemini_api explain must succeed with non-empty supported_models");

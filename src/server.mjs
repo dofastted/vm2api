@@ -261,7 +261,12 @@ import { createImportCommit } from './lib/oauth/import-commit.mjs'
 import { createHandleProtocol } from './lib/protocol/handle-protocol.mjs'
 import { createHandleAgentSessions } from './lib/protocol/handle-agent-sessions.mjs'
 import { createResponsesWsHandler } from './lib/protocol/responses-ws.mjs'
-import { countTokensEnabled, handleUserCountTokens, handleUserUsage } from './lib/protocol/user-count-tokens.mjs'
+import {
+  COUNT_TOKENS_MODES,
+  countTokensEnabled,
+  handleUserCountTokens,
+  handleUserUsage,
+} from './lib/protocol/user-count-tokens.mjs'
 import { createKeySelfHandler, KEY_SELF_PATHS } from './lib/protocol/key-self.mjs'
 import { createPanelHandler, syncInstalledKernels } from './lib/admin/panel-routes.mjs'
 import { IntegrationTokenStore } from './lib/admin/integration-tokens.mjs'
@@ -1445,6 +1450,13 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
       poolScheduler?.clearAuthCooldownFor?.(vmId, accountId)
       poolScheduler?.clearGrantRevokeCooldownFor?.(vmId, accountId)
     } catch {}
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: 200,
+      })
+      .catch(() => {})
   } else if (published.refresh_class !== 'retryable') {
     try {
       markVmRefreshError(vmPath, result, {
@@ -1455,6 +1467,16 @@ async function refreshWorkerCredentialForVm({ vmId, vmPath, homeDir, vm, force =
     try {
       invalidateLiveCredentialCache()
     } catch {}
+    const errCode =
+      result?.error?.code || result?.error_code || (published.refresh_class === 'fatal' ? 'oauth_revoked' : null)
+    void schedulerRuntime
+      ?.observeCredentialHealth?.({
+        node_key: formatNodeKey('claude_vm', vmId),
+        source: 'refresh',
+        http_status: Number(result?.status) || 400,
+        ...(errCode ? { error_code: String(errCode) } : {}),
+      })
+      .catch(() => {})
   }
   return published
 }
@@ -2810,6 +2832,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/v1/meta') {
+      const ctOpen = countTokensEnabled(routingConfig)
       return json(res, 200, {
         base_url: cfg.base_url,
         rewrite_default: cfg.rewrite.enabled,
@@ -2820,6 +2843,7 @@ const server = http.createServer(async (req, res) => {
           chat_completions: '/v1/chat/completions',
           responses: '/v1/responses',
           messages: '/v1/messages',
+          ...(ctOpen ? { count_tokens: '/v1/messages/count_tokens' } : {}),
           usage: '/v1/usage',
           me_quota: '/v1/me/quota',
           me_usage: '/v1/me/usage',
@@ -3193,7 +3217,7 @@ const pub = {
   rewrite_default: false,
   vm_id: cfg.vm.id,
   version: '2.1',
-  features: FEATURES,
+  features: [...FEATURES, 'count_tokens'],
   capabilities: GATEWAY_CAPABILITIES,
   limitations: LIMITATIONS,
   endpoints: {
@@ -3201,6 +3225,7 @@ const pub = {
     chat: publicEndpoint('/v1/chat/completions'),
     responses: publicEndpoint('/v1/responses'),
     messages: publicEndpoint('/v1/messages'),
+    count_tokens: publicEndpoint('/v1/messages/count_tokens'),
     usage: publicEndpoint('/v1/usage'),
     me_quota: publicEndpoint('/v1/me/quota'),
     me_usage: publicEndpoint('/v1/me/usage'),
@@ -3593,6 +3618,7 @@ server.listen(cfg.port, cfg.host, () => {
             lifecycleTracker,
             deadSlotReaper,
             getRoutingConfig: () => routingConfig,
+            getSchedulerRuntime: () => schedulerRuntime,
           })
         } catch {
           // Host daemon may be absent on non-Gemini installs; stay silent.
@@ -3600,7 +3626,8 @@ server.listen(cfg.port, cfg.host, () => {
           checkingGeminiAccounts = false
         }
       }
-      const checkTimer = setInterval(checkGemini, 60_000)
+      // Run every 30s so proactive 60s token-refresh checks reliably fire before agy's ~10s internal refresh.
+      const checkTimer = setInterval(checkGemini, 30_000)
       checkTimer.unref()
       onLeaderStop(() => clearInterval(checkTimer))
 

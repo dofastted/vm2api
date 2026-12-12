@@ -127,7 +127,7 @@ export function RiskFeed({
                       u400Action
                         ? formatUpstream400ActionLabel(
                           u400Action,
-                          row.error_details as Record<string, unknown> | null
+                          row.errorDetails
                         )
                         : undefined
                     }

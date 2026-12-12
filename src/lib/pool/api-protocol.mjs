@@ -3,6 +3,7 @@ import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
 import {
   alignSamplingWithThinking,
+  rectifyAnthropicToolReferences,
   restoreToolNames,
   restoreToolNamesInSSELine,
 } from '../protocol/anthropic-policy.mjs'
@@ -46,7 +47,13 @@ import { BETA_CONTEXT_1M } from '../protocol/claude-code-betas.mjs'
 import { shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
 import { resolveGeminiDefaultEffort } from '../protocol/gemini-model-policy.mjs'
 import { createStreamTiming } from '../protocol/stream-timing.mjs'
-import { firstNonEmptyEffort, isEmptyEffortValue, resolveGeminiReasoningEffort } from '../protocol/log-fields.mjs'
+import {
+  firstNonEmptyEffort,
+  isEmptyEffortValue,
+  resolveActualGeminiReasoningEffort,
+  resolveGeminiReasoningEffort,
+  reasoningEffortOf,
+} from '../protocol/log-fields.mjs'
 import { mergeUsage } from '../protocol/openai-usage.mjs'
 import { ensureRedaction, maskJson, restoreSseLine } from '../redaction/runtime.mjs'
 import { keyTierPolicyFromRecord } from '../admin/key-scope.mjs'
@@ -516,6 +523,7 @@ export async function runApiInference({
     ? { principal: redactionPrincipal, session: redactionSession, maxBodyBytes: redactionState.maxBodyBytes }
     : null
   if (redaction) body = await maskJson(body, redaction)
+  if (protocolKind === 'anthropic') body = rectifyAnthropicToolReferences(body)
   const callerProtocolHeaders = forwardAnthropicProtocolHeaders(req?.headers, protocol, protocolKind, {
     passthrough,
     officialTraffic,
@@ -592,6 +600,9 @@ export async function runApiInference({
     endpointId: picked.endpoint.id,
     model: picked.upstream_model,
     headers: { ...upstream.headers },
+    outboundBody: body,
+    outboundBodySource: 'openai_api',
+    actualReasoningEffort: reasoningEffortOf(body) || (body?.thinking?.type === 'disabled' ? 'none' : null),
   }
 
   if (status >= 400) {
@@ -1162,6 +1173,12 @@ async function runGeminiApiInference({
     upstreamModel: picked.upstream_model,
     defaultEffort: defaultGeminiEffort,
   })
+  const actualReasoningEffort = resolveActualGeminiReasoningEffort({
+    parsed,
+    outboundBody: body,
+    upstreamModel: picked.upstream_model,
+    defaultEffort: defaultGeminiEffort,
+  })
   const resultBase = {
     ok: status >= 200 && status < 300,
     status,
@@ -1175,6 +1192,7 @@ async function runGeminiApiInference({
     outboundBody: body,
     outboundBodySource: 'gemini_api',
     reasoningEffort,
+    actualReasoningEffort,
   }
 
   if (status >= 400) {

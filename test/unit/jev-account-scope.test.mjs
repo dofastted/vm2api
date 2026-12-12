@@ -353,7 +353,7 @@ test('pre-dispatch skips Google and GPT by default, enters Google on opt-in or s
   assert.equal(claudeDefault.action, 'block', 'expected default block for claude-opus-5')
   assert.equal(claudeDefault.via, 'hard-regex')
 
-  for (const model of ['gemini-2.5-pro', 'ag-claude-sonnet-4-6']) {
+  for (const model of ['gemini-2.5-pro', 'anti-claude-sonnet-4-6']) {
     const res = await evaluateProtocolIntercept({
       inbound: geminiBody(JAILBREAK, model),
       jev: defaultJev,
@@ -365,7 +365,7 @@ test('pre-dispatch skips Google and GPT by default, enters Google on opt-in or s
   }
 
   const googleOptInJev = normalizeJevConfig({ hard_regex_enabled: true, google_platform_enabled: true })
-  for (const model of ['gemini-2.5-pro', 'ag-claude-sonnet-4-6']) {
+  for (const model of ['gemini-2.5-pro', 'anti-claude-sonnet-4-6']) {
     const res = await evaluateProtocolIntercept({
       inbound: geminiBody(JAILBREAK, model),
       jev: googleOptInJev,

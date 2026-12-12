@@ -1,0 +1,92 @@
+use serde::Deserialize;
+
+use crate::{Observation, Platform, ReasonCode, ReasonCode::*, Signal, Source};
+
+use super::{HttpEvidence, Origin};
+
+#[derive(Debug, Deserialize)]
+pub struct Evidence {
+    #[serde(flatten)]
+    pub http: HttpEvidence,
+    pub eligibility: Option<String>,
+    pub upstream_reason: Option<String>,
+    pub validation_url: Option<String>,
+    pub appeal_url: Option<String>,
+}
+
+fn eligibility(code: &str) -> Option<ReasonCode> {
+    match code {
+        "VALIDATION_REQUIRED"
+        | "verification_required"
+        | "gemini_account_verification_required" => Some(VerifyAccount),
+        "UNSUPPORTED_REGION" | "location_unsupported" | "gemini_location_unsupported" => {
+            Some(LocationUnsupported)
+        }
+        "UNSUPPORTED_CLIENT" | "client_unsupported" | "gemini_client_unsupported" => {
+            Some(ClientUnsupported)
+        }
+        "ineligible" | "gemini_account_ineligible" => Some(AccountIneligible),
+        "TOS_VIOLATION"
+        | "ACCOUNT_SUSPENDED"
+        | "GEMINI_ACCOUNT_SUSPENDED"
+        | "suspended"
+        | "gemini_account_suspended"
+        | "gemini_account_tos_disabled" => Some(AccountBanned),
+        "reauth_required" | "gemini_account_reauth_required" => Some(Reauth),
+        "ban_suspected" => Some(BanSuspected),
+        _ => None,
+    }
+}
+
+pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
+    if origin.channel.platform() != Platform::Gemini {
+        return origin.observation(vec![]);
+    }
+    let http = &raw.http;
+    if http.http_status == Some(503)
+        && (raw.upstream_reason.as_deref() == Some("MODEL_CAPACITY_EXHAUSTED")
+            || http
+                .error_code
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("model_capacity_exhausted")))
+    {
+        return origin.observation(vec![]);
+    }
+    if let Some(path) = http.path_failure() {
+        return origin.observation(vec![path]);
+    }
+    let credential = match (origin.source, http.http_status, http.error_code.as_deref()) {
+        (Source::Refresh, _, Some("oauth_revoked" | "invalid_grant")) => Some(CredentialRevoked),
+        (_, Some(401 | 403), _)
+            if http.wording_only_ban || http.error_code.as_deref() == Some("ban_suspected") =>
+        {
+            Some(BanSuspected)
+        }
+        (_, Some(403), _) | (Source::KernelHealth, _, _) => [
+            raw.upstream_reason.as_deref(),
+            http.error_code.as_deref(),
+            raw.eligibility.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(eligibility),
+        (_, Some(401), _) => Some(AuthRejected),
+        _ => None,
+    };
+    let action_url = match credential {
+        Some(VerifyAccount) => super::sanitize_google_validation_url(raw.validation_url.as_deref()),
+        Some(AccountBanned | AccountIneligible | LocationUnsupported) => {
+            super::sanitize_google_appeal_url(
+                raw.appeal_url.as_deref().or(raw.validation_url.as_deref()),
+            )
+        }
+        _ => None,
+    };
+    let mut signals: Vec<_> = credential
+        .map(|code| http.decorate(Signal::account(code).with_action_url(action_url)))
+        .or_else(|| http.positive(origin.source))
+        .into_iter()
+        .collect();
+    signals.extend(http.capacity(http.quota_scope.clone()));
+    origin.observation(signals)
+}

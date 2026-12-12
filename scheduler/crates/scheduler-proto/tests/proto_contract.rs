@@ -295,6 +295,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             quota_headers: None,
             cooldown_scope: None,
             exit_id: None,
+            ..Default::default()
         },
         next_attempt: AcquireRequest {
             request_id: CompactString::const_new("req_1"),
@@ -328,6 +329,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             is_fable_model: false,
             model_group: None,
             bypass_model_group_quota: false,
+            ..Default::default()
         },
     };
     let encoded = serde_json::to_string(&sw).unwrap();
@@ -403,6 +405,89 @@ fn decision_explain_serializes_expected_fields() {
     assert_eq!(val["session_gate"]["queue_depth_at_peek"], 3);
     assert_eq!(val["affinity"]["why"], "machine_home_capacity_spill");
     assert_eq!(val["affinity"]["session_id_source"], "generated_uuidv4");
+}
+
+/// R9: the new explain fields are optional both ways — an unset explain serializes exactly the
+/// pre-R9 keys, a pre-R9 payload still parses, and set fields use snake_case wire values.
+#[test]
+fn decision_explain_r9_fields_are_optional_and_old_payloads_parse() {
+    let mut exp = DecisionExplain::new(
+        "req_r9",
+        7,
+        "pool_a",
+        "pool_a",
+        "claude-sonnet-4",
+        false,
+        false,
+        None,
+    );
+    exp.excluded.push(ExcludedEntry {
+        pool_id: CompactString::const_new("pool_a"),
+        node: CompactString::const_new("claude_vm:n1"),
+        reason: ExcludeReason::NodeDisabled,
+        detail: String::new(),
+        transient_ban: None,
+    });
+    let val = serde_json::to_value(&exp).unwrap();
+    for key in [
+        "slot_switch",
+        "sticky_escape",
+        "queue_kind",
+        "quality",
+        "probe_budget_used",
+    ] {
+        assert!(val.get(key).is_none(), "unset `{key}` must be omitted");
+    }
+    assert!(val["excluded"][0].get("transient_ban").is_none());
+
+    // A pre-R9 payload (none of the new keys) still parses, with the new fields empty.
+    let old = r#"{
+        "request_id": "req_old", "config_version": 1, "origin_pool_id": "p",
+        "resolved_pool_id": "p", "model": "m", "is_downgraded": false,
+        "session_gate": {"wait_ms": 0, "busy_at_peek": false, "queue_depth_at_peek": 0},
+        "affinity": {"machine_id_present": false, "stood_in": false, "preserve_machine_home": false},
+        "prompt_policy": {"mode": "passthrough", "source": "provider_exempt"},
+        "excluded": [{"pool_id": "p", "node": "claude_vm:n1", "reason": "node_cooldown"}],
+        "decide_us": 0
+    }"#;
+    let parsed: DecisionExplain = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.queue_kind, None);
+    assert_eq!(parsed.quality, None);
+    assert_eq!(parsed.probe_budget_used, 0);
+    assert!(parsed.excluded[0].transient_ban.is_none());
+
+    exp.queue_kind = Some(QueueKind::Recovery);
+    exp.quality = Some(QualityExplain {
+        error_rate_ewma: 0.25,
+        ttft_ewma_ms: None,
+        samples: 3,
+    });
+    exp.probe_budget_used = 5;
+    exp.excluded[0].transient_ban = Some(TransientBanExplain {
+        cause: Some(TransientBanCause::Server5xx),
+        recovery: BanRecoveryState::HalfOpenThrottled,
+        until_ms: Some(1_000),
+        reason: None,
+    });
+    let val = serde_json::to_value(&exp).unwrap();
+    assert_eq!(val["queue_kind"], "recovery");
+    assert_eq!(
+        val["quality"],
+        serde_json::json!({"error_rate_ewma": 0.25, "samples": 3})
+    );
+    assert_eq!(val["probe_budget_used"], 5);
+    // `cause` uses the same wire spelling as `ErrorClass::Server5xx` (`server5xx`).
+    assert_eq!(
+        val["excluded"][0]["transient_ban"],
+        serde_json::json!({"cause": "server5xx", "recovery": "half_open_throttled", "until_ms": 1000})
+    );
+    let back: DecisionExplain = serde_json::from_value(val).unwrap();
+    assert_eq!(back.queue_kind, Some(QueueKind::Recovery));
+    assert_eq!(back.quality, exp.quality);
+    assert_eq!(
+        back.excluded[0].transient_ban,
+        exp.excluded[0].transient_ban
+    );
 }
 
 #[test]
@@ -720,6 +805,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     for (variant, wire) in [
         (UnavailableReason::Disabled, r#""disabled""#),
         (UnavailableReason::PermanentBan, r#""permanent_ban""#),
+        (UnavailableReason::BanSuspected, r#""ban_suspected""#),
         (UnavailableReason::AuthDead, r#""auth_dead""#),
         (UnavailableReason::Offline, r#""offline""#),
         (UnavailableReason::ProxyNotReady, r#""proxy_not_ready""#),
@@ -1065,4 +1151,185 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
     assert_eq!(policy_val["prompt_mask_mode"], "on");
     let decoded_policy: ResolvedPromptPolicy = serde_json::from_value(policy_val).unwrap();
     assert_eq!(decoded_policy.prompt_mask_mode, PromptMaskMode::On);
+}
+
+#[test]
+fn credential_health_policy_defaults_enforce_and_ipc_contracts_roundtrip() {
+    let default_policy = CredentialHealthPolicy::default();
+    assert_eq!(default_policy.claude, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.codex, CredentialHealthMode::Enforce);
+    assert_eq!(default_policy.gemini, CredentialHealthMode::Enforce);
+    assert_eq!(
+        default_policy.mode_for_node_type(NodeType::ClaudeVm),
+        CredentialHealthMode::Enforce
+    );
+    assert_eq!(
+        default_policy.mode_for_node_type(NodeType::ApiEndpoint),
+        CredentialHealthMode::Off
+    );
+
+    // Backward compat: ConfigSnapshot without `credential_health` deserializes to default-enforce
+    let snap: ConfigSnapshot = serde_json::from_str(r#"{"config_version":7}"#).unwrap();
+    assert_eq!(snap.credential_health, CredentialHealthPolicy::default());
+
+    let snap_shadow: ConfigSnapshot = serde_json::from_str(
+        r#"{"config_version":8,"credential_health":{"claude":"shadow","codex":"off"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        snap_shadow.credential_health.claude,
+        CredentialHealthMode::Shadow
+    );
+    assert_eq!(
+        snap_shadow.credential_health.codex,
+        CredentialHealthMode::Off
+    );
+    assert_eq!(
+        snap_shadow.credential_health.gemini,
+        CredentialHealthMode::Enforce
+    );
+
+    // Backward compat: FailureReport & UnrestRequest omit new optional flags cleanly
+    let fr: FailureReport = serde_json::from_str(r#"{"http_status":403}"#).unwrap();
+    assert!(!fr.wording_only_ban);
+    assert_eq!(fr.upstream_reason, None);
+
+    let ur: UnrestRequest = serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    assert!(!ur.clear_ban);
+    assert!(!ur.credential_replaced);
+
+    // New persisted DTO & health observe round-trip
+    let dto = PersistedCredentialHealthDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        channel: CompactString::const_new("claude_node"),
+        axis: CompactString::const_new("credential"),
+        scope_kind: CompactString::const_new("account"),
+        scope_id: CompactString::const_new(""),
+        code: CompactString::const_new("ban_suspected"),
+        source: CompactString::const_new("inference"),
+        observed_at_ms: 1_000,
+        until_ms: 301_000,
+        confirm_deadline_ms: 2_101_000,
+        history_json: "[]".to_owned(),
+        updated_at_ms: 1_000,
+    };
+    let boot = BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        credential_health_states: vec![dto.clone()],
+        ..BootstrapRequest::default()
+    };
+    let decoded_boot: BootstrapRequest =
+        serde_json::from_str(&serde_json::to_string(&boot).unwrap()).unwrap();
+    assert_eq!(decoded_boot.credential_health_states, vec![dto.clone()]);
+
+    let del = CredentialHealthDeleteKeyDto {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        axis: CompactString::const_new("capacity"),
+        scope_kind: CompactString::const_new("model"),
+        scope_id: CompactString::const_new("claude-sonnet"),
+    };
+    let dr = DrainResponse {
+        ok: true,
+        credential_health_upserts: vec![dto.clone()],
+        credential_health_deletes: vec![del.clone()],
+        ..DrainResponse::default()
+    };
+    let decoded_dr: DrainResponse =
+        serde_json::from_str(&serde_json::to_string(&dr).unwrap()).unwrap();
+    assert_eq!(decoded_dr.credential_health_upserts, vec![dto]);
+    assert_eq!(decoded_dr.credential_health_deletes, vec![del]);
+}
+
+#[test]
+fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat() {
+    let now = 1_800_000_000_000u64;
+    let day = AUTO_WEIGHT_TIER_DAY_MS;
+    let mut node = BackendNodeConfig {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::const_new("vm1"),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Auto7dReset,
+        weight_tier: 1,
+        auto_weight_tier: Some(1),
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig::default(),
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+    };
+
+    // Live reset overrides stale static auto_weight_tier=1
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 7);
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + day - 1), now),
+        7
+    );
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + day), now), 6);
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + 3 * day), now),
+        4
+    );
+    assert_eq!(
+        node.effective_base_weight_tier_at(Some(now + 6 * day), now),
+        1
+    );
+    // Elapsed reset drops back to 1
+    assert_eq!(node.effective_base_weight_tier_at(Some(now), now), 1);
+    assert_eq!(node.effective_base_weight_tier_at(Some(now - 1), now), 1);
+    // Absent live reset falls back to pre-computed auto_weight_tier
+    node.auto_weight_tier = Some(5);
+    assert_eq!(node.effective_base_weight_tier_at(None, now), 5);
+    // Manual mode ignores live 7d reset
+    node.weight_tier_mode = WeightTierMode::Manual;
+    node.weight_tier = 1;
+    assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 1);
+
+    // LiveNodeSnapshot remains backward-compatible when quota_reset_7d_at_ms is omitted
+    let legacy_live: LiveNodeSnapshot = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "node_type": "claude_vm",
+            "node_id": "vm1",
+            "enabled": true,
+            "schedulable": true,
+            "unschedulable_reason": null,
+            "in_flight": 0,
+            "external_in_flight": 0,
+            "effective_in_flight": 0,
+            "max_concurrency": 4,
+            "active_sessions": 0,
+            "max_sessions": 4,
+            "active_primary_sessions": 0,
+            "max_primary_sessions": 0,
+            "sessions": [],
+            "weight_tier": 5,
+            "sub_weight": 10,
+            "quota_util_5h_pct": 0.0,
+            "quota_util_7d_pct": 0.0,
+            "sink_seq": 0,
+            "consecutive_failures": 0,
+            "probe_in_flight": false,
+            "permanent_unschedulable": false,
+            "permanent_reason": null,
+            "node_cooldown_until_ms": 0,
+            "cooldown_left_ms": 0,
+            "node_cooldown_reason": null,
+            "active_model_cooldowns": 0
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_live.quota_reset_7d_at_ms, None);
 }

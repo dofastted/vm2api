@@ -26,7 +26,7 @@ const unixTest = process.platform === 'win32' ? test.skip : test
  * 假槽位 kernel：/internal/health 报告就绪，推理路由记下收到的 envelope 并回一段完整 SSE。
  * Body remains the worker envelope; headers must come from the CLI send boundary.
  */
-async function fakeKernel({ health = {}, tool } = {}) {
+async function fakeKernel({ health = {}, tool, finalBody } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-outbound-log-'))
   const runDir = path.join(root, 'vm-01', 'run')
   const homeDir = path.join(root, 'vm-01', 'cli-home')
@@ -54,6 +54,7 @@ async function fakeKernel({ health = {}, tool } = {}) {
       send({ type: 'kin_outbound_headers', headers: { accept: 'superseded-attempt' } })
       send({
         type: 'kin_outbound_headers',
+        ...(finalBody ? { body: finalBody } : {}),
         headers: {
           accept: 'application/json, text/event-stream',
           'accept-encoding': 'gzip, br',
@@ -1291,3 +1292,45 @@ test('normalizeDebugRecord preserves compact inbound headers on oversized _trunc
   )
   assert.equal(JSON.parse(badToJson.record_json).headers, undefined)
 })
+
+for (const stream of [false, true]) {
+  for (const finalBody of [undefined, { model: 'claude-sonnet-4-6', output_config: { effort: 'low' } }]) {
+    unixTest(
+      `Claude entry logs requested effort and ${finalBody ? 'cli_final' : 'envelope'} effort (stream=${stream})`,
+      async (t) => {
+        const kernel = await fakeKernel({ health: { runtime_variant: 'cli-node', dataplane: 'wrap' }, finalBody })
+        const previous = process.env.KIN_KERNEL_BIN
+        t.after(async () => {
+          if (previous === undefined) delete process.env.KIN_KERNEL_BIN
+          else process.env.KIN_KERNEL_BIN = previous
+          await kernel.close()
+        })
+        process.env.KIN_KERNEL_BIN = path.join(kernel.root, 'kin-kernel')
+        kernel.setReportFinalHeaders(!!finalBody)
+        const { handler, finished, request } = protocolHarness(kernel, {
+          inference: { dataplane: 'wrap', health_ttl_ms: 0 },
+          compatibility: {},
+          failover: {},
+        })
+        const res = fakeResponse()
+        const req = request({
+          model: 'claude-sonnet-4-6',
+          reasoning_effort: 'ultra',
+          stream,
+          max_tokens: 32768,
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+        req.url = '/v1/chat/completions'
+        await handler.handleProtocol(req, res, 'openai.chat', req.url)
+        res.finish()
+        assert.equal(res.statusCode, 200, res.writes.join(''))
+        assert.equal(finished.length, 1)
+        assert.equal(finished[0].reasoning_effort, 'ultra')
+        assert.equal(finished[0].actual_reasoning_effort, finalBody ? 'low' : 'high')
+        assert.equal(kernel.posted.length, 1)
+        assert.equal(kernel.posted[0].body.thinking.budget_tokens, 8192)
+        if (finalBody) assert.equal(finished[0].outbound_body_source, 'cli_final')
+      },
+    )
+  }
+}

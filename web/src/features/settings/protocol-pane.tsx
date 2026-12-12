@@ -27,6 +27,8 @@ import { OutboundReference } from './outbound-reference'
 import {
   cchEnabledFromCompat,
   ccEntrypointFromCompat,
+  countTokensEnabledFromCompat,
+  countTokensModeFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
@@ -88,7 +90,8 @@ export function ProtocolPane({
   const clearCaptchaSolver = captchaSolver.clear_client_key === true
   const captchaKeySet =
     captchaSolver.client_key_set === true && !clearCaptchaSolver
-  const countTokens = compat.count_tokens === true
+  const countTokens = countTokensEnabledFromCompat(compat)
+  const countTokensMode = countTokensModeFromCompat(compat)
   const relay = detectProxiedOfficialCcFromCompat(compat)
   const cch = cchEnabledFromCompat(compat)
   const preservePrunedTools = preservePrunedToolResultsFromCompat(compat)
@@ -195,7 +198,7 @@ export function ProtocolPane({
             label='开放 count_tokens 入口'
             desc={
               countTokens
-                ? '开：POST /v1/messages/count_tokens 与面板按实例的计数探测可用。只算 token，不绑定 sticky、不计费。'
+                ? '开（默认）：POST /v1/messages/count_tokens 与面板按实例的计数探测可用。只算 token，不绑定 sticky、不计费。'
                 : '已关：上述两个入口返回 404。实现一直在，这个开关只决定是否放行。'
             }
           >
@@ -205,6 +208,29 @@ export function ProtocolPane({
                 onCompatChange({ ...compat, count_tokens: on })
               }
               aria-label='开放 count_tokens 入口'
+            />
+          </SettingRow>
+          <SettingRow
+            label='count_tokens 校算模式'
+            desc={
+              countTokensMode === 'calibrated'
+                ? '算法校算（默认）：转发上游计数并自动扣减网关注入的系统提示词与工具改写开销，返回调用方真实可用值；无该端点的协议或上游不支持时自动回退本地估算。'
+                : countTokensMode === 'local'
+                  ? '纯本地估算：不发起上游请求，直接使用 CJK 感知与结构化开销算法在本地计算 input_tokens，零上游延迟与配额消耗。'
+                  : '上游原值透传：直接透传上游返回的原始 input_tokens（仅遵循预设遮罩配置），不支持时回退本地估算。'
+            }
+          >
+            <ChipGroup
+              label='count_tokens 校算模式'
+              value={countTokensMode}
+              options={[
+                ['calibrated', '算法校算（推荐）'],
+                ['local', '纯本地估算'],
+                ['passthrough', '上游原值透传'],
+              ]}
+              onChange={(count_tokens_mode) =>
+                onCompatChange({ ...compat, count_tokens_mode })
+              }
             />
           </SettingRow>
         </div>

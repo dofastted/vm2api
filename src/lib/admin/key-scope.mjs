@@ -622,7 +622,8 @@ function inferModelFamilyForMemberCheck(model) {
     .toLowerCase()
     .replace(/^models\//, '')
   if (!m) return 'unknown'
-  if (m.startsWith('ag-')) return 'gemini'
+  if (m.startsWith('ag-claude-') || m.startsWith('antigravity-claude-')) return 'unknown'
+  if (m.startsWith('anti-claude-') || m.startsWith('ag-')) return 'gemini'
   if (m.startsWith('claude')) return 'claude'
   if (m.startsWith('gemini') || m.startsWith('imagen') || m.startsWith('veo') || m.startsWith('gemma')) {
     return 'gemini'
@@ -694,6 +695,8 @@ function geminiEnvServesModel(env, model, { allowUnprefixedGemini3p = false } = 
   const wantLower = cleaned.toLowerCase()
   const wantStripped = stripAntigravityPrefix(cleaned).toLowerCase()
   const hadAgPrefix = wantLower.startsWith('ag-')
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-')) return false
+  if (/^claude-/i.test(cleaned)) return false
   return rawModels.some((entry) => {
     const eLower = String(entry || '')
       .trim()
@@ -703,7 +706,7 @@ function geminiEnvServesModel(env, model, { allowUnprefixedGemini3p = false } = 
     if (eLower === wantLower) return true
     const eStripped = stripAntigravityPrefix(eLower)
     if (hadAgPrefix && eStripped === wantStripped) return true
-    if (allowUnprefixedGemini3p && eStripped === wantStripped) return true
+    if (allowUnprefixedGemini3p && eStripped === wantStripped && !/^claude-/i.test(wantStripped)) return true
     return false
   })
 }
@@ -727,7 +730,7 @@ function memberServesModel(member, model, { vmById, geminiById, epById, allowUnp
     return true
   }
   if (member.node_type === 'gemini_env') {
-    if (!allowUnprefixedGemini3p && (family === 'claude' || family === 'openai')) return false
+    if (family === 'claude' || (!allowUnprefixedGemini3p && family === 'openai')) return false
     const env = geminiById?.get(member.node_id)
     return geminiEnvServesModel(env, model, { allowUnprefixedGemini3p })
   }

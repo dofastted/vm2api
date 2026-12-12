@@ -17,11 +17,11 @@ function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
 }
 
-test('panel account cap persists, reloads and rejects values outside the three-account ceiling', async (t) => {
+test('panel account cap persists, reloads and rejects values outside the sixteen-account ceiling', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-account-cap-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, 'routing.json')
-  const routingConfig = { failover: { max_accounts_per_request: 3, max_total_attempts: 12 } }
+  const routingConfig = { failover: { max_accounts_per_request: 4, max_total_attempts: 12 } }
   fs.writeFileSync(file, JSON.stringify(routingConfig))
   const runtime = createRoutingRuntime({
     cfg: { paths: { project: root } },
@@ -30,25 +30,29 @@ test('panel account cap persists, reloads and rejects values outside the three-a
     stickyRouter: { reloadConfig() {} },
     accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
   })
-  for (const cap of [1, 2, 3]) {
+  for (const cap of [1, 2, 3, 4, 8, 16]) {
     await runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } })
     assert.equal(routingConfig.failover.max_accounts_per_request, cap)
     assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, cap)
     assert.equal(routingConfig.failover.max_total_attempts, 12)
   }
-  for (const cap of [0, 4, -1, 1.5, '2', null]) {
+  for (const cap of [0, 17, -1, 1.5, '2', null]) {
     const before = fs.readFileSync(file, 'utf8')
     await assert.rejects(runtime.persistRoutingPatch({ failover: { max_accounts_per_request: cap } }), {
       code: 'invalid_failover_account_cap',
       status: 400,
     })
     assert.equal(fs.readFileSync(file, 'utf8'), before)
-    assert.equal(routingConfig.failover.max_accounts_per_request, 3)
+    assert.equal(routingConfig.failover.max_accounts_per_request, 16)
   }
-  for (const cap of [undefined, 0, 4, -1, 'invalid', null]) {
+  for (const cap of [undefined, 0, -1, 'invalid', null]) {
     fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_accounts_per_request: cap } }))
-    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 3)
+    assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 4)
   }
+  fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_account_switches: 6 } }))
+  assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 7)
+  fs.writeFileSync(file, JSON.stringify({ codex: { quota: {} }, failover: { max_accounts_per_request: 25 } }))
+  assert.equal(runtime.loadRoutingConfig().failover.max_accounts_per_request, 16)
 })
 
 test('Codex SessionGate config defaults off, normalizes files and rejects non-boolean patches', async (t) => {
@@ -1786,5 +1790,50 @@ test('persistRoutingPatch skips kernel/Gemini sync on notify-only patch and repo
     assert.equal(geminiHostCalls, 0)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('credential_health: defaults enforce, loadRoutingConfig normalizes, persistRoutingPatch merges & rejects invalid modes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-cred-health-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const shipped = JSON.parse(fs.readFileSync(new URL('../../src/config/routing.json', import.meta.url), 'utf8'))
+  assert.deepEqual(shipped.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  fs.writeFileSync(
+    routingFile,
+    JSON.stringify({ concurrency: {}, tiers: {}, codex: { quota: { max_concurrency: 2 } } }),
+  )
+  const loaded = runtimeFor(routingFile).loadRoutingConfig()
+  assert.deepEqual(loaded.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  const built = await buildRouting({ routingConfig: {}, stickyRouter: { stats: () => ({}) } })
+  assert.deepEqual(built.data.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'enforce' })
+
+  const routingConfig = loaded
+  const runtime = createRoutingRuntime({
+    cfg: { paths: { project: root } },
+    routingConfigPath: routingFile,
+    routingConfig,
+    stickyRouter: { reloadConfig() {} },
+    accountQuota: { reloadConfig() {}, applyTierConcurrency() {}, applyTierRpm() {} },
+    requestLog: { setConfig() {} },
+  })
+
+  await runtime.persistRoutingPatch({ credential_health: { gemini: 'shadow' } })
+  assert.deepEqual(routingConfig.credential_health, { claude: 'enforce', codex: 'enforce', gemini: 'shadow' })
+  assert.deepEqual(JSON.parse(fs.readFileSync(routingFile, 'utf8')).credential_health, {
+    claude: 'enforce',
+    codex: 'enforce',
+    gemini: 'shadow',
+  })
+
+  const before = fs.readFileSync(routingFile, 'utf8')
+  for (const bad of ['off', [], { unknown: 'off' }, { claude: 'bogus' }]) {
+    await assert.rejects(runtime.persistRoutingPatch({ credential_health: bad }), {
+      code: 'invalid_credential_health',
+      status: 400,
+    })
+    assert.equal(fs.readFileSync(routingFile, 'utf8'), before)
   }
 })

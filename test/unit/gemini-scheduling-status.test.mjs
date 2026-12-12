@@ -27,6 +27,7 @@ import {
   validateGeminiRoutingPatch,
 } from '../../src/lib/gemini/routing-config.mjs'
 import {
+  GEMINI_TOKEN_REFRESH_SKEW_SECS,
   checkGeminiAccounts,
   createGeminiPanelHandler,
   createGeminiPublicHandler,
@@ -1788,13 +1789,18 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   )
   assert.equal(listRes.status, 200)
   const view = listRes.body.data.environments[0]
-  assert.deepEqual(view.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.1-flash-image', 'ag-claude-sonnet-4-6'])
+  assert.deepEqual(view.models, [
+    'gemini-4-neon',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-image',
+    'anti-claude-sonnet-4-6',
+  ])
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
     'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
     'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
     'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
-    'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
+    'anti-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
   })
   const noLoopbackRes = await noLoopbackPanel(
     {
@@ -2130,7 +2136,7 @@ test('Phase B SSOT: classifyGeminiFailure, FailureDecision contract, 403 attribu
 
   const longRate = classifyGeminiFailure(
     { code: 'gemini_quota_exhausted', status: 429, retryAfterMs: 552_000, message: 'RESOURCE_EXHAUSTED' },
-    { attemptUpstreamStatus: 429, now, model: 'ag-claude-sonnet-4-6' },
+    { attemptUpstreamStatus: 429, now, model: 'anti-claude-sonnet-4-6' },
   )
   assert.equal(longRate.scope, 'model')
   assert.equal(longRate.cooldownUntil, now + 552_000)
@@ -3168,8 +3174,8 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
   const wireCases = [
     {
       protocol: 'anthropic',
-      rawBody: { model: 'ag-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
-      model: 'ag-claude-sonnet-4-5',
+      rawBody: { model: 'anti-claude-sonnet-4-5', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+      model: 'anti-claude-sonnet-4-5',
       errFrame: `event: error\ndata: ${JSON.stringify({
         type: 'error',
         error: {
@@ -3179,7 +3185,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
         },
       })}\n\n`,
       okFrames: [
-        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'ag-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'anti-claude-sonnet-4-5', usage: { input_tokens: 4, output_tokens: 0 } } })}\n\n`,
         `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
         `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'anth-ok' } })}\n\n`,
         `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
@@ -3229,7 +3235,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
 
   const twoEnvs = [
     makeEnv('env-cap-a', {
-      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      models: ['gemini-4-neon-high', 'anti-claude-sonnet-4-5'],
       capabilities: [
         'streaming',
         'multi_turn',
@@ -3241,7 +3247,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
       ],
     }),
     makeEnv('env-cap-b', {
-      models: ['gemini-4-neon-high', 'ag-claude-sonnet-4-5'],
+      models: ['gemini-4-neon-high', 'anti-claude-sonnet-4-5'],
       capabilities: [
         'streaming',
         'multi_turn',
@@ -3408,7 +3414,7 @@ test('post-commit stream timeout awaits commitLease before releaseLease and 503 
     assert.equal(releasedReports[0].retry_after_sec, undefined, `429 wireProtocol=${wc.protocol}`)
     assert.equal(
       releasedReports[0].cooldown_scope,
-      wc.model.startsWith('ag-claude') ? 'group:3p' : 'group:gemini',
+      wc.model.startsWith('anti-claude') ? 'group:3p' : 'group:gemini',
       `429 wireProtocol=${wc.protocol}`,
     )
   }
@@ -3602,6 +3608,54 @@ test('Gemini permanent_ban inference arms slotPrefs + lifecycle banned + auto_st
   )
   assert.equal(slotPrefs.resolved('env-generic-inelig').unschedulable?.reason, 'ineligible')
   assert.equal(slotPrefs.resolved('env-generic-inelig').auto_stop, null)
+
+  // oauth_client_mismatch marks unschedulable (blocks routing without arming destructive auto_stop) and auto-recovers on ok check
+  reconcileGeminiAccountCheck(
+    'env-mismatch',
+    {
+      id: 'env-mismatch',
+      auth_state: 'authorized',
+      account: {
+        state: 'error',
+        error_code: 'gemini_oauth_client_mismatch',
+        error_message: 'Unauthorized',
+        http_status: 503,
+      },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper },
+  )
+  assert.equal(slotPrefs.resolved('env-mismatch').unschedulable?.reason, 'oauth_client_mismatch')
+  assert.equal(slotPrefs.resolved('env-mismatch').auto_stop, null)
+  reconcileGeminiAccountCheck(
+    'env-mismatch',
+    {
+      id: 'env-mismatch',
+      auth_state: 'authorized',
+      account: { state: 'ok', email: 'recovered@example.com' },
+    },
+    { slotPrefs, lifecycleTracker, deadSlotReaper, manual: false },
+  )
+  assert.equal(slotPrefs.resolved('env-mismatch').unschedulable, null)
+
+  // A blocking OAuth error code that is not a mismatch (e.g. a 401 on an authorized slot) reaches the scheduler's quota
+  // projection so routing stops, but it does not arm a slotPrefs restriction of its own.
+  const synced = []
+  reconcileGeminiAccountCheck(
+    'env-oauth-required',
+    {
+      id: 'env-oauth-required',
+      auth_state: 'authorized',
+      account: { state: 'error', error_code: 'gemini_oauth_required', http_status: 401 },
+    },
+    {
+      slotPrefs,
+      lifecycleTracker,
+      deadSlotReaper,
+      geminiScheduler: { syncAccountQuotaState: (id) => synced.push(id) },
+    },
+  )
+  assert.deepEqual(synced, ['env-oauth-required'])
+  assert.equal(slotPrefs.resolved('env-oauth-required').unschedulable, null)
 })
 
 test('proxy/transient faults remain retryable with zero node cooldown while confirmed upstream account faults still gate the account', () => {
@@ -3728,6 +3782,19 @@ test('proxy/transient faults remain retryable with zero node cooldown while conf
     quotas: [],
   })
   assert.equal(telemetry.length, beforeTransientCount, 'transient account check error must not mark node unschedulable')
+
+  // Deterministic OAuth faults reported by the account check do block, each with the reason of its own kind.
+  for (const [code, reason] of [
+    ['gemini_oauth_client_mismatch', 'oauth_client_mismatch'],
+    ['gemini_oauth_required', 'reauth_required'],
+    ['gemini_auth_failed', 'reauth_required'],
+  ]) {
+    const before = telemetry.length
+    sched.syncAccountQuotaState(`env-${code}`, { state: 'error', error_code: code, eligibility: null, quotas: [] })
+    assert.equal(telemetry.length, before + 1, `${code} must push its own telemetry`)
+    assert.equal(telemetry.at(-1)?.schedulable, false, code)
+    assert.equal(telemetry.at(-1)?.unschedulable_reason, reason, code)
+  }
 })
 
 test('Contract B/C regressions: syncAccountQuotaState respects slotPrefs, clearRestriction awaits unrest + legacy reset_circuit, syncConfigNow refreshes Rust, and direct-client unwraps upstream detail + external_scheduler_ssot_v1', async () => {
@@ -3935,16 +4002,23 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, schedulable: false }), false)
   assert.equal(isGeminiUsageProbeTarget({ ...baseTarget, unschedulable: { reason: 'account_tos_disabled' } }), false)
 
-  // 3. checkGeminiAccounts: proactive AT pre-refresh + checks oauth_imported (no unconditional skip)
+  // 3. checkGeminiAccounts: proactive AT pre-refresh (60s window) + checks oauth_imported (no unconditional skip)
+  assert.equal(GEMINI_TOKEN_REFRESH_SKEW_SECS, 60)
   const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
   const checkHostOps = []
   const checkSyncs = []
+  const checkLifecycleEvents = []
   const checkPrefs = createGeminiSlotPrefs()
   checkPrefs.patch('gem-manual-off', { schedulable: false })
   const checkReport = await checkGeminiAccounts({
     now: () => nowMs,
     tokenRefreshStaggerMs: 0,
     slotPrefs: checkPrefs,
+    lifecycleTracker: {
+      onCredentialRefresh(ev) {
+        checkLifecycleEvents.push(ev)
+      },
+    },
     syncSchedulerConfig: async (reason) => {
       checkSyncs.push(reason)
     },
@@ -3953,13 +4027,28 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
       getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
     },
     callHost: async (op, payload) => {
-      checkHostOps.push({ op, id: payload?.id })
+      checkHostOps.push({ op, id: payload?.id, skew_seconds: payload?.skew_seconds })
       if (op === 'list') {
         return {
           payload_state: 'installed',
           environments: [
             {
               id: 'gem-preref',
+              proxy_id: 'px-1',
+              auth_method: 'oauth',
+              auth_state: 'authorized',
+              account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+              credential_state: {
+                present: true,
+                state: 'refresh_window',
+                has_access: true,
+                has_refresh: true,
+                needs_refresh: true,
+                expires_at: nowMs + 45_000,
+              },
+            },
+            {
+              id: 'gem-outside-window',
               proxy_id: 'px-1',
               auth_method: 'oauth',
               auth_state: 'authorized',
@@ -3985,7 +4074,7 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
                 has_access: true,
                 has_refresh: true,
                 needs_refresh: true,
-                expires_at: nowMs + 120_000,
+                expires_at: nowMs + 45_000,
               },
             },
             {
@@ -4014,12 +4103,21 @@ test('Contract A regressions: reconcile ban guard, proactive AT pre-refresh, oau
   })
   assert.equal(checkReport.token_refreshed, 1)
   assert.equal(checkReport.checked, 1)
-  assert.ok(checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-preref'))
+  const preRefreshOp = checkHostOps.find((c) => c.op === 'token-refresh' && c.id === 'gem-preref')
+  assert.equal(preRefreshOp?.skew_seconds, 60)
+  assert.ok(
+    !checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-outside-window'),
+    'token outside 60s window must skip even if state is refresh_window',
+  )
   assert.ok(!checkHostOps.some((c) => c.op === 'token-refresh' && c.id === 'gem-manual-off'))
   assert.ok(
     checkHostOps.some((c) => c.op === 'refresh' && c.id === 'gem-imp'),
     'oauth_imported must be checked when due',
   )
+  assert.equal(checkLifecycleEvents.length, 1)
+  assert.equal(checkLifecycleEvents[0].provider, 'gemini')
+  assert.equal(checkLifecycleEvents[0].ok, true)
+  assert.match(checkLifecycleEvents[0].slotId, /gem-preref/)
   assert.deepEqual(checkSyncs, ['gemini_account_check'])
 
   // 4. Panel handler: disable releases seat & syncs; enable restores disabled without unbanning confirmed ban; syncs Rust
@@ -4510,7 +4608,7 @@ test('3P quota group exhaustion keeps the Gemini environment schedulable and coo
 
   // Failure feedback: the same 3P depletion reported by upstream must not cool the whole environment.
   const mapped = mapCragWorkerError(429, { code: 'gemini_quota_exhausted', upstream_status: 429, error: msg })
-  const claude = { attemptUpstreamStatus: 429, model: 'ag-claude-sonnet-4-6', quotaGroup: '3p', now }
+  const claude = { attemptUpstreamStatus: 429, model: 'anti-claude-sonnet-4-6', quotaGroup: '3p', now }
   const policy = classifyGeminiFailure(mapped, claude)
   assert.equal(policy.cooldownScope, 'group:3p')
   assert.equal(policy.schedulerErrorClass, 'quota_exhausted')
@@ -4537,7 +4635,7 @@ test('3P quota group exhaustion keeps the Gemini environment schedulable and coo
   assert.equal(buildGeminiFailureReport(mapped, 429, null).cooldown_scope, '*')
 
   // Scheduler: a Claude request that hits the 3P limit fails over and reports only group:3p to the scheduler.
-  const res = await scheduler.complete({ model: 'ag-claude-sonnet-4-6-high', text: 'hi', stickyKey: 'k:3p' })
+  const res = await scheduler.complete({ model: 'anti-claude-sonnet-4-6-high', text: 'hi', stickyKey: 'k:3p' })
   assert.equal(res.account_id, 'env-3p-2')
   assert.equal(switchFailures.length, 1)
   assert.equal(switchFailures[0].error_class, 'quota_exhausted')
@@ -5707,6 +5805,18 @@ test('updateCachedEnvironments and listEnvironments keep unavailable Google cred
     { ...makeEnv('gem-auth-disabled'), auth_state: 'disabled' },
     { ...makeEnv('gem-stopped'), status: 'stopped' },
     { ...makeEnv('gem-reauth'), account: { state: 'reauth_required' } },
+    {
+      ...makeEnv('gem-client-mismatch'),
+      account: { state: 'error', error_code: 'gemini_oauth_client_mismatch', http_status: 503 },
+    },
+    {
+      ...makeEnv('gem-debounced-oauth'),
+      account: { state: 'error', error_code: 'gemini_oauth_required', http_status: 401 },
+    },
+    {
+      ...makeEnv('gem-transient-error'),
+      account: { state: 'error', error_code: 'gemini_proxy_error', http_status: 502 },
+    },
     { ...makeEnv('gem-verify'), account: { state: 'ok', eligibility: 'verification_required' } },
     { ...makeEnv('gem-ineligible'), account: { state: 'ok', eligibility: 'ineligible' } },
   ]
@@ -5746,6 +5856,11 @@ test('updateCachedEnvironments and listEnvironments keep unavailable Google cred
   assert.equal(listed.get('gem-auth-disabled').schedulable, false)
   assert.equal(listed.get('gem-stopped').schedulable, false)
   assert.equal(listed.get('gem-reauth').schedulable, false)
+  assert.equal(listed.get('gem-client-mismatch').schedulable, false)
+  assert.equal(listed.get('gem-client-mismatch').unschedulable_reason, 'oauth_client_mismatch')
+  assert.equal(listed.get('gem-debounced-oauth').schedulable, false)
+  assert.equal(listed.get('gem-debounced-oauth').unschedulable_reason, 'reauth_required')
+  assert.equal(listed.get('gem-transient-error').schedulable, true)
   assert.equal(listed.get('gem-verify').schedulable, false)
   assert.equal(listed.get('gem-ineligible').schedulable, false)
 
@@ -6296,4 +6411,205 @@ test('Gemini public route marks zero-token local_tool_drain hops with X-VM2API-L
   await handler(drainMakeReq({ url: streamUrl, body: continuation('call_d_7', 'Grep') }), res7)
   assert.ok(res7.statusCode >= 500, `expected an error status, got ${res7.statusCode}`)
   assert.equal(res7.headers['x-vm2api-local-tool-drain'], undefined)
+})
+
+test('Gemini lifecycle onCredentialRefresh counts only genuine OAuth refreshes and failures', async () => {
+  const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
+  const slotPrefs = createGeminiSlotPrefs()
+  const events = []
+  const lifecycleTracker = {
+    onCredentialRefresh(ev) {
+      events.push(ev)
+    },
+  }
+  const proxyPool = {
+    snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok' }] }),
+    getProxyByIdWithAuth: (id) => (id === 'px-1' ? { id: 'px-1', url: 'socks5h://u:p@192.0.2.10:1080' } : null),
+  }
+
+  const periodicEnvs = [
+    {
+      id: 'gem-tr-ok',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-skip',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-tr-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:59:00.000Z' },
+      credential_state: {
+        present: true,
+        state: 'refresh_window',
+        has_access: true,
+        has_refresh: true,
+        expires_at: nowMs + 45_000,
+      },
+    },
+    {
+      id: 'gem-meta-only',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-ref',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+    {
+      id: 'gem-full-fail',
+      proxy_id: 'px-1',
+      auth_method: 'oauth',
+      auth_state: 'authorized',
+      account: { state: 'ok', checked_at: '2026-12-06T11:00:00.000Z' },
+    },
+  ]
+
+  const report = await checkGeminiAccounts({
+    now: () => nowMs,
+    tokenRefreshStaggerMs: 0,
+    slotPrefs,
+    lifecycleTracker,
+    proxyPool,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: periodicEnvs }
+      if (op === 'token-refresh') {
+        if (payload.id === 'gem-tr-ok') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: true, expires_at: nowMs + 3600_000 }
+        }
+        if (payload.id === 'gem-tr-skip') {
+          return { ok: true, id: payload.id, state: 'ok', refreshed: false, skipped: true, reason: 'backoff' }
+        }
+        return { ok: false, id: payload.id, state: 'error', http_status: 502 }
+      }
+      if (op === 'refresh') {
+        if (payload.id === 'gem-meta-only') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        if (payload.id === 'gem-full-ref') {
+          return {
+            id: payload.id,
+            auth_state: 'authorized',
+            token_refreshed: true,
+            account: { state: 'ok', checked_at: '2026-12-06T12:00:00.000Z' },
+          }
+        }
+        return {
+          id: payload.id,
+          auth_state: 'authorized',
+          token_refresh_failed: true,
+          account: { state: 'error', http_status: 502, checked_at: '2026-12-06T12:00:00.000Z' },
+        }
+      }
+      return {}
+    },
+  })
+
+  assert.equal(report.token_refreshed, 1)
+  assert.equal(report.token_refresh_errors, 1)
+  assert.equal(report.checked, 3)
+  assert.equal(events.length, 4)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-ok') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-skip')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-tr-fail') && e.ok === false).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-meta-only')).length, 0)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-ref') && e.ok === true).length, 1)
+  assert.equal(events.filter((e) => e.slotId.includes('gem-full-fail') && e.ok === false).length, 1)
+
+  // Panel POST /refresh keeps the same accounting even when ensureEnvironmentSeat re-fetches via get
+  events.length = 0
+  let panelMode = 'meta'
+  const panelEnv = {
+    id: 'gem-panel-01',
+    name: 'panel-ref',
+    proxy_id: 'px-1',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    account: { state: 'ok', email: 'panel@example.test', checked_at: '2026-12-06T12:00:00.000Z' },
+  }
+  const panelHandler = createGeminiPanelHandler({
+    json: (res, status, data) => {
+      res.statusCode = status
+      res.body = data
+    },
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    lifecycleTracker,
+    cragSubscription: {
+      ensureEnvironmentSeat: async () => ({ bound: panelMode === 'token_ok' }),
+    },
+    callHost: async (op) => {
+      if (op === 'get') return { ...panelEnv }
+      if (op === 'refresh') {
+        if (panelMode === 'meta') return { ...panelEnv }
+        if (panelMode === 'token_ok') return { ...panelEnv, token_refreshed: true }
+        return {
+          ...panelEnv,
+          token_refresh_failed: true,
+          account: { ...panelEnv.account, state: 'error', http_status: 502 },
+        }
+      }
+      return {}
+    },
+  })
+  const invokeRefresh = async () => {
+    const res = { statusCode: 0, body: null, setHeader() {} }
+    await panelHandler(
+      {
+        method: 'POST',
+        url: '/api/panel/gemini/environments/gem-panel-01/refresh',
+        auth: { role: 'admin', username: 'admin' },
+      },
+      res,
+      '/api/panel/gemini/environments/gem-panel-01/refresh',
+    )
+    assert.equal(res.statusCode, 200)
+  }
+
+  panelMode = 'meta'
+  await invokeRefresh()
+  assert.equal(events.length, 0)
+
+  panelMode = 'token_ok'
+  await invokeRefresh()
+  assert.equal(events.length, 1)
+  assert.equal(events[0].ok, true)
+
+  panelMode = 'token_fail'
+  await invokeRefresh()
+  assert.equal(events.length, 2)
+  assert.equal(events[1].ok, false)
 })

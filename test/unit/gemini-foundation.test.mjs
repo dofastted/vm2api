@@ -3179,6 +3179,37 @@ test('P2-B direct Unix socket data plane streams 1-hop from Node to CRAGGemini a
     assert.equal(targetCalls, 1, 'second warm turn must reuse cached direct target')
     assert.equal(pythonInferCalls, 0)
 
+    const handler = createGeminiPublicHandler({ json: jsonResponder, readBody: async (req) => req.body, scheduler })
+    const url = '/v1beta/models/gemini-4-neon:streamGenerateContent'
+    const data = 'AQID'.repeat(1_125_000)
+    const parts = Array.from({ length: 5 }, () => ({ inlineData: { mimeType: 'image/png', data } }))
+    const body = { contents: [{ role: 'user', parts }] }
+    const large = makeRes()
+    await handler(makeReq({ url, body }), large)
+    assert.equal(large.statusCode, 200)
+    assert.match(large.bodyText(), /direct-1hop-ok/)
+    const received = receivedPaths.at(-1).body.body.contents.flatMap((content) => content.parts)
+    assert.equal(received.filter((part) => part.inlineData?.data === data).length, 5)
+    assert.equal(pythonInferCalls, 0)
+
+    const submitted = receivedPaths.length
+    parts.at(-1).inlineData.data = `${data}!`
+    const invalid = makeRes()
+    const logBag = {}
+    await handler(makeReq({ url, body }), invalid, { logBag })
+    assert.equal(invalid.statusCode, 400)
+    const info = invalid.jsonBody().error.details[0]
+    assert.equal(info.reason, 'gemini_invalid_request')
+    assert.equal(info.metadata.reason, 'invalid_media')
+    assert.equal(info.metadata.retryable, 'false')
+    assert.equal(invalid.headers['x-should-retry'], 'false')
+    assert.equal(invalid.headers['retry-after'], undefined)
+    assert.equal(logBag.error_code, 'gemini_invalid_request')
+    assert.doesNotMatch(invalid.bodyText() + logBag.error_message, /AQIDAQID/)
+    assert.equal(logBag.attempt_count, 0)
+    assert.equal(receivedPaths.length, submitted)
+    assert.equal(pythonInferCalls, 0)
+
     // Structured 429 content_rejected from direct socket maps identically without falling back.
     mode = '429_content_rejected'
     await assert.rejects(

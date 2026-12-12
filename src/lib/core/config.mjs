@@ -12,13 +12,19 @@ const PROJECT = path.resolve(process.env.KIN_PROJECT_ROOT || path.resolve(ROOT, 
 const STREAM_IDLE_TIMEOUT_MIN_MS = 30_000
 const STREAM_IDLE_TIMEOUT_MAX_MS = 3_600_000
 
-export const MAX_ACCOUNTS_PER_REQUEST = 3
+export const MAX_ACCOUNTS_PER_REQUEST = 16
+export const DEFAULT_MAX_ACCOUNTS_PER_REQUEST = 4
 
-/** Panel routing owns the request cap; legacy unlimited values keep the ceiling. */
+/** Panel routing owns the request cap; omitted values derive 1 + max_account_switches up to the 16-account ceiling. */
 export function maxAccountsPerRequest(failover = {}) {
   const cap = Number(failover?.max_accounts_per_request)
-  if (!Number.isSafeInteger(cap) || cap <= 0) return MAX_ACCOUNTS_PER_REQUEST
-  return Math.min(cap, MAX_ACCOUNTS_PER_REQUEST)
+  if (Number.isSafeInteger(cap) && cap > 0) {
+    return Math.min(cap, MAX_ACCOUNTS_PER_REQUEST)
+  }
+  const rawSwitches = Number(failover?.max_account_switches)
+  const switches =
+    Number.isFinite(rawSwitches) && rawSwitches >= 0 ? Math.floor(rawSwitches) : DEFAULT_MAX_ACCOUNTS_PER_REQUEST - 1
+  return Math.min(MAX_ACCOUNTS_PER_REQUEST, Math.max(1, 1 + switches))
 }
 
 /**
