@@ -135,5 +135,62 @@ class VerificationLinkTests(unittest.TestCase):
         self.assertEqual(result.get("http_status"), 403)
 
 
+UBERPROXY_403 = {"_raw_error": "<!DOCTYPE html> <html lang=en> <title>&Uuml;berProxy: Error 403</title>"}
+
+
+class ProxyEdgeFallbackTests(unittest.TestCase):
+    def probe_with_daily_429(self, failing_endpoint):
+        calls = []
+
+        def response(proxy, url, header=None, body=None, **kwargs):
+            calls.append(url)
+            if url.endswith("/userinfo"):
+                return 200, {"email": "synthetic@example.test"}
+            if url.endswith("loadCodeAssist"):
+                return 200, {"paidTier": {"id": "g1-ultra-tier"}, "cloudaicompanionProject": "proj-fixture"}
+            if url.endswith(failing_endpoint):
+                if ".sandbox." in url:
+                    return 403, dict(UBERPROXY_403)
+                return 429, {"error": {"code": 429, "message": "Resource has been exhausted"}}
+            if url.endswith("fetchAvailableModels"):
+                return 200, {"models": {"gemini-4-neon": {}}}
+            if url.endswith("retrieveUserQuotaSummary"):
+                return 200, {}
+            raise AssertionError(f"Unexpected transport: {url}")
+
+        with patch.object(account, "get_json", side_effect=response), \
+                patch.object(account, "LOAD_ASSIST_429_BACKOFF_SECS", 0):
+            result = account.probe_oauth_token("socks5h://192.0.2.1:1080", {
+                "token": {"access_token": "synthetic-not-a-secret", "expiry": "2099-01-01T00:00:00Z"}
+            })
+        self.assertTrue(any(".sandbox." in url for url in calls), "fixture must exercise the sandbox fallback")
+        return result
+
+    def assert_transient_not_ineligible(self, result):
+        self.assertNotIn("eligibility", result)
+        self.assertNotEqual(result.get("error_code"), "gemini_account_ineligible")
+        self.assertEqual(result.get("error_kind"), "rate_limited")
+        self.assertEqual(result.get("http_status"), 429)
+
+    def test_quota_summary_sandbox_uberproxy_403_keeps_daily_429(self):
+        self.assert_transient_not_ineligible(self.probe_with_daily_429("retrieveUserQuotaSummary"))
+
+    def test_fetch_models_sandbox_uberproxy_403_keeps_daily_429(self):
+        self.assert_transient_not_ineligible(self.probe_with_daily_429("fetchAvailableModels"))
+
+    def test_classify_http_error_maps_html_proxy_page_to_proxy_error(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                err = account.classify_http_error(status, dict(UBERPROXY_403))
+                self.assertEqual(err["error_code"], "gemini_proxy_error")
+                self.assertEqual(err["http_status"], 502)
+                self.assertNotIn("eligibility", err)
+
+    def test_structured_403_is_not_treated_as_proxy_edge(self):
+        err = account.classify_http_error(403, {"error": {"code": 403, "message": "proxy <html> denied"}})
+        self.assertEqual(err["error_code"], "gemini_account_ineligible")
+        self.assertEqual(err["eligibility"], "ineligible")
+
+
 if __name__ == "__main__":
     unittest.main()
