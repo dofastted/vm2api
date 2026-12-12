@@ -972,6 +972,45 @@ test('canonicalizeInboundForAntigravity converts thinking/effort, tool schemas/c
     thinkingBudget: 16384,
   })
 
+  // 4b. Invalid thinking parameters on Google models fall back to semantic auto (`medium` / `8192`), never leaking raw strings or dropping to `low`
+  const invalidChatEffort = canonicalizeInboundForAntigravity(
+    'openai-chat',
+    {
+      model: 'gemini-4-carbon',
+      reasoning_effort: 'bogus_tier',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { model: 'gemini-4-carbon', targetSupportsAcpAdmission: true },
+  )
+  assert.equal(invalidChatEffort.body.reasoning_effort, 'medium')
+
+  const invalidGemTc = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-4-neon',
+      generationConfig: { thinkingConfig: { thinkingLevel: 'turbo' } },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { model: 'gemini-4-neon', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(invalidGemTc.body.generationConfig.thinkingConfig, {
+    thinkingLevel: 'medium',
+  })
+
+  const nonObjGemTc = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-2.5-pro',
+      generationConfig: { thinking_config: 'bad' },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { model: 'gemini-2.5-pro', targetSupportsAcpAdmission: true },
+  )
+  assert.deepEqual(nonObjGemTc.body.generationConfig.thinkingConfig, {
+    includeThoughts: true,
+    thinkingBudget: 8192,
+  })
+
   const imageModelRes = canonicalizeInboundForAntigravity(
     'openai-responses',
     {
