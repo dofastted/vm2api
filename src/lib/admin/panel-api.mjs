@@ -6,6 +6,7 @@
  *   { ok: false, error: { type, code, message, ... } }
  */
 
+import { codexWindowOverride } from '../pool/openai-quota-policy.mjs'
 import { isBlockableClientId } from '../identity/blocked-clients.mjs'
 import { hostMemoryPressureOf, LOCAL_HOST_KEY } from '../cluster/host-memory-pressure.mjs'
 import { localDisks, readLocalHostStats } from '../cluster/local-status.mjs'
@@ -2684,7 +2685,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   const runtime = findRuntime(accountQuota, v, extras.accountSnap || null, extras.runtimeById || null)
   const liveCred = extras.liveById instanceof Map ? extras.liveById.get(v.id) : extras.liveById?.[v.id]
   const workerCred = liveCred || runtime?.worker_status?.credential || null
-  const quotaOverride = isCodexVm(v) ? null : v.quota_override || null
+  const quotaOverride = isCodexVm(v) ? codexWindowOverride(v) : v.quota_override || null
   const globalQuotaConfig = extras.routingConfig?.quota || accountQuota?.config || {}
   const vmQuotaConfig = applyVmQuotaConfig(globalQuotaConfig, quotaOverride)
   const q = quotaFromAccount(
@@ -3037,6 +3038,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
           fatalWindowHours: extras.routingConfig?.warmup?.fatal_window_hours ?? 0,
         }),
     quota_override: quotaOverride,
+    ...(isCodex
+      ? { openai_quota_inherited: { limit_5h: openAIGlobalPolicy.limit_5h, limit_7d: openAIGlobalPolicy.limit_7d } }
+      : {}),
     quota_policy: isCodex
       ? null
       : vmQuotaView(policy, vmQuotaConfig, { daily_session_limit: inheritedDailySessionLimit }),

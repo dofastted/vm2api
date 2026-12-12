@@ -933,3 +933,17 @@ test('queryOpenaiQuota and resetOpenaiQuota route via ABI 2 shared kernel ops, r
     'single-writer: credentials file untouched on reauth_required',
   )
 })
+
+test('Codex slot window overrides apply independently and clear back to global limits', () => {
+  const policy = { limit_5h: 0.95, limit_7d: 0.9 }
+  const vm = { utilization_5h: 0.8, utilization_7d: 0.85 }
+  assert.equal(evaluateOpenAIQuotaGate(vm, policy).limited, false)
+  vm.policy = { quota: { limit_5h: 0.8 } }
+  assert.equal(evaluateOpenAIQuotaGate(vm, policy).window, '5h')
+  assert.equal(effectiveOpenAIPolicy(vm, policy).limit_5h, 0.8)
+  vm.policy.quota = { limit_7d: 0.7, block_on_7d: false }
+  assert.equal(evaluateOpenAIQuotaGate(vm, policy).window, '7d')
+  vm.policy.quota = null
+  assert.equal(evaluateOpenAIQuotaGate(vm, policy).limited, false)
+  assert.equal(evaluateOpenAIQuotaGate({ ...vm, quota_override: { limit_5h: 0.2 } }, policy).limited, false)
+})

@@ -1382,6 +1382,15 @@ test('PATCH /api/panel/vms/:id daily_session_limit override (null/0/N, Codex for
   assert.equal(patchNull.body.data.vm.daily_sessions.blocked, true)
   assert.equal(patchNull.body.data.vm.restriction_reason, 'daily_session_limit')
 
+  const setWindows = await callPatch('vm-codex-1', { quota_override: { limit_5h: 0.83 } })
+  assert.equal(setWindows.status, 200)
+  assert.deepEqual(setWindows.body.data.vm.quota_override, { limit_5h: 0.83 })
+  assert.equal(setWindows.body.data.vm.openai_quota_policy.limit_5h, 0.83)
+  const clearWindows = await callPatch('vm-codex-1', { quota_override: null })
+  assert.equal(clearWindows.status, 200)
+  assert.equal(clearWindows.body.data.vm.quota_override, null)
+  assert.equal(clearWindows.body.data.vm.openai_quota_policy.limit_5h, clearWindows.body.data.vm.openai_quota_inherited.limit_5h)
+
   // 5. Codex VM rejects quota_override.daily_session_limit with 400 gpt_quota_override_forbidden
   const patchCodex = await callPatch('vm-codex-1', { quota_override: { daily_session_limit: 5 } })
   assert.equal(patchCodex.status, 400)

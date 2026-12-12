@@ -910,6 +910,7 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
+  openai_quota_inherited?: Pick<VmQuotaView, 'limit_5h' | 'limit_7d'>
   /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
   daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */

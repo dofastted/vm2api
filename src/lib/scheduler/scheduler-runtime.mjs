@@ -23,6 +23,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { codexWindowOverride } from '../pool/openai-quota-policy.mjs'
 import { keyAllowsModel, parseKeyAllowedModels } from '../admin/key-models.mjs'
 import {
   applyVmPool,
@@ -3304,7 +3305,7 @@ export class SchedulerRuntime {
       const planTier = codex
         ? vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null
         : resolveClaudePlanTier(vm, acct)
-      const quotaOverride = !codex ? vmQuotaOverrideOf(vm) : null
+      const quotaOverride = codex ? codexWindowOverride(vm) : vmQuotaOverrideOf(vm)
       const modelAllowlist = normalizeModelAllowlist(vm)
       const activeHoursWindow = buildActiveHoursWindow(vm, nowMs)
       const accountSessionKey = !codex ? resolveAccountSessionKey(vm) || null : null
@@ -3891,7 +3892,7 @@ export class SchedulerRuntime {
       const planTier = codex
         ? vm?.codex?.plan_type || vm?.plan_type || vm?.chatgpt_plan_type || vm?.account_tier || null
         : resolveClaudePlanTier(vm, acct)
-      const quotaOverride = !codex ? vmQuotaOverrideOf(vm) : null
+      const quotaOverride = codex ? codexWindowOverride(vm) : vmQuotaOverrideOf(vm)
       const modelAllowlist = normalizeModelAllowlist(vm)
       const extCount = Number(externalVms?.[vm.id] ?? externalVms?.[node_key] ?? 0)
       const omitDynamicQuota = codex ? ownedDataplane.codex : ownedDataplane.anthropic
@@ -3914,8 +3915,8 @@ export class SchedulerRuntime {
         update.quota_reset_5h_at_ms = reset5hMs
         update.quota_reset_7d_at_ms = reset7dMs
       }
+      update.quota_override = quotaOverride
       if (!codex) {
-        update.quota_override = quotaOverride
         if (!omitDynamicQuota && dailySessionsUsed != null) update.daily_sessions_used = dailySessionsUsed
       }
       if (!omitDynamicQuota) {

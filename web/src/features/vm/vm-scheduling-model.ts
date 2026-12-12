@@ -113,10 +113,20 @@ export function fmtQuota(key: QuotaKey, value: unknown): string {
   return value ? '开' : '关'
 }
 
+export function quotaBaseOf(vm: Vm): Partial<VmQuotaView> | null | undefined {
+  return isCodexVm(vm) ? vm.openai_quota_inherited : vm.quota_inherited
+}
+
+export function quotaFieldsOf(vm: Vm) {
+  return isCodexVm(vm)
+    ? QUOTA_FIELDS.filter(({ key }) => key === 'limit_5h' || key === 'limit_7d')
+    : QUOTA_FIELDS
+}
+
 export function draftOf(vm: Vm): Draft {
   const inherited = vm.scheduling_inherited
   const override = vm.quota_override || {}
-  const quotaBase = vm.quota_inherited
+  const quotaBase = quotaBaseOf(vm)
   const quota = Object.fromEntries(
     QUOTA_FIELDS.map(({ key, kind }) => {
       const own = override[key] != null
@@ -278,9 +288,9 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
         }
       : null
   }
-  if (!isCodexVm(vm)) {
+  if (!isCodexVm(vm) || vm.openai_quota_inherited) {
     const next: VmQuotaOverride = {}
-    for (const { key, kind } of QUOTA_FIELDS) {
+    for (const { key, kind } of quotaFieldsOf(vm)) {
       const k = draft.quota[key]
       if (!k.own) continue
       ;(next as Record<string, unknown>)[key] =
@@ -294,7 +304,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
             : Boolean(k.value)
     }
     const prev = vm.quota_override || {}
-    const same = QUOTA_FIELDS.every(
+    const same = quotaFieldsOf(vm).every(
       ({ key }) => (prev[key] ?? null) === (next[key] ?? null)
     )
     if (!same) body.quota_override = Object.keys(next).length ? next : null
