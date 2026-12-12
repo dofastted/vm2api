@@ -44,6 +44,8 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 - 不删除别人的工作树，不在别人正在使用的工作树里切分支。
 - **不要执行 `git worktree prune`**（`git` 与 `git.exe` 都不要）。本仓库会被 WSL 与 Windows 两侧的 git 操作，各自把对方注册的路径读成"不存在"：WSL 注册的 `/mnt/x/...` 在 `git.exe` 看来是 prunable，`X:/...` 在 WSL `git` 看来也是 prunable。一次 prune 会删掉另一侧的工作树注册，让其中未提交的改动失联。`worktree remove` 已经注销注册；它失败（如 `node_modules` 路径过长）时留着目录并说明，不要退回 `rm -rf` 加 prune。工作树路径按建它的 git 写：WSL 侧 git 用 `/mnt/x/...`，`git.exe` 用 `X:/...`；需要两侧长期并存就改用独立 `git clone`。
 
+**批量回收**：`node scripts/wt-gc.mjs` 列出全部工作树及其去留理由，加 `--apply` 才回收。只回收同时满足以下条件的：PR 已合并（或 HEAD 已在 `origin/dev`）、工作区干净、没有未推送提交、闲置超过 6 小时、不是 AFO。删除用不带 `--force` 的 `git worktree remove`，另一侧注册的交给另一侧的 git；远端分支只在加 `--delete-remote` 时删除。建议在 WSL 运行，需要 `gh` 已登录。
+
 ## 环境清理
 
 | 时机 | 清理什么 | 保留什么 |
@@ -51,6 +53,7 @@ git push origin --delete feat/<slug>             # 远端分支未被自动删�
 | PR 合并后 | 该常规任务的工作树、本地与远端任务分支 | 主工作区、**`feat-afo-runway` 分支及其工作树** |
 | 每周或磁盘紧张时 | `git fetch --prune`，删除已合并的常规本地分支（不要 `git worktree prune`，见上） | `dev`、`main`、**`feat-afo-runway`（及 `feat/afo*`）**、有未合并改动的分支 |
 | 构建验证完成后 | 临时产物（`/tmp` 下的打包、校验目录，`dist/` 暂存） | 已钉进 `deploy/payload.json` 的发布资产、部署备份 |
+| Rust 编译缓存占盘时 | `bash scripts/rust-cache-gc.sh` 先看报告，再加 `--apply` 交给 `mbx gc` 按预算回收；有 `cargo`/`rustc` 进程时拒绝执行 | `~/.rustup`、`~/.cargo/registry`、`mbx` 缓存目录本身、`Cargo.lock` |
 
 清理前先看目标内容；不删 `vms/`、`data/`、设备授权和部署备份。
 

@@ -40,7 +40,7 @@ const SELECT_COLS = `lifecycle_id, credential_key, provider, auth_method, slot_i
   status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
   input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
   actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at,
-  owner_user_id, load_source, end_detail, actor`
+  owner_user_id, load_source, end_detail, actor, last_reason, last_detail`
 
 const EVENT_SELECT_COLS = `event_id, idempotency_key, lifecycle_id, credential_key, provider,
   slot_id, slot_code, email, owner_user_id, event_type, reason, detail, actor, meta_json, created_at`
@@ -53,8 +53,8 @@ const SQLITE_UPSERT_STRUCTURAL_SQL = `INSERT INTO credential_lifecycles (
   status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
   input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
   actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at,
-  owner_user_id, load_source, end_detail, actor
-) VALUES (${Array(44).fill('?').join(', ')})
+  owner_user_id, load_source, end_detail, actor, last_reason, last_detail
+) VALUES (${Array(46).fill('?').join(', ')})
 ON CONFLICT (lifecycle_id) DO UPDATE SET
   slot_id = excluded.slot_id,
   slot_code = COALESCE(excluded.slot_code, credential_lifecycles.slot_code),
@@ -70,6 +70,8 @@ ON CONFLICT (lifecycle_id) DO UPDATE SET
   load_source = COALESCE(excluded.load_source, credential_lifecycles.load_source),
   end_detail = COALESCE(excluded.end_detail, credential_lifecycles.end_detail),
   actor = COALESCE(excluded.actor, credential_lifecycles.actor),
+  last_reason = excluded.last_reason,
+  last_detail = excluded.last_detail,
   updated_at = excluded.updated_at`
 
 const SQLITE_APPLY_DELTA_SQL = `UPDATE credential_lifecycles SET
@@ -126,7 +128,7 @@ const PG_UNNEST_UPSERT_STRUCTURAL_SQL = `INSERT INTO credential_lifecycles (
   status_401_count, status_403_count, status_5xx_count, status_529_count, attempt_errors,
   input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost,
   actual_cost, duration_ms_sum, ttft_ms_sum, ttft_count, created_at, updated_at,
-  owner_user_id, load_source, end_detail, actor
+  owner_user_id, load_source, end_detail, actor, last_reason, last_detail
 )
 SELECT * FROM UNNEST(
   $1::text[],
@@ -172,7 +174,9 @@ SELECT * FROM UNNEST(
   $41::text[],
   $42::text[],
   $43::text[],
-  $44::text[]
+  $44::text[],
+  $45::text[],
+  $46::text[]
 )
 ON CONFLICT (lifecycle_id) DO UPDATE SET
   slot_id = EXCLUDED.slot_id,
@@ -189,6 +193,8 @@ ON CONFLICT (lifecycle_id) DO UPDATE SET
   load_source = COALESCE(EXCLUDED.load_source, credential_lifecycles.load_source),
   end_detail = COALESCE(EXCLUDED.end_detail, credential_lifecycles.end_detail),
   actor = COALESCE(EXCLUDED.actor, credential_lifecycles.actor),
+  last_reason = EXCLUDED.last_reason,
+  last_detail = EXCLUDED.last_detail,
   updated_at = EXCLUDED.updated_at`
 
 const PG_UNNEST_APPLY_DELTAS_SQL = `UPDATE credential_lifecycles AS t SET
@@ -824,6 +830,8 @@ export function decodeCredentialLifecycleRow(row) {
     load_source: cleanStr(row.load_source),
     end_detail: cleanStr(row.end_detail),
     actor: cleanStr(row.actor),
+    last_reason: cleanStr(row.last_reason),
+    last_detail: cleanStr(row.last_detail),
   }
 }
 
@@ -853,6 +861,8 @@ export function normalizeCredentialLifecycleRecord(record, nowIso = new Date().t
     active_since: cleanStr(record.active_since ?? record.activeSince),
     active_ms: cleanNonNegInt(record.active_ms ?? record.activeMs),
     last_state: cleanStr(record.last_state ?? record.lastState),
+    last_reason: cleanStr(record.last_reason ?? record.lastReason),
+    last_detail: sanitizeLifecycleDetail(record.last_detail ?? record.lastDetail),
     refresh_count: cleanNonNegInt(record.refresh_count ?? record.refreshCount),
     refresh_fail_count: cleanNonNegInt(record.refresh_fail_count ?? record.refreshFailCount),
     last_refreshed_at: cleanStr(record.last_refreshed_at ?? record.lastRefreshedAt),
@@ -1075,6 +1085,8 @@ function recordToOrderedParams(norm) {
     norm.load_source,
     norm.end_detail,
     norm.actor,
+    norm.last_reason,
+    norm.last_detail,
   ]
 }
 
@@ -1199,10 +1211,10 @@ export async function upsertCredentialLifecyclesBatchPgAsync(pgPool, records = [
     if (norm) byId.set(norm.lifecycle_id, norm)
   }
   if (!byId.size) return 0
-  const cols = Array.from({ length: 44 }, () => [])
+  const cols = Array.from({ length: 46 }, () => [])
   for (const norm of byId.values()) {
     const ordered = recordToOrderedParams(norm)
-    for (let i = 0; i < 44; i += 1) cols[i].push(ordered[i])
+    for (let i = 0; i < 46; i += 1) cols[i].push(ordered[i])
   }
   await pgPool.query(PG_UNNEST_UPSERT_STRUCTURAL_SQL, cols)
   return byId.size

@@ -323,6 +323,12 @@ function grantNext(state) {
   }
 }
 
+/** Every long-lived bridge slot of this connection is taken: a new relay stream has to wait. */
+export function bridgeLongSaturated(client) {
+  const state = client && bridgeSlots.get(client)
+  return Boolean(state && !state.closed && state.long >= MAX_LONG_BRIDGE_SESSIONS)
+}
+
 /** Resolves with a release function that may be called any number of times. */
 export function acquireBridgeSlot(
   client,

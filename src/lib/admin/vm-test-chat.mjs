@@ -42,6 +42,7 @@ import {
   resolveCodexCatalogVersion,
   CODEX_USER_AGENT,
 } from '../protocol/codex-models.mjs'
+import { codexUserAgentOverride } from '../protocol/codex-route.mjs'
 import { isGptSeriesId } from '../protocol/gpt-ids.mjs'
 import {
   resolveInferenceEngine,
@@ -195,6 +196,7 @@ export async function syncCodexCatalog({
   rotate = true,
   catalogClientVersion = 'auto',
   codexKernelOps = null,
+  userAgent = undefined,
 } = {}) {
   if (!projectRoot) {
     return { ok: false, error: 'invalid_request', message: 'projectRoot required', ids: [], synced: 0 }
@@ -309,7 +311,7 @@ export async function syncCodexCatalog({
           access = nextAccess
           live = await fetchOnce()
         } else if (refreshToken) {
-          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl })
+          const tok = await refreshCodexAccessToken({ refreshToken, proxyUrl, fetchImpl, userAgent })
           if (!tok.ok) {
             lastError = {
               ok: false,
@@ -1383,6 +1385,7 @@ export async function runVmTestChat(opts = {}) {
             refreshToken,
             proxyUrl: hostProxyUrlForVm(vm),
             fetchImpl: opts.fetchImpl,
+            userAgent: codexUserAgentOverride(routing) || undefined,
           })
           if (tok.ok) {
             persistRefreshedCodexAccount(projectRoot, vmId, {

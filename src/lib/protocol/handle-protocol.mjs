@@ -4086,6 +4086,7 @@ export function createHandleProtocol(deps) {
     }
     const licenseInvalidRetryState = { retried: false }
     let result
+    verifiedQuotaReads.begin(quotaRequest)
     try {
       result = await getFailoverRunner().run({
         requestId: logCtx.request_id,
@@ -5485,7 +5486,16 @@ export function createHandleProtocol(deps) {
           }
         },
       })
+      if (result?.finalState === 'verified') {
+        verifiedQuotaReads.remember(
+          quotaRequest,
+          result.accountId,
+          result?.usage || result?.body?.usage || null,
+          getRouting()?.quota,
+        )
+      }
     } finally {
+      verifiedQuotaReads.finish(quotaRequest)
       anthropicKeepalive?.stop()
       clientAbort.settle()
       if (managedKey) {
@@ -5587,9 +5597,6 @@ export function createHandleProtocol(deps) {
     logBag.upstream_status =
       result?.providerResult?.http_status ?? result?.upstreamStatus ?? (result?.attemptCount > 0 ? result.status : null)
     const rawPoolUsage = result?.usage || result?.body?.usage || null
-    if (result?.finalState === 'verified') {
-      verifiedQuotaReads.remember(quotaRequest, result.accountId, rawPoolUsage, getRouting()?.quota)
-    }
     const billedPoolUsage =
       personaHideTokens && rawPoolUsage ? hidePersonaUsage(rawPoolUsage, personaHideTokens, cacheTtl) : rawPoolUsage
     if (personaHideTokens && rawPoolUsage) logBag.raw_usage = rawPoolUsage

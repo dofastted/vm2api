@@ -323,30 +323,32 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
             fake_relay.kill.assert_called_once()
             fake_egress.kill.assert_called_once()
 
-        # 8b. #1622 authorize failing-stage reporting & redaction (no proxy secrets leaked to stderr).
+        # 8b. #1622 terminal login failing-stage reporting & redaction (no proxy secrets leaked to stderr).
         import io
         prev_auth_state = host.environments[ENV_ID]["auth_state"]
         auth_secret_proxy = "socks5h://authuser:supersecretpass@192.0.2.15:1080"
-        auth_secret_sha = hashlib.sha256(auth_secret_proxy.encode()).hexdigest()
         for expected_stage in ("network_prepare", "relay_start", "proxy_probe", "egress_start", "cli_launch", "challenge_wait"):
             captured_err = io.StringIO()
             with (
                 patch.object(host, "ensure_oauth_runtime"),
                 patch.object(
                     impl,
-                    "Login",
+                    "Terminal",
                     side_effect=impl.Failure(503, stage=expected_stage),
                 ),
                 patch.object(impl.sys, "stderr", captured_err),
             ):
                 try:
                     host._request(
-                        "authorize",
+                        "terminal-start",
                         {
                             "id": ENV_ID,
+                            "session_id": "a" * 32,
+                            "cols": 80,
+                            "rows": 24,
+                            "login": True,
                             "proxy_id": "px-1",
                             "proxy_url": auth_secret_proxy,
-                            "proxy_sha256": auth_secret_sha,
                         },
                     )
                 except impl.Failure as err:
@@ -665,5 +667,25 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
                 assert False, "symlinked egress.log should be rejected"
             except OSError:
                 pass
+
+        # 19. terminal-start enforces proxy_sha256 when provided, and commit_login_terminal drops shard & backoff state.
+        try:
+            host._request(
+                "terminal-start",
+                {
+                    "id": ENV_ID,
+                    "session_id": "e" * 32,
+                    "cols": 80,
+                    "rows": 24,
+                    "login": True,
+                    "proxy_id": "px-1",
+                    "proxy_url": PROXY,
+                    "proxy_sha256": "0" * 64,
+                },
+            )
+            assert False, "expected 409 gemini_proxy_calibration_mismatch"
+        except impl.Failure as err:
+            assert err.status == 409
+            assert err.code == "gemini_proxy_calibration_mismatch"
 
 print("gemini-host-resident: ALL PASS")

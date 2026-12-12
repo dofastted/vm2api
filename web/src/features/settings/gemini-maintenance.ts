@@ -18,7 +18,7 @@ export const geminiCheckLabels: Record<string, string> = {
   host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
   agy_patch: 'Antigravity CLI 资格补丁',
-  agy_version: 'Antigravity CLI 最低版本',
+  agy_version: 'Antigravity CLI 版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
@@ -109,6 +109,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '固定出口（kin-egress）文件缺失或校验不通过',
   gemini_maintenance_egress_pin_mismatch:
     '宿主 kin-egress 摘要与发行清单不一致，请先更新控制面与宿主维护服务',
+  gemini_maintenance_agy_missing:
+    '缺少 Antigravity CLI（agy）或不可执行，请执行「修复安装」',
+  gemini_maintenance_agy_unsupported:
+    '当前 Antigravity CLI（agy）不是已验证的版本，请在宿主机运行 prepare-gemini，将自动换为已验证版本',
   gemini_maintenance_agy_patch_missing:
     '检测到 Antigravity CLI（agy）尚未应用资格补丁，请执行「修复安装」或在宿主机运行 prepare-gemini 自动补丁',
   gemini_maintenance_agy_patch_unknown:
