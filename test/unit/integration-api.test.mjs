@@ -176,6 +176,10 @@ test('allowlist exposes only the five scoped capability domains and blocks sensi
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/vms/vm-01/start')?.scope, 'vms:write')
   assert.equal(matchIntegrationRoute('POST', '/api/integration/v1/vms/vm-01/stop')?.scope, 'vms:write')
   assert.equal(matchIntegrationRoute('DELETE', '/api/integration/v1/vms/vm-01')?.scope, 'vms:write')
+  assert.deepEqual(matchIntegrationRoute('POST', '/api/integration/v1/vms/vm-01/probe')?.scopes, [
+    'vms:write',
+    'credentials:write',
+  ])
   assert.equal(
     matchIntegrationRoute('POST', '/api/integration/v1/vms/vm-01/oauth/auth-url')?.scope,
     'credentials:write',
@@ -247,6 +251,51 @@ test('allowlist exposes only the five scoped capability domains and blocks sensi
   for (const [m, p] of forbidden) {
     assert.equal(matchIntegrationRoute(m, p), null, `${m} ${p} must not be exposed`)
   }
+})
+
+test('active VM probe requires VM write and credential capabilities before panel delegation', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const readOnly = store.createToken({ name: 'reader', scopes: ['vms:read'] })
+  const vmWriter = store.createToken({ name: 'vm-writer', scopes: ['vms:write'] })
+  const probeOperator = store.createToken({
+    name: 'probe-operator',
+    scopes: ['vms:write', 'credentials:write'],
+  })
+
+  const delegated = []
+  const handlePanel = async (req, res, url) => {
+    delegated.push({ path: url.pathname, tokenId: req[INTEGRATION_TOKEN_ID] })
+    res._integrationJson(res, 200, { ok: true, data: { vm_id: 'vm-01' } })
+    return true
+  }
+  let last = null
+  const json = (_res, status, body) => {
+    last = { status, body }
+  }
+  const handler = createIntegrationHandler({ tokenStore: store, handlePanel, json, readBody })
+  const probe = async (token) =>
+    handler(
+      makeReq({
+        method: 'POST',
+        path: '/api/integration/v1/vms/vm-01/probe',
+        headers: { authorization: `Bearer ${token}` },
+      }),
+      makeRes(),
+      new URL('http://127.0.0.1/api/integration/v1/vms/vm-01/probe'),
+    )
+
+  await probe(readOnly.token)
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'vms:write')
+
+  await probe(vmWriter.token)
+  assert.equal(last.status, 403)
+  assert.equal(last.body.error.required_scope, 'credentials:write')
+  assert.equal(delegated.length, 0)
+
+  await probe(probeOperator.token)
+  assert.equal(last.status, 200)
+  assert.deepEqual(delegated, [{ path: '/api/panel/vms/vm-01/probe', tokenId: probeOperator.item.id }])
 })
 
 test('integration handler enforces scopes, projects overview, and restricts global API keys', async () => {
