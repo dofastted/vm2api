@@ -816,9 +816,9 @@ export class MultiTierCacheClient {
       if (payload.epochs && typeof payload.epochs === 'object') {
         for (const [p, ep] of Object.entries(payload.epochs)) {
           const n = Math.max(0, Number(ep) || 0)
-          const cur = this._epochs.get(p)?.epoch || 0
-          if (n >= cur) {
-            this._epochs.set(p, { epoch: n, syncedAt: now })
+          const cur = this._epochs.get(p)
+          if (!cur || !cur.confirmed || n >= cur.epoch) {
+            this._epochs.set(p, { epoch: n, syncedAt: now, confirmed: true })
           }
         }
       } else {
@@ -867,10 +867,16 @@ export class MultiTierCacheClient {
   _mergeSyncedEpoch(prefix, ep, fetchedAt, sameInvEpoch) {
     const cur = this._epochs.get(prefix)
     const syncedAt = sameInvEpoch ? fetchedAt : 0
-    if (!cur || ep > cur.epoch) {
-      this._epochs.set(prefix, { epoch: ep, syncedAt })
+    if (!cur) {
+      this._epochs.set(prefix, { epoch: ep, syncedAt, confirmed: true })
+    } else if (!cur.confirmed) {
+      if (sameInvEpoch) {
+        this._epochs.set(prefix, { epoch: ep, syncedAt: fetchedAt, confirmed: true })
+      }
+    } else if (ep > cur.epoch) {
+      this._epochs.set(prefix, { epoch: ep, syncedAt, confirmed: true })
     } else if (ep === cur.epoch && sameInvEpoch) {
-      this._epochs.set(prefix, { epoch: ep, syncedAt: Math.max(cur.syncedAt || 0, fetchedAt) })
+      this._epochs.set(prefix, { epoch: ep, syncedAt: Math.max(cur.syncedAt || 0, fetchedAt), confirmed: true })
     }
   }
 
@@ -981,11 +987,11 @@ export class MultiTierCacheClient {
     const bumped = {}
     if (!prefixes.length) return { bumped, l2Ok: true }
     let l2Ok = !this.hasRedis
-    const now = Date.now()
+    const optimistic = {}
     for (const p of prefixes) {
       const next = (this._epochs.get(p)?.epoch || 0) + 1
-      this._epochs.set(p, { epoch: next, syncedAt: now })
-      bumped[p] = next
+      this._epochs.set(p, { epoch: next, syncedAt: 0, confirmed: false })
+      optimistic[p] = next
     }
     if (this.hasRedis) {
       try {
@@ -1003,20 +1009,28 @@ export class MultiTierCacheClient {
             l2Ok = true
           }
           if (Array.isArray(results)) {
+            const now = Date.now()
             for (let i = 0; i < prefixes.length; i += 1) {
+              const p = prefixes[i]
               const [err, val] = results[i] || []
               if (!err && val != null) {
-                const ep = Math.max(1, Number(val) || bumped[prefixes[i]])
-                this._epochs.set(prefixes[i], { epoch: ep, syncedAt: Date.now() })
-                bumped[prefixes[i]] = ep
+                const ep = Math.max(1, Number(val) || optimistic[p])
+                const cur = this._epochs.get(p)
+                if (!cur || !cur.confirmed || ep >= cur.epoch) {
+                  this._epochs.set(p, { epoch: ep, syncedAt: now, confirmed: true })
+                }
+                bumped[p] = ep
               }
             }
           }
         } else if (typeof this.redis.incr === 'function') {
           for (const p of prefixes) {
             const val = await this.redis.incr(this._epochRedisKey(p))
-            const ep = Math.max(1, Number(val) || bumped[p])
-            this._epochs.set(p, { epoch: ep, syncedAt: Date.now() })
+            const ep = Math.max(1, Number(val) || optimistic[p])
+            const cur = this._epochs.get(p)
+            if (!cur || !cur.confirmed || ep >= cur.epoch) {
+              this._epochs.set(p, { epoch: ep, syncedAt: Date.now(), confirmed: true })
+            }
             bumped[p] = ep
           }
           this._recordRedisSuccess()
@@ -1143,7 +1157,7 @@ export class MultiTierCacheClient {
       l1TtlMs != null
         ? Math.min(effectiveTtl > 0 ? effectiveTtl : Infinity, this._applyJitter(l1TtlMs, 0, jitter))
         : effectiveTtl
-    const isGuarded = expectedVersion != null || expectedGen != null
+    const isGuarded = expectedVersion != null || expectedGen != null || expectedInvalidationEpoch != null
     const invEp = expectedInvalidationEpoch != null ? expectedInvalidationEpoch : this._invalidationEpoch
 
     if (!isGuarded) {
@@ -1166,31 +1180,43 @@ export class MultiTierCacheClient {
 
     if (this._invalidationEpoch !== invEp) return false
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
+      if (typeof this.redis.eval !== 'function') {
+        return false
+      }
+      const versionKeys = expectedVersion
+        ? expectedVersion.versionKeys
+        : expectedGen != null
+          ? [`${this.prefix}gen:${key}`]
+          : []
+      const expectedVals = expectedVersion
+        ? expectedVersion.expectedVersions
+        : expectedGen != null
+          ? [String(expectedGen)]
+          : []
+      if (
+        !Array.isArray(versionKeys) ||
+        versionKeys.length === 0 ||
+        !Array.isArray(expectedVals) ||
+        expectedVals.length !== versionKeys.length
+      ) {
+        return false
+      }
       try {
         const encoded = JSON.stringify(value)
-        if (typeof this.redis.eval === 'function') {
-          const rKey = expectedVersion ? expectedVersion.rKey : await this.resolveRedisKey(key, prefixes)
-          if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
-          const versionKeys = expectedVersion ? expectedVersion.versionKeys : [`${this.prefix}gen:${key}`]
-          const expectedVals = expectedVersion ? expectedVersion.expectedVersions : [String(expectedGen)]
-          const res = await this.redis.eval(
-            SET_IF_GEN_LUA,
-            1 + versionKeys.length,
-            rKey,
-            ...versionKeys,
-            encoded,
-            effectiveTtl,
-            ...expectedVals,
-          )
-          this._recordRedisSuccess()
-          if (Number(res) !== 1) {
-            return false
-          }
-        } else {
-          const rKey = await this.resolveRedisKey(key, prefixes)
-          if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
-          await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
-          this._recordRedisSuccess()
+        const rKey = expectedVersion ? expectedVersion.rKey : await this.resolveRedisKey(key, prefixes)
+        if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
+        const res = await this.redis.eval(
+          SET_IF_GEN_LUA,
+          1 + versionKeys.length,
+          rKey,
+          ...versionKeys,
+          encoded,
+          effectiveTtl,
+          ...expectedVals,
+        )
+        this._recordRedisSuccess()
+        if (Number(res) !== 1) {
+          return false
         }
         if (this._invalidationEpoch !== invEp) {
           await this.invalidate({ keys: [key], extraPrefixes: prefixes, broadcast: false }).catch(() => {})

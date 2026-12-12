@@ -2219,12 +2219,13 @@ return g
       assert.equal(clientC.l1.get(pendKey).hit, false, 'L1 must remain empty after guarded SET rejection')
 
       forceRejectSet = false
+      const invRaceVer = await clientC.readKeyVersion(pendKey, ['apikey:', 'apikey:auth:'])
       const invRaceP = clientC.set(
         pendKey,
         { v: 'race_inv_pend' },
         {
           prefixes: ['apikey:', 'apikey:auth:'],
-          expectedVersion: await clientC.readKeyVersion(pendKey, ['apikey:', 'apikey:auth:']),
+          expectedVersion: invRaceVer,
         },
       )
       await new Promise((r) => setImmediate(r))
@@ -2232,6 +2233,7 @@ return g
       releasePendingSet()
       assert.equal(await invRaceP, false, 'concurrent invalidation during SET_IF_GEN_LUA must fail guarded set')
       assert.equal(clientC.l1.get(pendKey).hit, false, 'L1 must remain empty on concurrent invalidation')
+      assert.equal(await sharedRedis.get(invRaceVer.rKey), null, 'L2 entry must be cleaned up after invalidation race')
 
       clientC.redis.eval = origEvalPend
       const okSetRes = await clientC.set(
@@ -2297,6 +2299,106 @@ return g
         emittedEvents.some((ev) => Array.isArray(ev.bypass_l2_keys) && ev.bypass_l2_keys.includes(exhaustKey)),
         true,
       )
+
+      // 10. Delayed readKeyVersion MGET across epochless remote invalidation preserves syncedAt === 0
+      await clientC.readKeyVersion('apikey:auth:epochless_seed', ['apikey:', 'apikey:auth:'])
+      assert.ok((clientC._epochs.get('apikey:')?.syncedAt || 0) > 0)
+      const origMget10 = clientC.redis.mget.bind(clientC.redis)
+      let releaseMget10
+      const gate10 = new Promise((r) => {
+        releaseMget10 = r
+      })
+      clientC.redis.mget = async (...keys) => {
+        const res = await origMget10(...keys)
+        await gate10
+        return res
+      }
+      const ver10P = clientC.readKeyVersion('apikey:auth:epochless_delay', ['apikey:', 'apikey:auth:'])
+      await new Promise((r) => setImmediate(r))
+      clientC._handleRemoteInvalidation(JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['apikey:'] }))
+      releaseMget10()
+      await ver10P
+      clientC.redis.mget = origMget10
+      assert.equal(
+        clientC._epochs.get('apikey:')?.syncedAt,
+        0,
+        'delayed MGET across epochless remote invalidation must keep syncedAt === 0',
+      )
+
+      // 11. Speculative local bump while offline reconciles to live Redis epoch after recovery
+      await sharedRedis.set(epKey, '7')
+      clientC._epochs.set('apikey:', { epoch: 7, syncedAt: Date.now(), confirmed: true })
+      const specKey = 'apikey:auth:spec_recover_k'
+      const specVer = await clientC.readKeyVersion(specKey, ['apikey:', 'apikey:auth:'])
+      await clientC.set(specKey, { v: 7 }, { prefixes: ['apikey:', 'apikey:auth:'], expectedVersion: specVer })
+      clientC.redisReady = false
+      clientC.l1.clear()
+      await clientC.invalidate({ prefixes: ['apikey:'], broadcast: false })
+      assert.equal(clientC._epochs.get('apikey:')?.epoch, 8)
+      assert.equal(clientC._epochs.get('apikey:')?.confirmed, false)
+      assert.equal(clientC._epochs.get('apikey:')?.syncedAt, 0)
+      clientC.redisReady = true
+      clientC._invalidateAllLocalAfterReconnect('redis_reconnect')
+      const recSpec = await clientC.get(specKey, { prefixes: ['apikey:', 'apikey:auth:'] })
+      assert.equal(clientC._epochs.get('apikey:')?.epoch, 7, 'confirmed Redis epoch 7 must replace speculative epoch 9')
+      assert.equal(clientC._epochs.get('apikey:')?.confirmed, true)
+      assert.equal(recSpec.hit, true)
+      assert.equal(recSpec.value.v, 7)
+
+      // 12. Half-open Redis recovery during loader(), empty guard arrays, no-eval guarded set, and online null verBefore
+      let luaSetCalls = 0
+      const origEval12 = clientC.redis.eval.bind(clientC.redis)
+      clientC.redis.eval = async (script, numKeys, ...rest) => {
+        if (script.includes("redis.call('SET', KEYS[1]")) luaSetCalls += 1
+        return origEval12(script, numKeys, ...rest)
+      }
+      clientC.redisReady = false
+      const halfOpenRes = await akC.get('half_open_key', async () => {
+        clientC.redisReady = true
+        return { id: 'kho1', status: 'active' }
+      })
+      assert.equal(halfOpenRes.id, 'kho1')
+      assert.equal(luaSetCalls, 0, 'half-open transition during loader must not run unguarded SET_IF_GEN_LUA')
+      assert.equal(clientC.l1.get('apikey:auth:half_open_key').hit, false)
+      assert.equal(akC.isL2Bypassed('half_open_key'), true)
+      clientC.redis.eval = origEval12
+
+      // Empty versionKeys / expectedVersions rejected when Redis is active
+      const emptyGuardOk = await clientC.set(
+        'apikey:auth:empty_guard_k',
+        { v: 1 },
+        {
+          expectedVersion: {
+            rKey: `${clientC.prefix}apikey:auth:empty_guard_k`,
+            versionKeys: [],
+            expectedVersions: [],
+          },
+        },
+      )
+      assert.equal(emptyGuardOk, false)
+      assert.equal(clientC.l1.get('apikey:auth:empty_guard_k').hit, false)
+      assert.equal(await sharedRedis.get(`${clientC.prefix}apikey:auth:empty_guard_k`), null)
+
+      // Guarded set with missing redis.eval rejected cleanly instead of plain SET fallback
+      const savedEval12 = clientC.redis.eval
+      clientC.redis.eval = undefined
+      const noEvalOk = await clientC.set(
+        'apikey:auth:no_eval_guard_k',
+        { v: 1 },
+        { expectedGen: '0', expectedInvalidationEpoch: clientC._invalidationEpoch },
+      )
+      clientC.redis.eval = savedEval12
+      assert.equal(noEvalOk, false)
+      assert.equal(clientC.l1.get('apikey:auth:no_eval_guard_k').hit, false)
+
+      // Online readKeyVersion returning null marks L2 stale and does not populate L1
+      const origReadVer12 = clientC.readKeyVersion.bind(clientC)
+      clientC.readKeyVersion = async () => null
+      const nullVerRes = await akC.get('null_ver_online', async () => ({ id: 'knv1', status: 'active' }))
+      clientC.readKeyVersion = origReadVer12
+      assert.equal(nullVerRes.id, 'knv1')
+      assert.equal(clientC.l1.get('apikey:auth:null_ver_online').hit, false)
+      assert.equal(akC.isL2Bypassed('null_ver_online'), true)
     } finally {
       await clientC.close()
     }

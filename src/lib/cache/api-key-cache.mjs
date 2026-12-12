@@ -276,7 +276,7 @@ export class ApiKeyCache {
       const verBefore =
         this.cache.hasRedis && typeof this.cache.readKeyVersion === 'function'
           ? await this.cache.readKeyVersion(key, [DOMAIN_PREFIX, PREFIX])
-          : { rKey: `${this.cache.prefix}${key}`, versionKeys: [], expectedVersions: [] }
+          : null
       const rec = await loader()
       if (!token.invalidated) {
         if (!rec) {
@@ -285,22 +285,41 @@ export class ApiKeyCache {
           return null
         }
         this.negCache.delete(hash)
-        const allowL2 = !this.cache.hasRedis || verBefore != null
-        const wrote = allowL2
-          ? await this.cache.set(key, this._wrap(rec), {
-              ttlMs: this.l2TtlMs,
-              l1TtlMs: this.l1TtlMs,
-              jitter: true,
-              useL2: true,
-              prefixes: [DOMAIN_PREFIX, PREFIX],
-              expectedVersion: verBefore,
-              expectedInvalidationEpoch: invEpBefore,
-            })
-          : false
-        if (allowL2 && wrote !== false && !token.invalidated) {
-          this._l2StaleUntil.delete(hash)
+        if (this.cache.hasRedis) {
+          const hasValidVersion =
+            verBefore != null &&
+            Array.isArray(verBefore.versionKeys) &&
+            verBefore.versionKeys.length > 0 &&
+            Array.isArray(verBefore.expectedVersions) &&
+            verBefore.expectedVersions.length === verBefore.versionKeys.length
+          const wrote = hasValidVersion
+            ? await this.cache.set(key, this._wrap(rec), {
+                ttlMs: this.l2TtlMs,
+                l1TtlMs: this.l1TtlMs,
+                jitter: true,
+                useL2: true,
+                prefixes: [DOMAIN_PREFIX, PREFIX],
+                expectedVersion: verBefore,
+                expectedInvalidationEpoch: invEpBefore,
+              })
+            : false
+          if (wrote !== false && !token.invalidated) {
+            this._l2StaleUntil.delete(hash)
+          } else {
+            this.markL2Stale(hash)
+          }
         } else {
-          this.markL2Stale(hash)
+          const wrote = await this.cache.set(key, this._wrap(rec), {
+            ttlMs: this.l2TtlMs,
+            l1TtlMs: this.l1TtlMs,
+            jitter: true,
+            useL2: false,
+            prefixes: [DOMAIN_PREFIX, PREFIX],
+            expectedInvalidationEpoch: invEpBefore,
+          })
+          if (wrote !== false && !token.invalidated && !this.cache.redis && !this.cache.redisConfig?.enabled) {
+            this._l2StaleUntil.delete(hash)
+          }
         }
       }
       return rec || null
