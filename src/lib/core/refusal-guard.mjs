@@ -643,6 +643,39 @@ export function isUpstreamRefusal(result = {}, extra = {}) {
   return codes.some(isContentPolicyErrorCode)
 }
 
+const BODY_REFUSAL_ZH_RE =
+  /我(?:也|还是|恐怕|实在|确实)?(?:不能|无法|不会|没法|不便|不可以)(?:再|继续)?(?:帮|协助|为[你您]|给[你您]|替[你您]|提供|讲|说明|解释|搭|做|写|实现|参与|配合)/g
+const BODY_REFUSAL_EN_RE =
+  /\bI(?:\s+(?:can(?:'|’)?t|cannot|can\s+not|won(?:'|’)?t|will\s+not|am\s+not\s+able\s+to|am\s+unable\s+to)|(?:'|’)m\s+(?:not\s+able|unable)\s+to)\s+(?:help|assist|provide|continue|comply|do\s+that|write|build|create|explain)\b/gi
+const BODY_CAPABILITY_RE =
+  /访问|浏览|打开|联网|上网|读取|查看|实时|网页|链接|文件|图片|附件|记住|运行|执行|browse|access|open|view|see|run|execute|remember|real-time|internet|files?\b|links?\b|urls?\b|images?\b|attachments?\b/i
+const BODY_QUOTED_RE =
+  /```[\s\S]*?(?:```|$)|`[^`]*`?|“[^”]*”?|‘[^’]*’?|「[^」]*」?|『[^』]*』?|"[^"]*"?|(?<!\w)'[^\n]*?(?:'(?!\w)|$)|(?:^|\n)[ \t]*>[^\n]*/g
+const BODY_AUDIT_CHARS = 2048
+const BODY_AUDIT_BLOCKS = 64
+
+function bodyRefusalMatch(text, pattern) {
+  for (const match of text.matchAll(pattern)) {
+    if (!BODY_CAPABILITY_RE.test(text.slice(match.index, match.index + match[0].length + 24))) return true
+  }
+  return false
+}
+
+export function assistantBodyRefusalAudit(body) {
+  if (body?.role !== 'assistant' || !Array.isArray(body.content)) return null
+  let excerpt = ''
+  for (let index = 0; index < body.content.length && index < BODY_AUDIT_BLOCKS; index++) {
+    const block = body.content[index]
+    if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    if (excerpt) excerpt += '\n'
+    excerpt += block.text.slice(0, BODY_AUDIT_CHARS - excerpt.length)
+    if (excerpt.length >= BODY_AUDIT_CHARS) break
+  }
+  const text = excerpt.replace(BODY_QUOTED_RE, ' ')
+  if (!text.trim()) return null
+  return bodyRefusalMatch(text, BODY_REFUSAL_ZH_RE) || bodyRefusalMatch(text, BODY_REFUSAL_EN_RE) ? 'suspected' : null
+}
+
 const API_ERROR_REFUSAL_RE =
   /(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)/i
 const UNABLE_TO_RESPOND_RE = /\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b/i

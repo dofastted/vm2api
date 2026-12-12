@@ -15,7 +15,9 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 import { CLAUDE_CODE_SPEC_VERSION, formatSpecStrippedHeader } from './claude-code-spec.mjs'
 import { getCapabilities, validateBetweenToolsThinking, validateToolChoice } from './model-policy.mjs'
 import { ToolResultPruneCache, dshPruneScope, toolResultPruneCacheBytes } from './tool-result-prune-cache.mjs'
+import { withBodyRefusalAudit } from './intercept-stats.mjs'
 import {
+  assistantBodyRefusalAudit,
   isContentPolicyErrorCode,
   isUpstreamRefusal,
   isUpstreamSessionBlockReason,
@@ -980,6 +982,21 @@ export function createHandleProtocol(deps) {
 
   function acceptAssistantHop(result) {
     return finalizeAssembledAssistantHop(result)
+  }
+
+  function hasVerifiedBodyAuditSource(result) {
+    if (result.via !== 'rust-kernel-stream' || result.status !== 200 || result.upstreamStatus !== 200) return false
+    if (!(result.attemptCount > 0) || result.upstreamExecutions === 0 || result.transportError) return false
+    const provider = result.providerResult
+    if (provider?.http_status !== 200 || provider.stop_reason !== 'end_turn') return false
+    if (provider.public_status != null && provider.public_status !== 200) return false
+    return (
+      provider.provider_complete !== false &&
+      provider.delivery_complete !== false &&
+      provider.response_valid !== false &&
+      !provider.error &&
+      !provider.delivery_error
+    )
   }
 
   function applyGateDecisionToLogBag(decision, logBag, { mandatoryOnly = false } = {}) {
@@ -5674,6 +5691,14 @@ export function createHandleProtocol(deps) {
             }
           }
         }
+      } else if (
+        res.statusCode === 200 &&
+        logBag.final_state === 'verified' &&
+        logBag.stop_reason === 'end_turn' &&
+        !logBag.risk_upstream_reason &&
+        hasVerifiedBodyAuditSource(result)
+      ) {
+        logBag.intercept = withBodyRefusalAudit(logBag.intercept, assistantBodyRefusalAudit(result.body))
       }
       return res.end()
     }
