@@ -907,6 +907,9 @@ impl GatewayCache {
             for p in &clean_prefixes {
                 removed += self.evict_l1_by_prefix(p);
             }
+            if payload.bypass_all_l2 {
+                removed += self.evict_l1_by_prefix("apikey:");
+            }
         }
 
         let now = Instant::now();
@@ -1055,6 +1058,24 @@ impl GatewayCache {
                 serde_json::to_string(&payload)
                     .ok()
                     .filter(|s| s.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES)
+                    .or_else(|| {
+                        let compact = RemoteInvalidationPayload {
+                            origin: Some(self.instance_id.clone()),
+                            keys: Vec::new(),
+                            prefixes: if payload.prefixes.is_empty() {
+                                vec!["apikey:".to_string(), "apikey:auth:".to_string()]
+                            } else {
+                                payload.prefixes.clone()
+                            },
+                            epochs: BTreeMap::new(),
+                            bypass_l2_keys: Vec::new(),
+                            bypass_all_l2: bypass_all_l2 || !clean_bypass_keys.is_empty(),
+                            committed_billing_ops: Vec::new(),
+                        };
+                        serde_json::to_string(&compact)
+                            .ok()
+                            .filter(|s| s.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES)
+                    })
             };
             if let Some(pg_msg) = pg_msg {
                 if let Ok(client) = pool.get().await {

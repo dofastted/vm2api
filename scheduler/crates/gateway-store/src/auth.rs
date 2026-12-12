@@ -1919,9 +1919,12 @@ impl GatewayAuthStore {
                     });
             if remaining_handed_off && !rec.key_hash.is_empty() {
                 self.handed_off_keys
-                    .insert(rec.id.to_string(), Some(rec.key_hash.to_string()));
-            } else {
-                self.handed_off_keys.remove(rec.id.as_str());
+                    .entry(rec.id.to_string())
+                    .and_modify(|v| {
+                        if v.is_none() {
+                            *v = Some(rec.key_hash.to_string());
+                        }
+                    });
             }
             let effective = self.apply_overlay_excluding(rec, &applied_set, now_ms);
             self.key_snapshots
@@ -3092,6 +3095,11 @@ impl AuthStore for GatewayAuthStore {
             let consistent =
                 (ret_after & 1) == 0 && ret_after == ret_before && auth_after == auth_before;
 
+            if self.has_handed_off_ops_for_hash(&hash) {
+                return self
+                    .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
+                    .await;
+            }
             if consistent {
                 if from_db {
                     let wrapped = VersionedCacheEnvelope {
@@ -3145,6 +3153,12 @@ impl AuthStore for GatewayAuthStore {
                 .await;
         }
         let _r = self.quota_consistency_lock.read().await;
+        if self.has_handed_off_ops_for_hash(&hash) {
+            drop(_r);
+            return self
+                .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
+                .await;
+        }
         let Some(rec) = self.load_key_by_hash_from_db(&hash).await? else {
             self.cache.set_neg_cached(hash, self.neg_ttl);
             return Ok(None);
@@ -3718,6 +3732,25 @@ impl GatewayAuthStore {
         let mut failed = Vec::new();
         for (op_id, acc) in ops {
             let pushed = if let Some(mut conn) = self.cache.state_redis_connection() {
+                if let Some(mut map) = self.pending_overlay.get_mut(&acc.key_id) {
+                    if let Some(op_entry) = map.get_mut(&op_id) {
+                        op_entry.handed_off = true;
+                        let key_hash = self
+                            .key_snapshots
+                            .get(acc.key_id.as_str())
+                            .map(|r| r.key_hash.to_string())
+                            .filter(|h| !h.is_empty());
+                        self.handed_off_keys
+                            .entry(acc.key_id.clone())
+                            .and_modify(|v| {
+                                if v.is_none() {
+                                    *v = key_hash.clone();
+                                }
+                            })
+                            .or_insert(key_hash);
+                    }
+                }
+                self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
                 let hash_key = self
                     .cache
                     .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, acc.key_id));
@@ -3754,19 +3787,6 @@ impl GatewayAuthStore {
                 false
             };
             if pushed {
-                if let Some(mut map) = self.pending_overlay.get_mut(&acc.key_id) {
-                    if let Some(op_entry) = map.get_mut(&op_id) {
-                        op_entry.handed_off = true;
-                        let key_hash = self
-                            .key_snapshots
-                            .get(acc.key_id.as_str())
-                            .map(|r| r.key_hash.to_string())
-                            .filter(|h| !h.is_empty());
-                        self.handed_off_keys
-                            .entry(acc.key_id.clone())
-                            .or_insert(key_hash);
-                    }
-                }
                 self.dirty_seq.fetch_add(1, Ordering::AcqRel);
             } else {
                 failed.push((op_id, acc));

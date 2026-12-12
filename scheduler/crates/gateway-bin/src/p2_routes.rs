@@ -3975,7 +3975,12 @@ async fn acquire_action_conc_and_recheck_quota(
         }
     };
 
-    if !waited {
+    if api_key.is_master_session() {
+        return Ok((permit, api_key));
+    }
+    let has_conc_limit =
+        api_key.max_concurrency.unwrap_or(0) > 0 || api_key.effective_owner_max_concurrency() > 0;
+    if !waited && !has_conc_limit {
         return Ok((permit, api_key));
     }
 
