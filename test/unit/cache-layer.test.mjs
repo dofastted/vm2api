@@ -2823,6 +2823,174 @@ return g
       assert.equal(mgetFailRes.hit, false, 'failed epoch refresh MGET must return miss instead of reading old epoch')
       assert.equal(mgetFailRes.tier, null)
       assert.equal(clientC.l1.get(mgetFailKey).hit, false)
+
+      // 11f-same-seq: Concurrent flushes sharing same pendingBumpSeq: late Flush B after Flush A + partial invalidation preserves syncedAt=0
+      const ssSubPrev = clientC.redisSubReady
+      const origPipeSS = clientC.redis.pipeline.bind(clientC.redis)
+      let ssIntercepted = false
+      const ssKey = 'dash:r18_same_seq'
+      clientC.redisSubReady = true
+      try {
+        await sharedRedis.set(clientC._epochRedisKey('entity:'), '1')
+        await sharedRedis.set(clientC._epochRedisKey('dash:'), '30')
+        clientC._epochs.set('dash:', {
+          epoch: 30,
+          confirmedEpoch: 30,
+          speculativeEpoch: null,
+          pendingRedisBump: false,
+          pendingBumpSeq: 0,
+          syncedAt: Date.now(),
+        })
+        clientC.redisReady = false
+        await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+        clientC.redisReady = true
+
+        clientC.redis.pipeline = () => {
+          const realPipe = origPipeSS()
+          if (ssIntercepted) return realPipe
+          ssIntercepted = true
+          const origExec = realPipe.exec.bind(realPipe)
+          realPipe.exec = async () => {
+            const res = await origExec()
+            clientC.redis.pipeline = origPipeSS
+            assert.equal(await clientC._flushPendingPrefixBumps(['dash:']), true)
+            const verAt32 = await clientA.readKeyVersion(ssKey, ['dash:'])
+            await clientA.set(ssKey, { v: 'stale_at_32' }, { prefixes: ['dash:'], expectedVersion: verAt32 })
+            await sharedRedis.set(clientC._epochRedisKey('dash:'), '33')
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({
+                origin: clientA.instanceId,
+                keys: [],
+                prefixes: ['entity:', 'dash:'],
+                epochs: { 'entity:': 12 },
+              }),
+            )
+            return res
+          }
+          return realPipe
+        }
+        const ssFlushed = await clientC._flushPendingPrefixBumps(['dash:'])
+        assert.equal(ssFlushed, true)
+        assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
+        assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 32)
+        assert.equal(clientC._epochs.get('dash:')?.syncedAt, 0, 'late same-seq Flush B must preserve syncedAt=0')
+        const ssGet = await clientC.get(ssKey, { prefixes: ['dash:'] })
+        assert.equal(ssGet.hit, false, 'same-seq peer get must resync epoch 33 via MGET and miss epoch-32 entry')
+      } finally {
+        clientC.redis.pipeline = origPipeSS
+        clientC.redisSubReady = ssSubPrev
+      }
+
+      // Coverage: failed epoch MGET fails closed on set, mget, evalLuaVersioned; invalidation mid-MGET or mid-eval aborts evalLuaVersioned
+      const origEval11g = clientC.redis.eval.bind(clientC.redis)
+      const origEvalsha11g =
+        typeof clientC.redis.evalsha === 'function' ? clientC.redis.evalsha.bind(clientC.redis) : null
+      const origMgetCov = clientC.redis.mget.bind(clientC.redis)
+      const prevSub11g = clientC.redisSubReady
+      let luaDispatchCount = 0
+      try {
+        clientC.redisSubReady = true
+        const countEval = async (...args) => {
+          luaDispatchCount += 1
+          return origEval11g(...args)
+        }
+        clientC.redis.eval = countEval
+        if (origEvalsha11g) {
+          clientC.redis.evalsha = async (...args) => {
+            luaDispatchCount += 1
+            return origEvalsha11g(...args)
+          }
+        }
+
+        const throwMgetOnce = () => {
+          clientC.redis.mget = async () => {
+            clientC.redis.mget = origMgetCov
+            throw new Error('simulated MGET failure')
+          }
+        }
+        const resetBreaker = () => {
+          clientC._cbConsecutiveFailures = 0
+          clientC._cbOpenUntil = 0
+        }
+
+        if (clientC._epochs.get('dash:')) clientC._epochs.get('dash:').syncedAt = 0
+        throwMgetOnce()
+        assert.equal(await clientC.set(mgetFailKey, { v: 'skip' }, { prefixes: ['dash:'] }), false)
+        resetBreaker()
+
+        if (clientC._epochs.get('dash:')) clientC._epochs.get('dash:').syncedAt = 0
+        throwMgetOnce()
+        assert.equal(await clientC.mget([mgetFailKey], { prefixes: ['dash:'] }), null)
+        resetBreaker()
+
+        clientC._epochs.set('billing:', {
+          epoch: 1,
+          confirmedEpoch: 1,
+          speculativeEpoch: null,
+          pendingRedisBump: false,
+          pendingBumpSeq: 0,
+          syncedAt: 0,
+        })
+        throwMgetOnce()
+        assert.equal(
+          await clientC.evalLuaVersioned('return redis.call("GET", KEYS[1])', ['billing:bal:u_cov'], [], {
+            prefixes: ['billing:', 'billing:bal:'],
+          }),
+          null,
+        )
+        assert.equal(luaDispatchCount, 0, 'evalLuaVersioned must not invoke Lua when epoch MGET fails')
+        resetBreaker()
+
+        // Invalidation overtaking evalLuaVersioned during epoch MGET must abort before dispatching Lua
+        clientC._epochs.get('billing:').syncedAt = 0
+        clientC.redis.mget = async (...keys) => {
+          const res = await origMgetCov(...keys)
+          clientC._handleRemoteInvalidation(
+            JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['billing:'] }),
+          )
+          return res
+        }
+        assert.equal(
+          await clientC.evalLuaVersioned('return 42', ['billing:bal:u_cov'], [], {
+            prefixes: ['billing:', 'billing:bal:'],
+          }),
+          null,
+        )
+        assert.equal(luaDispatchCount, 0, 'evalLuaVersioned must abort when invalidation arrives during MGET')
+        clientC.redis.mget = origMgetCov
+
+        // Invalidation arriving during Lua execution must cause evalLuaVersioned to return null
+        clientC.redis.eval = async (...args) => {
+          luaDispatchCount += 1
+          clientC._handleRemoteInvalidation(
+            JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['billing:'] }),
+          )
+          return origEval11g(...args)
+        }
+        if (origEvalsha11g) {
+          clientC.redis.evalsha = async (...args) => {
+            luaDispatchCount += 1
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['billing:'] }),
+            )
+            return origEvalsha11g(...args)
+          }
+        }
+        assert.equal(
+          await clientC.evalLuaVersioned('return 42', ['billing:bal:u_cov'], [], {
+            prefixes: ['billing:', 'billing:bal:'],
+          }),
+          null,
+        )
+        assert.ok(luaDispatchCount >= 1)
+      } finally {
+        clientC.redis.eval = origEval11g
+        if (origEvalsha11g) clientC.redis.evalsha = origEvalsha11g
+        clientC.redis.mget = origMgetCov
+        clientC.redisSubReady = prevSub11g
+        clientC._cbConsecutiveFailures = 0
+        clientC._cbOpenUntil = 0
+      }
     } finally {
       await clientC.close()
     }

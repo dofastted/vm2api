@@ -947,20 +947,20 @@ export class MultiTierCacheClient {
     return nextSeq
   }
 
-  _completePendingPrefixBump(prefix, ep, now, seqBefore, bumped = null) {
+  _completePendingPrefixBump(prefix, ep, now, seqBefore, bumped = null, sameInvEpoch = true) {
     const cur = this._epochs.get(prefix)
     const prevConfirmed = cur?.confirmedEpoch || 0
     const confirmed = Math.max(prevConfirmed, ep)
-    if (!cur || (cur.pendingBumpSeq || 0) === seqBefore) {
+    if (!cur || (cur.pendingRedisBump && (cur.pendingBumpSeq || 0) === seqBefore)) {
       this._epochs.set(prefix, {
         epoch: confirmed,
         confirmedEpoch: confirmed,
         speculativeEpoch: null,
         pendingRedisBump: false,
         pendingBumpSeq: seqBefore,
-        syncedAt: now,
+        syncedAt: sameInvEpoch ? now : 0,
       })
-      if (bumped) bumped[prefix] = confirmed
+      if (bumped && sameInvEpoch) bumped[prefix] = confirmed
       return { cleared: true, shouldEvictL1: true }
     }
     if (cur.pendingRedisBump) {
@@ -976,15 +976,16 @@ export class MultiTierCacheClient {
       return { cleared: false, shouldEvictL1: true }
     }
     const advanced = confirmed > prevConfirmed
+    const keepFresh = advanced && sameInvEpoch && (cur.syncedAt || 0) > 0
     this._epochs.set(prefix, {
       epoch: confirmed,
       confirmedEpoch: confirmed,
       speculativeEpoch: null,
       pendingRedisBump: false,
       pendingBumpSeq: cur.pendingBumpSeq,
-      syncedAt: advanced ? now : cur.syncedAt || 0,
+      syncedAt: keepFresh ? now : cur.syncedAt || 0,
     })
-    if (bumped && advanced) bumped[prefix] = confirmed
+    if (bumped && advanced && sameInvEpoch) bumped[prefix] = confirmed
     return { cleared: true, shouldEvictL1: advanced }
   }
 
@@ -1040,6 +1041,7 @@ export class MultiTierCacheClient {
     try {
       let succeeded = 0
       if (typeof this.redis.pipeline === 'function') {
+        const invEpBefore = this._invalidationEpoch
         const pipe = this.redis.pipeline()
         for (const [p] of pending) pipe.incr(this._epochRedisKey(p))
         const results = await pipe.exec()
@@ -1051,25 +1053,46 @@ export class MultiTierCacheClient {
         this._recordRedisSuccess()
         if (Array.isArray(results)) {
           const now = Date.now()
+          const sameInvEpoch = this._invalidationEpoch === invEpBefore
+          let anyEvict = false
           for (let i = 0; i < pending.length; i += 1) {
             const [p, seqBefore] = pending[i]
             const [err, val] = results[i] || []
             if (!err && val != null) {
               const ep = Math.max(1, Number(val) || 1)
-              const { cleared, shouldEvictL1 } = this._completePendingPrefixBump(p, ep, now, seqBefore)
+              const { cleared, shouldEvictL1 } = this._completePendingPrefixBump(
+                p,
+                ep,
+                now,
+                seqBefore,
+                null,
+                sameInvEpoch,
+              )
               if (shouldEvictL1) {
-                this._invalidationEpoch += 1
+                anyEvict = true
                 this.l1.deleteByPrefix(p)
               }
               if (cleared) succeeded += 1
             }
           }
+          if (anyEvict) {
+            this._invalidationEpoch += 1
+          }
         }
       } else if (typeof this.redis.incr === 'function') {
         for (const [p, seqBefore] of pending) {
+          const invEpBefore = this._invalidationEpoch
           const val = await this.redis.incr(this._epochRedisKey(p))
           const ep = Math.max(1, Number(val) || 1)
-          const { cleared, shouldEvictL1 } = this._completePendingPrefixBump(p, ep, Date.now(), seqBefore)
+          const sameInvEpoch = this._invalidationEpoch === invEpBefore
+          const { cleared, shouldEvictL1 } = this._completePendingPrefixBump(
+            p,
+            ep,
+            Date.now(),
+            seqBefore,
+            null,
+            sameInvEpoch,
+          )
           if (shouldEvictL1) {
             this._invalidationEpoch += 1
             this.l1.deleteByPrefix(p)
@@ -1223,6 +1246,7 @@ export class MultiTierCacheClient {
     try {
       let succeeded = 0
       if (typeof this.redis.pipeline === 'function') {
+        const invEpBefore = this._invalidationEpoch
         const pipe = this.redis.pipeline()
         for (const p of uniquePrefixes) pipe.incr(this._epochRedisKey(p))
         const results = await pipe.exec()
@@ -1234,12 +1258,13 @@ export class MultiTierCacheClient {
         this._recordRedisSuccess()
         if (Array.isArray(results)) {
           const now = Date.now()
+          const sameInvEpoch = this._invalidationEpoch === invEpBefore
           for (let i = 0; i < uniquePrefixes.length; i += 1) {
             const p = uniquePrefixes[i]
             const [err, val] = results[i] || []
             if (!err && val != null) {
               const ep = Math.max(1, Number(val) || optimistic[p])
-              this._completePendingPrefixBump(p, ep, now, seqByPrefix.get(p), bumped)
+              this._completePendingPrefixBump(p, ep, now, seqByPrefix.get(p), bumped, sameInvEpoch)
               succeeded += 1
             }
           }
@@ -1247,9 +1272,11 @@ export class MultiTierCacheClient {
         l2Ok = succeeded === uniquePrefixes.length
       } else if (typeof this.redis.incr === 'function') {
         for (const p of uniquePrefixes) {
+          const invEpBefore = this._invalidationEpoch
           const val = await this.redis.incr(this._epochRedisKey(p))
           const ep = Math.max(1, Number(val) || optimistic[p])
-          this._completePendingPrefixBump(p, ep, Date.now(), seqByPrefix.get(p), bumped)
+          const sameInvEpoch = this._invalidationEpoch === invEpBefore
+          this._completePendingPrefixBump(p, ep, Date.now(), seqByPrefix.get(p), bumped, sameInvEpoch)
           succeeded += 1
         }
         this._recordRedisSuccess()
@@ -1394,8 +1421,9 @@ export class MultiTierCacheClient {
           const encoded = JSON.stringify(value)
           const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
           if (!(await this._flushPendingPrefixBumps(keyPrefixes))) return false
+          const epBefore = this._invalidationEpoch
           const rKey = await this._resolveRedisKeyChecked(key, prefixes)
-          if (!rKey || !this.hasRedis) return false
+          if (!rKey || !this.hasRedis || this._invalidationEpoch !== epBefore) return false
           await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
           this._recordRedisSuccess()
           return true
@@ -1821,6 +1849,9 @@ export class MultiTierCacheClient {
   async mget(keys, { prefixes = null } = {}) {
     if (!this.enabled || !this.hasRedis || !Array.isArray(keys) || !keys.length) return null
     try {
+      const allPrefixes = [...new Set(keys.flatMap((k) => this._extractKeyPrefixes(k, prefixes)))]
+      if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) return null
+      if (!this.hasRedis) return null
       const epBefore = this._invalidationEpoch
       const rKeys = await Promise.all(keys.map((k) => this._resolveRedisKeyChecked(k, prefixes)))
       if (rKeys.some((rk) => !rk) || !this.hasRedis || this._invalidationEpoch !== epBefore) return null
@@ -1928,11 +1959,26 @@ export class MultiTierCacheClient {
   /** Execute a Redis Lua script with epoch-versioned keys so prefix invalidation applies to Lua-managed keys. */
   async evalLuaVersioned(script, keys = [], args = [], { prefixes = null } = {}) {
     if (!this.hasRedis) return null
+    if (keys.some((k) => this._isKeyL2Skipped(k))) return null
     try {
+      const allPrefixes = [...new Set(keys.flatMap((k) => this._extractKeyPrefixes(k, prefixes)))]
+      if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) return null
+      if (!this.hasRedis || keys.some((k) => this._isKeyL2Skipped(k))) return null
+      const epBefore = this._invalidationEpoch
       const resolved = await Promise.all(keys.map((k) => this._resolveRedisKeyChecked(k, prefixes)))
-      if (resolved.some((rk) => !rk) || !this.hasRedis) return null
+      if (
+        resolved.some((rk) => !rk) ||
+        !this.hasRedis ||
+        this._invalidationEpoch !== epBefore ||
+        keys.some((k) => this._isKeyL2Skipped(k))
+      ) {
+        return null
+      }
       const res = await this._execLua(script, resolved, args)
       this._recordRedisSuccess()
+      if (this._invalidationEpoch !== epBefore || keys.some((k) => this._isKeyL2Skipped(k))) {
+        return null
+      }
       return res
     } catch {
       this._recordRedisFailure()
