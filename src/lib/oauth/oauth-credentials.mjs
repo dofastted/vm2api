@@ -1260,7 +1260,8 @@ export function mirrorWorkerCredentialsToVm(vmPath, homeDir, opts = {}) {
 export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false } = {}) {
   if (!vm || !hasCredentialPresence(vm.claude)) return vm
   migrateScheduleRecord(vm)
-  if (!vm.unschedulable) return vm
+  // An operator import also ends a quarantine whose unschedulable reason is already gone (schedule-state).
+  if (!vm.unschedulable && !(operatorImport && vm.lifecycle?.state === 'quarantined')) return vm
   applyClearUnschedulable(vm, { by: operatorImport ? 'credential_import' : 'credential_present' })
   if (vm.unschedulable) return vm
   const status = String(vm.status || '').toLowerCase()
@@ -1364,6 +1365,7 @@ export function persistOauthToVm(
     return vm
   }
   vm.claude.refresh_error = null
+  delete vm.claude.refresh_error_detail
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
   const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
@@ -1709,6 +1711,7 @@ export function markVmRefreshError(
 ) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  const prevDetail = vm.claude?.refresh_error_detail || null
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
   vm.claude.refresh_error = refreshErrorCodeOf(result)
   const isFatal = classifyCredentialRefresh(result) === 'fatal'
@@ -1717,6 +1720,17 @@ export function markVmRefreshError(
     String(result?.error?.message || result?.message || result?.error || vm.claude.refresh_error || '')
       .trim()
       .slice(0, 300) || null
+  // Every failure keeps what upstream said (status, its code, its words), not only our class of it: the
+  // lifecycle judge and the panel read it, and `exclusive` says the refresh was this run's only guarded send.
+  vm.claude.refresh_error_detail = {
+    // Failing since: kept across failures until a refresh works (persistOauthToVm drops the detail).
+    since: prevDetail?.since || prevDetail?.at || new Date().toISOString(),
+    status: Number(result?.status) || null,
+    code: String(result?.error?.code || result?.error_code || '').slice(0, 64) || null,
+    message: detailMsg,
+    exclusive: result?.refresh_attempt?.exclusive === true,
+    at: new Date().toISOString(),
+  }
   let normalizedReason = null
   let newlyArmed = false
   let armedStop = null

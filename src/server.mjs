@@ -661,6 +661,10 @@ let kernelWatchdog = null
 let cliNodeGuard = null
 let cragZombieGuard = null
 let deadSlotReaper = null
+// Retire pipeline executor (docs/slot-lifecycle-design.zh.md §4); created by the panel handler, run on the leader.
+let slotRetirer = null
+let slotReconciler = null
+let slotJudge = null
 let usageProbeMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
@@ -1428,6 +1432,8 @@ function publicCredentialRefreshResult(vmId, result, { force = false } = {}) {
                 ? 'OAuth credential refresh is temporarily unavailable'
                 : 'OAuth credential refresh failed',
     }
+    // Whether the rejection came from this run's only guarded send (the lifecycle judge's final verdict).
+    if (result?.refresh_attempt) out.refresh_attempt = result.refresh_attempt
   }
   return out
 }
@@ -2337,6 +2343,7 @@ deadSlotReaper = createDeadSlotReaper({
   syncSchedulerConfig: (reason = 'dead_slot_reap_gemini') =>
     geminiScheduler?.syncConfigNow?.(reason) ?? schedulerRuntime?.syncConfigNow?.(reason),
   onLifecycleEvent: (ev) => lifecycleTracker?.recordEvent?.(ev),
+  paused: () => slotJudge?.breakerTripped?.() === true,
 })
 geminiScheduler.setDeadSlotReaper?.(deadSlotReaper)
 const integrationTokenStore = new IntegrationTokenStore()
@@ -2344,6 +2351,17 @@ const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
   getDb,
+  onSlotRetirer: (retirer) => {
+    slotRetirer = retirer
+  },
+  onSlotReconciler: (reconciler) => {
+    slotReconciler = reconciler
+  },
+  onSlotJudge: (judge) => {
+    slotJudge = judge
+  },
+  // Retire steps run only here, never in a standby or after handover stopped the leader jobs.
+  isLeader: () => handoverRole() === 'leader' && !leaderJobsStopped,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
     return schedulerRuntime
@@ -2500,6 +2518,12 @@ function stopLeaderJobs() {
   } catch {}
   try {
     deadSlotReaper?.stop?.()
+  } catch {}
+  try {
+    // Stops scheduling new steps; a step already running finishes under its lease.
+    void slotRetirer?.stop?.()
+    slotReconciler?.stop?.()
+    slotJudge?.stop?.()
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
@@ -3721,6 +3745,21 @@ server.listen(cfg.port, cfg.host, () => {
       deadSlotReaper?.start?.({ immediate: false })
     } catch (e) {
       console.warn('[dead-slot-reaper] start failed', e?.message || e)
+    }
+    try {
+      slotRetirer?.start?.()
+    } catch (e) {
+      console.warn('[slot-retire] start failed', e?.message || e)
+    }
+    try {
+      slotReconciler?.start?.()
+    } catch (e) {
+      console.warn('[slot-reconcile] start failed', e?.message || e)
+    }
+    try {
+      slotJudge?.start?.()
+    } catch (e) {
+      console.warn('[slot-judge] start failed', e?.message || e)
     }
     try {
       usageProbeMonitor?.start?.({ immediate: true })

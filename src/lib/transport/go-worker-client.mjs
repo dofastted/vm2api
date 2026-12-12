@@ -2834,6 +2834,7 @@ export async function ensureWorkerCredential(
         credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
         error: result?.ok ? undefined : body.error,
         attempt_guard: result?.attempt_guard,
+        ...(result?.refresh_attempt ? { refresh_attempt: result.refresh_attempt } : {}),
       }
       if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
       return mapped

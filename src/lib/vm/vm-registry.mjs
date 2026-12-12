@@ -83,6 +83,7 @@ import {
   sanitizeAutoStop,
   summarizeAutoStop,
 } from './dead-slot-reaper.mjs'
+import { lifecycleView } from './slot-retire.mjs'
 
 let activeVmLifecycleTracker = null
 let activeDeadSlotReapConfigGetter = null
@@ -315,6 +316,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     schedule_hold:
       vm.schedule_hold && typeof vm.schedule_hold === 'object' ? { ...vm.schedule_hold } : vm.schedule_hold || null,
     auto_stop: summarizeAutoStop(vm.auto_stop),
+    lifecycle: lifecycleView(vm),
     temp_unschedulable_until: tempPark.until,
     temp_unschedulable_reason: tempPark.reason,
     owner_user_id: normalizeOwnerId(vm.owner_user_id),
@@ -953,7 +955,9 @@ export function clearUnschedulable(projectRoot, id, { by, only = null, lifecycle
   const summary = writeSchedule(projectRoot, id, (vm) => {
     const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
     if (!vm.unschedulable) {
-      if (by === 'credential_import' && vm.auto_stop) {
+      if (by === 'credential_import' && (vm.auto_stop || vm.lifecycle?.state === 'quarantined')) {
+        applyClearUnschedulable(vm, { by })
+        if (!vm.auto_stop) return
         delete vm.auto_stop
         if (prevAutoStop?.state === 'pending') {
           cancelledStop = prevAutoStop

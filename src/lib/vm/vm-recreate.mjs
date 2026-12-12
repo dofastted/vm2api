@@ -41,6 +41,7 @@ import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
 import { deriveSlotMachineProfile, projectProfileToVmFingerprint } from '../identity/slot-machine-profile.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
+import { isRetiring } from './slot-retire.mjs'
 
 const KEEP_HOME = [
   'cli-home/.claude.json',
@@ -343,6 +344,7 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
 
 export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtimeOptions } = {}) {
   if (!projectRoot || !prev?.id) throw new Error('projectRoot and vm id required')
+  if (isRetiring(prev)) throw Object.assign(new Error('slot is retiring'), { code: 'slot_retiring' })
   const keep = mode === 'keep'
   const hostRuntime = isHostRuntime(prev)
   wipeSlotHome(projectRoot, prev.id, { keepData: keep })

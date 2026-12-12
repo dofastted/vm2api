@@ -134,3 +134,88 @@ test('guard probe asks the node worker, never refreshes, and only an explicit ye
     false,
   )
 })
+
+const attemptLine = (id, phase, code) =>
+  JSON.stringify({ type: 'oauth_attempt', attempt_id: id, phase, ...(code ? { error_code: code } : {}) })
+const A1 = '0f8b1f2e-1d2c-4b3a-9e8f-7a6b5c4d3e2f'
+const A2 = '1f8b1f2e-1d2c-4b3a-9e8f-7a6b5c4d3e2f'
+const oldWorkerFailure =
+  '{"ok":false,"status":400,"body":{"error":{"code":"refresh_failed","message":"OAuth refresh failed"}},"headers":{}}'
+
+async function refreshWith(lines, { guard = true } = {}) {
+  return runSlotOauth(exec, 'refresh', {
+    postTelemetry: async () => ({ ok: true }),
+    runDocker: async (argv, { onStdoutLine }) => {
+      if (!guard && argv.includes('--attempt-guard')) return { code: 2, stdout: invalidArguments, stderr: '' }
+      for (const l of lines) onStdoutLine(l)
+      return { code: 0, stdout: `${[...lines, oldWorkerFailure].join('\n')}\n`, stderr: '', timed_out: false }
+    },
+  })
+}
+
+test('an older worker that answers refresh_failed gets the upstream code back from its attempt event', async () => {
+  const r = await refreshWith([attemptLine(A1, 'start'), attemptLine(A1, 'failure', 'invalid_grant')])
+  assert.equal(r.body.error.code, 'invalid_grant')
+  assert.deepEqual(r.refresh_attempt, {
+    attempts: 1,
+    attempt_guard: true,
+    error_code: 'invalid_grant',
+    exclusive: true,
+  })
+})
+
+test('invalid_grant is exclusive only for the single guarded send of its run', async () => {
+  const two = await refreshWith([
+    attemptLine(A1, 'start'),
+    attemptLine(A1, 'failure', 'refresh_failed'),
+    attemptLine(A2, 'start'),
+    attemptLine(A2, 'failure', 'invalid_grant'),
+  ])
+  assert.equal(two.refresh_attempt.exclusive, false)
+  const unguarded = await refreshWith([attemptLine(A1, 'start'), attemptLine(A1, 'failure', 'invalid_grant')], {
+    guard: false,
+  })
+  assert.equal(unguarded.refresh_attempt.exclusive, false)
+  const other = await refreshWith([attemptLine(A1, 'start'), attemptLine(A1, 'failure', 'refresh_failed')])
+  assert.equal(other.body.error.code, 'refresh_failed')
+  assert.equal(other.refresh_attempt.exclusive, false)
+})
+
+test('every refresh failure keeps the upstream status, code and words on the slot; a refresh that works clears them', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { markVmRefreshError } = await import('../../src/lib/oauth/oauth-credentials.mjs')
+  const { finalRefreshDeath } = await import('../../src/lib/vm/slot-judge.mjs')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'refresh-detail-'))
+  const vmPath = path.join(dir, 'cf-1.json')
+  try {
+    fs.writeFileSync(vmPath, JSON.stringify({ id: 'cf-1', status: 'running', claude: { email: 'a@b.c' } }))
+    // A non-fatal failure is written too.
+    let vm = markVmRefreshError(vmPath, { ok: false, status: 400, error: { code: 'refresh_failed', message: 'x' } })
+    assert.deepEqual(
+      [vm.claude.refresh_error_detail.status, vm.claude.refresh_error_detail.code, vm.unschedulable],
+      [400, 'refresh_failed', undefined],
+    )
+    assert.equal(finalRefreshDeath(vm), false)
+    // A shared invalid_grant parks the slot but is not final.
+    vm = markVmRefreshError(vmPath, {
+      ok: false,
+      status: 400,
+      error: { code: 'invalid_grant', message: 'Refresh token not found or invalid' },
+      refresh_attempt: { exclusive: false },
+    })
+    assert.equal(vm.unschedulable?.reason, 'oauth_invalid_grant')
+    assert.equal(finalRefreshDeath(vm), false)
+    vm = markVmRefreshError(vmPath, {
+      ok: false,
+      status: 400,
+      error: { code: 'invalid_grant', message: 'Refresh token not found or invalid' },
+      refresh_attempt: { exclusive: true },
+    })
+    assert.equal(vm.claude.refresh_error_detail.message, 'Refresh token not found or invalid')
+    assert.equal(finalRefreshDeath(vm), true)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

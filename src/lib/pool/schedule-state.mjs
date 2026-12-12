@@ -35,6 +35,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   vm_dead: '进程已退出',
   vm_error: '槽位错误',
   vm_disabled: '已禁用',
+  quarantined: '已隔离',
 })
 
 /** System holds: written and cleared by the system itself (受限 · slot). */
@@ -158,6 +159,7 @@ function hardDownReason(status) {
 const NO_TICKET_REASONS = new Set(['no_credential', 'oauth_cleared'])
 
 export const CLEAR_BY = Object.freeze([
+  'lifecycle',
   'operator',
   'credential_import',
   'proxy_rebind',
@@ -196,7 +198,18 @@ export function deriveScheduleFields(vm, { preserveStatus = true } = {}) {
   return vm
 }
 
-/** 调度关 / 调度开 by the operator. Turning on also clears 不可调度 (decision 6). */
+/**
+ * A quarantined or retiring slot (docs/slot-lifecycle-design.zh.md §2) keeps its 不可调度 against every path but
+ * the lifecycle judge itself and an operator credential import (which re-verifies the account).
+ */
+export function lifecycleLocked(vm, by = null) {
+  const state = vm?.lifecycle?.state
+  if (state === 'retiring') return true
+  if (state !== 'quarantined') return false
+  return by !== 'lifecycle' && by !== 'credential_import'
+}
+
+/** 调度关 / 调度开 by the operator. Turning on also clears 不可调度 (decision 6), except under quarantine. */
 export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), preserveStatus = true } = {}) {
   if (off) {
     vm.schedule_off = true
@@ -205,8 +218,10 @@ export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), pre
   } else {
     delete vm.schedule_off
     delete vm.schedule_off_reason
-    delete vm.unschedulable
-    if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
+    if (!lifecycleLocked(vm)) {
+      delete vm.unschedulable
+      if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
+    }
   }
   stamp(vm, now)
   return deriveScheduleFields(vm, { preserveStatus })
@@ -220,9 +235,29 @@ export function applyUnschedulable(vm, reason, detail = null, { now = Date.now()
   return deriveScheduleFields(vm)
 }
 
+/**
+ * A fresh credential imported by an operator ends a quarantine (docs/slot-lifecycle-design.zh.md §2), whatever the import
+ * path (Claude, Codex) and whether or not the slot still carries an unschedulable reason.
+ */
+function endQuarantineOnImport(vm, now) {
+  if (vm?.lifecycle?.state !== 'quarantined') return false
+  vm.lifecycle = {
+    state: 'active',
+    since: new Date(now).toISOString(),
+    reason: 'reimported',
+    evidence: vm.lifecycle.evidence || [],
+  }
+  return true
+}
+
 export function applyClearUnschedulable(vm, { by, now = Date.now() } = {}) {
   if (!CLEAR_BY.includes(by)) throw new Error(`clearUnschedulable not allowed by: ${by}`)
+  if (by === 'credential_import' && endQuarantineOnImport(vm, now) && !vm.unschedulable) {
+    stamp(vm, now)
+    return deriveScheduleFields(vm)
+  }
   if (!vm.unschedulable) return vm
+  if (lifecycleLocked(vm, by)) return vm
   if (by === 'credential_present' && !NO_TICKET_REASONS.has(vm.unschedulable.reason)) return vm
   delete vm.unschedulable
   if (vm.auto_stop?.state === 'pending') delete vm.auto_stop

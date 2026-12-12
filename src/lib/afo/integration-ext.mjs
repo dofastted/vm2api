@@ -154,6 +154,14 @@ export function validateAfoVmPatchFields({ body, currentVm, role, afoCfg, panelU
     if (typeof body.schedulable !== 'boolean') {
       return { ok: false, status: 400, code: 'invalid_request', message: 'schedulable must be a boolean' }
     }
+    if (body.schedulable && currentVm?.lifecycle?.state === 'quarantined') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'slot_quarantined',
+        message: '槽位已隔离（凭证失效或账号不可用），请重新授权后再开启调度',
+      }
+    }
     if (
       body.schedulable &&
       CREDENTIAL_FAILURE_RE.test(

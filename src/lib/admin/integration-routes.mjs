@@ -100,9 +100,16 @@ function projectOverview(raw, backendModeView = null) {
         kernel: v.kernel || null,
         runtime_type: v.runtime_type || null,
         status: v.status || 'unknown',
+        // 「调度开关」 (schedulable) and 「当前可用」 (availability_state) are separate: a slot can be on and unusable.
         schedulable: v.schedulable !== false,
+        availability_state: v.availability_state || null,
+        unavailable_reasons: Array.isArray(v.unavailable_reasons) ? v.unavailable_reasons : [],
         schedule_state: v.schedule_state || null,
         schedule_disabled_reason: v.schedule_disabled_reason || null,
+        // docs/slot-lifecycle-design.zh.md §2: quarantined / retiring slots refuse schedulable=true (409).
+        lifecycle: v.lifecycle?.state
+          ? { state: v.lifecycle.state, since: v.lifecycle.since || null, reason: v.lifecycle.reason || null }
+          : null,
         has_token: Boolean(v.has_token),
         has_refresh: Boolean(v.has_refresh),
         inflight: Number(v.inflight) || 0,

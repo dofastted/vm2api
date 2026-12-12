@@ -42,6 +42,7 @@ const PANEL_VIEWS: ViewId[] = [
   'wrap',
   'billing',
   'crag-subscription',
+  'slots',
 ]
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,

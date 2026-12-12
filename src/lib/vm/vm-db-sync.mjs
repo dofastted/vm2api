@@ -194,6 +194,62 @@ async function upsertVmsPgAsync(pgPool, entries) {
   return written
 }
 
+/** Scheduler nodes a slot id can name; other node types (Gemini, endpoints) share no ids with slots. */
+const SLOT_NODE_TYPES = ['claude_vm', 'codex_vm']
+
+/**
+ * A slot's row and every per-slot row the scheduler and runtime keep, in one statement (atomic), so
+ * a removed slot leaves nothing that still routes, pins or penalizes it. `accounts` (usage history)
+ * and `slot_identities` (marked inactive by the caller) stay. Pools whose membership changed get a
+ * new config_version so the scheduler reloads them. Returns the tables that changed.
+ */
+const DELETE_VM_ROWS_SQL = `WITH
+  vms_gone AS (DELETE FROM vms WHERE id = $1 RETURNING 1),
+  vm_pool_members_gone AS (DELETE FROM vm_pool_members WHERE vm_id = $1 RETURNING 1),
+  account_runtime_gone AS (DELETE FROM account_runtime WHERE vm_id = $1 RETURNING 1),
+  sticky_sessions_gone AS (DELETE FROM sticky_sessions WHERE vm_id = $1 RETURNING 1),
+  scheduler_node_penalties_gone AS (
+    DELETE FROM scheduler_node_penalties WHERE node_type = ANY($2::text[]) AND node_id = $1 RETURNING 1),
+  scheduler_sticky_bindings_gone AS (
+    DELETE FROM scheduler_sticky_bindings WHERE node_type = ANY($2::text[]) AND node_id = $1 RETURNING 1),
+  scheduler_pool_members_gone AS (
+    DELETE FROM scheduler_pool_members WHERE node_type = ANY($2::text[]) AND node_id = $1 RETURNING pool_id),
+  scheduler_pools_gone AS (
+    UPDATE scheduler_pools SET config_version = config_version + 1, updated_at = $3
+    WHERE id IN (SELECT pool_id FROM scheduler_pool_members_gone) RETURNING 1)
+SELECT ${[
+  'vms',
+  'vm_pool_members',
+  'account_runtime',
+  'sticky_sessions',
+  'scheduler_node_penalties',
+  'scheduler_sticky_bindings',
+  'scheduler_pool_members',
+  'scheduler_pools',
+]
+  .map((t) => `(SELECT count(*) FROM ${t}_gone)::int AS ${t}`)
+  .join(', ')}`
+
+async function deleteVmRowsPg(pgPool, id) {
+  const res = await pgPool.query(DELETE_VM_ROWS_SQL, [id, SLOT_NODE_TYPES, new Date().toISOString()])
+  const counts = res?.rows?.[0]
+  if (!counts) return ['vms']
+  return Object.keys(counts).filter((t) => Number(counts[t]) > 0)
+}
+
+/**
+ * Remove a slot's rows and wait until PostgreSQL confirms the `vms` row is gone. Call only after
+ * the slot files are deleted: a write to vms/<id>.json in between would upsert the row again.
+ */
+export async function removeVmFromDbConfirmed(id) {
+  removeVmFromDb(id)
+  await flushVmDbSyncAsync()
+  const pgPool = resolvePgPool()
+  if (!pgPool) return { ok: true, skipped: 'no_pg' }
+  const { rowCount } = await pgPool.query('SELECT 1 FROM vms WHERE id = $1', [String(id)])
+  return rowCount ? { ok: false, error: 'vms row still present after delete' } : { ok: true }
+}
+
 async function upsertActiveVmPgAsync(pgPool, activeVmId) {
   await pgPool.query(
     `INSERT INTO settings (key, value, updated_at)
@@ -292,9 +348,8 @@ export function flushVmDbSyncAsync() {
       let deleteFailed = false
       for (const id of deleteIds) {
         try {
-          await pgPool.query('DELETE FROM vms WHERE id = $1', [id])
+          for (const table of await deleteVmRowsPg(pgPool, id)) if (!mutated.includes(table)) mutated.push(table)
           deleted += 1
-          if (!mutated.includes('vms')) mutated.push('vms')
         } catch (err) {
           recordVmDbSyncFailure(id, 'pg-delete', err)
           if (!_pgPendingVms.has(id)) _pgPendingDeletes.add(id)
