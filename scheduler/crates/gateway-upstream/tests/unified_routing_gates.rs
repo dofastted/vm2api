@@ -108,6 +108,7 @@ impl LogSink for NoopLogSink {
 
 #[derive(Default)]
 struct RecordingLogSink {
+    attempts: std::sync::Mutex<Vec<RequestAttemptRow>>,
     usage: std::sync::Mutex<Vec<UsageLogRow>>,
 }
 
@@ -116,7 +117,9 @@ impl LogSink for RecordingLogSink {
     fn enqueue_usage(&self, row: UsageLogRow) {
         self.usage.lock().unwrap().push(row);
     }
-    fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+    fn enqueue_attempt(&self, row: RequestAttemptRow) {
+        self.attempts.lock().unwrap().push(row);
+    }
     fn enqueue_debug(&self, _row: RequestDebugRow) {}
     fn mark_inflight(&self, _request_id: &str, _meta: &InflightMeta) {}
     fn clear_inflight(&self, _request_id: &str) {}
@@ -153,7 +156,7 @@ fn build_runner(fleet: Arc<LiveRoutingFleetStore>) -> (Arc<SchedulerEngine>, Fai
 }
 
 fn build_runner_with_log_sink(
-    fleet: Arc<LiveRoutingFleetStore>,
+    fleet: Arc<impl FleetSnapshotStore + 'static>,
     log_sink: Arc<dyn LogSink>,
 ) -> (Arc<SchedulerEngine>, FailoverRunner) {
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
@@ -1519,5 +1522,126 @@ mod pre_first_frame_failure_exits {
 
         srv_bad.abort();
         srv_good.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_overload_tags_the_actual_http_or_stream_attempt_once() {
+        const HTTP: &[u8] = br#"{"error":{"code":"server_is_overloaded"}}"#;
+        const FAILED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n";
+        const AFTER_TEXT: &[u8] = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n"
+        ).as_bytes();
+        for (status, body, streaming, committed, logging) in [
+            (503, HTTP, false, false, true),
+            (503, HTTP, false, false, false),
+            (200, FAILED, false, false, true),
+            (200, FAILED, true, false, false),
+            (200, AFTER_TEXT, true, true, true),
+            (200, AFTER_TEXT, true, true, false),
+        ] {
+            let (addr, server) = spawn_static_upstream(
+                StatusCode::from_u16(status).unwrap(),
+                vec![
+                    (
+                        "content-type",
+                        if status == 200 {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    ),
+                    ("x-kin-upstream-sent", "1"),
+                ],
+                body,
+            )
+            .await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "logging": {"mode": if logging {"normal"} else {"off"}},
+                    "notify": {"enabled": true, "events": {"account_upstream_error_burst": true}},
+                    "failover": {"max_total_attempts": 1, "max_same_account_retries": 0}
+                }),
+                ..Default::default()
+            };
+            fleet.vms.insert(
+                "cvm-1".to_owned(),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: "cvm-1".into(),
+                    node_key: "codex_vm:cvm-1".into(),
+                    status: "active".into(),
+                    schedulable: true,
+                    proxy_ready: true,
+                    account_id: Some("acct-test".into()),
+                    owner_id: Some("tenant-a".into()),
+                    dataplane: "http_mock".into(),
+                    proxy_url: Some(format!("http://{addr}")),
+                    ..Default::default()
+                }),
+            );
+            let sink = Arc::new(RecordingLogSink::default());
+            let (_engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let outcome = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: "overload-test".into(),
+                    endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                    method: "POST".to_owned(),
+                    path: "/v1/responses".to_owned(),
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        json!({"model":"gpt-5.4", "input":"hello", "stream":streaming}).to_string(),
+                    ),
+                    api_key: managed_all_key(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            match outcome {
+                UnifiedExecutionOutcome::Stream(mut response) => {
+                    assert!(committed);
+                    while response.body_rx.recv().await.is_some() {}
+                }
+                UnifiedExecutionOutcome::Immediate(response) => {
+                    assert!(!committed, "{:?}", response.body)
+                }
+                _ => panic!("expected Rust dispatch"),
+            }
+            server.abort();
+            let rows = sink.attempts.lock().unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "status={status}, stream={streaming}, committed={committed}, logging={logging}"
+            );
+            let row = &rows[0];
+            assert_eq!(
+                row.error_scope.as_deref(),
+                Some("codex_upstream_overload"),
+                "{row:?}"
+            );
+            assert_eq!(row.attempt_no, 1);
+            assert_eq!(row.upstream_status, Some(i32::from(status)));
+            assert_eq!(row.downstream_committed, Some(i32::from(committed)));
+            let details: Value =
+                serde_json::from_str(row.error_details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["upstream_code"], "server_is_overloaded");
+            // JSON.stringify(['openai', 'tenant-a', 'openai:acct-test']) in the Node PG fixture.
+            assert_eq!(
+                details["overload_account"],
+                "8f6b8815dd3ba0cc7affa4296913a539bd43ac7a6ef4e230c7a5d907931e5044"
+            );
+            if logging {
+                assert_eq!(row.account_id.as_deref(), Some("acct-test"));
+            } else {
+                assert!(sink.usage.lock().unwrap().is_empty());
+                assert_eq!(
+                    row.account_id.as_deref(),
+                    details["overload_account"].as_str()
+                );
+                assert!(details.get("upstream_body").is_none());
+            }
+        }
     }
 }

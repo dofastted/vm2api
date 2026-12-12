@@ -132,7 +132,7 @@ export function createNoiseEngine({ repo = null } = {}) {
    * - `recoveries`: array of paired recovery events to dispatch
    * - `decisions`: array of audit entries recorded in this evaluation
    */
-  function evaluate(signals = [], { cfg = {}, now = Date.now() } = {}) {
+  function evaluate(signals = [], { cfg = {}, now = Date.now(), unavailableEventTypes = [] } = {}) {
     const nowIso = new Date(now).toISOString()
     const antiNoise = cfg?.anti_noise || {}
     const defaultDebounceSec = Number(antiNoise.debounce_sec ?? 120)
@@ -405,7 +405,7 @@ export function createNoiseEngine({ repo = null } = {}) {
     for (const st of allStates) {
       if (st.fingerprint.startsWith('report_watermark:')) continue
       if (st.state !== 'pending_debounce' && st.state !== 'firing') continue
-      if (seenFingerprints.has(st.fingerprint)) continue
+      if (seenFingerprints.has(st.fingerprint) || unavailableEventTypes.includes(st.event_type)) continue
 
       // Condition cleared
       safeUpsert({

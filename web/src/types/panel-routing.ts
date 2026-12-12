@@ -392,6 +392,7 @@ export type NotifyEvents = {
   jev_resumed: boolean
   jev_http_400_burst: boolean
   anthropic_400_burst?: boolean
+  account_upstream_error_burst?: boolean
   platform_error_spike?: boolean
   server_resource_high?: boolean
   subscription_expiring?: boolean
@@ -417,6 +418,8 @@ export type NotifyAntiNoiseConfig = {
 export type NotifyThresholdsConfig = {
   anthropic_400_window_min: number
   anthropic_400_threshold: number
+  account_error_window_min?: number
+  account_error_threshold?: number
   platform_error_rate_pct: number
   platform_error_min_req: number
   cpu_pct: number

@@ -2644,6 +2644,7 @@ export function createHandleProtocol(deps) {
         requestLog,
         lifecycleTracker: deps.lifecycleTracker || null,
         slotRegistry: deps.slotRegistry || null,
+        attemptsRepo: deps.getAttemptsRepo?.() || null,
       }
       // Pre-dispatch JEV has already run before slot admission (zero Phase-3 inversion).
       if (protocol === 'anthropic.messages') {

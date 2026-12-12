@@ -76,6 +76,7 @@ const DEFAULT_EVENTS: NotifyEvents = {
   jev_resumed: true,
   jev_http_400_burst: true,
   anthropic_400_burst: true,
+  account_upstream_error_burst: false,
   platform_error_spike: true,
   server_resource_high: true,
   subscription_expiring: true,
@@ -99,6 +100,8 @@ const DEFAULT_ANTI_NOISE: NotifyAntiNoiseConfig = {
 const DEFAULT_THRESHOLDS: NotifyThresholdsConfig = {
   anthropic_400_window_min: 10,
   anthropic_400_threshold: 20,
+  account_error_window_min: 5,
+  account_error_threshold: 5,
   platform_error_rate_pct: 15,
   platform_error_min_req: 30,
   cpu_pct: 90,
@@ -138,6 +141,12 @@ const EVENT_FIELDS: {
     key: 'anthropic_400_burst',
     label: 'Anthropic 上游 400 突增',
     desc: '按上游全量 400（request_attempts）计数触发，并列展示风控审计口径',
+    level: 'P1',
+  },
+  {
+    key: 'account_upstream_error_burst',
+    label: 'GPT 单账号上游过载',
+    desc: '按实际尝试计数，重试成功也保留原账号的错误；不计本地排队、冷却和额度耗尽',
     level: 'P1',
   },
   {
@@ -1183,6 +1192,35 @@ export function NotifyPane({
                   fallback={20}
                   onChange={(anthropic_400_threshold) =>
                     patchThresholds({ anthropic_400_threshold })
+                  }
+                />
+              </div>
+            </SettingRow>
+            <SettingRow
+              label='GPT 单账号过载阈值'
+              desc='同一账号在滚动窗口内达到指定次数时提醒'
+            >
+              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                <span>窗口(分钟)</span>
+                <NumberField
+                  ariaLabel='GPT 账号过载窗口'
+                  value={thresholds.account_error_window_min ?? 5}
+                  min={1}
+                  max={60}
+                  fallback={5}
+                  onChange={(account_error_window_min) =>
+                    patchThresholds({ account_error_window_min })
+                  }
+                />
+                <span>次数≥</span>
+                <NumberField
+                  ariaLabel='GPT 账号过载次数'
+                  value={thresholds.account_error_threshold ?? 5}
+                  min={1}
+                  max={10000}
+                  fallback={5}
+                  onChange={(account_error_threshold) =>
+                    patchThresholds({ account_error_threshold })
                   }
                 />
               </div>

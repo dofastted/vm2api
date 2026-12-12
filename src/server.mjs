@@ -1811,6 +1811,7 @@ const handleKeySelf = createKeySelfHandler({
 // Issued tool calls outlive a restart, so returning long sessions keep their upstream cache prefix.
 const issuedToolReplayStore = createIssuedToolReplayStore({ dir: path.join(dataDir, 'issued-tool-replay') })
 const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
+  getAttemptsRepo: () => attemptsRepo,
   issuedToolReplayStore,
   // The public handler routes `/v1/messages` itself and answers in the Anthropic
   // shape. Rewriting req.url into the session path made the response carry

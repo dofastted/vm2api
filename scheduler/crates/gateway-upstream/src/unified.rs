@@ -21,6 +21,9 @@
 //!    -> `ClientStreamEncoder` (SSE / JSON Array / WS bare JSON, never fabricating terminal frames
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
+mod codex_overload;
+use codex_overload::{CodexOverload, CodexReceipt};
+
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
@@ -2834,6 +2837,7 @@ struct UnifiedAttemptLogCtx<'a> {
     upstream_status: Option<i32>,
     upstream_type: Option<String>,
     error_scope: &'static str,
+    overload: Option<CodexOverload>,
     upstream_body: Option<String>,
 }
 
@@ -2844,7 +2848,7 @@ fn emit_unified_pre_commit_attempt(
     pending: &PendingAttemptFailure,
     action: &UnifiedAttemptFailureAction,
 ) {
-    if !ctx.log_enabled {
+    if !ctx.log_enabled && ctx.overload.is_none() {
         return;
     }
     let (action_str, terminal_state) = match action {
@@ -2852,7 +2856,7 @@ fn emit_unified_pre_commit_attempt(
         UnifiedAttemptFailureAction::SwitchToNextNode => ("switch", "switch"),
         UnifiedAttemptFailureAction::ReturnImmediate(_) => ("stop", "failed"),
     };
-    ctx.log_sink.enqueue_attempt(RequestAttemptRow {
+    let row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
@@ -2873,12 +2877,15 @@ fn emit_unified_pre_commit_attempt(
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
         upstream_type: ctx.upstream_type.clone(),
-        error_details_json: ctx
-            .upstream_body
-            .as_ref()
-            .map(|body| serde_json::json!({ "upstream_body": body }).to_string()),
         ..RequestAttemptRow::default()
-    });
+    };
+    codex_overload::enqueue_attempt(
+        ctx.log_sink.as_ref(),
+        row,
+        ctx.log_enabled,
+        ctx.overload.as_ref(),
+        ctx.upstream_body.as_deref(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6585,6 +6592,7 @@ impl FailoverRunner {
                         upstream_status,
                         upstream_type,
                         error_scope,
+                        overload: None,
                         upstream_body,
                     }
                 };
@@ -7234,6 +7242,16 @@ impl FailoverRunner {
                     m.has_tools = Some(attempt_has_tools);
                 });
 
+                let codex_receipt = CodexReceipt::new(
+                    &routing_snap.raw,
+                    target_channel,
+                    &up_headers,
+                    up_status,
+                    vm_rec.as_deref(),
+                    &ctx.api_key,
+                    panel_diagnostics,
+                );
+
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
                     let err_bytes = up_stream
@@ -7641,7 +7659,7 @@ impl FailoverRunner {
                     };
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
-                    let attempt_log = make_attempt_log(
+                    let mut attempt_log = make_attempt_log(
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
                         if class.retryable {
@@ -7651,6 +7669,8 @@ impl FailoverRunner {
                         },
                         upstream_body,
                     );
+                    attempt_log.overload =
+                        codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
@@ -8141,6 +8161,7 @@ impl FailoverRunner {
                                     total_ms,
                                     jev_state.as_deref(),
                                     UnifiedUsageLogMeta {
+                                        overload: None,
                                         client_session_id: effective_client_session_id.clone(),
                                         scheduler_session_id: effective_pre_session_id
                                             .as_ref()
@@ -8401,6 +8422,7 @@ impl FailoverRunner {
                                         total_ms,
                                         jev_state.as_deref(),
                                         UnifiedUsageLogMeta {
+                                            overload: None,
                                             client_session_id: facts.session_key.clone(),
                                             scheduler_session_id: effective_pre_session_id
                                                 .as_ref()
@@ -8551,12 +8573,14 @@ impl FailoverRunner {
                                 &node.node_key,
                                 &pending,
                             );
-                            let attempt_log = make_attempt_log(
+                            let mut attempt_log = make_attempt_log(
                                 Some(up_status.as_u16() as i32),
                                 None,
                                 "stream",
                                 None,
                             );
+                            attempt_log.overload = codex_receipt
+                                .and_then(|receipt| receipt.error(&pending.canonical.code));
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
@@ -9212,6 +9236,7 @@ impl FailoverRunner {
                                 total_ms,
                                 jev_state_clone.as_deref(),
                                 UnifiedUsageLogMeta {
+                                    overload: None,
                                     client_session_id: client_session_clone,
                                     scheduler_session_id: scheduler_session_clone,
                                     outbound_session_id: outbound_session_clone,
@@ -9346,12 +9371,14 @@ impl FailoverRunner {
                                     &node.node_key,
                                     &pending,
                                 );
-                                let attempt_log = make_attempt_log(
+                                let mut attempt_log = make_attempt_log(
                                     Some(up_status.as_u16() as i32),
                                     None,
                                     "stream",
                                     None,
                                 );
+                                attempt_log.overload = codex_receipt
+                                    .and_then(|receipt| receipt.error(&pending.canonical.code));
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
@@ -9522,6 +9549,7 @@ impl FailoverRunner {
                         let mut collector = record_prev.then(FlatResultCollector::new);
                         let mut truncated = false;
                         let mut saw_error_event = false;
+                        let mut stream_error_code = None;
                         let mut saw_refusal = false;
                         let mut first_token_ms: Option<i64> = None;
                         let mut observed_stop_reason: Option<String> = None;
@@ -9531,6 +9559,7 @@ impl FailoverRunner {
                             started_at,
                             &mut first_token_ms,
                             &mut observed_stop_reason,
+                            &mut stream_error_code,
                         );
 
                         if let Some(iters) = decoder.usage_iterations() {
@@ -9695,6 +9724,7 @@ impl FailoverRunner {
                                                     started_at,
                                                     &mut first_token_ms,
                                                     &mut observed_stop_reason,
+                                                    &mut stream_error_code,
                                                 );
                                                 let out_bytes = encode_stream_events(
                                                     raw_evs,
@@ -9800,6 +9830,7 @@ impl FailoverRunner {
                                 started_at,
                                 &mut first_token_ms,
                                 &mut observed_stop_reason,
+                                &mut stream_error_code,
                             );
                             if flush_stream_tail(
                                 &tx,
@@ -9951,6 +9982,9 @@ impl FailoverRunner {
                                     total_ms,
                                     jev_state_clone.as_deref(),
                                     UnifiedUsageLogMeta {
+                                        overload: codex_receipt.and_then(|receipt| {
+                                            receipt.error(stream_error_code.as_deref()?)
+                                        }),
                                         client_session_id: client_session_clone,
                                         scheduler_session_id: scheduler_session_clone,
                                         outbound_session_id: effective_outbound_session,
@@ -12268,6 +12302,7 @@ struct DispatchedAttemptMeta {
 
 #[derive(Clone, Debug, Default)]
 struct UnifiedUsageLogMeta {
+    overload: Option<CodexOverload>,
     client_session_id: Option<String>,
     scheduler_session_id: Option<String>,
     outbound_session_id: Option<String>,
@@ -12296,8 +12331,12 @@ fn observe_stream_events_for_log(
     started_at: Instant,
     first_token_ms: &mut Option<i64>,
     stop_reason: &mut Option<String>,
+    stream_error_code: &mut Option<CompactString>,
 ) {
     for ev in events {
+        if let FlatStreamEvent::Error(err) = ev {
+            *stream_error_code = Some(err.code.clone());
+        }
         if first_token_ms.is_none()
             && matches!(
                 ev,
@@ -12413,7 +12452,7 @@ async fn record_usage_and_billing_standalone(
             .await;
     }
 
-    if meta.log_cfg.is_off() {
+    if meta.log_cfg.is_off() && meta.overload.is_none() {
         return;
     }
 
@@ -12428,6 +12467,48 @@ async fn record_usage_and_billing_standalone(
         meta.final_state
     };
     let attempt_error_code = meta.error_code.clone();
+    let row = RequestAttemptRow {
+        request_id: ctx.request_id.to_string(),
+        attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
+        vm_id: Some(slot_id.to_owned()),
+        account_id: Some(account_id.to_owned()),
+        model: Some(req_model.to_owned()),
+        selection_reason: meta.selection_reason.clone(),
+        started_at: Some(crate::error::format_utc_rfc3339_ms(
+            meta.attempt_started_ms
+                .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
+        )),
+        completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
+        upstream_status: Some(200),
+        error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
+        action: Some(
+            if attempt_error_code.is_some() {
+                "stop"
+            } else {
+                "complete"
+            }
+            .to_owned(),
+        ),
+        downstream_committed: Some(1),
+        terminal_state: Some(final_state.to_owned()),
+        ttft_ms: meta.first_byte_ms,
+        latency_ms: Some(duration_ms),
+        queue_wait_ms: meta.queue_wait_ms,
+        scheduling_ms: meta.scheduling_ms,
+        error_code: attempt_error_code,
+        upstream_type: None,
+        ..RequestAttemptRow::default()
+    };
+    codex_overload::enqueue_attempt(
+        log_sink.as_ref(),
+        row,
+        !meta.log_cfg.is_off(),
+        meta.overload.as_ref(),
+        None,
+    );
+    if meta.log_cfg.is_off() {
+        return;
+    }
     let logged_vm_id = canonical_logged_vm_id(target_channel, slot_id);
     let logged_usage_account_id =
         canonical_logged_usage_account_id(target_channel, slot_id, account_id);
@@ -12537,38 +12618,6 @@ async fn record_usage_and_billing_standalone(
     if let Some(obs) = observability {
         emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
     }
-    log_sink.enqueue_attempt(RequestAttemptRow {
-        request_id: ctx.request_id.to_string(),
-        attempt_no: meta.attempt_no.max(meta.attempt_count).max(1),
-        vm_id: Some(slot_id.to_owned()),
-        account_id: Some(account_id.to_owned()),
-        model: Some(req_model.to_owned()),
-        selection_reason: meta.selection_reason.clone(),
-        started_at: Some(crate::error::format_utc_rfc3339_ms(
-            meta.attempt_started_ms
-                .unwrap_or_else(|| now_ms.saturating_sub(duration_ms.max(0) as u64)),
-        )),
-        completed_at: Some(crate::error::format_utc_rfc3339_ms(now_ms)),
-        upstream_status: Some(200),
-        error_scope: attempt_error_code.is_some().then(|| "stream".to_owned()),
-        action: Some(
-            if attempt_error_code.is_some() {
-                "stop"
-            } else {
-                "complete"
-            }
-            .to_owned(),
-        ),
-        downstream_committed: Some(1),
-        terminal_state: Some(final_state.to_owned()),
-        ttft_ms: meta.first_byte_ms,
-        latency_ms: Some(duration_ms),
-        queue_wait_ms: meta.queue_wait_ms,
-        scheduling_ms: meta.scheduling_ms,
-        error_code: attempt_error_code,
-        upstream_type: None,
-        ..RequestAttemptRow::default()
-    });
     log_sink.enqueue_usage(usage_row);
 }
 
@@ -13962,6 +14011,7 @@ mod tests {
             upstream_status: Some(529),
             upstream_type: Some("overloaded_error".to_owned()),
             error_scope: "upstream",
+            overload: None,
             upstream_body: Some("{\"error\":{\"message\":\"overloaded\"}}".to_owned()),
         };
         emit_unified_pre_commit_attempt(
