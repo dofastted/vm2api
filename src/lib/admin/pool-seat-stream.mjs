@@ -26,6 +26,7 @@ export function createQuotaFeed(invalidate, interval = 1000) {
       let row
       try {
         row = read()
+        if (!row) continue
       } catch {
         continue
       }
@@ -55,7 +56,9 @@ export function createQuotaFeed(invalidate, interval = 1000) {
     },
     update(id, source) {
       pending.set(id, () => {
-        const { quota, windows } = source()
+        const value = source()
+        if (!value) return null
+        const { quota, windows } = value
         const row = {}
         for (const key of ['5h', '7d', '7d_oi']) {
           row['utilization_' + key] = quota['utilization_' + key] ?? null

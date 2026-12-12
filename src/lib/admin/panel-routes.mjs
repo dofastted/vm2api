@@ -1348,10 +1348,16 @@ export function createPanelHandler(ctx) {
   const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
   if (accountQuota) {
     accountQuota.onWindowUpdate = (acc) => {
-      if (acc?.vm_id)
-        quotaFeed.update(acc.vm_id, () => ({
-          quota: panel.quotaFromAccount(acc, accountQuota.config),
-        }))
+      const id = acc?.vm_id
+      if (!id) return
+      quotaFeed.update(id, () => {
+        const vm = getVm(cfg.paths.project, id)
+        if (!vm || isCodexVm(vm)) return null
+        const current = panel.findAccount(accountQuota, vm)
+        const uuid = vm.account_uuid || vm.claude?.account_uuid
+        if (!current || (uuid && uuid !== current.account_id)) return null
+        return { quota: panel.quotaFromAccount(current, accountQuota.config) }
+      })
     }
   }
   if (ctx.codexRuntimeStore) {
