@@ -12,6 +12,32 @@ import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
+type QuotaDelta = Pick<
+  Vm,
+  'utilization_5h' | 'utilization_7d' | 'reset_5h' | 'reset_7d'
+> &
+  Partial<Pick<Vm, 'utilization_7d_oi' | 'reset_7d_oi'>> &
+  Pick<NonNullable<Vm['codex_usage']>, 'windows'>
+
+export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
+  if (!Object.prototype.hasOwnProperty.call(changes, vm.id)) return vm
+  const { windows, ...quota } = changes[vm.id]
+  if (!windows) return { ...vm, ...quota }
+  return {
+    ...vm,
+    ...quota,
+    codex_usage: {
+      ...vm.codex_usage,
+      windows,
+      quota: {
+        ...vm.codex_usage?.quota,
+        utilization_5h: quota.utilization_5h,
+        utilization_7d: quota.utilization_7d,
+      },
+    },
+  }
+}
+
 const RETRY_MS = 5000
 
 type SseFrame = { event: string; data: string }
@@ -277,6 +303,12 @@ export function usePoolSeatStream() {
                 const snap = JSON.parse(frame.data) as PoolSeatSnapshot
                 liveSnap = snap
                 applyLiveSnap()
+              } else if (frame.event === 'quota') {
+                const changes = JSON.parse(frame.data) as Record<
+                  string,
+                  QuotaDelta
+                >
+                patchVms((vm) => mergeQuotaVm(vm, changes))
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
                 patchVms((vm) => mergeProxyVm(vm, snap))

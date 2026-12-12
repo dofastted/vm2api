@@ -231,7 +231,7 @@ import {
   vmOwnerId,
 } from './resource-owner.mjs'
 import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
-import { servePoolSeatStream } from './pool-seat-stream.mjs'
+import { createQuotaFeed, servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
   listVms,
@@ -1345,6 +1345,18 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  if (accountQuota) {
+    accountQuota.onWindowUpdate = (acc) => {
+      if (acc?.vm_id)
+        quotaFeed.update(acc.vm_id, () => ({
+          quota: panel.quotaFromAccount(acc, accountQuota.config),
+        }))
+    }
+  }
+  if (ctx.codexRuntimeStore) {
+    ctx.codexRuntimeStore.onWindowUpdate = (id, read) => quotaFeed.update(id, read)
+  }
   const proxyPool = ctx.proxyPool
   const apiKeyStore = ctx.apiKeyStore
   const apiEndpointStore = ctx.apiEndpointStore
@@ -5369,7 +5381,7 @@ export function createPanelHandler(ctx) {
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
-          'panel',
+          'panel-vms',
           {
             ep: 'vms',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
@@ -5429,6 +5441,7 @@ export function createPanelHandler(ctx) {
         return servePoolSeatStream({
           req,
           res,
+          quotaFeed,
           hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,
