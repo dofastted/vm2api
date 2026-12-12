@@ -1829,7 +1829,8 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         const rawLevel = tc.thinkingLevel !== undefined ? tc.thinkingLevel : tc.thinking_level
         const rawBudget = tc.thinkingBudget !== undefined ? tc.thinkingBudget : tc.thinking_budget
         const rawInclude = tc.includeThoughts !== undefined ? tc.includeThoughts : tc.include_thoughts
-        const hasLevel = rawLevel !== undefined && rawLevel !== null
+        // A blank level counts as omitted, so a valid budget next to it still decides the effort.
+        const hasLevel = rawLevel !== undefined && rawLevel !== null && !isEmptyEffortValue(rawLevel)
         const hasBudget = rawBudget !== undefined && rawBudget !== null
 
         let effort = ''

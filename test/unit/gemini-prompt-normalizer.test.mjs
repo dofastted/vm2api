@@ -1011,6 +1011,24 @@ test('canonicalizeInboundForAntigravity converts thinking/effort, tool schemas/c
     thinkingBudget: 8192,
   })
 
+  // snake_case keys are camelCased and a bogus `thinking_config` falls back to auto in the same pass.
+  const snakeBadTc = canonicalizeInboundForAntigravity(
+    'gemini',
+    {
+      model: 'gemini-2.5-pro',
+      generationConfig: { max_output_tokens: 256, thinking_config: 'bad' },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    },
+    { model: 'gemini-2.5-pro', targetSupportsAcpAdmission: true },
+  )
+  assert.equal(snakeBadTc.body.generationConfig.maxOutputTokens, 256)
+  assert.equal('max_output_tokens' in snakeBadTc.body.generationConfig, false)
+  assert.equal('thinking_config' in snakeBadTc.body.generationConfig, false)
+  assert.deepEqual(snakeBadTc.body.generationConfig.thinkingConfig, {
+    includeThoughts: true,
+    thinkingBudget: 8192,
+  })
+
   const imageModelRes = canonicalizeInboundForAntigravity(
     'openai-responses',
     {
