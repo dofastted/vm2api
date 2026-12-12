@@ -74,6 +74,21 @@ test('requires an upstream receipt and an overload code; one result for an HTTP 
   )
 })
 
+test('cancelled attempts are excluded even with a non-499 overload receipt', () => {
+  const rows = []
+  recordCodexOverloadAttempt({ record: (row) => rows.push(row) }, { ...overload, terminalState: 'cancelled' }, base)
+  assert.deepEqual(rows, [])
+})
+
+test('token-derived identities cannot create account overload incidents', () => {
+  const rows = []
+  recordCodexOverloadAttempt({ record: (row) => rows.push(row) }, overload, {
+    ...base,
+    usageAccountId: 'openai:tok:ephemeral',
+  })
+  assert.deepEqual(rows, [])
+})
+
 test('unsafe aliases never enter notification metadata', () => {
   for (const alias of [
     ['account', 'example.invalid'].join('@'),
@@ -209,6 +224,47 @@ test('PG: idempotent attempts, tenant and rebind isolation, rolling-window bound
     assert.equal(noise.evaluate(burst, { cfg, now: now + 120000 }).sendBatches.length, 0)
     assert.deepEqual(noise.evaluate([], { cfg, now: now + 360000 }).recoveries, [])
     assert.equal(noise.evaluate(burst, { cfg, now: now + 420000 }).sendBatches.length, 1)
+  } finally {
+    await env.close()
+  }
+})
+
+test('PG: Rust retries and Node attempts share the owner-scoped key, never raw log identities', {
+  skip: !getTestPgUrl(),
+}, async () => {
+  const env = await openTestDatabase({ prefix: 'overload_parity' })
+  try {
+    const repo = new RequestAttemptsRepo(env.db, { forceSyncWrite: true })
+    recordCodexOverloadAttempt(repo, overload, { ...base, usageAccountId: 'openai:acct-test' })
+    // Same fixture as the Rust gateway test. Regular Rust logs retain the diagnostic account_id.
+    const key = '8f6b8815dd3ba0cc7affa4296913a539bd43ac7a6ef4e230c7a5d907931e5044'
+    const at = new Date().toISOString()
+    await env.pgPool.query(
+      `INSERT INTO request_attempts
+         (request_id, attempt_no, vm_id, account_id, started_at, completed_at, error_scope, error_details_json)
+       VALUES ('rust', 1, 'slot-b', 'acct-test', $1, $1, 'codex_upstream_overload', $2),
+              ('rust', 2, 'slot-b', 'acct-test', $1, $1, 'codex_upstream_overload', $2),
+              ('other', 1, 'slot-b', 'acct-test', $1, $1, 'codex_upstream_overload', $3),
+              ('other', 2, 'slot-b', 'acct-test', $1, $1, 'upstream', 'not JSON')`,
+      [
+        at,
+        JSON.stringify({ overload_account: key, upstream_body: 'diagnostic-only' }),
+        JSON.stringify({ overload_account: 'b'.repeat(64) }),
+      ],
+    )
+    const rows = await queryAccountOverloadBursts({
+      db: env.db,
+      sinceIso: new Date(Date.now() - 300000).toISOString(),
+      untilIso: at,
+      threshold: 3,
+    })
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].account_id, key)
+    assert.equal(Number(rows[0].attempts), 3)
+    assert.equal(Number(rows[0].requests), 2)
+    assert.equal(Number(rows[0].slots), 2)
+    assert.equal(rows[0].slot_label, 'Blue Slot')
+    assert.doesNotMatch(JSON.stringify(rows), /acct-test|diagnostic-only/)
   } finally {
     await env.close()
   }

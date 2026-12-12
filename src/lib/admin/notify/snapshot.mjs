@@ -510,24 +510,24 @@ async function probeSchemaCapsAsync(dbArg) {
 // Only confirmed Codex overloads are written with this scope. Query by completion
 // time: a long stream may have started before the notification window.
 export async function queryAccountOverloadBursts({ db = null, sinceIso, untilIso, threshold }) {
+  // Node writes a dedicated receipt with a hashed account_id. Rust tags an existing
+  // attempt and keeps its original account_id for diagnostics. Never group by that raw ID.
   const rows = await readRowsOffThread(
     db,
-    `SELECT account_id, MIN(error_details_json) AS sample, COUNT(DISTINCT vm_id) AS slots,
-         COUNT(*) AS attempts, COUNT(DISTINCT request_id) AS requests, MAX(completed_at) AS last_at
+    `SELECT COALESCE(error_details_json::json->>'overload_account', account_id) AS account_id,
+         MIN(error_details_json::json->>'slot_label') AS label, MIN(vm_id) AS slot_id,
+         COUNT(DISTINCT vm_id) AS slots, COUNT(*) AS attempts,
+         COUNT(DISTINCT request_id) AS requests, MAX(completed_at) AS last_at
     FROM request_attempts
     WHERE error_scope = 'codex_upstream_overload' AND completed_at > ? AND completed_at <= ?
-    GROUP BY account_id HAVING COUNT(*) >= ?
-    ORDER BY COUNT(*) DESC, account_id`,
+    GROUP BY 1 HAVING COUNT(*) >= ?
+    ORDER BY COUNT(*) DESC, 1`,
     [sinceIso, untilIso, threshold],
   )
-  return rows.map(({ sample, ...row }) => {
-    // Use an alias observed at the error, never look up today's owner of a rebound slot.
-    let label = null
-    try {
-      label = safeSlotAlias(JSON.parse(sample)?.slot_label)
-    } catch {}
-    return { ...row, slot_label: label }
-  })
+  return rows.map(({ label, slot_id, ...row }) => ({
+    ...row,
+    slot_label: safeSlotAlias(label) || safeSlotAlias(slot_id),
+  }))
 }
 
 const TODAY_REVOKED_SQL = `SELECT provider, COUNT(DISTINCT credential_key) AS revoked_cnt
