@@ -11,14 +11,14 @@ import {
   syncCodexCatalog,
   testChatCredentialMode,
 } from '../../src/lib/admin/vm-test-chat.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { getGptModelPolicy, loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 
-function withDb(t) {
-  openDatabase({ dbPath: ':memory:' })
+async function withDb(t) {
+  const db = await openTestDatabase({ global: true, prefix: 'vm_test_codex' })
   loadGptModelPolicy({ force: true })
-  t.after(() => {
-    closeDatabase()
+  t.after(async () => {
+    await db.close()
     loadGptModelPolicy({ force: true })
   })
 }
@@ -48,10 +48,16 @@ function seedCodexVm(root, id = 'vm-codex-01') {
   )
 }
 
-function seedRouting(root) {
+function seedRouting(root, codex = {}) {
   const configDir = path.join(root, 'src', 'config')
   fs.mkdirSync(configDir, { recursive: true })
-  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({}))
+  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({ codex }))
+  const dataDir = path.join(root, 'data')
+  fs.mkdirSync(dataDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(dataDir, 'codex-catalog-client.json'),
+    JSON.stringify({ version: '0.176.0', fetched_at: new Date().toISOString() }),
+  )
 }
 
 async function startLoopbackServer(t, respond) {
@@ -77,8 +83,8 @@ async function startLoopbackServer(t, respond) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, calls }
 }
 
-test('listTestableModels(openai) hides Claude ids', (t) => {
-  withDb(t)
+test('listTestableModels(openai) hides Claude ids', async (t) => {
+  await withDb(t)
   saveGptModelPolicy({ models: { 'gpt-test-fixture': { enabled: true } } })
   const gpt = listTestableModels('openai')
   const claude = listTestableModels('anthropic')
@@ -95,7 +101,7 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-codex-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
-  seedRouting(root)
+  seedRouting(root, { catalog_client_version: 'v0.175.0', user_agent: 'custom-outbound/1.0' })
 
   const { baseUrl, calls } = await startLoopbackServer(t, () => ({
     status: 200,
@@ -128,7 +134,7 @@ test('runVmTestChat Codex slot loopbacks /v1/responses and never /v1/messages', 
   assert.equal(calls.length, 1)
   assert.equal(calls[0].headers['x-kin-vm'], 'vm-codex-01')
   assert.equal(calls[0].headers.authorization, 'Bearer test-master-key')
-  assert.match(String(calls[0].headers['user-agent'] || ''), /codex_cli_rs/i)
+  assert.equal(calls[0].headers['user-agent'], 'codex_cli_rs/0.175.0 (linux x86_64)')
   assert.ok(calls[0].headers['x-codex-installation-id'])
   assert.equal(calls[0].body.model, 'gpt-5.4')
   assert.equal(Array.isArray(calls[0].body.input), true)
@@ -197,6 +203,10 @@ test('runVmTestChat Codex slot refreshes OAuth after wrapped 401', async (t) => 
   assert.equal(result.ok, true)
   assert.equal(result.text, 'after refresh')
   assert.equal(calls.length, 2)
+  assert.deepEqual(
+    calls.map((call) => call.headers['user-agent']),
+    ['codex_cli_rs/0.176.0 (linux x86_64)', 'codex_cli_rs/0.176.0 (linux x86_64)'],
+  )
   assert.ok(result.log.some((l) => /尝试刷新 OAuth/.test(l.message)))
   const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-codex-01', 'codex-credentials.json'), 'utf8'))
   assert.equal(saved.accounts[0].access_token, 'at-new')
@@ -220,7 +230,7 @@ test('runVmTestChat Codex slot rejects Claude models', async (t) => {
 })
 
 test('resolveTestModels(vm_id) returns only GPT ids and responses protocol', async (t) => {
-  withDb(t)
+  await withDb(t)
   saveGptModelPolicy({ models: { 'gpt-vm-fixture': { enabled: true } } })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-models-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -235,7 +245,7 @@ test('resolveTestModels(vm_id) returns only GPT ids and responses protocol', asy
 })
 
 test('catalog refresh preserves enabled models, keeps discoveries disabled, and retains the catalog on 401', async (t) => {
-  withDb(t)
+  await withDb(t)
   saveGptModelPolicy({ models: { 'gpt-enabled-fixture': { enabled: true } } })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-test-models-refresh-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -271,7 +281,7 @@ test('catalog refresh preserves enabled models, keeps discoveries disabled, and 
 })
 
 test('syncCodexCatalog refreshes OAuth on 401 then merges GPT ids', async (t) => {
-  withDb(t)
+  await withDb(t)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sync-codex-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)
@@ -348,7 +358,7 @@ test('ABI 2 shared single-writer: runVmTestChat never refreshes RT or writes cod
 })
 
 test('ABI 2 shared single-writer: syncCodexCatalog delegates 401 refresh to shared kernel and never writes codex-credentials.json from Node', async (t) => {
-  withDb(t)
+  await withDb(t)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sync-codex-abi2-sw-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   seedCodexVm(root)

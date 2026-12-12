@@ -789,7 +789,7 @@ const UPSTREAM_400_CONTEXT_TOO_LONG_CODES = new Set([
   'max_tokens_exceeded',
 ])
 const UPSTREAM_400_CONTEXT_TOO_LONG_RE =
-  /prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window/i
+  /prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window|reduce the size of the prompt or conversation history/i
 const UPSTREAM_400_TOOL_PAIR_RE =
   /tool_use_id|tool_use[^.\n]{0,120}tool_result|tool_result[^.\n]{0,120}(?:required|missing|expected|without)|no tool (?:output|call) found for function call|function[_\s-]?(?:call|response) turn (?:must come|comes) immediately|number of function response parts|tool_call_id/i
 const UPSTREAM_400_THINKING_CODES = new Set(['thinking_incompatible'])

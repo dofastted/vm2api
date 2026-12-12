@@ -202,7 +202,9 @@ export function clampEffortToSupported(effort, supportedEfforts) {
       .toLowerCase(),
   )
   if (raw === 'max' && lowerList.includes('max')) return 'max'
-  return clampEffortToAvailable(raw === 'auto' || raw === 'adaptive' ? 'medium' : raw, lowerList)
+  const recognized = normalizeGeminiEffortToken(raw)
+  // Semantic `auto` / `adaptive` and any unrecognized/invalid effort string fall back to `medium` (clamped to nearest supported tier).
+  return clampEffortToAvailable(recognized || 'medium', lowerList)
 }
 
 export function canonicalizeAntigravityClaudeSlug(rawId) {
@@ -712,17 +714,23 @@ function parseInboundRequestModel(rawRequested, aliasMap = null) {
   let parenDisabled = false
   const pm = PAREN_EFFORT_RE.exec(work)
   if (pm && pm.index > 0) {
+    const stem = work.slice(0, pm.index).trim()
     const token = pm[1].trim()
     if (isDisabledEffortToken(token)) {
       parenDisabled = true
-      work = work.slice(0, pm.index).trim()
+      work = stem
     } else {
       const parsed = normalizeTierToken(token)
       if (parsed) {
         parenEffort = parsed
-        work = work.slice(0, pm.index).trim()
-      } else if (/^(?:auto|adaptive)$/i.test(token)) {
-        work = work.slice(0, pm.index).trim()
+        work = stem
+      } else if (
+        /^(?:auto|adaptive|-1)$/i.test(token) ||
+        isGoogleGeminiBase(stem) ||
+        isGoogleGeminiBase(resolveGeminiModelAlias(stem, { aliasMap }))
+      ) {
+        // Strip explicit `(auto)`/`(adaptive)` or invalid parenthesized effort on Google Gemini models -> semantic `auto` fallback.
+        work = stem
       }
     }
   }
