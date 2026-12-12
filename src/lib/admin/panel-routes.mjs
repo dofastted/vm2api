@@ -7213,6 +7213,7 @@ export function createPanelHandler(ctx) {
           timeoutMs: body.timeout_ms || body.timeoutMs,
           baseUrl: resolveSelfLoopbackBaseUrl(cfg),
           apiKey: cfg.api_key,
+          catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })

@@ -1327,6 +1327,7 @@ fn default_claude_seed_models() -> Vec<Value> {
 fn default_gpt_seed_models() -> Vec<Value> {
     let mut out = Vec::new();
     for (id, display) in [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
         ("gpt-6.2-astra", "GPT-6.2 Astra"),
         ("gpt-6.2-sol", "GPT-6.2 Sol"),
         ("gpt-6-astra", "GPT-6 Astra"),
@@ -5137,6 +5138,14 @@ async fn handle_images_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
+        let models = default_gpt_seed_models();
+        assert_eq!(models[0]["id"], "gpt-6.3-astra");
+        assert_eq!(models[0]["display_name"], "GPT-6.3 Astra");
+        assert_eq!(models[0]["enabled"], true);
+    }
 
     #[test]
     fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and_extracts_search_queries()
