@@ -3111,6 +3111,149 @@ return g
         const balNext = await billingC.deductUserBalance('u_r19_bal', 5)
         assert.equal(balNext, 45, 'executed balance Lua must return Redis total despite unrelated mid-Lua invalidation')
         assert.equal(clientC.l1.get('billing:bal:u_r19_bal').hit, false)
+
+        // 11i. Round-20: L1 write ownership across self-bump/failed flush and evalLuaVersioned retry on pre-dispatch epoch abort
+        const origRedisSet11i = clientC.redis.set.bind(clientC.redis)
+        const origFlush11i = clientC._flushPendingPrefixBumpsWithCount.bind(clientC)
+        const origMget11i = clientC.redis.mget.bind(clientC.redis)
+        try {
+          // 1) Self-bump set A must not overwrite concurrent newer set B in L1
+          clientC._markPrefixPendingLocal('dash:', true)
+          let raceTriggered11i = false
+          clientC.redis.set = async (...setArgs) => {
+            const out = await origRedisSet11i(...setArgs)
+            if (!raceTriggered11i && String(setArgs[0] || '').includes('dash:r20_owner_race')) {
+              raceTriggered11i = true
+              const okB = await clientC.set('dash:r20_owner_race', { v: 'newer_B' }, { prefixes: ['dash:'] })
+              assert.equal(okB, true, 'concurrent set B must succeed')
+            }
+            return out
+          }
+          const okA = await clientC.set('dash:r20_owner_race', { v: 'older_A' }, { prefixes: ['dash:'] })
+          clientC.redis.set = origRedisSet11i
+          assert.equal(okA, true, 'set A must report success after its Redis SET')
+          assert.deepEqual(
+            clientC.getL1('dash:r20_owner_race'),
+            { hit: true, value: { v: 'newer_B' }, expiresAt: clientC.getL1('dash:r20_owner_race').expiresAt },
+            'set A self-bump restore must not overwrite newer write B in L1',
+          )
+          assert.equal(clientC._activeSetOwners.size, 0, '_activeSetOwners must drain to 0')
+
+          // Solo self-bump restore still populates L1 when uncontested
+          clientC._markPrefixPendingLocal('dash:', true)
+          assert.equal(await clientC.set('dash:r20_solo_restore', { v: 'solo' }, { prefixes: ['dash:'] }), true)
+          assert.equal(clientC.getL1('dash:r20_solo_restore').value?.v, 'solo')
+          assert.equal(clientC._activeSetOwners.size, 0)
+
+          // 2) Failed flush evicts own speculative L1 on global bypass without evicting newer writer's L1
+          clientC._flushPendingPrefixBumpsWithCount = async () => {
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_all_l2: true }),
+            )
+            return { ok: false, selfEpochBumps: 0 }
+          }
+          assert.equal(await clientC.set('dash:r20_failed_flush', { v: 'rejected' }, { prefixes: ['dash:'] }), false)
+          clientC._l2SkipAllUntil = 0
+          assert.equal(
+            clientC.l1.get('dash:r20_failed_flush').hit,
+            false,
+            'failed flush must evict own L1 on global bypass',
+          )
+          assert.equal(clientC.getL1('dash:r20_failed_flush').hit, false)
+
+          clientC._flushPendingPrefixBumpsWithCount = async () => {
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_all_l2: true }),
+            )
+            clientC._l2SkipAllUntil = 0
+            clientC.setL1('dash:r20_failed_flush_owned', { v: 'newer_B' }, 60_000)
+            return { ok: false, selfEpochBumps: 0 }
+          }
+          assert.equal(
+            await clientC.set('dash:r20_failed_flush_owned', { v: 'stale_A' }, { prefixes: ['dash:'] }),
+            false,
+          )
+          assert.deepEqual(
+            clientC.getL1('dash:r20_failed_flush_owned').value,
+            { v: 'newer_B' },
+            'failed flush cleanup must not delete newer writer L1 entry',
+          )
+          clientC._flushPendingPrefixBumpsWithCount = origFlush11i
+          assert.equal(clientC._activeSetOwners.size, 0)
+
+          // 3) evalLuaVersioned retries pre-dispatch unrelated epoch aborts (MGET and NOSCRIPT) without dropping delta
+          assert.equal(await billingC.recordKeyWindowUsage('k_r20_retry', '1h', 10, 60_000), 10)
+          if (clientC._epochs.get('billing:')) clientC._epochs.get('billing:').syncedAt = 0
+          let mgetOnce11i = false
+          clientC.redis.mget = async (...keys) => {
+            const res = await origMget11i(...keys)
+            if (!mgetOnce11i) {
+              mgetOnce11i = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+            }
+            return res
+          }
+          const retryMgetTotal = await billingC.recordKeyWindowUsage('k_r20_retry', '1h', 3, 60_000)
+          clientC.redis.mget = origMget11i
+          assert.equal(retryMgetTotal, 13, 'transient unrelated invalidation during MGET must retry and return 13')
+
+          let evalshaCall11i = 0
+          let evalCall11i = 0
+          clientC.redis.eval = async (...args) => {
+            evalCall11i += 1
+            return mockBillingEval(...args)
+          }
+          clientC.redis.evalsha = async () => {
+            evalshaCall11i += 1
+            if (evalshaCall11i === 1) {
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+            }
+            throw new Error('NOSCRIPT No matching script')
+          }
+          const retryNoscriptTotal = await billingC.recordKeyWindowUsage('k_r20_retry', '1h', 4, 60_000)
+          assert.equal(
+            retryNoscriptTotal,
+            17,
+            'transient unrelated invalidation before NOSCRIPT fallback must retry and return 17',
+          )
+          assert.equal(evalCall11i, 1, 'eval must run exactly once on retry after pre-fallback abort')
+
+          // Active key skip during NOSCRIPT fallback must abort immediately with 0 retries
+          let skipEvalshaCalls = 0
+          let skipEvalCalls = 0
+          clientC.redis.eval = async (...args) => {
+            skipEvalCalls += 1
+            return mockBillingEval(...args)
+          }
+          clientC.redis.evalsha = async () => {
+            skipEvalshaCalls += 1
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({
+                origin: clientA.instanceId,
+                keys: ['billing:rl:k_r20_skip:1h'],
+                prefixes: [],
+                bypass_l2_keys: ['billing:rl:k_r20_skip:1h'],
+              }),
+            )
+            throw new Error('NOSCRIPT No matching script')
+          }
+          const skipOut = await clientC.evalLuaVersioned('return 42', ['billing:rl:k_r20_skip:1h'], [], {
+            prefixes: ['billing:'],
+            withMeta: true,
+          })
+          assert.deepEqual(skipOut, { executed: false, value: null, staleL1: false, aborted: true })
+          assert.equal(skipEvalshaCalls, 1, 'active skip abort must not retry evalLuaVersioned')
+          assert.equal(skipEvalCalls, 0)
+        } finally {
+          clientC.redis.set = origRedisSet11i
+          clientC._flushPendingPrefixBumpsWithCount = origFlush11i
+          clientC.redis.mget = origMget11i
+          clientC._l2SkipAllUntil = 0
+        }
       } finally {
         clientC._flushPendingPrefixBumpsWithCount = origFlushCount11h
         clientC.redis.eval = origEval11h

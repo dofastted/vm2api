@@ -104,6 +104,19 @@ fn generate_instance_id() -> String {
 struct L1Entry {
     payload: Arc<String>,
     expires_at: Option<Instant>,
+    write_seq: u64,
+}
+
+struct ActiveSetOwnerGuard<'a> {
+    owners: &'a DashMap<String, u64>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for ActiveSetOwnerGuard<'_> {
+    fn drop(&mut self) {
+        self.owners.remove_if(&self.key, |_, v| *v == self.seq);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -494,8 +507,12 @@ pub struct GatewayCache {
     invalidations: AtomicU64,
     invalidate_epoch: Arc<AtomicU64>,
     l1_invalidation_gate: Arc<RwLock<()>>,
+    l1_write_seq: AtomicU64,
+    active_set_owners: DashMap<String, u64>,
     #[cfg(test)]
     fail_next_epoch_mget: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_next_prefix_flush: std::sync::atomic::AtomicBool,
 }
 
 impl GatewayCache {
@@ -546,8 +563,12 @@ impl GatewayCache {
             invalidations: AtomicU64::new(0),
             invalidate_epoch: Arc::new(AtomicU64::new(0)),
             l1_invalidation_gate: Arc::new(RwLock::new(())),
+            l1_write_seq: AtomicU64::new(0),
+            active_set_owners: DashMap::new(),
             #[cfg(test)]
             fail_next_epoch_mget: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_prefix_flush: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1418,6 +1439,10 @@ impl GatewayCache {
         if pending.is_empty() {
             return (true, 0);
         }
+        #[cfg(test)]
+        if self.fail_next_prefix_flush.swap(false, Ordering::AcqRel) {
+            return (false, 0);
+        }
         let Some(mut conn) = self.redis_connection() else {
             return (false, 0);
         };
@@ -1581,8 +1606,20 @@ impl GatewayCache {
         serde_json::from_str(&raw).ok()
     }
 
-    pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
-        let key = key.into();
+    fn next_l1_write_seq(&self) -> u64 {
+        self.l1_write_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Caller must hold `l1_invalidation_gate` write guard.
+    fn set_l1_raw_locked(
+        &self,
+        key: String,
+        payload: String,
+        ttl: Duration,
+        owner_seq: Option<u64>,
+    ) {
         if !self.l1.contains_key(&key) && self.l1.len() >= self.l1_max_items {
             self.evict_l1_if_full();
         }
@@ -1591,13 +1628,31 @@ impl GatewayCache {
         } else {
             Some(Instant::now() + ttl)
         };
+        let write_seq = owner_seq.unwrap_or_else(|| self.next_l1_write_seq());
+        if owner_seq.is_some() {
+            self.active_set_owners.insert(key.clone(), write_seq);
+        } else {
+            self.active_set_owners.remove(&key);
+        }
         self.l1.insert(
             key,
             L1Entry {
                 payload: Arc::new(payload),
                 expires_at,
+                write_seq,
             },
         );
+    }
+
+    /// Caller must hold `l1_invalidation_gate` write guard.
+    fn remove_owned_l1_locked(&self, key: &str, my_seq: u64) {
+        self.l1.remove_if(key, |_, cur| cur.write_seq == my_seq);
+        self.active_set_owners.remove_if(key, |_, v| *v == my_seq);
+    }
+
+    pub fn set_l1_raw(&self, key: impl Into<String>, payload: String, ttl: Duration) {
+        let _g = self.l1_invalidation_gate.write();
+        self.set_l1_raw_locked(key.into(), payload, ttl, None);
     }
 
     pub fn set_l1<T: Serialize>(&self, key: impl Into<String>, value: &T, ttl: Duration) {
@@ -1750,7 +1805,7 @@ impl GatewayCache {
                         } else {
                             max_l1_ttl
                         };
-                        self.set_l1_raw(key, raw, backfill_ttl);
+                        self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None);
                     }
                     Some(parsed)
                 }
@@ -1815,19 +1870,53 @@ impl GatewayCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        self.set_checked_with_hooks(
+            key,
+            value,
+            l1_ttl,
+            l2_ttl,
+            extra_prefixes,
+            after_flush,
+            || async {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_checked_with_hooks<T: Serialize, F1, Fut1, F2, Fut2>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+        after_flush: F1,
+        after_redis_set: F2,
+    ) -> bool
+    where
+        F1: FnOnce() -> Fut1,
+        Fut1: std::future::Future<Output = ()>,
+        F2: FnOnce() -> Fut2,
+        Fut2: std::future::Future<Output = ()>,
+    {
         let Ok(json) = serde_json::to_string(value) else {
             return false;
         };
-        let ep_start = self.invalidate_epoch.load(Ordering::Acquire);
-        {
+        let my_seq = self.next_l1_write_seq();
+        let _owner_guard = ActiveSetOwnerGuard {
+            owners: &self.active_set_owners,
+            key: key.to_string(),
+            seq: my_seq,
+        };
+        let ep_start = {
             let _g = self.l1_invalidation_gate.write();
-            if self.invalidate_epoch.load(Ordering::Acquire) != ep_start
-                || self.is_key_l2_skipped(key)
-            {
+            if self.is_key_l2_skipped(key) {
                 return false;
             }
-            self.set_l1_raw(key, json.clone(), l1_ttl);
-        }
+            let ep = self.invalidate_epoch.load(Ordering::Acquire);
+            self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
+            ep
+        };
         if l2_ttl.is_zero() || !self.is_redis_configured() {
             return true;
         }
@@ -1837,25 +1926,37 @@ impl GatewayCache {
         let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
         let (flushed_ok, self_bumps) = self.flush_pending_prefix_bumps_counting(&prefixes).await;
         after_flush().await;
+        let expected_ep = ep_start.wrapping_add(self_bumps);
         if !flushed_ok {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                || self.is_key_l2_skipped(key)
+            {
+                self.remove_owned_l1_locked(key, my_seq);
+            }
             return false;
         }
-        let expected_ep = ep_start.wrapping_add(self_bumps);
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
         {
             let _g = self.l1_invalidation_gate.write();
-            self.l1.remove(key);
+            self.remove_owned_l1_locked(key, my_seq);
             return false;
         }
         let Some(rkey) = self.resolve_redis_key_checked(key, extra_prefixes).await else {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                || self.is_key_l2_skipped(key)
+            {
+                self.remove_owned_l1_locked(key, my_seq);
+            }
             return false;
         };
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
         {
             let _g = self.l1_invalidation_gate.write();
-            self.l1.remove(key);
+            self.remove_owned_l1_locked(key, my_seq);
             return false;
         }
         let px = l2_ttl.as_millis().max(1) as u64;
@@ -1871,8 +1972,15 @@ impl GatewayCache {
             })
             .await;
         if set_res.is_none() {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+                || self.is_key_l2_skipped(key)
+            {
+                self.remove_owned_l1_locked(key, my_seq);
+            }
             return false;
         }
+        after_redis_set().await;
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
         {
@@ -1885,7 +1993,13 @@ impl GatewayCache {
                 if self.invalidate_epoch.load(Ordering::Acquire) == expected_ep
                     && !self.is_key_l2_skipped(key)
                 {
-                    self.set_l1_raw(key, json, l1_ttl);
+                    if self
+                        .active_set_owners
+                        .get(key)
+                        .is_some_and(|v| *v == my_seq)
+                    {
+                        self.set_l1_raw_locked(key.to_string(), json, l1_ttl, Some(my_seq));
+                    }
                     false
                 } else {
                     true
@@ -2081,7 +2195,7 @@ impl GatewayCache {
             let is_fresh = {
                 let _g = self.l1_invalidation_gate.write();
                 if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
-                    self.set_l1_raw(key, json, l1_ttl);
+                    self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None);
                     true
                 } else {
                     false
@@ -2135,7 +2249,7 @@ impl GatewayCache {
                     let _g = self.l1_invalidation_gate.write();
                     if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
                         self.l2_skip_keys_until.remove(key);
-                        self.set_l1_raw(key, json, l1_ttl);
+                        self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None);
                         true
                     } else {
                         false
@@ -4432,5 +4546,145 @@ mod tests {
                 .await
                 .is_none()
         );
+
+        // 7i. Round-20: per-key L1 write ownership across self-bump flush and failed flush cleanup.
+        // Case 1: Concurrent newer set B completes while set A pauses after Redis SET following a self-bump flush;
+        // set A must NOT overwrite B's newer L1 value when A restores L1.
+        same_seq_peer.invalidate_prefix_local("dash:", true);
+        let race_key = "dash:r20_owner_race";
+        let peer_ref_r20 = &same_seq_peer;
+        let set_a_ok = same_seq_peer
+            .set_checked_with_hooks(
+                race_key,
+                &"older-A".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let set_b_ok = peer_ref_r20
+                        .set_checked(
+                            race_key,
+                            &"newer-B".to_string(),
+                            Duration::from_secs(30),
+                            Duration::from_secs(30),
+                            &["dash:"],
+                        )
+                        .await;
+                    assert!(set_b_ok, "concurrent set B must succeed");
+                },
+            )
+            .await;
+        assert!(set_a_ok, "set A must report success after its Redis SET");
+        assert_eq!(
+            same_seq_peer.get_l1::<String>(race_key),
+            Some("newer-B".to_string()),
+            "set A self-bump L1 restore must not overwrite newer write B"
+        );
+        assert!(
+            same_seq_peer.active_set_owners.is_empty(),
+            "active_set_owners must return to empty after concurrent sets finish"
+        );
+
+        // Case 2: Solo self-bump flush restore still repopulates L1 when uncontested.
+        same_seq_peer.invalidate_prefix_local("dash:", true);
+        assert!(
+            same_seq_peer
+                .set_checked(
+                    "dash:r20_solo_restore",
+                    &"solo-val".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        assert_eq!(
+            same_seq_peer.get_l1::<String>("dash:r20_solo_restore"),
+            Some("solo-val".to_string()),
+            "solo self-bump set_checked must still restore L1"
+        );
+        assert!(same_seq_peer.active_set_owners.is_empty());
+
+        // Case 3: Failed flush when a global bypass arrives during flush await must evict the rejected entry.
+        same_seq_peer.invalidate_prefix_local("dash:", true);
+        same_seq_peer
+            .fail_next_prefix_flush
+            .store(true, Ordering::Release);
+        let failed_flush_key = "dash:r20_failed_flush";
+        let ff_ref = &same_seq_peer;
+        let failed_flush_ok = same_seq_peer
+            .set_checked_with_after_flush_hook(
+                failed_flush_key,
+                &"rejected-val".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async move {
+                    let bypass_payload = RemoteInvalidationPayload {
+                        origin: Some("origin-r20-ff".to_string()),
+                        keys: Vec::new(),
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: true,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    ff_ref.apply_remote_invalidation(
+                        &serde_json::to_string(&bypass_payload).unwrap(),
+                    );
+                },
+            )
+            .await;
+        assert!(!failed_flush_ok, "failed flush must return false");
+        *same_seq_peer.l2_skip_all_until.lock() = None;
+        assert!(
+            same_seq_peer.get_l1::<String>(failed_flush_key).is_none(),
+            "rejected speculative L1 entry must be evicted when global bypass arrives during failed flush"
+        );
+
+        // Case 4: Failed flush cleanup must NOT evict a newer owner's L1 entry.
+        same_seq_peer.invalidate_prefix_local("dash:", true);
+        same_seq_peer
+            .fail_next_prefix_flush
+            .store(true, Ordering::Release);
+        let failed_owned_key = "dash:r20_failed_flush_owned";
+        let ff_owned_ref = &same_seq_peer;
+        let failed_owned_ok = same_seq_peer
+            .set_checked_with_after_flush_hook(
+                failed_owned_key,
+                &"stale-A".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async move {
+                    let bypass_payload = RemoteInvalidationPayload {
+                        origin: Some("origin-r20-ff2".to_string()),
+                        keys: Vec::new(),
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: true,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    ff_owned_ref.apply_remote_invalidation(
+                        &serde_json::to_string(&bypass_payload).unwrap(),
+                    );
+                    *ff_owned_ref.l2_skip_all_until.lock() = None;
+                    ff_owned_ref.set_l1(
+                        failed_owned_key,
+                        &"newer-after-bypass".to_string(),
+                        Duration::from_secs(30),
+                    );
+                },
+            )
+            .await;
+        assert!(!failed_owned_ok);
+        assert_eq!(
+            same_seq_peer.get_l1::<String>(failed_owned_key),
+            Some("newer-after-bypass".to_string()),
+            "failed flush cleanup must not delete newer writer's L1 entry"
+        );
+        assert!(same_seq_peer.active_set_owners.is_empty());
     }
 }
