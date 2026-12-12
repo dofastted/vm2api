@@ -328,6 +328,7 @@ import {
 } from './anthropic-policy.mjs'
 import { materializeRemoteImageSources, validateImageDimensions } from './images.mjs'
 import { applyMinMaxTokens } from './min-max-tokens.mjs'
+import { fetchRemoteImageAsBase64 } from './remote-image-materialize.mjs'
 import { detectWarmupIntercept, formatWarmupSse, warmupMockMessage } from './warmup-intercept.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
@@ -4530,7 +4531,9 @@ export function createHandleProtocol(deps) {
                 )
               }
               if (!strictPassthrough) {
-                const materialized = await materializeRemoteImageSources(hopBody)
+                const materialized = await materializeRemoteImageSources(hopBody, {
+                  fetchRemoteImage: fetchRemoteImageAsBase64,
+                })
                 if (materialized !== hopBody) {
                   validateImageDimensions(materialized)
                   hopBody = materialized
@@ -4792,7 +4795,9 @@ export function createHandleProtocol(deps) {
                 passthrough: effectiveOfficialPassthrough,
               })
             }
-            const materialized = await materializeRemoteImageSources(hopBody)
+            const materialized = await materializeRemoteImageSources(hopBody, {
+              fetchRemoteImage: fetchRemoteImageAsBase64,
+            })
             if (materialized !== hopBody) {
               validateImageDimensions(materialized)
               hopBody = materialized
