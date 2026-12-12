@@ -2735,7 +2735,6 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.equal(presetMsg2, presetMsg1)
   settingsMap.delete('risk_audit_policy')
 
-  // No-session request: does not write ban, still returns HTTP 400 + x-should-retry: false + default gentle copy without expiry.
   const banCountBefore = devices.count()
   nextAction = async () => {
     throw Object.assign(new Error('Unsupported field'), {
@@ -2746,7 +2745,9 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   }
   const rNoSess = await sendAnthropic('', 'no session 400')
   assert.equal(rNoSess.statusCode, 400)
-  assert.equal(rNoSess.headers['x-should-retry'], 'false')
+  assert.equal(rNoSess.headers['x-should-retry'], undefined)
+  assert.equal(rNoSess.jsonBody().error.code, 'gemini_invalid_request')
+  assert.equal(rNoSess.jsonBody().error.details?.blocked_by, undefined)
   assert.match(rNoSess.jsonBody().error.message, /^上游不支持/)
   assert.doesNotMatch(rNoSess.jsonBody().error.message, /已临时封禁至/)
   assert.equal(devices.count(), banCountBefore)
@@ -2762,8 +2763,12 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.equal(noSessRow.error_details?.ban_reason, undefined)
   assert.equal(noSessRow.error_details?.upstream_400_action, 'no_session')
   // What the client received is still traceable.
-  assert.equal(noSessRow.error_details?.retryable, false)
-  assert.equal(noSessRow.error_details?.session_block_scenario, 'gemini_upstream_unsupported')
+  assert.equal(noSessRow.error_details?.retryable, undefined)
+  assert.equal(noSessRow.error_details?.session_block_scenario, undefined)
+  assert.equal(
+    noSessRow.error_details?.upstream_400_category,
+    rNoSess.jsonBody().error.details.gemini_upstream_unsupported_category,
+  )
 
   // Same for a model the account's catalog does not have (panel test-chat sends no session id).
   nextAction = async () => {
@@ -2775,6 +2780,9 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   }
   const rNoSessModel = await sendAnthropic('', 'no session unknown model')
   assert.equal(rNoSessModel.statusCode, 400)
+  assert.equal(rNoSessModel.headers['x-should-retry'], undefined)
+  assert.equal(rNoSessModel.jsonBody().error.code, 'gemini_invalid_request')
+  assert.deepEqual(rNoSessModel.jsonBody().error.details, { gemini_upstream_unsupported_category: 'model_unavailable' })
   assert.match(rNoSessModel.jsonBody().error.message, /^上游不支持/)
   assert.equal(devices.count(), banCountBefore)
   const noSessModelRow = store.queryNormal({ limit: 1 }).items[0]

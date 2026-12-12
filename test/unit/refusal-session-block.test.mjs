@@ -40,7 +40,7 @@ import {
   upstream400ReasonFor,
   upstreamRiskReason,
 } from '../../src/lib/core/refusal-guard.mjs'
-import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { callGeminiHostStream, createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -805,6 +805,168 @@ test('Gemini public route blocks session for 10m on upstream 400 and intercepts 
     await handler(makeGemReq('gem-session-400-02', 'different session'), resOther)
     assert.equal(resOther.statusCode, 200)
     assert.equal(streamCalls, 2)
+  })
+})
+
+test('Gemini host HTTP 400 reports a session block only when one exists (#4031)', async (context) => {
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    context.skip('Gemini host transport is linux/x64 only')
+    return
+  }
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const rawUpstream = 'RAW-UPSTREAM-4031 Request contains an invalid argument.'
+    let hostStatus = 400
+    const hostStatuses = []
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-400-4031-'))
+    const sockPath = path.join(dir, 'control.sock')
+    const host = http.createServer((hReq, hRes) => {
+      hReq.resume()
+      hReq.on('end', () => {
+        hRes.once('finish', () => hostStatuses.push(hRes.statusCode))
+        if (hostStatus === 200) {
+          hRes.writeHead(200, { 'content-type': 'text/event-stream' })
+          hRes.end(
+            `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] })}\n\n`,
+          )
+          return
+        }
+        hRes.writeHead(hostStatus, { 'content-type': 'application/json', connection: 'close' })
+        hRes.end(JSON.stringify({ code: 'gemini_invalid_request', message: rawUpstream, upstream_status: hostStatus }))
+      })
+    })
+    await new Promise((resolve, reject) => {
+      host.once('error', reject)
+      host.listen(sockPath, resolve)
+    })
+    const prevSock = process.env.KIN_GEMINI_HOST_SOCKET
+    process.env.KIN_GEMINI_HOST_SOCKET = sockPath
+    context.after(async () => {
+      if (prevSock === undefined) delete process.env.KIN_GEMINI_HOST_SOCKET
+      else process.env.KIN_GEMINI_HOST_SOCKET = prevSock
+      host.closeAllConnections?.()
+      await new Promise((resolve) => host.close(resolve))
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    const model = 'gemini-4-hydrogen-low'
+    const env = {
+      id: 'env-4031',
+      name: 'env-4031',
+      proxy_id: 'px-env-4031',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      models_discovered: true,
+      max_concurrency: 4,
+      capabilities: ['streaming', 'multi_turn', 'generation_config'],
+      models: [model],
+      account: { state: 'ok', checked_at: '2026-12-12T00:00:00Z', quotas: [], quota_groups: [] },
+    }
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: createMockSchedulerRuntime(),
+      rateLimitRetryDelayMs: 0,
+      sameAccountRetryDelayMs: 0,
+      resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+      callHost: async (op, payload) => {
+        if (op === 'list') return { payload_state: 'installed', environments: [env] }
+        if (op === 'get') return payload?.id === env.id ? env : null
+        return {}
+      },
+      callHostStream: callGeminiHostStream,
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 0 } } }),
+    })
+    const settings = memorySettings({
+      refusal_guard_enabled: false,
+      refusal_device_block_enabled: false,
+      refusal_session_block_enabled: true,
+      refusal_upstream_400_block_enabled: false,
+    })
+    let banWrites = 0
+    const blockSession = devices.blockSession.bind(devices)
+    devices.blockSession = (...args) => {
+      banWrites += 1
+      return blockSession(...args)
+    }
+    const handler = createGeminiPublicHandler({
+      json: respondJsonWithRetryHeader,
+      readBody: async (request) => request.body,
+      scheduler,
+      settings,
+      refusalDevices: devices,
+      refusalSessions: sessions,
+    })
+    const googleUrl = `/v1beta/models/${model}:generateContent`
+    const send = async (sid, url = googleUrl) => {
+      const before = hostStatuses.length
+      const res = makeMockRes()
+      await handler(
+        Object.assign(new EventEmitter(), {
+          method: 'POST',
+          url,
+          headers: sid ? { 'x-session-id': sid } : {},
+          body:
+            url === googleUrl
+              ? { contents: [{ role: 'user', parts: [{ text: 'hello 4031' }] }] }
+              : { model, max_tokens: 64, messages: [{ role: 'user', content: 'hello 4031' }] },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { id: 'key-gem-4031', group_type: 'gemini', group_id: 1 },
+        }),
+        res,
+      )
+      assert.deepEqual(hostStatuses.slice(before), [hostStatus], `${url}: one host response`)
+      return res
+    }
+    const assertNoBlockClaim = async (sid, label, url = googleUrl) => {
+      const res = await send(sid, url)
+      assert.equal(banWrites, 0, label)
+      assert.equal(res.statusCode, 400, label)
+      const error = res.body?.error
+      assert.ok(error, `${label}: error body`)
+      const google = url === googleUrl
+      if (google) {
+        assert.equal(error.status, 'INVALID_ARGUMENT', label)
+        assert.equal(error.code, 400, label)
+      } else {
+        assert.equal(error.type, 'invalid_request_error', label)
+      }
+      assert.equal(google ? error.details[0].reason : error.code, 'gemini_invalid_request', label)
+      assert.match(error.message, /^上游不支持/, label)
+      assert.doesNotMatch(error.message, /封|锁|新会话|稍后|停止重试/, label)
+      assert.doesNotMatch(JSON.stringify(res.body), /RAW-UPSTREAM-4031/, `${label}: raw upstream text`)
+      const details = google ? error.details[0].metadata : error.details
+      assert.deepEqual(details, { gemini_upstream_unsupported_category: 'unknown' }, label)
+      assert.equal(res.headers['x-should-retry'], undefined, label)
+    }
+
+    await assertNoBlockClaim('gem-4031-off-default', 'switch off / default copy')
+    assert.equal(devices.findBan({ principal: 'key:key-gem-4031', sessionId: 'gem-4031-off-default' }), null)
+
+    settings.set('risk_audit_policy', { commercial_400_notice_enabled: true, commercial_400_preset: 'concise' })
+    await assertNoBlockClaim('gem-4031-off-concise', 'switch off / concise preset')
+    await assertNoBlockClaim('gem-4031-off-concise-msg', 'switch off / concise preset / messages', '/v1/messages')
+
+    settings.set('refusal_upstream_400_block_enabled', true)
+    await assertNoBlockClaim('', 'switch on / no session')
+    assert.deepEqual(hostStatuses, [400, 400, 400, 400])
+
+    hostStatus = 200
+    const followUp = await send('gem-4031-off-default')
+    assert.equal(followUp.statusCode, 200)
+    assert.equal(hostStatuses.length, 5)
+
+    hostStatus = 400
+    const banned = await send('gem-4031-on-session', '/v1/messages')
+    assert.equal(banWrites, 1)
+    assert.equal(banned.statusCode, 400)
+    assert.equal(banned.body?.error?.type, 'policy_blocked')
+    assert.equal(banned.body?.error?.details?.blocked_by, 'session')
+    assert.match(banned.body?.error?.message, /当前会话已临时封锁/)
+    assert.ok(banned.body?.error?.details?.expires_at)
+    assert.equal(banned.headers['x-should-retry'], 'false')
+    const ban = devices.findBan({ principal: 'key:key-gem-4031', sessionId: 'gem-4031-on-session' })
+    assert.equal(ban?.reason, `${GEMINI_UPSTREAM_UNSUPPORTED_REASON}:unknown`)
   })
 })
 
@@ -2043,8 +2205,6 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
       assert.equal(afterExpiry.action, 'allow', tc.name)
     }
 
-    // 1b. When policy.session_block_enabled is false, recording skips DB ban persistence
-    // (upstream_400_action='skipped') but still returns HTTP 400 aligned with risk-page copy (omitting expiry).
     const disabledSid = 'gem-sess-disabled-policy-111'
     const disabledIdentity = { principal: 'user:42', deviceId: '', machineId: '', sessionId: disabledSid }
     const disabledBag = {}
@@ -2068,6 +2228,8 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "上�
     assert.equal(disabledRec.ban, null)
     assert.equal(disabledBag.error_details?.upstream_400_action, 'skipped')
     assert.equal(disabledRec.clientError.status, 400)
+    assert.equal(disabledRec.clientError.body.error.code, 'gemini_invalid_request')
+    assert.deepEqual(disabledRec.clientError.body.error.details, { gemini_upstream_unsupported_category: 'unknown' })
     assert.match(disabledRec.clientError.body.error.message, /^上游不支持/)
     assert.doesNotMatch(disabledRec.clientError.body.error.message, /已临时封禁至/)
     assert.equal(devices.findBan(disabledIdentity, now), null)
