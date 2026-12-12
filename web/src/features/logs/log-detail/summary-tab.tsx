@@ -30,7 +30,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import {
-  UPSTREAM_400_ACTION_LABELS,
+  formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from '@/features/risk/upstream-400'
 import { ThinkingEffortDisplay } from '../log-cells'
@@ -265,7 +265,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
                   : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
               )}
             >
-              {UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action}
+              {formatUpstream400ActionLabel(u400Action, details)}
             </span>
           ) : null}
         </div>

@@ -29,6 +29,7 @@ import {
   upstream400QueryOptions,
 } from './queries'
 import { RefusalRecords } from './refusal-settings'
+import { formatDurationMinutes } from './upstream-400'
 
 const STAGE_TABS = [
   { id: 'all', label: '全部' },
@@ -53,6 +54,10 @@ export function RiskStatus({
   )
   const upstreamFeed = useQuery(riskFeedQueryOptions(stats.data?.since))
   const upstream400 = useQuery(upstream400QueryOptions(stats.data?.since))
+  const guards = useQuery(refusalGuardsQueryOptions())
+  const sessionBlockLabel = formatDurationMinutes(
+    guards.data?.risk_audit?.session_block_minutes
+  )
   const rows = feed.data?.rows ?? []
   const allBlocks = stats.data?.blocks ?? []
   const stageCounts = new Map<string, number>()
@@ -212,7 +217,7 @@ export function RiskStatus({
 
       <AuditFeed
         title='上游 4xx 错误与风控复核'
-        hint='涵盖上游 400 / 401 / 403 / 422；上游 400 按错误类型清洗分类，账号/额度/凭据/模型类跳过，其余会话级 400 临时封锁 10 分钟并计次。'
+        hint={`涵盖上游 400 / 401 / 403 / 422；上游 400 按错误类型清洗分类，账号/额度/凭据/模型类跳过，其余会话级 400 临时封锁 ${sessionBlockLabel} 并计次。`}
         rows={upstream400.data?.logs ?? []}
         loading={stats.isLoading || upstream400.isLoading}
         error={stats.error || upstream400.error}
