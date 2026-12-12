@@ -34,7 +34,7 @@ x-api-key: sk-vm-…
 | 方法 | 路径 | 入站 | 出站给客户端 |
 |------|------|------|--------------|
 | `POST` | `/v1/messages` 或 `/messages` | Anthropic Messages | Anthropic Messages / SSE |
-| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | Setup/API Key → `{ input_tokens }`；OAuth → 5H/7D（同 `/v1/usage`）。**默认关**，见下 |
+| `POST` | `/v1/messages/count_tokens` 或 `/messages/count_tokens` | Anthropic count_tokens | 按 `count_tokens_mode` 返回校算或本地估算 `{ input_tokens }`（CRAG/API Key 走上游，Gemini/Codex 本地估算）。**默认开**（显式 `false` 关），见下 |
 | `GET` | `/v1/usage` | — | 当前账户 5H/7D，Claude 与 GPT 均可（`unit=percent_used`） |
 | `GET` | `/v1/me/quota` | — | 本 Key 的额度、窗口、RPM、并发，以及现在会不会被拦（只限托管 Key） |
 | `GET` | `/v1/me/usage` | — | 本 Key 今天 / 近 7 天 / 近 30 天用量（按模型）和最近请求（只限托管 Key） |
@@ -216,10 +216,11 @@ curl -sS http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"
 
 ## count_tokens / usage
 
-`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认关时返回 404**（面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。开启后：选当前会用的账户（sticky 仍可调度则用 sticky，否则下一张）。**不写、不拆 sticky。** 按该 VM 凭证分叉：
+`POST /v1/messages/count_tokens` 受 `routing.compatibility.count_tokens` 控制，**默认开启**（显式设为 `false` 时返回 404；面板「设置 → 协议 → 入站准入 → 开放 count_tokens 入口」）。同时支持 `routing.compatibility.count_tokens_mode` 切换计算/校算方式（`calibrated` 默认算法校算 / `local` 纯本地估算 / `passthrough` 上游原值透传）：
 
-- Setup Token / Console API Key：hop 官方 Token Counting，`{ input_tokens }`
-- 完整 OAuth：不 hop count_tokens，返回与 `GET /v1/usage` 相同的 5H/7D
+- `calibrated`（默认）：选当前可用槽位（**只 peek，不写、不拆 sticky，不计 RPM 与费用**）转发上游 `/v1/messages/count_tokens` 后，按网关注入提示词与 `mcp__` 工具改写净开销自动校算，返回调用方真实入站 `input_tokens`；无上游 count_tokens 的协议（如 Gemini / Google AI Plan / OpenAI Responses）或上游返回 404/405/501 时自动回退到 CJK 感知本地校准算法
+- `local`：不发起上游请求，直接使用本地 CJK 感知与结构化开销算法估算 `{ input_tokens }`
+- `passthrough`：直接透传上游返回的原始 `input_tokens`（仅按 `usage_passthrough_presets` 扣减），不支持时回退本地估算（Node 兜底路径下不含 `count_tokens_v1` 的旧式 OAuth 槽仍返回 5H/7D）
 
 ```bash
 curl -sS http://127.0.0.1:8787/v1/messages/count_tokens \
@@ -411,7 +412,7 @@ curl -sS "http://127.0.0.1:8787/v1/me/usage?limit=20&tz=Asia/Shanghai" -H "Autho
 curl -sS http://127.0.0.1:8787/health
 ```
 
-无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关打开时，`features` 多一项 `count_tokens`；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
+无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关开启（默认开）时，`features` 多一项 `count_tokens`（`/v1/meta` 的 `endpoints` 亦包含 `count_tokens`）；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
 
 ## 错误
 
@@ -544,7 +545,7 @@ stateDiagram-v2
 - **realtime（默认）**：第一段业务 SSE 写出后不再换账号。
 - **verified**：收齐 `message_stop` 再给客户端；不完整则继续换号。
 - 席位（预调度）：出站占位的首要身份是 device id / machine id，其次才是 session id。一个 machine（`metadata.user_id.device_id`、`device_id`、`x-kin-device-id`）再来的 session 可在同一调度等级内优先使用原 VM 的空槽。每个 session 在请求进行中独占一个槽；这一轮结束且该 session 没有排在这台 VM 上的后续请求时，槽立刻释放。粘性 TTL 只记住用过的 VM，不占 `session_slots`。没有 device / machine 时，按 session id 占槽；再没有才用 `cache_control: ephemeral` 内容哈希，然后是客户端 IP + 归一化 UA + system + 首轮 user 内容哈希。API key 从不参与。同一 session 的并发请求共用这一个席位。每台 VM 的席位数是 `session_slots`（VM 覆盖 → `inference.session_slots`，上限 20）。额度 / 凭证 / 暂停等确定失效，或换 VM 重试，才立刻释放，到新 VM 再占一个槽。排队使用全局 FIFO，最多等 `fallback_wait_timeout_ms`；家 VM 忙时立即溢出，没有单独的粘性等待。超时返回 529。一次性短探测和诊断 pin 不占席位。分配原因：`device-affinity` 是这台 machine 已有的 VM，`sticky` 是这个 session 自己的绑定，`family-affinity` 是父会话所在 VM。
-- 调度等级与 sticky：已有会话绑定优先于调度等级和权重。调整等级或权重不会迁移已入座的请求、有效绑定的后续轮次，或正在原 VM 等待席位的续轮。新会话和原 VM 不再可用、粘性到期或粘性等待结束后的换槽，仍按调度等级选择。处于配额退水期的 VM 保留已经占用的席位，但不为同一会话跨等级优先重开席位。新会话的设备和父会话亲和仍在同级内比较。释放会话席位不等于解绑；`routing.pool.session_affinity_first` 仅控制槽忙实际换 VM 后，是否随本轮请求迁移绑定。
+- 调度等级与 sticky：已有会话绑定优先于调度等级和权重。调整等级或权重不会迁移已入座的请求、有效绑定的后续轮次，或正在原 VM 等待席位的续轮。新会话和原 VM 不再可用、粘性到期或粘性等待结束后的换槽，仍按调度等级选择。处于配额退水期的 VM 保留已经占用的席位，但不为同一会话跨等级优先重开席位。新会话的设备和父会话亲和仍在同级内比较。释放会话席位不等于解绑；原 VM 因其他请求占满而临时溢出时，新 VM 只是 stand-in，提交后仍保留原绑定，原 VM 空闲后会话回到原 VM。`routing.pool.session_affinity_first` 控制未走临时繁忙借 pin 路径的其他 `stood_in` 溢出，在其他 VM 成功提交后是否迁移绑定。
 - 5h/7d 闸（`routing.quota`）：用量进入闸线下 `critical_band`（默认 5 个百分点）起为「临近闸线」，一直到闸线上 `gate_overshoot`（默认 5 个百分点）。这一段里已入座的 device 留在原 VM，此区不额外限制同账号的并发请求；同一调度等级内，新 device 优先开到其他正常 VM，用量已过闸线时不再开新席位。用量达到闸线 + `gate_overshoot` 才让出席位换 VM；上游 rejected / 100% / 429 冷却始终立即换。
 - Claude 号池重试预算：每个 VM 每请求最多 3 次实际执行；准入竞争失败不算一次执行。Web 设置的 `failover.max_accounts_per_request` 严格限制单请求账号总数（含首号，`1–3`，默认 `3`），`max_account_switches` 严格限制切号次数；达到任一上限就不再尝试新账号，返回最后一次错误。`max_total_attempts` 限制同号重试，整个请求仍受 `total_retry_deadline_ms` 限制。上游 400 `refusal_guard` 直接终止，不修复重试、不切号。
 - 流空闲上限：上游流连续无事件超过 `failover.stream_idle_timeout_ms`（默认 180 秒，面板「重试与切号」可调，30 秒–60 分钟）即判超时。网关、槽内 kernel 的流空闲上限和 job 看门狗（kernel 读的是不带前缀的环境变量 `JOB_IDLE_SECS`，由 kernel 启动脚本从 `kernel.json` 读取并导出；`KIN_JOB_IDLE_SECS` 不生效）共用这个值。保存后立即热写入各槽 `kernel.json`；job 看门狗只在 kernel 启动时读取，所以值变化后各运行中的 Claude 槽会在没有任务时自动重启 kernel（有任务则等它结束，另每 15 秒复查一次）。不带 `eager_input_streaming` 时，上游会把大工具入参（如长 `Write` 内容）整段缓冲，期间可能静默数分钟。未配置时用环境变量 `KIN_STREAM_IDLE_TIMEOUT`。

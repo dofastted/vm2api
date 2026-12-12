@@ -85,7 +85,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 |---|---|---|---|---|
 | 续会话回原号 | PS238 reconcileSticky 1871 | ENG L1 SessionHit | 已迁移 | — |
 | 原号忙先等 sticky_wait 45s | PS238 stickyShouldWait 569 | 虚拟池立即溢出 | 有意删除（`Locked D2 default`：types.rs:113、config.rs:188-191、ENG:729、SR:1366） | 仅负载均衡 |
-| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | 原 commit 总是改 pin | **已补齐**（B3）：`AcquireRequest.session_affinity_first` + SR `#buildAcquireRequest`（缺省 `true`，置 `false` 时 `stood_in` 不搬移 pin） | 开关双态与 238 一致 |
+| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | 原 commit 总是改 pin | `AcquireRequest.session_affinity_first` + SR `#buildAcquireRequest`（缺省 `true`）；瞬时繁忙借用原 pin 时始终作为临时 stand-in；未借用原 pin 的其他 `stood_in` 溢出才由该开关决定是否迁移 | 瞬时繁忙 stand-in 不搬移 pin；其他 `stood_in` 溢出按开关处理 |
 | keep_pin_on_model_gate | PS238:1881 | — | **已补齐** 822b4a99 | — |
 | keep_session_home | FR238:1181 | — | **已补齐** e8e47d2c | — |
 | 同会话串行 | FR238 sessionTails 969 | Rust SessionGate（超时取池列，默认 60s） | 已迁移 | — |
@@ -177,7 +177,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | pool.circuit_failure_threshold / circuit_open_ms（Claude 面板可编辑） | UnitCircuit admit | Claude 面板保留兼容；Gemini 控制面已取消 `unitCircuit` 读取与配置，默认阈值改为 `0`，由 Rust 冷却阶梯接管 | 有意替代：Rust 冷却阶梯 |
 | pool.kernel_lease_queue_grace_ms、heartbeat_stale_ms | kernel lease 宽限、默认值 | 删除 | 没有读取方；kernel_lease 本身只剩面板展示 |
 | failover.session_queue_timeout_ms | 同会话排队 900s | 删除，改用池列 session_queue_timeout_ms | Rust SessionGate 取池列 |
-| pool.session_affinity_first | spill 时 pin 是否跟随 | **已补齐**（B3）：Rust `AcquireRequest.session_affinity_first` + SR 透传（缺省 `true`，置 `false` 时 `stood_in` 借用不改 pin） | — |
+| pool.session_affinity_first | spill 时 pin 是否跟随 | Rust `AcquireRequest.session_affinity_first` + SR 透传（缺省 `true`）；瞬时繁忙借 pin 一律保留原 pin，未借用原 pin 的其他 `stood_in` 溢出由开关控制 | — |
 | pool.family_affinity_first | 家族 home 顺序 | **有意收敛**：仅保留 Rust `parent_session_id` L2 优先跟随；不再恢复 `callerSession` 推导家族 | 避免多重软亲和规则与 Rust `SessionGate` 冲突 |
 | pool.fresh_account_isolation_ms | 新号隔离 | **有意不实施**：配置键保留兼容（默认 `0`），Rust 调度引擎不据此拦截新号 | 线上为 0；详见 `docs/API.md` |
 | concurrency.fable_max_per_account | Fable 每号并发 | **有意不实施**：统一由节点 `max_concurrency` 控制，不再单设 Fable 并发计数 | 线上值为 256（等效不限） |

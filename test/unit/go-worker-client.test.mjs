@@ -21,6 +21,7 @@ import {
   semanticStatusForStreamError,
 } from '../../src/lib/transport/go-worker-client.mjs'
 import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
+import { toStandardAnthropicBody } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { callerAutoCompactWindow, defaultSeedPolicy, sanitizeInboundBody } from '../../src/lib/protocol/seed-policy.mjs'
 import { extractOpenaiUsage } from '../../src/lib/protocol/openai-usage.mjs'
 import { callRustKernel, rustKernelHealth } from '../../src/lib/transport/rust-kernel-client.mjs'
@@ -182,6 +183,63 @@ test('restoreUncommittedHop reports Codex outer status 500 rather than 502', () 
   assert.equal(restored.streamError, true)
   assert.equal(restored.terminalState, 'rejected')
   assert.equal(restored.body.error.code, 'server_error')
+})
+
+test('Claude worker finalization rectifies only undeclared tool references on strict passthrough', () => {
+  const fixture = JSON.parse(
+    fs.readFileSync(new URL('../fixtures/anthropic-tool-references-golden.json', import.meta.url)),
+  )
+  const { body } = finalizeWorkerPayload({
+    body: fixture.input,
+    cragPrint: true,
+    cliHop: true,
+    strictPassthrough: true,
+  })
+  assert.deepEqual(body.messages, fixture.expected_messages)
+  assert.deepEqual(body.tools, fixture.input.tools)
+  assert.strictEqual(body.messages[2].content[0].content[1], fixture.input.messages[3].content[0].content[1])
+})
+
+test('Claude worker finalization checks third-party references against rewritten tool names', () => {
+  const name = 'playwright_browser_navigate'
+  const wireName = `mcp__${name}`
+  for (const declared of [false, true]) {
+    const input = {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 256,
+      tools: [{ name: 'search', input_schema: { type: 'object' } }],
+      messages: [
+        { role: 'user', content: 'Search' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'search', input: {} }] },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_1',
+              content: [
+                { type: 'text', text: 'unchanged' },
+                { type: 'tool_reference', tool_name: name },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+    if (declared) input.tools.push({ name, input_schema: { type: 'object' }, defer_loading: true })
+    const standard = toStandardAnthropicBody(input, { official: false })
+    const { body } = finalizeWorkerPayload({ body: standard.body, cliHop: true })
+    assert.equal(
+      body.tools.some((tool) => tool.name === wireName),
+      declared,
+    )
+    assert.deepEqual(body.messages[2].content[0].content, [
+      { type: 'text', text: 'unchanged' },
+      declared
+        ? { type: 'tool_reference', tool_name: wireName }
+        : { type: 'text', text: `[tool_reference: ${wireName}]` },
+    ])
+  }
 })
 
 test('setup-token worker envelope is inference-only', () => {
@@ -897,7 +955,7 @@ unixTest('redaction masks caller cwd and omits it when the masked value is no lo
   }
 })
 
-unixTest('prebuilt call and stream envelopes cannot carry caller cwd', async (t) => {
+unixTest('prebuilt Claude call and stream envelopes rectify tool references and drop cwd', async (t) => {
   const posted = []
   const fx = await fixture(async (req, res) => {
     const chunks = []
@@ -916,7 +974,23 @@ unixTest('prebuilt call and stream envelopes cannot carry caller cwd', async (t)
   })
   t.after(() => fx.close())
   const callerCwd = '/synthetic/untrusted-prebuilt'
-  const body = { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] }
+  const body = {
+    model: 'claude-haiku-4-5',
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'search', input: {} }] },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: [{ type: 'tool_reference', tool_name: 'previous_tool' }],
+          },
+        ],
+      },
+    ],
+  }
   for (const [send, stream] of [
     [callGoWorker, false],
     [streamGoWorker, true],
@@ -931,7 +1005,10 @@ unixTest('prebuilt call and stream envelopes cannot carry caller cwd', async (t)
     const sent = posted.pop()
     assert.equal(Object.hasOwn(sent, 'caller_cwd'), false)
     assert.equal(sent.body.caller_cwd, undefined)
-    assert.deepEqual(sent.body.messages, [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }])
+    assert.deepEqual(sent.body.messages[0], { role: 'user', content: [{ type: 'text', text: 'hi' }] })
+    assert.deepEqual(sent.body.messages[2].content[0].content, [
+      { type: 'text', text: '[tool_reference: previous_tool]' },
+    ])
   }
 })
 

@@ -70,7 +70,7 @@ use gateway_platform::api_direct::{
 };
 use gateway_platform::cc_native::{
     CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
-    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
+    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -114,13 +114,15 @@ use gateway_proto::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
 use gateway_proto::{
-    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
-    OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker,
-    PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
-    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_official_auxiliary_request,
+    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, CountTokensMode, InboundGateOutcome,
+    OfficialCcTier, OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig,
+    PersonaTextStreamMasker, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
+    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, blocked_client_for,
+    calibrate_upstream_count_tokens, claude_code_only_from_routing, compute_policy_digest,
+    compute_segment_digest, estimate_calibrated_flat_input_tokens, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
     parse_anthropic_inbound, resolve_outbound_session_id,
@@ -2496,37 +2498,6 @@ pub fn classify_model_family_for_request(
     Some(base)
 }
 
-fn estimate_flat_request_input_tokens(req: &NormalizedFlatRequest) -> u64 {
-    let mut total_chars = 0usize;
-    for d in &req.directives {
-        total_chars += d.text.len() + 16;
-    }
-    for it in &req.items {
-        match &it.block {
-            FlatBlock::Text { text, .. } => total_chars += text.len() + 8,
-            FlatBlock::Thinking { text, .. } => {
-                total_chars += text.as_deref().map_or(0, str::len) + 8;
-            }
-            FlatBlock::ToolCall {
-                name, args_json, ..
-            } => total_chars += name.len() + args_json.len() + 24,
-            FlatBlock::ToolResult {
-                output_text,
-                attachments,
-                ..
-            } => total_chars += output_text.len() + attachments.len() * 1024 + 24,
-            FlatBlock::Media(_) => total_chars += 1024,
-            FlatBlock::InlineToolOp(_) => total_chars += 64,
-        }
-    }
-    for t in &req.tools {
-        total_chars += t.name.len()
-            + t.description.as_deref().map_or(0, str::len)
-            + t.input_schema.to_string().len();
-    }
-    ((total_chars as u64).div_ceil(4)).max(1)
-}
-
 const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -3545,14 +3516,10 @@ fn render_nonstream_for_endpoint(
     }
 }
 
-/// Matches `countTokensEnabled(routing)` in `src/lib/protocol/user-count-tokens.mjs:83-85`.
-/// Default is `false` (returns 404 unless `routing.compatibility.count_tokens === true`).
+/// Matches `countTokensEnabled(routing)` in `src/lib/protocol/user-count-tokens.mjs`.
+/// Default is `true` (open) unless `routing.compatibility.count_tokens === false`.
 pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
-    routing_raw
-        .get("compatibility")
-        .and_then(|c| c.get("count_tokens"))
-        .and_then(Value::as_bool)
-        == Some(true)
+    proto_is_count_tokens_enabled(routing_raw)
 }
 
 fn extract_pinned_vm_id(headers: &HeaderMap) -> Option<String> {
@@ -5502,9 +5469,26 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::FORBIDDEN, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("client_blocked".to_owned()),
+                                error_code: Some("client_blocked".to_owned()),
+                                error_message: Some(format!(
+                                    "当前不支持 {} 客户端调用 Claude 模型。",
+                                    blocked.label
+                                )),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     InboundGateOutcome::ClaudeDesktopProbe
                         if model_family == ModelFamily::Claude =>
@@ -5522,11 +5506,26 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::OK, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("desktop-connection-probe".to_owned()),
+                                via: Some("desktop-connection-probe".to_owned()),
+                                attempt_count: Some(0),
+                                stop_reason: Some("end_turn".to_owned()),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
+                    InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }
                         if model_family == ModelFamily::Claude =>
                     {
                         let body = Bytes::from(
@@ -5540,9 +5539,29 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::FORBIDDEN, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("claude_code_only".to_owned()),
+                                error_code: Some("claude_code_only".to_owned()),
+                                error_message: Some(
+                                    "当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。"
+                                        .to_owned(),
+                                ),
+                                error_details: Some(
+                                    json!({ "fail_reasons": verdict.fail_reasons }).to_string(),
+                                ),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     InboundGateOutcome::Allowed { verdict, .. } => {
                         if effective_device_id.is_none() {
@@ -5912,11 +5931,14 @@ impl FailoverRunner {
             };
 
         // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
-        // AND Anthropic `/v1/messages/count_tokens` targeting Gemini / Google AI Plan which have no
-        // Anthropic count_tokens upstream) short-circuit cleanly with exact per-protocol response
-        // schemas (#22 Rule 6) without burning an upstream generation request.
+        // `count_tokens_mode == "local"`, AND Anthropic `/v1/messages/count_tokens` targeting
+        // Gemini / Google AI Plan which have no Anthropic count_tokens upstream) short-circuit
+        // cleanly with exact per-protocol response schemas (#22 Rule 6) without burning an upstream
+        // generation request.
+        let ct_mode = CountTokensMode::from_routing_json(&routing_snap.raw);
         let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
-            && (ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+            && (ct_mode == CountTokensMode::Local
+                || ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
                 || model_family == ModelFamily::Gemini
                 || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
         if local_count_tokens {
@@ -5933,7 +5955,9 @@ impl FailoverRunner {
                 }
             };
             self.previous_responses().expand_into_request(&mut parsed);
-            let tokens = estimate_flat_request_input_tokens(&parsed);
+            let is_gemini_ct = model_family == ModelFamily::Gemini
+                || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
+            let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
             let rendered = match ctx.endpoint_kind {
                 InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
                 InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -7271,6 +7295,7 @@ impl FailoverRunner {
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
+                let attempt_count_tokens_net_overhead = attempt_meta.count_tokens_net_overhead;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -7329,7 +7354,10 @@ impl FailoverRunner {
                                 to_scheduler_quota_headers(&up_headers),
                             );
                         }
-                        let est = estimate_flat_request_input_tokens(&shared_flat);
+                        let est = estimate_calibrated_flat_input_tokens(
+                            &shared_flat,
+                            model_family == ModelFamily::Gemini,
+                        );
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_anthropic_count_tokens(est),
                         ));
@@ -7886,7 +7914,39 @@ impl FailoverRunner {
                         let _ = guard.release_ok(None, None, quota_hdrs);
                     }
                     if let Ok(mut parsed) = serde_json::from_slice::<Value>(&body_bytes) {
-                        if parsed.get("input_tokens").and_then(Value::as_u64).is_some() {
+                        if let Some(upstream_tokens) =
+                            parsed.get("input_tokens").and_then(Value::as_u64)
+                        {
+                            if ct_mode == CountTokensMode::Calibrated {
+                                let inbound_est = estimate_calibrated_flat_input_tokens(
+                                    &shared_flat,
+                                    model_family == ModelFamily::Gemini,
+                                );
+                                let calibrated = calibrate_upstream_count_tokens(
+                                    upstream_tokens,
+                                    inbound_est,
+                                    attempt_count_tokens_net_overhead.unwrap_or(0),
+                                );
+                                if calibrated != upstream_tokens {
+                                    if let Some(obj) = parsed.as_object_mut() {
+                                        obj.insert(
+                                            "input_tokens".to_owned(),
+                                            Value::from(calibrated),
+                                        );
+                                    }
+                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
+                                        return Ok(UnifiedExecutionOutcome::Immediate(
+                                            RenderedClientResponse::json(
+                                                StatusCode::OK,
+                                                Bytes::from(modified_bytes),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                return Ok(UnifiedExecutionOutcome::Immediate(
+                                    RenderedClientResponse::json(StatusCode::OK, body_bytes),
+                                ));
+                            }
                             if let Some(ref hide_cfg) = attempt_persona_hide {
                                 if hide_cfg.is_active()
                                     && hide_persona_usage_in_place(&mut parsed, hide_cfg)
@@ -7906,7 +7966,10 @@ impl FailoverRunner {
                             ));
                         }
                     }
-                    let est = estimate_flat_request_input_tokens(&shared_flat);
+                    let est = estimate_calibrated_flat_input_tokens(
+                        &shared_flat,
+                        model_family == ModelFamily::Gemini,
+                    );
                     return Ok(UnifiedExecutionOutcome::Immediate(
                         render_anthropic_count_tokens(est),
                     ));
@@ -10405,6 +10468,16 @@ impl FailoverRunner {
                     (None, None)
                 };
 
+                let count_tokens_net_overhead = draft.semantics().is_count_tokens.then(|| {
+                    estimate_cc_count_tokens_net_overhead(
+                        inbound_val.as_ref(),
+                        draft,
+                        slot_ctx,
+                        &outbound.payload,
+                        outbound.transport_envelope.as_ref(),
+                    )
+                });
+
                 if let Some(mock_url) = http_mock {
                     let body_bytes =
                         Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
@@ -10426,6 +10499,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        count_tokens_net_overhead,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -10516,6 +10590,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    count_tokens_net_overhead,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -10721,6 +10796,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
 
                 let default_vm;
@@ -10835,6 +10911,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -10900,6 +10977,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -11004,6 +11082,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11081,6 +11160,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11164,6 +11244,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11231,6 +11312,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11300,6 +11382,65 @@ impl FailoverRunner {
             self.log_sink().enqueue_attempt(attempt);
         }
         self.log_sink().enqueue_usage(row);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inbound_gate_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        started_at: Instant,
+        inbound_body: &Value,
+        rendered: &RenderedClientResponse,
+        gate_fields: UsageLogRow,
+    ) {
+        if log_cfg.is_off() {
+            return;
+        }
+        let now_ms = self.engine().now_ms();
+        let row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(log_cfg.as_str().to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            has_tools: Some(i32::from(inbound_body_has_tools(inbound_body))),
+            status: Some(i32::from(rendered.status.as_u16())),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: group_id_for_log(&ctx.api_key),
+            rate_multiplier: Some(ctx.api_key.rate_multiplier),
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            inbound_device_id: session_id_for_log(effective_device_id),
+            reasoning_effort: reasoning_effort_of_inbound(inbound_body).map(str::to_owned),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent: ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            ..gate_fields
+        };
+        self.enqueue_terminal_usage_with_debug(
+            ctx,
+            row,
+            log_cfg,
+            now_ms,
+            Some(inbound_body),
+            None,
+            rendered,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12277,6 +12418,7 @@ struct DispatchedAttemptMeta {
     outbound_max_tokens: Option<u32>,
     persona_hide: Option<PersonaHideConfig>,
     persona_mask: Option<PersonaResponseMaskConfig>,
+    count_tokens_net_overhead: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -15747,7 +15889,7 @@ mod tests {
             &HeaderMap::new(),
         )
         .unwrap();
-        let est = estimate_flat_request_input_tokens(&req);
+        let est = estimate_calibrated_flat_input_tokens(&req, false);
         assert!(est > 0);
         let resp_gem = render_gemini_count_tokens(est);
         assert_eq!(resp_gem.status, StatusCode::OK);
