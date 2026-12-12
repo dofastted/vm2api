@@ -399,6 +399,37 @@ pub struct AgentSessionClient {
     direct_dialer: Option<Arc<ClusterDirectDialer>>,
 }
 
+/// Error returned by [`AgentSessionClient::dispatch_classified`] and
+/// [`AgentSessionClient::dispatch_with_direct_link_classified`], preserving whether failure
+/// happened strictly before any HTTP request bytes were written to the slot connection.
+#[derive(Debug)]
+pub struct AgentSessionDispatchError {
+    pub error: GatewayError,
+    /// `true` only when failure occurred before sending the request (reading the slot token or
+    /// opening the UDS/gate connection), meaning cross-slot failover cannot duplicate tool
+    /// execution on the first slot. License denials (`verify_license`) and post-send errors set
+    /// this to `false`.
+    pub pre_send_slot_failure: bool,
+}
+
+impl AgentSessionDispatchError {
+    #[inline]
+    fn pre_send(error: GatewayError) -> Self {
+        Self {
+            error,
+            pre_send_slot_failure: true,
+        }
+    }
+
+    #[inline]
+    fn non_retryable(error: GatewayError) -> Self {
+        Self {
+            error,
+            pre_send_slot_failure: false,
+        }
+    }
+}
+
 impl AgentSessionClient {
     pub fn new(crag_client: Arc<CragUdsClient>) -> Self {
         Self {
@@ -425,7 +456,17 @@ impl AgentSessionClient {
         vm: &VmRuntimeRecord,
         req: AgentSessionDispatchRequest,
     ) -> Result<AgentSessionDispatchResult, GatewayError> {
-        self.dispatch_with_direct_link(vm, req, None).await
+        self.dispatch_classified(vm, req).await.map_err(|e| e.error)
+    }
+
+    /// Classified variant of [`Self::dispatch`] indicating whether cross-slot replay is safe.
+    pub async fn dispatch_classified(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+    ) -> Result<AgentSessionDispatchResult, AgentSessionDispatchError> {
+        self.dispatch_with_direct_link_classified(vm, req, None)
+            .await
     }
 
     /// Dispatch `POST /internal/v1/agent/sessions` with an explicit optional `ClusterDirectLinkConfig`.
@@ -435,14 +476,32 @@ impl AgentSessionClient {
         req: AgentSessionDispatchRequest,
         direct_link: Option<&ClusterDirectLinkConfig>,
     ) -> Result<AgentSessionDispatchResult, GatewayError> {
+        self.dispatch_with_direct_link_classified(vm, req, direct_link)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// Classified variant of [`Self::dispatch_with_direct_link`], marking pre-send vs post-send
+    /// dispatch failures so callers never replay an already-submitted Agent Session turn onto a
+    /// different slot.
+    pub async fn dispatch_with_direct_link_classified(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: AgentSessionDispatchRequest,
+        direct_link: Option<&ClusterDirectLinkConfig>,
+    ) -> Result<AgentSessionDispatchResult, AgentSessionDispatchError> {
         // 1. Fail-closed CRAG slot license verification BEFORE reading token or opening any socket.
-        self.crag_client.verify_license(vm, current_unix_sec())?;
+        self.crag_client
+            .verify_license(vm, current_unix_sec())
+            .map_err(AgentSessionDispatchError::non_retryable)?;
 
         // 2. Validate & prepare outbound JSON body (`body` key stripped, `session_id` & `request_id` injected).
-        let caller_obj = req.body.as_object().ok_or_else(|| GatewayError::Blocked {
-            http_status: 400,
-            code: CompactString::const_new("invalid_json"),
-            message: "agent session body must be a JSON object".to_owned(),
+        let caller_obj = req.body.as_object().ok_or_else(|| {
+            AgentSessionDispatchError::non_retryable(GatewayError::Blocked {
+                http_status: 400,
+                code: CompactString::const_new("invalid_json"),
+                message: "agent session body must be a JSON object".to_owned(),
+            })
         })?;
 
         let (public_sid, kernel_sid) = resolve_effective_session_ids(&req, caller_obj);
@@ -486,19 +545,25 @@ impl AgentSessionClient {
         );
 
         let payload_vec = serde_json::to_vec(&Value::Object(outbound_map)).map_err(|e| {
-            GatewayError::Upstream(format!("serialize agent session outbound body: {e}"))
+            AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                "serialize agent session outbound body: {e}"
+            )))
         })?;
         if req.max_request_bytes > 0 && payload_vec.len() > req.max_request_bytes {
-            return Err(GatewayError::Blocked {
-                http_status: 413,
-                code: CompactString::const_new("body_too_large"),
-                message: format!("Request body exceeds {} bytes", req.max_request_bytes),
-            });
+            return Err(AgentSessionDispatchError::non_retryable(
+                GatewayError::Blocked {
+                    http_status: 413,
+                    code: CompactString::const_new("body_too_large"),
+                    message: format!("Request body exceeds {} bytes", req.max_request_bytes),
+                },
+            ));
         }
 
         // 3. Read slot internal token (`x-kin-internal-token` & `x-internal-token`).
         let socket_path = self.crag_client.resolve_socket_path(vm);
-        let internal_token = self.read_slot_internal_token(vm, &socket_path)?;
+        let internal_token = self
+            .read_slot_internal_token(vm, &socket_path)
+            .map_err(AgentSessionDispatchError::pre_send)?;
 
         // 4. Build HTTP/1.1 request to `/internal/v1/agent/sessions`.
         let mut builder = Request::builder()
@@ -516,7 +581,9 @@ impl AgentSessionClient {
         }
         if let Some(tok) = internal_token.as_deref() {
             let tok_hv = HeaderValue::from_str(tok).map_err(|e| {
-                GatewayError::Upstream(format!("invalid crag internal token header value: {e}"))
+                AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                    "invalid crag internal token header value: {e}"
+                )))
             })?;
             builder = builder
                 .header(
@@ -544,7 +611,11 @@ impl AgentSessionClient {
 
         let http_req = builder
             .body(Full::new(Bytes::from(payload_vec)))
-            .map_err(|e| GatewayError::Upstream(format!("build agent session request: {e}")))?;
+            .map_err(|e| {
+                AgentSessionDispatchError::non_retryable(GatewayError::Upstream(format!(
+                    "build agent session request: {e}"
+                )))
+            })?;
 
         let effective_timeout_ms = if req.timeout_ms > 0 {
             req.timeout_ms
@@ -557,17 +628,22 @@ impl AgentSessionClient {
         // 5. Connect via direct `kin-slot-gate` (if configured & not in backoff) or local UDS.
         let mut sender = self
             .connect_kernel_sender(vm, &socket_path, direct_link, connect_timeout)
-            .await?;
+            .await
+            .map_err(AgentSessionDispatchError::pre_send)?;
 
         // 6. Await response headers bounded by `idle_timeout`; on timeout fire `/internal/v1/cancel`.
+        //    Any failure here happens after handing `http_req` to hyper `sender`, so execution state
+        //    on the slot is unknown and cross-slot replay must NOT occur.
         let resp = match tokio::time::timeout(idle_timeout, sender.send_request(http_req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => {
-                return Err(UpstreamStreamError::new(
-                    UpstreamTransportKind::StreamReset,
-                    format!("agent session send_request failed: {err}"),
-                )
-                .into());
+                return Err(AgentSessionDispatchError::non_retryable(
+                    UpstreamStreamError::new(
+                        UpstreamTransportKind::StreamReset,
+                        format!("agent session send_request failed: {err}"),
+                    )
+                    .into(),
+                ));
             }
             Err(_) => {
                 drop(sender);
@@ -577,11 +653,13 @@ impl AgentSessionClient {
                     kernel_sid,
                     direct_link.cloned(),
                 );
-                return Err(GatewayError::Blocked {
-                    http_status: 504,
-                    code: CompactString::const_new("worker_timeout"),
-                    message: format!("agent session timeout after {effective_timeout_ms}ms"),
-                });
+                return Err(AgentSessionDispatchError::non_retryable(
+                    GatewayError::Blocked {
+                        http_status: 504,
+                        code: CompactString::const_new("worker_timeout"),
+                        message: format!("agent session timeout after {effective_timeout_ms}ms"),
+                    },
+                ));
             }
         };
 
@@ -617,7 +695,8 @@ impl AgentSessionClient {
                     initial_model.as_deref(),
                     direct_link,
                 )
-                .await;
+                .await
+                .map_err(AgentSessionDispatchError::non_retryable);
         }
 
         // 8. Streaming 2xx (NDJSON or SSE): prepare downstream response headers & spawn framing task.
@@ -2705,5 +2784,83 @@ mod tests {
                 "expected ks_ session rewrite in {body_out}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_classified_distinguishes_license_denial_missing_uds_and_post_send_reset() {
+        let missing_sock = temp_uds_socket("missing-classified");
+
+        // 1. License denial -> non-retryable (`pre_send_slot_failure == false`)
+        let (denied_client, denied_vm) = make_test_client_and_vm(
+            &missing_sock.0,
+            CragLicenseVerdict::Denied {
+                code: CompactString::const_new("license_expired"),
+                status: 403,
+                message: "expired".to_owned(),
+            },
+        );
+        let lic_err = denied_client
+            .dispatch_classified(
+                &denied_vm,
+                sample_dispatch_req(
+                    "p-lic",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("license denial must fail");
+        assert!(!lic_err.pre_send_slot_failure);
+        assert_eq!(lic_err.error.http_status(), 403);
+
+        // 2. Missing UDS socket (cannot connect) -> safe to fail over (`pre_send_slot_failure == true`)
+        let (missing_client, missing_vm) =
+            make_test_client_and_vm(&missing_sock.0, CragLicenseVerdict::Allowed);
+        let conn_err = missing_client
+            .dispatch_classified(
+                &missing_vm,
+                sample_dispatch_req(
+                    "p-conn",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("missing socket must fail");
+        assert!(conn_err.pre_send_slot_failure);
+
+        // 3. Socket accepts, reads request bytes, and drops before sending headers -> NOT safe
+        //    to replay (`pre_send_slot_failure == false`)
+        let reset_sock = temp_uds_socket("post-send-reset");
+        let listener = UnixListener::bind(&reset_sock.0).expect("bind reset sock");
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                drop(stream);
+            }
+        });
+        let (reset_client, reset_vm) =
+            make_test_client_and_vm(&reset_sock.0, CragLicenseVerdict::Allowed);
+        let reset_err = reset_client
+            .dispatch_classified(
+                &reset_vm,
+                sample_dispatch_req(
+                    "p-reset",
+                    "master",
+                    false,
+                    serde_json::json!({"prompt": "hi"}),
+                ),
+            )
+            .await
+            .err()
+            .expect("post-send reset must fail");
+        assert!(!reset_err.pre_send_slot_failure);
+        srv.abort();
     }
 }
