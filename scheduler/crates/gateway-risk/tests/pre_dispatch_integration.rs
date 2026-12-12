@@ -209,6 +209,40 @@ async fn stage1_covers_1m_model_suffix_risk_tool_nsfw_and_base64_jailbreak() {
 }
 
 #[tokio::test]
+async fn chinese_thinking_negation_is_local_to_each_action() {
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test/fixtures/zh-thinking-negation.json"
+    ))
+    .unwrap();
+    let gate = UnifiedPreDispatchGate::new(Arc::new(IntegrationRiskStore {
+        snapshot: Arc::new(RefusalPolicySnapshot::default()),
+        ban: None,
+        ban_calls: Arc::new(AtomicUsize::new(0)),
+        violation_calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    let key = default_key();
+    for group in ["allow", "block"] {
+        for text in cases[group].as_array().unwrap() {
+            let prompt = text.as_str().unwrap();
+            let input = make_input(&key, "claude-sonnet-4-6", prompt);
+            let result = gate.evaluate(&input).await.unwrap();
+            if group == "allow" {
+                assert_eq!(result, PreDispatchDecision::Allow, "{prompt}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        PreDispatchDecision::Block { http_status: 400, ref code, .. }
+                        if code == "distill_blocked"
+                    ),
+                    "{prompt}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn stage2_distill_skips_openai_models_and_catches_thinking_leak() {
     let snap = RefusalPolicySnapshot::default();
     let gate = UnifiedPreDispatchGate::new(Arc::new(IntegrationRiskStore {
