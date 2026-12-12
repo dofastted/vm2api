@@ -231,15 +231,55 @@ function createFakePgPool() {
 }
 
 test('panel admin has no hard-coded password fallback', async () => {
-  const previous = process.env.KIN_ADMIN_PASSWORD
+  const previousVm = process.env.VM2API_ADMIN_PASSWORD
+  const previousKin = process.env.KIN_ADMIN_PASSWORD
+  delete process.env.VM2API_ADMIN_PASSWORD
   delete process.env.KIN_ADMIN_PASSWORD
   try {
     const { getPanelAdmin } = await import(`../../src/lib/core/security.mjs?admin=${Date.now()}`)
     assert.equal(getPanelAdmin().username, process.env.KIN_ADMIN_USER || 'admin')
     assert.equal(getPanelAdmin().password, '')
   } finally {
-    if (previous == null) delete process.env.KIN_ADMIN_PASSWORD
-    else process.env.KIN_ADMIN_PASSWORD = previous
+    if (previousVm == null) delete process.env.VM2API_ADMIN_PASSWORD
+    else process.env.VM2API_ADMIN_PASSWORD = previousVm
+    if (previousKin == null) delete process.env.KIN_ADMIN_PASSWORD
+    else process.env.KIN_ADMIN_PASSWORD = previousKin
+  }
+})
+
+test('published panel password is rejected while a unique configured password authenticates', async () => {
+  const previousUser = process.env.VM2API_ADMIN_USER
+  const previousPassword = process.env.VM2API_ADMIN_PASSWORD
+  try {
+    process.env.VM2API_ADMIN_USER = 'admin'
+    process.env.VM2API_ADMIN_PASSWORD = '123456'
+    const { attachPanelAuth, verifyPanelLogin } = await import(
+      `../../src/lib/core/security.mjs?known-default=${Date.now()}`
+    )
+    let databaseAuthenticatorCalled = false
+    attachPanelAuth({
+      authenticate: () => {
+        databaseAuthenticatorCalled = true
+        return { username: 'admin', role: 'admin', id: 'legacy-admin' }
+      },
+      lookupRole: () => 'admin',
+    })
+    assert.equal(verifyPanelLogin('admin', '123456'), null)
+    assert.equal(databaseAuthenticatorCalled, false)
+
+    attachPanelAuth()
+    process.env.VM2API_ADMIN_PASSWORD = 'unique-admin-password'
+    assert.deepEqual(verifyPanelLogin('admin', 'unique-admin-password'), {
+      username: 'admin',
+      role: 'admin',
+      id: null,
+      source: 'env',
+    })
+  } finally {
+    if (previousUser == null) delete process.env.VM2API_ADMIN_USER
+    else process.env.VM2API_ADMIN_USER = previousUser
+    if (previousPassword == null) delete process.env.VM2API_ADMIN_PASSWORD
+    else process.env.VM2API_ADMIN_PASSWORD = previousPassword
   }
 })
 

@@ -72,6 +72,7 @@ import {
   attachPanelAuth,
   getPanelAdmin,
 } from './lib/core/security.mjs'
+import { isInsecurePanelAdminPassword } from './lib/core/panel-credentials.mjs'
 import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
@@ -314,8 +315,9 @@ const LIMITATIONS = {
 }
 
 const cfg = loadConfig()
-if (!getPanelAdmin().password) {
-  throw new Error('VM2API_ADMIN_PASSWORD must be set; insecure default panel credentials are disabled')
+const configuredPanelAdmin = getPanelAdmin()
+if (!configuredPanelAdmin.password || isInsecurePanelAdminPassword(configuredPanelAdmin.password)) {
+  throw new Error('VM2API_ADMIN_PASSWORD must be set to a unique value; insecure default panel credentials are disabled')
 }
 // Egress state lives under the project root even when SQLite uses KIN_DATA_DIR.
 const stateDir = path.join(cfg.paths.project, 'data')
@@ -881,7 +883,7 @@ const apiScheduler = new ApiScheduler()
 apiScheduler.reload(apiEndpointStore.listRaw())
 const panelUsers = new PanelUserStore({ dataDir: cfg.paths.data, projectRoot: cfg.paths.project })
 try {
-  await panelUsers.bootstrapFromEnvAsync(getPanelAdmin())
+  await panelUsers.bootstrapFromEnvAsync(configuredPanelAdmin)
 } catch (e) {
   console.warn('[panel-users] bootstrap failed', e?.message || e)
 }

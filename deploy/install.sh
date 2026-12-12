@@ -38,8 +38,7 @@ NO_START=0
 SYNC_WRAP=1
 FROM_SOURCE=0
 DEFAULT_ADMIN_USER="admin"
-DEFAULT_ADMIN_PASSWORD="123456"
-WROTE_DEFAULT_PASSWORD=0
+WROTE_GENERATED_ADMIN_PASSWORD=0
 HOST_ARCH=""
 REQUESTED_ARCH=""
 GEMINI_PAYLOAD_SOURCE=""
@@ -648,8 +647,9 @@ guide_auth_error() {
   echo "  识别: 总览「加载失败」或 toast「鉴权失效，请重新登录」"
   echo "  处理: 打开登录页，不要直接进总览"
   echo "    http://127.0.0.1:${port}/cc#/login"
-  if [ "${WROTE_DEFAULT_PASSWORD:-0}" = 1 ]; then
-    echo "  默认账密: admin / 123456（本次写入的空密码默认值，登录后请改）"
+  if [ "${WROTE_GENERATED_ADMIN_PASSWORD:-0}" = 1 ]; then
+    echo "  本次生成的随机管理密码见:"
+    echo "    grep '^VM2API_ADMIN_PASSWORD=' ${INSTALL_DIR}/.env"
   else
     echo "  已有密码见:"
     echo "    grep '^VM2API_ADMIN_PASSWORD=' ${INSTALL_DIR}/.env"
@@ -664,9 +664,9 @@ print_login_banner() {
   echo ""
   info "管理台登录: http://127.0.0.1:${port}/cc#/login"
   info "探活:       curl -sS --noproxy '*' http://127.0.0.1:${port}/health"
-  if [ "${WROTE_DEFAULT_PASSWORD:-0}" = 1 ]; then
-    info "默认账号:   ${DEFAULT_ADMIN_USER}"
-    info "默认密码:   ${DEFAULT_ADMIN_PASSWORD}（仅空字段写入；请登录后尽快改）"
+  if [ "${WROTE_GENERATED_ADMIN_PASSWORD:-0}" = 1 ]; then
+    info "管理账号:   ${DEFAULT_ADMIN_USER}"
+    info "已生成随机管理密码，见 ${INSTALL_DIR}/.env 的 VM2API_ADMIN_PASSWORD"
   else
     info "管理台密码见 ${INSTALL_DIR}/.env 的 VM2API_ADMIN_PASSWORD"
   fi
@@ -708,7 +708,7 @@ build_source_images() (
 ensure_env() {
   local mode="${1:-}"
   local envf="${INSTALL_DIR}/.env"
-  local host_data_dir sqlite_db
+  local admin_password host_data_dir sqlite_db
   if [ ! -f "$envf" ]; then
     local example="${INSTALL_DIR}/.env.example"
     if [ ! -f "$example" ]; then
@@ -719,9 +719,15 @@ ensure_env() {
   fi
   chmod 600 "$envf" || true
   env_set_if_empty VM2API_ADMIN_USER "$DEFAULT_ADMIN_USER" || true
-  if env_set_if_empty VM2API_ADMIN_PASSWORD "$DEFAULT_ADMIN_PASSWORD"; then
-    WROTE_DEFAULT_PASSWORD=1
-    ok "已补默认管理台账密  ${DEFAULT_ADMIN_USER} / ${DEFAULT_ADMIN_PASSWORD}（只填空，已有密码未改）"
+  admin_password="$(env_get VM2API_ADMIN_PASSWORD)"
+  if [ -z "$admin_password" ] || [ "$admin_password" = "123456" ]; then
+    env_set VM2API_ADMIN_PASSWORD "$(gen_secret)"
+    WROTE_GENERATED_ADMIN_PASSWORD=1
+    if [ "$admin_password" = "123456" ]; then
+      ok "已将旧版已知管理密码替换为随机密码（见 ${INSTALL_DIR}/.env）"
+    else
+      ok "已生成随机管理密码（见 ${INSTALL_DIR}/.env）"
+    fi
   else
     info "保留已有管理台密码"
   fi

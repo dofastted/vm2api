@@ -60,7 +60,7 @@
 
 | id | admin | user | super | 完成条件 |
 |---|---|---|---|---|
-| `admin_password` | ✓ | | | 环境密码不是默认 `123456`，或 env 管理员已在 `users` 表 |
+| `admin_password` | ✓ | | | 管理员使用生成的随机密码或自定义密码；旧版已知默认密码会被拒绝 |
 | `egress` | ✓ | ✓ | | 可见代理 ≥ 1（`px-local` 计入） |
 | `slot_account` | ✓ | ✓ | | 可见槽 `has_token` ≥ 1 |
 | `schedulable` | ✓ | ✓ | ✓ | 可见槽 `has_token && schedulable` ≥ 1 |

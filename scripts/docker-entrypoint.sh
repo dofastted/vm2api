@@ -215,16 +215,34 @@ rand_hex() {
 }
 
 ENVF="${ROOT}/.env"
+ADMIN_PASSWORD_FILE="${ROOT}/data/.panel-admin-password"
+BOOTSTRAPPED_ADMIN_PASSWORD=0
 if [ -z "${VM2API_ADMIN_USER:-}" ]; then
   VM2API_ADMIN_USER=admin
   export VM2API_ADMIN_USER
   env_upsert_if_empty VM2API_ADMIN_USER admin "$ENVF"
 fi
 if [ -z "${VM2API_ADMIN_PASSWORD:-}" ]; then
-  VM2API_ADMIN_PASSWORD=123456
+  VM2API_ADMIN_PASSWORD="$(env_get_file VM2API_ADMIN_PASSWORD "$ENVF")"
+  BOOTSTRAPPED_ADMIN_PASSWORD=1
+fi
+if [ -z "${VM2API_ADMIN_PASSWORD:-}" ]; then
+  if [ -s "$ADMIN_PASSWORD_FILE" ]; then
+    VM2API_ADMIN_PASSWORD="$(sed -n '1p' "$ADMIN_PASSWORD_FILE" | tr -d '\r')"
+    chmod 600 "$ADMIN_PASSWORD_FILE" 2>/dev/null || true
+  else
+    VM2API_ADMIN_PASSWORD="$(rand_hex)"
+    (umask 077; printf '%s\n' "$VM2API_ADMIN_PASSWORD" > "$ADMIN_PASSWORD_FILE")
+    echo "vm2api: generated a random panel administrator password in ${ADMIN_PASSWORD_FILE}." >&2
+  fi
+fi
+if [ "$VM2API_ADMIN_PASSWORD" = "123456" ]; then
+  echo "vm2api: ERROR: the legacy default VM2API_ADMIN_PASSWORD is disabled; set a unique password before startup." >&2
+  exit 78
+fi
+if [ "$BOOTSTRAPPED_ADMIN_PASSWORD" = 1 ]; then
   export VM2API_ADMIN_PASSWORD
-  env_upsert_if_empty VM2API_ADMIN_PASSWORD 123456 "$ENVF"
-  echo "vm2api: VM2API_ADMIN_PASSWORD was empty; using default admin / 123456 (change after login)." >&2
+  env_upsert_if_empty VM2API_ADMIN_PASSWORD "$VM2API_ADMIN_PASSWORD" "$ENVF"
 fi
 if [ -z "${VM2API_API_KEY:-}" ] && [ -z "${KIN_API_KEY:-}" ]; then
   VM2API_API_KEY="$(rand_hex)"
