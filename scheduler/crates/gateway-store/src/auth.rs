@@ -2590,19 +2590,20 @@ impl AuthStore for GatewayAuthStore {
         // if present), `effective_rec` already includes `acc` — never add `acc` a second time.
         let effective_rec = match self.key_snapshots.get(delta.api_key_id.as_str()) {
             Some(r) => Some(r.clone()),
-            None => {
-                if let Some(db_rec) = self
-                    .load_key_by_id_from_db(delta.api_key_id.as_str())
-                    .await?
-                {
+            None => match self.load_key_by_id_from_db(delta.api_key_id.as_str()).await {
+                Ok(Some(db_rec)) => {
                     let merged = self.apply_overlay_to_record(db_rec, now_ms);
                     self.key_snapshots
                         .insert(merged.id.to_string(), merged.clone());
                     Some(merged)
-                } else {
-                    None
                 }
-            }
+                Ok(None) => None,
+                Err(err) => {
+                    // Preserve retryable dirty-queue backing for the already-staged overlay delta.
+                    self.accumulate_dirty_usage(&acc).await;
+                    return Err(err);
+                }
+            },
         };
 
         let mut hit_cap = delta.force_sync_flush || !self.write_behind_enabled;
