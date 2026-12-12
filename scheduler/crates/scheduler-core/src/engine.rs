@@ -2576,10 +2576,16 @@ impl SchedulerEngine {
         // Exclude the failed node on the next attempt:
         // - Hard faults (`PermanentBan`, `AuthError`, hard-unschedulable, or request/model mismatch)
         //   go into permanent `exclude_nodes`.
-        // - Transient faults (429/529/503/timeout/quota) go into `transient_tried_nodes` so Pass 1
-        //   skips them across all pools, while Pass 2 (`PoolAdmissionQueue` wait) clears
-        //   `transient_tried_nodes` to allow cooled accounts to wake and serve the request!
-        let hard_exclude = hard_unavail
+        // - Transient faults (429/529/503/timeout/quota, including R1 30s transient bans) go into
+        //   `transient_tried_nodes` so Pass 1 skips them across all pools, while Pass 2
+        //   (`PoolAdmissionQueue` wait) clears `transient_tried_nodes` to allow cooled/unbanned
+        //   accounts to wake and serve the request!
+        let hard_exclude_unavail = self.is_node_hard_exclude_unavailable(
+            &old_lease.node_key,
+            Some(failure_snap.as_ref()),
+            now,
+        );
+        let hard_exclude = hard_exclude_unavail
             || matches!(
                 eff_class,
                 scheduler_proto::ErrorClass::PermanentBan | scheduler_proto::ErrorClass::AuthError
@@ -2717,38 +2723,6 @@ impl SchedulerEngine {
         }
     }
 
-    /// R7: record a sticky escape and, unless this ticket is already a slot switch, send it
-    /// through the R5 enqueue buffer as `SlotSwitchCause::StickyEscape`. The L1 stick has
-    /// already been released (`release_l1_for_switch`) before the buffer starts.
-    async fn note_sticky_escape(
-        &self,
-        pool: &PoolConfig,
-        req: &AcquireRequest,
-        esc: StickyEscapeExplain,
-        dry_run: bool,
-        is_slot_switch: &mut bool,
-        explain: &mut DecisionExplain,
-    ) {
-        if !dry_run {
-            tracing::info!(
-                request_id = %req.request_id,
-                node_key = %esc.node,
-                reason = esc.reason.as_str(),
-                error_rate = esc.error_rate,
-                ttft_ms = ?esc.ttft_ms,
-                "sticky escape: released L1 session stick, switching slot"
-            );
-            if !*is_slot_switch {
-                explain.slot_switch = Some(
-                    self.enter_slot_switch(pool, SlotSwitchCause::StickyEscape)
-                        .await,
-                );
-                *is_slot_switch = true;
-            }
-        }
-        explain.sticky_escape = Some(esc);
-    }
-
     /// Slot-switch tickets currently waiting in `pool_id`'s switch lane (R5).
     pub fn pool_switch_queue_depth(&self, pool_id: &str) -> u32 {
         self.pool_queues.pool_switch_depth(pool_id)
@@ -2771,6 +2745,20 @@ impl SchedulerEngine {
         let node_cfg = snap.and_then(|s| s.get_node(node_key));
         let st = rt.inner.lock();
         admission::is_node_state_hard_unavailable(&st, node_cfg, now_ms)
+    }
+
+    fn is_node_hard_exclude_unavailable(
+        &self,
+        node_key: &NodeKey,
+        snap: Option<&IndexedSnapshot>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return false;
+        };
+        let node_cfg = snap.and_then(|s| s.get_node(node_key));
+        let st = rt.inner.lock();
+        admission::is_node_state_permanently_or_auth_unavailable(&st, node_cfg, now_ms)
     }
 
     /// Whether the account behind `node_key` is invalid (deleted is handled by config eviction),
@@ -3225,7 +3213,7 @@ impl SchedulerEngine {
         event_kind: SchedulerEventKind,
         slot_switch: Option<SlotSwitchExplain>,
     ) -> Result<AcquireResponse, ScheduleError> {
-        let mut is_slot_switch = slot_switch.is_some();
+        let is_slot_switch = slot_switch.is_some();
         let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
             &req.request_id,
@@ -3519,10 +3507,7 @@ impl SchedulerEngine {
                                     self.quality.snapshot(&cand.node_key),
                                 )
                             };
-                            if migrate_off_429_sink
-                                || migrate_off_standby
-                                || quality_escape.is_some()
-                            {
+                            if migrate_off_429_sink || migrate_off_standby {
                                 if !dry_run {
                                     self.release_l1_for_switch(
                                         &s_key,
@@ -3534,18 +3519,128 @@ impl SchedulerEngine {
                                 skip_machine_stage = true;
                                 spill_exclude.push(cand.node_key.clone());
                                 explain.note(AffinityWhy::SessionNodeUnavailable, &cand.node_key);
-                                if let Some(esc) = quality_escape {
-                                    self.note_sticky_escape(
-                                        cur_pool,
-                                        req,
-                                        esc,
-                                        dry_run,
-                                        &mut is_slot_switch,
-                                        &mut explain,
-                                    )
-                                    .await;
-                                }
                             } else {
+                                let mut stage1_now = now;
+                                if let Some(esc) = quality_escape {
+                                    let home_group = priority_group_key(cand);
+                                    let home_node_key = cand.node_key.clone();
+                                    let pending_switch = if !dry_run && !is_slot_switch {
+                                        Some(
+                                            self.enter_slot_switch(
+                                                cur_pool,
+                                                SlotSwitchCause::StickyEscape,
+                                            )
+                                            .await,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let escape_now = self.now_ms();
+                                    stage1_now = escape_now;
+                                    let (live_admitted, _, _) =
+                                        admission::filter_members_detailed_with_recovery_window(
+                                            snap,
+                                            cur_pool,
+                                            req,
+                                            &self.nodes,
+                                            Some(&self.daily_ledger),
+                                            escape_now,
+                                            continuing_node.as_ref(),
+                                            own_continuing_node.as_ref(),
+                                            self.pool_last_probe_ts(&cur_pool.id),
+                                            eff_recovery_wait_ms,
+                                            false,
+                                        );
+                                    let escape_peers: Vec<&AdmittedCandidate<'_>> = live_admitted
+                                        .iter()
+                                        .filter(|p| {
+                                            p.node_key != home_node_key
+                                                && !spill_exclude.contains(&p.node_key)
+                                                && !p.is_probe_one
+                                                && !p.is_ban_probe
+                                                && priority_group_key(p) <= home_group
+                                        })
+                                        .collect();
+                                    if !escape_peers.is_empty() {
+                                        let mut peer_explain = explain.clone();
+                                        peer_explain.note(
+                                            AffinityWhy::SessionNodeUnavailable,
+                                            &home_node_key,
+                                        );
+                                        let ranked_peers = tier_rank::rank_candidates_with_context(
+                                            cur_pool,
+                                            &escape_peers,
+                                            &self.swrr_states,
+                                            machine_home_node_key.as_ref(),
+                                            &occupancy,
+                                            false,
+                                            Some(&mut peer_explain),
+                                        );
+                                        for peer in ranked_peers {
+                                            if let Some(slot) = self.try_reserve_candidate(
+                                                &mut probe_budget,
+                                                &mut peer_explain,
+                                                snap,
+                                                cur_pool,
+                                                peer,
+                                                req,
+                                                &s_key,
+                                                false,
+                                                false,
+                                                false,
+                                                dry_run,
+                                                escape_now,
+                                            ) {
+                                                if !dry_run {
+                                                    self.release_l1_for_switch(
+                                                        &s_key,
+                                                        &home_node_key,
+                                                        stick.generation,
+                                                        escape_now,
+                                                    );
+                                                    tracing::info!(
+                                                        request_id = %req.request_id,
+                                                        node_key = %esc.node,
+                                                        reason = esc.reason.as_str(),
+                                                        error_rate = esc.error_rate,
+                                                        ttft_ms = ?esc.ttft_ms,
+                                                        "sticky escape: released L1 session stick, switching slot"
+                                                    );
+                                                    tier_rank::commit_swrr_pick(
+                                                        cur_pool,
+                                                        peer,
+                                                        &live_admitted,
+                                                        &self.swrr_states,
+                                                    );
+                                                }
+                                                if let Some(sw) = pending_switch {
+                                                    peer_explain.slot_switch = Some(sw);
+                                                }
+                                                peer_explain.sticky_escape = Some(esc);
+                                                peer_explain.set_affinity(
+                                                    AffinityWhy::SessionSpillBusy,
+                                                    &peer.node_key,
+                                                );
+                                                return Ok(self.finalize_reserved_slot(
+                                                    slot,
+                                                    peer.node_cfg,
+                                                    snap,
+                                                    cur_pool,
+                                                    req,
+                                                    false,
+                                                    &mut gate_guard,
+                                                    gate_wait_ms,
+                                                    peer_explain,
+                                                    dry_run,
+                                                    t_total,
+                                                    event_kind,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    // Escape peers raced full or unavailable during buffer wait:
+                                    // keep L1 stick intact and fall through to normal sticky path.
+                                }
                                 if let Some(slot) = self.try_reserve_candidate(
                                     &mut probe_budget,
                                     &mut explain,
@@ -3558,7 +3653,7 @@ impl SchedulerEngine {
                                     true,
                                     true,
                                     dry_run,
-                                    now,
+                                    stage1_now,
                                 ) {
                                     explain.set_affinity(AffinityWhy::SessionHit, &cand.node_key);
                                     if !dry_run {
@@ -4925,20 +5020,36 @@ impl SchedulerEngine {
 
         let started = tokio::time::Instant::now();
         let overall_deadline = started + Duration::from_millis(max_wait_ms);
+        let mut closed = vec![false; guards.len()];
 
         loop {
             for (i, (_, _, g)) in guards.iter_mut().enumerate() {
-                if let Ok(slot) = g.rx.try_recv() {
-                    let (plan_idx, kind) = (guards[i].0, guards[i].1);
-                    guards[i].2.mark_completed();
-                    return Ok((kind, Some((plan_idx, slot))));
+                if closed[i] {
+                    continue;
                 }
+                match g.rx.try_recv() {
+                    Ok(slot) => {
+                        let (plan_idx, kind) = (guards[i].0, guards[i].1);
+                        guards[i].2.mark_completed();
+                        return Ok((kind, Some((plan_idx, slot))));
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        closed[i] = true;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+            if closed.iter().all(|&c| c) {
+                return Ok((first_kind, None));
             }
 
             let now_tokio = tokio::time::Instant::now();
             if now_tokio >= overall_deadline {
                 self.process_due_cooldown_wakeups();
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
+                    if closed[i] {
+                        continue;
+                    }
                     if let Ok(slot) = g.rx.try_recv() {
                         let (plan_idx, kind) = (guards[i].0, guards[i].1);
                         guards[i].2.mark_completed();
@@ -4963,6 +5074,9 @@ impl SchedulerEngine {
 
             let recv_fut = std::future::poll_fn(|cx| {
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
+                    if closed[i] {
+                        continue;
+                    }
                     if let std::task::Poll::Ready(res) = std::pin::Pin::new(&mut g.rx).poll(cx) {
                         return std::task::Poll::Ready((i, res));
                     }
@@ -4973,12 +5087,16 @@ impl SchedulerEngine {
             tokio::select! {
                 biased;
                 (won_i, res) = recv_fut => {
-                    if let Ok(slot) = res {
-                        let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
-                        guards[won_i].2.mark_completed();
-                        return Ok((kind, Some((plan_idx, slot))));
+                    match res {
+                        Ok(slot) => {
+                            let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
+                            guards[won_i].2.mark_completed();
+                            return Ok((kind, Some((plan_idx, slot))));
+                        }
+                        Err(_) => {
+                            closed[won_i] = true;
+                        }
                     }
-                    return Ok((first_kind, None));
                 }
                 _ = self.cooldown_wakeups.notify.notified() => {
                     self.process_due_cooldown_wakeups();

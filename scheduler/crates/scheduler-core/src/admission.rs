@@ -461,12 +461,11 @@ pub(crate) fn is_node_state_account_invalid(st: &NodeMutable) -> bool {
     )
 }
 
-/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// Returns `true` when runtime node state is permanently/auth hard-unavailable for scheduling
 /// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
-/// any R1 transient-ban state (window, held or half-open: a ban is a slot switch, so its L1
-/// session pins are released), `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
-/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
-pub(crate) fn is_node_state_hard_unavailable(
+/// `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park), excluding R1 transient
+/// bans which are recoverable after their cooldown window / half-open probe.
+pub(crate) fn is_node_state_permanently_or_auth_unavailable(
     st: &NodeMutable,
     node_cfg: Option<&BackendNodeConfig>,
     now_ms: u64,
@@ -475,7 +474,6 @@ pub(crate) fn is_node_state_hard_unavailable(
         || !st.effective_schedulable()
         || !st.proxy_ready
         || !st.effective_crag_license_ok()
-        || st.has_transient_ban()
     {
         return true;
     }
@@ -486,6 +484,19 @@ pub(crate) fn is_node_state_hard_unavailable(
     }
     temp_park_until_live(st, node_cfg, now_ms)
         .is_some_and(|(_, park_reason)| is_hard_non_quota_park_reason(park_reason))
+}
+
+/// Returns `true` when runtime node state is hard-unavailable for scheduling
+/// (permanent ban, `schedulable=false`, `proxy_ready=false`, `crag_license_ok=false`,
+/// any R1 transient-ban state (window, held or half-open: a ban is a slot switch, so its L1
+/// session pins are released), `auth_error` cooldown, or a hard non-quota `temp_unschedulable` park).
+/// Excludes transient capacity saturation, active-hours rest, 429/529, and quota gates.
+pub(crate) fn is_node_state_hard_unavailable(
+    st: &NodeMutable,
+    node_cfg: Option<&BackendNodeConfig>,
+    now_ms: u64,
+) -> bool {
+    is_node_state_permanently_or_auth_unavailable(st, node_cfg, now_ms) || st.has_transient_ban()
 }
 
 /// The live `temp_unschedulable` park `(until_ms, reason)` (live telemetry when authoritative,

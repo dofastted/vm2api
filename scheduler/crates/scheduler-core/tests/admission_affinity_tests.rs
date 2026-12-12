@@ -7944,3 +7944,212 @@ async fn quality_ewma_is_leader_only_memory_and_resets_on_role_change() {
     assert_eq!(eng.set_role(Role::Leader), Role::Leader);
     assert_eq!(eng.node_quality("claude_vm:r1").unwrap().samples, 1);
 }
+
+#[tokio::test]
+async fn joint_pool_queue_delivers_fallback_slot_when_origin_ticket_closes() {
+    let mut origin = escape_pool("p_origin", &[("claude_vm:n1", "n1")]);
+    origin.queue_max = 4;
+    origin.queue_wait_ms = 2_000;
+    origin.fallback_pool_id = Some(CompactString::const_new("p_fb"));
+
+    let mut fb = escape_pool("p_fb", &[("claude_vm:n2", "n2")]);
+    fb.queue_max = 4;
+    fb.queue_wait_ms = 2_000;
+
+    let eng = Arc::new(boot_escape_engine(
+        vec![origin, fb],
+        vec![
+            node_cfg(
+                "claude_vm:n1",
+                NodeType::ClaudeVm,
+                "n1",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            node_cfg(
+                "claude_vm:n2",
+                NodeType::ClaudeVm,
+                "n2",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+        ],
+    ));
+
+    // Saturate both origin and fallback single-slot nodes.
+    let h1 = eng
+        .acquire(base_req(
+            "hold-origin",
+            "p_origin",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold-1",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h1.selected_node.node_key, "claude_vm:n1");
+
+    let h2 = eng
+        .acquire(base_req(
+            "hold-fb",
+            "p_fb",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s-hold-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h2.selected_node.node_key, "claude_vm:n2");
+
+    // Joint wait enters both `p_origin` (idx 0) and `p_fb` (idx 1).
+    let mut wait_req = base_req(
+        "joint-waiter",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-wait",
+        None,
+    );
+    wait_req
+        .api_key_scope
+        .allowed_pool_ids
+        .push(CompactString::const_new("p_fb"));
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(wait_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished());
+
+    // On current_thread runtime, releasing fallback sends a slot on branch 1 and sets
+    // `claimed = true`; immediately releasing origin causes `pop_next_matching` to prune
+    // the claimed ticket and close branch 0 BEFORE the waiter task polls `select!`.
+    release_ok(&eng, &h2.lease_id);
+    release_ok(&eng, &h1.lease_id);
+
+    let acq = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("joint waiter must not stall")
+        .unwrap()
+        .expect("branch 0 closing must not drop branch 1's delivered slot");
+    assert_eq!(acq.selected_node.node_key, "claude_vm:n2");
+    release_ok(&eng, &acq.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_full() {
+    let mut pool = escape_pool(
+        "p_escape_race",
+        &[
+            ("claude_vm:vm1", "vm1"),
+            ("claude_vm:vm2", "vm2"),
+            ("claude_vm:vm_low", "vm_low"),
+        ],
+    );
+    pool.slot_switch_enqueue_buffer_ms = 80;
+    let eng = Arc::new(boot_escape_engine(
+        vec![pool],
+        vec![
+            escape_node("claude_vm:vm1", "vm1", 8),
+            node_cfg(
+                "claude_vm:vm2",
+                NodeType::ClaudeVm,
+                "vm2",
+                Provider::Anthropic,
+                8,
+                1,
+                1,
+            ),
+            escape_node("claude_vm:vm_low", "vm_low", 4),
+        ],
+    ));
+
+    pin_session_with_ttft(
+        &eng,
+        "p_escape_race",
+        "claude_vm:vm1",
+        "s1",
+        Some("m1"),
+        Some(40_000),
+    )
+    .await;
+
+    // Next turn sees vm1 TTFT EWMA > 15s and enters the 80ms escape buffer.
+    let escaping = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move {
+            eng.acquire(base_req(
+                "s1-race",
+                "p_escape_race",
+                "claude-sonnet-4",
+                ModelFamily::Claude,
+                "s1",
+                Some("m1"),
+            ))
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // While `escaping` is in the buffer, another session claims vm2's only slot.
+    let mut hog_req = base_req(
+        "hog-vm2",
+        "p_escape_race",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-hog",
+        None,
+    );
+    hog_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    let hog = eng.acquire(hog_req).await.unwrap();
+    assert_eq!(hog.selected_node.node_key, "claude_vm:vm2");
+
+    // Now no same/higher-tier peer is free: must NOT unbind L1 or downgrade to vm_low;
+    // must keep L1 on vm1.
+    let kept = tokio::time::timeout(Duration::from_secs(2), escaping)
+        .await
+        .expect("escaping turn finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(kept.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(kept.explain.sticky_escape.is_none());
+    assert!(kept.explain.slot_switch.is_none());
+
+    let l1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        ..Default::default()
+    });
+    assert_eq!(l1.bindings.len(), 1);
+    assert_eq!(l1.bindings[0].node_key, "claude_vm:vm1");
+
+    release_ok(&eng, &kept.lease_id);
+    release_ok(&eng, &hog.lease_id);
+
+    // Once vm2 is free again, the next turn cleanly escapes to vm2 and drops L1 before commit.
+    let switched = eng
+        .acquire(base_req(
+            "s1-escape-ok",
+            "p_escape_race",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(switched.selected_node.node_key, "claude_vm:vm2");
+    assert!(switched.explain.sticky_escape.is_some());
+    assert_eq!(
+        switched.explain.slot_switch.as_ref().map(|s| s.cause),
+        Some(SlotSwitchCause::StickyEscape)
+    );
+    release_ok(&eng, &switched.lease_id);
+}

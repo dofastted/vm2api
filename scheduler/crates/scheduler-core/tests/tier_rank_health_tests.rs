@@ -7517,3 +7517,99 @@ async fn explain_queue_kind_is_recovery_when_admitted_nodes_have_no_waitable_sea
     assert_eq!(acq.explain.queue_kind, Some(QueueKind::Recovery));
     release_ok(&eng, &acq.lease_id);
 }
+
+#[tokio::test]
+async fn transient_ban_in_switch_enters_recovery_wait_on_single_node_pool() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_single_ban"),
+                unbound_idle_first_window_seconds: 0,
+                slot_switch_enqueue_buffer_ms: 1,
+                queue_max: 4,
+                sticky_max_waiting: 4,
+                queue_wait_ms: 35_000,
+                recovery_wait_ms: 35_000,
+                members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 8)],
+            credential_health: CredentialHealthPolicy {
+                claude: CredentialHealthMode::Off,
+                codex: CredentialHealthMode::Off,
+                gemini: CredentialHealthMode::Off,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let first = eng
+        .acquire(req("sw-ban-1", "p_single_ban", "claude-sonnet-4", "s-ban"))
+        .await
+        .unwrap();
+    assert_eq!(first.selected_node.node_key, "claude_vm:n1");
+
+    let mut next_attempt = req("sw-ban-1", "p_single_ban", "claude-sonnet-4", "s-ban");
+    next_attempt.attempt_no = 2;
+
+    // A 503 with `Retry-After: 0` escalates into a 30s R1 transient ban; L1 is released, but
+    // the node must go into `transient_tried_nodes` (not permanent `exclude_nodes`) so the
+    // single-node pool enters recovery wait and recovers after the 30s ban expires.
+    let switch_task = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        let lid = first.lease_id.clone();
+        async move {
+            eng.switch(SwitchRequest {
+                release_lease_id: lid,
+                failure: FailureReport {
+                    http_status: 503,
+                    error_class: ErrorClass::Server5xx,
+                    retry_after_sec: Some(0),
+                    ..Default::default()
+                },
+                next_attempt,
+            })
+            .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !switch_task.is_finished(),
+        "switch on a single transient-banned node must wait for recovery rather than exhausting immediately"
+    );
+    assert_eq!(
+        eng.transient_ban_snapshot("claude_vm:n1"),
+        (BAN_T0 + 30_000, Some(TransientBanCause::Server5xx), None)
+    );
+    let sticky = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s-ban")),
+        ..Default::default()
+    });
+    assert!(
+        sticky.bindings.is_empty(),
+        "transient ban must still release L1 session stick immediately"
+    );
+
+    clock.set(BAN_T0 + 30_000);
+    eng.process_due_cooldown_wakeups();
+
+    let recovered = tokio::time::timeout(Duration::from_secs(2), switch_task)
+        .await
+        .expect("switch recovery wait must wake after ban expires")
+        .unwrap()
+        .expect("switch must succeed after transient ban clears");
+    assert_eq!(recovered.selected_node.node_key, "claude_vm:n1");
+    release_ok(&eng, &recovered.lease_id);
+}
