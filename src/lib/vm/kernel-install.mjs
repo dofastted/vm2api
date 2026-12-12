@@ -36,9 +36,12 @@ import {
 import { isCustomKvmMode, isCustomOsSlot, resolveHostSharedStoreDir } from './custom-os-runtime.mjs'
 import {
   cragSlotArch,
+  cragV2MemberMatches,
   cragV2PackageRoot,
   installedCragV2Root,
+  linkOrCopyCragFile,
   materializeResolvedKernel,
+  publishCragV2Delta,
   stageCragV2Tree,
   syncSharedStoreCrag,
   verifyCragV2Tree,
@@ -198,7 +201,7 @@ function cragVerifyOptsForVm(projectRoot, vm, slotArch) {
   }
 }
 
-function prepareCragRollback(projectRoot, vm, routing, licenseCheck) {
+function prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck) {
   const dest = installedCragV2Root(projectRoot, vm)
   if (!dest && vm.kernel_installation?.kernel !== 'crag') return null
   const slotArch = cragSlotArch(projectRoot, vm)
@@ -210,18 +213,30 @@ function prepareCragRollback(projectRoot, vm, routing, licenseCheck) {
       code: 'crag_rollback_unverified',
     })
   }
+  let candidateHashes
+  try {
+    const candidateArch = cragSlotArch(projectRoot, desired)
+    const source = cragV2PackageRoot(projectRoot, candidateArch)
+    const candidate = source && verifyCragV2Tree(source, cragVerifyOptsForVm(projectRoot, desired, candidateArch))
+    if (candidate?.ok) candidateHashes = candidate.manifest.sha256
+  } catch {
+    // If the candidate cannot be resolved, preserve the complete verified rollback source.
+  }
   const digest = manifestDigest(dest)
+  const members = Object.entries(verified.manifest.sha256).filter(([rel, sha]) => candidateHashes?.[rel] !== sha)
   // Copy distribution files only; never snapshot a license, H2 roster or slot identity.
   const backup = fs.mkdtempSync(path.join(projectRoot, 'vms', vm.id, 'crag-rollback-'))
   const pkg = path.join(backup, 'package')
   try {
-    for (const rel of ['manifest.json', ...Object.keys(verified.manifest.sha256)]) {
+    for (const [rel, sha] of [['manifest.json', digest], ...members]) {
       const out = path.join(pkg, rel)
       fs.mkdirSync(path.dirname(out), { recursive: true })
-      fs.copyFileSync(path.join(dest, rel), out)
-    }
-    if (manifestDigest(pkg) !== digest || !verifyCragV2Tree(pkg, verifyOpts).ok) {
-      throw Object.assign(new Error('CRAG rollback copy failed verification'), { code: 'crag_rollback_unverified' })
+      linkOrCopyCragFile(path.join(dest, rel), out)
+      if (!cragV2MemberMatches(out, sha)) {
+        throw Object.assign(new Error(`CRAG rollback copy failed verification: ${rel}`), {
+          code: 'crag_rollback_unverified',
+        })
+      }
     }
     return { backup, pkg, dest, digest }
   } catch (error) {
@@ -241,9 +256,16 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   }
   const slotArch = cragSlotArch(projectRoot, vm)
   const verifyOpts = cragVerifyOptsForVm(projectRoot, vm, slotArch)
-  if (!verifyCragV2Tree(rollback.pkg, verifyOpts).ok || manifestDigest(rollback.pkg) !== rollback.digest) return null
-  const tree = stageCragV2Tree(rollback.pkg, rollback.dest, verifyOpts)
+  const manifest = fs.readFileSync(path.join(rollback.pkg, 'manifest.json'))
+  if (createHash('sha256').update(manifest).digest('hex') !== rollback.digest) return null
+  const tree =
+    publishCragV2Delta(rollback.pkg, rollback.dest, JSON.parse(manifest), verifyOpts) ??
+    stageCragV2Tree(rollback.pkg, rollback.dest, verifyOpts)
   if (!tree.ok) return null
+  if (manifestDigest(rollback.dest) !== rollback.digest) {
+    tree.rollback()
+    return null
+  }
   tree.commit()
   if (isCustomOsSlot(vm) && !vm.node_id) {
     const storeHost = resolveHostSharedStoreDir(projectRoot)
@@ -251,8 +273,9 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
       const storeRestored = syncSharedStoreCrag(projectRoot, {
         sharedStoreHostDir: storeHost,
         arch: slotArch,
-        srcDir: rollback.pkg,
+        srcDir: rollback.dest,
         allowUnbundledStore: true,
+        allowPreviousClaude: true,
       })
       if (!storeRestored.ok && isCustomKvmMode({ vm })) return null
     }
@@ -699,7 +722,7 @@ export async function installKernelTargets({
               resolveKernelDataplane(vm, routing) === 'crag'
             ) {
               phase = 'crag_rollback_unverified'
-              rollback = prepareCragRollback(projectRoot, vm, routing, licenseCheck)
+              rollback = prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck)
               if (rollback) {
                 patchVmRecord(projectRoot, target.id, (record) => {
                   record.kernel_operation.rollback_package = path.basename(rollback.backup)

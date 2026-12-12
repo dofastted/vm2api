@@ -533,12 +533,16 @@ for (const health of [{ ok: false }, { ok: true, rust_ok: false }, { ok: true, r
   })
 }
 
-for (const [label, health, recovered] of [
+for (const [label, health, recovered, fallback, damage] of [
   ['healthy idle pool', { internalTokenAuthenticated: true, ready_slots: 1, cli_pid: 0 }, true],
+  ['hard-link fallback restores old version', { internalTokenAuthenticated: true, ready_slots: 1 }, true, 'copy'],
+  ['hard-link fallback rejects a corrupt copy before stop', {}, false, 'corrupt'],
   ['unauthenticated', { internalTokenAuthenticated: false, ready_slots: 1, cli_pid: 0 }, false],
   ['not ready', { internalTokenAuthenticated: true, ready_slots: 0, cli_pid: 0 }, false],
   ['license invalid', { internalTokenAuthenticated: true, ready_slots: 1, license_valid: false, cli_pid: 0 }, false],
   ['recovering', { internalTokenAuthenticated: true, ready_slots: 1, recovering: true, cli_pid: 0 }, false],
+  ['missing changed backup member', {}, false, null, 'missing'],
+  ['tampered live unchanged member', {}, false, null, 'tampered'],
 ]) {
   test(`failed pinned CRAG update verifies rollback readiness (${label})`, async (t) => {
     const previous = { kernel: 'crag', version: '3.1.2', installed_at: '2026-11-16T00:00:00Z' }
@@ -551,17 +555,69 @@ for (const [label, health, recovered] of [
     assert.equal(materializeResolvedKernel(root, vm).ok, true)
     const manifest = path.join(home, '.kin', 'crag-v2', 'manifest.json')
     const oldManifest = fs.readFileSync(manifest)
+    const claudeRel = 'claude-code-2.1.321/claude'
+    const claude = path.join(path.dirname(manifest), claudeRel)
+    const claudeStat = () => {
+      const { ino, ctimeNs, mtimeNs } = fs.statSync(claude, { bigint: true })
+      return { ino, ctimeNs, mtimeNs }
+    }
+    const claudeBefore = claudeStat()
+    const { uid, gid } = fs.statSync(claude)
+    const member = 'crag-v2.payload.enc'
+    const isBackupMember = (file) =>
+      typeof file === 'string' && file.includes('/crag-rollback-') && path.basename(file) === member
+    let openedBackup = false
+    if (recovered || fallback) {
+      const open = fs.openSync
+      t.mock.method(fs, 'openSync', (file, ...args) => {
+        if (isBackupMember(file)) openedBackup = true
+        return open(file, ...args)
+      })
+    }
+    if (fallback) {
+      const link = fs.linkSync
+      t.mock.method(fs, 'linkSync', (src, dest) => {
+        if (isBackupMember(dest)) throw Object.assign(new Error('link unavailable'), { code: 'EXDEV' })
+        return link(src, dest)
+      })
+    }
+    if (fallback === 'corrupt') {
+      const copy = fs.copyFileSync
+      t.mock.method(fs, 'copyFileSync', (src, dest, ...args) => {
+        copy(src, dest, ...args)
+        if (isBackupMember(dest)) fs.appendFileSync(dest, 'corrupt')
+      })
+    }
     const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
     const oldGrant = fs.readFileSync(registration)
     const pkg = seedEncryptedPackage(root, { revision: 'candidate' })
-    const newManifest = fs.readFileSync(path.join(pkg, 'manifest.json'))
+    const candidateManifest = path.join(pkg, 'manifest.json')
+    const parsed = JSON.parse(fs.readFileSync(candidateManifest))
+    parsed.sha256[claudeRel] = JSON.parse(oldManifest).sha256[claudeRel]
+    fs.copyFileSync(claude, path.join(pkg, claudeRel))
+    fs.writeFileSync(candidateManifest, JSON.stringify(parsed))
+    const newManifest = fs.readFileSync(candidateManifest)
     assert.notDeepEqual(newManifest, oldManifest)
     let starts = 0
     let stops = 0
+    let prepared
+    let backupPkg
     const life = lifecycle(root, {
       describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104', version: '3.1.3' }],
+      materializeResolvedKernel(project, candidate, options) {
+        return materializeResolvedKernel(project, candidate, { ...options, uid, gid })
+      },
       stopSlot(current) {
         assert.equal(current.id, vm.id)
+        if (!stops) {
+          const backup = getVm(root, vm.id).kernel_operation.rollback_package
+          backupPkg = path.join(root, 'vms', vm.id, backup, 'package')
+          assert.deepEqual(fs.readdirSync(backupPkg).sort(), ['crag-v2', member, 'manifest.json'])
+          assert.deepEqual(claudeStat(), claudeBefore)
+          const saved = fs.statSync(path.join(backupPkg, member), { bigint: true })
+          const live = fs.statSync(path.join(path.dirname(manifest), member), { bigint: true })
+          prepared = { linked: saved.dev === live.dev && saved.ino === live.ino, hashed: openedBackup }
+        }
         assert.equal(getVm(root, vm.id).status, stops++ === 0 ? 'running' : 'stopped')
         return { ok: true }
       },
@@ -571,6 +627,9 @@ for (const [label, health, recovered] of [
         assert.equal(record.schedulable, false)
         if (++starts === 1) {
           assert.deepEqual(fs.readFileSync(manifest), newManifest)
+          assert.deepEqual(claudeStat(), claudeBefore)
+          if (damage === 'missing') fs.unlinkSync(path.join(backupPkg, member))
+          if (damage === 'tampered') fs.appendFileSync(claude, 'tampered')
           return { ok: false, code: 'kernel_health_timeout' }
         }
         assert.deepEqual(fs.readFileSync(manifest), oldManifest)
@@ -588,16 +647,27 @@ for (const [label, health, recovered] of [
       targets: [{ ...target()[0], expected_tag: 'v1.4.104' }],
       ops: life.ops,
     })
-    assert.equal(starts, 2, JSON.stringify(result))
+    if (fallback === 'corrupt') {
+      assert.equal(result.items[0].code, 'crag_rollback_unverified')
+      assert.equal(openedBackup, true)
+      assert.equal(stops, 0)
+      assert.equal(getVm(root, vm.id).status, 'running')
+      assert.deepEqual(fs.readFileSync(manifest), oldManifest)
+      return
+    }
+    if (recovered) assert.deepEqual(prepared, { linked: !fallback, hashed: true })
+    assert.equal(starts, damage ? 1 : 2, JSON.stringify(result))
     assert.equal(result.ok, false, 'the requested version never became ready')
     assert.equal(result.items[0].code, 'kernel_health_timeout')
     assert.equal(result.items[0].rolled_back, recovered)
     assert.equal(result.items[0].stopped, !recovered)
-    assert.equal(stops, recovered ? 2 : 3)
+    assert.equal(stops, recovered || damage ? 2 : 3)
     assert.deepEqual(fs.readFileSync(registration), oldGrant)
-    assert.deepEqual(fs.readFileSync(manifest), oldManifest)
+    assert.deepEqual(fs.readFileSync(manifest), damage ? newManifest : oldManifest)
+    if (damage !== 'tampered') assert.deepEqual(claudeStat(), claudeBefore)
     const saved = getVm(root, vm.id)
-    assert.deepEqual(saved.kernel_installation, previous)
+    if (damage) assert.equal(saved.kernel_installation.version, '3.1.3')
+    else assert.deepEqual(saved.kernel_installation, previous)
     assert.equal(saved.schedulable, recovered)
     assert.equal(saved.status, recovered ? 'running' : 'stopped')
     if (recovered) assert.equal(saved.kernel_operation, undefined)

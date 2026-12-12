@@ -107,14 +107,17 @@ function buildSignedCragTree(
     extraCaps = [],
     authority = null,
     payloadKey = crypto.randomBytes(32),
+    revision = '',
+    claudePadding = 0,
+    extraFiles = {},
   } = {},
 ) {
   const keys = authority || crypto.generateKeyPairSync('ed25519')
   const claudeDir = `claude-code-${claudeVersion}`
   const claudePath = `${claudeDir}/claude`
   fs.mkdirSync(path.join(dir, claudeDir), { recursive: true })
-  const bootstrapElf = makeElf(arch, `bootstrap-${claudeVersion}`)
-  const claudeElf = makeElf(arch, `claude-${claudeVersion}`)
+  const bootstrapElf = makeElf(arch, `bootstrap-${claudeVersion}${revision}`)
+  const claudeElf = Buffer.concat([makeElf(arch, `claude-${claudeVersion}`), Buffer.alloc(claudePadding)])
   const nonce = crypto.randomBytes(12)
   const cipher = crypto.createCipheriv('aes-256-gcm', payloadKey, nonce)
   cipher.setAAD(Buffer.from('CRAG-V2-PAYLOAD-V1\0'))
@@ -145,8 +148,10 @@ function buildSignedCragTree(
     [claudePath]: claudeElf,
     'crag-v2.payload.enc': payloadBytes,
     'crag-license-public.pem': Buffer.from(pem, 'utf8'),
+    ...extraFiles,
   }
   for (const [rel, bytes] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true })
     fs.writeFileSync(path.join(dir, rel), bytes, { mode: rel === 'crag-v2' || rel === claudePath ? 0o755 : 0o644 })
   }
 
@@ -219,6 +224,18 @@ function tarEntriesFromDir(dir) {
   }
   visit(dir)
   return entries
+}
+
+// A comparable view of a tree. Bodies are hashed because a mismatch of the
+// multi-megabyte Claude member would otherwise be rendered byte by byte, and the
+// assertion runs out of memory before it can report what differs.
+function treeDigestsFromDir(dir) {
+  return tarEntriesFromDir(dir).map(({ name, body, mode, type }) => ({
+    name,
+    mode,
+    type,
+    sha: body ? crypto.createHash('sha256').update(body).digest('hex') : undefined,
+  }))
 }
 
 // ---------------------------------------------------------------------------
@@ -451,11 +468,201 @@ test('stageCragV2Tree dynamically retains immediately previous Claude dir and cl
   // Upgrade v2 -> v3: v2 retained, superseded v1 cleaned up
   const s3 = stageCragV2Tree(v3, dest, { arch: 'amd64' })
   assert.equal(s3.ok, true)
-  s3.commit()
   assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.2.0/claude')), true)
   assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.1.999/claude')), true)
   assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.1.321')), false)
   assert.equal(verifyCragV2Tree(dest, { arch: 'amd64', allowPreviousClaude: true }).ok, true)
+  s3.rollback()
+  assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.2.0')), false)
+  assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.1.999/claude')), true)
+  assert.equal(fs.existsSync(path.join(dest, 'claude-code-2.1.321/claude')), true)
+  assert.equal(verifyCragV2Tree(dest, { arch: 'amd64', allowPreviousClaude: true }).ok, true)
+  assert.deepEqual(fs.readdirSync(tmp).sort(), [v1, v2, v3, dest].map((dir) => path.basename(dir)).sort())
+})
+
+function deltaFixture(t, { previousFiles, nextFiles } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opt2a-delta-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const common = {
+    authority: crypto.generateKeyPairSync('ed25519'),
+    payloadKey: crypto.randomBytes(32),
+    claudePadding: 9 * 1024 ** 2,
+  }
+  const before = buildSignedCragTree(path.join(root, 'live'), { ...common, extraFiles: previousFiles })
+  const next = buildSignedCragTree(path.join(root, 'candidate'), {
+    ...common,
+    revision: '-next',
+    extraFiles: nextFiles,
+  })
+  const opts = { arch: 'amd64' }
+  assert.equal(verifyCragV2Tree(before.dir, opts).ok, true)
+  assert.equal(verifyCragV2Tree(next.dir, opts).ok, true)
+  return { root, before, next, opts, claude: path.join(before.dir, before.claudePath) }
+}
+
+function fileIdentity(file) {
+  const { ino, ctimeNs, mtimeNs } = fs.statSync(file, { bigint: true })
+  return { ino, ctimeNs, mtimeNs }
+}
+
+test('stageCragV2Tree delta leaves a cached unchanged Claude inode and timestamps untouched', (t) => {
+  const { root, before, next, opts, claude } = deltaFixture(t)
+  const identity = fileIdentity(claude)
+  const open = fs.openSync
+  const openedClaude = []
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (String(file).endsWith('/claude')) openedClaude.push(file)
+    return open(file, ...args)
+  })
+  const copied = new Map()
+  const copy = fs.cpSync
+  t.mock.method(fs, 'cpSync', (source, dest, options) => {
+    return copy(source, dest, {
+      ...options,
+      filter(file, target) {
+        const include = options.filter(file, target)
+        if (include && fs.lstatSync(file).isFile()) copied.set(path.relative(source, file), options.mode)
+        return include
+      },
+    })
+  })
+  const result = stageCragV2Tree(next.dir, before.dir, opts)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  result.commit()
+  assert.deepEqual(fileIdentity(claude), identity)
+  assert.equal(verifyCragV2Tree(before.dir, opts).ok, true)
+  assert.deepEqual(openedClaude, [])
+  const changed = ['crag-v2', 'crag-v2.payload.enc', 'manifest.json']
+  assert.deepEqual(copied, new Map(changed.map((rel) => [rel, fs.constants.COPYFILE_FICLONE])))
+  for (const rel of changed)
+    assert.deepEqual(fs.readFileSync(path.join(before.dir, rel)), fs.readFileSync(path.join(next.dir, rel)))
+  assert.deepEqual(fs.readdirSync(root).sort(), ['candidate', 'live'])
+})
+
+for (const fault of ['mid-publication rename', 'post-publication hash', 'staged hash']) {
+  test(`stageCragV2Tree delta undoes or rejects a ${fault} failure`, (t) => {
+    const { root, before, next, opts, claude } = deltaFixture(t, {
+      previousFiles: { 'retired.txt': Buffer.from('old') },
+      nextFiles: { 'new/note.txt': Buffer.from('new') },
+    })
+    const identity = fileIdentity(claude)
+    const snapshot = treeDigestsFromDir(before.dir)
+    const manifest = path.join(before.dir, 'manifest.json')
+    const newFile = path.join(before.dir, 'new/note.txt')
+    const member = path.join(before.dir, 'crag-v2')
+    const rename = fs.renameSync
+    let injected = false
+    let publishRenames = 0
+    t.mock.method(fs, 'renameSync', (source, dest) => {
+      if (source.includes('.new-') && !source.includes('.bak/')) publishRenames++
+      if (!injected && dest === manifest && source.includes('.new-') && !source.includes('.bak/')) {
+        assert.equal(fs.existsSync(newFile), true)
+        assert.equal(fs.existsSync(path.join(before.dir, 'retired.txt')), false)
+        if (fault === 'mid-publication rename') {
+          injected = true
+          throw new Error('injected final rename failure')
+        }
+        if (fault === 'post-publication hash') {
+          rename(source, dest)
+          injected = true
+          fs.appendFileSync(member, 'tampered')
+          return
+        }
+      }
+      return rename(source, dest)
+    })
+    if (fault === 'staged hash') {
+      const copy = fs.cpSync
+      t.mock.method(fs, 'cpSync', (source, dest, options) => {
+        copy(source, dest, options)
+        if (source === next.dir) {
+          injected = true
+          fs.appendFileSync(path.join(dest, 'crag-v2'), 'tampered')
+        }
+      })
+    }
+    const result = stageCragV2Tree(next.dir, before.dir, opts)
+    assert.equal(injected, true)
+    if (fault === 'staged hash') assert.equal(publishRenames, 0)
+    assert.equal(result.ok, false, JSON.stringify(result))
+    assert.equal(result.code, fault === 'mid-publication rename' ? 'crag_v2_stage_failed' : 'crag_v2_hash_mismatch')
+    assert.deepEqual(fileIdentity(claude), identity)
+    assert.equal(fs.existsSync(path.dirname(newFile)), false)
+    assert.deepEqual(treeDigestsFromDir(before.dir), snapshot)
+    assert.equal(verifyCragV2Tree(before.dir, opts).ok, true)
+    assert.deepEqual(fs.readdirSync(root).sort(), ['candidate', 'live'])
+  })
+}
+
+test('stageCragV2Tree repairs a tampered destination with full staging', (t) => {
+  const { root, before, next, opts, claude } = deltaFixture(t)
+  const identity = fileIdentity(claude)
+  fs.appendFileSync(claude, 'tampered')
+  assert.equal(verifyCragV2Tree(before.dir, opts).code, 'crag_v2_hash_mismatch')
+  const result = stageCragV2Tree(next.dir, before.dir, opts)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  result.commit()
+  assert.notEqual(fileIdentity(claude).ino, identity.ino)
+  assert.equal(verifyCragV2Tree(before.dir, opts).ok, true)
+  assert.deepEqual(
+    treeDigestsFromDir(before.dir).map(({ name, sha }) => [name, sha]),
+    treeDigestsFromDir(next.dir).map(({ name, sha }) => [name, sha]),
+  )
+  assert.deepEqual(fs.readdirSync(root).sort(), ['candidate', 'live'])
+})
+
+test('stageCragV2Tree reflinks staging, links the backup per file, and restores it after publication', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'opt2a-stage-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const authority = crypto.generateKeyPairSync('ed25519')
+  const payloadKey = crypto.randomBytes(32)
+  const src = path.join(tmp, 'candidate')
+  const dest = path.join(tmp, 'live')
+  buildSignedCragTree(dest, { claudeVersion: '2.1.321', authority, payloadKey })
+  buildSignedCragTree(src, { claudeVersion: '2.1.999', authority, payloadKey })
+  const manifest = path.join(dest, 'manifest.json')
+  const member = 'crag-v2.payload.enc'
+  const oldTempName = `.manifest.json.${process.pid}.new`
+  fs.writeFileSync(path.join(dest, oldTempName), 'leftover')
+  const before = fs.readFileSync(manifest)
+  const original = fs.statSync(manifest, { bigint: true })
+  const originalMember = fs.statSync(path.join(dest, member), { bigint: true })
+  const link = fs.linkSync
+  let fallback = false
+  t.mock.method(fs, 'linkSync', (source, output) => {
+    if (output.includes('.bak/') && path.basename(output) === member) {
+      fallback = true
+      throw Object.assign(new Error('link unavailable'), { code: 'EPERM' })
+    }
+    return link(source, output)
+  })
+  let stageOptions
+  const copyTree = fs.cpSync
+  t.mock.method(fs, 'cpSync', (source, output, options) => {
+    if (source === src) stageOptions = options
+    return copyTree(source, output, options)
+  })
+  const staged = stageCragV2Tree(src, dest, { arch: 'amd64' })
+  assert.equal(staged.ok, true, JSON.stringify(staged))
+  assert.equal(stageOptions.mode, fs.constants.COPYFILE_FICLONE)
+  assert.equal(stageOptions.filter(src, dest), true)
+  const backup = path.join(
+    tmp,
+    fs.readdirSync(tmp).find((entry) => entry.endsWith('.bak')),
+  )
+  const saved = fs.statSync(path.join(backup, 'manifest.json'), { bigint: true })
+  assert.deepEqual([saved.dev, saved.ino], [original.dev, original.ino])
+  assert.notEqual(fs.statSync(manifest, { bigint: true }).ino, original.ino)
+  assert.equal(fallback, true)
+  assert.notEqual(fs.statSync(path.join(backup, member), { bigint: true }).ino, originalMember.ino)
+  assert.deepEqual(fs.readFileSync(path.join(backup, 'manifest.json')), before)
+  assert.equal(fs.readFileSync(path.join(backup, oldTempName), 'utf8'), 'leftover')
+  staged.rollback()
+  assert.equal(fs.existsSync(backup), false)
+  assert.deepEqual(fs.readFileSync(manifest), before)
+  assert.equal(fs.readFileSync(path.join(dest, oldTempName), 'utf8'), 'leftover')
+  fs.unlinkSync(path.join(dest, oldTempName))
+  assert.equal(verifyCragV2Tree(dest, { arch: 'amd64' }).ok, true)
 })
 
 test('resolveSlotClaude & writeKernelConfig resolve dynamic manifest version and leave claude_bin empty on headless_claude_bridge_v1', (t) => {
