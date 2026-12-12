@@ -93,6 +93,7 @@ export function resolveEmbeddedControlPlanePolicy(env = process.env) {
   return {
     embedded,
     rustPlatforms,
+    rustOwnsUsageQueue: embedded && allPlatformsOwned,
     skipApiKernelBoot: embedded && rustPlatforms.api && !forceApiKernel,
     skipRedactionPrewarm: embedded && allPlatformsOwned && !forceRedactionPrewarm,
   }
