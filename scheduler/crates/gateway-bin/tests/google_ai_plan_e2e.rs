@@ -2792,6 +2792,7 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
                     .method(Method::POST)
                     .uri("/v1/chat/completions")
                     .header("authorization", "Bearer sk-pin-target")
+                    .header("x-no-queue", "true")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
@@ -2806,6 +2807,13 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             .await
             .unwrap();
         fail_interactions.store(false, Ordering::SeqCst);
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("gemini_env:env-pin-target"),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: false,
+        });
         assert!(
             no_fb_resp.status().is_server_error(),
             "auto_fallback on overlay-only model should fail when Google AI Plan returns 503, got {}",

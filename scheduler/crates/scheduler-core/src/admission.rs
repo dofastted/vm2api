@@ -1190,7 +1190,8 @@ pub fn classify_node_with_state(
                     TransientBanPhase::Banned {
                         until_ms: Some(until),
                     } => {
-                        cls.note_until(until, now_ms);
+                        let effective_until = until.max(st.node_cooldown_until_ms);
+                        cls.note_until(effective_until, now_ms);
                         format!(
                             "transient_ban(cause={cause},left_ms={})",
                             until.saturating_sub(now_ms)

@@ -7613,3 +7613,67 @@ async fn transient_ban_in_switch_enters_recovery_wait_on_single_node_pool() {
     assert_eq!(recovered.selected_node.node_key, "claude_vm:n1");
     release_ok(&eng, &recovered.lease_id);
 }
+
+#[tokio::test]
+async fn transient_ban_recovery_window_respects_longer_node_cooldown() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_cd_ban"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_cd_ban"),
+                unbound_idle_first_window_seconds: 0,
+                queue_max: 4,
+                queue_wait_ms: 15_000,
+                recovery_wait_ms: 30_000,
+                members: vec![member("claude_vm:n1", "n1", MemberRole::Active, 1)],
+                ..Default::default()
+            }],
+            nodes: vec![node_cfg("claude_vm:n1", "n1", 8, 10, 4, 8)],
+            credential_health: CredentialHealthPolicy {
+                claude: CredentialHealthMode::Off,
+                codex: CredentialHealthMode::Off,
+                gemini: CredentialHealthMode::Off,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Two consecutive 503s push NODE_COOLDOWN_LADDER_MS to step 1 (60s > recovery_wait_ms = 30s)
+    // alongside the 30s R1 transient ban.
+    for i in 1..=2 {
+        clock.set(BAN_T0 + (i - 1) * 30_000);
+        if i == 2 {
+            eng.resolve_transient_ban(&CompactString::const_new("claude_vm:n1"), eng.now_ms());
+        }
+        let acq = eng
+            .acquire(req(
+                &format!("hit-{i}"),
+                "p_cd_ban",
+                "claude-sonnet-4",
+                "s1",
+            ))
+            .await
+            .unwrap();
+        release_err(&eng, &acq.lease_id, ErrorClass::Server5xx, 503, None);
+    }
+
+    // With effective recovery bound = max(30s ban, 60s cooldown) > recovery_wait_ms (30s),
+    // acquire must fail immediately instead of stalling 30s in the recovery queue.
+    let started = std::time::Instant::now();
+    let err = eng
+        .acquire(req("no-wait-60s", "p_cd_ban", "claude-sonnet-4", "s2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ScheduleError::PoolExhausted { .. }));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "must not stall in recovery queue when node cooldown outlasts transient ban: {:?}",
+        started.elapsed()
+    );
+}
