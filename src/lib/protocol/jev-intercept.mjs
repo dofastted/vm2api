@@ -1159,8 +1159,7 @@ export function normalizeJevConfig(raw) {
     expand_base64: raw.expand_base64 !== false,
     strip_reminders: raw.strip_reminders !== false,
     distill_question_removed: raw.distill_question_removed === true,
-    bypass_api_key_id:
-      typeof raw.bypass_api_key_id === 'string' ? raw.bypass_api_key_id.trim().slice(0, 200) : '',
+    bypass_api_key_id: typeof raw.bypass_api_key_id === 'string' ? raw.bypass_api_key_id.trim().slice(0, 200) : '',
     // Legacy fingerprints remain inert; this field is intentionally never consulted for auth.
     bypass_keys: Array.isArray(raw.bypass_keys)
       ? raw.bypass_keys.map((k) => String(k || '').trim()).filter(Boolean)
