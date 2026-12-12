@@ -3683,10 +3683,39 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     use hyper::body::Frame;
 
     struct SlowBillingAuthStore {
-        key: ApiKeyAuthRecord,
+        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
+        overlay_req_used: Mutex<HashMap<String, i64>>,
+        persisted_req_used: Mutex<HashMap<String, i64>>,
         active_conc: Arc<AtomicUsize>,
         billing: Arc<Mutex<Vec<BillingDelta>>>,
         billing_done: Arc<AtomicUsize>,
+        billing_entered: Arc<tokio::sync::Notify>,
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl SlowBillingAuthStore {
+        fn build_effective_record(&self, raw_key: &str) -> Option<ApiKeyAuthRecord> {
+            let mut rec = self.keys.lock().unwrap().get(raw_key)?.clone();
+            let persisted = *self
+                .persisted_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            let overlay = *self
+                .overlay_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            rec.quota_requests_used = rec.effective_quota_requests_used() + persisted + overlay;
+            let limit = rec.effective_quota_requests();
+            if limit > 0 && rec.quota_requests_used >= limit {
+                rec.status = CompactString::const_new("quota_exhausted");
+            }
+            Some(rec)
+        }
     }
 
     #[async_trait]
@@ -3695,7 +3724,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
             &self,
             raw_key: &str,
         ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-            Ok((raw_key == "sk-slow-billing").then(|| self.key.clone()))
+            Ok(self.build_effective_record(raw_key))
         }
         async fn acquire_concurrency(
             &self,
@@ -3719,8 +3748,41 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
                 })),
             ))
         }
+        fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            let mut map = self.overlay_req_used.lock().unwrap();
+            *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
+            true
+        }
         async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let staged = self.stage_billing_overlay(&delta);
+            self.record_billing_delta_with_stage(delta, staged).await
+        }
+        async fn record_billing_delta_with_stage(
+            &self,
+            delta: BillingDelta,
+            already_staged: bool,
+        ) -> Result<(), StoreError> {
+            if !already_staged {
+                let _ = self.stage_billing_overlay(&delta);
+            }
+            self.billing_entered.notify_waiters();
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            {
+                let mut persisted = self.persisted_req_used.lock().unwrap();
+                *persisted.entry(delta.api_key_id.to_string()).or_insert(0) +=
+                    delta.requests as i64;
+            }
+            {
+                let mut overlay = self.overlay_req_used.lock().unwrap();
+                let entry = overlay.entry(delta.api_key_id.to_string()).or_insert(0);
+                *entry = (*entry - delta.requests as i64).max(0);
+            }
             self.billing.lock().unwrap().push(delta);
             self.billing_done.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -3731,36 +3793,42 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     let data_dir = dir.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mock_srv = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&upstream_hits_srv);
             tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| async move {
-                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                    let body_s = String::from_utf8_lossy(&bytes);
-                    let sse = if body_s.contains("fast-failed-with-usage") {
-                        concat!(
-                            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-fail\",\"status\":\"failed\",\"usage\":{\"total_input_tokens\":18,\"total_output_tokens\":4}}}\n\n",
-                            "data: [DONE]\n\n"
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let body_s = String::from_utf8_lossy(&bytes);
+                        let sse = if body_s.contains("fast-failed-with-usage") {
+                            concat!(
+                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-fail\",\"status\":\"failed\",\"usage\":{\"total_input_tokens\":18,\"total_output_tokens\":4}}}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10}}}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        };
+                        let s = stream::once(async move {
+                            Ok::<_, Infallible>(Frame::data(Bytes::from(sse)))
+                        });
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(BodyExt::boxed(StreamBody::new(s)))
+                                .unwrap(),
                         )
-                    } else {
-                        concat!(
-                            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-ok\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10}}}\n\n",
-                            "data: [DONE]\n\n"
-                        )
-                    };
-                    let s =
-                        stream::once(
-                            async move { Ok::<_, Infallible>(Frame::data(Bytes::from(sse))) },
-                        );
-                    Ok::<_, Infallible>(
-                        hyper::Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/event-stream")
-                            .body(BodyExt::boxed(StreamBody::new(s)))
-                            .unwrap(),
-                    )
+                    }
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
@@ -3774,7 +3842,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         json!({
             "failover": {
                 "max_account_switches": 0,
-                "total_retry_deadline_ms": 150
+                "total_retry_deadline_ms": 220
             },
             "gemini": {
                 "official_forward": {
@@ -3790,17 +3858,42 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     let active_conc = Arc::new(AtomicUsize::new(0));
     let billing = Arc::new(Mutex::new(Vec::new()));
     let billing_done = Arc::new(AtomicUsize::new(0));
-    let auth_store: Arc<dyn AuthStore> = Arc::new(SlowBillingAuthStore {
-        key: ApiKeyAuthRecord {
+    let billing_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_notify = Arc::new(tokio::sync::Notify::new());
+    let mut keys = HashMap::new();
+    keys.insert(
+        "sk-slow-billing".to_owned(),
+        ApiKeyAuthRecord {
             id: CompactString::const_new("ak_slow_billing"),
             role: CompactString::const_new("user"),
             status: CompactString::const_new("active"),
             max_concurrency: Some(1),
             ..Default::default()
         },
+    );
+    keys.insert(
+        "sk-capped-slow".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_capped_slow"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            max_concurrency: Some(1),
+            quota_requests: 1,
+            quota_requests_used: 0,
+            ..Default::default()
+        },
+    );
+    let auth_store: Arc<dyn AuthStore> = Arc::new(SlowBillingAuthStore {
+        keys: Mutex::new(keys),
+        overlay_req_used: Mutex::new(HashMap::new()),
+        persisted_req_used: Mutex::new(HashMap::new()),
         active_conc: Arc::clone(&active_conc),
         billing: Arc::clone(&billing),
         billing_done: Arc::clone(&billing_done),
+        billing_entered: Arc::clone(&billing_entered),
+        gate_open: Arc::clone(&gate_open),
+        gate_notify: Arc::clone(&gate_notify),
     });
     let log_sink = Arc::new(TestLogSink::default());
     let engine = bootstrap_gemini_engine(&["env-sb"]);
@@ -3864,9 +3957,10 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
         GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            Arc::clone(&handover),
             DataplaneMode::Anthropic,
             "127.0.0.1:1",
             Some(dp),
@@ -3880,11 +3974,12 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         }),
     );
 
-    // Request 1 (success): must NOT stall on 600ms billing store, must release lease & concurrency permit!
+    // Subcase A: Concurrency permit (max_concurrency=1) is released BEFORE bounded billing wait ends,
+    // AND InflightGuard keeps graceful shutdown drain blocked until detached billing completes!
+    let app1 = app.clone();
     let t1 = std::time::Instant::now();
-    let resp1 = app
-        .clone()
-        .oneshot(
+    let req1_fut = tokio::spawn(async move {
+        app1.oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
@@ -3901,19 +3996,15 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
                 .unwrap(),
         )
         .await
-        .unwrap();
-    assert_eq!(resp1.status(), StatusCode::OK);
-    assert!(
-        t1.elapsed() < std::time::Duration::from_millis(400),
-        "slow billing stalled response: {:?}",
-        t1.elapsed()
-    );
-    assert_eq!(engine.health().active_leases, 0);
+        .unwrap()
+    });
+    // Wait until Req 1's detached billing task actually enters slow `record_billing_delta_with_stage`
+    // (Req 1 is STILL waiting inside its 220ms bounded wait and has NOT returned HTTP 200 yet!).
+    billing_entered.notified().await;
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
-    assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
+    assert_eq!(engine.health().active_leases, 0);
 
-    // Request 2 (immediately while req1 billing task is still sleeping): proves max_concurrency=1 permit was freed!
-    let t2 = std::time::Instant::now();
+    // Fire Req 2 immediately while Req 1 is still pending in its bounded wait on max_concurrency=1!
     let resp2 = app
         .clone()
         .oneshot(
@@ -3935,11 +4026,137 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         .await
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
-    assert!(t2.elapsed() < std::time::Duration::from_millis(400));
+    let resp1 = req1_fut.await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(t1.elapsed() < std::time::Duration::from_millis(750));
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(log_sink.usage.lock().unwrap().len(), 2);
 
-    // Request 3 (non-streaming error arm with non-zero usage): also returns within deadline & releases permit!
+    // Both detached billing tasks are still blocked and tracked by HandoverCoordinator::wait_inflight_drain!
+    assert_eq!(handover.in_flight_count(), 2);
+    {
+        let mut drain_fut =
+            Box::pin(handover.wait_inflight_drain(std::time::Duration::from_secs(2)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut drain_fut)
+                .await
+                .is_err(),
+            "shutdown drain must wait while detached GAP billing tasks remain in flight"
+        );
+        gate_open.store(true, Ordering::SeqCst);
+        gate_notify.notify_waiters();
+        assert!(drain_fut.await);
+    }
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 2);
+
+    // Subcase B: Quota cap visibility under slow sync flush (`quota_requests=1`, `max_concurrency=1`):
+    // Next serial request MUST be rejected with 429 BEFORE touching upstream while Req 1 flush is still blocked!
+    gate_open.store(false, Ordering::SeqCst);
+    let hits_before_cap = upstream_hits.load(Ordering::SeqCst);
+    let cap_resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-capped-slow")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-ok" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_resp1.status(), StatusCode::OK);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_cap + 1);
+    assert_eq!(handover.in_flight_count(), 1);
+
+    // Slow DB flush is STILL blocked, yet sequential Request 2 MUST immediately see quota exhausted (429) and skip upstream!
+    let cap_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-capped-slow")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-ok" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_cap + 1);
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(
+        handover
+            .wait_inflight_drain(std::time::Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(billing_done.load(Ordering::SeqCst), 3);
+
+    // Subcase C: Streaming SSE reaches EOF & frees concurrency permit BEFORE slow billing finishes,
+    // while keeping InflightGuard alive until billing finishes!
+    gate_open.store(false, Ordering::SeqCst);
+    let t_stream = std::time::Instant::now();
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-slow-billing")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": true,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "fast-ok" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let stream_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        t_stream.elapsed() < std::time::Duration::from_millis(300),
+        "slow billing delayed streaming SSE EOF: {:?}",
+        t_stream.elapsed()
+    );
+    assert!(String::from_utf8_lossy(&stream_bytes).contains("interaction.completed"));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(handover.in_flight_count(), 1);
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(
+        handover
+            .wait_inflight_drain(std::time::Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(billing_done.load(Ordering::SeqCst), 4);
+
+    // Subcase D: Non-streaming error arm with non-zero usage also respects deadline, frees permit, and finishes billing!
     let t3 = std::time::Instant::now();
     let resp3 = app
         .oneshot(
@@ -3964,28 +4181,33 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     assert!(t3.elapsed() < std::time::Duration::from_millis(400));
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
-
-    // Background billing tasks were detached (not cancelled) and must all finish and land all 3 deltas!
-    let wait_start = std::time::Instant::now();
-    while billing_done.load(Ordering::SeqCst) < 3
-        && wait_start.elapsed() < std::time::Duration::from_millis(1500)
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(billing_done.load(Ordering::SeqCst), 3);
-    let recorded = billing.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
     assert!(
+        handover
+            .wait_inflight_drain(std::time::Duration::from_secs(2))
+            .await
+    );
+    assert_eq!(billing_done.load(Ordering::SeqCst), 5);
+
+    let recorded = billing.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(
         recorded
             .iter()
             .filter(|d| d.tokens_in == 40 && d.tokens_out == 10)
-            .count()
-            == 2
+            .count(),
+        4
     );
     assert!(
         recorded
             .iter()
             .any(|d| d.tokens_in == 18 && d.tokens_out == 4)
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|d| d.api_key_id.as_str() == "ak_capped_slow")
+            .count(),
+        1
     );
 
     mock_srv.abort();

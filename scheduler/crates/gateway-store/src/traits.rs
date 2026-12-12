@@ -129,7 +129,25 @@ pub trait AuthStore: Send + Sync {
         Ok(None)
     }
 
+    /// Synchronously stage a completed request's billing delta into the local quota overlay
+    /// BEFORE releasing concurrency permits or returning the HTTP response, so subsequent
+    /// `authenticate_api_key` calls immediately observe cap/window consumption even while
+    /// async DB persistence is still in flight. Returns `true` when staged locally.
+    fn stage_billing_overlay(&self, _delta: &BillingDelta) -> bool {
+        false
+    }
+
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError>;
+
+    /// Persist a billing delta whose local quota overlay may already have been staged
+    /// synchronously via [`Self::stage_billing_overlay`] (`already_staged == true`).
+    async fn record_billing_delta_with_stage(
+        &self,
+        delta: BillingDelta,
+        _already_staged: bool,
+    ) -> Result<(), StoreError> {
+        self.record_billing_delta(delta).await
+    }
 }
 
 pub trait FleetSnapshotStore: Send + Sync {

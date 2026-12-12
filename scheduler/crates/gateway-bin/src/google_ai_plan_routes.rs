@@ -1068,9 +1068,7 @@ pub async fn handle_native_interactions(
                                 let _ = guard.release_aborted(Some(final_state.to_owned()));
                             }
                         }
-                        drop(conc_permit);
-                        drop(inflight);
-                        record_native_interactions_usage_bounded(
+                        let billing_handoff = enqueue_and_stage_native_interactions_usage(
                             &dp_clone,
                             &api_key_clone,
                             &req_id_clone,
@@ -1084,9 +1082,20 @@ pub async fn handle_native_interactions(
                             usage_tuple,
                             client_ip_clone.as_deref(),
                             device_id_clone.as_deref(),
-                            req_deadline,
-                        )
-                        .await;
+                        );
+                        drop(conc_permit);
+                        if let Some((delta, staged)) = billing_handoff {
+                            persist_native_interactions_billing_bounded(
+                                &dp_clone,
+                                delta,
+                                staged,
+                                inflight,
+                                req_deadline,
+                            )
+                            .await;
+                        } else {
+                            drop(inflight);
+                        }
                         return localized_error_response(
                             WireProtocol::Gemini,
                             err_status,
@@ -1102,9 +1111,7 @@ pub async fn handle_native_interactions(
                     if let Some(guard) = lease_guard {
                         let _ = guard.release_ok(None, None, None);
                     }
-                    drop(conc_permit);
-                    drop(inflight);
-                    record_native_interactions_usage_bounded(
+                    let billing_handoff = enqueue_and_stage_native_interactions_usage(
                         &dp_clone,
                         &api_key_clone,
                         &req_id_clone,
@@ -1118,9 +1125,20 @@ pub async fn handle_native_interactions(
                         usage_tuple,
                         client_ip_clone.as_deref(),
                         device_id_clone.as_deref(),
-                        req_deadline,
-                    )
-                    .await;
+                    );
+                    drop(conc_permit);
+                    if let Some((delta, staged)) = billing_handoff {
+                        persist_native_interactions_billing_bounded(
+                            &dp_clone,
+                            delta,
+                            staged,
+                            inflight,
+                            req_deadline,
+                        )
+                        .await;
+                    } else {
+                        drop(inflight);
+                    }
                     let mut resp = (
                         StatusCode::OK,
                         [
@@ -1246,10 +1264,7 @@ pub async fn handle_native_interactions(
                             let _ = guard.release_aborted(Some(final_state.to_owned()));
                         }
                     }
-                    drop(tx);
-                    drop(_conc_permit);
-                    drop(_inflight);
-                    record_native_interactions_usage(
+                    let billing_handoff = enqueue_and_stage_native_interactions_usage(
                         &dp_clone,
                         &api_key_clone,
                         &req_id_clone,
@@ -1263,8 +1278,16 @@ pub async fn handle_native_interactions(
                         usage_tuple,
                         client_ip_clone.as_deref(),
                         device_id_clone.as_deref(),
-                    )
-                    .await;
+                    );
+                    drop(tx);
+                    drop(_conc_permit);
+                    if let Some((delta, staged)) = billing_handoff {
+                        let _ = dp_clone
+                            .auth_store
+                            .record_billing_delta_with_stage(delta, staged)
+                            .await;
+                    }
+                    drop(_inflight);
                 });
 
                 let body_stream = stream::unfold(rx, |mut rx| async move {
@@ -1368,7 +1391,7 @@ fn extract_interactions_usage(interaction: &Value) -> (u64, u64, u64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enqueue_native_interactions_usage_and_build_billing(
+fn enqueue_and_stage_native_interactions_usage(
     dp: &GatewayDataPlane,
     api_key: &gateway_store::ApiKeyAuthRecord,
     request_id: &str,
@@ -1382,7 +1405,7 @@ fn enqueue_native_interactions_usage_and_build_billing(
     (input_tokens, output_tokens, cache_read_tokens): (u64, u64, u64),
     client_ip: Option<&str>,
     device_id: Option<&str>,
-) -> Option<BillingDelta> {
+) -> Option<(BillingDelta, bool)> {
     let now_ms = current_time_ms();
     let pricing_in = UnifiedPricingInput {
         input_tokens,
@@ -1443,7 +1466,7 @@ fn enqueue_native_interactions_usage_and_build_billing(
     dp.log_sink.enqueue_usage(row);
 
     if status < 400 || input_tokens > 0 || output_tokens > 0 {
-        Some(BillingDelta {
+        let delta = BillingDelta {
             api_key_id: api_key.id.clone(),
             requests: 1,
             tokens_in: input_tokens,
@@ -1453,96 +1476,43 @@ fn enqueue_native_interactions_usage_and_build_billing(
             cost_usd: cost.actual_cost,
             now_ms,
             force_sync_flush: should_force_sync_flush(api_key, cost.actual_cost, now_ms),
-        })
+        };
+        let staged = dp.auth_store.stage_billing_overlay(&delta);
+        Some((delta, staged))
     } else {
         None
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn record_native_interactions_usage(
+async fn persist_native_interactions_billing_bounded(
     dp: &GatewayDataPlane,
-    api_key: &gateway_store::ApiKeyAuthRecord,
-    request_id: &str,
-    path: &str,
-    env_id: &str,
-    model: &str,
-    stream: bool,
-    status: u16,
-    final_state: &str,
-    started_at: Instant,
-    usage_tuple: (u64, u64, u64),
-    client_ip: Option<&str>,
-    device_id: Option<&str>,
-) {
-    if let Some(delta) = enqueue_native_interactions_usage_and_build_billing(
-        dp,
-        api_key,
-        request_id,
-        path,
-        env_id,
-        model,
-        stream,
-        status,
-        final_state,
-        started_at,
-        usage_tuple,
-        client_ip,
-        device_id,
-    ) {
-        let _ = dp.auth_store.record_billing_delta(delta).await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn record_native_interactions_usage_bounded(
-    dp: &GatewayDataPlane,
-    api_key: &gateway_store::ApiKeyAuthRecord,
-    request_id: &str,
-    path: &str,
-    env_id: &str,
-    model: &str,
-    stream: bool,
-    status: u16,
-    final_state: &str,
-    started_at: Instant,
-    usage_tuple: (u64, u64, u64),
-    client_ip: Option<&str>,
-    device_id: Option<&str>,
+    delta: BillingDelta,
+    staged: bool,
+    inflight: InflightGuard,
     req_deadline: tokio::time::Instant,
 ) {
-    if let Some(delta) = enqueue_native_interactions_usage_and_build_billing(
-        dp,
-        api_key,
-        request_id,
-        path,
-        env_id,
-        model,
-        stream,
-        status,
-        final_state,
-        started_at,
-        usage_tuple,
-        client_ip,
-        device_id,
-    ) {
-        let auth_store = Arc::clone(&dp.auth_store);
-        let mut billing_task = tokio::spawn(async move {
-            let _ = auth_store.record_billing_delta(delta).await;
-        });
-        // Cap pre-response wait to min(req_deadline, now + 500ms) so even a large
-        // total_retry_deadline_ms cannot stall HTTP return on a slow billing store;
-        // dropping JoinHandle detaches (does NOT cancel) the spawned task so billing
-        // always finishes reliably in the background.
-        const MAX_PRE_RESPONSE_BILLING_WAIT_MS: u64 = 500;
-        let billing_wait_until = std::cmp::min(
-            req_deadline,
-            tokio::time::Instant::now()
-                + std::time::Duration::from_millis(MAX_PRE_RESPONSE_BILLING_WAIT_MS),
-        );
-        if tokio::time::Instant::now() < billing_wait_until {
-            let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
-        }
+    let auth_store = Arc::clone(&dp.auth_store);
+    let mut billing_task = tokio::spawn(async move {
+        // Hold `InflightGuard` until async persistence completes so SIGTERM and SIGUSR1
+        // `HandoverCoordinator::wait_inflight_drain` ALWAYS wait for this task before
+        // running `drain_billing_with_timeout` and exiting the runtime.
+        let _inflight = inflight;
+        let _ = auth_store
+            .record_billing_delta_with_stage(delta, staged)
+            .await;
+    });
+    // Cap pre-response wait to min(req_deadline, now + 500ms) so even a large
+    // total_retry_deadline_ms cannot stall HTTP return on a slow billing store;
+    // dropping JoinHandle detaches (does NOT cancel) the spawned task while `_inflight`
+    // keeps graceful shutdown drain aware of the in-flight persistence.
+    const MAX_PRE_RESPONSE_BILLING_WAIT_MS: u64 = 500;
+    let billing_wait_until = std::cmp::min(
+        req_deadline,
+        tokio::time::Instant::now()
+            + std::time::Duration::from_millis(MAX_PRE_RESPONSE_BILLING_WAIT_MS),
+    );
+    if tokio::time::Instant::now() < billing_wait_until {
+        let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
     }
 }
 

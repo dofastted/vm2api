@@ -1317,34 +1317,35 @@ impl GatewayAuthStore {
         })
     }
 
-    fn apply_overlay_to_record(&self, mut rec: ApiKeyAuthRecord, now_ms: u64) -> ApiKeyAuthRecord {
-        let Some(overlay) = self.pending_overlay.get(rec.id.as_str()) else {
-            return rec;
-        };
-        let now_iso_str = overlay
+    fn apply_accumulated_delta_to_record(
+        mut rec: ApiKeyAuthRecord,
+        acc: &AccumulatedBillingDelta,
+        now_ms: u64,
+    ) -> ApiKeyAuthRecord {
+        let now_iso_str = acc
             .last_used_at
             .clone()
             .unwrap_or_else(|| ms_to_iso(now_ms));
-        rec.quota_used += overlay.cost_usd;
-        rec.quota_requests_used = rec.effective_quota_requests_used() + overlay.quota_requests_used;
+        rec.quota_used += acc.cost_usd;
+        rec.quota_requests_used = rec.effective_quota_requests_used() + acc.quota_requests_used;
         rec.window_5h = roll_spend_window(
             &rec.window_5h,
             WINDOW_5H_MS,
-            overlay.cost_usd,
+            acc.cost_usd,
             now_ms,
             &now_iso_str,
         );
         rec.window_1d = roll_spend_window(
             &rec.window_1d,
             WINDOW_1D_MS,
-            overlay.cost_usd,
+            acc.cost_usd,
             now_ms,
             &now_iso_str,
         );
         rec.window_7d = roll_spend_window(
             &rec.window_7d,
             WINDOW_7D_MS,
-            overlay.cost_usd,
+            acc.cost_usd,
             now_ms,
             &now_iso_str,
         );
@@ -1359,6 +1360,13 @@ impl GatewayAuthStore {
             }
         }
         rec
+    }
+
+    fn apply_overlay_to_record(&self, rec: ApiKeyAuthRecord, now_ms: u64) -> ApiKeyAuthRecord {
+        let Some(overlay) = self.pending_overlay.get(rec.id.as_str()) else {
+            return rec;
+        };
+        Self::apply_accumulated_delta_to_record(rec, &overlay, now_ms)
     }
 
     async fn load_key_by_hash_from_db(
@@ -1954,9 +1962,18 @@ impl GatewayAuthStore {
         }
 
         // Cap-hit / `force_sync_flush` enforces strong durability (`SET LOCAL synchronous_commit = on`).
-        let rows = self
+        let rows = match self
             .apply_billing_batch_to_db(std::slice::from_ref(&combined), now_ms, now_iso_str, true)
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                // Re-queue combined spend into dirty buffer so graceful shutdown / background
+                // flusher retries the write and `pending_overlay` remains backed by a retryable entry.
+                self.accumulate_dirty_usage(&combined).await;
+                return Err(err);
+            }
+        };
         self.subtract_local_overlay(&combined);
 
         let updated = rows.into_iter().next();
@@ -2518,9 +2535,46 @@ impl AuthStore for GatewayAuthStore {
         }
     }
 
+    fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+        if delta.api_key_id.is_empty() || is_synthetic_auth_key_id(delta.api_key_id.as_str()) {
+            return false;
+        }
+        let now_ms = if delta.now_ms > 0 {
+            delta.now_ms
+        } else {
+            current_time_ms()
+        };
+        let now_iso_str = ms_to_iso(now_ms);
+        let mut acc = AccumulatedBillingDelta::from_billing_delta(delta);
+        acc.last_used_at = Some(now_iso_str);
+
+        self.pending_overlay
+            .entry(delta.api_key_id.to_string())
+            .and_modify(|cur| cur.merge_from(&acc))
+            .or_insert_with(|| acc.clone());
+
+        if let Some(mut snap_entry) = self.key_snapshots.get_mut(delta.api_key_id.as_str()) {
+            let next = Self::apply_accumulated_delta_to_record(snap_entry.clone(), &acc, now_ms);
+            *snap_entry = next;
+        }
+        true
+    }
+
     async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+        let staged = self.stage_billing_overlay(&delta);
+        self.record_billing_delta_with_stage(delta, staged).await
+    }
+
+    async fn record_billing_delta_with_stage(
+        &self,
+        delta: BillingDelta,
+        already_staged: bool,
+    ) -> Result<(), StoreError> {
         if delta.api_key_id.is_empty() || is_synthetic_auth_key_id(delta.api_key_id.as_str()) {
             return Ok(());
+        }
+        if !already_staged {
+            let _ = self.stage_billing_overlay(&delta);
         }
         let now_ms = if delta.now_ms > 0 {
             delta.now_ms
@@ -2531,88 +2585,45 @@ impl AuthStore for GatewayAuthStore {
         let mut acc = AccumulatedBillingDelta::from_billing_delta(&delta);
         acc.last_used_at = Some(now_iso_str.clone());
 
-        // Inspect latest snapshot (or load from DB if absent) to detect quota/window cap hits.
-        let base_rec = match self.key_snapshots.get(delta.api_key_id.as_str()) {
+        // Inspect latest snapshot (or load DB baseline + apply pending_overlay) to detect cap hits.
+        // Because `stage_billing_overlay` has already updated `pending_overlay` (and `key_snapshots`
+        // if present), `effective_rec` already includes `acc` — never add `acc` a second time.
+        let effective_rec = match self.key_snapshots.get(delta.api_key_id.as_str()) {
             Some(r) => Some(r.clone()),
             None => {
-                self.load_key_by_id_from_db(delta.api_key_id.as_str())
+                if let Some(db_rec) = self
+                    .load_key_by_id_from_db(delta.api_key_id.as_str())
                     .await?
+                {
+                    let merged = self.apply_overlay_to_record(db_rec, now_ms);
+                    self.key_snapshots
+                        .insert(merged.id.to_string(), merged.clone());
+                    Some(merged)
+                } else {
+                    None
+                }
             }
         };
 
         let mut hit_cap = delta.force_sync_flush || !self.write_behind_enabled;
-        let mut projected: Option<ApiKeyAuthRecord> = None;
-
-        if let Some(base) = base_rec {
-            let mut next = base.clone();
-            next.quota_used += acc.cost_usd;
-            next.quota_requests_used =
-                next.effective_quota_requests_used() + acc.quota_requests_used;
-            next.window_5h = roll_spend_window(
-                &base.window_5h,
-                WINDOW_5H_MS,
-                acc.cost_usd,
-                now_ms,
-                &now_iso_str,
-            );
-            next.window_1d = roll_spend_window(
-                &base.window_1d,
-                WINDOW_1D_MS,
-                acc.cost_usd,
-                now_ms,
-                &now_iso_str,
-            );
-            next.window_7d = roll_spend_window(
-                &base.window_7d,
-                WINDOW_7D_MS,
-                acc.cost_usd,
-                now_ms,
-                &now_iso_str,
-            );
-
-            let usd_hit = next
+        if let Some(rec) = effective_rec {
+            let usd_hit = rec
                 .quota_limit
-                .map(|lim| lim > 0.0 && next.quota_used >= lim)
-                .unwrap_or(false);
-            let req_limit = next.effective_quota_requests();
-            let req_hit = req_limit > 0 && next.quota_requests_used >= req_limit;
-            let win_hit = [
-                (&next.window_5h, WINDOW_5H_MS),
-                (&next.window_1d, WINDOW_1D_MS),
-                (&next.window_7d, WINDOW_7D_MS),
-            ]
-            .iter()
-            .any(|(w, _)| {
-                w.limit
-                    .map(|lim| lim > 0.0 && w.used >= lim)
-                    .unwrap_or(false)
-            });
-
-            if (usd_hit || req_hit) && next.status == "active" {
-                next.status = CompactString::const_new("quota_exhausted");
-            }
+                .is_some_and(|lim| lim > 0.0 && rec.quota_used >= lim);
+            let req_limit = rec.effective_quota_requests();
+            let req_hit = req_limit > 0 && rec.quota_requests_used >= req_limit;
+            let win_hit = [&rec.window_5h, &rec.window_1d, &rec.window_7d]
+                .iter()
+                .any(|w| w.limit.is_some_and(|lim| lim > 0.0 && w.used >= lim));
             if usd_hit || req_hit || win_hit {
                 hit_cap = true;
             }
-            projected = Some(next);
         }
 
         if hit_cap {
             self.flush_single_key_immediately(delta.api_key_id.as_str(), acc, now_ms, &now_iso_str)
                 .await?;
             return Ok(());
-        }
-
-        // Steady-state write-behind hot path: record delta in local overlay & dirty set.
-        // Keep L1/L2 cache storing the persisted DB baseline so `apply_overlay_to_record`
-        // never double-counts unflushed deltas on subsequent `authenticate_api_key` calls.
-        self.pending_overlay
-            .entry(delta.api_key_id.to_string())
-            .and_modify(|cur| cur.merge_from(&acc))
-            .or_insert_with(|| acc.clone());
-
-        if let Some(next_rec) = projected {
-            self.key_snapshots.insert(next_rec.id.to_string(), next_rec);
         }
 
         self.accumulate_dirty_usage(&acc).await;
@@ -4018,6 +4029,88 @@ mod atomic_window_tests {
             .await
             .unwrap();
         assert!(re_peek.allowed && re_peek.current == 0);
+    }
+
+    #[tokio::test]
+    async fn stage_billing_overlay_exposes_cap_hit_before_async_db_flush_without_double_counting() {
+        let Some(pg) = IsolatedPgSchema::open("auth_stage_overlay", 4).await else {
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_stage', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
+                )
+                .await
+                .unwrap();
+            let secret = resolve_api_key_hash_secret(None);
+            let h = hmac_sha256_hex(secret.as_bytes(), b"sk-stage-cap-test");
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, key_suffix, status, user_id, group_id, max_concurrency, quota, quota_used, quota_requests, quota_requests_used, rpm)
+                     VALUES ('ak_stage', 'stage-key', $1, 'sk-vm-st', '1111', 'active', 'u_stage', 1, 1, 10.0, 0.0, 1, 0, 0)",
+                    &[&h],
+                )
+                .await
+                .unwrap();
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
+
+        let initial = auth
+            .authenticate_api_key("sk-stage-cap-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.status.as_str(), "active");
+        assert_eq!(initial.effective_quota_requests_used(), 0);
+
+        let delta = BillingDelta {
+            api_key_id: CompactString::const_new("ak_stage"),
+            requests: 1,
+            tokens_in: 40,
+            tokens_out: 10,
+            cost_usd: 1.25,
+            now_ms: base_ms,
+            force_sync_flush: true,
+            ..Default::default()
+        };
+        assert!(auth.stage_billing_overlay(&delta));
+
+        // Immediately visible BEFORE async DB persistence finishes!
+        let staged_view = auth
+            .authenticate_api_key("sk-stage-cap-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_view.effective_quota_requests_used(), 1);
+        assert!((staged_view.quota_used - 1.25).abs() < 1e-9);
+        assert_eq!(staged_view.status.as_str(), "quota_exhausted");
+
+        // Persisting with `already_staged == true` must flush once to DB and clear overlay with ZERO double count!
+        auth.record_billing_delta_with_stage(delta, true)
+            .await
+            .unwrap();
+        assert!(auth.pending_overlay.get("ak_stage").is_none());
+
+        let flushed_view = auth
+            .authenticate_api_key("sk-stage-cap-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(flushed_view.effective_quota_requests_used(), 1);
+        assert!((flushed_view.quota_used - 1.25).abs() < 1e-9);
+        assert_eq!(flushed_view.status.as_str(), "quota_exhausted");
+
+        pg.cleanup().await;
     }
 }
 
