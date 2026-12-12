@@ -2817,6 +2817,45 @@ export function createHandleProtocol(deps) {
       ctx = applyIntercept(cfg.intercept.rules, 'before_upstream', ctx)
       if (route?.kind === 'model') ctx.body = { ...ctx.body, model: validateOfficialModel(route.target).model }
     }
+    // Translate once, before persona/CRAG snapshots, cache accounting and retries.
+    // Keep the original inbound request for admission checks and session identity.
+    if (
+      deps.claudeTranslation?.enabled &&
+      platform.platform === 'anthropic' &&
+      !requestContext &&
+      !summarySession &&
+      !(req.apiKeyKind === 'master' && isHealthRealBypass(req.headers))
+    ) {
+      if (res.destroyed || req.aborted) return
+      const client = bindClientAbort(req, res)
+      try {
+        const translated = await deps.claudeTranslation.translate(ctx.body, {
+          inbound,
+          protocol,
+          signal: client.signal,
+        })
+        if (client.signal.aborted) return
+        ctx = { ...ctx, body: translated.body }
+        logBag.hop_meta = { ...logBag.hop_meta, translation: translated.meta }
+      } catch (err) {
+        logBag.hop_meta = { ...logBag.hop_meta, translation: err.meta }
+        logBag.error_code = err.meta?.code || 'translation_failed'
+        if (client.signal.aborted) return
+        stats.errors++
+        logBag.error_message = 'Prompt translation failed. No Claude request was sent.'
+        return json(res, 503, {
+          type: 'error',
+          error: {
+            type: 'translation_error',
+            code: logBag.error_code,
+            message: logBag.error_message,
+            details: { retryable: false },
+          },
+        })
+      } finally {
+        client.settle()
+      }
+    }
     if (requestContext) {
       logBag.classifier = classifierRequestSummary(inbound, ctx.body, requestContext)
       try {

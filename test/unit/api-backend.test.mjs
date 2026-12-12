@@ -1,4 +1,5 @@
 import test, { beforeEach, afterEach } from 'node:test'
+import { createTranslation } from '../../src/lib/translation/translate.mjs'
 import assert from 'node:assert/strict'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -497,6 +498,7 @@ test('API backend applies the global official_full persona setting', async () =>
  * `body_policy` the way an operator would (#1321).
  */
 async function apiBackendHop({
+  claudeTranslation,
   endpoint = {},
   body,
   reqHeaders = {},
@@ -540,6 +542,7 @@ async function apiBackendHop({
       return payload
     },
     writeSSEHeaders() {},
+    claudeTranslation,
     readBody: async () => body || { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
     requireAuth: () => true,
     cfg: {
@@ -3143,3 +3146,57 @@ for (const effort of ['high', 'none']) {
     assert.equal(finished[0].actual_reasoning_effort, effort)
   })
 }
+
+unixTest('API kernel gets translated current prompt or no request on translation failure', async () => {
+  let output = 'Continue'
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async (_, opts) => {
+        assert.equal(JSON.parse(opts.body).messages[1].content, '继续')
+        return Response.json({ choices: [{ message: { content: output }, finish_reason: 'stop' }] })
+      },
+    },
+  )
+  const body = {
+    ...callerBody(),
+    messages: [
+      { role: 'user', content: '历史' },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: '继续' },
+    ],
+  }
+  for (const body_policy of ['caller', 'persona']) {
+    const { outbound, response } = await apiBackendHop({
+      claudeTranslation,
+      body: structuredClone(body),
+      endpoint: { body_policy },
+    })
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.match(JSON.stringify(outbound.messages.at(-1)), /Continue/)
+    assert.match(JSON.stringify(outbound.messages), /历史/)
+  }
+  assert.equal(claudeTranslation.publicConfig().stats.translated, 2)
+  output = '继续'
+  const { received, response } = await apiBackendHop({ claudeTranslation, body })
+  assert.equal(response.status, 503)
+  assert.equal(received, null)
+})
+
+unixTest('non-Anthropic API endpoints do not run Claude translation even with a Messages caller', async () => {
+  let calls = 0
+  const claudeTranslation = {
+    enabled: true,
+    async translate() {
+      calls++
+      throw new Error('unexpected')
+    },
+  }
+  for (const protocol of ['openai', 'gemini']) {
+    const body = { ...callerBody(), messages: [{ role: 'user', content: '继续' }] }
+    const { picks } = await apiBackendHop({ body, claudeTranslation, endpoint: { protocol, kind: protocol } })
+    assert.ok(picks.length > 0)
+    assert.equal(calls, 0)
+  }
+})

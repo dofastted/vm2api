@@ -1,4 +1,5 @@
 import test, { before, after } from 'node:test'
+import { createTranslation } from '../../src/lib/translation/translate.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -157,6 +158,7 @@ function protocolHarness(
   const finished = []
   const preparedCandidates = []
   const handler = createHandleProtocol({
+    claudeTranslation: kernel.claudeTranslation,
     admitCragInference,
     json: (res, status, body) => {
       res.statusCode = status
@@ -366,8 +368,12 @@ function assertIdentityPlaceholderOmitted(envelope) {
   assert.equal(JSON.stringify(envelope.body).includes(CRS_OFFICIAL_CLI_SYSTEM), false)
 }
 
-async function protocolKernelFixture(t, { health, staleHealth, preset = 'official_full', interceptRules, tool }) {
+async function protocolKernelFixture(
+  t,
+  { health, staleHealth, preset = 'official_full', interceptRules, tool, claudeTranslation },
+) {
   const kernel = await fakeKernel({ health, tool })
+  kernel.claudeTranslation = claudeTranslation
   const previous = process.env.KIN_KERNEL_BIN
   t.after(async () => {
     if (previous === undefined) delete process.env.KIN_KERNEL_BIN
@@ -1334,3 +1340,41 @@ for (const stream of [false, true]) {
     )
   }
 }
+
+unixTest('slot receives only the translated current text across protocols', async (t) => {
+  let output = 'Continue'
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async (_, opts) => {
+        assert.equal(JSON.parse(opts.body).messages[1].content, '继续')
+        return Response.json({ choices: [{ message: { content: output }, finish_reason: 'stop' }] })
+      },
+    },
+  )
+  const fixture = await protocolKernelFixture(t, {
+    health: ordinaryHealth,
+    staleHealth: ordinaryHealth,
+    claudeTranslation,
+  })
+  const messages = [
+    { role: 'user', content: '历史' },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: '继续' },
+  ]
+  const base = { model: 'claude-sonnet-5-5', stream: true, max_tokens: 1024 }
+  for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']) {
+    const body = protocol === 'openai.responses' ? { ...base, input: messages } : { ...base, messages }
+    const { envelope, extra } = await fixture.send(structuredClone(body), ordinaryHealth, { protocol })
+    assert.match(JSON.stringify(envelope.body.messages.at(-1)), /Continue/)
+    assert.match(JSON.stringify(envelope.body.messages), /历史/)
+    assert.equal(extra.hop_meta.translation.status, 'translated')
+  }
+  const ordinary = await fixture.send({ ...base, messages, stream: false })
+  assert.match(JSON.stringify(ordinary.envelope.body.messages.at(-1)), /Continue/)
+  assert.doesNotMatch(JSON.stringify(ordinary.envelope.body.messages.at(-1)), /继续/)
+  assert.equal(claudeTranslation.publicConfig().stats.translated, 4)
+  output = '继续'
+  await fixture.send({ ...base, messages }, ordinaryHealth, { status: 503 })
+})
