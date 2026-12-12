@@ -401,6 +401,97 @@ test('integration handler enforces scopes, projects overview, and restricts glob
   assert.equal(delegatedCalls.at(-1).body.reserved_inventory, undefined)
 })
 
+test('endpoint inventory is owner-filtered and omits reusable credentials', async () => {
+  const store = new IntegrationTokenStore({ settings: memorySettings(), hashSecret: 'unit-secret', env: {} })
+  const tenantReader = store.createToken({
+    name: 'tenant-a-reader',
+    owner_user_id: 'tenant-a',
+    scopes: ['endpoints:read'],
+  })
+  const platformReader = store.createToken({ name: 'platform-reader', scopes: ['endpoints:read'] })
+  assert.equal(tenantReader.item.owner_user_id, 'tenant-a')
+  assert.equal(platformReader.item.owner_user_id, null)
+
+  const endpointItems = [
+    {
+      id: 'ep-tenant-a',
+      name: 'Tenant A endpoint',
+      owner_user_id: 'tenant-a',
+      base_url: 'https://base-user:base-pass@tenant-a.example/v1',
+      headers: { authorization: 'Bearer header-secret', 'x-routing-label': 'east' },
+      api_key_entries: [
+        {
+          id: 'key-a',
+          api_key: 'sk-upstream-secret',
+          proxy_url: 'socks5://proxy-user:proxy-pass@proxy.example:1080',
+          proxy_id: 'proxy-a',
+          disabled: false,
+        },
+      ],
+      models: [{ id: 'model-a', name: 'model-a' }],
+    },
+    {
+      id: 'ep-tenant-b',
+      name: 'Tenant B endpoint',
+      owner_user_id: 'tenant-b',
+      headers: { 'x-secret': 'tenant-b-secret' },
+      api_key_entries: [{ id: 'key-b', proxy_url: 'http://other:secret@proxy.example', proxy_id: 'proxy-b' }],
+    },
+    {
+      id: 'ep-platform',
+      name: 'Platform endpoint',
+      owner_user_id: null,
+      headers: { 'x-secret': 'platform-secret' },
+      api_key_entries: [{ id: 'key-platform', proxy_url: 'http://root:secret@proxy.example' }],
+    },
+  ]
+
+  const handlePanel = async (_req, res) => {
+    res._integrationJson(res, 200, { ok: true, items: endpointItems })
+    return true
+  }
+  let last = null
+  const handler = createIntegrationHandler({
+    tokenStore: store,
+    handlePanel,
+    json: (_res, status, body) => {
+      last = { status, body }
+    },
+    readBody,
+  })
+
+  const call = async (token, query = '') => {
+    const requestPath = `/api/integration/v1/api-endpoints${query}`
+    await handler(
+      makeReq({ path: requestPath, headers: { authorization: `Bearer ${token}` } }),
+      makeRes(),
+      new URL(`http://127.0.0.1${requestPath}`),
+    )
+    return last
+  }
+
+  const tenantResponse = await call(tenantReader.token, '?owner_user_id=tenant-b')
+  assert.equal(tenantResponse.status, 200)
+  assert.deepEqual(
+    tenantResponse.body.data.items.map((endpoint) => endpoint.id),
+    ['ep-tenant-a'],
+  )
+  const tenantEndpoint = tenantResponse.body.data.items[0]
+  assert.equal(tenantEndpoint.name, 'Tenant A endpoint')
+  assert.equal(tenantEndpoint.models[0].name, 'model-a')
+  assert.equal(tenantEndpoint.headers, undefined)
+  assert.equal(tenantEndpoint.base_url, 'https://tenant-a.example/v1')
+  assert.equal(tenantEndpoint.api_key_entries[0].api_key, undefined)
+  assert.equal(tenantEndpoint.api_key_entries[0].proxy_url, undefined)
+  assert.equal(tenantEndpoint.api_key_entries[0].proxy_id, 'proxy-a')
+
+  const platformResponse = await call(platformReader.token)
+  assert.deepEqual(
+    platformResponse.body.data.items.map((endpoint) => endpoint.id),
+    ['ep-platform'],
+  )
+})
+
 test('panel ACL restricts /api/panel/integration/* strictly to admin role and admin route manages tokens', async () => {
   for (const [m, p] of [
     ['GET', '/api/panel/integration/config'],

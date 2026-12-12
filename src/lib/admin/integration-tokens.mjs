@@ -53,6 +53,11 @@ const DEFAULT_CONFIG = Object.freeze({
   custom_auth_header: null,
 })
 
+function normalizeIntegrationOwnerId(value) {
+  const ownerId = String(value || '').trim()
+  return ownerId || null
+}
+
 function envBool(raw) {
   if (raw == null || String(raw).trim() === '') return null
   const v = String(raw).trim().toLowerCase()
@@ -169,6 +174,7 @@ export function publicIntegrationTokenView(rec) {
   return {
     id: rec.id,
     name: rec.name,
+    owner_user_id: normalizeIntegrationOwnerId(rec.owner_user_id),
     prefix: rec.token_prefix || INTEGRATION_TOKEN_PREFIX,
     masked: `${rec.token_prefix || INTEGRATION_TOKEN_PREFIX}…${rec.token_suffix || '****'}`,
     scopes: Array.isArray(rec.scopes) ? rec.scopes.slice() : [],
@@ -251,6 +257,7 @@ export class IntegrationTokenStore {
     return {
       id: 'itok_env_default',
       name: 'env-token',
+      owner_user_id: normalizeIntegrationOwnerId(this.env?.VM2API_INTEGRATION_OWNER_USER_ID),
       raw,
       token_prefix: raw.slice(0, 10),
       token_suffix: raw.slice(-4),
@@ -403,6 +410,7 @@ export class IntegrationTokenStore {
     const rec = {
       id: 'itok_' + crypto.randomBytes(6).toString('hex'),
       name,
+      owner_user_id: normalizeIntegrationOwnerId(input?.owner_user_id),
       token_hash: tokenHash,
       token_prefix: plaintext.slice(0, 12),
       token_suffix: plaintext.slice(-4),
@@ -437,6 +445,9 @@ export class IntegrationTokenStore {
         .slice(0, 80)
       if (!name) throw Object.assign(new Error('token name is required'), { code: 'invalid_token_name' })
       rec.name = name
+    }
+    if (Object.hasOwn(patch, 'owner_user_id')) {
+      rec.owner_user_id = normalizeIntegrationOwnerId(patch.owner_user_id)
     }
     if (Object.hasOwn(patch, 'scopes')) {
       rec.scopes = normalizeScopes(patch.scopes)
