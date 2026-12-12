@@ -11,6 +11,7 @@ import {
   describeKernelCatalog,
   listKernelReleases,
   pullKernelRelease,
+  reserveKernelInstallCache,
   selectKernelRelease,
 } from '../../src/lib/admin/kernel-catalog.mjs'
 import { CRAG_V2_RELEASE_ASSET } from '../../src/lib/admin/release-kernel.mjs'
@@ -60,6 +61,28 @@ function elf(revision = '') {
   data.write(revision, 96)
   return data
 }
+
+test('kernel cache reservations release only their own token, including late duplicate release', async (t) => {
+  const root = fixture(t)
+  const releaseFirst = reserveKernelInstallCache(root, 'cli-node')
+  const releaseSecond = reserveKernelInstallCache(root, 'cli-node')
+  const pull = () =>
+    pullKernelRelease(
+      root,
+      { kernel: 'cli-node' },
+      transport({ 'kin-kernel': elf('kernel'), 'cli-node': elf('cli') }, { tag: 'v1.2.4' }),
+    )
+  releaseFirst()
+  releaseFirst()
+  assert.equal((await pull()).code, 'kernel_pull_busy')
+  releaseSecond()
+  assert.notEqual((await pull()).code, 'kernel_pull_busy')
+  const releaseNext = reserveKernelInstallCache(root, 'cli-node')
+  releaseSecond()
+  assert.equal((await pull()).code, 'kernel_pull_busy')
+  releaseNext()
+  assert.notEqual((await pull()).code, 'kernel_pull_busy')
+})
 function transport(files, { tag = 'v1.2.3', size, redirect, digest } = {}) {
   const seen = []
   const entries = Object.entries(files)

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { materializeWrapCli } from '../../src/lib/vm/wrap-cli-runtime.mjs'
-import { getVm, markKernelRestartPending } from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, listVms, markKernelRestartPending } from '../../src/lib/vm/vm-registry.mjs'
 
 const prevKernelBin = process.env.KIN_KERNEL_BIN
 
@@ -425,6 +425,51 @@ test('kernel update keeps slot data unless traits mode is explicit', async () =>
   } finally {
     fs.rmSync(project, { recursive: true, force: true })
   }
+})
+
+test('wrap sync bounds concurrent local restarts and retains order and failed restart intent', async (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-parallel-sync-'))
+  const previous = process.env.KIN_KERNEL_INSTALL_CONCURRENCY
+  process.env.KIN_KERNEL_INSTALL_CONCURRENCY = '2'
+  t.after(() => {
+    if (previous === undefined) delete process.env.KIN_KERNEL_INSTALL_CONCURRENCY
+    else process.env.KIN_KERNEL_INSTALL_CONCURRENCY = previous
+    fs.rmSync(project, { recursive: true, force: true })
+  })
+  seedWrapTemplate(project)
+  fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+  for (const id of ['slot-z', 'slot-b', 'slot-a', 'slot-c']) {
+    fs.writeFileSync(
+      path.join(project, 'vms', `${id}.json`),
+      JSON.stringify({ id, status: 'running', dataplane: 'wrap', inference_engine: 'rust' }),
+    )
+  }
+  const expected = listVms(project).map(({ id }) => id)
+  const failure = expected[0]
+  let active = 0
+  let peak = 0
+  const finished = []
+  const { response, handlePanel } = panelFor(project, {
+    async restartRustKernel({ vmId }) {
+      peak = Math.max(peak, ++active)
+      await new Promise((resolve) => setTimeout(resolve, vmId === failure ? 60 : 20))
+      active--
+      finished.push(vmId)
+      if (vmId === failure) return { ok: false, reason: 'ready_timeout' }
+      return { ok: true }
+    },
+  })
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+  const report = response.body.data
+  assert.equal(peak, 2)
+  assert.notDeepEqual(finished, expected)
+  assert.deepEqual(
+    report.items.map(({ id }) => id),
+    expected,
+  )
+  assert.equal(report.items[0].code, 'kernel_restart_failed')
+  assert.equal(report.failed_count, 1)
+  assert.equal(getVm(project, failure).kernel_restart_pending, 'ready_timeout')
 })
 
 test('concurrent wrap syncs run one after another', async () => {

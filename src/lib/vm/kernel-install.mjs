@@ -55,6 +55,47 @@ const INTERRUPTED_COMMAND =
 // Exceptional switch holds may be cleared by a later explicit start.
 // Key by record path so independent projects cannot release each other's slot.
 const safetyHolds = new Map()
+const installWaiters = []
+let runningInstalls = 0
+const authorizationTails = new Map()
+const nodeDeployTails = new Map()
+
+export function kernelInstallConcurrency() {
+  const value = process.env.KIN_KERNEL_INSTALL_CONCURRENCY?.trim()
+  const parsed = Number(value)
+  return value && Number.isFinite(parsed) ? Math.max(1, Math.min(32, Math.trunc(parsed))) : 16
+}
+
+function admitKernelInstalls() {
+  const limit = kernelInstallConcurrency()
+  while (runningInstalls < limit && installWaiters.length) {
+    runningInstalls++
+    installWaiters.shift()()
+  }
+}
+
+async function withKernelInstallPermit(fn) {
+  await new Promise((resolve) => {
+    installWaiters.push(resolve)
+    admitKernelInstalls()
+  })
+  try {
+    return await fn()
+  } finally {
+    runningInstalls--
+    admitKernelInstalls()
+  }
+}
+
+function runSerialized(tails, key, fn) {
+  const run = (tails.get(key) || Promise.resolve()).then(fn)
+  const clear = () => {
+    if (tails.get(key) === tail) tails.delete(key)
+  }
+  const tail = run.then(clear, clear)
+  tails.set(key, tail)
+  return run
+}
 
 export function hasKernelInstallSafetyHold(projectRoot, id, watchdog) {
   return !!watchdog && safetyHolds.get(path.join(projectRoot, 'vms', `${id}.json`))?.watchdog === watchdog
@@ -356,8 +397,8 @@ const activeInstalls = new Map()
 
 /**
  * Force-cancel one VM's install (or the whole enclosing batch when `batch: true`).
- * Frees the kernel cache reservation at once so other VMs can install, aborts a pending
- * kernel start, and stops the installer at its next checkpoint.
+ * Releases this install's cache reservation, aborts a pending kernel start, and stops
+ * the installer at its next checkpoint. Other reservations still block cache publication.
  */
 export function cancelKernelInstall(vmId, { batch = false } = {}) {
   const active = activeInstalls.get(String(vmId || ''))
@@ -414,15 +455,11 @@ export async function installKernelTargets({
     }
   }
   const batch = { cancelled: false }
-  const items = []
-  for (const target of targets) {
-    if (batch.cancelled) {
-      items.push(failure(target, CANCELLED, '批量安装已取消', false))
-      continue
-    }
-    const file = path.join(projectRoot, 'vms', `${target.id}.json`)
-    items.push(
-      await withVmLock(file, async () => {
+  const installTarget = (target) =>
+    withKernelInstallPermit(() => {
+      if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
+      const file = path.join(projectRoot, 'vms', `${target.id}.json`)
+      return withVmLock(file, async () => {
         if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
         let held = false
         let stopped = false
@@ -483,10 +520,6 @@ export async function installKernelTargets({
             updateExisting && (resumeId ? vm.kernel_operation.keep_stopped === true : vm.status === 'stopped')
           if (target.expected_tag || target.payload_tag) {
             releaseCache = reserveKernelInstallCache(projectRoot, target.kernel)
-            if (!releaseCache) {
-              interrupted = Boolean(resumeId)
-              return failure(target, 'kernel_pull_busy', '正在重装同类内核，请稍后重试或强制取消进行中的安装')
-            }
             active.releaseCache = releaseCache
           }
           const desired = desiredVm(vm, target.kernel)
@@ -637,7 +670,9 @@ export async function installKernelTargets({
                 // The panel already authorized this intent (`mayBindSubscription`);
                 // without passing it on, migrating a slot that holds an old grant
                 // is unreachable.
-                await cragSubscription.authorizeInstall(desired, { allowLegacyReissue: target.reissue === true })
+                await runSerialized(authorizationTails, 'authorizeInstall', () =>
+                  cragSubscription.authorizeInstall(desired, { allowLegacyReissue: target.reissue === true }),
+                )
               } catch (error) {
                 const code = error?.code || 'crag_subscription_install_failed'
                 const messages = {
@@ -764,7 +799,9 @@ export async function installKernelTargets({
             phase = 'kernel_materialize_failed'
             const baked = !!String(candidate.node_id || '').trim()
             const laid = baked
-              ? await (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel)
+              ? await runSerialized(nodeDeployTails, String(candidate.node_id).trim(), () =>
+                  (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel),
+                )
               : await (ops.materializeResolvedKernel || materializeResolvedKernel)(projectRoot, candidate, {
                   ...owner,
                   routing,
@@ -979,9 +1016,9 @@ export async function installKernelTargets({
             watchdog?.release?.(target.id, watchdogOwner)
           }
         }
-      }),
-    )
-  }
+      })
+    })
+  const items = await Promise.all(targets.map(installTarget))
   return report(items)
 }
 
