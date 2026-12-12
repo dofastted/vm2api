@@ -30,6 +30,7 @@ import {
 } from './egress.mjs'
 import { normalizeSocksHost, socksEndpoint, socksProxyUrl, socksProxyFamily } from './socks-address.mjs'
 import { proxyBlockedReason } from './proxy-policy.mjs'
+import { INTERNAL_TARGET_MESSAGE, proxyTargetGuarded, resolveProxyTarget } from './proxy-target-guard.mjs'
 import { ANTHROPIC_PROBE_TARGET, probeAnthropicDirect, probeAnthropicThroughProxy } from './proxy-anthropic-probe.mjs'
 import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-nodes.mjs'
 
@@ -1067,6 +1068,41 @@ export class ProxyPool extends EventEmitter {
   }
 
   importLines(text, extra = {}) {
+    return this.importParsed(this._parseImport(text, extra), extra)
+  }
+
+  /**
+   * importLines for proxies an outsider typed (a user's own, or through the integration API): a row
+   * whose host is or resolves to an internal / reserved / own address is skipped as `internal_target`,
+   * so probing it cannot scan this host's network.
+   */
+  async importLinesGuarded(text, extra = {}, { resolve = resolveProxyTarget } = {}) {
+    const records = this._parseImport(text, extra)
+    const kept = []
+    const refused = []
+    const verdicts = new Map()
+    for (const r of records) {
+      if (!r || r.__invalid || !r.host || !r.port) {
+        kept.push(r)
+        continue
+      }
+      const host = String(r.host)
+      if (!verdicts.has(host)) verdicts.set(host, resolve(host))
+      const verdict = await verdicts.get(host)
+      if (verdict.ok) kept.push(r)
+      else
+        refused.push({
+          line: socksEndpoint(r.host, r.port),
+          reason: verdict.error,
+          message: verdict.error === 'internal_target' ? INTERNAL_TARGET_MESSAGE : 'Proxy host does not resolve',
+        })
+    }
+    const result = this.importParsed(kept, extra)
+    const details = [...refused, ...(result.skip_details || [])]
+    return { ...result, skipped: result.skipped + refused.length, skip_details: details.slice(0, 20) }
+  }
+
+  _parseImport(text, extra = {}) {
     // Protocol for rows that do not name one themselves (bare host:port, fields
     // without scheme). Callers validate it; an unknown value falls back to SOCKS5.
     const defaultScheme = proxyScheme(extra.defaultScheme) || 'socks5'
@@ -1091,7 +1127,7 @@ export class ProxyPool extends EventEmitter {
         },
       )
     }
-    return this.importParsed(parsed, extra)
+    return parsed
   }
 
   importParsed(records = [], extra = {}) {
@@ -1658,8 +1694,14 @@ export class ProxyPool extends EventEmitter {
   async _probeSocks(proxy) {
     const blocked = proxyBlockedReason(proxy, this.state.config.ipv6_enabled)
     if (blocked) return { ok: false, scope: 'policy', error: blocked, latency_ms: null }
-    const host = normalizeSocksHost(proxy.host)
+    let host = normalizeSocksHost(proxy.host)
     if (!host) return { ok: false, error: 'invalid_proxy_host', latency_ms: null }
+    if (proxyTargetGuarded(proxy)) {
+      // A user's row: never dial inside this network, and dial the checked address (DNS rebinding).
+      const target = await resolveProxyTarget(host)
+      if (!target.ok) return { ok: false, error: target.error, latency_ms: null }
+      host = target.address
+    }
     const timeout = this.state.config.probe_timeout_ms || 8000
     if (proxy.scheme === 'http') return this._httpProbe(proxy, host, timeout)
     // Remote SOCKS endpoints *are* the proxy, so the greeting is the whole
@@ -2057,6 +2099,11 @@ export class ProxyPool extends EventEmitter {
           ? await through(exit.proxy)
           : { ok: false, latency_ms: null, code: 'node_egress_unavailable', error: exit.error, mode: 'proxy' }
       }
+    } else if (proxyTargetGuarded(p)) {
+      const checked = await resolveProxyTarget(normalizeSocksHost(p.host))
+      result = checked.ok
+        ? await through({ ...p, host: checked.address })
+        : { ok: false, latency_ms: null, code: checked.error, error: checked.error, mode: 'proxy' }
     } else {
       result = await through({ ...p, host: normalizeSocksHost(p.host) })
     }

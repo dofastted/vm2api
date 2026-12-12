@@ -60,6 +60,7 @@ import { isCragDebian13Kernel } from './custom-os-runtime.mjs'
 import { normalizeOsKernel } from './os-catalog.mjs'
 import { STANDARD_LOCALE, nextNumericIndex, padVm, parseVmIndex } from './vm-runtime.mjs'
 import { parseSocks5Fields } from './proxy-pool.mjs'
+import { INTERNAL_TARGET_MESSAGE, resolveProxyTarget } from './proxy-target-guard.mjs'
 import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
 import { removeVmFromDb } from './vm-db-sync.mjs'
@@ -2142,6 +2143,12 @@ async function attachProxy(
     // bind() lands a node slot on its own VPS's local row, not the control plane's.
     bindVmProxy(projectRoot, id, proxyPool.getProxyByIdWithAuth(bound.proxy?.id || proxyId))
     return { ok: true, created: false, proxyId: bound.proxy?.id || proxyId }
+  }
+  if (normalizeOwnerId(ownerUserId) && spec.proxy.host) {
+    // A user's own proxy must not point inside this network (SSRF through the probe).
+    const target = await resolveProxyTarget(spec.proxy.host)
+    if (!target.ok)
+      return fail(target.error, target.error === 'internal_target' ? INTERNAL_TARGET_MESSAGE : '代理地址解析不出 IP')
   }
   const ensured = proxyPool.ensureSocks(spec.proxy, { ownerUserId, label: spec.proxy.label })
   if (!ensured.ok)
