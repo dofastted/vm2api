@@ -4230,8 +4230,6 @@ export function parseInboundToGemini(protocol, body, { routeModel = null, routeS
 export const MAX_ANTIGRAVITY_TURN_TEXT_BYTES = DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES
 export const MAX_ANTIGRAVITY_OOM_TEXT_BYTES = DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES
 
-const BASE64_CHUNK_RE = /^(?:[A-Za-z0-9+/_-]{4})*(?:[A-Za-z0-9+/_-]{2}(?:==)?|[A-Za-z0-9+/_-]{3}=?)?$/
-
 function assertValidAntigravityMedia(media) {
   if (!media || typeof media !== 'object') return
   if (media.url) {
@@ -4254,9 +4252,7 @@ function assertValidAntigravityMedia(media) {
     err.details = { reason: 'unsupported_media_type', media_type: mime || 'application/octet-stream' }
     throw err
   }
-  const cleanData = typeof media.data === 'string' ? media.data.replace(/\s+/g, '') : ''
-  const canonicalData = canonicalizeInlineBase64(cleanData)
-  if (!canonicalData || canonicalData.length < 4 || !BASE64_CHUNK_RE.test(cleanData)) {
+  if (!canonicalizeInlineBase64(media.data)) {
     const err = makeProtocolError(400, 'gemini_invalid_request', 'Invalid base64 image payload.')
     err.details = { reason: 'invalid_media' }
     throw err
