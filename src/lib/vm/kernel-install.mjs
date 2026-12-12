@@ -96,7 +96,7 @@ async function withKernelInstallPermit(active, fn) {
     await permit.promise
     signal.removeEventListener('abort', abort)
     try {
-      signal.throwIfAborted()
+      checkInstallDeadline(active)
       active.phase = () => 'waiting_vm_lock'
       return await fn(signal)
     } finally {
@@ -450,6 +450,16 @@ function dropWaitingInstall(active, code, message) {
   active.wait.abort(failure(active.target, code, message))
 }
 
+function expireInstall(active) {
+  dropWaitingInstall(active, 'kernel_install_queue_timeout', '内核安装排队超时，尚未进入维护')
+}
+
+function checkInstallDeadline(active) {
+  const { signal } = active.wait
+  if (!signal.aborted && performance.now() >= active.deadline) expireInstall(active)
+  signal.throwIfAborted()
+}
+
 function registerInstall(target, batch) {
   const active = {
     target,
@@ -459,11 +469,10 @@ function registerInstall(target, batch) {
     started_at: new Date().toISOString(),
     phase: () => 'waiting_permit',
     wait: new AbortController(),
+    deadline: performance.now() + INSTALL_WAIT_MS,
     releaseCache: null,
   }
-  active.timer = setTimeout(() => {
-    dropWaitingInstall(active, 'kernel_install_queue_timeout', '内核安装排队超时，尚未进入维护')
-  }, INSTALL_WAIT_MS)
+  active.timer = setTimeout(expireInstall, INSTALL_WAIT_MS, active)
   activeInstalls.set(target.id, active)
   return active
 }
@@ -546,8 +555,6 @@ export async function installKernelTargets({
       const { target, control } = active
       const file = path.join(projectRoot, 'vms', `${target.id}.json`)
       const runLocked = async () => {
-        clearTimeout(active.timer)
-        active.wait = null
         let held = false
         let stopped = false
         let stoppedPersisted = false
@@ -563,6 +570,9 @@ export async function installKernelTargets({
         const inheritedSafetyHold = !!watchdog && inheritedSafety?.watchdog === watchdog
         const watchdogOwner = inheritedSafetyHold ? inheritedSafety.owner : `kernel-install:${randomUUID()}`
         let phase = 'kernel_preflight_failed'
+        checkInstallDeadline(active)
+        clearTimeout(active.timer)
+        active.wait = null
         active.phase = () => phase
         const cancelled = () => (control.cancelled ? failure(target, CANCELLED, '安装已被强制取消', stopped) : null)
         try {

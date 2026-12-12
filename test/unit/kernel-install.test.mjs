@@ -332,7 +332,7 @@ function queuedInstalls(context) {
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
   const holds = []
-  const ops = lifecycle(root).ops
+  const { ops, stops } = lifecycle(root)
   const install = (...slots) =>
     installKernelTargets({
       projectRoot: root,
@@ -348,8 +348,81 @@ function queuedInstalls(context) {
       },
       ops,
     })
-  return { root, vm, second, third, install, holds, entered, release }
+  return { root, vm, second, third, install, holds, stops, entered, release }
 }
+
+for (const mode of ['independent', 'batch', 'lock']) {
+  test(`install deadline: ${mode} cannot start maintenance ahead of an overdue timer`, async (context) => {
+    const { root, vm, second, install, holds, stops, release } = queuedInstalls(context)
+    const file = path.join(root, 'vms', `${vm.id}.json`)
+    const gate = Promise.withResolvers()
+    const lock = withVmLock(file, () => gate.promise)
+    const realTime = process.env.VM2API_TEST_REAL_INSTALL_DEADLINE === '1'
+    const now = performance.now.bind(performance)
+    const start = now()
+    const requests = [mode === 'batch' ? install(vm, second) : install(vm)]
+    if (mode === 'independent') requests.push(install(second))
+    release.resolve()
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(
+        listActiveKernelInstalls().map(({ phase }) => phase),
+        mode === 'lock' ? ['waiting_vm_lock'] : ['waiting_vm_lock', 'waiting_permit'],
+      )
+      if (!realTime || mode === 'lock') {
+        if (realTime) await sleep(119_500)
+        else context.mock.method(performance, 'now', () => now() + 119_980)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, realTime ? 650 : 40)
+        gate.resolve()
+      }
+      const results = (await Promise.all(requests)).flatMap(({ items }) => items)
+      context.diagnostic(`${(now() - start).toFixed(2)}ms; holds=${holds.join(',')}; stops=${stops()}`)
+      assert.deepEqual(holds, [])
+      assert.equal(stops(), 0)
+      assert.equal(results.length, mode === 'lock' ? 1 : 2)
+      for (const result of results) {
+        assert.equal(result.code, 'kernel_install_queue_timeout')
+        assert.equal(result.stopped, false)
+      }
+    } finally {
+      gate.resolve()
+      await lock
+      context.mock.restoreAll()
+    }
+    await withVmLock(file, () => assert.deepEqual(listActiveKernelInstalls(), []))
+    assert.equal((await install(vm, second)).ok, true)
+    assert.deepEqual(holds, [vm.id, second.id])
+    assert.equal(stops(), 2)
+    assert.deepEqual(listActiveKernelInstalls(), [])
+  })
+}
+
+test('an expired permit skips a busy VM lock without interrupting started or cancelled work', async (context) => {
+  const { root, vm, second, third, install, holds, stops, entered, release } = queuedInstalls(context)
+  const file = path.join(root, 'vms', `${second.id}.json`)
+  const gate = Promise.withResolvers()
+  const lock = withVmLock(file, () => gate.promise)
+  const first = install(vm)
+  await entered.promise
+  const expired = install(second)
+  const cancelled = install(third)
+  try {
+    assert.equal(cancelKernelInstall(third.id).ok, true)
+    const now = performance.now.bind(performance)
+    context.mock.method(performance, 'now', () => now() + 120_000)
+    release.resolve()
+    assert.equal((await first).ok, true)
+    assert.equal((await cancelled).items[0].code, 'kernel_install_cancelled')
+    assert.equal((await Promise.race([expired, sleep(500, null)]))?.items[0].code, 'kernel_install_queue_timeout')
+  } finally {
+    release.resolve()
+    gate.resolve()
+    await Promise.all([first, cancelled, expired, lock])
+  }
+  assert.deepEqual(holds, [vm.id])
+  assert.equal(stops(), 1)
+  assert.deepEqual(listActiveKernelInstalls(), [])
+})
 
 for (const action of ['single', 'all', 'filtered']) {
   test(`queued independent install: ${action} cancel removes the waiter before admission`, async (context) => {
