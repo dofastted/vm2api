@@ -3043,8 +3043,38 @@ pub fn blocked_client_for(body: &Value, routing: &Value) -> Option<BlockedClient
         return None;
     }
 
-    let texts = extract_system_block_texts(body.get("system"));
-    let tool_names: Vec<&str> = body
+    let mut texts = extract_system_block_texts(body.get("system"));
+    // Gemini's equivalent of Anthropic `system` is systemInstruction. Walk only
+    // that field so user-authored `contents` cannot trigger a client block.
+    fn collect_text(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        out.push(text.to_owned());
+                    }
+                }
+                for (key, child) in map {
+                    if key != "text" {
+                        collect_text(child, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_text(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_text(
+        body.get("systemInstruction")
+            .or_else(|| body.get("system_instruction"))
+            .unwrap_or(&Value::Null),
+        &mut texts,
+    );
+    let mut tool_names: Vec<&str> = body
         .get("tools")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -3057,6 +3087,21 @@ pub fn blocked_client_for(body: &Value, routing: &Value) -> Option<BlockedClient
                 .collect()
         })
         .unwrap_or_default();
+    let mut gemini_tool_names = Vec::new();
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            for key in ["functionDeclarations", "function_declarations"] {
+                if let Some(declarations) = tool.get(key).and_then(Value::as_array) {
+                    for declaration in declarations {
+                        if let Some(name) = declaration.get("name").and_then(Value::as_str) {
+                            gemini_tool_names.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tool_names.append(&mut gemini_tool_names);
 
     if openclaw_on {
         let hit_tool = tool_names.iter().any(|n| {

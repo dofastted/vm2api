@@ -94,6 +94,8 @@ import { createGeminiHostClient } from './host-client.mjs'
 import { createGeminiUsageProbeMonitor } from './usage-probe-monitor.mjs'
 import { GEMINI_CONTEXT_OVERFLOW_MESSAGE, GEMINI_CONTEXT_OVERFLOW_REASON } from './direct-client.mjs'
 import { GEMINI_HOST_RESOURCE_MESSAGES, GEMINI_LICENSE_MESSAGES } from './subscription.mjs'
+import { blockedClientFor } from '../identity/blocked-clients.mjs'
+import { createSseRestorer, ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
   DEFAULT_GEMINI_WEIGHT,
   createGeminiSlotPrefs,
@@ -8158,6 +8160,42 @@ export function createGeminiPublicHandler({
         return respondJson(status, protocolErrorBody(protocol, status, code, message))
       }
     }
+    const routingSnapshot = typeof getRoutingConfig === 'function' ? getRoutingConfig() : getRoutingConfig || {}
+    const blockedClient = blockedClientFor(body, routingSnapshot)
+    if (blockedClient) {
+      const message = `当前不支持 ${blockedClient.label} 客户端调用 Gemini 模型。`
+      logBag.error_code = 'client_blocked'
+      logBag.error_message = message
+      logBag.final_state = 'client_blocked'
+      logBag.attempt_count = 0
+      return respondJson(403, protocolErrorBody(protocol, 403, 'client_blocked', message, { client: blockedClient.id }))
+    }
+    let redaction = null
+    try {
+      const redactionState = await ensureRedaction(routingSnapshot, { projectRoot: cfg?.paths?.project })
+      if (redactionState.enabled) {
+        const principal = req.apiKeyRecord?.id || (req.apiKeyKind === 'master' ? 'master' : '')
+        const redactionSession = extractGeminiSessionId(req, body, session?.[1])
+        redaction = {
+          principal,
+          session: redactionSession,
+          maxBodyBytes: redactionState.maxBodyBytes,
+        }
+        body = await maskJson(body, redaction)
+      }
+    } catch (error) {
+      const status = error?.status || 503
+      const code = String(error?.code || 'redaction_unavailable')
+      const message =
+        code === 'redaction_signed_history_requires_reset'
+          ? '检测到无法安全改写的已签名历史内容，请使用不含该历史的新上下文重试。'
+          : '请求内容清洗暂不可用，未发送上游。'
+      logBag.error_code = code
+      logBag.error_message = message
+      logBag.final_state = 'failed'
+      logBag.attempt_count = 0
+      return respondJson(status, protocolErrorBody(protocol, status, code, message, error?.details || null))
+    }
     if (activeLogCtx?.mode === 'debug' && logBag.inbound_body == null) {
       logBag.inbound_body = body
     }
@@ -9008,6 +9046,19 @@ export function createGeminiPublicHandler({
     }
 
     let headersSent = false
+    let responseRestoreChain = Promise.resolve()
+    let responseRestoreError = null
+    const responseSseRestorer = redaction ? createSseRestorer(redaction) : null
+    const restoreSseFrame = async (frame) => {
+      if (!responseSseRestorer || typeof frame !== 'string') return frame
+      const pieces = frame.split(/(\n)/)
+      for (let i = 0; i < pieces.length; i += 2) {
+        const line = pieces[i].replace(/\r$/, '')
+        if (line.startsWith('data:')) pieces[i] = await responseSseRestorer.line(line)
+      }
+      return pieces.join('')
+    }
+    const restoreResponseBody = (value) => (redaction ? restoreJsonValue(value, redaction) : value)
     let encoder = wantStream
       ? createGeminiProtocolStreamEncoder(protocol, { model: parsed.model, restoreContext: parsed.restoreContext })
       : null
@@ -9060,11 +9111,27 @@ export function createGeminiPublicHandler({
       if (!headersSent) {
         beginSse(res, localToolDrainHeader ? { 'X-VM2API-Local-Tool-Drain': '1' } : null)
         headersSent = true
-        downstreamKeepalive?.arm()
+        if (!redaction) downstreamKeepalive?.arm()
       }
-      res.write(text)
-      if (downstreamKeepalive && typeof text === 'string') {
-        for (const line of text.split('\n')) downstreamKeepalive.observeLine(line)
+      if (redaction) {
+        responseRestoreChain = responseRestoreChain
+          .then(async () => {
+            if (controller.signal.aborted || responseRestoreError) return
+            const restored = await restoreSseFrame(text)
+            res.write(restored)
+            downstreamKeepalive?.arm()
+            if (downstreamKeepalive && typeof restored === 'string') {
+              for (const line of restored.split('\n')) downstreamKeepalive.observeLine(line)
+            }
+          })
+          .catch((error) => {
+            responseRestoreError ||= error
+          })
+      } else {
+        res.write(text)
+        if (downstreamKeepalive && typeof text === 'string') {
+          for (const line of text.split('\n')) downstreamKeepalive.observeLine(line)
+        }
       }
     }
     const flushPendingChunks = () => {
@@ -9203,9 +9270,7 @@ export function createGeminiPublicHandler({
           (isSingleUserTurn && !isStatefulResponsesStore && (!hasClientTools || isMasterDiagnosticProbe))))
 
     try {
-      const promptPolicy = resolveCragGeminiPromptPolicy(
-        typeof getRoutingConfig === 'function' ? getRoutingConfig() : {},
-      )
+      const promptPolicy = resolveCragGeminiPromptPolicy(routingSnapshot)
       const builtTargetBodies = new Map()
       let lastIrPrefixCommit = null
       const turn = await scheduler.stream({
@@ -9438,6 +9503,8 @@ export function createGeminiPublicHandler({
           flushPendingChunks()
           writeChunk(encoder.finish())
         }
+        await responseRestoreChain
+        if (responseRestoreError) throw responseRestoreError
         if (!closed) {
           if (!headersSent && !res.headersSent) {
             beginSse(res, localToolDrainHeader ? { 'X-VM2API-Local-Tool-Drain': '1' } : null)
@@ -9462,19 +9529,21 @@ export function createGeminiPublicHandler({
             protocolErrorBody('openai-responses', compacted.status, compacted.code, compacted.message),
           )
         }
-        return respondJson(200, compacted.body)
+        return respondJson(200, await restoreResponseBody(compacted.body))
       }
       if (turn.passthroughJson) {
-        return respondJson(200, turn.passthroughJson)
+        return respondJson(200, await restoreResponseBody(turn.passthroughJson))
       }
       return respondJson(
         200,
-        renderGeminiProtocolResponse(protocol, turn, {
-          model: turn.response_model || turn.model || parsed.model,
-          sessionId: session?.[1],
-          accountId: turn.account_id,
-          restoreContext: parsed.restoreContext,
-        }),
+        await restoreResponseBody(
+          renderGeminiProtocolResponse(protocol, turn, {
+            model: turn.response_model || turn.model || parsed.model,
+            sessionId: session?.[1],
+            accountId: turn.account_id,
+            restoreContext: parsed.restoreContext,
+          }),
+        ),
       )
     } catch (error) {
       downstreamKeepalive?.stop()

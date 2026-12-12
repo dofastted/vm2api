@@ -341,12 +341,6 @@ export async function restoreSseLine(line, ctx = {}) {
   return `data: ${restored}`
 }
 
-const TEXT_FIELDS = [
-  ['delta', 'text'],
-  ['delta', 'thinking'],
-  ['delta', 'partial_json'],
-]
-
 /** Suffix that can only be the start of a {{R_KIND_<26>}} tag. */
 function incompleteTagTail(text) {
   const at = String(text).lastIndexOf('{{')
@@ -363,6 +357,26 @@ function incompleteTagTail(text) {
  */
 export function createSseRestorer(ctx) {
   const carry = new Map()
+  const restoreTextTails = (value, path) => {
+    if (typeof value === 'string') {
+      let text = `${carry.get(path) || ''}${value}`
+      const tail = incompleteTagTail(text)
+      if (tail) {
+        carry.set(path, tail)
+        text = text.slice(0, -tail.length)
+      } else {
+        carry.delete(path)
+      }
+      return text
+    }
+    if (Array.isArray(value)) return value.map((item, index) => restoreTextTails(item, `${path}[${index}]`))
+    if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) {
+        value[key] = restoreTextTails(child, `${path}.${key}`)
+      }
+    }
+    return value
+  }
   return {
     async line(line) {
       if (!state.enabled || typeof line !== 'string' || !line.startsWith('data:')) return line
@@ -374,21 +388,7 @@ export function createSseRestorer(ctx) {
       } catch {
         return line
       }
-      const index = event.index ?? 0
-      for (const [parent, field] of TEXT_FIELDS) {
-        const holder = event[parent]
-        if (!holder || typeof holder[field] !== 'string') continue
-        const key = `${index}:${parent}.${field}`
-        let text = `${carry.get(key) || ''}${holder[field]}`
-        const tail = incompleteTagTail(text)
-        if (tail) {
-          carry.set(key, tail)
-          text = text.slice(0, -tail.length)
-        } else {
-          carry.delete(key)
-        }
-        holder[field] = text
-      }
+      restoreTextTails(event, 'event')
       const restored = await restoreJsonText(JSON.stringify(event), ctx)
       return `data: ${restored}`
     },

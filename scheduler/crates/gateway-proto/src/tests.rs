@@ -1379,6 +1379,20 @@ fn clone_bypass_case_insensitive_openclaw_and_t3_code() {
         blocked_client_for(&t3_mixed, &routing_block).map(|m| m.id),
         Some("t3_code")
     );
+
+    // Gemini exposes the T3 system prompt and MCP names using distinct fields.
+    let t3_gemini = json!({
+        "systemInstruction": { "parts": [{ "text": "## T3 Code orchestration\nUse the configured tools." }] },
+        "tools": [{ "function_declarations": [{ "name": "mcp__t3-code__send_to_user" }] }]
+    });
+    assert_eq!(
+        blocked_client_for(&t3_gemini, &routing_block).map(|m| m.id),
+        Some("t3_code")
+    );
+    let t3_mentioned_by_user = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "## T3 Code orchestration" }] }]
+    });
+    assert!(blocked_client_for(&t3_mentioned_by_user, &routing_block).is_none());
 }
 
 #[test]
