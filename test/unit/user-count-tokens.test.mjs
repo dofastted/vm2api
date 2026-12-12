@@ -1317,7 +1317,7 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
   assert.equal(allowedPassthrough.res.status, 200)
 
   // Gemini count_tokens respects craggemini_persona_preset === 'zero' for skip_zero
-  const runGeminiCt = async (cragGemPreset) => {
+  const runGeminiCt = async (cragGemPreset, { googleOptIn = true } = {}) => {
     const cap = jsonCapture()
     await handleUserCountTokens(
       {
@@ -1339,13 +1339,18 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
         }),
         poolsRepo,
         geminiEnvs: [{ id: 'env-ct-1', enabled: true }],
-        settings: { get: (_k, fb = null) => fb },
+        // Google interception is opt-in since #3825, so the distill sentinel only blocks once it is switched on.
+        settings: {
+          get: (k, fb = null) => (k === 'jev_intercept' && googleOptIn ? { google_platform_enabled: true } : fb),
+        },
       },
     )
     return cap.calls[0]
   }
   assert.equal((await runGeminiCt('official_full')).status, 403)
   assert.equal((await runGeminiCt('zero')).status, 200)
+  // Without the opt-in the same sentinel is not intercepted at all.
+  assert.equal((await runGeminiCt('official_full', { googleOptIn: false })).status, 200)
 })
 
 test('count_tokens applies shared 4-module slot boundary isolation, respects crag_strict_passthrough, and SSE rewriter restores split 40-hex SHA on truncated stream', async () => {
