@@ -25,6 +25,7 @@ const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
 const DEFAULT_CIRCUIT_COOLDOWNS_MS = [5_000, 10_000, 30_000]
 export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:', 'quota:']
 const RECONNECT_INVALIDATE_PREFIXES = ALL_CACHE_PREFIXES
+const LUA_GUARD_ABORTED = Symbol('lua_guard_aborted')
 
 const RELEASE_LOCK_LUA = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -1027,7 +1028,13 @@ export class MultiTierCacheClient {
   }
 
   async _flushPendingPrefixBumps(prefixes) {
-    if (!this._isRedisConfigured() || !Array.isArray(prefixes) || !prefixes.length) return true
+    return (await this._flushPendingPrefixBumpsWithCount(prefixes)).ok
+  }
+
+  async _flushPendingPrefixBumpsWithCount(prefixes) {
+    if (!this._isRedisConfigured() || !Array.isArray(prefixes) || !prefixes.length) {
+      return { ok: true, selfEpochBumps: 0 }
+    }
     const seen = new Set()
     const pending = []
     for (const p of prefixes) {
@@ -1036,8 +1043,9 @@ export class MultiTierCacheClient {
       const cur = this._epochs.get(p)
       if (cur?.pendingRedisBump) pending.push([p, cur.pendingBumpSeq || 0])
     }
-    if (!pending.length) return true
-    if (!this.hasRedis) return false
+    if (!pending.length) return { ok: true, selfEpochBumps: 0 }
+    if (!this.hasRedis) return { ok: false, selfEpochBumps: 0 }
+    let selfEpochBumps = 0
     try {
       let succeeded = 0
       if (typeof this.redis.pipeline === 'function') {
@@ -1048,7 +1056,7 @@ export class MultiTierCacheClient {
         const allFailed = Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
         if (allFailed) {
           this._recordRedisFailure()
-          return false
+          return { ok: false, selfEpochBumps: 0 }
         }
         this._recordRedisSuccess()
         if (Array.isArray(results)) {
@@ -1077,6 +1085,7 @@ export class MultiTierCacheClient {
           }
           if (anyEvict) {
             this._invalidationEpoch += 1
+            selfEpochBumps += 1
           }
         }
       } else if (typeof this.redis.incr === 'function') {
@@ -1095,16 +1104,17 @@ export class MultiTierCacheClient {
           )
           if (shouldEvictL1) {
             this._invalidationEpoch += 1
+            selfEpochBumps += 1
             this.l1.deleteByPrefix(p)
           }
           if (cleared) succeeded += 1
         }
         this._recordRedisSuccess()
       }
-      return succeeded === pending.length
+      return { ok: succeeded === pending.length, selfEpochBumps }
     } catch {
       this._recordRedisFailure()
-      return false
+      return { ok: false, selfEpochBumps }
     }
   }
 
@@ -1415,17 +1425,34 @@ export class MultiTierCacheClient {
     const invEp = expectedInvalidationEpoch != null ? expectedInvalidationEpoch : this._invalidationEpoch
 
     if (!isGuarded) {
+      const epStart = this._invalidationEpoch
+      if (this._isKeyL2Skipped(key)) return false
       this.l1.set(key, value, effectiveL1Ttl)
       if (useL2 && this.hasRedis && effectiveTtl > 0) {
         try {
           const encoded = JSON.stringify(value)
           const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
-          if (!(await this._flushPendingPrefixBumps(keyPrefixes))) return false
-          const epBefore = this._invalidationEpoch
+          const { ok: flushedOk, selfEpochBumps } = await this._flushPendingPrefixBumpsWithCount(keyPrefixes)
+          if (!flushedOk) return false
+          const expectedEp = epStart + selfEpochBumps
+          if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
+            this.l1.delete(key)
+            return false
+          }
           const rKey = await this._resolveRedisKeyChecked(key, prefixes)
-          if (!rKey || !this.hasRedis || this._invalidationEpoch !== epBefore) return false
+          if (!rKey || !this.hasRedis || this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
+            this.l1.delete(key)
+            return false
+          }
           await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
           this._recordRedisSuccess()
+          if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
+            await this.invalidate({ keys: [key], extraPrefixes: prefixes, broadcast: false }).catch(() => {})
+            return false
+          }
+          if (selfEpochBumps > 0) {
+            this.l1.set(key, value, effectiveL1Ttl)
+          }
           return true
         } catch {
           this._recordRedisFailure()
@@ -1930,14 +1957,20 @@ export class MultiTierCacheClient {
     return sha
   }
 
-  async _execLua(script, resolvedKeys, args) {
+  async _execLua(script, resolvedKeys, args, preFallbackGuard = null) {
     if (typeof this.redis.evalsha === 'function') {
       const sha = this._scriptSha(script)
       try {
         return await this.redis.evalsha(sha, resolvedKeys.length, ...resolvedKeys, ...args)
       } catch (err) {
         if (!/NOSCRIPT/i.test(String(err?.message || ''))) throw err
+        if (typeof preFallbackGuard === 'function' && !preFallbackGuard()) {
+          return LUA_GUARD_ABORTED
+        }
       }
+    }
+    if (typeof preFallbackGuard === 'function' && !preFallbackGuard()) {
+      return LUA_GUARD_ABORTED
     }
     return await this.redis.eval(script, resolvedKeys.length, ...resolvedKeys, ...args)
   }
@@ -1957,32 +1990,34 @@ export class MultiTierCacheClient {
   }
 
   /** Execute a Redis Lua script with epoch-versioned keys so prefix invalidation applies to Lua-managed keys. */
-  async evalLuaVersioned(script, keys = [], args = [], { prefixes = null } = {}) {
-    if (!this.hasRedis) return null
-    if (keys.some((k) => this._isKeyL2Skipped(k))) return null
+  async evalLuaVersioned(script, keys = [], args = [], { prefixes = null, withMeta = false } = {}) {
+    const ret = (executed, value, staleL1, aborted) =>
+      withMeta ? { executed, value, staleL1, aborted } : executed && !staleL1 ? value : null
+    if (!this.hasRedis) return ret(false, null, false, false)
+    if (keys.some((k) => this._isKeyL2Skipped(k))) return ret(false, null, false, true)
     try {
       const allPrefixes = [...new Set(keys.flatMap((k) => this._extractKeyPrefixes(k, prefixes)))]
-      if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) return null
-      if (!this.hasRedis || keys.some((k) => this._isKeyL2Skipped(k))) return null
+      if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) {
+        return ret(false, null, false, false)
+      }
+      if (!this.hasRedis) return ret(false, null, false, false)
+      if (keys.some((k) => this._isKeyL2Skipped(k))) return ret(false, null, false, true)
       const epBefore = this._invalidationEpoch
       const resolved = await Promise.all(keys.map((k) => this._resolveRedisKeyChecked(k, prefixes)))
-      if (
-        resolved.some((rk) => !rk) ||
-        !this.hasRedis ||
-        this._invalidationEpoch !== epBefore ||
-        keys.some((k) => this._isKeyL2Skipped(k))
-      ) {
-        return null
-      }
-      const res = await this._execLua(script, resolved, args)
-      this._recordRedisSuccess()
+      if (resolved.some((rk) => !rk) || !this.hasRedis) return ret(false, null, false, false)
       if (this._invalidationEpoch !== epBefore || keys.some((k) => this._isKeyL2Skipped(k))) {
-        return null
+        return ret(false, null, false, true)
       }
-      return res
+      const guard = () =>
+        this.hasRedis && this._invalidationEpoch === epBefore && !keys.some((k) => this._isKeyL2Skipped(k))
+      const res = await this._execLua(script, resolved, args, guard)
+      if (res === LUA_GUARD_ABORTED) return ret(false, null, false, true)
+      this._recordRedisSuccess()
+      const staleL1 = this._invalidationEpoch !== epBefore || keys.some((k) => this._isKeyL2Skipped(k))
+      return ret(true, res, staleL1, false)
     } catch {
       this._recordRedisFailure()
-      return null
+      return ret(false, null, false, false)
     }
   }
 

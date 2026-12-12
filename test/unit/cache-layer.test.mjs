@@ -2991,6 +2991,132 @@ return g
         clientC._cbConsecutiveFailures = 0
         clientC._cbOpenUntil = 0
       }
+
+      // 11h. Unguarded set during flush/skip, NOSCRIPT eval fallback guard, and BillingCache executed Lua totals
+      const origFlushCount11h = clientC._flushPendingPrefixBumpsWithCount.bind(clientC)
+      const origEval11h = clientC.redis.eval.bind(clientC.redis)
+      const origEvalsha11h =
+        typeof clientC.redis.evalsha === 'function' ? clientC.redis.evalsha.bind(clientC.redis) : null
+      try {
+        await sharedRedis.set(clientC._epochRedisKey('dash:'), '33')
+        if (clientC._epochs.get('dash:')) clientC._epochs.get('dash:').syncedAt = Date.now()
+        let flushIntercepted11h = false
+        clientC._flushPendingPrefixBumpsWithCount = async (prefixesArg) => {
+          const out = await origFlushCount11h(prefixesArg)
+          if (!flushIntercepted11h) {
+            flushIntercepted11h = true
+            await sharedRedis.set(clientC._epochRedisKey('dash:'), '34')
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({
+                origin: clientA.instanceId,
+                keys: [],
+                prefixes: ['dash:'],
+                epochs: { 'dash:': 34 },
+              }),
+            )
+          }
+          return out
+        }
+        const staleSetOk = await clientC.set('dash:r19_stale_set', { v: 'stale_r19' }, { prefixes: ['dash:'] })
+        assert.equal(staleSetOk, false, 'unguarded set must abort when invalidation arrives during flush await')
+        clientC._flushPendingPrefixBumpsWithCount = origFlushCount11h
+        assert.equal(
+          (await clientC.get('dash:r19_stale_set', { prefixes: ['dash:'] })).hit,
+          false,
+          'stale set must never land in the new epoch-34 namespace',
+        )
+
+        clientC._handleRemoteInvalidation(
+          JSON.stringify({
+            origin: clientA.instanceId,
+            keys: ['dash:r19_exact_skip_set'],
+            prefixes: [],
+            bypass_l2_keys: ['dash:r19_exact_skip_set'],
+          }),
+        )
+        assert.equal(
+          await clientC.set('dash:r19_exact_skip_set', { v: 'skip' }, { prefixes: ['dash:'] }),
+          false,
+          'unguarded set must fail on exact-skipped key',
+        )
+        assert.equal((await clientC.get('dash:r19_exact_skip_set', { prefixes: ['dash:'] })).hit, false)
+
+        // NOSCRIPT fallback must recheck guard before dispatching raw EVAL
+        let evalFallbackCalls = 0
+        clientC.redis.eval = async (...args) => {
+          evalFallbackCalls += 1
+          return origEval11h(...args)
+        }
+        clientC.redis.evalsha = async () => {
+          clientC._handleRemoteInvalidation(
+            JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['billing:'] }),
+          )
+          throw new Error('NOSCRIPT No matching script')
+        }
+        const noscriptMeta = await clientC.evalLuaVersioned('return 42', ['billing:bal:u_noscript'], [], {
+          prefixes: ['billing:'],
+          withMeta: true,
+        })
+        assert.deepEqual(noscriptMeta, { executed: false, value: null, staleL1: false, aborted: true })
+        assert.equal(evalFallbackCalls, 0, 'NOSCRIPT fallback must not call redis.eval when guard aborted')
+
+        // Restore eval/evalsha and test BillingCache mid-Lua unrelated invalidation preserves Redis total
+        const mockBillingEval = async (script, numKeys, ...rest) => {
+          const keys = rest.slice(0, numKeys)
+          const args = rest.slice(numKeys)
+          if (script.includes('(tonumber(cur) or 0) + delta')) {
+            const next = (Number((await sharedRedis.get(keys[0])) || 0) || 0) + (Number(args[0]) || 0)
+            await sharedRedis.set(keys[0], String(next), 'PX', Number(args[1]) || 60_000)
+            return String(next)
+          }
+          if (script.includes('tonumber(cur) - tonumber(ARGV[1])')) {
+            const curRaw = await sharedRedis.get(keys[0])
+            if (curRaw == null) return null
+            const next = (Number(curRaw) || 0) - (Number(args[0]) || 0)
+            await sharedRedis.set(keys[0], String(next), 'PX', Number(args[1]) || 60_000)
+            return String(next)
+          }
+          return origEval11h(script, numKeys, ...rest)
+        }
+        clientC.redis.eval = mockBillingEval
+        if (origEvalsha11h) clientC.redis.evalsha = origEvalsha11h
+        else delete clientC.redis.evalsha
+
+        const billingC = new BillingCache(clientC, { ttlMs: 60_000, jitterMs: 0 })
+        assert.equal(await billingC.recordKeyWindowUsage('k_r19_win', '1h', 10, 60_000), 10)
+        await billingC.setUserBalance('u_r19_bal', 50)
+        clientC.l1.delete('billing:rl:k_r19_win:1h')
+        clientC.l1.delete('billing:bal:u_r19_bal')
+
+        const wrapLuaOnceWithEntityInv = () => {
+          let fired = false
+          clientC.redis.eval = async (...args) => {
+            const res = await mockBillingEval(...args)
+            if (!fired) {
+              fired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+            }
+            return res
+          }
+        }
+
+        wrapLuaOnceWithEntityInv()
+        const winTotal = await billingC.recordKeyWindowUsage('k_r19_win', '1h', 2, 60_000)
+        assert.equal(winTotal, 12, 'executed window Lua must return Redis total instead of falling back to 0 + delta')
+        assert.equal(clientC.l1.get('billing:rl:k_r19_win:1h').hit, false)
+
+        wrapLuaOnceWithEntityInv()
+        const balNext = await billingC.deductUserBalance('u_r19_bal', 5)
+        assert.equal(balNext, 45, 'executed balance Lua must return Redis total despite unrelated mid-Lua invalidation')
+        assert.equal(clientC.l1.get('billing:bal:u_r19_bal').hit, false)
+      } finally {
+        clientC._flushPendingPrefixBumpsWithCount = origFlushCount11h
+        clientC.redis.eval = origEval11h
+        if (origEvalsha11h) clientC.redis.evalsha = origEvalsha11h
+        else delete clientC.redis.evalsha
+      }
     } finally {
       await clientC.close()
     }

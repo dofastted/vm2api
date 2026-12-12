@@ -595,15 +595,33 @@ export class BillingCache {
     const key = `${BALANCE_PREFIX}${userId}`
 
     if (this.cache.hasRedis) {
-      const evalFn = this.cache.evalLuaVersioned || this.cache.evalLua
-      const luaRes = await evalFn.call(this.cache, DEDUCT_BALANCE_LUA, [key], [String(delta), String(this.ttlMs)], {
-        prefixes: [DOMAIN_PREFIX, BALANCE_PREFIX],
-      })
-      if (luaRes != null) {
-        const next = Number(luaRes)
-        if (Number.isFinite(next)) {
-          this.cache.setL1(key, next, this.ttlMs, this.jitterMs)
-          return next
+      if (typeof this.cache.evalLuaVersioned === 'function') {
+        const out = await this.cache.evalLuaVersioned(DEDUCT_BALANCE_LUA, [key], [String(delta), String(this.ttlMs)], {
+          prefixes: [DOMAIN_PREFIX, BALANCE_PREFIX],
+          withMeta: true,
+        })
+        if (out?.executed) {
+          if (out.value != null) {
+            const next = Number(out.value)
+            if (Number.isFinite(next)) {
+              if (!out.staleL1) this.cache.setL1(key, next, this.ttlMs, this.jitterMs)
+              return next
+            }
+          }
+          if (out.staleL1) return null
+        } else if (out?.aborted) {
+          return null
+        }
+      } else {
+        const luaRes = await this.cache.evalLua(DEDUCT_BALANCE_LUA, [key], [String(delta), String(this.ttlMs)], {
+          prefixes: [DOMAIN_PREFIX, BALANCE_PREFIX],
+        })
+        if (luaRes != null) {
+          const next = Number(luaRes)
+          if (Number.isFinite(next)) {
+            this.cache.setL1(key, next, this.ttlMs, this.jitterMs)
+            return next
+          }
         }
       }
     }
@@ -631,14 +649,29 @@ export class BillingCache {
     const prefixes = [DOMAIN_PREFIX, RATE_LIMIT_PREFIX, `${RATE_LIMIT_PREFIX}${apiKeyId}:`]
     if (this.stateCache === this.cache) {
       if (this.cache.hasRedis) {
-        const evalFn = this.cache.evalLuaVersioned || this.cache.evalLua
-        const res = await evalFn.call(this.cache, INCR_WINDOW_LUA, [key], [String(delta), String(ttl)], {
-          prefixes,
-        })
-        if (res != null && Number.isFinite(Number(res))) {
-          const next = Number(res)
-          this.cache.setL1(key, next, Math.min(ttl, 30_000))
-          return next
+        if (typeof this.cache.evalLuaVersioned === 'function') {
+          const out = await this.cache.evalLuaVersioned(INCR_WINDOW_LUA, [key], [String(delta), String(ttl)], {
+            prefixes,
+            withMeta: true,
+          })
+          if (out?.executed) {
+            const next = Number(out.value)
+            if (out.value != null && Number.isFinite(next)) {
+              if (!out.staleL1) this.cache.setL1(key, next, Math.min(ttl, 30_000))
+              return next
+            }
+            return null
+          }
+          if (out?.aborted) return null
+        } else {
+          const res = await this.cache.evalLua(INCR_WINDOW_LUA, [key], [String(delta), String(ttl)], {
+            prefixes,
+          })
+          if (res != null && Number.isFinite(Number(res))) {
+            const next = Number(res)
+            this.cache.setL1(key, next, Math.min(ttl, 30_000))
+            return next
+          }
         }
       }
     } else if (this.stateCache?.hasRedis) {

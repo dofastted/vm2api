@@ -1380,19 +1380,25 @@ impl GatewayCache {
     async fn flush_pending_prefix_bumps(&self, prefixes: &[String]) -> bool {
         self.flush_pending_prefix_bumps_with_hook(prefixes, || async {})
             .await
+            .0
+    }
+
+    async fn flush_pending_prefix_bumps_counting(&self, prefixes: &[String]) -> (bool, u64) {
+        self.flush_pending_prefix_bumps_with_hook(prefixes, || async {})
+            .await
     }
 
     async fn flush_pending_prefix_bumps_with_hook<F, Fut>(
         &self,
         prefixes: &[String],
         before_state_update: F,
-    ) -> bool
+    ) -> (bool, u64)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         if !self.is_redis_configured() || prefixes.is_empty() {
-            return true;
+            return (true, 0);
         }
         let (pending, inv_ep_before): (Vec<(String, u64)>, u64) = {
             let _g = self.l1_invalidation_gate.read();
@@ -1410,10 +1416,10 @@ impl GatewayCache {
             (list, self.invalidate_epoch.load(Ordering::Acquire))
         };
         if pending.is_empty() {
-            return true;
+            return (true, 0);
         }
         let Some(mut conn) = self.redis_connection() else {
-            return false;
+            return (false, 0);
         };
         let mut pipe = redis::pipe();
         for (p, _) in &pending {
@@ -1423,7 +1429,7 @@ impl GatewayCache {
             .redis_op(async { pipe.query_async(&mut conn).await })
             .await;
         let Some(vals) = vals.filter(|v| v.len() == pending.len()) else {
-            return false;
+            return (false, 0);
         };
         before_state_update().await;
         let now = Instant::now();
@@ -1443,10 +1449,13 @@ impl GatewayCache {
                 let _ = self.evict_l1_by_prefix(&p);
             }
         }
-        if any_evict {
+        let self_bumps = if any_evict {
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
-        }
-        all_cleared
+            1
+        } else {
+            0
+        };
+        (all_cleared, self_bumps)
     }
 
     async fn sync_epochs_from_redis(&self, prefixes: &[String]) -> bool {
@@ -1782,10 +1791,43 @@ impl GatewayCache {
         l2_ttl: Duration,
         extra_prefixes: &[&str],
     ) -> bool {
+        self.set_checked_with_after_flush_hook(
+            key,
+            value,
+            l1_ttl,
+            l2_ttl,
+            extra_prefixes,
+            || async {},
+        )
+        .await
+    }
+
+    async fn set_checked_with_after_flush_hook<T: Serialize, F, Fut>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+        after_flush: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let Ok(json) = serde_json::to_string(value) else {
             return false;
         };
-        self.set_l1_raw(key, json.clone(), l1_ttl);
+        let ep_start = self.invalidate_epoch.load(Ordering::Acquire);
+        {
+            let _g = self.l1_invalidation_gate.write();
+            if self.invalidate_epoch.load(Ordering::Acquire) != ep_start
+                || self.is_key_l2_skipped(key)
+            {
+                return false;
+            }
+            self.set_l1_raw(key, json.clone(), l1_ttl);
+        }
         if l2_ttl.is_zero() || !self.is_redis_configured() {
             return true;
         }
@@ -1793,14 +1835,27 @@ impl GatewayCache {
             return false;
         };
         let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
-        if !self.flush_pending_prefix_bumps(&prefixes).await {
+        let (flushed_ok, self_bumps) = self.flush_pending_prefix_bumps_counting(&prefixes).await;
+        after_flush().await;
+        if !flushed_ok {
             return false;
         }
-        let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
+        let expected_ep = ep_start.wrapping_add(self_bumps);
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            || self.is_key_l2_skipped(key)
+        {
+            let _g = self.l1_invalidation_gate.write();
+            self.l1.remove(key);
+            return false;
+        }
         let Some(rkey) = self.resolve_redis_key_checked(key, extra_prefixes).await else {
             return false;
         };
-        if self.invalidate_epoch.load(Ordering::Acquire) != ep_before {
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            || self.is_key_l2_skipped(key)
+        {
+            let _g = self.l1_invalidation_gate.write();
+            self.l1.remove(key);
             return false;
         }
         let px = l2_ttl.as_millis().max(1) as u64;
@@ -1815,7 +1870,33 @@ impl GatewayCache {
                     .await
             })
             .await;
-        set_res.is_some()
+        if set_res.is_none() {
+            return false;
+        }
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
+            || self.is_key_l2_skipped(key)
+        {
+            let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+            return false;
+        }
+        if self_bumps > 0 {
+            let need_inv = {
+                let _g = self.l1_invalidation_gate.write();
+                if self.invalidate_epoch.load(Ordering::Acquire) == expected_ep
+                    && !self.is_key_l2_skipped(key)
+                {
+                    self.set_l1_raw(key, json, l1_ttl);
+                    false
+                } else {
+                    true
+                }
+            };
+            if need_inv {
+                let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                return false;
+            }
+        }
+        true
     }
 
     fn gen_redis_key(&self, key: &str) -> String {
@@ -3772,7 +3853,7 @@ mod tests {
         assert!(live_breaker.has_redis());
 
         let breaker_for_hook = &live_breaker;
-        let flushed = live_breaker
+        let (flushed, _) = live_breaker
             .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
                 breaker_for_hook.record_l2_error();
                 breaker_for_hook.record_l2_error();
@@ -3983,7 +4064,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert!(live_breaker.has_redis());
         let breaker_for_rev = &live_breaker;
-        let flushed_rev = live_breaker
+        let (flushed_rev, _) = live_breaker
             .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
                 let (_rm2, ok2) = breaker_for_rev
                     .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("rev_on_2"))
@@ -4049,7 +4130,7 @@ mod tests {
         let combo_ref = &combo_peer;
         let combo_key = "dash:combo_at_ep3";
         let mut combo_conn_hook = combo_peer.redis_connection().expect("combo hook conn");
-        let flushed_combo = combo_peer
+        let (flushed_combo, _) = combo_peer
             .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
                 let (_rm, ok2) = combo_ref
                     .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("combo_on_2"))
@@ -4227,7 +4308,7 @@ mod tests {
         let ss_ref = &same_seq_peer;
         let ss_key = "dash:same_seq_r18";
         let mut ss_conn_hook = same_seq_peer.redis_connection().expect("ss hook conn");
-        let flushed_same_seq = same_seq_peer
+        let (flushed_same_seq, _) = same_seq_peer
             .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
                 assert!(
                     ss_ref
@@ -4278,6 +4359,78 @@ mod tests {
                 .await
                 .is_none(),
             "same_seq_peer get must refresh epoch 27 via MGET and miss epoch-26 entry"
+        );
+
+        // 7h. set_checked rejects concurrent prefix invalidation during flush await and rejects exact-skipped keys.
+        let mut hook_set_conn = same_seq_peer.redis_connection().expect("hook set conn");
+        let hook_set_ref = &same_seq_peer;
+        let set_aborted = same_seq_peer
+            .set_checked_with_after_flush_hook(
+                "dash:stale_set_r19",
+                &"stale-val-r19".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async move {
+                    let _: () = redis::cmd("SET")
+                        .arg(hook_set_ref.epoch_redis_key("dash:"))
+                        .arg("28")
+                        .query_async(&mut hook_set_conn)
+                        .await
+                        .expect("advance dash epoch to 28");
+                    let remote = RemoteInvalidationPayload {
+                        origin: Some("origin-r19".to_string()),
+                        keys: Vec::new(),
+                        prefixes: vec!["dash:".to_string()],
+                        epochs: BTreeMap::from([("dash:".to_string(), 28)]),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    hook_set_ref
+                        .apply_remote_invalidation(&serde_json::to_string(&remote).unwrap());
+                },
+            )
+            .await;
+        assert!(
+            !set_aborted,
+            "set_checked must fail closed when peer invalidation arrives during flush await"
+        );
+        assert!(
+            same_seq_peer
+                .get::<String>("dash:stale_set_r19", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "stale set_checked must never land in the new epoch-28 Redis namespace"
+        );
+
+        let skip_set_payload = RemoteInvalidationPayload {
+            origin: Some("origin-skip-r19".to_string()),
+            keys: vec!["dash:skip_set_r19".to_string()],
+            prefixes: Vec::new(),
+            epochs: BTreeMap::new(),
+            bypass_l2_keys: vec!["dash:skip_set_r19".to_string()],
+            bypass_all_l2: false,
+            committed_billing_ops: Vec::new(),
+        };
+        same_seq_peer.apply_remote_invalidation(&serde_json::to_string(&skip_set_payload).unwrap());
+        assert!(
+            !same_seq_peer
+                .set_checked(
+                    "dash:skip_set_r19",
+                    &"should-not-write".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await,
+            "set_checked must fail on exact-skipped key"
+        );
+        assert!(
+            same_seq_peer
+                .get::<String>("dash:skip_set_r19", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none()
         );
     }
 }
