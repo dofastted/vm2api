@@ -46,7 +46,8 @@ x-api-key: sk-vm-…
 | `GET` | `/v1beta/models` · `/v1beta/models/:model` | — | Google Gemini 格式模型目录与单模型条目（需 Gemini 或 `all` 密钥） |
 | `POST` | `/v1/images/generations` 或 `/images/generations` | OpenAI Images JSON | Codex Images JSON |
 | `POST` | `/v1/images/edits` 或 `/images/edits` | OpenAI Images JSON / multipart | Codex Images JSON |
-| `GET` | `/health` · `/` · `/v1/meta` | 无鉴权 | 能力 / 限制 / 计数 |
+| `GET` | `/health` · `/` | 无鉴权；有效凭据可选 | 无凭据仅返回存活状态；有效凭据返回能力 / 限制 / 计数 |
+| `GET` | `/v1/meta` | API Key 或面板会话 | 能力 / 限制 / 端点 / 当前 VM 标识 |
 
 上游 hop **永远** `stream: true`。客户端 `stream: true` 收 SSE；`stream: false` 或 `x-kin-delivery: verified` 由网关聚合成 JSON。
 OpenAI 模型页的 Fast 开关只对已同步、已启用且目录明确声明 `service_tiers[].id = "priority"` 的模型生效。客户端使用 `<model>-fast` 时，网关在调度前还原基模型并发送 `service_tier: "priority"`；普通模型 ID 和普通档位不改写。图像目录包含启用的 `gpt-image-2`（及 `gpt-image-2-2026-04-21` 快照）、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`；Images 请求直连 Codex Images 槽位，Free 套餐槽位不参与。
@@ -412,7 +413,7 @@ curl -sS "http://127.0.0.1:8787/v1/me/usage?limit=20&tz=Asia/Shanghai" -H "Autho
 curl -sS http://127.0.0.1:8787/health
 ```
 
-无鉴权。含 `features`、`limitations`、`stats`。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关开启（默认开）时，`features` 多一项 `count_tokens`（`/v1/meta` 的 `endpoints` 亦包含 `count_tokens`）；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
+无鉴权请求仅返回 `{ "status": "ok" }`，用于存活检查，不公开 VM、统计、探针或能力信息。携带有效 API Key 或面板会话时，`/health` 含 `features`、`limitations`、`stats` 等诊断信息；`/v1/meta` 始终要求有效凭据。能力字面量：`passthrough`、`stream`、`verified-stream`、`protocol-convert`、`go-slot-worker`（历史兼容标识，保留给旧版健康检查消费方；当前推理统一走 Rust `cli-hop`，已无 Go 推理路径）、`account-pool-failover`、`tools`、`client-workspace`、`api-direct-kernel`、`account_usage`。`count_tokens` 开关开启（默认开）时，认证后的 `features` 多一项 `count_tokens`（`/v1/meta` 的 `endpoints` 亦包含 `count_tokens`）；启动时写出的 `config/gateway-v2.public.json` 不随运行期开关变化，始终是静态清单。
 
 ## 错误
 

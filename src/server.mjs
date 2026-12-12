@@ -2712,7 +2712,9 @@ const server = http.createServer(async (req, res) => {
     const role = handoverRole()
     if (role !== 'leader' && (p === '/health' || p === '/healthz')) {
       // haproxy keeps a standby/draining server out of rotation by state, not by health.
-      if (!(role === 'draining' && gracefulShutdown.isShuttingDown())) return json(res, 200, { status: 'ok', role })
+      if (!(role === 'draining' && gracefulShutdown.isShuttingDown())) {
+        return json(res, 200, p === '/health' ? { status: 'ok' } : { status: 'ok', role })
+      }
     }
     const isAdminOrControlPath =
       p === '/health' ||
@@ -2812,6 +2814,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (p === '/' || p === '/health')) {
+      const hasCredentials = Boolean(extractPanelToken(req) || extractApiKey(req))
+      if (!hasCredentials) return json(res, 200, { status: 'ok' })
+      if (!(await requireAuthAsync(req, res))) return
       return json(res, 200, {
         status: 'ok',
         service: 'vm2api',
@@ -2832,6 +2837,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/v1/meta') {
+      if (!(await requireAuthAsync(req, res))) return
       const ctOpen = countTokensEnabled(routingConfig)
       return json(res, 200, {
         base_url: cfg.base_url,

@@ -542,7 +542,17 @@ export function geminiKeyAllowsPath(pathname, method) {
     (method === 'POST' && isGeminiImagesPath(pathname)) ||
     (method === 'POST' && (pathname === '/v1/messages' || pathname === '/messages')) ||
     (method === 'GET' &&
-      (['/models', '/v1/models', '/v1beta/models', '/v1/usage', '/v1/me/quota', '/v1/me/usage'].includes(pathname) ||
+      ([
+        '/',
+        '/health',
+        '/v1/meta',
+        '/models',
+        '/v1/models',
+        '/v1beta/models',
+        '/v1/usage',
+        '/v1/me/quota',
+        '/v1/me/usage',
+      ].includes(pathname) ||
         Boolean(parseGeminiModelGetPath(pathname))))
   )
 }

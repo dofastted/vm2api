@@ -1893,6 +1893,10 @@ test('Gemini keys allow supported protocol adapters and deny other inference sur
   assert.equal(geminiKeyAllowsPath('/v1/messages', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/messages', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/v1/me/quota', 'GET'), true)
+  for (const metadataRoute of ['/', '/health', '/v1/meta']) {
+    assert.equal(geminiKeyAllowsPath(metadataRoute, 'GET'), true)
+    assert.equal(geminiKeyAllowsPath(metadataRoute, 'POST'), false)
+  }
 })
 
 test('only Gemini-exclusive paths dispatch by path alone', () => {
