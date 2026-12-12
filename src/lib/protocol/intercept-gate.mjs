@@ -42,6 +42,7 @@ import {
   isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
+  isJevBypassApiKeyId,
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
@@ -1348,6 +1349,7 @@ export async function evaluateProtocolIntercept({
   body = inbound,
   headers,
   identity = refusalAuditIdentity({ inbound, body, headers }),
+  apiKeyId = '',
   official = false,
   classifier = null,
   zeroInject = false,
@@ -1380,6 +1382,7 @@ export async function evaluateProtocolIntercept({
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const geminiScope = isGeminiChannelScope({ channel, inbound, body })
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
+
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
   let scanPair = null
@@ -1534,7 +1537,8 @@ export async function evaluateProtocolIntercept({
     if (!account) outside = 'scope-wait'
     else if (!jevAccountInScope(jev, account)) outside = 'scope'
   }
-  const hardEnabled = !mandatoryOnly && !outside
+  const bypassApiKey = isJevBypassApiKeyId(apiKeyId, jev)
+  const hardEnabled = !mandatoryOnly && !outside && !bypassApiKey
   let scanned = false
   if (hardEnabled) {
     const scan = getScanPair()
@@ -1658,6 +1662,7 @@ export async function evaluateProtocolIntercept({
     }
   }
   if (mandatoryOnly || outside) return pass(outside || 'unchecked')
+  if (bypassApiKey) return pass('jev-bypass')
 
   if (jev?.enabled) {
     const scan = getScanPair()

@@ -6,7 +6,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { runUnifiedPreDispatch } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 import {
+  blockCountTokensBeforeHop,
   calibrateUpstreamCountTokens,
   countTokensEnabled,
   countTokensMode,
@@ -49,6 +51,30 @@ function jsonCapture() {
     },
   }
 }
+
+test('count_tokens and unified dispatch apply the same JEV bypass to authenticated keys only', async () => {
+  const inbound = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'Check custom_regex_sample_42' }] }
+  const jev = {
+    enabled: false,
+    hard_regex_enabled: true,
+    patterns: ['custom_regex_sample_42'],
+    bypass_api_key_id: 'key-a',
+  }
+  const settings = { get: (name, fallback) => (name === 'jev_intercept' ? jev : fallback) }
+  const headers = { 'x-api-key': 'key-a' }
+  const selected = { headers, apiKeyRecord: { id: 'key-a' } }
+  const allowed = await runUnifiedPreDispatch({ req: selected, inbound, settings })
+  assert.equal(allowed.action, 'allow')
+  assert.equal(JSON.parse(allowed.intercept).by, 'jev-bypass')
+  assert.deepEqual(await blockCountTokensBeforeHop(selected, inbound, { settings }), { error: null, wait: false })
+
+  for (const req of [{ headers, apiKeyRecord: { id: 'key-b' } }, { headers }]) {
+    const blocked = await runUnifiedPreDispatch({ req, inbound, settings })
+    assert.equal(blocked.via, 'hard-regex')
+    const count = await blockCountTokensBeforeHop(req, inbound, { settings })
+    assert.equal(count.error.body.error.code, 'policy_blocked')
+  }
+})
 
 test('parseCountTokensBody requires model and messages', () => {
   assert.equal(parseCountTokensBody({}).ok, false)

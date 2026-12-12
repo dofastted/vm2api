@@ -7,8 +7,16 @@ import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { Group, ToggleItem, ToggleList } from './blocks'
 import { jevInterceptQueryOptions } from './queries'
@@ -48,6 +56,7 @@ type Draft = {
   strip_reminders: boolean
   rules: PolicyRule[]
   patterns: string
+  bypass_api_key_id: string
 }
 
 function draftOf(data: JevInterceptConfig): Draft {
@@ -59,6 +68,7 @@ function draftOf(data: JevInterceptConfig): Draft {
     strip_reminders: data.strip_reminders !== false,
     rules: data.rules || [],
     patterns: (data.patterns || []).join('\n'),
+    bypass_api_key_id: data.bypass_api_key_id || '',
   }
 }
 
@@ -70,7 +80,8 @@ function draftDiffers(draft: Draft, saved: Draft) {
     draft.expand_base64 !== saved.expand_base64 ||
     draft.strip_reminders !== saved.strip_reminders ||
     ruleKey(draft.rules) !== ruleKey(saved.rules) ||
-    linesOf(draft.patterns).join('\n') !== linesOf(saved.patterns).join('\n')
+    linesOf(draft.patterns).join('\n') !== linesOf(saved.patterns).join('\n') ||
+    draft.bypass_api_key_id !== saved.bypass_api_key_id
   )
 }
 
@@ -91,6 +102,7 @@ export function HardRegexSettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
+  const apiKeys = useQuery(apiKeysQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
 
@@ -117,6 +129,7 @@ export function HardRegexSettings({
         expand_base64: draft.expand_base64,
         strip_reminders: draft.strip_reminders,
         patterns: linesOf(draft.patterns),
+        bypass_api_key_id: draft.bypass_api_key_id,
       }
       const builtin = q.data?.builtin_rules || []
       const current = draft.rules.filter((rule) => rule.source.trim())
@@ -216,6 +229,51 @@ export function HardRegexSettings({
             <span className='text-xs text-muted-foreground'>由蒸馏关控制</span>
           </ToggleItem>
         </ToggleList>
+      </Group>
+
+      <Group
+        title='单个 API Key 豁免'
+        hint='所选 Key 只跳过硬正则、蒸馏与 JEV。Refusal Guard、封禁和强制检查仍会执行。'
+      >
+        <div className='flex flex-wrap items-center gap-3'>
+          <Select
+            value={draft.bypass_api_key_id || 'none'}
+            onValueChange={(value) =>
+              setDraft({
+                ...draft,
+                bypass_api_key_id: value === 'none' ? '' : value,
+              })
+            }
+          >
+            <SelectTrigger aria-label='JEV 豁免 API Key' className='min-w-64'>
+              <SelectValue placeholder='不豁免任何 Key' />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='none'>不豁免任何 Key</SelectItem>
+              {(apiKeys.data?.keys || []).map((key) => (
+                <SelectItem key={key.id} value={key.id}>
+                  {key.name || key.key_prefix || key.id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {draft.bypass_api_key_id ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='cursor-pointer'
+              onClick={() => setDraft({ ...draft, bypass_api_key_id: '' })}
+            >
+              清除豁免
+            </Button>
+          ) : null}
+          {apiKeys.error ? (
+            <span className='text-xs text-destructive' role='alert'>
+              {(apiKeys.error as Error).message}
+            </span>
+          ) : null}
+        </div>
       </Group>
 
       <Group

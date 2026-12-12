@@ -11527,6 +11527,23 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'PUT' && p === '/api/panel/jev-intercept') {
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const bypassId = typeof body?.bypass_api_key_id === 'string' ? body.bypass_api_key_id.trim() : ''
+        if (bypassId) {
+          const key =
+            typeof apiKeyStore?.getByIdAsync === 'function'
+              ? await apiKeyStore.getByIdAsync(bypassId)
+              : apiKeyStore?.getById?.(bypassId)
+          if (!key) {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                type: 'invalid_request_error',
+                code: 'invalid_jev_intercept',
+                message: 'bypass_api_key_id 必须对应现有 API Key',
+              },
+            })
+          }
+        }
         const patched = applyJevPatch(new SettingsRepo(), body || {})
         if (!patched.ok) {
           return json(res, 400, {
