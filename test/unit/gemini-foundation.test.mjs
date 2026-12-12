@@ -3706,10 +3706,8 @@ test('directClient openDirectStream mid-flight abort resolves 499 without uncaug
   }
 })
 
-test('Anthropic native passthrough skips IR conversion, strips kin_provider_result, and handles streaming & non-streaming', async () => {
+function ccAnthropicHandler(streamFrames, directCalls = []) {
   const envs = [ccMakeEnv('env-anth')]
-  const directCalls = []
-  let streamFrames = []
 
   const directClient = {
     async resolveTarget({ id }) {
@@ -3748,7 +3746,11 @@ test('Anthropic native passthrough skips IR conversion, strips kin_provider_resu
     resolveProxy: () => 'socks5h://127.0.0.1:1080',
     directClient,
   })
-  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+  return createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+}
+
+test('Anthropic native passthrough skips IR conversion, strips kin_provider_result, and handles streaming & non-streaming', async () => {
+  const directCalls = []
 
   const sessionUuid = '11111111-2222-4333-8444-555555555555'
   const rawBody = {
@@ -3783,7 +3785,7 @@ test('Anthropic native passthrough skips IR conversion, strips kin_provider_resu
     ],
   }
 
-  streamFrames = [
+  const streamFrames = [
     `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_native_1', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`,
     `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
     `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'File was missing.' } })}\n\n`,
@@ -3793,6 +3795,7 @@ test('Anthropic native passthrough skips IR conversion, strips kin_provider_resu
     `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: sessionUuid, native_conversation_id: 'nc_42', awaiting_tool_results: false, visible_output: true, provider_complete: true, finish_reason: 'end_turn', usage: { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 30 } })}\n\n`,
   ]
 
+  const handler = ccAnthropicHandler(streamFrames, directCalls)
   const resStream = ccMakeRes()
   await handler(
     ccMakeReq({
@@ -3837,6 +3840,71 @@ test('Anthropic native passthrough skips IR conversion, strips kin_provider_resu
   assert.equal(payload.usage.input_tokens, 120)
   assert.equal(payload.usage.output_tokens, 45)
   assert.equal(payload.usage.cache_read_input_tokens, 30)
+})
+
+test('Anthropic passthrough reports provider thinking tokens on the final streaming delta', async () => {
+  const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+  const body = {
+    model: 'gemini-4-neon-high',
+    max_tokens: 128,
+    stream: true,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  for (const { name, thinking, details, expected, synthesize } of [
+    { name: 'late result', thinking: 3, expected: 3 },
+    { name: 'synthesized delta', thinking: 3, expected: 3, synthesize: true },
+    { name: 'explicit zero', thinking: 0, expected: 0 },
+    { name: 'missing counter' },
+    { name: 'invalid counter', thinking: -1 },
+    { name: 'exceeds inclusive total', thinking: 6 },
+    { name: 'merge details', thinking: 3, details: { other: 1 }, expected: 3 },
+    { name: 'preserve wire zero', thinking: 3, details: { thinking_tokens: 0 }, expected: 0 },
+  ]) {
+    const frames = [
+      event('message_start', { message: { id: 'msg_1', model: body.model, usage: { input_tokens: 10 } } }),
+      event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+      event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'ok' } }),
+      event('content_block_stop', { index: 0 }),
+    ]
+    if (!synthesize) {
+      const usage = { output_tokens: 5, output_tokens_details: details }
+      const delta = event('message_delta', { delta: { stop_reason: 'end_turn' }, usage })
+      frames.push('id: 42\n' + delta.replace(',"usage":', ',\ndata: "usage":'), event('message_stop'))
+    }
+    frames.push(
+      event('kin_provider_result', {
+        provider_complete: true,
+        visible_output: true,
+        usage: { input_tokens: 10, output_tokens: 5, thinking_tokens: thinking },
+      }),
+    )
+    const res = ccMakeRes()
+    await ccAnthropicHandler(frames)(ccMakeReq({ body }), res)
+    assert.equal(res.statusCode, 200, name)
+    assert.doesNotMatch(res.bodyText(), /kin_provider_result|provider_complete/)
+    if (!synthesize) assert.match(res.bodyText(), /id: 42\nevent: message_delta\n/)
+    const events = res
+      .bodyText()
+      .trim()
+      .split('\n\n')
+      .map((frame) =>
+        JSON.parse(
+          frame
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => line.slice(6))
+            .join('\n'),
+        ),
+      )
+    const deltas = events.filter((e) => e.type === 'message_delta')
+    assert.equal(deltas.length, 1, name)
+    assert.equal(events.at(-1).type, 'message_stop', name)
+    assert.equal(deltas[0].delta.stop_reason, 'end_turn', name)
+    assert.equal(deltas[0].usage.output_tokens, 5, name)
+    const breakdown = deltas[0].usage.output_tokens_details
+    if (details?.other) assert.equal(breakdown.other, 1, name)
+    assert.equal(breakdown?.thinking_tokens, expected, name)
+  }
 })
 
 test('Gemini native /v1beta passthrough preserves historical thought parts and strips craggeminiMeta & kin_provider_result', async () => {
