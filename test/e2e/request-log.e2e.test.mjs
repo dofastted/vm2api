@@ -85,7 +85,7 @@ test('non-stream and stream logs persist cache usage, upstream model and stop_re
   }
 })
 
-test('debug header stores full redacted body', async () => {
+test('debug header cannot elevate normal operator logging', async () => {
   const gw = await startGateway({ mockText: 'dbg', env: { KIN_REQUEST_LOG_MODE: 'normal' } })
   try {
     const res = await fetch(gw.baseUrl + '/v1/messages', {
@@ -98,7 +98,7 @@ test('debug header stores full redacted body', async () => {
       body: JSON.stringify({
         model: MODEL,
         max_tokens: 8,
-        messages: [{ role: 'user', content: 'secret sk-ant-oat01-ABCDEFGH1234567890' }],
+        messages: [{ role: 'user', content: 'sensitive prompt must not be retained' }],
       }),
     })
     assert.equal(res.status, 200)
@@ -112,13 +112,9 @@ test('debug header stores full redacted body', async () => {
     assert.equal(logs.status, 200, logs.text)
     const item = logs.json.item
     assert.equal(item.request_id, rid)
-    assert.ok(item.inbound_body)
-    const blob = JSON.stringify(item.inbound_body)
-    assert.match(blob, /REDACTED/)
-    assert.doesNotMatch(blob, /ABCDEFGH1234567890/)
-    assert.ok(
-      item.headers?.authorization === '***REDACTED***' || item.headers?.Authorization === '***REDACTED***' || true,
-    )
+    assert.equal(item.log_mode, 'normal')
+    assert.equal(item.inbound_body, undefined)
+    assert.equal(item.headers, undefined)
   } finally {
     await gw.stop()
   }

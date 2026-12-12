@@ -16,13 +16,64 @@ export function timingSafeEqualStr(a, b) {
   return crypto.timingSafeEqual(ba, bb)
 }
 
+const REDACTED_SECRET = '***REDACTED***'
+const SENSITIVE_KEY_PHRASE =
+  /(^|_)(?:authorization|proxy_authorization|password|passwd|passphrase|secret|cookie|set_cookie|credentials?|private_key|api_key|access_token|refresh_token|id_token|auth_token|bearer_token|session_token|session_key|client_secret|oauth_client_secret)(_|$)/
+
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----[\s\S]*?(?:-----END(?: [A-Z0-9]+)* PRIVATE KEY-----|$)/gi
+const CREDENTIALED_URL_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi
+const SECRET_QUERY_RE =
+  /([?&](?:api[_-]?key|key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|credential)=)[^&#"'\\\s]+/gi
+const SECRET_ASSIGNMENT_RE =
+  /((?:^|[,{;\s])["']?(?:authorization|password|passwd|passphrase|secret|credentials?|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?(?:token|key)|client[_-]?secret|[a-z][a-z0-9_-]{0,127}token|token)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;&}\s]+)/gi
+const KNOWN_SECRET_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:rk|pk)_live_[A-Za-z0-9]{16,}|[a-z]{2,4}_sk_[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{36,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{24,}|xox[abposr]-[0-9A-Za-z-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:hf|gsk)_[A-Za-z0-9]{24,}|xai-[A-Za-z0-9_-]{24,}|npm_[A-Za-z0-9]{30,}|ya29\.[A-Za-z0-9_-]{20,}|1\/\/[0-9A-Za-z_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/gi
+
+function normalizeSensitiveKey(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^a-z0-9]+/gi, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase()
+}
+
+/** True when a structured field name denotes credential or authentication material. */
+export function isSensitiveKey(key) {
+  const normalized = normalizeSensitiveKey(key)
+  if (!normalized) return false
+  const compact = normalized.replaceAll('_', '')
+  if (
+    ['apikey', 'privatekey', 'clientsecret', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken'].includes(
+      compact,
+    )
+  ) {
+    return true
+  }
+  return normalized === 'token' || normalized.endsWith('_token') || SENSITIVE_KEY_PHRASE.test(normalized)
+}
+
+/** Mask secrets embedded in otherwise legitimate free-form text. */
+export function redactSecretText(value) {
+  return String(value)
+    .replace(PEM_PRIVATE_KEY_RE, REDACTED_SECRET)
+    .replace(CREDENTIALED_URL_RE, `$1${REDACTED_SECRET}@`)
+    .replace(/\bBearer[ \t]+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED_SECRET}`)
+    .replace(SECRET_QUERY_RE, `$1${REDACTED_SECRET}`)
+    .replace(SECRET_ASSIGNMENT_RE, (_match, prefix, secret) => {
+      const quote =
+        secret[0] === '"' || secret[0] === "'" ? secret[0] : prefix.trimEnd().endsWith(':') ? '"' : ''
+      return `${prefix}${quote}${REDACTED_SECRET}${quote}`
+    })
+    .replace(KNOWN_SECRET_RE, REDACTED_SECRET)
+}
+
+/** Serialize a value after recursively masking sensitive fields and credential-shaped text. */
 export function redactSecrets(obj) {
-  const s = JSON.stringify(obj)
-  return s
-    .replace(/sk-ant-[a-z0-9-]{8,}/gi, (m) => m.slice(0, 14) + '***REDACTED***')
-    .replace(/sk-(?:kin|vm)-[a-f0-9]{8,}/gi, (m) => m.slice(0, 10) + '***REDACTED***')
-    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer ***REDACTED***')
-    .replace(/([?&]key=)[^&"'\s\\]+/gi, '$1***REDACTED***')
+  return JSON.stringify(obj, (key, value) => {
+    if (key && isSensitiveKey(key)) return REDACTED_SECRET
+    return typeof value === 'string' ? redactSecretText(value) : value
+  })
 }
 
 function isGoogleGeminiApiPath(rawUrl) {

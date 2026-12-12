@@ -8097,7 +8097,7 @@ mod tests {
             );
         }
 
-        // 4) Operator mode = "normal" + caller `x-kin-debug: 1` (MUST NOT leak outbound_body/outbound_headers)
+        // 4) Operator mode = "normal" + caller `x-kin-debug: 1` stays normal and stores no debug body.
         *fleet.routing_raw.lock().unwrap() = json!({ "logging": { "mode": "normal" } });
         let out4 = runner
             .execute_unified(UnifiedRequestContext {
@@ -8119,20 +8119,9 @@ mod tests {
             let usage = log_sink.usage.lock().unwrap();
             assert_eq!(usage.len(), 4);
             assert_eq!(usage[3].request_id, "req_caller_hdr_dbg");
-            assert_eq!(usage[3].log_mode.as_deref(), Some("debug"));
+            assert_eq!(usage[3].log_mode.as_deref(), Some("normal"));
             let debug_rows = log_sink.debug.lock().unwrap();
-            assert_eq!(debug_rows.len(), 4);
-            let rec: Value = serde_json::from_str(&debug_rows[3].record_json).unwrap();
-            assert!(rec["inbound_body"].is_object());
-            assert_eq!(rec["response"]["body"]["content"][0]["text"], "hello-json");
-            assert!(
-                rec["outbound_body"].is_null(),
-                "caller x-kin-debug must never capture outbound_body when operator mode != debug"
-            );
-            assert!(
-                rec["outbound_headers"].is_null(),
-                "caller x-kin-debug must never capture outbound_headers when operator mode != debug"
-            );
+            assert_eq!(debug_rows.len(), 3);
         }
 
         // 5) Operator mode = "normal", no debug header -> usage_logs normal, no request_log_debug
@@ -8157,7 +8146,7 @@ mod tests {
             assert_eq!(usage.len(), 5);
             assert_eq!(usage[4].request_id, "req_normal_mode");
             assert_eq!(usage[4].log_mode.as_deref(), Some("normal"));
-            assert_eq!(log_sink.debug.lock().unwrap().len(), 4);
+            assert_eq!(log_sink.debug.lock().unwrap().len(), 3);
         }
 
         // 6) Operator mode = "off" -> no usage_logs, no request_log_debug, no inflight, STILL bills!
@@ -8188,7 +8177,7 @@ mod tests {
             );
             assert_eq!(
                 log_sink.debug.lock().unwrap().len(),
-                4,
+                3,
                 "logging.mode=off must skip request_log_debug"
             );
             assert_eq!(

@@ -11,13 +11,13 @@
  * (writes the previous data/request-logs/YYYY-MM-DD.jsonl format alongside).
  *
  * Env: KIN_REQUEST_LOG_MODE=off|normal|debug (default normal)
- * Per-request override: X-Kin-Debug: 1 or X-Kin-Log: debug|normal|off
+ * Request headers cannot override this operator-controlled mode.
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { redactSecrets } from '../core/security.mjs'
+import { isSensitiveKey, redactSecrets, redactSecretText } from '../core/security.mjs'
 import { sanitizeErrorDetailsForLog, sanitizeErrorToken } from '../core/errors.mjs'
 import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen, resolveStoreDb, withSavepoint } from '../db/database.mjs'
 import { usagePoolEnabled, usageRead } from '../db/sqlite-pool.mjs'
@@ -482,7 +482,8 @@ function redactHeaders(headers = {}) {
       key === 'x-api-key' ||
       key === 'x-goog-api-key' ||
       key === 'cookie' ||
-      key === 'set-cookie'
+      key === 'set-cookie' ||
+      isSensitiveKey(key)
     ) {
       out[key] = '***REDACTED***'
     } else if (key === 'x-panel-token') {
@@ -494,7 +495,6 @@ function redactHeaders(headers = {}) {
   return out
 }
 
-const SENSITIVE_KEY = /authorization|token|password|secret|cookie|api[_-]?key/i
 const SNAP_MAX_STRING = 80
 const SNAP_MAX_ARRAY = 24
 const SNAP_MAX_DEPTH = 6
@@ -543,7 +543,8 @@ export function sanitizeRequestBodySnapshot(value, opts = {}, seen = new WeakSet
   const maxDepth = opts.maxDepth ?? SNAP_MAX_DEPTH
   if (value == null) return value
   if (typeof value === 'string') {
-    return value.length > maxString ? value.slice(0, maxString) + `…[${value.length}]` : value
+    const redacted = redactSecretText(value)
+    return redacted.length > maxString ? redacted.slice(0, maxString) + `…[${redacted.length}]` : redacted
   }
   if (typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
@@ -562,7 +563,7 @@ export function sanitizeRequestBodySnapshot(value, opts = {}, seen = new WeakSet
     value.source ||
     value.image_url
   for (const [k, v] of Object.entries(value)) {
-    if (SENSITIVE_KEY.test(k)) {
+    if (isSensitiveKey(k)) {
       out[k] = '[REDACTED]'
       continue
     }
@@ -593,14 +594,18 @@ export function sanitizeRequestBodySnapshot(value, opts = {}, seen = new WeakSet
   }
   let raw = ''
   try {
-    raw = JSON.stringify(out)
+    raw = redactSecrets(out)
   } catch {
     return out
   }
   if (raw.length > (opts.maxTotalChars ?? SNAP_MAX_TOTAL)) {
     return { _truncated: true, _chars: raw.length, preview: raw.slice(0, opts.maxTotalChars ?? SNAP_MAX_TOTAL) }
   }
-  return out
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return out
+  }
 }
 
 function clampBody(obj, maxChars = 200_000) {
@@ -639,12 +644,7 @@ function debugResponse(captured) {
   }
 }
 
-export function resolveLogMode(envMode, req) {
-  const hdr = String(req?.headers?.['x-kin-log'] || '')
-    .trim()
-    .toLowerCase()
-  if (MODES.has(hdr)) return hdr
-  if (String(req?.headers?.['x-kin-debug'] || '') === '1') return 'debug'
+export function resolveLogMode(envMode, _req) {
   const base = String(envMode || 'normal')
     .trim()
     .toLowerCase()

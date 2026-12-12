@@ -5,8 +5,10 @@
 use gateway_proto::CapturedSseResponse;
 use gateway_store::{RequestDebugRow, RoutingSnapshot, UsageLogRow};
 use http::HeaderMap;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// Default maximum character count per captured inbound/outbound/response body
 /// (`KIN_REQUEST_LOG_DEBUG_CHARS`, matching `request-log.mjs:665`).
@@ -48,17 +50,15 @@ impl RequestLogMode {
     }
 }
 
-/// Effective per-request logging policy derived from operator config + request headers.
+/// Effective per-request logging policy derived exclusively from operator configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedRequestLog {
     /// Effective logging mode for this request (`off` | `normal` | `debug`).
     pub mode: RequestLogMode,
     /// Whether outbound request headers/body may be stored in `request_log_debug`.
     ///
-    /// Security invariant (matching `request-log.mjs:1029-1032`):
-    /// outbound bodies carry gateway rewrites (persona / overlay), so ONLY the
-    /// operator's configured `debug` mode may enable them — NEVER caller
-    /// `x-kin-debug: 1` or `x-kin-log: debug` headers alone.
+    /// Security invariant: outbound bodies carry gateway rewrites (persona / overlay),
+    /// so only the operator's configured `debug` mode may enable them.
     pub capture_outbound: bool,
     /// Character/byte cap for individual inbound/outbound/response body previews.
     pub max_debug_body_chars: usize,
@@ -121,35 +121,22 @@ pub fn resolve_configured_log_mode(
 /// Pure, env-injected resolver for deterministic unit tests and production use.
 pub fn resolve_request_log_with_env(
     routing: &RoutingSnapshot,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
     env_mode: Option<&str>,
     env_max_debug_chars: Option<&str>,
 ) -> ResolvedRequestLog {
     let configured = resolve_configured_log_mode(routing, env_mode);
-    let header_override = headers
-        .get("x-kin-log")
-        .and_then(|v| v.to_str().ok())
-        .and_then(RequestLogMode::parse)
-        .or_else(|| {
-            headers
-                .get("x-kin-debug")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| v.trim() == "1")
-                .map(|_| RequestLogMode::Debug)
-        });
-    let mode = header_override.unwrap_or(configured);
     let max_debug_body_chars = env_max_debug_chars
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_MAX_DEBUG_BODY_CHARS);
     ResolvedRequestLog {
-        mode,
-        capture_outbound: configured == RequestLogMode::Debug && mode == RequestLogMode::Debug,
+        mode: configured,
+        capture_outbound: configured == RequestLogMode::Debug,
         max_debug_body_chars,
     }
 }
 
-/// Resolve per-request logging policy from the live `RoutingSnapshot`, request headers,
-/// and `KIN_REQUEST_LOG_MODE` / `KIN_REQUEST_LOG_DEBUG_CHARS` environment variables.
+/// Resolve per-request logging policy from the live `RoutingSnapshot` and operator environment.
 pub fn resolve_request_log(routing: &RoutingSnapshot, headers: &HeaderMap) -> ResolvedRequestLog {
     let env_mode = std::env::var("KIN_REQUEST_LOG_MODE").ok();
     let env_max = std::env::var("KIN_REQUEST_LOG_DEBUG_CHARS").ok();
@@ -166,110 +153,73 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
-}
+const REDACTED_SECRET: &str = "***REDACTED***";
 
-fn is_bearer_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-}
-
-fn is_query_key_val_byte(b: u8) -> bool {
-    !matches!(
-        b,
-        b'&' | b'"' | b'\'' | b'\\' | b' ' | b'\t' | b'\r' | b'\n'
+static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?is)-----BEGIN(?: [A-Z0-9]+)* PRIVATE KEY-----.*?(?:-----END(?: [A-Z0-9]+)* PRIVATE KEY-----|$)",
     )
-}
+    .unwrap()
+});
+static RE_CREDENTIALED_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@").unwrap());
+static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+").unwrap()
+});
+static RE_SECRET_QUERY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)([?&](?:api[_-]?key|key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|credential)=)[^&#"'\\\s]+"#,
+    )
+    .unwrap()
+});
+static RE_SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:^|[,{;\s])["']?(?:authorization|password|passwd|passphrase|secret|credentials?|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?(?:token|key)|client[_-]?secret|[a-z][a-z0-9_-]{0,127}token|token)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;&}\s]+)"#,
+    )
+    .unwrap()
+});
+static RE_KNOWN_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:",
+        r"sk-[A-Za-z0-9_-]{8,}",
+        r"|(?:rk|pk)_live_[A-Za-z0-9]{16,}",
+        r"|[a-z]{2,4}_sk_[A-Za-z0-9_-]{20,}",
+        r"|gh[pousr]_[A-Za-z0-9]{30,}",
+        r"|github_pat_[A-Za-z0-9_]{36,}",
+        r"|glpat-[A-Za-z0-9_-]{20,}",
+        r"|AIza[0-9A-Za-z_-]{24,}",
+        r"|xox[abposr]-[0-9A-Za-z-]{10,}",
+        r"|(?:AKIA|ASIA)[0-9A-Z]{16}",
+        r"|(?:hf|gsk)_[A-Za-z0-9]{24,}",
+        r"|xai-[A-Za-z0-9_-]{24,}",
+        r"|npm_[A-Za-z0-9]{30,}",
+        r"|ya29\.[A-Za-z0-9_-]{20,}",
+        r"|1//[0-9A-Za-z_-]{16,}",
+        r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        r")\b",
+    ))
+    .unwrap()
+});
 
-/// Mask credential-shaped substrings matching `src/lib/core/security.mjs:19-26` (`redactSecrets`):
-/// - `sk-ant-[a-zA-Z0-9-]{8,}` -> `<first 14 chars>***REDACTED***`
-/// - `sk-(?:kin|vm)-[a-fA-F0-9]{8,}` -> `<first 10 chars>***REDACTED***`
-/// - `Bearer\s+[A-Za-z0-9._-]+` -> `Bearer ***REDACTED***`
-/// - `([?&]key=)[^&"'\s\\]+` -> `$1***REDACTED***`
+/// Mask structured-text assignments, private keys, credentialed URLs, and common token families.
 pub fn redact_secrets_str(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        let rest = &bytes[i..];
-
-        // 1. sk-ant-[a-zA-Z0-9-]{8,}
-        if starts_with_ascii_ci(rest, b"sk-ant-") {
-            let mut end = 7;
-            while end < rest.len() && (rest[end].is_ascii_alphanumeric() || rest[end] == b'-') {
-                end += 1;
-            }
-            if end - 7 >= 8 {
-                let keep = end.min(14);
-                out.push_str(&input[i..i + keep]);
-                out.push_str("***REDACTED***");
-                i += end;
-                continue;
-            }
-        }
-
-        // 2. sk-(?:kin|vm)-[a-fA-F0-9]{8,}
-        if starts_with_ascii_ci(rest, b"sk-kin-") || starts_with_ascii_ci(rest, b"sk-vm-") {
-            let prefix_len = if starts_with_ascii_ci(rest, b"sk-kin-") {
-                7
-            } else {
-                6
-            };
-            let mut end = prefix_len;
-            while end < rest.len() && rest[end].is_ascii_hexdigit() {
-                end += 1;
-            }
-            if end - prefix_len >= 8 {
-                let keep = end.min(10);
-                out.push_str(&input[i..i + keep]);
-                out.push_str("***REDACTED***");
-                i += end;
-                continue;
-            }
-        }
-
-        // 3. Bearer\s+[A-Za-z0-9._-]+
-        if starts_with_ascii_ci(rest, b"bearer") {
-            let mut ws = 6;
-            while ws < rest.len() && rest[ws].is_ascii_whitespace() {
-                ws += 1;
-            }
-            if ws > 6 {
-                let mut end = ws;
-                while end < rest.len() && is_bearer_token_byte(rest[end]) {
-                    end += 1;
-                }
-                if end > ws {
-                    out.push_str("Bearer ***REDACTED***");
-                    i += end;
-                    continue;
-                }
-            }
-        }
-
-        // 4. ([?&]key=)[^&"'\s\\]+
-        if (rest[0] == b'?' || rest[0] == b'&') && starts_with_ascii_ci(&rest[1..], b"key=") {
-            let mut end = 5;
-            while end < rest.len() && is_query_key_val_byte(rest[end]) {
-                end += 1;
-            }
-            if end > 5 {
-                out.push_str(&input[i..i + 5]);
-                out.push_str("***REDACTED***");
-                i += end;
-                continue;
-            }
-        }
-
-        // Advance safely by one UTF-8 scalar.
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
+    let out = RE_PEM_PRIVATE_KEY.replace_all(input, REDACTED_SECRET);
+    let out = RE_CREDENTIALED_URL.replace_all(&out, "$1***REDACTED***@");
+    let out = RE_BEARER.replace_all(&out, "Bearer ***REDACTED***");
+    let out = RE_SECRET_QUERY.replace_all(&out, "$1***REDACTED***");
+    let out = RE_SECRET_ASSIGNMENT.replace_all(&out, |captures: &regex::Captures<'_>| {
+        let secret = &captures[2];
+        let quote = match secret.as_bytes().first() {
+            Some(b'"') => "\"",
+            Some(b'\'') => "'",
+            _ if captures[1].trim_end().ends_with(':') => "\"",
+            _ => "",
+        };
+        format!("{}{quote}{REDACTED_SECRET}{quote}", &captures[1])
+    });
+    RE_KNOWN_SECRET
+        .replace_all(&out, REDACTED_SECRET)
+        .into_owned()
 }
 
 fn is_sensitive_header(lower_key: &str) -> bool {
@@ -288,7 +238,7 @@ fn is_sensitive_header(lower_key: &str) -> bool {
 }
 
 fn redact_header_value(lower_key: &str, raw_value: &str) -> String {
-    if is_sensitive_header(lower_key) {
+    if is_sensitive_header(lower_key) || is_sensitive_body_key(lower_key) {
         "***REDACTED***".to_owned()
     } else {
         let masked = redact_secrets_str(raw_value);
@@ -344,7 +294,7 @@ pub fn redact_headers_json(raw: &Value) -> Option<Map<String, Value>> {
         if key.is_empty() {
             continue;
         }
-        if is_sensitive_header(&key) {
+        if is_sensitive_header(&key) || is_sensitive_body_key(&key) {
             out.insert(key, Value::String("***REDACTED***".to_owned()));
         } else if let Some(s) = v.as_str() {
             out.insert(key.clone(), Value::String(redact_header_value(&key, s)));
@@ -435,15 +385,95 @@ fn redact_image_payloads_depth(value: &Value, depth: usize) -> Value {
 }
 
 fn is_sensitive_body_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower.contains("authorization")
-        || lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("secret")
-        || lower.contains("cookie")
-        || lower.contains("api_key")
-        || lower.contains("api-key")
-        || lower.contains("apikey")
+    let mut normalized = String::with_capacity(key.len() + 4);
+    for ch in key.chars() {
+        if ch.is_ascii_uppercase() {
+            if !normalized.is_empty() && !normalized.ends_with('_') {
+                normalized.push('_');
+            }
+            normalized.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            normalized.push(ch.to_ascii_lowercase());
+        } else if !normalized.is_empty() && !normalized.ends_with('_') {
+            normalized.push('_');
+        }
+    }
+    let normalized = normalized.trim_matches('_');
+    let compact: String = normalized.chars().filter(|ch| *ch != '_').collect();
+    if [
+        "apikey",
+        "privatekey",
+        "clientsecret",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authtoken",
+    ]
+    .contains(&compact.as_str())
+    {
+        return true;
+    }
+    if normalized == "token" || normalized.ends_with("_token") {
+        return true;
+    }
+    [
+        "authorization",
+        "proxy_authorization",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "cookie",
+        "set_cookie",
+        "credential",
+        "credentials",
+        "private_key",
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "bearer_token",
+        "session_token",
+        "session_key",
+        "client_secret",
+        "oauth_client_secret",
+    ]
+    .iter()
+    .any(|phrase| {
+        normalized == *phrase
+            || normalized.starts_with(&format!("{phrase}_"))
+            || normalized.ends_with(&format!("_{phrase}"))
+            || normalized.contains(&format!("_{phrase}_"))
+    })
+}
+
+fn redact_secret_values(value: &Value, depth: usize) -> Value {
+    if depth >= REDACT_MAX_DEPTH {
+        return Value::String("[MaxDepth]".to_owned());
+    }
+    match value {
+        Value::String(s) => Value::String(redact_secrets_str(s)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_secret_values(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (key, nested) in map {
+                let value = if is_sensitive_body_key(key) {
+                    Value::String(REDACTED_SECRET.to_owned())
+                } else {
+                    redact_secret_values(nested, depth + 1)
+                };
+                out.insert(key.clone(), value);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Produce a compact sanitized snapshot of an inbound request body
@@ -451,16 +481,15 @@ fn is_sensitive_body_key(key: &str) -> bool {
 pub fn sanitize_request_body_snapshot(value: &Value) -> Value {
     let snap = sanitize_snapshot_inner(value, 0);
     if let Ok(raw) = serde_json::to_string(&snap) {
-        let masked = redact_secrets_str(&raw);
-        let char_len = masked.chars().count();
+        let char_len = raw.chars().count();
         if char_len > SNAP_MAX_TOTAL {
             return json!({
                 "_truncated": true,
                 "_chars": char_len,
-                "preview": truncate_chars(&masked, SNAP_MAX_TOTAL),
+                "preview": truncate_chars(&raw, SNAP_MAX_TOTAL),
             });
         }
-        if let Ok(parsed) = serde_json::from_str::<Value>(&masked) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             return parsed;
         }
     }
@@ -471,14 +500,15 @@ fn sanitize_snapshot_inner(value: &Value, depth: usize) -> Value {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
         Value::String(s) => {
-            let char_len = s.chars().count();
+            let redacted = redact_secrets_str(s);
+            let char_len = redacted.chars().count();
             if char_len > SNAP_MAX_STRING {
                 Value::String(format!(
                     "{}…[{char_len}]",
-                    truncate_chars(s, SNAP_MAX_STRING)
+                    truncate_chars(&redacted, SNAP_MAX_STRING)
                 ))
             } else {
-                Value::String(s.clone())
+                Value::String(redacted)
             }
         }
         Value::Array(arr) => {
@@ -509,7 +539,7 @@ fn sanitize_snapshot_inner(value: &Value, depth: usize) -> Value {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 if is_sensitive_body_key(k) {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
+                    out.insert(k.clone(), Value::String(REDACTED_SECRET.to_owned()));
                     continue;
                 }
                 if k == "encrypted_content" {
@@ -676,9 +706,9 @@ pub fn summarize_body(body: &Value) -> Value {
 /// Redact images & secrets and clamp serialized JSON body to `max_chars`
 /// (`clampBody` parity in `request-log.mjs:606-621`).
 pub fn clamp_debug_body(value: &Value, max_chars: usize) -> (Value, bool) {
-    let cleaned = redact_image_payloads(value);
+    let cleaned = redact_secret_values(&redact_image_payloads(value), 0);
     let raw = match serde_json::to_string(&cleaned) {
-        Ok(s) => redact_secrets_str(&s),
+        Ok(s) => s,
         Err(_) => r#"{"error":"redact_failed"}"#.to_owned(),
     };
     let char_len = raw.chars().count();
@@ -776,11 +806,13 @@ impl DebugResponseCapture {
             } else {
                 String::from_utf8_lossy(&self.buf).into_owned()
             };
-        let redacted = redact_secrets_str(&raw_text);
         let body = if !self.truncated {
-            serde_json::from_str::<Value>(&redacted).unwrap_or(Value::String(redacted))
+            match serde_json::from_str::<Value>(&raw_text) {
+                Ok(parsed) => redact_secret_values(&parsed, 0),
+                Err(_) => Value::String(redact_secrets_str(&raw_text)),
+            }
         } else {
-            Value::String(redacted)
+            Value::String(redact_secrets_str(&raw_text))
         };
         json!({
             "status": self.status,
@@ -990,7 +1022,7 @@ mod tests {
         assert_eq!(r.mode, RequestLogMode::Debug);
         assert!(r.capture_outbound);
 
-        // 3. Caller x-kin-debug: 1 enables debug for inbound/response ONLY (capture_outbound = false!).
+        // 3. Caller headers cannot elevate normal mode into durable body logging.
         let mut caller_dbg = HeaderMap::new();
         caller_dbg.insert("x-kin-debug", HeaderValue::from_static("1"));
         let r = resolve_request_log_with_env(
@@ -999,22 +1031,19 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(r.mode, RequestLogMode::Debug);
-        assert!(
-            !r.capture_outbound,
-            "caller x-kin-debug header must NEVER enable capture_outbound"
-        );
+        assert_eq!(r.mode, RequestLogMode::Normal);
+        assert!(!r.capture_outbound);
 
-        // 4. Caller x-kin-log: debug also must NEVER enable capture_outbound.
+        // 4. Caller x-kin-log cannot override an operator-disabled logger.
         let mut caller_hdr = HeaderMap::new();
         caller_hdr.insert("x-kin-log", HeaderValue::from_static("debug"));
         let r = resolve_request_log_with_env(
-            &routing_with_mode(Some("normal"), 1),
+            &routing_with_mode(Some("off"), 1),
             &caller_hdr,
             None,
             None,
         );
-        assert_eq!(r.mode, RequestLogMode::Debug);
+        assert_eq!(r.mode, RequestLogMode::Off);
         assert!(!r.capture_outbound);
 
         // 5. Boot env KIN_REQUEST_LOG_MODE wins at version <= 1, Panel hot-update (version > 1) wins after.
@@ -1037,15 +1066,18 @@ mod tests {
 
     #[test]
     fn redact_secrets_and_headers_masks_all_credential_shapes() {
-        let s = "Bearer eyJabc.def-1 sk-ant-api03-secret1234567890 sk-kin-abcdef1234567890 https://x?key=AIzaSecret&ok=1";
+        let s = "Bearer eyJabc.def-1 sk-ant-api03-secret1234567890 sk-kin-abcdef1234567890 https://alice:hunter2@x.test/path?key=AIzaSecret&ok=1 refresh_token=oauth-secret -----BEGIN PRIVATE KEY-----\nPEMSECRET\n-----END PRIVATE KEY----- AKIAABCDEFGHIJKLMNOP";
         let masked = redact_secrets_str(s);
         assert!(!masked.contains("eyJabc"));
         assert!(!masked.contains("secret1234567890"));
         assert!(!masked.contains("abcdef1234567890"));
         assert!(!masked.contains("AIzaSecret"));
+        assert!(!masked.contains("alice"));
+        assert!(!masked.contains("hunter2"));
+        assert!(!masked.contains("oauth-secret"));
+        assert!(!masked.contains("PEMSECRET"));
+        assert!(!masked.contains("AKIAABCDEFGHIJKLMNOP"));
         assert!(masked.contains("Bearer ***REDACTED***"));
-        assert!(masked.contains("sk-ant-api03-s***REDACTED***"));
-        assert!(masked.contains("sk-kin-abc***REDACTED***"));
         assert!(masked.contains("?key=***REDACTED***&ok=1"));
 
         let mut hdrs = HeaderMap::new();
@@ -1059,12 +1091,17 @@ mod tests {
         );
         hdrs.insert("x-goog-api-key", HeaderValue::from_static("AIzaSySecret"));
         hdrs.insert("cookie", HeaderValue::from_static("kin_panel_token=abc"));
+        hdrs.insert(
+            "x-corp-token",
+            HeaderValue::from_static("organization-specific-token"),
+        );
         hdrs.insert("user-agent", HeaderValue::from_static("claude-cli/2.1"));
         let red = redact_header_map(&hdrs);
         assert_eq!(red["authorization"], "***REDACTED***");
         assert_eq!(red["x-api-key"], "***REDACTED***");
         assert_eq!(red["x-goog-api-key"], "***REDACTED***");
         assert_eq!(red["cookie"], "***REDACTED***");
+        assert_eq!(red["x-corp-token"], "***REDACTED***");
         assert_eq!(red["user-agent"], "claude-cli/2.1");
     }
 
@@ -1094,6 +1131,12 @@ mod tests {
             "model": "claude-sonnet-4-6",
             "stream": false,
             "max_tokens": 128,
+            "metadata": {
+                "label": "preserved",
+                "password": "generic-password",
+                "refreshToken": "oauth-refresh-value",
+                "custom_token": "organization-specific-token"
+            },
             "messages": [{
                 "role": "user",
                 "content": [
@@ -1112,7 +1155,7 @@ mod tests {
         let resp_cap = DebugResponseCapture::from_bytes(
             200,
             &resp_hdrs,
-            br#"{"id":"msg_1","content":[{"type":"text","text":"hello"}]}"#,
+            br#"{"id":"msg_1","content":[{"type":"text","text":"hello"}],"refresh_token":"response-secret"}"#,
             200_000,
         );
 
@@ -1143,6 +1186,20 @@ mod tests {
         assert_eq!(parsed["log_mode"], "debug");
         assert_eq!(parsed["headers"]["x-api-key"], "***REDACTED***");
         assert_eq!(parsed["headers"]["user-agent"], "test-agent");
+        assert_eq!(parsed["inbound_body"]["max_tokens"], 128);
+        assert_eq!(parsed["inbound_body"]["metadata"]["label"], "preserved");
+        assert_eq!(
+            parsed["inbound_body"]["metadata"]["password"],
+            "***REDACTED***"
+        );
+        assert_eq!(
+            parsed["inbound_body"]["metadata"]["refreshToken"],
+            "***REDACTED***"
+        );
+        assert_eq!(
+            parsed["inbound_body"]["metadata"]["custom_token"],
+            "***REDACTED***"
+        );
         assert_eq!(
             parsed["inbound_body"]["messages"][0]["content"][0]["text"],
             "Bearer ***REDACTED***"
@@ -1163,8 +1220,12 @@ mod tests {
         );
         assert_eq!(parsed["response"]["status"], 200);
         assert_eq!(parsed["response"]["body"]["id"], "msg_1");
+        assert_eq!(
+            parsed["response"]["body"]["refresh_token"],
+            "***REDACTED***"
+        );
 
-        // Caller header-only debug mode (`capture_outbound == false`): outbound MUST be null!
+        // An explicit non-outbound debug policy still suppresses gateway rewrite data.
         let caller_cfg = ResolvedRequestLog {
             mode: RequestLogMode::Debug,
             capture_outbound: false,

@@ -955,6 +955,7 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "reqwest",
+ "regex",
  "ring",
  "rustls",
  "rustls-pki-types",
