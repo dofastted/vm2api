@@ -3879,6 +3879,8 @@ async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
+    inflight: InflightGuard,
+    req_deadline: tokio::time::Instant,
     spec: ActionBillingLogSpec<'_>,
 ) {
     let ActionBillingLogSpec {
@@ -3931,20 +3933,35 @@ async fn record_action_billing_and_log(
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
     if status < 300 && (actual_cost > 0.0 || api_key.effective_quota_requests() > 0) {
         let force_sync = should_force_sync_flush_for_request(api_key, actual_cost, 1, now_ms);
-        let _ = dp
-            .auth_store
-            .record_billing_delta(BillingDelta {
-                api_key_id: api_key.id.clone(),
-                requests: 1,
-                tokens_in: 0,
-                tokens_out: 0,
-                cache_read: 0,
-                cache_write: 0,
-                cost_usd: actual_cost,
-                now_ms,
-                force_sync_flush: force_sync,
-            })
-            .await;
+        let delta = BillingDelta {
+            api_key_id: api_key.id.clone(),
+            requests: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_usd: actual_cost,
+            now_ms,
+            force_sync_flush: force_sync,
+        };
+        let staged = dp.auth_store.stage_billing_overlay(&delta);
+        let auth_store = Arc::clone(&dp.auth_store);
+        let mut billing_task = tokio::spawn(async move {
+            let _inflight = inflight;
+            let _ = auth_store
+                .record_billing_delta_with_stage(delta, staged)
+                .await;
+        });
+        const MAX_PRE_RESPONSE_BILLING_WAIT_MS: u64 = 500;
+        let billing_wait_until = std::cmp::min(
+            req_deadline,
+            tokio::time::Instant::now() + Duration::from_millis(MAX_PRE_RESPONSE_BILLING_WAIT_MS),
+        );
+        if tokio::time::Instant::now() < billing_wait_until {
+            let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
+        }
+    } else {
+        drop(inflight);
     }
 
     let log_cfg = resolve_request_log(&dp.fleet_store.routing(), headers);
@@ -4592,7 +4609,7 @@ async fn handle_alpha_search_inner(
     dp: &GatewayDataPlane,
     req_id: CompactString,
     req: Request,
-    _inflight: InflightGuard,
+    inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
     let (parts, plain_bytes) = match read_decompressed_request_parts(state, dp, req).await {
@@ -4611,11 +4628,12 @@ async fn handle_alpha_search_inner(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let _conc =
+    let mut conc = Some(
         match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
             Ok(p) => p,
             Err(resp) => return resp,
-        };
+        },
+    );
 
     let group_type = api_key.effective_group_type();
     if !matches!(group_type, "all" | "openai") {
@@ -4650,6 +4668,9 @@ async fn handle_alpha_search_inner(
     }
 
     let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let action_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
     if routing
         .raw
         .get("codex")
@@ -4751,10 +4772,13 @@ async fn handle_alpha_search_inner(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    drop(conc.take());
     record_action_billing_and_log(
         dp,
         &api_key,
         &parts.headers,
+        inflight,
+        action_deadline,
         ActionBillingLogSpec {
             request_id: &req_id,
             method: "POST",
@@ -4890,11 +4914,12 @@ async fn handle_images_inner(
     let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
     let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
 
-    let _conc =
+    let mut conc = Some(
         match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
             Ok(p) => p,
             Err(resp) => return resp,
-        };
+        },
+    );
 
     if !api_key.is_master_session()
         && !api_key.allowed_models.is_empty()
@@ -5417,10 +5442,13 @@ async fn handle_images_inner(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
+        drop(conc.take());
         record_action_billing_and_log(
             dp,
             &api_key,
             &parts.headers,
+            inflight,
+            action_deadline,
             ActionBillingLogSpec {
                 request_id: &req_id,
                 method: "POST",
@@ -5568,6 +5596,9 @@ async fn handle_images_inner(
     } else {
         "images_generate"
     };
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let action_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
@@ -5619,10 +5650,13 @@ async fn handle_images_inner(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    drop(conc.take());
     record_action_billing_and_log(
         dp,
         &api_key,
         &parts.headers,
+        inflight,
+        action_deadline,
         ActionBillingLogSpec {
             request_id: &req_id,
             method: "POST",

@@ -412,6 +412,7 @@ pub struct GatewayCache {
     state_slot: RwLock<Option<Arc<RedisSlot>>>,
     listeners: RwLock<Vec<InvalidationListener>>,
     invalidations: AtomicU64,
+    invalidate_epoch: Arc<AtomicU64>,
 }
 
 impl GatewayCache {
@@ -457,6 +458,7 @@ impl GatewayCache {
             state_slot: RwLock::new(state_slot),
             listeners: RwLock::new(Vec::new()),
             invalidations: AtomicU64::new(0),
+            invalidate_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -794,6 +796,7 @@ impl GatewayCache {
     /// Clear all L1 caches, reset epoch sync timestamps, and broadcast `ALL_CACHE_PREFIXES`
     /// to local listeners after a Redis / PG-NOTIFY reconnect so no stale entries survive a partition.
     pub fn invalidate_all_after_reconnect(&self, reason: &str) -> usize {
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         let mut removed = self.l1.len() + self.neg_l1.len();
         self.l1.clear();
         self.neg_l1.clear();
@@ -838,6 +841,7 @@ impl GatewayCache {
         if clean_keys.is_empty() && clean_prefixes.is_empty() && payload.epochs.is_empty() {
             return 0;
         }
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
 
         let mut removed = 0usize;
         for k in &clean_keys {
@@ -1124,6 +1128,7 @@ impl GatewayCache {
     }
 
     pub fn delete_l1(&self, key: &str) -> bool {
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         self.l1.remove(key).is_some()
     }
 
@@ -1206,6 +1211,7 @@ impl GatewayCache {
         if let Some(val) = self.get_l1::<T>(key) {
             return Some(val);
         }
+        let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let mut conn = self.redis_connection()?;
         let rkey = self.resolve_redis_key(key, extra_prefixes).await;
         let pipe_res: Option<(Option<String>, i64)> = self
@@ -1222,7 +1228,7 @@ impl GatewayCache {
         match pipe_res {
             Some((Some(raw), pttl)) => match serde_json::from_str::<T>(&raw) {
                 Ok(parsed) => {
-                    if pttl != -2 {
+                    if pttl != -2 && self.invalidate_epoch.load(Ordering::Acquire) == ep_before {
                         let backfill_ttl = if pttl > 0 {
                             Duration::from_millis(pttl as u64).min(max_l1_ttl)
                         } else {
@@ -1255,19 +1261,33 @@ impl GatewayCache {
         l2_ttl: Duration,
         extra_prefixes: &[&str],
     ) {
+        let _ = self
+            .set_checked(key, value, l1_ttl, l2_ttl, extra_prefixes)
+            .await;
+    }
+
+    /// Write to L1 and epoch-versioned L2 Redis, returning `false` when L2 is configured but unreachable/errors.
+    pub async fn set_checked<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+    ) -> bool {
         let Ok(json) = serde_json::to_string(value) else {
-            return;
+            return false;
         };
         self.set_l1_raw(key, json.clone(), l1_ttl);
-        if l2_ttl.is_zero() {
-            return;
+        if l2_ttl.is_zero() || !self.is_redis_configured() {
+            return true;
         }
         let Some(mut conn) = self.redis_connection() else {
-            return;
+            return false;
         };
         let rkey = self.resolve_redis_key(key, extra_prefixes).await;
         let px = l2_ttl.as_millis().max(1) as u64;
-        let _: Option<()> = self
+        let set_res: Option<()> = self
             .redis_op(async {
                 redis::cmd("SET")
                     .arg(&rkey)
@@ -1278,19 +1298,28 @@ impl GatewayCache {
                     .await
             })
             .await;
+        set_res.is_some()
     }
 
     /// Invalidate a single exact key in L1 (positive + negative) and best-effort delete in L2 Redis.
     pub async fn invalidate_key(&self, key: &str, extra_prefixes: &[&str]) {
+        let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+    }
+
+    /// Invalidate a single exact key in L1 and delete in L2 Redis, returning `false` if L2 delete fails.
+    pub async fn invalidate_key_checked(&self, key: &str, extra_prefixes: &[&str]) -> bool {
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         self.delete_l1(key);
         self.delete_neg_cached(key);
         if let Some(hash) = key.strip_prefix("apikey:auth:") {
             self.delete_neg_cached(hash);
         }
-        if let Some(mut conn) = self.redis_connection() {
+        let l2_ok = if !self.is_redis_configured() {
+            true
+        } else if let Some(mut conn) = self.redis_connection() {
             let rkey = self.resolve_redis_key(key, extra_prefixes).await;
             let raw_rkey = self.redis_key(key);
-            let _: Option<()> = self
+            let del_res: Option<()> = self
                 .redis_op(async {
                     if rkey == raw_rkey {
                         redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await
@@ -1303,8 +1332,13 @@ impl GatewayCache {
                     }
                 })
                 .await;
-        }
+            del_res.is_some()
+        } else {
+            false
+        };
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         self.invalidations.fetch_add(1, Ordering::Relaxed);
+        l2_ok
     }
 
     /// Async prefix invalidation: bumps local & Redis prefix epochs (`INCR vm2api:epoch:<prefix>`),
@@ -1314,34 +1348,49 @@ impl GatewayCache {
         prefixes: &[String],
         reason: Option<&str>,
     ) -> usize {
+        self.invalidate_prefixes_async_checked(prefixes, reason)
+            .await
+            .0
+    }
+
+    /// Async prefix invalidation returning `(local_removed, l2_ok)`.
+    pub async fn invalidate_prefixes_async_checked(
+        &self,
+        prefixes: &[String],
+        reason: Option<&str>,
+    ) -> (usize, bool) {
         let removed = self.invalidate_prefixes(prefixes, reason);
-        if let Some(mut conn) = self.redis_connection() {
-            if !prefixes.is_empty() {
-                let non_empty: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
-                if !non_empty.is_empty() {
-                    let mut pipe = redis::pipe();
-                    for p in &non_empty {
-                        pipe.cmd("INCR").arg(self.epoch_redis_key(p));
-                    }
-                    let vals: Option<Vec<i64>> = self
-                        .redis_op(async { pipe.query_async(&mut conn).await })
-                        .await;
-                    if let Some(vals) = vals {
-                        let now = Instant::now();
-                        for (p, ep) in non_empty.into_iter().zip(vals.into_iter()) {
-                            self.epochs.insert(
-                                p.clone(),
-                                EpochEntry {
-                                    epoch: ep.max(1) as u64,
-                                    synced_at: Some(now),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+        let non_empty: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
+        if non_empty.is_empty() || !self.is_redis_configured() {
+            return (removed, true);
         }
-        removed
+        let Some(mut conn) = self.redis_connection() else {
+            return (removed, false);
+        };
+        let mut pipe = redis::pipe();
+        for p in &non_empty {
+            pipe.cmd("INCR").arg(self.epoch_redis_key(p));
+        }
+        let vals: Option<Vec<i64>> = self
+            .redis_op(async { pipe.query_async(&mut conn).await })
+            .await;
+        let l2_ok = if let Some(vals) = vals {
+            let now = Instant::now();
+            for (p, ep) in non_empty.into_iter().zip(vals.into_iter()) {
+                self.epochs.insert(
+                    p.clone(),
+                    EpochEntry {
+                        epoch: ep.max(1) as u64,
+                        synced_at: Some(now),
+                    },
+                );
+            }
+            true
+        } else {
+            false
+        };
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+        (removed, l2_ok)
     }
 
     fn evict_l1_by_prefix(&self, prefix: &str) -> usize {
@@ -1396,6 +1445,7 @@ impl GatewayCache {
 
 impl CacheInvalidator for GatewayCache {
     fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
+        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         let mut removed = 0usize;
         let clean: Vec<String> = prefixes
             .iter()

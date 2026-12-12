@@ -9119,3 +9119,478 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     codex_srv.abort();
     gem_srv.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages_overlay() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow,
+        VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CodexUdsClient, CragUdsClient,
+        FailoverRunner, PriceCatalog,
+    };
+    use parking_lot::RwLock;
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::UnixListener;
+
+    struct AllowAll;
+    impl CragLicenseVerifier for AllowAll {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct Fleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: RwLock<Arc<RoutingSnapshot>>,
+    }
+    impl FleetSnapshotStore for Fleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing.read())
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    struct SlowActionAuth {
+        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
+        overlay_req_used: Mutex<HashMap<String, i64>>,
+        persisted_req_used: Mutex<HashMap<String, i64>>,
+        active_conc: Arc<AtomicUsize>,
+        billing_done: Arc<AtomicUsize>,
+        billing_entered_count: Arc<AtomicUsize>,
+        billing_entered: Arc<tokio::sync::Notify>,
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl AuthStore for SlowActionAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            let Some(mut rec) = self.keys.lock().unwrap().get(raw_key).cloned() else {
+                return Ok(None);
+            };
+            let persisted = *self
+                .persisted_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            let overlay = *self
+                .overlay_req_used
+                .lock()
+                .unwrap()
+                .get(rec.id.as_str())
+                .unwrap_or(&0);
+            rec.quota_requests_used = rec.effective_quota_requests_used() + persisted + overlay;
+            let limit = rec.effective_quota_requests();
+            if limit > 0 && rec.quota_requests_used >= limit {
+                rec.status = CompactString::const_new("quota_exhausted");
+            }
+            Ok(Some(rec))
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            let cur = self.active_conc.load(Ordering::SeqCst);
+            if max > 0 && cur >= max as usize {
+                return Err(StoreError::ConcurrencyLimitExceeded {
+                    key_id: key_id.to_owned(),
+                    max,
+                });
+            }
+            self.active_conc.fetch_add(1, Ordering::SeqCst);
+            let active_drop = Arc::clone(&self.active_conc);
+            Ok(ConcurrencyPermit::new(
+                key_id,
+                "slot-action",
+                Some(Box::new(move || {
+                    active_drop.fetch_sub(1, Ordering::SeqCst);
+                })),
+            ))
+        }
+        fn stage_billing_overlay(&self, delta: &BillingDelta) -> bool {
+            let mut map = self.overlay_req_used.lock().unwrap();
+            *map.entry(delta.api_key_id.to_string()).or_insert(0) += delta.requests as i64;
+            true
+        }
+        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+            let staged = self.stage_billing_overlay(&delta);
+            self.record_billing_delta_with_stage(delta, staged).await
+        }
+        async fn record_billing_delta_with_stage(
+            &self,
+            delta: BillingDelta,
+            already_staged: bool,
+        ) -> Result<(), StoreError> {
+            if !already_staged {
+                let _ = self.stage_billing_overlay(&delta);
+            }
+            self.billing_entered_count.fetch_add(1, Ordering::SeqCst);
+            self.billing_entered.notify_waiters();
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            {
+                let mut persisted = self.persisted_req_used.lock().unwrap();
+                *persisted.entry(delta.api_key_id.to_string()).or_insert(0) +=
+                    delta.requests as i64;
+            }
+            {
+                let mut overlay = self.overlay_req_used.lock().unwrap();
+                let entry = overlay.entry(delta.api_key_id.to_string()).or_insert(0);
+                *entry = (*entry - delta.requests as i64).max(0);
+            }
+            self.billing_done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    let tmp = TempDir::new("p2-action-slow-billing");
+    let codex_sock = tmp.path.join("codex-kernel.sock");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h_srv = Arc::clone(&hits);
+    let listener = UnixListener::bind(&codex_sock).unwrap();
+    let srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/ops/{op}",
+            post(move || {
+                let h = Arc::clone(&h_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"results":[]}"#))
+                        .unwrap()
+                }
+            }),
+        );
+        while let Ok((stream, _)) = listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let mut vms = HashMap::new();
+    vms.insert(
+        "cvm-1".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("cvm-1"),
+            node_key: CompactString::const_new("codex_vm:cvm-1"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("crag"),
+            kernel_socket: Some(codex_sock),
+            account_id: Some(CompactString::const_new("acct_1")),
+            plan_tier: Some(CompactString::const_new("plus")),
+            schedulable: true,
+            proxy_ready: true,
+            model_denied_until: BTreeMap::new(),
+            model_states: BTreeMap::new(),
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(Fleet {
+        vms,
+        routing: RwLock::new(Arc::new(RoutingSnapshot {
+            version: 1,
+            loaded_at_ms: 1,
+            raw: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "first_byte_timeout_ms": 2000,
+                    "stream_idle_timeout_ms": 2000,
+                    "total_retry_deadline_ms": 5000
+                }
+            }),
+        })),
+    });
+
+    let active_conc = Arc::new(AtomicUsize::new(0));
+    let billing_done = Arc::new(AtomicUsize::new(0));
+    let billing_entered_count = Arc::new(AtomicUsize::new(0));
+    let billing_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mut keys = HashMap::new();
+    keys.insert(
+        "sk-action-slow".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_action_slow"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            max_concurrency: Some(1),
+            quota_requests: 10,
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "sk-action-capped".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_action_capped"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            max_concurrency: Some(1),
+            quota_requests: 1,
+            quota_requests_used: 0,
+            ..Default::default()
+        },
+    );
+    let auth: Arc<dyn AuthStore> = Arc::new(SlowActionAuth {
+        keys: Mutex::new(keys),
+        overlay_req_used: Mutex::new(HashMap::new()),
+        persisted_req_used: Mutex::new(HashMap::new()),
+        active_conc: Arc::clone(&active_conc),
+        billing_done: Arc::clone(&billing_done),
+        billing_entered_count: Arc::clone(&billing_entered_count),
+        billing_entered: Arc::clone(&billing_entered),
+        gate_open: Arc::clone(&gate_open),
+        gate_notify: Arc::clone(&gate_notify),
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-action-slow"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm-1"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm-1"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowAll),
+    ));
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            api_direct,
+        )
+        .with_codex_client(codex_client),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::clone(&handover),
+            DataplaneMode::All,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    // 1. Slow billing on `POST /v1/alpha/search` drops concurrency permit immediately,
+    //    returns HTTP 200 within the bounded (~500ms) pre-commit wait, and keeps InflightGuard active.
+    let app1 = app.clone();
+    let t0 = std::time::Instant::now();
+    let req1 = tokio::spawn(async move {
+        app1.oneshot(
+            Request::post("/v1/alpha/search")
+                .header("x-api-key", "sk-action-slow")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","query":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    while billing_entered_count.load(Ordering::SeqCst) < 1 {
+        let notified = billing_entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if billing_entered_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        notified.await;
+    }
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    let resp1 = req1.await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "expected bounded pre-commit wait on /v1/alpha/search, elapsed={:?}",
+        t0.elapsed()
+    );
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 0);
+    assert_eq!(handover.in_flight_count(), 1);
+
+    let mut drain_fut = Box::pin(handover.wait_inflight_drain(Duration::from_secs(2)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut drain_fut)
+            .await
+            .is_err(),
+        "wait_inflight_drain must block while detached Action billing task is still running"
+    );
+
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(drain_fut.await);
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 1);
+
+    // 2. With gate closed again, synchronous staging ensures `quota_requests=1` blocks a follow-up request.
+    gate_open.store(false, Ordering::SeqCst);
+    let hits_before = hits.load(Ordering::SeqCst);
+    let cap1 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/alpha/search")
+                .header("x-api-key", "sk-action-capped")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","query":"cap-1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap1.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 1);
+
+    let cap2 = app
+        .oneshot(
+            Request::post("/v1/alpha/search")
+                .header("x-api-key", "sk-action-capped")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","query":"cap-2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before + 1);
+
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 2);
+
+    srv.abort();
+}
