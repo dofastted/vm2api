@@ -2,7 +2,7 @@
 
 > **Legacy 迁移说明**：当前 Node 侧旧风控前置链路（`unified-pre-dispatch`、`intercept-gate` 等）已归为 Legacy，计划在 **`1.5.15`（`v1.5.150` 系列）版本之后全面下线**（由 Rust 统一风控引擎承接）；可选内容脱敏 sidecar `kin-redact`（`redact/`）默认关闭，过渡期按需保留。
 
-适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认关时返回 404）开启后也复用同一套前置关卡。
+适用于 Messages、Chat Completions、Completions、Responses（含 Responses WebSocket）、Gemini、`/v1/alpha/search` 和 `/v1/images/*` 的推理与生成入口。面板入口是「风险审计」。`count_tokens` 入口（受 `routing.compatibility.count_tokens` 控制，默认开启、显式 `false` 返回 404）亦复用同一套前置关卡。
 
 - **前置**：配置蒸馏、硬正则、拒答缓存、封禁和禁用工具。账号范围在这里设置，同时作用于适用的前置规则和 JEV。
 - **JEV**：配置决策模型、评分和降级放行，查看模型调用用量。

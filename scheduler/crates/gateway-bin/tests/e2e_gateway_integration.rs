@@ -2900,10 +2900,10 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&config_dir).unwrap();
 
-    // `compatibility.count_tokens` omitted -> MUST default OFF (404), `claude_code_only: true` ON!
+    // Explicit `compatibility.count_tokens: false` -> MUST return 404, `claude_code_only: true` ON!
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"compatibility":{"claude_code_only":true}}"#,
+        r#"{"compatibility":{"claude_code_only":true,"count_tokens":false}}"#,
     )
     .unwrap();
 
@@ -3110,7 +3110,7 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
     .with_rate_limiter(GatewayRateLimiter::new(2.0, 0.001, true));
     let app = build_gateway_router(state);
 
-    // 1) `/v1/messages/count_tokens` MUST return 404 when `routing.compatibility.count_tokens` is unset/false!
+    // 1) `/v1/messages/count_tokens` MUST return 404 when `routing.compatibility.count_tokens` is `false`!
     let ct_off = app
         .clone()
         .oneshot(
@@ -3129,7 +3129,7 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
     assert_eq!(
         ct_off.status(),
         StatusCode::NOT_FOUND,
-        "count_tokens must default OFF (404)"
+        "count_tokens must return 404 when explicitly disabled"
     );
 
     // 2) Master Key + `x-kin-pin-vm` bypasses `claude_code_only` and streams via RawSseFastPath (eligible)!
@@ -6305,6 +6305,16 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
     assert_eq!(st_meta, StatusCode::OK);
     assert_eq!(v_meta["rewrite_default"], true);
     assert_eq!(v_meta["base_url"], "https://gw.example.com");
+    assert_eq!(
+        v_meta["endpoints"]["count_tokens"],
+        "/v1/messages/count_tokens"
+    );
+    assert!(
+        v_meta["features"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "count_tokens")),
+        "features must expose count_tokens by default"
+    );
 
     let (st_426, _, v_426) = resp_json_and_status(
         app.clone()
