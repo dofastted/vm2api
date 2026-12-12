@@ -325,6 +325,150 @@ test('an independent install runs before a serial batch claims its next permit',
   )
 })
 
+function queuedInstalls(context) {
+  setInstallConcurrency(context, '1')
+  const { root, vm } = fixture(context)
+  const [second, third] = addSlots(root, vm, 2)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const holds = []
+  const ops = lifecycle(root).ops
+  const install = (...slots) =>
+    installKernelTargets({
+      projectRoot: root,
+      targets: slots.map(({ id }) => ({ id, kernel: 'cli-node' })),
+      watchdog: {
+        async hold(id) {
+          holds.push(id)
+          if (id === vm.id) {
+            entered.resolve()
+            await release.promise
+          }
+        },
+      },
+      ops,
+    })
+  return { root, vm, second, third, install, holds, entered, release }
+}
+
+for (const action of ['single', 'all', 'filtered']) {
+  test(`queued independent install: ${action} cancel removes the waiter before admission`, async (context) => {
+    const { vm, second, third, install, holds, entered, release } = queuedInstalls(context)
+    const first = install(vm)
+    await entered.promise
+    const waiting = install(second)
+    try {
+      if (action === 'single') {
+        assert.equal(cancelKernelInstall(second.id).ok, true)
+      } else {
+        const cancelled = cancelAllKernelInstalls({ allow: (id) => action === 'all' || id === second.id })
+        assert.deepEqual(
+          cancelled.map(({ id }) => id),
+          action === 'all' ? [vm.id, second.id] : [second.id],
+        )
+      }
+      const result = await Promise.race([waiting, sleep(500, null)])
+      assert.equal(result?.items[0].code, 'kernel_install_cancelled')
+      assert.equal(result.items[0].stopped, false)
+      assert.equal(cancelKernelInstall(second.id).code, 'kernel_install_not_running')
+    } finally {
+      release.resolve()
+      await Promise.all([first, waiting])
+    }
+    assert.equal((await first).ok, action !== 'all')
+    assert.equal((await install(third)).ok, true)
+    assert.deepEqual(holds, [vm.id, third.id])
+    assert.deepEqual(listActiveKernelInstalls(), [])
+  })
+}
+
+for (const action of ['cancel', 'timeout']) {
+  test(`queued VM lock: ${action} frees the permit without touching the locked slot`, async (context) => {
+    const { root, second, third, install, holds } = queuedInstalls(context)
+    const gate = Promise.withResolvers()
+    const file = path.join(root, 'vms', `${second.id}.json`)
+    const lock = withVmLock(file, () => gate.promise)
+    if (action === 'timeout') context.mock.timers.enable({ apis: ['setTimeout'] })
+    const waiting = install(second)
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(listActiveKernelInstalls().find(({ id }) => id === second.id)?.phase, 'waiting_vm_lock')
+      if (action === 'timeout') {
+        context.mock.timers.tick(120_000)
+        context.mock.timers.reset()
+      } else {
+        assert.equal(cancelKernelInstall(second.id).ok, true)
+      }
+      const result = await Promise.race([waiting, sleep(500, null)])
+      assert.equal(
+        result?.items[0].code,
+        action === 'timeout' ? 'kernel_install_queue_timeout' : 'kernel_install_cancelled',
+      )
+      assert.equal((await Promise.race([install(third), sleep(800, null)]))?.ok, true)
+    } finally {
+      gate.resolve()
+      await Promise.all([lock, waiting])
+    }
+    await withVmLock(file, () => assert.deepEqual(holds, [third.id]))
+    assert.deepEqual(listActiveKernelInstalls(), [])
+  })
+}
+
+test('duplicate install cannot displace a waiter and cancellation cannot erase its replacement', async (context) => {
+  const { vm, second, third, install, holds, entered, release } = queuedInstalls(context)
+  const first = install(vm)
+  await entered.promise
+  const waiting = install(second)
+  let replacement
+  try {
+    const duplicate = await Promise.race([install(third, second), sleep(500, null)])
+    assert.equal(duplicate?.items.length, 2)
+    assert.ok(duplicate.items.every(({ code }) => code === 'kernel_install_busy'))
+    assert.equal(cancelKernelInstall(second.id).ok, true)
+    replacement = install(second)
+    assert.equal((await waiting).items[0].code, 'kernel_install_cancelled')
+    assert.equal(cancelKernelInstall(second.id).ok, true)
+    assert.equal((await replacement).items[0].code, 'kernel_install_cancelled')
+  } finally {
+    release.resolve()
+    await Promise.all([first, waiting, replacement])
+  }
+  assert.deepEqual(holds, [vm.id])
+  assert.deepEqual(listActiveKernelInstalls(), [])
+})
+
+test('queued installs reserve bounded capacity across batches and expire without late execution', async (context) => {
+  const { root, vm, install, holds, entered, release } = queuedInstalls(context)
+  const first = install(vm)
+  await entered.promise
+  const slots = addSlots(root, vm, 256)
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const batch = install(...slots.slice(0, 255))
+  try {
+    assert.equal(listActiveKernelInstalls().length, 256)
+    assert.equal((await install(slots[255])).items[0].code, 'kernel_install_queue_full')
+    assert.equal(cancelKernelInstall(slots[254].id).ok, true)
+    const replacement = install(slots[255])
+    context.mock.timers.tick(120_000)
+    const result = await Promise.race([batch, sleep(500, null)])
+    assert.equal(result?.items.length, 255)
+    assert.ok(result.items.slice(0, 254).every(({ code }) => code === 'kernel_install_queue_timeout'))
+    assert.equal(result.items[254].code, 'kernel_install_cancelled')
+    assert.equal((await replacement).items[0].code, 'kernel_install_queue_timeout')
+    assert.deepEqual(
+      listActiveKernelInstalls().map(({ id }) => id),
+      [vm.id],
+    )
+  } finally {
+    context.mock.timers.reset()
+    cancelAllKernelInstalls()
+    release.resolve()
+    await Promise.all([first, batch])
+  }
+  assert.deepEqual(holds, [vm.id])
+  assert.deepEqual(listActiveKernelInstalls(), [])
+})
+
 test('independent installs share kernel cache and exclude pulls until the last install leaves', async (t) => {
   setInstallConcurrency(t, '2')
   const { root, vm } = fixture(t)

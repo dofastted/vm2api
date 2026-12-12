@@ -59,7 +59,9 @@ const INTERRUPTED_COMMAND =
 // Exceptional switch holds may be cleared by a later explicit start.
 // Key by record path so independent projects cannot release each other's slot.
 const safetyHolds = new Map()
-const installWaiters = []
+const MAX_INSTALL_TARGETS = 256
+const INSTALL_WAIT_MS = 120_000
+const installWaiters = new Set()
 let runningInstalls = 0
 const authorizationTails = new Map()
 const nodeDeployTails = new Map()
@@ -72,22 +74,40 @@ export function kernelInstallConcurrency() {
 
 function admitKernelInstalls() {
   const limit = kernelInstallConcurrency()
-  while (runningInstalls < limit && installWaiters.length) {
+  while (runningInstalls < limit && installWaiters.size) {
+    const next = installWaiters.values().next().value
+    installWaiters.delete(next)
     runningInstalls++
-    installWaiters.shift()()
+    next.resolve()
   }
 }
 
-async function withKernelInstallPermit(fn) {
-  await new Promise((resolve) => {
-    installWaiters.push(resolve)
-    admitKernelInstalls()
-  })
+async function withKernelInstallPermit(active, fn) {
+  const { signal } = active.wait
+  if (signal.aborted) return signal.reason
+  const permit = Promise.withResolvers()
+  const abort = () => {
+    if (installWaiters.delete(permit)) permit.reject(signal.reason)
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  installWaiters.add(permit)
+  admitKernelInstalls()
   try {
-    return await fn()
+    await permit.promise
+    signal.removeEventListener('abort', abort)
+    try {
+      signal.throwIfAborted()
+      active.phase = () => 'waiting_vm_lock'
+      return await fn(signal)
+    } finally {
+      runningInstalls--
+      admitKernelInstalls()
+    }
+  } catch (error) {
+    if (signal.aborted && error === signal.reason) return signal.reason
+    throw error
   } finally {
-    runningInstalls--
-    admitKernelInstalls()
+    unregisterInstall(active)
   }
 }
 
@@ -419,6 +439,42 @@ const CANCELLED = 'kernel_install_cancelled'
 /** vmId → in-flight install, so an operator can abandon one without waiting on it. */
 const activeInstalls = new Map()
 
+function unregisterInstall(active) {
+  clearTimeout(active.timer)
+  if (activeInstalls.get(active.target.id) === active) activeInstalls.delete(active.target.id)
+}
+
+function dropWaitingInstall(active, code, message) {
+  if (!active.wait) return
+  unregisterInstall(active)
+  active.wait.abort(failure(active.target, code, message))
+}
+
+function registerInstall(target, batch) {
+  const active = {
+    target,
+    batch,
+    kernel: target.kernel,
+    control: { cancelled: false },
+    started_at: new Date().toISOString(),
+    phase: () => 'waiting_permit',
+    wait: new AbortController(),
+    releaseCache: null,
+  }
+  active.timer = setTimeout(() => {
+    dropWaitingInstall(active, 'kernel_install_queue_timeout', '内核安装排队超时，尚未进入维护')
+  }, INSTALL_WAIT_MS)
+  activeInstalls.set(target.id, active)
+  return active
+}
+
+function cancelInstall(active) {
+  active.control.cancelled = true
+  if (active.wait) return dropWaitingInstall(active, CANCELLED, '安装已取消，尚未进入维护')
+  active.releaseCache?.()
+  cancelRustKernelStart(active.target.id)
+}
+
 /**
  * Force-cancel one VM's install (or the whole enclosing batch when `batch: true`).
  * Releases this install's cache reservation, aborts a pending kernel start, and stops
@@ -427,10 +483,12 @@ const activeInstalls = new Map()
 export function cancelKernelInstall(vmId, { batch = false } = {}) {
   const active = activeInstalls.get(String(vmId || ''))
   if (!active) return { ok: false, code: 'kernel_install_not_running', error: '该虚拟机没有进行中的安装' }
-  active.control.cancelled = true
-  if (batch && active.batch) active.batch.cancelled = true
-  active.releaseCache?.()
-  cancelRustKernelStart(vmId)
+  cancelInstall(active)
+  if (batch) {
+    for (const other of activeInstalls.values()) {
+      if (other.batch === active.batch && other.wait) cancelInstall(other)
+    }
+  }
   return { ok: true, id: vmId, kernel: active.kernel, phase: active.phase(), ...(batch ? { batch: true } : {}) }
 }
 
@@ -438,10 +496,7 @@ export function cancelAllKernelInstalls({ allow = null } = {}) {
   const cancelled = []
   for (const [id, active] of activeInstalls.entries()) {
     if (typeof allow === 'function' && !allow(id)) continue
-    active.control.cancelled = true
-    if (active.batch) active.batch.cancelled = true
-    active.releaseCache?.()
-    cancelRustKernelStart(id)
+    cancelInstall(active)
     cancelled.push({ id, kernel: active.kernel, phase: active.phase() })
   }
   return cancelled
@@ -478,13 +533,21 @@ export async function installKernelTargets({
       ...selection,
     }
   }
-  const batch = { cancelled: false }
-  const installTarget = (target) =>
-    withKernelInstallPermit(() => {
-      if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
+  if (activeInstalls.size + targets.length > MAX_INSTALL_TARGETS) {
+    return report(targets.map((target) => failure(target, 'kernel_install_queue_full', '内核安装队列已满，请稍后重试')))
+  }
+  if (targets.some(({ id }) => activeInstalls.has(id))) {
+    return report(targets.map((target) => failure(target, 'kernel_install_busy', '批次中有虚拟机正在安装或排队')))
+  }
+  const batch = Symbol('kernel-install')
+  const jobs = targets.map((target) => registerInstall(target, batch))
+  const installTarget = (active) =>
+    withKernelInstallPermit(active, (signal) => {
+      const { target, control } = active
       const file = path.join(projectRoot, 'vms', `${target.id}.json`)
-      return withVmLock(file, async () => {
-        if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
+      const runLocked = async () => {
+        clearTimeout(active.timer)
+        active.wait = null
         let held = false
         let stopped = false
         let stoppedPersisted = false
@@ -500,22 +563,14 @@ export async function installKernelTargets({
         const inheritedSafetyHold = !!watchdog && inheritedSafety?.watchdog === watchdog
         const watchdogOwner = inheritedSafetyHold ? inheritedSafety.owner : `kernel-install:${randomUUID()}`
         let phase = 'kernel_preflight_failed'
-        const control = { cancelled: false }
-        const active = {
-          control,
-          batch,
-          kernel: target.kernel,
-          started_at: new Date().toISOString(),
-          phase: () => phase,
-          releaseCache: null,
-        }
-        activeInstalls.set(target.id, active)
+        active.phase = () => phase
         const cancelled = () => (control.cancelled ? failure(target, CANCELLED, '安装已被强制取消', stopped) : null)
         try {
           // Hold inside the VM lock: another installer cannot release this hold early.
           // Drain a watchdog restart already past admission before touching the slot.
           held = true
           await watchdog?.hold?.(target.id, watchdogOwner)
+          if (cancelled()) return cancelled()
           const vm = getVm(projectRoot, target.id)
           if (!vm || vm.id !== target.id) return failure(target, 'vm_not_found', '所选虚拟机不存在')
           clusterVm = !!vm.node_id
@@ -1008,7 +1063,6 @@ export async function installKernelTargets({
             stopped,
           )
         } finally {
-          if (activeInstalls.get(target.id) === active) activeInstalls.delete(target.id)
           releaseCache?.()
           if (control.cancelled) phase = CANCELLED
           if (rollback && !stopped) {
@@ -1040,9 +1094,10 @@ export async function installKernelTargets({
             watchdog?.release?.(target.id, watchdogOwner)
           }
         }
-      })
+      }
+      return withVmLock(file, runLocked, { signal })
     })
-  const items = await mapPool(targets, kernelInstallConcurrency(), installTarget)
+  const items = await mapPool(jobs, kernelInstallConcurrency(), installTarget)
   return report(items)
 }
 
