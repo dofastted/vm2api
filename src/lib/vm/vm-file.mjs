@@ -212,11 +212,10 @@ export function invalidateVmSlotReadCache(projectRoot, id) {
 }
 
 const locks = new Map()
-const pendingLocks = new Map()
 
 /** Includes queued operations: connection changes must not interrupt an awaiting VM mutation. */
 export function vmLockBusy(key) {
-  return (pendingLocks.get(key) || 0) > 0
+  return locks.has(key)
 }
 
 /**
@@ -261,23 +260,26 @@ function notifyVmWrite(filePath, parsedOrData) {
   }
 }
 
-export function withVmLock(key, fn) {
-  const prev = locks.get(key) || Promise.resolve()
-  pendingLocks.set(key, (pendingLocks.get(key) || 0) + 1)
-  const run = prev.then(fn, fn).finally(() => {
-    const pending = pendingLocks.get(key) - 1
-    if (pending) pendingLocks.set(key, pending)
-    else pendingLocks.delete(key)
-  })
-  // Keep the chain alive but never reject the stored promise.
-  locks.set(
-    key,
-    run.then(
-      () => {},
-      () => {},
-    ),
-  )
-  return run
+export async function withVmLock(key, fn, { signal } = {}) {
+  signal?.throwIfAborted()
+  const queue = locks.get(key) ?? new Set()
+  locks.set(key, queue)
+  const ready = Promise.withResolvers()
+  const abort = () => ready.reject(signal.reason)
+  queue.add(ready)
+  if (queue.size === 1) ready.resolve()
+  else signal?.addEventListener('abort', abort, { once: true })
+  try {
+    await ready.promise
+    signal?.removeEventListener('abort', abort)
+    signal?.throwIfAborted()
+    return await fn()
+  } finally {
+    const owner = queue.values().next().value === ready
+    queue.delete(ready)
+    if (!queue.size) locks.delete(key)
+    else if (owner) queue.values().next().value.resolve()
+  }
 }
 
 function writeAtomicText(filePath, data, parsedOrData, { mode } = {}) {

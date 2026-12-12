@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
@@ -45,6 +45,7 @@ import {
 } from '@/features/vm/queries'
 import { ArtifactDownload } from './artifact-download'
 import { CragGeminiKernelRow } from './craggemini-row'
+import { createInstallBatch } from './install-batch'
 import { KernelLicenseDialog } from './license-dialog'
 import {
   installKernelTargets,
@@ -80,7 +81,8 @@ const VM_STATUS: Record<string, string> = {
 type InstallProgress = {
   total: number
   completed: number
-  activeId: string | null
+  activeIds: string[]
+  cancelled?: boolean
   results: Record<string, KernelInstallItem>
 }
 
@@ -137,6 +139,9 @@ export function WrapSamplePage() {
   const [licenseVm, setLicenseVm] = useState<Vm | null>(null)
   const [installing, setInstalling] = useState(false)
   const [job, setJob] = useState<InstallProgress | null>(null)
+  const installBatch = useRef<ReturnType<typeof createInstallBatch> | null>(
+    null
+  )
   const [pullError, setPullError] = useState<{
     kernel: KernelId
     message: string
@@ -333,15 +338,27 @@ export function WrapSamplePage() {
     setConfirm({ targets, mode: 'latest-update' })
   }
 
-  async function forceCancel(id: string) {
-    try {
-      await cancelKernelInstall(id)
-      toast.warning('已强制取消该虚拟机的安装', {
-        description: '已停止的槽位保持维护状态，请检查后重装或手动启动。',
+  async function forceCancel() {
+    const cancellation = installBatch.current?.cancel(cancelKernelInstall)
+    if (!cancellation) return
+    setJob((previous) =>
+      previous ? { ...previous, cancelled: true } : previous
+    )
+    const results = await cancellation
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed) {
+      toast.error('已停止提交，部分取消请求未确认', {
+        description:
+          failed.reason instanceof Error
+            ? failed.reason.message
+            : '请核对进行中槽位的实际状态。',
       })
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '取消失败')
+      return
     }
+    toast.warning('已请求强制取消进行中的安装', {
+      description:
+        '已停止提交后续槽位。已停止的槽位保持维护状态，请检查后重装或手动启动。',
+    })
   }
 
   async function runInstall(targets: KernelTarget[], mode: InstallMode) {
@@ -351,7 +368,6 @@ export function WrapSamplePage() {
       mode === 'crag-update' ? updateCragTargets : installKernelTargets
     let failures = 0
     let reclaimPending = 0
-    let unconfirmed = false
     let effectiveTargets = targets
     try {
       // The install reads the cached package, so the target release has to be
@@ -429,69 +445,75 @@ export function WrapSamplePage() {
           return
         }
       }
+      const batch = createInstallBatch()
+      installBatch.current = batch
       setJob({
         total: effectiveTargets.length,
         completed: 0,
-        activeId: effectiveTargets[0].id,
+        activeIds: [],
         results: {},
       })
-      for (let index = 0; index < effectiveTargets.length; index++) {
-        const target = effectiveTargets[index]
-        setJob((previous) =>
-          previous ? { ...previous, activeId: target.id } : previous
-        )
-        let result: KernelInstallItem
-        try {
-          const report = await submit([target])
-          const item = report.items.find(
-            (entry) => entry.id === target.id && entry.kernel === target.kernel
-          )
-          result = item || {
-            ...target,
-            ok: false,
-            stopped: false,
-            code: 'kernel_install_unconfirmed',
-            error: '未收到该 VM 的安装结果',
+      const { unconfirmed, cancelled, submitted } = await batch.run(
+        effectiveTargets,
+        async (target) => {
+          let result: KernelInstallItem
+          try {
+            const report = await submit([target])
+            const item = report.items.find(
+              (entry) =>
+                entry.id === target.id && entry.kernel === target.kernel
+            )
+            result = item || {
+              ...target,
+              ok: false,
+              stopped: false,
+              code: 'kernel_install_unconfirmed',
+              error: '未收到该 VM 的安装结果',
+            }
+            if (result.ok && result.restarted !== true)
+              result = { ...result, ok: false, error: '服务未确认重启完成' }
+          } catch (error) {
+            const data = isApiError(error)
+              ? (error.data as { items?: KernelInstallItem[] } | undefined)
+              : undefined
+            const item = Array.isArray(data?.items)
+              ? data.items.find((entry) => entry.id === target.id)
+              : undefined
+            result = {
+              ...target,
+              ok: false,
+              stopped: item?.stopped === true,
+              code: item?.code || (isApiError(error) ? error.code : undefined),
+              error:
+                item?.error ||
+                (error instanceof Error ? error.message : '安装失败'),
+            }
           }
-          if (result.ok && result.restarted !== true)
-            result = { ...result, ok: false, error: '服务未确认重启完成' }
-        } catch (error) {
-          const data = isApiError(error)
-            ? (error.data as { items?: KernelInstallItem[] } | undefined)
-            : undefined
-          const item = Array.isArray(data?.items)
-            ? data.items.find((entry) => entry.id === target.id)
-            : undefined
-          result = {
-            ...target,
-            ok: false,
-            stopped: item?.stopped === true,
-            code: item?.code || (isApiError(error) ? error.code : undefined),
-            error:
-              item?.error ||
-              (error instanceof Error ? error.message : '安装失败'),
-          }
+          if (!result.ok) failures++
+          else if (result.reclaim_pending) reclaimPending++
+          return result
+        },
+        (activeIds, result) => {
+          setJob((previous) => {
+            if (!previous) return previous
+            if (!result) return { ...previous, activeIds }
+            return {
+              ...previous,
+              activeIds,
+              completed: previous.completed + 1,
+              results: { ...previous.results, [result.id]: result },
+            }
+          })
         }
-        if (!result.ok) failures++
-        else if (result.reclaim_pending) reclaimPending++
-        setJob((previous) =>
-          previous
-            ? {
-                ...previous,
-                completed: index + 1,
-                results: { ...previous.results, [target.id]: result },
-              }
-            : previous
-        )
-        if (result.code === 'kernel_install_unconfirmed') {
-          unconfirmed = true
-          break
-        }
-      }
+      )
       if (unconfirmed)
         toast.warning('安装结果未确认，已停止提交后续槽位', {
           description: '请先核对当前槽位的实际状态，再决定是否重新安装。',
         })
+      else if (cancelled)
+        toast.warning(
+          `已停止提交：${submitted - failures} 台安装成功，${effectiveTargets.length - submitted} 台未提交`
+        )
       else if (failures)
         toast.error(
           `${effectiveTargets.length - failures}/${effectiveTargets.length} 台安装成功，请检查失败项`
@@ -513,8 +535,9 @@ export function WrapSamplePage() {
               : `${effectiveTargets.length} 台内核已安装并重启，调度状态已更新`
         )
     } finally {
+      installBatch.current = null
       setJob((previous) =>
-        previous ? { ...previous, activeId: null } : previous
+        previous ? { ...previous, activeIds: [] } : previous
       )
       await Promise.all([
         qc.invalidateQueries({
@@ -890,7 +913,7 @@ export function WrapSamplePage() {
                         aria-hidden='true'
                         className='size-4 animate-spin motion-reduce:animate-none'
                       />
-                    ) : failedCount || installUnconfirmed ? (
+                    ) : failedCount || installUnconfirmed || job.cancelled ? (
                       <TriangleAlert
                         aria-hidden='true'
                         className='size-4 text-destructive'
@@ -902,16 +925,16 @@ export function WrapSamplePage() {
                       />
                     )}
                     {installing
-                      ? `正在安装 ${Math.min(job.completed + (job.activeId ? 1 : 0), job.total)}/${job.total}`
+                      ? `正在安装 ${job.completed + job.activeIds.length}/${job.total}`
                       : installUnconfirmed
                         ? `已暂停：${succeededCount} 台成功，当前槽位结果未确认`
-                        : `已完成：${succeededCount} 台成功${failedCount ? `，${failedCount} 台失败` : ''}`}
+                        : `${job.cancelled ? '已停止提交' : '已完成'}：${succeededCount} 台成功${failedCount ? `，${failedCount} 台失败` : ''}${job.cancelled ? `，${job.total - job.completed} 台未提交` : ''}`}
                   </span>
-                  {installing && job.activeId ? (
+                  {installing && job.activeIds.length > 0 && !job.cancelled ? (
                     <Button
                       variant='outline'
                       size='sm'
-                      onClick={() => void forceCancel(job.activeId!)}
+                      onClick={() => void forceCancel()}
                     >
                       强制取消
                     </Button>
@@ -968,7 +991,7 @@ export function WrapSamplePage() {
                     const installed = catalog.data?.installations?.[vm.id]
                     const result = job?.results[vm.id]
                     const runtime = cragStatus?.runtime?.vms[vm.id]
-                    const active = installing && job?.activeId === vm.id
+                    const active = installing && job?.activeIds.includes(vm.id)
                     const macNative = vm.node_platform === 'darwin'
                     const migrationRequired =
                       kernel === 'crag' &&
