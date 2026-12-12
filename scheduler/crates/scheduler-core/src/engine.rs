@@ -43,9 +43,9 @@ use scheduler_proto::{
     LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry, LivePoolSnapshot,
     LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary, MemberRole,
     ModelFamily, NodeKey, NodePenaltyDto, NodeType, PersistedCredentialHealthDto,
-    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome,
-    ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError, SchedulerEvent,
-    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
+    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, Provider, QueueKind,
+    ReleaseOutcome, ReleaseRequest, ReleaseResponse, RequestId, Role, ScheduleError,
+    SchedulerEvent, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy, SlotSwitchCause, SlotSwitchExplain, StickyBindingDto,
     StickyDeleteKeyDto, StickyDeleteResponse, StickyEscapeExplain, StickyEscapeReason,
     StickyListResponse, StickyQuery, StickyResetWatermarkDto, StickyScopeKind, SwitchRequest,
@@ -86,6 +86,8 @@ struct WaitablePoolPlan {
     machine_home_key: Option<NodeKey>,
     borrow_session_pin: bool,
     wait_ms: u64,
+    /// `Capacity` when a seat was waitable, else `Recovery` (R9 `queue_kind`).
+    queue_kind: QueueKind,
 }
 
 /// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
@@ -2649,6 +2651,7 @@ impl SchedulerEngine {
                     node: CompactString::from(pin_key),
                     reason: ExcludeReason::ExplicitExclude,
                     detail: "pinned_diagnostic_no_failover".to_owned(),
+                    transient_ban: None,
                 });
                 explain.decide_us = t_total.elapsed().as_micros() as u64;
                 return Err(ScheduleError::PoolExhausted {
@@ -3438,6 +3441,7 @@ impl SchedulerEngine {
                     {
                         if let Some(slot) = self.try_reserve_candidate(
                             &mut probe_budget,
+                            &mut explain,
                             snap,
                             cur_pool,
                             cand,
@@ -3544,6 +3548,7 @@ impl SchedulerEngine {
                             } else {
                                 if let Some(slot) = self.try_reserve_candidate(
                                     &mut probe_budget,
+                                    &mut explain,
                                     snap,
                                     cur_pool,
                                     cand,
@@ -3702,6 +3707,7 @@ impl SchedulerEngine {
                                     {
                                         if let Some(slot) = self.try_reserve_candidate(
                                             &mut probe_budget,
+                                            &mut explain,
                                             snap,
                                             cur_pool,
                                             stand_cand,
@@ -3778,6 +3784,7 @@ impl SchedulerEngine {
                                 {
                                     if let Some(slot) = self.try_reserve_candidate(
                                         &mut probe_budget,
+                                        &mut explain,
                                         snap,
                                         cur_pool,
                                         cand,
@@ -3838,6 +3845,7 @@ impl SchedulerEngine {
                             if let Some(cand) = admitted.iter().find(|c| c.node_key == p_node_key) {
                                 if let Some(slot) = self.try_reserve_candidate(
                                     &mut probe_budget,
+                                    &mut explain,
                                     snap,
                                     cur_pool,
                                     cand,
@@ -3998,6 +4006,7 @@ impl SchedulerEngine {
 
                             if let Some(slot) = self.try_reserve_candidate(
                                 &mut probe_budget,
+                                &mut explain,
                                 snap,
                                 cur_pool,
                                 cand,
@@ -4110,6 +4119,11 @@ impl SchedulerEngine {
                             machine_home_key: machine_home_node_key,
                             borrow_session_pin,
                             wait_ms,
+                            queue_kind: if has_seat_waitable {
+                                QueueKind::Capacity
+                            } else {
+                                QueueKind::Recovery
+                            },
                         });
                     }
                 }
@@ -4117,6 +4131,7 @@ impl SchedulerEngine {
                 // `admitted` is empty (e.g. all nodes in short 429/529/quota cooldown <= recovery_wait_ms)!
                 // Check if either `pool_earliest_until` OR clearing `transient_tried_nodes` yields a recovery window.
                 let mut eff_earliest = pool_earliest_until;
+                let mut seat_waitable_after_reset = false;
                 if eff_earliest.is_none() && !req.transient_tried_nodes.is_empty() {
                     let mut probe_req = req.clone();
                     probe_req.transient_tried_nodes.clear();
@@ -4138,6 +4153,7 @@ impl SchedulerEngine {
                         .iter()
                         .any(|c| c.waitable_seats || !c.metrics.has_free_slot())
                     {
+                        seat_waitable_after_reset = true;
                         eff_earliest = Some(now.saturating_add(cur_pool.queue_wait_ms));
                     } else {
                         eff_earliest = re_until;
@@ -4173,6 +4189,11 @@ impl SchedulerEngine {
                         machine_home_key: None,
                         borrow_session_pin: session_gate_overflow_node.is_some(),
                         wait_ms: rec_wait_ms,
+                        queue_kind: if seat_waitable_after_reset {
+                            QueueKind::Capacity
+                        } else {
+                            QueueKind::Recovery
+                        },
                     });
                 }
             }
@@ -4193,6 +4214,7 @@ impl SchedulerEngine {
                                 node: CompactString::from(format!("pool:{}", next_pool.id)),
                                 reason: scheduler_proto::ExcludeReason::CrossPromptFallbackBlocked,
                                 detail: "cross-prompt fallback disabled".to_owned(),
+                                transient_ban: None,
                             });
                         }
                     }
@@ -4214,10 +4236,11 @@ impl SchedulerEngine {
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             if !waitable_pools.is_empty() {
-                if let Some((won_idx, slot)) = self
+                let (queue_kind, won) = self
                     .wait_joint_pool_queues(&waitable_pools, req, &explain, is_slot_switch)
-                    .await?
-                {
+                    .await?;
+                explain.queue_kind = Some(queue_kind);
+                if let Some((won_idx, slot)) = won {
                     let won = &waitable_pools[won_idx];
                     let keep_pin =
                         won.borrow_session_pin || (slot.stood_in && !req.session_affinity_first);
@@ -4263,6 +4286,7 @@ impl SchedulerEngine {
     fn try_reserve_candidate(
         &self,
         budget: &mut SelectionProbeBudget,
+        explain: &mut DecisionExplain,
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
         cand: &AdmittedCandidate<'_>,
@@ -4274,7 +4298,9 @@ impl SchedulerEngine {
         dry_run: bool,
         now: u64,
     ) -> Option<ReservedSlot> {
-        if !budget.admit(&cand.node_key) {
+        let admitted = budget.admit(&cand.node_key);
+        explain.probe_budget_used = budget.used() as u32;
+        if !admitted {
             return None;
         }
         let rt = cand
@@ -4821,7 +4847,7 @@ impl SchedulerEngine {
         req: &AcquireRequest,
         explain: &DecisionExplain,
         is_slot_switch: bool,
-    ) -> Result<Option<(usize, ReservedSlot)>, ScheduleError> {
+    ) -> Result<(QueueKind, Option<(usize, ReservedSlot)>), ScheduleError> {
         let mut queued_req = req.clone();
         queued_req.transient_tried_nodes.clear();
         let queued_req = Arc::new(queued_req);
@@ -4872,7 +4898,12 @@ impl SchedulerEngine {
             let guard = AdmissionTicketGuard::new(queue, ticket_id, counted_in, rx, |slot| {
                 self.rollback_reserved_slot(&slot);
             });
-            guards.push((plan_idx, wait_ms, guard));
+            let kind = if counted_in == DepthCounter::SwitchLane {
+                QueueKind::Switch
+            } else {
+                plan.queue_kind
+            };
+            guards.push((plan_idx, kind, guard));
         }
 
         if guards.is_empty() {
@@ -4880,6 +4911,8 @@ impl SchedulerEngine {
                 explain: Box::new(explain.clone()),
             });
         }
+        // Reported on timeout: the first (origin-most) queue entered.
+        let first_kind = guards[0].1;
 
         // Close enqueue race & process any already-due cooldowns immediately!
         self.process_due_cooldown_wakeups();
@@ -4893,9 +4926,9 @@ impl SchedulerEngine {
         loop {
             for (i, (_, _, g)) in guards.iter_mut().enumerate() {
                 if let Ok(slot) = g.rx.try_recv() {
-                    let plan_idx = guards[i].0;
+                    let (plan_idx, kind) = (guards[i].0, guards[i].1);
                     guards[i].2.mark_completed();
-                    return Ok(Some((plan_idx, slot)));
+                    return Ok((kind, Some((plan_idx, slot))));
                 }
             }
 
@@ -4904,12 +4937,12 @@ impl SchedulerEngine {
                 self.process_due_cooldown_wakeups();
                 for (i, (_, _, g)) in guards.iter_mut().enumerate() {
                     if let Ok(slot) = g.rx.try_recv() {
-                        let plan_idx = guards[i].0;
+                        let (plan_idx, kind) = (guards[i].0, guards[i].1);
                         guards[i].2.mark_completed();
-                        return Ok(Some((plan_idx, slot)));
+                        return Ok((kind, Some((plan_idx, slot))));
                     }
                 }
-                return Ok(None);
+                return Ok((first_kind, None));
             }
 
             let now_wall = self.now_ms();
@@ -4938,11 +4971,11 @@ impl SchedulerEngine {
                 biased;
                 (won_i, res) = recv_fut => {
                     if let Ok(slot) = res {
-                        let plan_idx = guards[won_i].0;
+                        let (plan_idx, kind) = (guards[won_i].0, guards[won_i].1);
                         guards[won_i].2.mark_completed();
-                        return Ok(Some((plan_idx, slot)));
+                        return Ok((kind, Some((plan_idx, slot))));
                     }
-                    return Ok(None);
+                    return Ok((first_kind, None));
                 }
                 _ = self.cooldown_wakeups.notify.notified() => {
                     self.process_due_cooldown_wakeups();
@@ -5559,6 +5592,7 @@ impl SchedulerEngine {
         explain.affinity.selected_node = Some(slot.node_key.clone());
         explain.affinity.stood_in = stood_in;
         explain.affinity.preserve_machine_home = preserve_machine_home;
+        explain.quality = self.quality.snapshot(&slot.node_key).map(|q| q.explain());
         explain.decide_us = t_total.elapsed().as_micros() as u64;
 
         let resp = AcquireResponse {

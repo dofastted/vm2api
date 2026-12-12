@@ -8,7 +8,7 @@
 //! `restricted_band`, or the ranking order (P4).
 
 use dashmap::DashMap;
-use scheduler_proto::{NodeKey, PoolConfig, StickyEscapeReason};
+use scheduler_proto::{NodeKey, PoolConfig, QualityExplain, StickyEscapeReason};
 
 /// EWMA smoothing factor (sub2api `report()` `alpha`).
 pub const QUALITY_EWMA_ALPHA: f64 = 0.2;
@@ -39,6 +39,15 @@ impl NodeQuality {
     /// TTFT EWMA rounded to whole ms (explain / live view).
     pub fn ttft_ms_rounded(&self) -> Option<u64> {
         self.ttft_ms.map(|t| t.round().max(0.0) as u64)
+    }
+
+    /// R9 `DecisionExplain.quality` view.
+    pub fn explain(&self) -> QualityExplain {
+        QualityExplain {
+            error_rate_ewma: self.error_rate,
+            ttft_ewma_ms: self.ttft_ms_rounded(),
+            samples: self.samples,
+        }
     }
 }
 

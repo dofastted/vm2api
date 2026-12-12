@@ -407,6 +407,89 @@ fn decision_explain_serializes_expected_fields() {
     assert_eq!(val["affinity"]["session_id_source"], "generated_uuidv4");
 }
 
+/// R9: the new explain fields are optional both ways — an unset explain serializes exactly the
+/// pre-R9 keys, a pre-R9 payload still parses, and set fields use snake_case wire values.
+#[test]
+fn decision_explain_r9_fields_are_optional_and_old_payloads_parse() {
+    let mut exp = DecisionExplain::new(
+        "req_r9",
+        7,
+        "pool_a",
+        "pool_a",
+        "claude-sonnet-4",
+        false,
+        false,
+        None,
+    );
+    exp.excluded.push(ExcludedEntry {
+        pool_id: CompactString::const_new("pool_a"),
+        node: CompactString::const_new("claude_vm:n1"),
+        reason: ExcludeReason::NodeDisabled,
+        detail: String::new(),
+        transient_ban: None,
+    });
+    let val = serde_json::to_value(&exp).unwrap();
+    for key in [
+        "slot_switch",
+        "sticky_escape",
+        "queue_kind",
+        "quality",
+        "probe_budget_used",
+    ] {
+        assert!(val.get(key).is_none(), "unset `{key}` must be omitted");
+    }
+    assert!(val["excluded"][0].get("transient_ban").is_none());
+
+    // A pre-R9 payload (none of the new keys) still parses, with the new fields empty.
+    let old = r#"{
+        "request_id": "req_old", "config_version": 1, "origin_pool_id": "p",
+        "resolved_pool_id": "p", "model": "m", "is_downgraded": false,
+        "session_gate": {"wait_ms": 0, "busy_at_peek": false, "queue_depth_at_peek": 0},
+        "affinity": {"machine_id_present": false, "stood_in": false, "preserve_machine_home": false},
+        "prompt_policy": {"mode": "passthrough", "source": "provider_exempt"},
+        "excluded": [{"pool_id": "p", "node": "claude_vm:n1", "reason": "node_cooldown"}],
+        "decide_us": 0
+    }"#;
+    let parsed: DecisionExplain = serde_json::from_str(old).unwrap();
+    assert_eq!(parsed.queue_kind, None);
+    assert_eq!(parsed.quality, None);
+    assert_eq!(parsed.probe_budget_used, 0);
+    assert!(parsed.excluded[0].transient_ban.is_none());
+
+    exp.queue_kind = Some(QueueKind::Recovery);
+    exp.quality = Some(QualityExplain {
+        error_rate_ewma: 0.25,
+        ttft_ewma_ms: None,
+        samples: 3,
+    });
+    exp.probe_budget_used = 5;
+    exp.excluded[0].transient_ban = Some(TransientBanExplain {
+        cause: Some(TransientBanCause::Server5xx),
+        recovery: BanRecoveryState::HalfOpenThrottled,
+        until_ms: Some(1_000),
+        reason: None,
+    });
+    let val = serde_json::to_value(&exp).unwrap();
+    assert_eq!(val["queue_kind"], "recovery");
+    assert_eq!(
+        val["quality"],
+        serde_json::json!({"error_rate_ewma": 0.25, "samples": 3})
+    );
+    assert_eq!(val["probe_budget_used"], 5);
+    // `cause` uses the same wire spelling as `ErrorClass::Server5xx` (`server5xx`).
+    assert_eq!(
+        val["excluded"][0]["transient_ban"],
+        serde_json::json!({"cause": "server5xx", "recovery": "half_open_throttled", "until_ms": 1000})
+    );
+    let back: DecisionExplain = serde_json::from_value(val).unwrap();
+    assert_eq!(back.queue_kind, Some(QueueKind::Recovery));
+    assert_eq!(back.quality, exp.quality);
+    assert_eq!(
+        back.excluded[0].transient_ban,
+        exp.excluded[0].transient_ban
+    );
+}
+
 #[test]
 fn resolved_prompt_policy_omits_none_fields() {
     let pol = ResolvedPromptPolicy {

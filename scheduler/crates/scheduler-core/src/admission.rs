@@ -15,10 +15,10 @@ use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, CodexQuotaPolicy,
-    ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey, NodeQuotaOverride, NodeType,
-    PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider, RestrictReason,
-    UnavailableReason,
+    AcquireRequest, ActiveHoursWindow, AnthropicQuotaPolicy, BackendNodeConfig, BanRecoveryState,
+    CodexQuotaPolicy, ExcludeReason, ExcludedEntry, MemberRole, ModelFamily, NodeKey,
+    NodeQuotaOverride, NodeType, PoolAvailabilityState, PoolConfig, PoolMemberConfig, Provider,
+    RestrictReason, TransientBanExplain, UnavailableReason,
 };
 use smallvec::SmallVec;
 use std::cmp::Reverse;
@@ -52,6 +52,9 @@ pub struct NodeClassification {
     /// Half-open transient ban (Q1 = B): this node may take exactly one probe request now,
     /// ranked first inside its own `(band, role, weight_tier)` group.
     pub ban_probe: bool,
+    /// Structured transient-ban state whenever the node has a live ban (R9 explain; reported on
+    /// the node's `ExcludedEntry` whichever classification check excluded it).
+    pub transient_ban: Option<TransientBanExplain>,
 }
 
 impl NodeClassification {
@@ -982,6 +985,45 @@ fn evaluate_gemini_group_gates(
     }
 }
 
+/// R9: structured transient-ban state at `now_ms` (`None` when the node is not banned). Built
+/// from the node state alone, so a node excluded by `classify_node` reports it whichever check
+/// excluded it first (a `user_action` hold is usually excluded by the credential lock itself).
+pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientBanExplain> {
+    let (recovery, until_ms, reason) = match st.transient_ban_phase(now_ms) {
+        TransientBanPhase::Clear => return None,
+        TransientBanPhase::Banned {
+            until_ms: Some(until),
+        } => match st.transient_ban_wait {
+            Some(reason) => (BanRecoveryState::Waiting, Some(until), Some(reason)),
+            None => (BanRecoveryState::Window, Some(until), None),
+        },
+        TransientBanPhase::Banned { until_ms: None } => match &st.transient_ban_hold {
+            Some(TransientBanHold::Held(reason)) => (BanRecoveryState::Held, None, Some(*reason)),
+            _ => (BanRecoveryState::Pending, None, None),
+        },
+        TransientBanPhase::HalfOpen { probe_ready: true } => {
+            (BanRecoveryState::HalfOpenProbeReady, None, None)
+        }
+        TransientBanPhase::HalfOpen { .. } if st.ban_probe_in_flight() => {
+            (BanRecoveryState::HalfOpenProbeInFlight, None, None)
+        }
+        TransientBanPhase::HalfOpen { .. } => (
+            BanRecoveryState::HalfOpenThrottled,
+            Some(
+                st.ban_last_probe_at_ms
+                    .saturating_add(BAN_PROBE_MIN_INTERVAL_MS),
+            ),
+            None,
+        ),
+    };
+    Some(TransientBanExplain {
+        cause: st.transient_ban_cause,
+        recovery,
+        until_ms,
+        reason: reason.map(CompactString::const_new),
+    })
+}
+
 /// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node_with_state(
@@ -1013,6 +1055,7 @@ pub fn classify_node_with_state(
         probe_in_flight: false,
         last_probe_at_ms: 0,
         ban_probe: false,
+        transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
     };
 
     let metrics = match st_opt {
@@ -1551,6 +1594,7 @@ pub fn classify_node(
                         probe_in_flight: false,
                         last_probe_at_ms: 0,
                         ban_probe: false,
+                        transient_ban: None,
                     };
                     if metrics.sink_seq > 0 && (flags & FLAG_SINK_RATE_LIMIT) != 0 {
                         cls.push_restrict(RestrictReason::RateLimited429);
@@ -1721,6 +1765,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: member.node_key.clone(),
                     reason: ExcludeReason::MemberDisabled,
                     detail: String::new(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1733,6 +1778,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: member.node_key.clone(),
                     reason: ExcludeReason::NodeMissing,
                     detail: "node missing from config snapshot".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1745,6 +1791,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::NodeDisabled,
                     detail: String::new(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1759,6 +1806,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ExplicitExclude,
                     detail: "excluded by attempt history".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1774,6 +1822,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::KeyScopeFiltered,
                     detail: "not in api_key allowed_node_keys".to_owned(),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1792,6 +1841,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                         node: node.node_key.clone(),
                         reason: ExcludeReason::TenantMismatch,
                         detail: format!("tenant owner_id mismatch (key={req_owner})"),
+                        transient_ban: None,
                     });
                 }
                 continue;
@@ -1811,6 +1861,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ModelUnsupported,
                     detail: format!("model '{}' not in api_key allowed_models", req.model),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1830,6 +1881,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                         "model '{}' not in pool '{}' allowed_models",
                         req.model, pool.id
                     ),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1842,6 +1894,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::CapabilityMismatch,
                     detail,
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1855,6 +1908,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::CapabilityMismatch,
                     detail,
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1871,6 +1925,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: ExcludeReason::ModelUnsupported,
                     detail: format!("node does not support model '{}'", req.model),
+                    transient_ban: None,
                 });
             }
             continue;
@@ -1956,6 +2011,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
                     node: node.node_key.clone(),
                     reason: cls.exclude_reason.unwrap_or(ExcludeReason::NotSchedulable),
                     detail: cls.exclude_detail.unwrap_or_default(),
+                    transient_ban: cls.transient_ban,
                 });
             }
             if let Some(cd_until) = cls.probe_eligible_until_ms {

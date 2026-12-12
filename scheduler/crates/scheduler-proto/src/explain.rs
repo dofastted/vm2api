@@ -138,6 +138,68 @@ pub struct ExcludedEntry {
     pub reason: ExcludeReason,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// Present only when the node is excluded by the 30s transient ban (R1/R2, R9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_ban: Option<TransientBanExplain>,
+}
+
+/// R9: where an excluded node stands in its transient ban (design §13.2, ted Q1/Q2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransientBanExplain {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<TransientBanCause>,
+    pub recovery: BanRecoveryState,
+    /// `window` / `waiting`: when the node is resolved again. `half_open_throttled`: when the
+    /// next probe may go. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// `waiting`: `credential_auto` / `node_cooldown` / `quota_park`. `held`: `user_action` /
+    /// `manual` / `account_invalid` / ... Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CompactString>,
+}
+
+/// R9: recovery verdict of a transient ban at decision time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BanRecoveryState {
+    /// Inside the fixed 30s window.
+    Window,
+    /// Window over; the recovery verdict asked to wait (`reason`) until `until_ms`.
+    Waiting,
+    /// Half-open (`Recovery::Probe`): the next real request may probe it (shown only when
+    /// another check excludes the node).
+    HalfOpenProbeReady,
+    /// Half-open with its single probe in flight.
+    HalfOpenProbeInFlight,
+    /// Half-open, but the last probe was under 1s ago; the next may go at `until_ms`.
+    HalfOpenThrottled,
+    /// Not released (`reason`); re-evaluated on every sweep.
+    Held,
+    /// Window over, expiry not resolved yet.
+    Pending,
+}
+
+/// R9: which admission queue the request waited in (design §4.4, §5.1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueKind {
+    /// Slot-switch sub-queue (R4/R5: `sticky_max_waiting` / `sticky_wait_timeout_ms`).
+    Switch,
+    /// Recovery wait: no seat to wait for, only a restriction about to end (#3755).
+    Recovery,
+    /// Capacity wait: seats were full (the wait may also end on a recovery).
+    Capacity,
+}
+
+/// R9: the selected node's in-memory quality EWMA at decision time (R7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QualityExplain {
+    pub error_rate_ewma: f64,
+    /// Absent until the node reported a first TTFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ewma_ms: Option<u64>,
+    pub samples: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -164,6 +226,19 @@ pub struct DecisionExplain {
     /// Present only when the request's live L1 stick was escaped (R7, design §4.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_escape: Option<StickyEscapeExplain>,
+    /// Present only when the request waited in a pool admission queue (R9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_kind: Option<QueueKind>,
+    /// Selected node's quality EWMA; absent when it has no sample (R9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityExplain>,
+    /// Distinct nodes probed by this decision, out of `SELECTION_PROBE_LIMIT` (R8, R9).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub probe_budget_used: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Slot-switch ticket timing (engine clock): the ticket entered at `entered_at_ms` and only
@@ -220,6 +295,9 @@ impl DecisionExplain {
             decide_us: 0,
             slot_switch: None,
             sticky_escape: None,
+            queue_kind: None,
+            quality: None,
+            probe_budget_used: 0,
         }
     }
 

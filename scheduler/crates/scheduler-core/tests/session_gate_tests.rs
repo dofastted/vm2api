@@ -1780,3 +1780,127 @@ async fn switch_queue_lane_uses_sticky_wait_limits_and_overflows_to_capacity_que
     release_ok_lease(&engine, a.lease_id);
     assert_eq!(engine.health().active_leases, 0);
 }
+
+/// R9: `queue_kind` names the pool admission queue the request waited in; it is absent when the
+/// request never queued (immediate grant, or rejected as `pool_queue_full`).
+#[tokio::test]
+async fn explain_queue_kind_reports_capacity_and_switch_waits() {
+    let engine = build_single_seat_engine();
+    let acquire_on = |engine: Arc<SchedulerEngine>, sid: &'static str| async move {
+        engine
+            .acquire(make_req(
+                &format!("req_{sid}"),
+                "pool_1",
+                ModelFamily::Claude,
+                sid,
+            ))
+            .await
+    };
+    let wait_depths = |engine: Arc<SchedulerEngine>, switch_lane: u32, queue: u32| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while engine.pool_switch_queue_depth("pool_1") != switch_lane
+                || engine.pool_queue_depth("pool_1") != queue
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("queue depths reached");
+    };
+    let mut leases = Vec::new();
+    for sid in ["sess-k-a", "sess-k-b", "sess-k-c", "sess-k-d"] {
+        let l = acquire_on(Arc::clone(&engine), sid).await.unwrap();
+        assert_eq!(l.explain.queue_kind, None, "granted without queueing");
+        leases.push(l);
+    }
+
+    // Capacity: every seat is taken, so a new session waits in the regular lane ...
+    let he = tokio::spawn(acquire_on(Arc::clone(&engine), "sess-k-e"));
+    wait_depths(Arc::clone(&engine), 0, 1).await;
+    // ... and with that lane full (queue_max = 1) the next one is rejected without queueing.
+    match acquire_on(Arc::clone(&engine), "sess-k-f").await {
+        Err(ScheduleError::PoolQueueFull { explain }) => assert_eq!(explain.queue_kind, None),
+        other => panic!("expected PoolQueueFull, got {other:?}"),
+    }
+    release_ok_lease(&engine, leases[0].lease_id.clone());
+    let e = he.await.unwrap().unwrap();
+    assert_eq!(e.explain.affinity.why, Some(AffinityWhy::PoolFullQueueWake));
+    assert_eq!(e.explain.queue_kind, Some(QueueKind::Capacity));
+
+    // A capacity wait that times out still reports the queue it waited in.
+    match acquire_on(Arc::clone(&engine), "sess-k-g").await {
+        Err(ScheduleError::PoolExhausted { explain, .. }) => {
+            assert_eq!(explain.queue_kind, Some(QueueKind::Capacity))
+        }
+        other => panic!("expected PoolExhausted after the 300ms wait, got {other:?}"),
+    }
+
+    // Switch: a cross-account 429 switch waits in the switch lane for the next free seat.
+    let mut next = make_req("req_sess-k-b", "pool_1", ModelFamily::Claude, "sess-k-b");
+    next.attempt_no = 2;
+    let hs = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let lease = leases[1].lease_id.clone();
+        async move {
+            engine
+                .switch(SwitchRequest {
+                    release_lease_id: lease,
+                    failure: FailureReport {
+                        http_status: 429,
+                        error_class: ErrorClass::RateLimit429,
+                        retry_after_sec: Some(60),
+                        ..Default::default()
+                    },
+                    next_attempt: next,
+                })
+                .await
+        }
+    });
+    wait_depths(Arc::clone(&engine), 1, 0).await;
+    release_ok_lease(&engine, e.lease_id);
+    let s = tokio::time::timeout(Duration::from_secs(2), hs)
+        .await
+        .expect("switch ticket wakes on release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.explain.queue_kind, Some(QueueKind::Switch));
+    assert_eq!(
+        s.explain.slot_switch.as_ref().map(|x| x.cause),
+        Some(SlotSwitchCause::RateLimited)
+    );
+    for lid in [
+        s.lease_id,
+        leases[2].lease_id.clone(),
+        leases[3].lease_id.clone(),
+    ] {
+        release_ok_lease(&engine, lid);
+    }
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Every node already tried by this request and full: nothing is admitted until the tried
+    // set is cleared, and then only full seats remain -> still a capacity wait.
+    let engine = build_single_seat_engine();
+    let mut held = Vec::new();
+    for sid in ["sess-t-a", "sess-t-b", "sess-t-c", "sess-t-d"] {
+        held.push(acquire_on(Arc::clone(&engine), sid).await.unwrap());
+    }
+    let mut retry = make_req("req_sess-t-e", "pool_1", ModelFamily::Claude, "sess-t-e");
+    retry.attempt_no = 2;
+    retry.transient_tried_nodes = held
+        .iter()
+        .map(|l| l.selected_node.node_key.clone())
+        .collect();
+    let ht = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(retry).await }
+    });
+    wait_depths(Arc::clone(&engine), 0, 1).await;
+    release_ok_lease(&engine, held[0].lease_id.clone());
+    let t = ht.await.unwrap().unwrap();
+    assert_eq!(t.explain.queue_kind, Some(QueueKind::Capacity));
+    release_ok_lease(&engine, t.lease_id);
+    for l in &held[1..] {
+        release_ok_lease(&engine, l.lease_id.clone());
+    }
+    assert_eq!(engine.health().active_leases, 0);
+}

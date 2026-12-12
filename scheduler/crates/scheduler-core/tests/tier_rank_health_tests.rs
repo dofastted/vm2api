@@ -6634,6 +6634,207 @@ async fn ban_expiry_with_user_action_recovery_stays_banned() {
     assert_eq!(eng.transient_ban_snapshot("claude_vm:n1"), (0, None, None));
 }
 
+fn excluded_ban(acq: &AcquireResponse, node: &str) -> Option<TransientBanExplain> {
+    acq.explain
+        .excluded
+        .iter()
+        .find(|e| e.node == node)
+        .and_then(|e| e.transient_ban.clone())
+}
+
+fn ban_explain(
+    cause: TransientBanCause,
+    recovery: BanRecoveryState,
+    until_ms: Option<u64>,
+    reason: Option<&'static str>,
+) -> Option<TransientBanExplain> {
+    Some(TransientBanExplain {
+        cause: Some(cause),
+        recovery,
+        until_ms,
+        reason: reason.map(CompactString::const_new),
+    })
+}
+
+/// R9: an excluded banned node carries its ban expiry and recovery verdict as a structured
+/// `transient_ban` block (the legacy `detail` string is unchanged); other exclusions carry none.
+#[tokio::test]
+async fn explain_reports_transient_ban_expiry_and_recovery_verdict() {
+    // enforce: window -> pending -> half-open (probe in flight, then throttled).
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    escalate_timeout_ban(&eng).await;
+    let a = eng.acquire(ban_req("a")).await.unwrap();
+    assert_eq!(a.selected_node.node_key, "claude_vm:n2");
+    assert_eq!(
+        excluded_ban(&a, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::Window,
+            Some(BAN_T0 + 30_000),
+            None
+        )
+    );
+    assert!(
+        excluded_detail(&a, "claude_vm:n1")
+            .is_some_and(|d| d.starts_with("transient_ban(cause=timeout,left_ms=30000"))
+    );
+    // The read-only `/explain` dry-run reports the same block.
+    let dry = eng.explain(ban_req("a-dry")).await.unwrap();
+    assert_eq!(
+        dry.explain
+            .excluded
+            .iter()
+            .find(|e| e.node == "claude_vm:n1")
+            .and_then(|e| e.transient_ban.clone()),
+        excluded_ban(&a, "claude_vm:n1")
+    );
+    release_ok(&eng, &a.lease_id);
+
+    // Window over: the read-only dry-run does not resolve the expiry, so it reports `pending`
+    // (a real acquire resolves due bans first, see below).
+    clock.set(BAN_T0 + 30_000);
+    let pending = eng.explain(ban_req("pending")).await.unwrap();
+    assert_eq!(
+        pending
+            .explain
+            .excluded
+            .iter()
+            .find(|e| e.node == "claude_vm:n1")
+            .and_then(|e| e.transient_ban.clone()),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::Pending,
+            None,
+            None
+        )
+    );
+
+    let probe = eng.acquire(ban_req("probe")).await.unwrap();
+    assert_eq!(probe.selected_node.node_key, "claude_vm:n1");
+    assert!(excluded_ban(&probe, "claude_vm:n1").is_none());
+    let other = eng.acquire(ban_req("other")).await.unwrap();
+    assert_eq!(
+        excluded_ban(&other, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::HalfOpenProbeInFlight,
+            None,
+            None
+        )
+    );
+    release_ok(&eng, &other.lease_id);
+    eng.release(ReleaseRequest {
+        lease_id: probe.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 30_400);
+    let throttled = eng.acquire(ban_req("throttled")).await.unwrap();
+    assert_eq!(
+        excluded_ban(&throttled, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Timeout,
+            BanRecoveryState::HalfOpenThrottled,
+            Some(BAN_T0 + 31_000),
+            None
+        )
+    );
+    release_ok(&eng, &throttled.lease_id);
+
+    // enforce: held on a user-action finding.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let a = eng
+        .acquire(ban_pin_req("ha", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    let b = eng
+        .acquire(ban_pin_req("hb", "m", "claude_vm:n1"))
+        .await
+        .unwrap();
+    release_err(&eng, &a.lease_id, ErrorClass::Server5xx, 502, Some(0));
+    eng.release(ReleaseRequest {
+        lease_id: b.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("verification_required".to_owned()),
+        error_message: Some("account verification required".to_owned()),
+        ..Default::default()
+    });
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let held = eng.acquire(ban_req("held")).await.unwrap();
+    assert_eq!(held.selected_node.node_key, "claude_vm:n2");
+    // The credential lock excludes n1 first; the entry still carries the ban's verdict.
+    let entry = held
+        .explain
+        .excluded
+        .iter()
+        .find(|e| e.node == "claude_vm:n1")
+        .unwrap();
+    assert_eq!(entry.reason, ExcludeReason::NotSchedulable);
+    assert_eq!(entry.detail, "verification_required");
+    assert_eq!(
+        excluded_ban(&held, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Server5xx,
+            BanRecoveryState::Held,
+            None,
+            Some("user_action")
+        )
+    );
+    release_ok(&eng, &held.lease_id);
+
+    // off: the Q2 fallback waits out the node's own Retry-After cooldown.
+    let (eng, clock) = boot_ban_engine(CredentialHealthMode::Off);
+    seed_failure(
+        &eng,
+        "w5",
+        "m",
+        "claude_vm:n1",
+        ErrorClass::Server5xx,
+        503,
+        Some(90),
+    )
+    .await;
+    clock.set(BAN_T0 + 30_000);
+    eng.reap_expired();
+    let waiting = eng.acquire(ban_req("waiting")).await.unwrap();
+    assert_eq!(waiting.selected_node.node_key, "claude_vm:n2");
+    assert_eq!(
+        excluded_ban(&waiting, "claude_vm:n1"),
+        ban_explain(
+            TransientBanCause::Server5xx,
+            BanRecoveryState::Waiting,
+            Some(BAN_T0 + 90_000),
+            Some("node_cooldown")
+        )
+    );
+    release_ok(&eng, &waiting.lease_id);
+
+    // A plain (non-ban) exclusion carries no ban block, and its JSON has no `transient_ban` key.
+    clock.set(BAN_T0 + 90_000);
+    eng.reap_expired();
+    let mut scoped = ban_req("scoped");
+    scoped.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:n2")];
+    let scoped = eng.acquire(scoped).await.unwrap();
+    let entry = scoped
+        .explain
+        .excluded
+        .iter()
+        .find(|e| e.node == "claude_vm:n1")
+        .expect("n1 excluded by key scope");
+    assert_eq!(entry.reason, ExcludeReason::KeyScopeFiltered);
+    assert!(entry.transient_ban.is_none());
+    assert!(
+        serde_json::to_value(entry)
+            .unwrap()
+            .get("transient_ban")
+            .is_none()
+    );
+    release_ok(&eng, &scoped.lease_id);
+}
+
 #[tokio::test]
 async fn half_open_ban_is_released_by_sweep_once_another_success_clears_the_probe_finding() {
     // The sweep re-evaluates expired bans every tick: a half-open node whose `Recovery::Probe`
@@ -7219,4 +7420,100 @@ async fn selection_probe_budget_caps_at_64() {
     let ok = eng.acquire(direct).await.unwrap();
     assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
     release_ok(&eng, &ok.lease_id);
+}
+
+/// R9: `probe_budget_used` counts the distinct nodes probed by the decision (R8), on success and
+/// on exhaustion alike, and in the read-only dry-run.
+#[tokio::test]
+async fn explain_reports_probe_budget_used() {
+    let eng = probe_budget_engine(63);
+    let ok = eng.acquire(subagent_req("u63")).await.unwrap();
+    assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
+    assert_eq!(ok.explain.probe_budget_used, 64);
+    release_ok(&eng, &ok.lease_id);
+    let dry = eng.explain(subagent_req("u63-dry")).await.unwrap();
+    assert_eq!(dry.explain.probe_budget_used, 64);
+
+    let eng = probe_budget_engine(64);
+    match eng.acquire(subagent_req("u64")).await {
+        Err(ScheduleError::PoolExhausted { explain, .. }) => {
+            assert_eq!(explain.probe_budget_used, 64)
+        }
+        other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
+    }
+    let mut direct = subagent_req("u64-direct");
+    direct.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:ok")];
+    let ok = eng.acquire(direct).await.unwrap();
+    assert_eq!(ok.explain.probe_budget_used, 1);
+    release_ok(&eng, &ok.lease_id);
+}
+
+/// R9: the only admitted node refuses this request with free seats (no seat to wait for) while
+/// another node's 429 cooldown ends inside the recovery window: a recovery wait, not capacity.
+#[tokio::test]
+async fn explain_queue_kind_is_recovery_when_admitted_nodes_have_no_waitable_seat() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let mut deny = node_cfg("claude_vm:deny", "deny", 10, 10, 4, 4);
+    deny.capacity.max_subagents_per_session = Some(0);
+    // An API endpoint's 429 is a real (short) node cooldown, not just a sink.
+    let mut cool = node_cfg("api_endpoint:cool", "cool", 10, 10, 4, 4);
+    cool.node_type = NodeType::ApiEndpoint;
+    let mut cool_member = member("api_endpoint:cool", "cool", MemberRole::Active, 2);
+    cool_member.node_type = NodeType::ApiEndpoint;
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("p_rq"),
+                unbound_idle_first_window_seconds: 0,
+                queue_max: 4,
+                queue_wait_ms: 2_500,
+                recovery_wait_ms: 2_500,
+                members: vec![
+                    member("claude_vm:deny", "deny", MemberRole::Active, 1),
+                    cool_member,
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![deny, cool],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut seed = req("rq_seed", "p_rq", "claude-sonnet-4", "s_rq_seed");
+    seed.api_key_scope.allowed_node_keys = vec![CompactString::const_new("api_endpoint:cool")];
+    let l = eng.acquire(seed).await.unwrap();
+    release_err(&eng, &l.lease_id, ErrorClass::RateLimit429, 429, Some(1));
+
+    let mut sub = req("rq_sub", "p_rq", "claude-sonnet-4", "child-rq");
+    sub.parent_session_id = Some(CompactString::const_new("parent-rq"));
+    let waiter = tokio::spawn({
+        let eng = Arc::clone(&eng);
+        async move { eng.acquire(sub).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished(), "the subagent waits for the cooldown");
+    clock.set(BAN_T0 + 1_100);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("api_endpoint:cool"),
+            ..Default::default()
+        }],
+    });
+    let acq = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("recovery wake")
+        .unwrap()
+        .unwrap();
+    assert_eq!(acq.selected_node.node_key, "api_endpoint:cool");
+    assert_eq!(acq.explain.queue_kind, Some(QueueKind::Recovery));
+    release_ok(&eng, &acq.lease_id);
 }
