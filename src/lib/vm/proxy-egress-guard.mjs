@@ -1,9 +1,14 @@
 import { execFile } from 'node:child_process'
+import { HOLD_MAINTENANCE } from '../pool/schedule-state.mjs'
 import { egressEnabled, networkName as egressNetworkName, slotNetworkForVm } from './egress.mjs'
 import { isHostCodexSlot } from './runtime-kind.mjs'
 import { isSharedNetwork } from './shared-egress.mjs'
 import { slotHost } from './slot-host.mjs'
+import { clearScheduleHold, getVm, listVms } from './vm-registry.mjs'
 import { inspectContainerOutcome, containerName as slotContainerName } from './vm-runtime.mjs'
+
+/** Maintenance tag the proxy rebind routes write while a slot's container is still on its old egress network. */
+export const REBIND_EGRESS_STALE_TAG = 'proxy_rebind_egress_stale'
 
 function dockerExecCaptureAsync(args, timeoutMs = 10_000) {
   return new Promise((resolve) => {
@@ -61,6 +66,41 @@ export function slotEgressFollowsProxy(
   return (c.networkMode || '') === want
     ? { ok: true, checked: true, network: want }
     : { ok: false, checked: true, network: c.networkMode || '', want }
+}
+
+/**
+ * Lift `proxy_rebind_egress_stale` from slots whose container is verifiably back on the bound proxy's
+ * egress network. The rebind routes write that hold when their one post-reload check fails, and nothing
+ * else looks at it again: the proxy probe only interprets proxy holds, so a slot whose container and exit
+ * had recovered stayed out of the pool until someone cleared it by hand.
+ *
+ * The hold is lifted only on evidence: the container is running on the expected network, or the check no
+ * longer applies (egress disabled, remote node, native or host-Codex slot). A stranded container, a failed
+ * `docker inspect`, and a stopped or missing container (nothing proves which network it restarts on) all
+ * keep the hold. The lift is pinned to the hold that was inspected, so a newer rebind that rewrote the
+ * hold while the check ran is left alone.
+ *
+ * Returns the ids of the slots whose hold was lifted.
+ */
+export function reconcileRebindEgressStaleHolds(projectRoot, { check = slotEgressFollowsProxy } = {}) {
+  const lifted = []
+  for (const summary of listVms(projectRoot)) {
+    const hold = summary?.schedule_hold
+    if (hold?.reason !== HOLD_MAINTENANCE || hold.detail?.tag !== REBIND_EGRESS_STALE_TAG) continue
+    const proxyId = summary.proxy?.id
+    if (!proxyId) continue
+    // The summary masks the proxy credentials and omits fields the check reads: use the stored record.
+    const vm = getVm(projectRoot, summary.id, { mergeRuntime: false })
+    if (!vm) continue
+    const verdict = check(summary.id, proxyId, { vm })
+    const verified = verdict?.ok === true && (verdict.checked === false || verdict.running !== false)
+    if (!verified) continue
+    clearScheduleHold(projectRoot, summary.id, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG, at: hold.at })
+    // clearScheduleHold is a no-op when the pin no longer matches: report only what was really lifted.
+    const after = getVm(projectRoot, summary.id, { mergeRuntime: false })?.schedule_hold
+    if (!(after?.reason === HOLD_MAINTENANCE && after.detail?.tag === REBIND_EGRESS_STALE_TAG)) lifted.push(summary.id)
+  }
+  return lifted
 }
 
 const EGRESS_HELPER_CONTAINER_RE = /^(?:kin-cp-egress-|kin-egress|kin-eg-|kin-proxy-|kin-.+-egress$)/

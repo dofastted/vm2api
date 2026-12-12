@@ -409,7 +409,7 @@ import {
   dnsUpstreamChain,
 } from '../vm/egress.mjs'
 import { sharedEgressId } from '../vm/shared-egress.mjs'
-import { slotEgressFollowsProxy, slotsStillOnEgress } from '../vm/proxy-egress-guard.mjs'
+import { REBIND_EGRESS_STALE_TAG, slotEgressFollowsProxy, slotsStillOnEgress } from '../vm/proxy-egress-guard.mjs'
 import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
@@ -11909,7 +11909,7 @@ export function createPanelHandler(ctx) {
                 vm: getVm(cfg.paths.project, bindVmId),
               })
               if (egress.ok === false) {
-                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+                setScheduleHold(cfg.paths.project, bindVmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
               } else if (worker.ok) {
                 restoreSchedulableIfReady(bindVmId, { by: 'proxy_rebind' })
               }
@@ -12249,7 +12249,7 @@ export function createPanelHandler(ctx) {
           })
           egress = checkSlotEgress(vmId, id, { vm: getVm(cfg.paths.project, vmId) })
           if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
           } else if (worker.ok) {
             restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
           }
@@ -12361,7 +12361,7 @@ export function createPanelHandler(ctx) {
           })
           egress = checkSlotEgress(vmId, allocated?.id || '', { vm: getVm(cfg.paths.project, vmId) })
           if (egress.ok === false) {
-            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: 'proxy_rebind_egress_stale' })
+            setScheduleHold(cfg.paths.project, vmId, HOLD_MAINTENANCE, { tag: REBIND_EGRESS_STALE_TAG })
           } else if (worker.ok) {
             restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
           }
