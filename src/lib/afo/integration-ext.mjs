@@ -365,7 +365,11 @@ export function matchAfoIntegrationRoute(method, sub) {
 
   match = new RegExp(`^/vms/${ID_PART}/probe$`).exec(sub)
   if (match && m === 'POST') {
-    return { kind: 'delegate', scope: 'vms:read', panelPath: `/api/panel/vms/${match[1]}/probe` }
+    return {
+      kind: 'delegate',
+      scopes: ['vms:write', 'credentials:write'],
+      panelPath: `/api/panel/vms/${match[1]}/probe`,
+    }
   }
 
   match = new RegExp(`^/vms/${ID_PART}/cooldown/clear$`).exec(sub)
