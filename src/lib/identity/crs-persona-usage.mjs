@@ -88,8 +88,17 @@ function estimateCallerMinInputTokens(baseline) {
     } catch {}
   }
   if (chars <= 0) return 0
-  return Math.max(1, Math.floor(chars / 5))
+  return CALLER_REQUEST_FRAMING_TOKENS + Math.max(1, Math.floor(chars / 5))
 }
+
+/**
+ * Fixed request framing Anthropic bills on top of the caller's own text. A bare
+ * `{model, max_tokens, messages:[{role:'user',content:'ping'}]}` is 8 input tokens on
+ * Opus 4.x / Opus 5 / Sonnet 5 / Haiku 4.5 and 10 on the 5.5 family, while `ping`
+ * itself is 1 token, so the smallest framing is 7. Used only as a floor component so
+ * a tiny caller request is never reported below what Anthropic would bill it alone.
+ */
+export const CALLER_REQUEST_FRAMING_TOKENS = 7
 
 function isBlankIdentitySlot(text) {
   return /^[\u200b\u200c\u200d\ufeff\s]*$/.test(String(text || ''))
@@ -391,7 +400,16 @@ export function personaHideBreakdown(before, after) {
   }
 }
 
-function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipeCache, minInputTokens = 0 }) {
+function boxHideTokens({
+  official,
+  uncached,
+  cacheHide = 0,
+  overlay,
+  tools,
+  wipeCache,
+  minInputTokens = 0,
+  cachedPrefix = false,
+}) {
   const inputHide = uncached + overlay + tools
   const total = Math.max(official + overlay + tools, inputHide + cacheHide)
   if (!total && !cacheHide && !wipeCache) return 0
@@ -404,6 +422,7 @@ function boxHideTokens({ official, uncached, cacheHide = 0, overlay, tools, wipe
   boxed.wipeCache = !!wipeCache
   boxed.inputHide = inputHide
   if (minInputTokens > 0) boxed.minInputTokens = minInputTokens
+  if (cachedPrefix) boxed.cachedPrefix = true
   return boxed
 }
 
@@ -531,8 +550,9 @@ function parseHideTokens(hideTokens) {
       hideTokens.minInputTokens != null ? Math.max(0, Math.floor(num(hideTokens.minInputTokens))) : 0
     const inputHide =
       hideTokens.inputHide != null ? Math.max(0, Math.floor(num(hideTokens.inputHide))) : uncached + overlay + tools
+    const cachedPrefix = !!hideTokens.cachedPrefix
     if (official || overlay || tools || wipeCache || inputHide || cacheHide) {
-      return { official, overlay, tools, uncached, cacheHide, wipeCache, inputHide, minInputTokens }
+      return { official, overlay, tools, uncached, cacheHide, wipeCache, inputHide, minInputTokens, cachedPrefix }
     }
   }
   const official = Math.max(0, Math.floor(num(hideTokens)))
@@ -545,6 +565,7 @@ function parseHideTokens(hideTokens) {
     wipeCache: false,
     inputHide: official,
     minInputTokens: 0,
+    cachedPrefix: false,
   }
 }
 
@@ -650,7 +671,7 @@ function deductCacheTokens(out, cacheHide, cacheTtl = '1h') {
 export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   if (!usage || typeof usage !== 'object') return usage
   const parsed = parseHideTokens(hideTokens)
-  const { official, overlay, tools, wipeCache, inputHide, cacheHide, minInputTokens } = parsed
+  const { official, overlay, tools, wipeCache, inputHide, cacheHide, minInputTokens, cachedPrefix } = parsed
   if (!official && !overlay && !tools && !wipeCache && !inputHide && !cacheHide) return usage
   const out = { ...usage }
   if (usage.cache_creation && typeof usage.cache_creation === 'object') {
@@ -659,27 +680,47 @@ export function hidePersonaUsage(usage, hideTokens = 0, cacheTtl = '1h') {
   const inputKey =
     out.input_tokens != null ? 'input_tokens' : out.prompt_tokens != null ? 'prompt_tokens' : 'input_tokens'
   if (wipeCache) wipeOfficialCache(out)
-  const hasUpstreamCache =
-    num(out.cache_read_input_tokens ?? out.cache_read_tokens) > 0 ||
-    num(out.cache_creation_input_tokens ?? out.cache_creation_tokens) > 0
+  const cacheRead = num(out.cache_read_input_tokens ?? out.cache_read_tokens)
+  const cacheCreate = num(out.cache_creation_input_tokens ?? out.cache_creation_tokens)
+  const hasUpstreamCache = cacheRead > 0 || cacheCreate > 0
+  // `minInputTokens` is a floor on the caller's whole visible prompt (input + cache
+  // buckets), not on `input_tokens` alone: with a cached prefix the caller's own
+  // tokens mostly sit in the cache buckets and `input_tokens` is only the 2–4 token tail.
+  const visibleInput = num(out[inputKey]) + cacheRead + cacheCreate
+  const floorTotal = minInputTokens > 0 ? Math.min(visibleInput, minInputTokens) : 0
+  const budget = Math.max(0, visibleInput - floorTotal)
+  let rest = budget
   let totalInputHide = inputHide
-  if (cacheHide > 0 && !wipeCache) {
-    if (hasUpstreamCache) {
-      // Cached injected blocks were accounted in cache buckets; never overflow
-      // estimation overshoot remainder into caller's uncached `input_tokens`.
-      deductCacheTokens(out, cacheHide, cacheTtl)
-    } else {
-      totalInputHide += cacheHide
+  let totalCacheHide = 0
+  if (!wipeCache && hasUpstreamCache) {
+    totalCacheHide = cacheHide
+    // `usage_passthrough_presets` (cachedPrefix): injected persona blocks sit at the
+    // front of the prompt. When `input_tokens` is smaller than the uncached-marked
+    // injected estimate, those blocks cannot be in it: the outbound request carried a
+    // later cache breakpoint (the kernel's own), so upstream billed them in the cache
+    // prefix. Taking them out of `input_tokens` would eat the caller's 2–4 token tail
+    // and still leave the injected prefix in the cache buckets. Move them to the
+    // cache deduction instead.
+    if (cachedPrefix && inputHide > num(out[inputKey])) {
+      totalCacheHide += inputHide
+      totalInputHide = 0
     }
+  } else if (cacheHide > 0 && !wipeCache) {
+    totalInputHide += cacheHide
+  }
+  if (totalCacheHide > 0) {
+    // Cached injected blocks were accounted in cache buckets; never overflow
+    // estimation overshoot remainder into caller's uncached `input_tokens`.
+    const take = Math.min(rest, totalCacheHide)
+    if (take > 0) rest -= take - deductCacheTokens(out, take, cacheTtl)
   }
   if (totalInputHide > 0) {
     const curInput = num(out[inputKey])
-    const floor = minInputTokens > 0 ? Math.min(curInput, minInputTokens) : 0
-    const take = Math.min(Math.max(0, curInput - floor), totalInputHide)
+    const take = Math.min(curInput, rest, totalInputHide)
     if (take > 0) {
       out[inputKey] = curInput - take
       if (inputKey === 'input_tokens' && out.prompt_tokens != null) {
-        out.prompt_tokens = Math.max(floor, num(out.prompt_tokens) - take)
+        out.prompt_tokens = Math.max(out[inputKey], num(out.prompt_tokens) - take)
       }
     }
   }
@@ -1310,6 +1351,7 @@ export function resolvePersonaHideAndMask({
     tools,
     wipeCache: false,
     minInputTokens: estimateCallerMinInputTokens(baseline),
+    cachedPrefix: true,
   })
 
   const zeroReplacement = renderZeroPersonaTemplateText({
