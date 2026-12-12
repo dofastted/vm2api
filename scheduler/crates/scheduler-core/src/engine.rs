@@ -3494,8 +3494,12 @@ impl SchedulerEngine {
                                         && p.metrics.has_free_slot()
                                 });
                             // R7: quality escape (voluntary, checked before trying the L1 node,
-                            // like sub2api) unless an existing migration already leaves it.
-                            let quality_escape = if migrate_off_429_sink || migrate_off_standby {
+                            // like sub2api) unless an existing migration or session-gate overflow
+                            // already leaves/borrows it.
+                            let quality_escape = if migrate_off_429_sink
+                                || migrate_off_standby
+                                || borrow_session_pin
+                            {
                                 None
                             } else {
                                 quality_sticky_escape(
@@ -3585,8 +3589,8 @@ impl SchedulerEngine {
                                                 peer,
                                                 req,
                                                 &s_key,
-                                                false,
-                                                false,
+                                                preserve_machine_home,
+                                                preserve_machine_home,
                                                 false,
                                                 dry_run,
                                                 escape_now,
@@ -3627,7 +3631,7 @@ impl SchedulerEngine {
                                                     snap,
                                                     cur_pool,
                                                     req,
-                                                    false,
+                                                    borrow_session_pin,
                                                     &mut gate_guard,
                                                     gate_wait_ms,
                                                     peer_explain,

@@ -8153,3 +8153,101 @@ async fn sticky_escape_keeps_l1_without_downgrade_when_peer_races_full() {
     );
     release_ok(&eng, &switched.lease_id);
 }
+
+#[tokio::test]
+async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_pollutes_l2() {
+    let mut origin_pool = escape_pool("p_origin", &[("claude_vm:vm_main", "vm_main")]);
+    origin_pool.machine_sticky_enabled = true;
+    let mut down_pool = escape_pool(
+        "p_jev_down",
+        &[("claude_vm:dn1", "dn1"), ("claude_vm:dn2", "dn2")],
+    );
+    down_pool.pool_role = PoolRole::Downgrade;
+    down_pool.machine_sticky_enabled = true;
+    down_pool.session_sticky_enabled = true;
+
+    let eng = boot_escape_engine(
+        vec![origin_pool, down_pool],
+        vec![
+            escape_node("claude_vm:vm_main", "vm_main", 10),
+            escape_node("claude_vm:dn1", "dn1", 10),
+            escape_node("claude_vm:dn2", "dn2", 10),
+        ],
+    );
+
+    // Turn 1: JEV downgrade pins L1 in `p_jev_down` to `dn1`, degrades `dn1` EWMA TTFT > 15s,
+    // and must NOT write an L2 machine_stick.
+    let mut t1_req = base_req(
+        "jev-esc-t1",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-jev-esc",
+        Some("m-jev"),
+    );
+    t1_req.jev_downgrade_pool_id = Some(CompactString::const_new("p_jev_down"));
+    t1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:dn1")];
+    let t1 = eng.acquire(t1_req).await.unwrap();
+    assert_eq!(t1.resolved_pool_id, "p_jev_down");
+    assert_eq!(t1.selected_node.node_key, "claude_vm:dn1");
+    assert!(t1.preserve_machine_home);
+    eng.commit(CommitRequest {
+        lease_id: t1.lease_id.clone(),
+    });
+    release_ok_with_ttft(&eng, &t1.lease_id, 40_000);
+
+    let m_before = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m-jev")),
+        ..Default::default()
+    });
+    assert_eq!(m_before.total, 0);
+
+    // Turn 2: Same downgraded session escapes from `dn1` to peer `dn2`.
+    // Must preserve `preserve_machine_home` & `stood_in` and still NEVER pollute `machine_sticks`.
+    let mut t2_req = base_req(
+        "jev-esc-t2",
+        "p_origin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-jev-esc",
+        Some("m-jev"),
+    );
+    t2_req.jev_downgrade_pool_id = Some(CompactString::const_new("p_jev_down"));
+    let t2 = eng.acquire(t2_req).await.unwrap();
+    assert_eq!(t2.resolved_pool_id, "p_jev_down");
+    assert_eq!(t2.selected_node.node_key, "claude_vm:dn2");
+    assert!(t2.explain.sticky_escape.is_some());
+    assert!(
+        t2.preserve_machine_home,
+        "JEV downgrade EWMA escape must keep preserve_machine_home=true"
+    );
+    assert!(
+        t2.stood_in,
+        "JEV downgrade EWMA escape must keep stood_in=true"
+    );
+
+    eng.commit(CommitRequest {
+        lease_id: t2.lease_id.clone(),
+    });
+    release_ok(&eng, &t2.lease_id);
+
+    let l1_after = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        pool_id: Some(CompactString::const_new("p_jev_down")),
+        session_id: Some(CompactString::const_new("s-jev-esc")),
+        ..Default::default()
+    });
+    assert_eq!(l1_after.bindings.len(), 1);
+    assert_eq!(l1_after.bindings[0].node_key, "claude_vm:dn2");
+
+    let m_after = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Machine),
+        machine_id: Some(CompactString::const_new("m-jev")),
+        ..Default::default()
+    });
+    assert_eq!(
+        m_after.total, 0,
+        "JEV downgrade EWMA escape + commit must NEVER pollute L2 machine_sticks"
+    );
+}
