@@ -34,6 +34,7 @@ fn fresh_random_uuid_v4() -> CompactString {
 
 pub const SCHEDULER_SESSION_SEED: &str = "kin-scheduler-session:";
 pub const SCHEDULER_SESSION_SEED_V2: &str = "kin-scheduler-session:v2:";
+pub const EXPLICIT_SCHEDULER_SESSION_SEED: &str = "kin-scheduler-explicit-session:v1:";
 pub const AGENT_SESSION_SEED: &str = "kin-claude-code-agent:";
 pub const STABLE_SESSION_SEED: &str = "kin-stable-session:";
 pub const REBUILD_SESSION_SEED: &str = "kin-rebuild-session:";
@@ -366,6 +367,27 @@ pub fn uuid_from_seed(seed: &str) -> CompactString {
         bytes[13],
         bytes[14],
         bytes[15],
+    ))
+}
+
+/// Derive the scheduler-facing form of a caller-selected session identifier.
+///
+/// Authenticated callers are isolated by API-key principal while repeated uses by the same
+/// principal remain stable. An empty principal retains the protocol identifier for legacy
+/// internal callers; managed API-key requests always supply the authenticated ID.
+pub fn derive_principal_scoped_session_id(
+    api_key_id: &str,
+    explicit_session_id: &str,
+) -> CompactString {
+    let principal = api_key_id.trim();
+    let Some(protocol_id) = sanitize_explicit_session_id(explicit_session_id) else {
+        return CompactString::default();
+    };
+    if principal.is_empty() {
+        return CompactString::from(protocol_id);
+    }
+    uuid_from_seed(&format!(
+        "{EXPLICIT_SCHEDULER_SESSION_SEED}\0{principal}\0{protocol_id}"
     ))
 }
 
@@ -2006,6 +2028,14 @@ pub fn resolve_scheduler_session_identity_with_model(
         outer,
     );
     let audit_session_id = direct_caller.clone();
+    let explicit_parent = input
+        .explicit_parent_session_id
+        .and_then(sanitize_explicit_session_id);
+    let scoped_explicit_parent = || {
+        explicit_parent.map(|parent| {
+            derive_principal_scoped_session_id(input.api_key_id, parent)
+        })
+    };
 
     // Tier 0: Gemini explicit `cachedContent` resource pin (account-scoped on Google API).
     if let Some(cache_pin) = extract_gemini_cached_content_session(input.api_key_id, eff, outer) {
@@ -2013,7 +2043,7 @@ pub fn resolve_scheduler_session_identity_with_model(
             session_id: cache_pin,
             legacy_session_id: None,
             audit_session_id,
-            parent_session_id: None,
+            parent_session_id: scoped_explicit_parent(),
             session_id_source: Some(CompactString::const_new("explicit_cache")),
             generated: false,
             is_ephemeral_probe: false,
@@ -2030,12 +2060,13 @@ pub fn resolve_scheduler_session_identity_with_model(
         .or_else(|| extract_valid_previous_response_id(eff, outer));
 
     if let Some(root) = explicit_root {
+        let scoped_root = derive_principal_scoped_session_id(input.api_key_id, &root);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
-                session_id: derive_agent_session_id(&root, &aid),
+                session_id: derive_agent_session_id(&scoped_root, &aid),
                 legacy_session_id: None,
                 audit_session_id,
-                parent_session_id: Some(root),
+                parent_session_id: Some(scoped_root),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
                 is_ephemeral_probe,
@@ -2045,13 +2076,11 @@ pub fn resolve_scheduler_session_identity_with_model(
                 first_user_anchor,
             };
         }
-        let parent = input
-            .explicit_parent_session_id
-            .and_then(sanitize_explicit_session_id)
+        let parent = explicit_parent
             .filter(|p| *p != root.as_str())
-            .map(CompactString::from);
+            .map(|parent| derive_principal_scoped_session_id(input.api_key_id, parent));
         return ResolvedSessionIdentity {
-            session_id: root,
+            session_id: scoped_root,
             legacy_session_id: None,
             audit_session_id,
             parent_session_id: parent,
@@ -2114,7 +2143,7 @@ pub fn resolve_scheduler_session_identity_with_model(
             session_id: base_session,
             legacy_session_id: legacy_base,
             audit_session_id: None,
-            parent_session_id: None,
+            parent_session_id: scoped_explicit_parent(),
             session_id_source: Some(source),
             generated: true,
             is_ephemeral_probe: false,
@@ -2130,7 +2159,7 @@ pub fn resolve_scheduler_session_identity_with_model(
         session_id: CompactString::from(input.request_id),
         legacy_session_id: None,
         audit_session_id: None,
-        parent_session_id: None,
+        parent_session_id: scoped_explicit_parent(),
         session_id_source: None,
         generated: true,
         is_ephemeral_probe,
@@ -2584,8 +2613,56 @@ mod tests {
         });
         assert!(!sub.generated);
         assert_eq!(sub.session_id_source.as_deref(), Some("subagent"));
-        assert_eq!(sub.parent_session_id.as_deref(), Some("sess-explicit-123"));
-        assert_ne!(sub.session_id, "sess-explicit-123");
+        let scoped_root = derive_principal_scoped_session_id("ak_1", "sess-explicit-123");
+        assert_eq!(sub.parent_session_id.as_ref(), Some(&scoped_root));
+        assert_eq!(sub.session_id, derive_agent_session_id(&scoped_root, "agent-7"));
+        assert_eq!(sub.audit_session_id.as_deref(), Some("sess-explicit-123"));
+    }
+
+    #[test]
+    fn explicit_sessions_are_stable_within_and_isolated_between_principals() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("shared-caller-session"),
+        );
+        let body = json!({"messages": [{"role": "user", "content": "continue"}]});
+        let resolve = |api_key_id| {
+            resolve_scheduler_session_identity(&SessionIdentityInput {
+                request_id: "req-explicit-scope",
+                pool_id: "pool-shared",
+                api_key_id,
+                machine_id: None,
+                explicit_metadata_session_id: "",
+                explicit_parent_session_id: Some("shared-parent-session"),
+                headers: &headers,
+                body_json: &body,
+            })
+        };
+
+        let principal_a_first = resolve("ak-principal-a");
+        let principal_a_second = resolve("ak-principal-a");
+        let principal_b = resolve("ak-principal-b");
+
+        assert_eq!(principal_a_first.session_id, principal_a_second.session_id);
+        assert_eq!(
+            principal_a_first.parent_session_id,
+            principal_a_second.parent_session_id
+        );
+        assert_ne!(principal_a_first.session_id, principal_b.session_id);
+        assert_ne!(
+            principal_a_first.parent_session_id,
+            principal_b.parent_session_id
+        );
+        assert_eq!(
+            principal_a_first.audit_session_id.as_deref(),
+            Some("shared-caller-session")
+        );
+        assert_ne!(principal_a_first.session_id, "shared-caller-session");
+        assert_ne!(
+            principal_a_first.parent_session_id.as_deref(),
+            Some("shared-parent-session")
+        );
     }
 
     #[test]
@@ -2680,11 +2757,12 @@ mod tests {
             body_json: &sub_body,
         });
         assert_eq!(sub_res.session_id_source.as_deref(), Some("subagent"));
+        let scoped_root = derive_principal_scoped_session_id("ak-1", "sess-main-shared");
         assert_eq!(
-            sub_res.parent_session_id.as_deref(),
-            Some("sess-main-shared")
+            sub_res.parent_session_id.as_ref(),
+            Some(&scoped_root)
         );
-        assert_ne!(sub_res.session_id, "sess-main-shared");
+        assert_ne!(sub_res.session_id, scoped_root);
     }
 
     #[test]
@@ -2807,7 +2885,10 @@ mod tests {
             headers: &headers,
             body_json: &resp_prev,
         });
-        assert_eq!(op.session_id, "resp_abc123");
+        assert_eq!(
+            op.session_id,
+            derive_principal_scoped_session_id("key_2", "resp_abc123")
+        );
         assert_eq!(op.session_id_source.as_deref(), Some("explicit"));
         assert!(!op.is_ephemeral_probe);
 

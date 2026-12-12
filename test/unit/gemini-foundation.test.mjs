@@ -35,7 +35,10 @@ import {
 } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { isAntigravityRoutedModel, parseAntigravityModelSpec } from '../../src/lib/gemini/model-catalog.mjs'
-import { resolveSchedulerIdentity } from '../../src/lib/identity/identity-rewrite.mjs'
+import {
+  derivePrincipalScopedSessionId,
+  resolveSchedulerIdentity,
+} from '../../src/lib/identity/identity-rewrite.mjs'
 import { firstUserFingerprint, isShortProbeRequest } from '../../src/lib/pool/sticky-router.mjs'
 import {
   buildGeminiRequest,
@@ -5705,6 +5708,7 @@ test('(P0-3) openai-chat passthrough locks system_prompt_mode, strips kin_provid
 })
 
 test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (no non-admin pinNodeKey), tenant isolation & _r<epoch> degradation', async () => {
+  const tenantASchedulerSession = derivePrincipalScopedSessionId('key-tenant-a', 'win-tenant-a')
   // 1. Unified identity extraction from prompt_cache_key, x-codex-window-id, session_id, x-session-id, previous_response_id
   assert.equal(resolveSchedulerIdentity({ inbound: { prompt_cache_key: 'pck_abc' } }).sessionId, 'pck_abc')
   assert.equal(resolveSchedulerIdentity({ headers: { 'x-codex-window-id': 'win_xyz' } }).sessionId, 'win_xyz')
@@ -5752,7 +5756,7 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
       if (sticky === 'gemini_env:env-p0-a' && !blockEnvASticky) {
         chosen = 'env-p0-a'
         why = 'session_sticky'
-      } else if (!sticky && !blockEnvASticky && params.sessionId === 'win-tenant-a') {
+      } else if (!sticky && !blockEnvASticky && params.sessionId === tenantASchedulerSession) {
         chosen = 'env-p0-a'
       }
       const leaseId = `lease_${acquireLog.length}`
@@ -5866,7 +5870,7 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
   assert.equal(acquireLog[1].pinNodeKey, null, 'normal previous_response_id must NEVER send pinNodeKey')
   assert.equal(
     acquireLog[1].sessionId,
-    'win-tenant-a',
+    tenantASchedulerSession,
     'previous_response_id must reuse Turn 1 sessionId for Rust sticky routing',
   )
   assert.equal(directCalls[1].envId, 'env-p0-a')
@@ -5920,7 +5924,7 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
   assert.equal(acquireLog[2].pinNodeKey, null, 'cross-tenant previous_response_id must not pin another tenant node')
   assert.notEqual(
     acquireLog[2].sessionId,
-    'win-tenant-a',
+    tenantASchedulerSession,
     'cross-tenant request must never inherit another tenant sessionId',
   )
   assert.notEqual(
@@ -5980,7 +5984,7 @@ test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (
   )
   assert.equal(r3.statusCode, 200)
   assert.equal(acquireLog[4].pinNodeKey, null)
-  assert.equal(acquireLog[4].sessionId, 'win-tenant-a')
+  assert.equal(acquireLog[4].sessionId, tenantASchedulerSession)
   assert.equal(directCalls[3].envId, 'env-p0-b')
   assert.match(directCalls[3].conversationId, /^cs_[a-f0-9]{24}$/)
   assert.equal(

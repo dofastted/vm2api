@@ -80,6 +80,9 @@ export const SCHEDULER_SESSION_SEED = 'kin-scheduler-session:'
 /** Prefix for unified v2 3-platform deterministic scheduler session derivation. */
 export const SCHEDULER_SESSION_SEED_V2 = 'kin-scheduler-session:v2:'
 
+/** Prefix for authenticated-principal scoping of caller-selected scheduler sessions. */
+export const EXPLICIT_SCHEDULER_SESSION_SEED = 'kin-scheduler-explicit-session:v1:'
+
 /** Prefix so purified parent session ids on a switched slot never link back to the previous slot. */
 export const PURIFIED_PARENT_SESSION_SEED = 'kin-purified-parent-session:'
 
@@ -756,6 +759,17 @@ export function uuidFromSeed(seed) {
     ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, '0') + hex.slice(18, 20),
     hex.slice(20, 32),
   ].join('-')
+}
+
+/**
+ * Convert a caller-selected protocol identifier into a principal-isolated scheduler identifier.
+ * Empty principals retain legacy behavior for internal callers without a managed API-key record.
+ */
+export function derivePrincipalScopedSessionId(apiKeyId, explicitSessionId) {
+  const principal = String(apiKeyId || '').trim()
+  const protocolId = sanitizeExplicitSessionId(explicitSessionId)
+  if (!principal || !protocolId) return protocolId
+  return uuidFromSeed([EXPLICIT_SCHEDULER_SESSION_SEED, principal, protocolId].join('\u0000'))
 }
 
 export function parseUserId(raw) {
@@ -1444,8 +1458,8 @@ function extractExplicitParentSession({ inbound = {}, body = {}, headers = {} } 
  * - Extracts machine_id with strict priority (header > metadata > body), never forged from IP/UA.
  * - Extracts official Claude Code session_id via parseUserId / extractCallerSession,
  *   excluding transient headers (x-request-id, x-client-request-id).
- * - Derives sub-agent session via agentSessionId(root, agentId) (pure RFC-4122 UUIDv4)
- *   and returns parentSessionId = root.
+ * - Principal-scopes caller roots, then derives sub-agent sessions via agentSessionId(root, agentId)
+ *   and returns the same scoped root as parentSessionId.
  * - When absent, generates a pure RFC-4122 UUIDv4 internally: deterministic seed
  *   mixing poolId/apiKeyId/machineId/firstUserAnchor for multi-turn conversations
  *   (Anthropic/OpenAI messages, Responses input, Gemini contents), or crypto.randomUUID()
@@ -1484,6 +1498,10 @@ export function resolveSchedulerIdentity({
   const callerRoot = rootCallerSession({ inbound, body, headers })
   const auditSessionId = callerRoot || null
   const wsRoot = sanitizeExplicitSessionId(wsChainSessionId)
+  const explicitParent = sanitizeExplicitSessionId(extractExplicitParentSession({ inbound, body, headers }))
+  const scopedExplicitParent = explicitParent
+    ? derivePrincipalScopedSessionId(apiKeyId, explicitParent)
+    : null
   const cachePin = extractGeminiCachedContentSession(apiKeyId, sources)
   const prevRespRaw = sources
     .map((s) => (typeof s?.previous_response_id === 'string' ? sanitizeExplicitSessionId(s.previous_response_id) : ''))
@@ -1498,19 +1516,20 @@ export function resolveSchedulerIdentity({
 
   if (cachePin) {
     sessionId = cachePin
+    parentSessionId = scopedExplicitParent
     sessionSource = 'explicit_cache'
     generated = false
   } else {
     const explicitRoot = callerRoot || wsRoot || extractGeminiCliSession(headers, primaryBody) || prevRespRaw || ''
     if (explicitRoot) {
+      const scopedRoot = derivePrincipalScopedSessionId(apiKeyId, explicitRoot)
       if (agentId) {
-        sessionId = agentSessionId(explicitRoot, agentId)
-        parentSessionId = explicitRoot
+        sessionId = agentSessionId(scopedRoot, agentId)
+        parentSessionId = scopedRoot
         sessionSource = 'subagent'
       } else {
-        sessionId = explicitRoot
-        const explicitParent = sanitizeExplicitSessionId(extractExplicitParentSession({ inbound, body, headers }))
-        parentSessionId = explicitParent && explicitParent !== sessionId ? explicitParent : null
+        sessionId = scopedRoot
+        parentSessionId = explicitParent && explicitParent !== explicitRoot ? scopedExplicitParent : null
         sessionSource = 'explicit'
       }
     } else {
@@ -1550,6 +1569,7 @@ export function resolveSchedulerIdentity({
       } else {
         sessionId = baseSession
         legacySessionId = legacyBase
+        parentSessionId = scopedExplicitParent
       }
     }
   }

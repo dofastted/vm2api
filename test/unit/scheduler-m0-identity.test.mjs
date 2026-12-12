@@ -11,6 +11,7 @@ import {
   claudeCodeAgentId,
   claudeCodeAgentRootSession,
   claudeCodeBodyAgentId,
+  derivePrincipalScopedSessionId,
   extractCallerSession,
   extractMachineIdentity,
   isClaudeCodeSubagentBody,
@@ -196,6 +197,29 @@ test('explicit session_id honors official order and excludes transient request-i
   assert.match(transientOnly.sessionId, UUID_V4_RE)
   assert.equal(transientOnly.generated, true)
   assert.equal(transientOnly.sessionSource, 'generated_random')
+})
+
+test('explicit scheduler sessions isolate principals while preserving same-key continuity', () => {
+  const input = {
+    inbound: {
+      metadata: {
+        user_id: JSON.stringify({ session_id: 'shared-session', parent_session_id: 'shared-parent' }),
+      },
+    },
+    headers: {},
+    poolId: 'shared-pool',
+  }
+  const a1 = resolveSchedulerIdentity({ ...input, apiKeyId: 'key-a' })
+  const a2 = resolveSchedulerIdentity({ ...input, apiKeyId: 'key-a' })
+  const b = resolveSchedulerIdentity({ ...input, apiKeyId: 'key-b' })
+
+  assert.equal(a1.sessionId, a2.sessionId)
+  assert.equal(a1.parentSessionId, a2.parentSessionId)
+  assert.notEqual(a1.sessionId, b.sessionId)
+  assert.notEqual(a1.parentSessionId, b.parentSessionId)
+  assert.equal(a1.auditSessionId, 'shared-session')
+  assert.equal(a1.sessionId, derivePrincipalScopedSessionId('key-a', 'shared-session'))
+  assert.equal(a1.parentSessionId, derivePrincipalScopedSessionId('key-a', 'shared-parent'))
 })
 
 test('sub-agent session derives pure UUIDv4 via agentSessionId() and preserves parentSessionId', () => {
@@ -683,7 +707,10 @@ test('prepareInboundProtocolContext extracts frozen ctx.inboundIdentity BEFORE s
   }, TypeError)
   assert.equal(ctx.inboundIdentity.machineId, 'hdr-mac')
   assert.equal(ctx.inboundIdentity.machineSource, 'header:x-machine-id')
-  assert.equal(ctx.inboundIdentity.sessionId, '55555555-5555-4555-8555-555555555555')
+  assert.equal(
+    ctx.inboundIdentity.sessionId,
+    derivePrincipalScopedSessionId('key_01', '55555555-5555-4555-8555-555555555555'),
+  )
 
   // Body & headers on ctx are already 100% sanitized.
   assert.equal(ctx.body.meachine_id, undefined)
@@ -968,8 +995,9 @@ test('prepareInboundProtocolContext freezes the derived sub-agent identity for t
     poolId: 'pool_01',
     apiKeyId: 'key_01',
   })
-  assert.equal(ctx.inboundIdentity.sessionId, agentSessionId(BODY_AGENT_ROOT, claudeCodeBodyAgentId(bodyAgentB())))
-  assert.equal(ctx.inboundIdentity.parentSessionId, BODY_AGENT_ROOT)
+  const scopedRoot = derivePrincipalScopedSessionId('key_01', BODY_AGENT_ROOT)
+  assert.equal(ctx.inboundIdentity.sessionId, agentSessionId(scopedRoot, claudeCodeBodyAgentId(bodyAgentB())))
+  assert.equal(ctx.inboundIdentity.parentSessionId, scopedRoot)
   assert.equal(ctx.inboundIdentity.sessionSource, 'subagent')
 })
 

@@ -123,12 +123,14 @@ use gateway_proto::{
     SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
     blocked_client_for, calibrate_upstream_count_tokens, claude_code_only_from_routing,
     compute_policy_digest, compute_segment_digest, estimate_calibrated_flat_input_tokens,
+    derive_principal_scoped_session_id,
     evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
     parse_anthropic_inbound, resolve_outbound_session_id,
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
+    unwrap_ws_response_envelope,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
@@ -351,9 +353,7 @@ fn resolve_unified_scheduler_identity(
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
-    let parent_session_id = resolved
-        .parent_session_id
-        .or_else(|| inbound_parent_session_id.cloned());
+    let parent_session_id = resolved.parent_session_id;
     UnifiedSchedulerIdentityResolution {
         effective_pre_session_id,
         legacy_session_id,
@@ -573,7 +573,10 @@ struct StoredResponseTurn {
 
 #[derive(Debug, Default)]
 pub struct PreviousResponseStore {
-    inner: Mutex<(HashMap<String, StoredResponseTurn>, VecDeque<String>)>,
+    inner: Mutex<(
+        HashMap<(String, String), StoredResponseTurn>,
+        VecDeque<(String, String)>,
+    )>,
 }
 
 impl PreviousResponseStore {
@@ -583,40 +586,42 @@ impl PreviousResponseStore {
 
     pub fn record(
         &self,
+        api_key_id: &str,
         response_id: impl Into<String>,
         directives: Vec<SystemDirective>,
         items: Vec<FlatItem>,
     ) {
-        self.record_with_session(response_id, directives, items, None);
+        self.record_with_session(api_key_id, response_id, directives, items, None);
     }
 
     pub fn record_with_session(
         &self,
+        api_key_id: &str,
         response_id: impl Into<String>,
         directives: Vec<SystemDirective>,
         items: Vec<FlatItem>,
         root_session_id: Option<CompactString>,
     ) {
-        let id = response_id.into();
-        if id.trim().is_empty() {
+        let response_id = response_id.into();
+        let Some(key) = Self::key(api_key_id, &response_id) else {
             return;
-        }
+        };
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
         let now = Instant::now();
         let (ref mut map, ref mut order) = *guard;
-        if !map.contains_key(&id) {
+        if !map.contains_key(&key) {
             while map.len() >= MAX_PREV_RESPONSES {
                 let Some(oldest) = order.pop_front() else {
                     break;
                 };
                 map.remove(&oldest);
             }
-            order.push_back(id.clone());
+            order.push_back(key.clone());
         }
         map.insert(
-            id,
+            key,
             StoredResponseTurn {
                 directives,
                 items,
@@ -626,40 +631,50 @@ impl PreviousResponseStore {
         );
     }
 
-    pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
-        let trimmed = response_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+    pub fn lookup_session_root(
+        &self,
+        api_key_id: &str,
+        response_id: &str,
+    ) -> Option<CompactString> {
+        let key = Self::key(api_key_id, response_id)?;
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
         let now = Instant::now();
-        if let Some(entry) = guard.0.get(trimmed) {
+        if let Some(entry) = guard.0.get(&key) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                 return entry.root_session_id.clone();
             }
         }
-        guard.0.remove(trimmed);
+        guard.0.remove(&key);
         None
     }
 
-    pub fn lookup(&self, response_id: &str) -> Option<(Vec<SystemDirective>, Vec<FlatItem>)> {
+    pub fn lookup(
+        &self,
+        api_key_id: &str,
+        response_id: &str,
+    ) -> Option<(Vec<SystemDirective>, Vec<FlatItem>)> {
+        let key = Self::key(api_key_id, response_id)?;
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
         let now = Instant::now();
-        if let Some(entry) = guard.0.get(response_id) {
+        if let Some(entry) = guard.0.get(&key) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                 return Some((entry.directives.clone(), entry.items.clone()));
             }
         }
-        guard.0.remove(response_id);
+        guard.0.remove(&key);
         None
     }
 
     /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
-    pub fn expand_into_request(&self, req: &mut NormalizedFlatRequest) -> bool {
+    pub fn expand_into_request(
+        &self,
+        api_key_id: &str,
+        req: &mut NormalizedFlatRequest,
+    ) -> bool {
         let Some(prev_id) = req
             .passthrough
             .previous_response_id
@@ -670,7 +685,7 @@ impl PreviousResponseStore {
         else {
             return false;
         };
-        let Some((prev_dirs, mut prev_items)) = self.lookup(&prev_id) else {
+        let Some((prev_dirs, mut prev_items)) = self.lookup(api_key_id, &prev_id) else {
             return false;
         };
         if req.directives.is_empty() && !prev_dirs.is_empty() {
@@ -683,6 +698,15 @@ impl PreviousResponseStore {
         req.passthrough.previous_response_id = None;
         req.after_parse();
         true
+    }
+
+    fn key(api_key_id: &str, response_id: &str) -> Option<(String, String)> {
+        let principal = api_key_id.trim();
+        let response = response_id.trim();
+        if principal.is_empty() || response.is_empty() {
+            return None;
+        }
+        Some((principal.to_owned(), response.to_owned()))
     }
 }
 
@@ -6011,14 +6035,27 @@ impl FailoverRunner {
         let effective_parent_session_id = sched_identity.parent_session_id;
         let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
         let mut has_stable_scheduler_session = sched_identity.has_stable_session;
-        // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
+        // Collapse `resp_1 -> resp_2 -> resp_3` chains back to the root scheduler session.
+        // The response store is keyed by principal plus raw protocol id; first prove that the
+        // scoped form is the explicit identity selected above before performing the lookup.
         if effective_session_id_source.as_deref() == Some("explicit") {
-            if let Some(prev_id) = effective_pre_session_id
-                .as_deref()
-                .filter(|s| is_valid_previous_response_id(s))
-            {
-                if let Some(root_sid) = self.previous_responses().lookup_session_root(prev_id) {
-                    effective_pre_session_id = Some(root_sid);
+            let (eff, outer) = unwrap_ws_response_envelope(&inbound_body_json);
+            let previous_response_id = [Some(eff), outer]
+                .into_iter()
+                .flatten()
+                .find_map(|body| body.get("previous_response_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| is_valid_previous_response_id(id));
+            if let Some(prev_id) = previous_response_id {
+                let scoped_prev =
+                    derive_principal_scoped_session_id(ctx.api_key.id.as_str(), prev_id);
+                if effective_pre_session_id.as_ref() == Some(&scoped_prev) {
+                    if let Some(root_sid) = self
+                        .previous_responses()
+                        .lookup_session_root(ctx.api_key.id.as_str(), prev_id)
+                    {
+                        effective_pre_session_id = Some(root_sid);
+                    }
                 }
             }
         }
@@ -6235,7 +6272,8 @@ impl FailoverRunner {
                     ));
                 }
             };
-            self.previous_responses().expand_into_request(&mut parsed);
+            self.previous_responses()
+                .expand_into_request(ctx.api_key.id.as_str(), &mut parsed);
             let is_gemini_ct = model_family == ModelFamily::Gemini
                 || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
             let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
@@ -6931,7 +6969,8 @@ impl FailoverRunner {
                         ));
                     }
                 };
-                self.previous_responses().expand_into_request(&mut parsed);
+                self.previous_responses()
+                    .expand_into_request(ctx.api_key.id.as_str(), &mut parsed);
                 if parsed.facts.has_remote_images && materialize_images_cfg {
                     let http_client = self
                         .api_direct_client()
@@ -8773,6 +8812,7 @@ impl FailoverRunner {
                                     &collected.blocks,
                                 );
                                 self.previous_responses().record_with_session(
+                                    ctx.api_key.id.as_str(),
                                     collected.message_id.clone(),
                                     shared_flat.directives.clone(),
                                     full_items,
@@ -10181,6 +10221,7 @@ impl FailoverRunner {
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
+                    let prev_store_principal = ctx.api_key.id.clone();
                     let gemini_cont_store = Arc::clone(self.gemini_tool_continuations());
                     let stream_continuation_binding = attempt_continuation_binding;
                     let stream_continuation_call_ids = continuation_call_ids.clone();
@@ -10583,7 +10624,12 @@ impl FailoverRunner {
                                     &mut full_items,
                                     &collected.blocks,
                                 );
-                                prev_store.record(collected.message_id, base_dirs, full_items);
+                                prev_store.record(
+                                    prev_store_principal.as_str(),
+                                    collected.message_id,
+                                    base_dirs,
+                                    full_items,
+                                );
                             }
                         }
 
@@ -16807,15 +16853,30 @@ mod tests {
         // 1. PreviousResponseStore root-session collapse: resp_1 -> resp_2 -> resp_3 all map to root.
         let store = PreviousResponseStore::new();
         let root = CompactString::const_new("root-sess-codex-1");
-        store.record_with_session("resp_turn_1", vec![], vec![], Some(root.clone()));
-        let r1_root = store.lookup_session_root("resp_turn_1");
+        store.record_with_session(
+            "key-codex-a",
+            "resp_turn_1",
+            vec![],
+            vec![],
+            Some(root.clone()),
+        );
+        let r1_root = store.lookup_session_root("key-codex-a", "resp_turn_1");
         assert_eq!(r1_root.as_deref(), Some("root-sess-codex-1"));
-        store.record_with_session("resp_turn_2", vec![], vec![], r1_root);
         assert_eq!(
-            store.lookup_session_root("resp_turn_2").as_deref(),
+            store.lookup_session_root("key-codex-b", "resp_turn_1"),
+            None
+        );
+        store.record_with_session("key-codex-a", "resp_turn_2", vec![], vec![], r1_root);
+        assert_eq!(
+            store
+                .lookup_session_root("key-codex-a", "resp_turn_2")
+                .as_deref(),
             Some("root-sess-codex-1")
         );
-        assert_eq!(store.lookup_session_root("resp_unknown"), None);
+        assert_eq!(
+            store.lookup_session_root("key-codex-a", "resp_unknown"),
+            None
+        );
 
         // 2. Gemini URL `requested_model` participates in v2 seed and strips -thinking suffix.
         let api_key = ApiKeyAuthRecord {

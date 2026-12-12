@@ -3923,7 +3923,7 @@ async fn run_responses_ws_session(
             }
             dp.failover
                 .previous_responses()
-                .expand_into_request(&mut parsed);
+                .expand_into_request(live_key.id.as_str(), &mut parsed);
             let now_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -3932,7 +3932,12 @@ async fn run_responses_ws_session(
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
             dp.failover
                 .previous_responses()
-                .record(warmup_id, parsed.directives, parsed.items);
+                .record(
+                    live_key.id.as_str(),
+                    warmup_id,
+                    parsed.directives,
+                    parsed.items,
+                );
             let mut send_failed = false;
             for frame in frames {
                 if socket.send(WsMessage::Text(frame.into())).await.is_err() {

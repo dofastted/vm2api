@@ -2309,9 +2309,7 @@ impl FailoverRunner {
             },
             Some(req.model.as_str()),
         );
-        let parent_session_id = resolved_session
-            .parent_session_id
-            .or_else(|| req.parent_session_id.clone());
+        let parent_session_id = resolved_session.parent_session_id;
         let is_auxiliary_or_side_call = ctx.is_official_auxiliary()
             || resolved_session.session_id_source.as_deref() == Some("summary_fork")
             || gateway_proto::is_official_auxiliary_request(

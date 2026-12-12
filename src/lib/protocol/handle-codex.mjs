@@ -93,6 +93,7 @@ import {
   extractCallerSession,
   extractFirstUserIdentity,
   firstUserIdentityText,
+  derivePrincipalScopedSessionId,
   outboundSessionMode,
   resolveOutboundSessionId,
   resolveSchedulerIdentity,
@@ -1053,9 +1054,10 @@ export async function handleCodexProtocol({
       isResponsesWs,
       requestedModel: converted.body?.model || body?.model || '',
     })
+  const scopedCallerSession = derivePrincipalScopedSessionId(req.apiKeyRecord?.id || '', callerSession)
   const resolvedAcquireSessionId =
-    (effectiveIdentity?.generated ? callerSession || effectiveIdentity.sessionId : effectiveIdentity?.sessionId) ||
-    callerSession ||
+    (effectiveIdentity?.generated ? scopedCallerSession || effectiveIdentity.sessionId : effectiveIdentity?.sessionId) ||
+    scopedCallerSession ||
     crypto.randomUUID()
   const resolvedOriginPoolId =
     originPoolId ||

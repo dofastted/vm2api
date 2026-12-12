@@ -768,6 +768,11 @@ test('verified hop forwards session and parent identity to Rust scheduler runtim
     canonicalBody: { model: 'claude-opus-test' },
     model: 'claude-opus-test',
     stickyKey: 'child-sess',
+    inboundIdentity: {
+      sessionId: 'child-sess',
+      parentSessionId: 'root-sess',
+      sessionSource: 'subagent',
+    },
     rootSessionId: 'root-sess',
     deviceKey: 'dev:aabbcc',
     callAttempt: () => success(),

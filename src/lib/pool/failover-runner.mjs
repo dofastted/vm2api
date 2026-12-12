@@ -1220,7 +1220,7 @@ export class FailoverRunner {
       sessionId: resolvedSessionId,
       legacySessionId: inboundIdentity?.legacySessionId || null,
       sessionIdSource: inboundIdentity?.sessionSource || null,
-      parentSessionId: inboundIdentity?.parentSessionId || rootSessionId || null,
+      parentSessionId: inboundIdentity?.parentSessionId || null,
       // 238 batchMember: sticky to its member key and counted as a session,
       // but members are not serialized (skipSessionGate), not ephemeral.
       isEphemeralProbe: Boolean(isEphemeralProbe || skipSessionSeat || inboundIdentity?.isEphemeralProbe),

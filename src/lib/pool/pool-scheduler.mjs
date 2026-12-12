@@ -653,7 +653,7 @@ export class PoolScheduler extends EventEmitter {
       machineId: args.inboundIdentity?.machineId || args.stickyDeviceId || null,
       sessionId,
       sessionIdSource: args.inboundIdentity?.sessionSource || null,
-      parentSessionId: args.inboundIdentity?.parentSessionId || args.rootSessionId || null,
+      parentSessionId: args.inboundIdentity?.parentSessionId || null,
       isEphemeralProbe: Boolean(
         args.isEphemeralProbe || args.skipSessionSlot || args.inboundIdentity?.isEphemeralProbe,
       ),
