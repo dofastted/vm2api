@@ -6339,10 +6339,11 @@ async fn queue_recovery_wait_wakes_via_cooldown_heap_and_clears_transient_tried_
     release_ok(&eng, &acq.lease_id);
 }
 
-/// R9: a request whose only way forward is a restriction about to end waits in the recovery
-/// queue and reports `queue_kind = recovery`.
+/// #3755 RecoveryWait: a request whose only way forward is a cooldown about to end waits in the
+/// recovery queue and is woken by the `CooldownWakeupHeap` alone (no release, telemetry or unrest
+/// event); R9 reports `queue_kind = recovery`.
 #[tokio::test]
-async fn explain_queue_kind_reports_recovery_wait() {
+async fn recovery_wait_wakes_on_cooldown_expiry() {
     let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
     let eng = Arc::new(SchedulerEngine::with_clock(
         EngineOptions::default(),
@@ -6416,15 +6417,15 @@ async fn explain_queue_kind_reports_recovery_wait() {
         }
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    assert_eq!(eng.live_snapshot().pools[0].queue_depth, 1);
+    // Only the clock moves past the cooldown: the heap's own timer must wake the ticket.
     clock.advance_ms(1_100);
-    eng.update_telemetry(TelemetryBatchRequest {
-        source: TelemetrySource::DataPlane,
-        nodes: vec![NodeTelemetryUpdate {
-            node_key: CompactString::const_new("api_endpoint:ep1"),
-            ..Default::default()
-        }],
-    });
-    let acq = waiter.await.unwrap().expect("waiter recovers via queue");
+    let acq = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the cooldown heap")
+        .unwrap()
+        .expect("waiter recovers via queue");
     assert_eq!(acq.selected_node.node_key, "api_endpoint:ep1");
     assert_eq!(
         acq.explain.affinity.why,

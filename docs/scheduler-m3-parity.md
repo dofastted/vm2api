@@ -249,6 +249,23 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | **P8** | 既有 M3 安全/兼容不变量不回归（Fable 429、`keep_pin_on_model_gate`、`keep_session_home`、租户/prompt 隔离、Gemini 3P 豁免） | S1 / S3 / Replay | 单独移除任一门禁 → 对应 `scheduler-m3-parity-*` / Replay S1.3–S1.4 独立 FAIL |
 | **P9** | 零生产触碰守卫：回放仅限临时目录与本地 loopback/UDS，拒绝 live `vms/`、`data/`、系统目录、凭据目录与非 loopback 主机 | Stage 0 | 逐条移除路径/主机白名单规则 → `replay-scheduler.mjs --check-guard` 立即 FAIL |
 
+#### 调度器重设计追加的不变量（P10–P17，2026-12-12）
+
+覆盖层都是 Rust 单测（`scheduler/crates/scheduler-core/tests/`、`scheduler-proto/tests/proto_contract.rs`）。“手破”指删掉该检查后，所列用例必须变红。
+
+| 编号 | 生产不变量 | 用例 | 单因手破验证标准 |
+|---|---|---|---|
+| **P10** | 升到节点级的首包超时、以及 5xx（含 `Retry-After: 0`）直接 ban 节点 30 秒，ban 期间不参与选号；Transport 仍只沉底；模型级超时（连续不足 3 次，或节点有已提交的健康在飞流）只冷却该模型 10 秒，不 ban 节点 | `timeout_bans_node_30s_then_unbans_only_when_recovery_clear`、`server5xx_ban_expiry_keeps_unavailable_while_cooldown_or_probe_pending` | 5xx 不 ban（改回沉底）→ ban 用例 FAIL |
+| **P11** | ban 到期不自动恢复：enforce 池读 credential-health 账号级 `Recovery`：无未恢复问题才解除；`Auto` 等到期；`Probe` 进入半开，只放 1 条真实请求探测（同节点间隔 ≥1s，同时最多 1 条），成功解除、失败再 ban 30 秒；`UserAction`/`Manual`/封禁不解除。off/shadow 池只做最简兜底（账号无效或永久 → 不解除；节点冷却/额度停车未到期 → 等到期） | `ban_expiry_with_user_action_recovery_stays_banned` 及 `tier_rank_health_tests` 的 ban/半开用例 | 忽略 `Probe` 结论 → 到期即放开，ban 用例 FAIL |
+| **P12** | 粘性按原因拆分：切槽、ban、临时不可调度、逃离只清 L1 会话粘性；L2 设备粘性只在节点移除或账号无效（删除、`auth_dead`、永久封禁、人工停用）时清，其余等自然过期 | `slot_switch_releases_l1_keeps_l2_until_expiry`、`account_invalid_clears_l2`、`transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding` | `SessionOnly` 也清 L2 → `scheduler-core` 全量下 L2 用例 FAIL |
+| **P13** | 所有切槽（ban、跨号 429、其它故障、SessionGate 溢出、粘性逃离）先等 `slot_switch_enqueue_buffer_ms`（池级，默认 1ms，配 0 按 1ms），缓冲期间不在任何队列里；缓冲结束仍无空位时先进切槽子队列（上限 `sticky_max_waiting`），子队列满改排普通队列，不比改前更早拒绝；网关在向新槽派发前跑完整清洗 | `switch_enqueue_waits_buffer_before_dispatchable`（四种入口）、`switch_queue_dispatch_only_after_full_sanitize` | 去掉缓冲 → 缓冲用例 FAIL |
+| **P14** | 新会话（无 L1 命中且非续轮）在同档、同 band 内优先 `quota_headroom_bps` 更高的槽；headroom 不跨 `weight_tier`、不跨 `restricted_band`（P4 的延伸） | `new_session_prefers_higher_quota_headroom_within_tier_and_band`、`headroom_never_crosses_weight_tier` | 关掉 headroom 排序 → 新会话用例 FAIL；合并档位 → 不跨档用例 FAIL |
+| **P15** | 质量逃离：节点 TTFT EWMA > `sticky_escape_ttft_ms`（15000）或错误率 EWMA > `sticky_escape_error_rate`（0.5）时，本会话的 L1 命中改走切槽，只释放 L1，不降档；EWMA 只在内存、只由 Leader 维护。并发满不是逃离条件：保持借座（默认立即借替补、保留 L1/L2、空闲回原号、不走切槽缓冲，explain 记 `session_spill_busy`） | `sticky_escape_on_ttft_ewma`、`sticky_escape_on_error_rate`、`sticky_escape_concurrency_full` | TTFT 永不触发 → TTFT 用例 FAIL；并发满按逃离处理 → 借座用例 FAIL |
+| **P16** | 一次调度决定最多探测 64 个不同节点，超出的候选本轮视为无候选，走排队或耗尽 | `selection_probe_budget_caps_at_64` | 上限放大到 4096 → 用例 FAIL |
+| **P17** | `DecisionExplain` 新字段（排除项的 `transient_ban`、`sticky_escape`、`quality`、`queue_kind`、`probe_budget_used`、`slot_switch`）全部可选，未设置时不序列化；旧载荷可解析；对外仍只暴露二态。RecoveryWait 票由冷却到期堆单独唤醒（不依赖释放、遥测或 unrest） | `decision_explain_r9_fields_are_optional_and_old_payloads_parse`、`recovery_wait_wakes_on_cooldown_expiry` 及各 `explain_*` 用例 | 未设置时仍序列化 → 协议用例 FAIL；到期不交接 → RecoveryWait 用例 FAIL |
+
+`scripts/replay-scheduler.mjs` 已在 #3124 从 dev 删除。本轮用删除前的最后版本单独核对：`--check-guard` 通过（P9）；合并档位的手破二进制在 Stage 2 仍报“balanced serial must never invert to Tier 7”（P4 仍能拦下）；Stage 1–3 的其余失败在 origin/dev 二进制上完全相同，是该脚本退役前的既有失败，不是本轮引入。
+
 ### 6.6 本地离线回放与全套验证命令
 
 所有验证均在临时目录与本地 UDS/loopback 运行，严禁读写仓库 `vms/`、`data/` 或生产环境。
