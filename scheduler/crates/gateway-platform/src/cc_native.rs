@@ -969,6 +969,12 @@ impl CcNativeBuilder {
         let container = extra.get("container").filter(|v| !v.is_null()).cloned();
         let inference_geo = extra.get("inference_geo").filter(|v| !v.is_null()).cloned();
 
+        if let Some(rectified) = gateway_proto::rectify_anthropic_tool_references(
+            &messages,
+            tools_val.as_deref().unwrap_or_default(),
+        ) {
+            messages = rectified;
+        }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
             messages,
@@ -2913,7 +2919,9 @@ fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            let wrapped = if def.get("type").is_some() && def.get("definition").is_some() {
+            let wrapped = if def["type"] == "tool_reference"
+                || (def.get("type").is_some() && def.get("definition").is_some())
+            {
                 def
             } else {
                 json!({
@@ -7554,6 +7562,68 @@ mod tests {
                 .unwrap(),
             "main"
         );
+    }
+
+    #[test]
+    fn cc_native_rectifies_undeclared_tool_references_after_tool_choice_filtering() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        for choice in [
+            json!({"type": "none"}),
+            json!({"type": "tool", "name": "keep"}),
+            json!({"type": "auto"}),
+        ] {
+            let input = json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 256,
+                "tools": [
+                    {"name": "keep", "input_schema": {"type": "object"}},
+                    {"name": "deferred", "input_schema": {"type": "object"}, "defer_loading": true}
+                ],
+                "tool_choice": choice,
+                "messages": [
+                    {"role": "user", "content": "Search"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "keep", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "unchanged"}, {"type": "tool_reference", "tool_name": "deferred"}
+                    ]}]}
+                ]
+            });
+            let parsed = AnthropicWireParser
+                .parse(input.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(
+                    &AttemptDraft::from_shared(Arc::new(parsed)),
+                    &SlotContext::new(TargetChannel::CcNativeCrag, "slot-1"),
+                )
+                .unwrap();
+            let present = choice["type"] == "auto";
+            assert_eq!(
+                out.payload
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "deferred")),
+                present
+            );
+            let result = out
+                .payload
+                .messages
+                .iter()
+                .filter_map(|msg| msg["content"].as_array())
+                .flatten()
+                .find(|block| block["type"] == "tool_result")
+                .unwrap();
+            let expected = if present {
+                json!({"type": "tool_reference", "tool_name": "deferred"})
+            } else {
+                json!({"type": "text", "text": "[tool_reference: deferred]"})
+            };
+            assert_eq!(
+                result["content"],
+                json!([{"type": "text", "text": "unchanged"}, expected]),
+                "{choice}"
+            );
+        }
     }
 
     #[test]

@@ -251,6 +251,31 @@ fn verify_official_cc_with_fp3_cch_and_strict_passthrough_byte_preservation() {
 }
 
 #[test]
+fn strict_anthropic_outbound_rectifies_undeclared_tool_references() {
+    use serde_json::Value;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../test/fixtures/anthropic-tool-references-golden.json"
+    ))
+    .unwrap();
+    let raw = Bytes::from(fixture["input"].to_string());
+    let opts = AnthropicBodyPrepOptions {
+        strict_passthrough: true,
+        ..Default::default()
+    };
+    let inbound = parse_anthropic_inbound(raw).unwrap();
+    let prepared = prepare_anthropic_body(&inbound, &opts).unwrap();
+    let outbound: Value = serde_json::from_slice(&prepared.body_bytes).unwrap();
+    assert_eq!(outbound["messages"], fixture["expected_messages"]);
+    assert_eq!(outbound["tools"], fixture["input"]["tools"]);
+    assert!(prepared.mutated);
+
+    let clean = parse_anthropic_inbound(prepared.body_bytes.clone()).unwrap();
+    let unchanged = prepare_anthropic_body(&clean, &opts).unwrap();
+    assert_eq!(unchanged.body_bytes.as_ptr(), prepared.body_bytes.as_ptr());
+    assert!(!unchanged.mutated);
+}
+
+#[test]
 fn dual_gate_rejects_clones_and_allows_claude_desktop_probe_and_blocked_clients() {
     // 1. Zero-width obfuscated clone harness rejected fail-closed.
     let session_id = "11111111-2222-4333-8444-555555555555";
