@@ -45,7 +45,12 @@ import {
   resolveSlotPersonaPreset,
 } from './slot-engine.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
-import { ensureSlotClaudeOwnership, chownSlotRuntimeFile, replaceSlotOwnedFile } from '../oauth/oauth-credentials.mjs'
+import {
+  ensureSlotClaudeOwnership,
+  chownSlotRuntimeFile,
+  isolateLocalEgressCredential,
+  replaceSlotOwnedFile,
+} from '../oauth/oauth-credentials.mjs'
 import {
   cragSlotArch,
   cragV2KernelWrapperScript,
@@ -1004,6 +1009,9 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
       throw new Error('slot SOCKS5 proxy is required')
     worker = writeWorkerFiles(vm, projectRoot, { routing })
   } catch (error) {
+    if (error?.code === 'credential_invalid' || error?.code === 'unsafe_credential_path') {
+      return { ok: false, code: error.code, error: String(error.message || error) }
+    }
     if (!fs.existsSync(paths.config) || !fs.existsSync(paths.token)) {
       return { ok: false, error: String(error.message || error) }
     }
@@ -1108,6 +1116,9 @@ export function resolveSlotRouting(projectRoot, routing) {
 
 export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel } = {}) {
   assertProxyAllowed(vm.proxy)
+  if (isLocalEgressProxy(vm.proxy)) {
+    isolateLocalEgressCredential(path.join(projectRoot, 'vms', vm.id, 'cli-home'), vm)
+  }
   const paths = workerPaths(projectRoot, vm.id, vm)
   const uid = runtimeUidNum(vm)
   const gid = Number(GID)

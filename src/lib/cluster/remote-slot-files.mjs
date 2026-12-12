@@ -22,6 +22,7 @@ import path from 'node:path'
 import { nodeSession, remoteSlotDir, remoteSlotOwner, vmNodeId } from './placement.mjs'
 import {
   hasCredentialPresence,
+  isolateLocalEgressCredential,
   mirrorWorkerCredentialsToVm,
   stripSlotCredentialEmailBytes,
   stripWorkerCredentialEmail,
@@ -482,6 +483,7 @@ export async function pushKernelSelection(vm, projectRoot, kernel) {
 export async function pushSlotCredentials(vm, slotDir, session = null) {
   const s = session || (await nodeSession(vmNodeId(vm)))
   await prepareRemoteDir(s, vm)
+  isolateLocalEgressCredential(path.join(slotDir, 'cli-home'), vm)
   const local = path.join(slotDir, CREDENTIALS)
   if (!fs.existsSync(local)) return { pushed: false, reason: 'local_missing' }
   const sanitized = stripSlotCredentialEmailBytes(fs.readFileSync(local))

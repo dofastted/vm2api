@@ -2880,7 +2880,10 @@ export async function importWorkerCredential(
 ) {
   return withCredentialRefreshLock(String(exec.homeDir || exec.vm?.id || 'credential'), async () => {
     try {
-      const writeOpts = includeMachineProfile === undefined ? undefined : { includeMachineProfile }
+      const writeOpts = {
+        vm: exec.vm,
+        ...(includeMachineProfile === undefined ? {} : { includeMachineProfile }),
+      }
       if (!writeWorkerCredentialFile(exec.homeDir, credential, writeOpts)) throw new Error('credential_required')
       // Panel SSOT: one-way project the imported credential down to the slot.
       const host = slotHost(exec.vm)

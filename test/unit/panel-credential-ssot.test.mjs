@@ -5,7 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { writeRemoteFile } from '../../src/lib/cluster/remote-fs.mjs'
-import { sealWorkerCredentialFile, writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
+import {
+  panelWorkerCredentialPath,
+  sealWorkerCredentialFile,
+  writeWorkerCredentialFile,
+} from '../../src/lib/oauth/oauth-credentials.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { notifyRustKernelCredentialsSync } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { buildPanelOauthConfig, runSlotOauth } from '../../src/lib/transport/slot-oauth.mjs'
@@ -364,6 +368,11 @@ test('host credential operations reject symlinked .claude and credentials.json w
   assert.equal(fs.readlinkSync(path.join(claudeDir, '.credentials.json')), 'credentials.json')
   assert.equal(sealWorkerCredentialFile(homeDir).sealed, true)
   assert.equal(buildPanelOauthConfig(exec).ok, true)
+  assert.equal(JSON.parse(fs.readFileSync(written, 'utf8')).claudeAiOauth.refreshToken, undefined)
+  assert.equal(
+    JSON.parse(fs.readFileSync(panelWorkerCredentialPath(homeDir), 'utf8')).claudeAiOauth.refreshToken,
+    'legit-rt',
+  )
 })
 
 test('syncCredentials preserves read-only projection and fires non-blocking POST /internal/v1/credentials/sync', async (t) => {

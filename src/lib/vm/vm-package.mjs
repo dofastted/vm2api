@@ -2803,6 +2803,9 @@ export async function commitVmPackage({
       fileSnapshots = [
         snapshotFileEntry(path.join(slotDir, 'machine-id')),
         snapshotFileEntry(path.join(slotDir, 'codex-credentials.json')),
+        snapshotFileEntry(path.join(slotDir, 'panel-credentials.json')),
+        snapshotFileEntry(path.join(slotDir, 'panel-credentials.json.lock')),
+        snapshotFileEntry(path.join(slotDir, 'panel-credentials.json.refresh-attempt')),
         snapshotFileEntry(path.join(cliHome, '.claude.json')),
         snapshotFileEntry(path.join(cliHome, '.claude', '.claude.json')),
         snapshotFileEntry(path.join(cliHome, '.claude', 'credentials.json')),

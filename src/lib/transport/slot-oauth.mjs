@@ -2,7 +2,8 @@
  * Panel-owned OAuth execution via the control plane's own `bin/kin-worker`.
  *
  * Credentials are a Panel SSOT: the control plane is the sole reader/writer of
- * `vms/<id>/cli-home/.claude/credentials.json` and its `.refresh-attempt` journal.
+ * a host-only per-slot credential (with a legacy slot-file fallback) and its
+ * `.refresh-attempt` journal.
  * Outbound OAuth requests still leave strictly through the target VM's bound exit
  * (`hostProxyUrlForVm`: slot SOCKS5/HTTP proxy, local `px-local` default route, or
  * a cluster/macOS node's loopback SSH SOCKS5 forwarder) with Go `kin-worker`'s
@@ -25,11 +26,12 @@ import { canRefreshCredential } from '../oauth/credential-mode.mjs'
 import {
   assertSafeSlotCredentialPaths,
   hasRefreshPresence,
+  isolateLocalEgressCredential,
   mirrorWorkerCredentialsToVm,
   needsRefresh,
   readWorkerCredentialFile,
   sealWorkerCredentialFile,
-  slotWorkerCredentialPath,
+  panelOauthCredentialPath,
   withCredentialRefreshLock,
 } from '../oauth/oauth-credentials.mjs'
 
@@ -262,6 +264,7 @@ export function buildPanelOauthConfig(exec, { proxyUrl } = {}) {
   if (exec?.homeDir) {
     try {
       assertSafeSlotCredentialPaths(exec.homeDir)
+      if (isLocalEgressProxy(vm.proxy)) isolateLocalEgressCredential(exec.homeDir, vm)
     } catch (error) {
       return {
         ok: false,
@@ -275,7 +278,7 @@ export function buildPanelOauthConfig(exec, { proxyUrl } = {}) {
   const egress = resolvePanelOauthEgress(vm, { proxyUrl, existingConfig: existing })
   if (!egress.ok) return egress
 
-  const credPath = slotWorkerCredentialPath(exec?.homeDir) || '/tmp/kin-panel-missing-credentials.json'
+  const credPath = panelOauthCredentialPath(exec?.homeDir) || '/tmp/kin-panel-missing-credentials.json'
   const socketPath = slotDir ? path.resolve(slotDir, 'run', 'worker.sock') : '/tmp/kin-panel-worker.sock'
   const testEndpointsAllowed = allowTestEndpoints() && existing?.test_endpoints === true
   const oauthUserAgent = normalizePanelOauthUserAgent(existing?.oauth_user_agent)
@@ -533,8 +536,8 @@ async function runPanelOauthProcess(
     via: 'panel-worker',
   }
 
-  // Panel is the sole writer: after a successful refresh, re-seal the panel file (0444 +
-  // relative symlink), mirror metadata to vm.json, and one-way project down to the slot.
+  // Panel is the sole writer: after a successful refresh, keep the host authority 0600,
+  // mirror metadata to vm.json, and publish an access-only 0444 projection to the slot.
   if (op === 'refresh' && response.ok && exec?.homeDir) {
     try {
       sealWorkerCredentialFile(exec.homeDir)
