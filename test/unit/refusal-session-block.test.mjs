@@ -1858,6 +1858,17 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
         category: 'payload_too_large',
       },
       {
+        name: 'upstream_invalid_argument_400',
+        sid: 'gem-sess-invalid-argument-111111',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: { error: { code: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } },
+        },
+        category: 'unknown',
+      },
+      {
         name: 'upstream_422',
         sid: 'gem-sess-422-111111',
         result: {
@@ -2349,6 +2360,22 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
         },
       },
       {
+        name: 'google_reduce_prompt_or_history_400',
+        category: 'context_too_long',
+        result: {
+          ok: false,
+          status: 400,
+          upstreamStatus: 400,
+          body: {
+            error: {
+              code: 'INVALID_ARGUMENT',
+              message:
+                'The request could not be processed by the model. Please retry; if the error persists, reduce the size of the prompt or conversation history.',
+            },
+          },
+        },
+      },
+      {
         name: 'quota_429',
         result: {
           ok: false,
@@ -2389,6 +2416,7 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
     ]
     for (const nc of negativeCases) {
       const verdict = classifyGeminiUpstreamUnsupported(nc.result)
+      if (nc.category) assert.equal(verdict?.category, nc.category, nc.name)
       assert.ok(!verdict || verdict.blockSession === false, `${nc.name} must not block session`)
       const recorded = recordGeminiUpstreamUnsupportedSessionBlock({
         inbound: { model: 'gemini-3-pro' },

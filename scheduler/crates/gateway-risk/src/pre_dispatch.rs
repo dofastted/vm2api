@@ -290,6 +290,7 @@ pub fn classify_upstream_400_error(
         || combined.contains("context_length_exceeded")
         || combined.contains("maximum context length")
         || combined.contains("exceeds the context window")
+        || combined.contains("reduce the size of the prompt or conversation history")
     {
         return Some(Upstream400Verdict {
             category: "context_too_long",
@@ -3131,6 +3132,11 @@ mod tests {
                 "context_too_long",
             ),
             (
+                "INVALID_ARGUMENT",
+                "The request could not be processed by the model. Please retry; if the error persists, reduce the size of the prompt or conversation history.",
+                "context_too_long",
+            ),
+            (
                 "previous_response_not_found",
                 "previous response not found",
                 "state_reference_invalid",
@@ -3138,12 +3144,21 @@ mod tests {
             ("invalid_kernel_request", "bad envelope", "gateway_local"),
         ] {
             let v = classify_upstream_400_error(400, Some(code), msg, None).unwrap();
+            assert_eq!(v.category, expected_cat, "{msg}");
             assert!(
                 !v.block_session,
                 "excluded category `{expected_cat}` must never poison session"
             );
-            assert_eq!(v.category, expected_cat);
         }
+        let invalid_argument = classify_upstream_400_error(
+            400,
+            Some("INVALID_ARGUMENT"),
+            "Request contains an invalid argument.",
+            None,
+        )
+        .unwrap();
+        assert_eq!(invalid_argument.category, "unknown");
+        assert!(invalid_argument.block_session);
 
         // 2) Stateful store confirms record_violation + record_session_ban writeback & immediate ban cache invalidation.
         struct RecordingRiskStore {
