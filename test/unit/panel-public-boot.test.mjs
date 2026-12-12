@@ -126,6 +126,7 @@ test('publicVmBootView exposes state without account or infrastructure identifie
     family: 'claude',
     inference_engine: 'rust',
     persona_preset: 'official_full',
+    prompt_mask_override: null,
     schedulable: true,
     schedule_disabled_reason: null,
     runtime_type: 'docker',
