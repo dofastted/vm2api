@@ -50,7 +50,15 @@ function patchConfig(previous, patch, save) {
   return config
 }
 
-export function createTranslation(repo, { fetchImpl = globalThis.fetch, envKey = process.env.DEEPSEEK_API_KEY } = {}) {
+export function createTranslation(
+  repo,
+  {
+    fetchImpl = globalThis.fetch,
+    envKey = process.env.DEEPSEEK_API_KEY,
+    validator = process.env.VM2API_TRANSLATION_VALIDATOR ?? 'shadow',
+    canaryKeyId = process.env.VM2API_TRANSLATION_CANARY_KEY_ID,
+  } = {},
+) {
   // Credentials alone must never opt a deployment into third-party processing.
   const stored = repo.get(setting, {})
   let config = { ...defaults, ...stored, enabled: stored?.enabled === true }
@@ -134,7 +142,7 @@ export function createTranslation(repo, { fetchImpl = globalThis.fetch, envKey =
       })
       if (mode === 'en-zh') out = await convertScript(out, script, signal)
     }
-    return prompt.restore(out)
+    return prompt.restore(out, meta)
   }
   async function preview(patch) {
     const next = patchConfig(config, patch, false)
@@ -158,12 +166,21 @@ export function createTranslation(repo, { fetchImpl = globalThis.fetch, envKey =
   }
   // Bind the reverse direction to this request. A settings change while Claude
   // generates the response cannot opt an in-flight local request into cloud use.
-  function replyTranslator(c) {
+  function replyTranslator(c, requestMeta) {
     if (!c.translate_replies) return undefined
+    const summary = (requestMeta.reply = {
+      attempts: 0,
+      translated: 0,
+      fallbacks: 0,
+      bypassed: 0,
+      retries: 0,
+      duration_ms: 0,
+    })
     let remaining = 8
     return async (text, signal) => {
       if (!text || signal?.aborted) return text
       if (!remaining) {
+        summary.bypassed++
         stats.reply_fallbacks++
         return text
       }
@@ -184,26 +201,52 @@ export function createTranslation(repo, { fetchImpl = globalThis.fetch, envKey =
         prompt ??= preparePrompt(body, undefined, { mode, reply: true })
         if (prompt.skip) return text
         meta = metadata(c, mode)
+        meta.validator = local(mode) || requestMeta.validator === 'legacy' ? 'legacy' : 'shadow'
+        summary.attempts++
         remaining--
         const translated = await convert(prompt, c, mode, meta, { signal, reply: true, script })
+        summary.translated++
         stats.replies++
         return translated.messages[0].content
-      } catch {
+      } catch (error) {
+        if (meta) summary.fallbacks++
+        else summary.bypassed++
+        summary.reason = error instanceof TranslationError ? error.reason : 'translation_unknown'
         // The upstream answer is already committed. Never retry Claude or lose
         // a tool call because translation was unavailable.
         remaining = 0
         stats.reply_fallbacks++
         return text
       } finally {
-        if (meta) account(c, meta, start)
+        if (meta) {
+          account(c, meta, start)
+          summary.retries += meta.retry_count
+          summary.duration_ms += meta.duration_ms
+          if (meta.numbers) {
+            const n = meta.numbers
+            const total = (summary.numbers ??= { count: 0, legacy: true, candidate: true })
+            total.count += n.count
+            total.legacy &&= n.legacy
+            total.candidate &&= n.candidate
+            if (total.first === undefined && (n.reason || !n.legacy))
+              Object.assign(total, { first: summary.attempts - 1, detail: n })
+          }
+        }
       }
     }
   }
-  async function translate(body, { signal, inbound, protocol } = {}) {
+  async function translate(body, { signal, inbound, protocol, managedKeyId, onMeta } = {}) {
     const c = config
     if (!c.enabled) return { body }
     const meta = metadata(c, c.mode)
-    const reply = replyTranslator(c)
+    const selected =
+      validator === 'v2' ||
+      (validator === 'canary' && managedKeyId != null && !!canaryKeyId && String(managedKeyId) === canaryKeyId)
+    meta.validator =
+      validator === 'legacy' || local(c.mode) ? 'legacy' : selected && c.mode === 'zh-en' ? 'v2' : 'shadow'
+    meta.status = 'pending'
+    onMeta?.(meta)
+    const reply = replyTranslator(c, meta)
     const start = Date.now()
     try {
       const prompt = preparePrompt(body, inbound ? currentInput(inbound, protocol) : undefined, {
@@ -223,6 +266,7 @@ export function createTranslation(repo, { fetchImpl = globalThis.fetch, envKey =
       const e = error instanceof TranslationError ? error : new TranslationError()
       meta.status = 'failed'
       meta.code = e.code
+      meta.reason = e.reason
       e.meta = meta
       stats.failed++
       stats.errors[e.code] = (stats.errors[e.code] || 0) + 1

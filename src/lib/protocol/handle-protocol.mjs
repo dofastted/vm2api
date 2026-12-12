@@ -3,6 +3,7 @@
  * server wiring; this factory owns convert → pool → Go/Rust hop → client.
  */
 import crypto from 'node:crypto'
+import { emitTranslationSummary } from '../translation/summary.mjs'
 import { createReplyStream, translateMessage } from '../translation/reply.mjs'
 import { applyIntercept } from '../core/intercept.mjs'
 import {
@@ -1490,6 +1491,7 @@ export function createHandleProtocol(deps) {
     }
     res.once('close', discardToolPrune)
     req.once('aborted', discardToolPrune)
+    let translationMeta
     logCtx._logPersister = bindResponseLogPersistence(
       res,
       () => {
@@ -1506,6 +1508,7 @@ export function createHandleProtocol(deps) {
           })
         } catch {}
         try {
+          emitTranslationSummary(logCtx, translationMeta, logBag.stream, res.writableFinished)
           const groupId = req.apiKeyRecord?.group_id ?? 1
           requestLog.finish(logCtx, {
             status: res.statusCode || 0,
@@ -2841,6 +2844,10 @@ export function createHandleProtocol(deps) {
       const client = bindClientAbort(req, res)
       try {
         const translated = await deps.claudeTranslation.translate(ctx.body, {
+          managedKeyId: req.apiKeyKind === 'managed' ? req.apiKeyRecord?.id : undefined,
+          onMeta: (meta) => {
+            translationMeta = meta
+          },
           inbound,
           protocol,
           signal: client.signal,
@@ -2852,6 +2859,7 @@ export function createHandleProtocol(deps) {
       } catch (err) {
         logBag.hop_meta = { ...logBag.hop_meta, translation: err.meta }
         logBag.error_code = err.meta?.code || 'translation_failed'
+        logBag.error_details = { reason: err.meta?.reason || 'translation_unknown' }
         if (client.signal.aborted) return
         stats.errors++
         logBag.error_message = 'Prompt translation failed. No Claude request was sent.'

@@ -2291,3 +2291,24 @@ test('RequestLogStore.finish invokes lifecycleTracker.recordRequest with committ
   assert.equal(recorded[0].vm_owner_user_id, 'tenant-gem')
   assert.equal(recorded[1].ok, false, 'committed HTTP 200 with final_state=incomplete must record ok=false')
 })
+
+test('translation rejection persists only the reason across normal-mode panel store reopen', async () => {
+  const store = await tmpStore()
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  store.finish(ctx, {
+    status: 503,
+    error_code: 'translation_invalid',
+    error_details: { reason: 'translation_number_bound', prompt: 'not for logs' },
+    attempt_count: 0,
+  })
+  const reopened = await makeLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  const row = reopened.getDebug(ctx.request_id)
+  assert.deepEqual(row.error_details, { reason: 'translation_number_bound' })
+  assert.equal(row.error_code, 'translation_invalid')
+  assert.equal(Number(row.attempt_count || 0), 0)
+  assert.equal(reopened.listDebug({ limit: 5 }).length, 0)
+  assert.equal(new UsageLogsView(reopened.db).listBatch({}).logs[0].errorDetails.reason, 'translation_number_bound')
+})

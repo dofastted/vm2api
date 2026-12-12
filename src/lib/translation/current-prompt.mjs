@@ -2,10 +2,13 @@
 // mcp/markdown.mjs (MIT, see LICENSE.fanyi). Never search earlier turns.
 import { randomBytes } from 'node:crypto'
 
+import { compareQuantities } from './quantities.mjs'
+
 export class TranslationError extends Error {
-  constructor(code = 'translation_invalid') {
+  constructor(code = 'translation_invalid', reason = 'translation_unknown') {
     super(code)
     this.code = code
+    this.reason = code === 'translation_invalid' ? reason : code
   }
 }
 
@@ -205,33 +208,64 @@ export function preparePrompt(body, source, { answers = false, mode = 'zh-en', r
   if (text.length > 64000) throw new TranslationError('translation_input_too_large')
   return {
     text,
-    restore(output) {
+    restore(output, meta = {}) {
+      const invalid = (name) => {
+        throw new TranslationError('translation_invalid', 'translation_' + name)
+      }
       const parts = output.split(boundary)
-      if (parts.length !== inputs.length) throw new TranslationError()
+      if (parts.length !== inputs.length) invalid('layout')
       const replacements = new Map()
+      const compare = meta.validator === 'shadow' || meta.validator === 'v2'
+      const numbers = { legacy: true, candidate: true, count: 0 }
+      if (compare) meta.numbers = numbers
       for (const [i, part] of parts.entries()) {
         const before = inputs[i]
         const plain = part.replace(marker, '')
+        if (/[\r\n]/.test(plain) || /<<NO_TRANSLATION_NEEDED>>/.test(part)) invalid('layout')
+        if (/[⟦⟧]/.test(plain) || (part.match(marker) || []).join() !== (before.match(marker) || []).join())
+          invalid('marker')
         if (
-          /[\r\n]/.test(plain) ||
+          (mode === 'en-zh' && !mostlyChinese(plain)) ||
+          (mode === 'zh-en' && (!/[a-z]/i.test(plain) || foreignLetter.test(plain)))
+        )
+          invalid('language')
+        if (
           (mode === 'en-zh' &&
-            (!mostlyChinese(plain) ||
-              (/\b(?:not|never|cannot|don['’]t|mustn['’]t|can['’]t)\b/i.test(before) &&
-                !/[不禁勿未没无别否]/.test(plain)))) ||
-          (mode === 'zh-en' && (!/[a-z]/i.test(plain) || foreignLetter.test(plain))) ||
+            /\b(?:not|never|cannot|don['’]t|mustn['’]t|can['’]t)\b/i.test(before) &&
+            !/[不禁勿未没无别否]/.test(plain)) ||
           (mode === 'zh-en' &&
             /(?:不要|禁止|不得|不许|勿|不能|不可|不允许)/.test(before) &&
             !/\b(?:not|never|avoid|without|forbid(?:den)?|prohibited|mustn['’]t|don['’]t|cannot|can['’]t|no)\b/i.test(
               plain,
-            )) ||
-          digits(plain) !== digits(before.replace(marker, '')) ||
-          /[⟦⟧]/.test(plain) ||
-          (part.match(marker) || []).join() !== (before.match(marker) || []).join() ||
-          /<<NO_TRANSLATION_NEEDED>>/.test(part)
+            ))
         )
-          throw new TranslationError()
+          invalid('negation')
+        const legacy = digits(plain) === digits(before.replace(marker, ''))
+        numbers.legacy &&= legacy
+        if (compare) {
+          // Preserve span boundaries so quantities cannot move across protected code.
+          const sep = '⟦⟧'
+          const spans = (text) =>
+            text.replace(marker, (_, id) => (/^[+-]?\d+(?:[.,]\d+)+$/.test(saved[id]) ? saved[id] : sep)).split(sep)
+          const source = spans(before)
+          const dest = spans(part)
+          for (const [j, span] of source.entries()) {
+            const result = compareQuantities(span, dest[j])
+            numbers.count += result.count
+            if (result.reason) {
+              numbers.candidate = false
+              if (!numbers.reason)
+                Object.assign(numbers, { reason: result.reason, block: i, span: j, index: result.index })
+            }
+          }
+          if (!legacy && numbers.legacyBlock === undefined) numbers.legacyBlock = i
+        }
         replacements.set(selected[i], expand(part))
       }
+      if (meta.validator === 'v2' && !numbers.candidate)
+        throw new TranslationError('translation_invalid', numbers.reason)
+      if (meta.validator !== 'v2' && !numbers.legacy)
+        throw new TranslationError('translation_invalid', numbers.reason || 'translation_number_format')
       for (const [i, a] of typed.entries()) {
         const value = replacements.get(actual.length + i)
         if (value !== undefined) a.field[a.key] = value

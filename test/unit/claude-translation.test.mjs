@@ -8,7 +8,7 @@ const msg = (content) => ({
   system: '系统不动',
   messages: [user('历史需求'), { role: 'assistant', content: '历史回复' }, user(content)],
 })
-function fixture(reply, config = {}) {
+function fixture(reply, config = {}, options = {}) {
   const calls = []
   let saved = { enabled: true, ...config }
   const service = createTranslation(
@@ -19,6 +19,7 @@ function fixture(reply, config = {}) {
       },
     },
     {
+      ...options,
       envKey: 'test-only',
       fetchImpl: async (url, options) => {
         const { messages, ...params } = JSON.parse(options.body)
@@ -437,4 +438,126 @@ test('reply conversion has a per-request limit and passes through large streams 
   const next = await f.run('Continue')
   assert.equal(await next.reply('Ready'), '好的')
   assert.equal(f.calls.length, 9)
+})
+
+test('count validator compares the same candidate under both policies, including strict tokens', async () => {
+  const cases = [
+    [
+      '请导出三行订单数据，不要改动源文件。',
+      'Export 3 rows of order data. Do not modify the source file.',
+      null,
+      false,
+    ],
+    ['导出3行', 'Export three lines', null, false],
+    ['导出３行', 'Export 3 rows', null, false],
+    ['导出三行', 'Export three lines', null, true],
+    ['导出3行', 'Export 3 rows', null, true],
+    ['最多重试二十三次', 'Retry at most twenty-three times', null, true],
+    ['导出九十九行', 'Export 99 lines', null, false],
+    ['保留零个文件', 'Keep zero files', null, true],
+    ['导出三行', 'Export five rows', 'value', true],
+    ['导出三行', 'Export rows', 'missing', true],
+    ['导出三行', 'Export three rows twice and one line', 'added', true],
+    ['导出3行', 'Export 5 lines', 'value', false],
+    ['保留-3', 'Keep 3', 'sign', true],
+    ['导出三行', 'Export one hundred and three rows', 'missing', true],
+    ['导出三行', 'Export negative three rows', 'sign', true],
+    ['保留3%', 'Keep 3', 'unit', true],
+    ['最多重试3次', 'Retry at least 3 times', 'bound', true],
+    ['重试三次，超时五秒', 'Retry five times, timeout three seconds', 'value', true],
+    ['重试3次，超时3秒', 'Timeout 3 seconds, retry 3 times', 'unit', true],
+    ['导出2到3行', 'Export 3 to 2 rows', 'value', false],
+    ['导出二到三行', 'Export five to three rows', 'value', true],
+    ['导出二到三行', 'Export 2 to 3 rows', null, false],
+    ['导出2到3行', 'Export 2 and 3 rows', 'range', true],
+    ['导出两行和两行', 'Export two rows', 'missing', true],
+    ['编号001', 'ID 1', 'value', false],
+    ['保留1e3', 'Keep 1000', 'value', false],
+    ['保留3,000', 'Keep 3000', 'value', false],
+    ['导出100行', 'Export one hundred lines', 'missing', false],
+    [
+      '使用一次性密码，三方确认第一版',
+      'Use a one-time password, one of the parties confirms the first release',
+      null,
+      true,
+    ],
+  ]
+  for (const [input, output, reason, legacy] of cases) {
+    for (const validator of ['shadow', 'v2', 'legacy']) {
+      const f = fixture(() => output, {}, { validator })
+      const expected = validator === 'v2' ? !reason : legacy
+      const result = await f.run(input).catch((e) => e)
+      assert.equal(!result.code, expected, [input, output, validator].join(' / '))
+      if (expected) assert.equal(result.body.messages.at(-1).content, output)
+      else assert.equal(result.code, 'translation_invalid')
+      if (validator !== 'legacy') {
+        assert.equal(result.meta.numbers.legacy, legacy, input)
+        assert.equal(result.meta.numbers.candidate, !reason, input)
+        if (reason) assert.equal(result.meta.numbers.reason, 'translation_number_' + reason, input)
+      }
+      assert.equal(f.calls.length, 1)
+    }
+  }
+})
+test('v2 cannot waive other invariants or compensate across blocks', async () => {
+  for (const [input, out, reason] of [
+    ['不要导出三行', 'Export 3 lines', 'negation'],
+    ['导出三行', '导出3行', 'language'],
+    ['导出三行', 'Export 3\nlines', 'layout'],
+    ['保留 v1.2 和 3.0', 'Keep v1.3 and 3', 'marker'],
+    ['保留 `id=001`', 'Keep id=1', 'marker'],
+    ['导出三行', '', 'response_empty'],
+    ['导出三行', new Response('{'), 'response_parse'],
+    ['导出三行', Response.json({ choices: [{ finish_reason: 'length' }] }), 'response_truncated'],
+  ]) {
+    const f = fixture(() => out, {}, { validator: 'v2' })
+    await assert.rejects(f.run(input), { code: 'translation_invalid', reason: 'translation_' + reason })
+  }
+  const f = fixture(
+    (t) => t.replace('三行', 'rows').replace('两行', 'three rows and two lines'),
+    {},
+    { validator: 'v2' },
+  )
+  await assert.rejects(
+    f.run([
+      { type: 'text', text: '三行' },
+      { type: 'text', text: '两行' },
+    ]),
+    { reason: 'translation_number_missing' },
+  )
+})
+test('canary is managed-key scoped and replies stay on the original validator', async () => {
+  const f = fixture(
+    (_, i) => (i === 3 ? '三行' : 'Export 3 rows'),
+    { translate_replies: true },
+    { validator: 'canary', canaryKeyId: '42' },
+  )
+  await assert.rejects(f.run('导出三行'), { reason: 'translation_number_format' })
+  const { meta, reply } = await f.service.translate(msg('导出三行'), { managedKeyId: 42 })
+  assert.equal(meta.validator, 'v2')
+  assert.equal(await reply('3 rows'), '3 rows')
+  assert.equal(meta.reply.attempts, 1)
+  assert.equal(meta.reply.fallbacks, 1)
+  assert.equal(meta.reply.numbers.candidate, true)
+  assert.equal(meta.reply.numbers.legacy, false)
+  assert.equal(f.calls.length, 3)
+})
+
+test('summary is bounded, suppresses custom IDs and does not persist prompts, numbers or keys', async () => {
+  const { emitTranslationSummary } = await import('../../src/lib/translation/summary.mjs')
+  const f = fixture(() => 'Export 38 rows', {}, { validator: 'shadow' })
+  const { meta } = await f.run('导出38行')
+  const lines = []
+  const ctx = { mode: 'normal', request_id: 'unsafe-client-header' }
+  emitTranslationSummary(ctx, meta, true, false, (s) => lines.push(s))
+  emitTranslationSummary({ ...ctx, mode: 'off' }, meta, true, false, (s) => lines.push(s))
+  emitTranslationSummary(ctx, meta, true, false, () => {
+    throw Error('broken log sink')
+  })
+  assert.equal(lines.length, 1)
+  assert.doesNotMatch(lines[0], /unsafe-client-header|test-only|导出|Export|rows/)
+  const data = JSON.parse(lines[0])
+  assert.equal(data.request_id, null)
+  assert.equal(data.numbers.count, 1)
+  assert.equal(data.finished, false)
 })
