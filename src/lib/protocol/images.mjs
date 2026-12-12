@@ -377,41 +377,21 @@ function invalidInlineImageUrl() {
 const IMAGE_FETCH_MS = 20_000
 const IMAGE_FETCH_MAX = 8 * 1024 * 1024
 
-function mediaTypeFrom(contentType, url) {
-  const raw = String(contentType || '')
-    .split(';')[0]
-    .trim()
-    .toLowerCase()
-  if (raw.startsWith('image/')) return raw
-  const ext = String(url || '')
-    .split('?')[0]
-    .split('.')
-    .pop()
-    ?.toLowerCase()
-  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg'
-  if (ext === 'gif') return 'image/gif'
-  if (ext === 'webp') return 'image/webp'
-  if (ext === 'png') return 'image/png'
-  return 'image/png'
-}
-
-async function fetchImageAsBase64(url, fetchImpl) {
-  const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), IMAGE_FETCH_MS)
+async function fetchImageAsBase64(url, fetchRemoteImage) {
+  if (typeof fetchRemoteImage !== 'function') return null
   try {
-    const res = await fetchImpl(url, { signal: ac.signal, redirect: 'follow' })
-    if (!res.ok) return null
-    const buf = Buffer.from(await res.arrayBuffer())
-    if (!buf.length || buf.length > IMAGE_FETCH_MAX) return null
+    const result = await fetchRemoteImage(url, {
+      maxBytes: IMAGE_FETCH_MAX,
+      timeoutMs: IMAGE_FETCH_MS,
+    })
+    if (!result?.mimeType || !result?.data) return null
     return {
       type: 'base64',
-      media_type: mediaTypeFrom(res.headers.get('content-type'), url),
-      data: buf.toString('base64'),
+      media_type: result.mimeType,
+      data: result.data,
     }
   } catch {
     return null
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -434,22 +414,22 @@ function hasRemoteImage(block) {
     : !!remoteImageUrl(block)
 }
 
-async function materializeBlock(block, fetchImpl) {
+async function materializeBlock(block, fetchRemoteImage) {
   if (block?.type === 'tool_result' && Array.isArray(block.content)) {
     const nested = []
-    for (const child of block.content) nested.push(await materializeBlock(child, fetchImpl))
+    for (const child of block.content) nested.push(await materializeBlock(child, fetchRemoteImage))
     return { ...block, content: nested }
   }
   const url = remoteImageUrl(block)
   if (!url) return block
-  const source = await fetchImageAsBase64(url, fetchImpl)
+  const source = await fetchImageAsBase64(url, fetchRemoteImage)
   if (!source) return block
   const image = { type: 'image', source }
   return block.cache_control ? { ...image, cache_control: block.cache_control } : image
 }
 
 /** Wrap CLI / SDK often reject `image.source.type=url`. Fetch to base64; leave URL if fetch fails. */
-export async function materializeRemoteImageSources(body, { fetchImpl = fetch } = {}) {
+export async function materializeRemoteImageSources(body, { fetchRemoteImage } = {}) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.messages)) return body
   if (!body.messages.some((message) => Array.isArray(message?.content) && message.content.some(hasRemoteImage)))
     return body
@@ -462,7 +442,7 @@ export async function materializeRemoteImageSources(body, { fetchImpl = fetch } 
     }
     const content = []
     for (const block of msg.content) {
-      const next = await materializeBlock(block, fetchImpl)
+      const next = await materializeBlock(block, fetchRemoteImage)
       if (next !== block) changed = true
       content.push(next)
     }
