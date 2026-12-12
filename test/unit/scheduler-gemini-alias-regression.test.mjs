@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import test from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -87,6 +88,33 @@ test('M3 admits Gemini base alias without widening model or owner scope', async 
     await runtime.shutdown({ drain: false, stopProcess: true })
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Gemini turn bindings publish only resource digests to the Rust gateway', () => {
+  const env = {
+    id: 'synthetic-env',
+    proxy_id: 'mock-proxy',
+    email: ' Test@Example.ORG ',
+    computer_profile: { egress: { bound_ip: '192.0.2.1' } },
+  }
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: {
+      listEnvironments: () => [env, { id: 'direct', auth_method: 'api_key' }],
+      boundProxyIp: () => '192.0.2.2',
+    },
+    telemetryIntervalMs: 0,
+  })
+  const digest = (value) => crypto.createHash('sha256').update(value).digest('hex')
+  const bindings = runtime.buildConfigSnapshot().gemini_turn_bindings
+  assert.deepEqual(bindings['gemini_env:synthetic-env'].resources, [
+    digest('proxy:mock-proxy'),
+    digest('ip:192.0.2.2'),
+    digest(`principal:${digest('test@example.org')}`),
+  ])
+  assert.deepEqual(bindings['gemini_env:direct'], { api_key: true })
 })
 
 test('Antigravity admits only one live lease per environment without limiting Google Direct', async () => {

@@ -3975,6 +3975,12 @@ export function createGeminiScheduler({
     return null
   }
 
+  function turnEgressDigest(environment) {
+    const egress = environment.computer_profile?.egress
+    const ip = egress?.request_ip_address || egress?.bound_ip
+    return ip ? { turn_egress_digest: crypto.createHash('sha256').update(`ip:${ip}`).digest('hex') } : {}
+  }
+
   function updateCachedEnvironments(rawEnvs, payloadMode = 'legacy_release', { oauthRuntimeIssue = false } = {}) {
     if (!Array.isArray(rawEnvs)) return
     const next = []
@@ -4046,6 +4052,7 @@ export function createGeminiScheduler({
       next.push({
         id: environment.id,
         proxy_id: environment.proxy_id,
+        ...turnEgressDigest(environment),
         name: envName,
         email: envEmail,
         slot_code: envSlotCode,
@@ -4469,6 +4476,8 @@ export function createGeminiScheduler({
           })
           return {
             id: account.id,
+            proxy_id: account.proxy_id,
+            ...turnEgressDigest(account),
             name: account.name || null,
             email: account.email || null,
             owner_user_id: envOwnerOf(account.id),
@@ -4632,6 +4641,11 @@ export function createGeminiScheduler({
 
     setRequestLog(rl) {
       boundRequestLog = rl || null
+    },
+
+    boundProxyIp(environment) {
+      if (typeof resolveProxyIp !== 'function' || !environment?.proxy_id) return null
+      return resolveProxyIp(environment.proxy_id, envOwnerOf(environment.id))
     },
 
     listEnvironments() {

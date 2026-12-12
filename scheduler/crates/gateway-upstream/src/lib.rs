@@ -7,6 +7,7 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+mod gemini_turn;
 pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;

@@ -567,6 +567,14 @@ impl CredentialHealthPolicy {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GeminiTurnBinding {
+    #[serde(default)]
+    pub api_key: bool,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     #[serde(default)]
     pub config_version: u64,
@@ -578,6 +586,8 @@ pub struct ConfigSnapshot {
     pub pools: Vec<PoolConfig>,
     #[serde(default)]
     pub nodes: Vec<BackendNodeConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]

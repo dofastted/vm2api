@@ -8,6 +8,7 @@ use crate::cluster_direct::{
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use crate::gemini_turn::{CANCEL_LIMIT, GeminiBody, TurnPool, TurnTarget, blocked, digest};
 use bytes::Bytes;
 use gateway_platform::OutboundRequest;
 use gateway_platform::gemini_native::GeminiNativePayload;
@@ -107,10 +108,10 @@ struct InferTargetResponse {
     ttl_ms: Option<u64>,
 }
 
-pub struct CragGeminiResponse {
+pub struct CragGeminiResponse<Body = CodexBodyStream> {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    pub body: CodexBodyStream,
+    pub body: Body,
 }
 
 pub struct CragGeminiClient {
@@ -122,6 +123,7 @@ pub struct CragGeminiClient {
     host_socket_override: Option<PathBuf>,
     craggemini_socket_override: Option<PathBuf>,
     direct_target_cache: Mutex<HashMap<(PathBuf, String), CachedDirectTarget>>,
+    turns: TurnPool,
 }
 
 impl CragGeminiClient {
@@ -139,11 +141,17 @@ impl CragGeminiClient {
             host_socket_override: None,
             craggemini_socket_override: None,
             direct_target_cache: Mutex::new(HashMap::new()),
+            turns: TurnPool::default(),
         }
     }
 
     pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
         self.direct_dialer = Some(dialer);
+        self
+    }
+
+    pub fn with_turn_cache(mut self, cache: Arc<gateway_store::GatewayCache>) -> Self {
+        self.turns.cache = Some(cache);
         self
     }
 
@@ -175,6 +183,131 @@ impl CragGeminiClient {
         outbound: &OutboundRequest<GeminiNativePayload>,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
+    ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        self.dispatch_turn(
+            vm,
+            &mut outbound.clone(),
+            first_byte_timeout,
+            stream_idle_timeout,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_turn(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        outbound: &mut OutboundRequest<GeminiNativePayload>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        session: Option<&str>,
+    ) -> Result<CragGeminiResponse<GeminiBody>, GatewayError> {
+        let mut turn = if binding.is_some_and(|entry| entry.api_key) {
+            None
+        } else {
+            let env = extract_target_env_id(vm, &outbound.endpoint_path, &outbound.headers)
+                .ok_or_else(|| blocked("gemini_environment_required"))?;
+            let mut keys = vec![digest(&format!("env:{env}"))];
+            if let Some(record) = vm {
+                if record.vm_id != env && !record.vm_id.is_empty() {
+                    keys.push(digest(&format!("env:{}", record.vm_id)));
+                }
+                if let Some(proxy) = record.proxy_id.as_deref().filter(|id| !id.is_empty()) {
+                    keys.push(digest(&format!("proxy:{proxy}")));
+                }
+                if let Some(email) = record.account_id.as_deref().filter(|id| id.contains('@')) {
+                    keys.push(digest(&format!(
+                        "principal:{}",
+                        digest(&email.trim().to_lowercase())
+                    )));
+                }
+            }
+            if let Some(entry) = binding {
+                if entry.resources.is_empty()
+                    || entry.resources.len() > 3
+                    || entry.resources.iter().any(|key| {
+                        key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                {
+                    return Err(blocked("gemini_turn_binding_unavailable"));
+                }
+                keys.extend(entry.resources.iter().cloned());
+            } else if self.turns.cache.is_some()
+                && !vm
+                    .and_then(|record| record.proxy_id.as_deref())
+                    .is_some_and(|id| !id.is_empty())
+            {
+                return Err(blocked("gemini_turn_binding_unavailable"));
+            }
+            if let Some(scope) = session {
+                keys.push(digest(scope));
+            }
+            Some(self.turns.claim(keys).await?)
+        };
+        let request_id = format!("gem_{}", uuid::Uuid::new_v4().simple());
+        if let Some(envelope) = outbound
+            .transport_envelope
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            envelope.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(request_id.clone()),
+            );
+        } else if turn.is_some() {
+            return Err(blocked("gemini_turn_envelope_required"));
+        }
+        let target = turn
+            .as_ref()
+            .map(|guard| (guard.target.clone(), request_id.as_str()));
+        let dispatch = self.dispatch_inner(
+            vm,
+            outbound,
+            first_byte_timeout,
+            stream_idle_timeout,
+            target.as_ref(),
+        );
+        let result = match turn.as_mut() {
+            Some(guard) => tokio::select! {
+                biased;
+                _ = &mut guard.lost => return Err(blocked("gemini_turn_state_unavailable")),
+                response = dispatch => response,
+            },
+            None => dispatch.await,
+        };
+        if turn.as_ref().is_some_and(|guard| guard.target.submitted())
+            && (result.is_err()
+                || result
+                    .as_ref()
+                    .is_ok_and(|response| matches!(response.status.as_u16(), 408 | 502 | 504)))
+        {
+            return Err(blocked("gemini_submission_uncertain"));
+        }
+        if !result
+            .as_ref()
+            .is_ok_and(|response| response.status.is_success())
+        {
+            if let Some(guard) = turn.take() {
+                guard.complete().await;
+            }
+        }
+        let response = result?;
+        Ok(CragGeminiResponse {
+            status: response.status,
+            headers: response.headers,
+            body: GeminiBody::new(response.body, turn),
+        })
+    }
+
+    async fn dispatch_inner(
+        &self,
+        vm: Option<&VmRuntimeRecord>,
+        outbound: &OutboundRequest<GeminiNativePayload>,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        target: Option<&(TurnTarget, &str)>,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let model = outbound
             .payload
@@ -209,6 +342,9 @@ impl CragGeminiClient {
                     ..Default::default()
                 };
                 let path = format!("/v1beta/models/{model}:streamGenerateContent?alt=sse");
+                if let Some((submission, _)) = target {
+                    submission.arm(async { false })?;
+                }
                 let resp = self
                     .http_bridge
                     .dispatch_typed_http(
@@ -248,6 +384,7 @@ impl CragGeminiClient {
             &outbound.headers,
             first_byte_timeout,
             stream_idle_timeout,
+            target,
         )
         .await
     }
@@ -294,6 +431,7 @@ impl CragGeminiClient {
             headers,
             first_byte_timeout,
             stream_idle_timeout,
+            None,
         )
         .await
     }
@@ -308,6 +446,7 @@ impl CragGeminiClient {
         extra_headers: &HeaderMap,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
+        target: Option<&(TurnTarget, &str)>,
     ) -> Result<CragGeminiResponse, GatewayError> {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
@@ -354,6 +493,36 @@ impl CragGeminiClient {
                 enabled: true,
                 ..Default::default()
             };
+            if let Some((submission, request_id)) = target {
+                let bridge = Arc::clone(&self.http_bridge);
+                let endpoint = ep.clone();
+                let path = cancel_path(endpoint_path)?;
+                let body = cancel_payload(request_id)?;
+                let mut headers = HeaderMap::new();
+                for name in [HEADER_KIN_INTERNAL_TOKEN, HEADER_INTERNAL_TOKEN] {
+                    if let Some(value) = hdrs.get(name) {
+                        headers.insert(name, value.clone());
+                    }
+                }
+                submission.arm(async move {
+                    let Ok(response) = bridge
+                        .dispatch_typed_http(
+                            &endpoint,
+                            &path,
+                            String::new(),
+                            body,
+                            headers,
+                            UpstreamTlsMode::Default,
+                            CANCEL_LIMIT,
+                            CANCEL_LIMIT,
+                        )
+                        .await
+                    else {
+                        return false;
+                    };
+                    confirmed_cancel(response.status, CodexBodyStream::Http(response.body)).await
+                })?;
+            }
             let resp = self
                 .http_bridge
                 .dispatch_typed_http(
@@ -390,6 +559,7 @@ impl CragGeminiClient {
                 extra_headers,
                 first_byte_timeout,
                 stream_idle_timeout,
+                target,
             )
             .await;
 
@@ -403,6 +573,9 @@ impl CragGeminiClient {
             };
 
         if should_retry_fresh {
+            if let Some((submission, _)) = target {
+                submission.rejected();
+            }
             if let Some((ref root, ref eid)) = plan.cache_key {
                 self.direct_target_cache
                     .lock()
@@ -425,6 +598,7 @@ impl CragGeminiClient {
                         extra_headers,
                         first_byte_timeout,
                         stream_idle_timeout,
+                        target,
                     )
                     .await
                     .map_err(|(err, _)| err);
@@ -444,8 +618,9 @@ impl CragGeminiClient {
         extra_headers: &HeaderMap,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
+        target: Option<&(TurnTarget, &str)>,
     ) -> Result<CragGeminiResponse, (GatewayError, bool)> {
-        let (mut sender, _via_direct_gate) = self
+        let (mut sender, gate_node) = self
             .dial_gemini_http1_sender(vm, &plan.sock_path)
             .await
             .map_err(|e| (e, true))?;
@@ -508,6 +683,63 @@ impl CragGeminiClient {
                 )
             })?;
 
+        if let Some((submission, request_id)) = target {
+            let path = cancel_path(&plan.endpoint_path).map_err(|err| (err, false))?;
+            let payload = cancel_payload(request_id).map_err(|err| (err, false))?;
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(HOST, "localhost")
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, payload.len())
+                .header(CONNECTION, "close");
+            for name in [HEADER_KIN_INTERNAL_TOKEN, HEADER_INTERNAL_TOKEN] {
+                if let Some(value) = http_req.headers().get(name) {
+                    request = request.header(name, value);
+                }
+            }
+            let cancel = request
+                .body(Full::new(payload))
+                .map_err(|_| (blocked("gemini_cancel_target_invalid"), false))?;
+            let socket = plan.sock_path.clone();
+            let remote = gate_node.map(|node| {
+                (
+                    node,
+                    self.direct_dialer.clone(),
+                    self.project_root.clone(),
+                    vm.cloned(),
+                )
+            });
+            submission
+                .arm(async move {
+                    match remote {
+                        Some((node, Some(dialer), root, Some(record))) => {
+                            match dialer
+                                .try_dial_vm_slot(
+                                    &root,
+                                    &record,
+                                    GateSocketKind::Kernel,
+                                    CANCEL_LIMIT,
+                                )
+                                .await
+                            {
+                                DirectSlotDialOutcome::Connected { node_id, stream }
+                                    if node_id == node =>
+                                {
+                                    send_cancel(stream, cancel).await
+                                }
+                                _ => false,
+                            }
+                        }
+                        Some(_) => false,
+                        None => match UnixStream::connect(socket).await {
+                            Ok(stream) => send_cancel(stream, cancel).await,
+                            Err(_) => false,
+                        },
+                    }
+                })
+                .map_err(|err| (err, false))?;
+        }
         let send_fut = sender.send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| {
@@ -862,7 +1094,13 @@ impl CragGeminiClient {
         &self,
         vm: Option<&VmRuntimeRecord>,
         sock_path: &std::path::Path,
-    ) -> Result<(http1::SendRequest<Full<Bytes>>, bool), GatewayError> {
+    ) -> Result<
+        (
+            http1::SendRequest<Full<Bytes>>,
+            Option<compact_str::CompactString>,
+        ),
+        GatewayError,
+    > {
         if let (Some(vm_rec), Some(dialer)) = (vm, &self.direct_dialer) {
             let gate_timeout = self
                 .connect_timeout
@@ -884,7 +1122,7 @@ impl CragGeminiClient {
                             tokio::spawn(async move {
                                 let _ = conn.await;
                             });
-                            return Ok((sender, true));
+                            return Ok((sender, Some(node_id)));
                         }
                         Err(e) => {
                             let hs_err = GateDialError::Unreachable(format!(
@@ -935,8 +1173,72 @@ impl CragGeminiClient {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok((sender, false))
+        Ok((sender, None))
     }
+}
+
+fn cancel_path(path: &str) -> Result<String, GatewayError> {
+    let prefix = path
+        .strip_suffix("/messages")
+        .or_else(|| path.strip_suffix("/responses/compact"))
+        .ok_or_else(|| blocked("gemini_cancel_target_invalid"))?;
+    Ok(format!("{prefix}/cancel"))
+}
+
+fn cancel_payload(request_id: &str) -> Result<Bytes, GatewayError> {
+    if request_id.is_empty()
+        || request_id.len() > 128
+        || !request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(blocked("gemini_cancel_target_invalid"));
+    }
+    Ok(Bytes::from(
+        serde_json::json!({"request_id": request_id}).to_string(),
+    ))
+}
+
+async fn send_cancel<Stream>(stream: Stream, request: Request<Full<Bytes>>) -> bool
+where
+    Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok((mut sender, connection)) = http1::Builder::new().handshake(TokioIo::new(stream)).await
+    else {
+        return false;
+    };
+    let read = async move {
+        let Ok(response) = sender.send_request(request).await else {
+            return false;
+        };
+        confirmed_cancel(
+            response.status(),
+            CodexBodyStream::Uds {
+                incoming: response.into_body(),
+                idle_timeout: CANCEL_LIMIT,
+                finished: false,
+            },
+        )
+        .await
+    };
+    tokio::pin!(read);
+    tokio::select! {
+        _ = connection => read.await,
+        confirmed = &mut read => confirmed,
+    }
+}
+
+async fn confirmed_cancel(status: StatusCode, mut body: CodexBodyStream) -> bool {
+    if status != StatusCode::OK {
+        return false;
+    }
+    let Ok(bytes) = body.collect_bounded(4097).await else {
+        return false;
+    };
+    bytes.len() <= 4096
+        && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+            value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
+        })
 }
 
 fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
@@ -1393,6 +1695,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct CapturedUdsReq {
         path: String,
+        body: serde_json::Value,
         token: Option<String>,
         account_id: Option<String>,
         connection: Option<String>,
@@ -1435,9 +1738,10 @@ mod tests {
                                 .map(str::to_owned);
                             let content_type_count =
                                 req.headers().get_all(CONTENT_TYPE).iter().count();
-                            let _ = req.into_body().collect().await;
+                            let raw = req.into_body().collect().await.unwrap().to_bytes();
                             cap_req.lock().push(CapturedUdsReq {
                                 path,
+                                body: serde_json::from_slice(&raw).unwrap(),
                                 token,
                                 account_id,
                                 connection,
@@ -1506,6 +1810,183 @@ mod tests {
             direct_runtime_root_for_host_socket(&path_env),
             Some(PathBuf::from("/custom/gemini/d"))
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_overlap_does_not_interrupt_active_body() {
+        let tmp = TestTempDir::new("cg-busy");
+        let socket = tmp.path.join("mock.sock");
+        let (hits, server) = spawn_mock_craggemini_uds(&socket, StatusCode::OK, b"ok").await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/slot-a/messages");
+        let limit = Duration::from_secs(2);
+        let send = || client.dispatch_gemini(None, &outbound, limit, limit);
+        let mut first = send().await.unwrap();
+        assert!(
+            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
+        );
+        assert_eq!(hits.lock().len(), 1);
+        assert_eq!(first.body.collect_bounded(32).await.unwrap(), "ok");
+        let mut next = send().await.unwrap();
+        assert_eq!(next.body.collect_bounded(32).await.unwrap(), "ok");
+        assert_eq!(hits.lock().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_ambiguous_send_does_not_replay_or_reuse_after_negative_ack() {
+        let tmp = TestTempDir::new("cg-uncertain");
+        let socket = tmp.path.join("mock.sock");
+        let (hits, server) = spawn_mock_craggemini_uds(
+            &socket,
+            StatusCode::GATEWAY_TIMEOUT,
+            br#"{"cancelled":false}"#,
+        )
+        .await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/slot-c/messages");
+        let limit = Duration::from_secs(2);
+        let send = || client.dispatch_gemini(None, &outbound, limit, limit);
+        assert!(
+            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_submission_uncertain")
+        );
+        tokio::time::timeout(limit, async {
+            while hits.lock().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(send().await, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
+        );
+        let requests = hits.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].path.ends_with("/messages"));
+        assert!(requests[1].path.ends_with("/cancel"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_cancel_ack_requires_exact_boolean_and_http_ok() {
+        for (status, payload, expected) in [
+            (StatusCode::OK, r#"{"cancelled":true}"#, true),
+            (StatusCode::OK, r#"{"cancelled":false}"#, false),
+            (StatusCode::OK, r#"{"cancelled":"true"}"#, false),
+            (StatusCode::OK, "{}", false),
+            (StatusCode::OK, "invalid", false),
+            (StatusCode::ACCEPTED, r#"{"cancelled":true}"#, false),
+        ] {
+            let body = CodexBodyStream::Buffered(Some(Bytes::from_static(payload.as_bytes())));
+            assert_eq!(confirmed_cancel(status, body).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_distinct_environments_still_exclude_shared_session_or_egress() {
+        let tmp = TestTempDir::new("cg-session");
+        let socket = tmp.path.join("mock.sock");
+        let (hits, server) = spawn_mock_craggemini_uds(&socket, StatusCode::OK, b"ok").await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let mut first = sample_gemini_outbound("/internal/v1/accounts/slot-a/messages");
+        let mut other = sample_gemini_outbound("/internal/v1/accounts/slot-b/messages");
+        let binding = |name: &str| scheduler_proto::GeminiTurnBinding {
+            resources: vec![digest(name)],
+            api_key: false,
+        };
+        let left = binding("proxy:left");
+        let right = binding("proxy:right");
+        let limit = Duration::from_secs(2);
+        let mut active = client
+            .dispatch_turn(None, &mut first, limit, limit, Some(&left), Some("cs_a"))
+            .await
+            .unwrap();
+        for (scope, resource) in [("cs_a", &right), ("cs_b", &left)] {
+            let attempt = client
+                .dispatch_turn(None, &mut other, limit, limit, Some(resource), Some(scope))
+                .await;
+            assert!(
+                matches!(attempt, Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy")
+            );
+        }
+        let mut independent = client
+            .dispatch_turn(None, &mut other, limit, limit, Some(&right), Some("cs_b"))
+            .await
+            .unwrap();
+        assert_eq!(independent.body.collect_bounded(32).await.unwrap(), "ok");
+        assert_eq!(active.body.collect_bounded(32).await.unwrap(), "ok");
+        assert_eq!(hits.lock().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_dropped_body_cancels_only_the_submitted_turn() {
+        let tmp = TestTempDir::new("cg-cancel");
+        let socket = tmp.path.join("mock.sock");
+        let (hits, server) =
+            spawn_mock_craggemini_uds(&socket, StatusCode::OK, br#"{"cancelled":true}"#).await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_craggemini_socket(socket);
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/slot-b/messages");
+        let limit = Duration::from_secs(2);
+        drop(
+            client
+                .dispatch_gemini(None, &outbound, limit, limit)
+                .await
+                .unwrap(),
+        );
+        tokio::time::timeout(limit, async {
+            while hits.lock().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("missing cancellation on dropped stream");
+        {
+            let requests = hits.lock();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].path, "/internal/v1/accounts/slot-b/cancel");
+            assert!(requests[0].body["request_id"].is_string());
+            assert_eq!(
+                requests[1].body,
+                serde_json::json!({"request_id": requests[0].body["request_id"]})
+            );
+        }
+        tokio::time::timeout(limit, async {
+            loop {
+                match client.dispatch_gemini(None, &outbound, limit, limit).await {
+                    Err(GatewayError::Blocked { code, .. }) if code == "gemini_operation_busy" => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    result => {
+                        result.unwrap().body.collect_bounded(64).await.unwrap();
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("positive cancellation must allow reuse");
+        server.abort();
     }
 
     #[tokio::test]

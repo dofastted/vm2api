@@ -79,8 +79,9 @@ use gateway_platform::codex_oauth::{
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
-    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id_with_reset,
-    is_valid_gemini_conversation_id, resolve_gemini_default_google_search,
+    GeminiUpstreamEventDecoder, derive_scoped_gemini_conversation_id,
+    derive_scoped_gemini_conversation_id_with_reset, is_valid_gemini_conversation_id,
+    resolve_gemini_default_google_search,
 };
 use gateway_platform::google_interactions::{
     GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode,
@@ -1329,6 +1330,7 @@ impl SseEventFramer {
 enum UnifiedRawStream {
     Crag(crate::crag_uds::CragBodyStream),
     CodexOrGemini(CodexBodyStream),
+    Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
 
@@ -1337,6 +1339,7 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
+            Self::Gemini(body) => body.next_chunk().await,
             Self::ApiDirect(s) => s.next_chunk().await,
         }
     }
@@ -1345,8 +1348,17 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
+            Self::Gemini(body) => body.collect_bounded(max_bytes).await,
             Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
         }
+    }
+
+    fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
+        matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
+            error.code.as_str(),
+            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
+                | "upstream_truncated" | "upstream_decode_error"
+        ))
     }
 }
 
@@ -6416,6 +6428,34 @@ impl FailoverRunner {
                 facts.requested_model.as_str()
             };
 
+        let scheduler_request_id = if model_family == ModelFamily::Gemini {
+            CompactString::new(uuid::Uuid::new_v4().to_string())
+        } else {
+            ctx.request_id.clone()
+        };
+        let turn_session = (model_family == ModelFamily::Gemini
+            && has_stable_scheduler_session
+            && !is_ephemeral_probe
+            && (!derived_skip_session_gate || direct_continuation_binding.is_some()))
+        .then(|| {
+            let owner = ctx
+                .api_key
+                .owner_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                .map(|id| format!("user:{id}"));
+            derive_scoped_gemini_conversation_id(
+                owner.as_deref(),
+                Some(origin_pool_id.as_str()),
+                Some(if ctx.api_key.id.is_empty() {
+                    "anon"
+                } else {
+                    ctx.api_key.id.as_str()
+                }),
+                "",
+                session_id.as_str(),
+            )
+        });
         let build_acq_req = |attempt_no: u32,
                              mut excluded: Vec<NodeKey>,
                              transient_tried: Vec<NodeKey>,
@@ -6546,7 +6586,7 @@ impl FailoverRunner {
                 Vec::new()
             };
             AcquireRequest {
-                request_id: ctx.request_id.clone(),
+                request_id: scheduler_request_id.clone(),
                 attempt_no,
                 controller_epoch: self.config().controller_epoch.clone(),
                 min_config_version: self.config().min_config_version,
@@ -6696,6 +6736,11 @@ impl FailoverRunner {
             };
 
             let node = &acquired.selected_node;
+            let turn_snapshot =
+                (node.node_type == NodeType::GeminiEnv).then(|| self.engine().config_snapshot());
+            let turn_binding = turn_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.raw.gemini_turn_bindings.get(&node.node_key));
             // Build `TargetChannel` and `SlotContext` for this attempt before cutover check so
             // `ApiDirect` channels inherit their paired platform switch (`anthropic` / `codex` / `gemini`).
             let vm_rec = self.fleet_store().get_vm(node.node_id.as_str());
@@ -7267,6 +7312,24 @@ impl FailoverRunner {
                         .filter(|s| !s.is_empty())
                         .or(effective_pre_session_id.as_deref())
                 };
+                if target_channel == TargetChannel::GeminiCrag
+                    && !turn_binding.is_some_and(|entry| entry.api_key)
+                    && !gemini_waf_cfg.waf_enabled
+                {
+                    if let Some((guard, _)) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("gemini_waf_required".into()));
+                    }
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &CanonicalStreamError {
+                            code: "gemini_waf_required".into(),
+                            message: "Gemini WAF is required".to_owned(),
+                            status: 503,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        },
+                    )));
+                }
                 let mut pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
                     self.sanitizer_prefix_cache(),
                     target_channel,
@@ -7363,6 +7426,8 @@ impl FailoverRunner {
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
+                        turn_binding,
+                        turn_session.as_deref(),
                     )
                     .await;
 
@@ -8731,6 +8796,13 @@ impl FailoverRunner {
                     .await;
 
                     match collected_res {
+                        Err(mut error) if up_stream.submission_uncertain(&error) => {
+                            error.retryable = false;
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &error,
+                            )));
+                        }
                         Ok((mut collected, up_service_tier, extra_billing)) => {
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
@@ -9962,6 +10034,13 @@ impl FailoverRunner {
                     let (initial_events, stream_already_eof, mut framer, mut utf8_rem) =
                         match hold_res {
                             Ok(v) => v,
+                            Err(mut error) if up_stream.submission_uncertain(&error) => {
+                                error.retryable = false;
+                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &error,
+                                )));
+                            }
                             Err(err) => {
                                 if target_channel == TargetChannel::GoogleAiPlan
                                     && allow_fallback_to_crag
@@ -10859,6 +10938,8 @@ impl FailoverRunner {
             false,
             None,
             &ResolvedPromptPolicy::default(),
+            None,
+            None,
         )
         .await
     }
@@ -10969,6 +11050,8 @@ impl FailoverRunner {
         capture_outbound: bool,
         resolved_cache_ttl: Option<ProtoCacheTtl>,
         prompt_policy: &ResolvedPromptPolicy,
+        turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        turn_session: Option<&str>,
     ) -> Result<
         (
             StatusCode,
@@ -10979,7 +11062,11 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+        let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
+        };
         let (fb_timeout_ms, idle_timeout_ms) = if slot_ctx.channel == TargetChannel::GeminiCrag {
             eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
         } else {
@@ -11513,7 +11600,7 @@ impl FailoverRunner {
             }
             TargetChannel::GeminiCrag => {
                 let default_google_search = resolve_gemini_default_google_search(routing_raw);
-                let outbound = GeminiNativeBuilder::default()
+                let mut outbound = GeminiNativeBuilder::default()
                     .with_default_google_search(default_google_search)
                     .fill(draft, slot_ctx)
                     .map_err(|e| {
@@ -11553,7 +11640,14 @@ impl FailoverRunner {
                 });
                 let mut resp = self
                     .gemini_client()
-                    .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
+                    .dispatch_turn(
+                        vm_rec,
+                        &mut outbound,
+                        fb_timeout,
+                        idle_timeout,
+                        turn_binding,
+                        turn_session,
+                    )
                     .await?;
                 if resp.status == StatusCode::NOT_FOUND
                     && outbound.endpoint_path.ends_with("/responses/compact")
@@ -11568,7 +11662,14 @@ impl FailoverRunner {
                     fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
                     resp = self
                         .gemini_client()
-                        .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
+                        .dispatch_turn(
+                            vm_rec,
+                            &mut fallback,
+                            fb_timeout,
+                            idle_timeout,
+                            turn_binding,
+                            turn_session,
+                        )
                         .await?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
@@ -11604,7 +11705,7 @@ impl FailoverRunner {
                 Ok((
                     resp.status,
                     resp.headers,
-                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    UnifiedRawStream::Gemini(resp.body),
                     AnyUpstreamDecoder::Gemini(Box::new(dec)),
                     attempt_meta,
                 ))
@@ -12581,6 +12682,9 @@ async fn hold_until_first_stream_commit(
                                 | FlatStreamEvent::Error(_)
                         )
                     }) {
+                        if let UnifiedRawStream::Gemini(body) = up_stream {
+                            body.complete().await;
+                        }
                         return Err(err.clone());
                     }
                 }

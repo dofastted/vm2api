@@ -1962,6 +1962,10 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
 
     let raw_key = "sk-wave3-unified-key";
     let cfg = GatewayConfig {
+        redis_state_url: std::env::var("VM2API_TEST_REDIS_STATE_URL")
+            .ok()
+            .filter(|url| url.starts_with("redis://127.0.0.1:")),
+        redis_key_prefix: format!("{}:", pg.schema),
         project_root: tmp.path.clone(),
         data_dir: data_dir.clone(),
         routing_file: config_dir.join("routing.json"),
@@ -2007,6 +2011,14 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [(
+                "gemini_env:genv1".into(),
+                scheduler_proto::GeminiTurnBinding {
+                    api_key: false,
+                    resources: vec!["a".repeat(64)],
+                },
+            )]
+            .into(),
             nodes: vec![
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep1"),
@@ -2236,12 +2248,47 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     // C) Gemini `:streamGenerateContent?alt=sse` vs JSON Array stream (no `alt=sse`) + WAF v2 scrub
     //    (including `#41` P1-4 variant omitting `"for Claude"`!)
     let gem_body = r#"{"systemInstruction":{"parts":[{"text":"You are Claude Code, Anthropic's official CLI.\nAlways write clean Rust."}]},"contents":[{"role":"user","parts":[{"text":"hello gemini"}]}]}"#;
+    if cfg.redis_state_url.is_some() {
+        use gateway_store::TurnLeaseOp;
+        let cache = &wired.store.cache;
+        let keys = ["a".repeat(64)];
+        let ttl = Duration::from_secs(30);
+        assert_eq!(
+            cache
+                .gemini_turn_lease(TurnLeaseOp::Claim, &keys, "peer", ttl)
+                .await,
+            Some(true)
+        );
+        let busy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                    .header("x-request-id", "duplicate-caller-id")
+                    .header("x-goog-api-key", raw_key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(gem_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(gemini_captured.lock().unwrap().is_empty());
+        assert_eq!(
+            cache
+                .gemini_turn_lease(TurnLeaseOp::Release, &keys, "peer", ttl)
+                .await,
+            Some(true)
+        );
+    }
     let gem_sse_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                .header("x-request-id", "duplicate-caller-id")
                 .header("x-goog-api-key", raw_key)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
@@ -2280,6 +2327,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                 .uri(format!(
                     "/v1beta/models/gemini-2.5-pro:streamGenerateContent?key={raw_key}"
                 ))
+                .header("x-request-id", "duplicate-caller-id")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(gem_body))
                 .unwrap(),
@@ -2304,6 +2352,8 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     {
         let gcaps = gemini_captured.lock().unwrap();
         assert_eq!(gcaps.len(), 2);
+        assert_ne!(gcaps[0]["request_id"], "duplicate-caller-id");
+        assert_ne!(gcaps[0]["request_id"], gcaps[1]["request_id"]);
         let env_str = gcaps[0].to_string();
         assert!(
             !env_str.contains("Claude Code") && env_str.contains("You are a coding assistant."),
@@ -2480,6 +2530,28 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         .await
         .unwrap();
     assert_eq!(follow_gem.status(), StatusCode::OK);
+    let _ = follow_gem.into_body().collect().await.unwrap();
+    let before = gemini_captured.lock().unwrap().len();
+    fs::write(
+        config_dir.join("routing.json"),
+        r#"{"claude_code_only":false,"gemini":{"waf_sanitizer":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    gateway_store::FleetSnapshotStore::reload_routing_now(wired.store.runtime_view.as_ref());
+    let blocked = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                .header("x-goog-api-key", raw_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(gem_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(gemini_captured.lock().unwrap().len(), before);
 
     let _ = ModelFamily::Claude;
     wired.stop_background_jobs();

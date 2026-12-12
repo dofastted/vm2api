@@ -2862,6 +2862,20 @@ export class SchedulerRuntime {
     }
   }
 
+  #geminiTurnBinding(env) {
+    if (env.auth_method === 'api_key') return { api_key: true }
+    if (!env.proxy_id) return { resources: [] }
+    const digest = (value) => crypto.createHash('sha256').update(value).digest('hex')
+    const resources = [digest(`proxy:${env.proxy_id}`)]
+    const egress = env.computer_profile?.egress
+    const ip = this.#resolveGeminiScheduler()?.boundProxyIp?.(env) || egress?.request_ip_address || egress?.bound_ip
+    if (ip) resources.push(digest(`ip:${ip}`))
+    else if (env.turn_egress_digest) resources.push(env.turn_egress_digest)
+    const principal = typeof env.email === 'string' ? env.email.trim().toLowerCase() : ''
+    if (principal) resources.push(digest(`principal:${digest(principal)}`))
+    return { resources }
+  }
+
   #collectGeminiMembersById(envs = null) {
     const list = Array.isArray(envs) ? envs : this.#loadGeminiEnvs({ forceRefresh: false })
     const map = new Map()
@@ -2879,6 +2893,15 @@ export class SchedulerRuntime {
     if (!prev) return false
     const cur = this.#collectGeminiMembersById(envs)
     if (cur.size !== prev.size) return true
+    for (const env of envs) {
+      const id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
+      if (!id) continue
+      const key = formatNodeKey('gemini_env', id)
+      const binding = this.#lastSnapshot?.gemini_turn_bindings?.[key]
+      if (!binding) return true
+      const current = this.#geminiTurnBinding(env)
+      if (binding.api_key !== current.api_key || binding.resources?.join() !== current.resources?.join()) return true
+    }
     for (const [nodeId, enabled] of cur) {
       if (!prev.has(nodeId)) return true
       // Telemetry alone cannot re-enable a member marked `enabled: false` in ConfigSnapshot.
@@ -3363,12 +3386,14 @@ export class SchedulerRuntime {
     const defaultGeminiConc = clampInt(geminiRouting.pool.max_concurrency_per_account, 1, 256, 20)
     const defaultGeminiSessions = clampInt(geminiRouting.pool.max_sessions_per_account, 1, 256, defaultGeminiConc)
     const geminiAllowlists = geminiEnvModelAllowlists(geminiEnvs)
+    const geminiTurnBindings = {}
     for (let i = 0; i < geminiEnvs.length; i += 1) {
       const env = geminiEnvs[i]
       const node_id = String(env?.id ?? env?.env_id ?? env?.name ?? '').trim()
       if (!node_id) continue
       const node_type = 'gemini_env'
       const node_key = formatNodeKey(node_type, node_id)
+      geminiTurnBindings[node_key] = this.#geminiTurnBinding(env)
       const pref = geminiPrefs?.[node_id] || null
       const owner = normalizeOwnerId(env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)) || PLATFORM_OWNER_SENTINEL
       const maxConc =
@@ -3754,6 +3779,7 @@ export class SchedulerRuntime {
       trusted_downgrade_pool_ids: [...trustedDowngradeSet],
       pools,
       nodes,
+      gemini_turn_bindings: geminiTurnBindings,
       codex_quota: {
         limit_5h: codexQuota.limit_5h,
         limit_7d: codexQuota.limit_7d,
