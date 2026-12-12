@@ -7739,3 +7739,824 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     gem_srv.abort();
     pg.cleanup().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_codex_slow_env_generation_enforces_action_deadline_without_node_strike() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, MASTER_API_KEY_ID, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
+        StoreError, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CodexUdsClient, CragUdsClient,
+        FailoverRunner, PriceCatalog,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use tokio::net::UnixListener;
+
+    struct AllowAll;
+    impl CragLicenseVerifier for AllowAll {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct LocalFleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: Arc<RoutingSnapshot>,
+    }
+    impl FleetSnapshotStore for LocalFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing)
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    struct SlowExtraAuth {
+        key: ApiKeyAuthRecord,
+        extra_delay: Duration,
+    }
+    #[async_trait]
+    impl AuthStore for SlowExtraAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok((raw_key == "sk-p2-deadline-test").then(|| self.key.clone()))
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "slot-1", None))
+        }
+        async fn load_account_extra_json(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Option<Value>, StoreError> {
+            tokio::time::sleep(self.extra_delay).await;
+            Ok(Some(json!({ "codex": { "env_generation": 2 } })))
+        }
+        async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    let tmp = TempDir::new("p2-codex-slow-env-gen");
+    let codex_sock = tmp.path.join("codex-kernel.sock");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = UnixListener::bind(&codex_sock).unwrap();
+    let srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/ops/{op}",
+            post(move || {
+                let h = Arc::clone(&hits_srv);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({ "results": [] })))
+                }
+            }),
+        );
+        while let Ok((stream, _)) = listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let mut vms = HashMap::new();
+    vms.insert(
+        "cvm-slow-db".to_owned(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("cvm-slow-db"),
+            node_key: CompactString::const_new("codex_vm:cvm-slow-db"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("crag"),
+            kernel_socket: Some(codex_sock),
+            account_id: Some(CompactString::const_new("acct_slow_db")),
+            plan_tier: Some(CompactString::const_new("plus")),
+            schedulable: true,
+            proxy_ready: true,
+            model_denied_until: BTreeMap::new(),
+            model_states: BTreeMap::new(),
+            ..Default::default()
+        }),
+    );
+    let routing = Arc::new(RoutingSnapshot {
+        version: 1,
+        loaded_at_ms: 1,
+        raw: json!({
+            "failover": {
+                "max_account_switches": 0,
+                "total_retry_deadline_ms": 120,
+                "first_byte_timeout_ms": 5000,
+                "stream_idle_timeout_ms": 5000
+            }
+        }),
+    });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(LocalFleet { vms, routing });
+    let auth: Arc<dyn AuthStore> = Arc::new(SlowExtraAuth {
+        key: ApiKeyAuthRecord {
+            id: CompactString::const_new(MASTER_API_KEY_ID),
+            role: CompactString::const_new("master"),
+            status: CompactString::const_new("active"),
+            ..Default::default()
+        },
+        extra_delay: Duration::from_millis(800),
+    });
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-p2-dl"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm-slow-db"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm-slow-db"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-slow-db"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-slow-db"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowAll),
+    ));
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            api_direct,
+        )
+        .with_codex_client(codex_client),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::All,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    let t0 = std::time::Instant::now();
+    let (status, _, body) = resp_json_and_status(
+        app.oneshot(
+            Request::post("/v1/alpha/search")
+                .header("x-api-key", "sk-p2-deadline-test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","query":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "body={body}");
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "slow DB env_generation lookup must respect 120ms action_deadline, took {elapsed:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(
+        engine.node_health_snapshot("codex_vm:cvm-slow-db"),
+        (0, 0, false, 0),
+        "pre-dispatch DB timeout must release_aborted WITHOUT penalizing healthy node"
+    );
+
+    srv.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
+    use async_trait::async_trait;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, MASTER_API_KEY_ID, RequestAttemptRow, RequestDebugRow, RoutingSnapshot,
+        StoreError, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CodexUdsClient, CragGeminiClient,
+        CragUdsClient, FailoverRunner, PriceCatalog,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+    use tokio::net::UnixListener;
+
+    struct AllowAll;
+    impl CragLicenseVerifier for AllowAll {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct LocalFleet {
+        vms: HashMap<String, Arc<VmRuntimeRecord>>,
+        routing: Arc<RoutingSnapshot>,
+    }
+    impl FleetSnapshotStore for LocalFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing)
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.get(vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.values().cloned().collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            vec![]
+        }
+        fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("no token".into()))
+        }
+    }
+
+    struct SimpleAuth {
+        key: ApiKeyAuthRecord,
+    }
+    #[async_trait]
+    impl AuthStore for SimpleAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok((raw_key == "sk-p2-noswitch-test").then(|| self.key.clone()))
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "slot-1", None))
+        }
+        async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DummySink;
+    #[async_trait]
+    impl LogSink for DummySink {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    let tmp = TempDir::new("p2-max-switches-zero");
+    let codex_sock = tmp.path.join("codex-kernel.sock");
+    let gem_sock = tmp.path.join("craggemini.sock");
+
+    let codex_s1_hits = Arc::new(AtomicUsize::new(0));
+    let codex_s2_hits = Arc::new(AtomicUsize::new(0));
+    let cs1 = Arc::clone(&codex_s1_hits);
+    let cs2 = Arc::clone(&codex_s2_hits);
+    let codex_listener = UnixListener::bind(&codex_sock).unwrap();
+    let codex_srv =
+        tokio::spawn(async move {
+            let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/ops/{op}",
+            post(move |axum::extract::Path((acct, _op)): axum::extract::Path<(String, String)>| {
+                let s1 = Arc::clone(&cs1);
+                let s2 = Arc::clone(&cs2);
+                async move {
+                    if acct == "acct_1" {
+                        s1.fetch_add(1, Ordering::SeqCst);
+                    } else if acct == "acct_2" {
+                        s2.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": { "code": "upstream_busy", "message": "busy" } })),
+                    )
+                }
+            }),
+        );
+            while let Ok((stream, _)) = codex_listener.accept().await {
+                let svc = app.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(svc),
+                    )
+                    .await;
+                });
+            }
+        });
+
+    let gem_s1_hits = Arc::new(AtomicUsize::new(0));
+    let gem_s2_hits = Arc::new(AtomicUsize::new(0));
+    let gs1 = Arc::clone(&gem_s1_hits);
+    let gs2 = Arc::clone(&gem_s2_hits);
+    let gem_listener = UnixListener::bind(&gem_sock).unwrap();
+    let gem_srv =
+        tokio::spawn(async move {
+            let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/images/{op}",
+            post(move |axum::extract::Path((acct, _op)): axum::extract::Path<(String, String)>| {
+                let s1 = Arc::clone(&gs1);
+                let s2 = Arc::clone(&gs2);
+                async move {
+                    if acct == "gacct_1" {
+                        s1.fetch_add(1, Ordering::SeqCst);
+                    } else if acct == "gacct_2" {
+                        s2.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": { "code": "upstream_busy", "message": "busy" } })),
+                    )
+                }
+            }),
+        );
+            while let Ok((stream, _)) = gem_listener.accept().await {
+                let svc = app.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(svc),
+                    )
+                    .await;
+                });
+            }
+        });
+
+    let mut vms = HashMap::new();
+    for (id, nk, acct, pt, dt) in [
+        ("cvm-1", "codex_vm:cvm-1", "acct_1", Some("plus"), "crag"),
+        ("cvm-2", "codex_vm:cvm-2", "acct_2", Some("pro"), "crag"),
+        ("genv-1", "gemini_env:genv-1", "gacct_1", None, "gemini"),
+        ("genv-2", "gemini_env:genv-2", "gacct_2", None, "gemini"),
+    ] {
+        vms.insert(
+            id.to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::from(id),
+                node_key: CompactString::from(nk),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::from(dt),
+                kernel_socket: Some(if dt == "gemini" {
+                    gem_sock.clone()
+                } else {
+                    codex_sock.clone()
+                }),
+                account_id: Some(CompactString::from(acct)),
+                plan_tier: pt.map(CompactString::from),
+                schedulable: true,
+                proxy_ready: true,
+                model_denied_until: BTreeMap::new(),
+                model_states: BTreeMap::new(),
+                ..Default::default()
+            }),
+        );
+    }
+
+    let routing = Arc::new(RoutingSnapshot {
+        version: 1,
+        loaded_at_ms: 1,
+        raw: json!({
+            "failover": {
+                "max_account_switches": 0,
+                "max_total_attempts": 12,
+                "total_retry_deadline_ms": 5000,
+                "first_byte_timeout_ms": 3000,
+                "stream_idle_timeout_ms": 3000
+            },
+            "gemini": {
+                "failover": {
+                    "max_account_switches": 0
+                }
+            }
+        }),
+    });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(LocalFleet { vms, routing });
+    let auth: Arc<dyn AuthStore> = Arc::new(SimpleAuth {
+        key: ApiKeyAuthRecord {
+            id: CompactString::const_new(MASTER_API_KEY_ID),
+            role: CompactString::const_new("master"),
+            status: CompactString::const_new("active"),
+            ..Default::default()
+        },
+    });
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-p2-zero"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-1"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: Some(CompactString::const_new("plus")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-2"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-2"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: Some(CompactString::const_new("pro")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-1"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-1"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:genv-2"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-2"),
+                    provider: Provider::Google,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("codex_vm:cvm-1"),
+                            node_type: NodeType::CodexVm,
+                            node_id: CompactString::const_new("cvm-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("codex_vm:cvm-2"),
+                            node_type: NodeType::CodexVm,
+                            node_id: CompactString::const_new("cvm-2"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-1"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("gemini_env:genv-2"),
+                            node_type: NodeType::GeminiEnv,
+                            node_id: CompactString::const_new("genv-2"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowAll),
+    ));
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let gemini_client = Arc::new(
+        CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::clone(&fleet),
+            Arc::clone(&api_direct),
+        )
+        .with_craggemini_socket(gem_sock),
+    );
+    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            api_direct,
+        )
+        .with_codex_client(codex_client)
+        .with_gemini_client(gemini_client),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth,
+        fleet_store: fleet,
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::All,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all()),
+    );
+
+    // 1) Codex Search with max_account_switches=0 -> hits only acct_1, NEVER acct_2
+    let (st_search, _, _) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/alpha/search")
+                    .header("x-api-key", "sk-p2-noswitch-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"gpt-5.4","query":"hi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_search, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(codex_s1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(codex_s2_hits.load(Ordering::SeqCst), 0);
+
+    // Reset node health so cvm-1 stays eligible, then test Codex Images
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: CompactString::const_new("codex_vm:cvm-1"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    let (st_cimg, _, _) = resp_json_and_status(
+        app.clone()
+            .oneshot(
+                Request::post("/v1/images/generations")
+                    .header("x-api-key", "sk-p2-noswitch-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"gpt-image-2","prompt":"sunset"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cimg, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(codex_s1_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(codex_s2_hits.load(Ordering::SeqCst), 0);
+
+    // 2) Gemini Images with gemini.failover.max_account_switches=0 -> hits only gacct_1, NEVER gacct_2
+    let (st_gimg, _, _) = resp_json_and_status(
+        app.oneshot(
+            Request::post("/v1/images/generations")
+                .header("x-api-key", "sk-p2-noswitch-test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gemini-3.1-flash-image","prompt":"neon city"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_gimg, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(gem_s1_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gem_s2_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    codex_srv.abort();
+    gem_srv.abort();
+}

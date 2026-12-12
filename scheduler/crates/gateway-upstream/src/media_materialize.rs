@@ -1002,6 +1002,11 @@ mod tests {
                         let _ = sock
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>")
                             .await;
+                    } else if first_line.starts_with("GET /slow ") {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
                     }
                 });
             }
@@ -1094,6 +1099,23 @@ mod tests {
                 .to_string()
                 .contains("unsupported remote image content-type")
         );
+
+        let slow_opts = RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            fetch_timeout: Duration::from_millis(120),
+            ..RemoteImageMaterializeOptions::default()
+        };
+        let mut slow_req = make_req(format!("http://{addr}/slow"));
+        let t_slow = std::time::Instant::now();
+        let slow_err = materialize_remote_image_sources(&mut slow_req, &client, &slow_opts)
+            .await
+            .unwrap_err();
+        assert!(
+            t_slow.elapsed() < Duration::from_secs(1),
+            "slow fetch took {:?}",
+            t_slow.elapsed()
+        );
+        assert!(!slow_err.to_string().is_empty());
 
         srv.abort();
     }

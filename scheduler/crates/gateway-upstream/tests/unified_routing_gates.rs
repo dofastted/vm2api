@@ -1572,33 +1572,49 @@ mod pre_first_frame_failure_exits {
             member_order: order,
         };
 
+        let ping_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ping_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ping_hits_srv = Arc::clone(&ping_hits);
+        let ping_chunks_srv = Arc::clone(&ping_chunks);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ping_addr = listener.local_addr().unwrap();
         let ping_srv = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let ping_hits_c = Arc::clone(&ping_hits_srv);
+                let ping_chunks_c = Arc::clone(&ping_chunks_srv);
                 tokio::spawn(async move {
                     let _ = hyper_http1::Builder::new()
                         .serve_connection(
                             TokioIo::new(stream),
-                            service_fn(move |_req: Request<Incoming>| async move {
-                                let ping_stream = futures_util::stream::unfold((), |_| async {
-                                    tokio::time::sleep(Duration::from_millis(20)).await;
-                                    Some((
-                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                            b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
-                                        ))),
-                                        (),
-                                    ))
-                                });
-                                let boxed: BoxBody<Bytes, Infallible> =
-                                    BodyExt::boxed(StreamBody::new(ping_stream));
-                                Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header("content-type", "text/event-stream")
-                                        .body(boxed)
-                                        .unwrap(),
-                                )
+                            service_fn(move |_req: Request<Incoming>| {
+                                let ping_hits_c = Arc::clone(&ping_hits_c);
+                                let ping_chunks_c = Arc::clone(&ping_chunks_c);
+                                async move {
+                                    ping_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let ping_stream = futures_util::stream::unfold((), move |_| {
+                                        let ping_chunks_c = Arc::clone(&ping_chunks_c);
+                                        async move {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            ping_chunks_c
+                                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            Some((
+                                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                                    b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                                                ))),
+                                                (),
+                                            ))
+                                        }
+                                    });
+                                    let boxed: BoxBody<Bytes, Infallible> =
+                                        BodyExt::boxed(StreamBody::new(ping_stream));
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .body(boxed)
+                                            .unwrap(),
+                                    )
+                                }
                             }),
                         )
                         .await;
@@ -1709,10 +1725,21 @@ mod pre_first_frame_failure_exits {
         let UnifiedExecutionOutcome::Immediate(resp) = out else {
             panic!("timed-out pre-commit ping loop must return an immediate terminal response");
         };
+        let resp_body = String::from_utf8_lossy(&resp.body);
         assert!(
             resp.status.as_u16() >= 500,
-            "unexpected status: {}",
+            "unexpected status: {} ({resp_body})",
             resp.status
+        );
+        assert!(
+            resp_body.contains("upstream_timeout") || resp_body.contains("deadline"),
+            "expected timeout/deadline error payload, got: {resp_body}"
+        );
+        assert_eq!(ping_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            ping_chunks.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected >= 2 dripped ping chunks before deadline, got {}",
+            ping_chunks.load(std::sync::atomic::Ordering::SeqCst)
         );
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -1736,30 +1763,43 @@ mod pre_first_frame_failure_exits {
 
         let return_error_body = Arc::new(AtomicBool::new(false));
         let err_flag = Arc::clone(&return_error_body);
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chunks_emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&upstream_hits);
+        let chunks_srv = Arc::clone(&chunks_emitted);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let err_flag = Arc::clone(&err_flag);
+                let hits_c = Arc::clone(&hits_srv);
+                let chunks_c = Arc::clone(&chunks_srv);
                 tokio::spawn(async move {
                     let _ = hyper_http1::Builder::new()
                         .serve_connection(
                             TokioIo::new(stream),
                             service_fn(move |_req: Request<Incoming>| {
                                 let is_err = err_flag.load(AtomicOrdering::SeqCst);
+                                let hits_c = Arc::clone(&hits_c);
+                                let chunks_c = Arc::clone(&chunks_c);
                                 async move {
-                                    let drip_stream = futures_util::stream::unfold(0usize, move |n| async move {
-                                        tokio::time::sleep(Duration::from_millis(25)).await;
-                                        let bytes = if is_err {
-                                            Bytes::from_static(b"slow-error-byte ")
-                                        } else if n == 0 {
-                                            Bytes::from_static(
-                                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_drip\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
-                                            )
-                                        } else {
-                                            Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
-                                        };
-                                        Some((Ok::<_, Infallible>(Frame::data(bytes)), n + 1))
+                                    hits_c.fetch_add(1, AtomicOrdering::SeqCst);
+                                    let drip_stream = futures_util::stream::unfold(0usize, move |n| {
+                                        let chunks_c = Arc::clone(&chunks_c);
+                                        async move {
+                                            tokio::time::sleep(Duration::from_millis(25)).await;
+                                            chunks_c.fetch_add(1, AtomicOrdering::SeqCst);
+                                            let bytes = if is_err {
+                                                Bytes::from_static(b"slow-error-byte ")
+                                            } else if n == 0 {
+                                                Bytes::from_static(
+                                                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_drip\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                                                )
+                                            } else {
+                                                Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
+                                            };
+                                            Some((Ok::<_, Infallible>(Frame::data(bytes)), n + 1))
+                                        }
                                     });
                                     let boxed: BoxBody<Bytes, Infallible> =
                                         BodyExt::boxed(StreamBody::new(drip_stream));
@@ -1920,11 +1960,26 @@ mod pre_first_frame_failure_exits {
         let UnifiedExecutionOutcome::Immediate(resp_sse) = out_sse else {
             panic!("expected immediate response");
         };
-        assert!(resp_sse.status.as_u16() >= 500);
+        let sse_body_str = String::from_utf8_lossy(&resp_sse.body);
+        assert!(
+            resp_sse.status.as_u16() >= 500,
+            "unexpected: {sse_body_str}"
+        );
+        assert!(
+            sse_body_str.contains("upstream_timeout") || sse_body_str.contains("deadline"),
+            "expected timeout/deadline error payload, got: {sse_body_str}"
+        );
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            chunks_emitted.load(AtomicOrdering::SeqCst) >= 2,
+            "expected >= 2 dripped SSE chunks before timeout, got {}",
+            chunks_emitted.load(AtomicOrdering::SeqCst)
+        );
         assert!(t0.elapsed() < Duration::from_secs(1));
         assert_eq!(engine.health().active_leases, 0);
 
         // 2. Dripping non-2xx error body must also enforce `total_retry_deadline_ms`.
+        chunks_emitted.store(0, AtomicOrdering::SeqCst);
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("claude_vm:vm-drip"),
             model_scope: None,
@@ -1955,7 +2010,23 @@ mod pre_first_frame_failure_exits {
         let UnifiedExecutionOutcome::Immediate(resp_err) = out_err else {
             panic!("expected immediate response");
         };
-        assert!(resp_err.status.as_u16() >= 500);
+        let err_body_str = String::from_utf8_lossy(&resp_err.body);
+        assert_eq!(
+            resp_err.status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "expected 504 on dripping error body timeout, got {} ({err_body_str})",
+            resp_err.status
+        );
+        assert!(
+            err_body_str.contains("upstream_timeout") || err_body_str.contains("deadline"),
+            "expected timeout/deadline error payload, got: {err_body_str}"
+        );
+        assert_eq!(upstream_hits.load(AtomicOrdering::SeqCst), 2);
+        assert!(
+            chunks_emitted.load(AtomicOrdering::SeqCst) >= 2,
+            "expected >= 2 dripped error chunks before timeout, got {}",
+            chunks_emitted.load(AtomicOrdering::SeqCst)
+        );
         assert!(t1.elapsed() < Duration::from_secs(1));
         assert_eq!(engine.health().active_leases, 0);
 

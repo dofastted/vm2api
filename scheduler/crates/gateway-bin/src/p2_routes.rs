@@ -3501,6 +3501,7 @@ fn action_failure_report(
     let error_class = match status {
         429 => ErrorClass::RateLimit429,
         529 => ErrorClass::Overloaded529,
+        504 => ErrorClass::Timeout,
         401 | 403 => ErrorClass::AuthError,
         402 => ErrorClass::QuotaExhausted,
         400..=499 => ErrorClass::Client4xx,
@@ -4077,10 +4078,16 @@ async fn record_action_billing_and_log(
 fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize, u64) {
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = cfg
+        .max_account_switches
+        .saturating_add(1)
+        .min(cfg.max_total_attempts.max(1))
+        .min(cfg.effective_account_cap())
+        .clamp(1, 16);
     (
         Duration::from_millis(cfg.first_byte_timeout_ms.max(1)),
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
-        cfg.max_account_switches.max(1),
+        max_attempts,
         cfg.total_retry_deadline_ms.max(1),
     )
 }
@@ -4110,9 +4117,8 @@ async fn execute_codex_account_op_with_failover(
         jev_downgrade_pool_id,
         exclude_nodes,
     } = spec;
-    let (fb_timeout, idle_timeout, max_switches, action_deadline_ms) =
+    let (fb_timeout, idle_timeout, max_attempts, action_deadline_ms) =
         action_timeouts_for_codex(dp);
-    let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
@@ -4250,23 +4256,31 @@ async fn execute_codex_account_op_with_failover(
             &vm_id,
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
-        let env_gen = resolve_codex_env_generation(dp, &vm).await;
+        let env_gen =
+            match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
+                .await
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+                    }
+                    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                        return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                    }
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    ));
+                }
+            };
 
         let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
         if hop_rem.is_zero() {
             if let Some(guard) = active_lease.take() {
-                guard.release_failure(
-                    scheduler_proto::ReleaseOutcome::Error,
-                    action_failure_report(
-                        504,
-                        Some("worker_timeout"),
-                        Some("Codex operation retry deadline exceeded"),
-                        None,
-                        vm_exit_id.clone(),
-                        None,
-                    ),
-                    None,
-                );
+                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
             }
             if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
                 return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
@@ -4952,8 +4966,12 @@ async fn handle_images_inner(
         let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
         let fb_timeout = Duration::from_millis(fb_ms.max(1));
         let idle_timeout = Duration::from_millis(idle_ms.max(1));
-        let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw).max(1);
-        let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
+        let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw);
+        let max_attempts = max_switches
+            .saturating_add(1)
+            .min(eff_cfg.max_total_attempts.max(1))
+            .min(eff_cfg.effective_account_cap())
+            .clamp(1, 16);
         let action_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
         let action_deadline =
             tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
@@ -5103,18 +5121,7 @@ async fn handle_images_inner(
             let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
             if hop_rem.is_zero() {
                 if let Some(guard) = active_lease.take() {
-                    guard.release_failure(
-                        scheduler_proto::ReleaseOutcome::Error,
-                        action_failure_report(
-                            504,
-                            Some("gemini_inference_failed"),
-                            Some("Gemini images retry deadline exceeded"),
-                            None,
-                            vm_exit_id.clone(),
-                            None,
-                        ),
-                        None,
-                    );
+                    let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
                 }
                 if last_outcome.is_some() {
                     break;
@@ -6329,5 +6336,44 @@ mod tests {
 
         let mut bad_n = json!({"prompt": "bad n", "n": 0});
         assert!(normalize_gemini_image_outbound_body(&mut bad_n, "").is_err());
+    }
+
+    #[test]
+    fn action_failure_report_and_max_switches_zero_semantics() {
+        let r504 = action_failure_report(
+            504,
+            Some("worker_timeout"),
+            Some("timed out"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(r504.error_class, ErrorClass::Timeout);
+        let r502 = action_failure_report(502, Some("upstream_transport"), None, None, None, None);
+        assert_eq!(r502.error_class, ErrorClass::Server5xx);
+
+        let routing = json!({
+            "failover": {
+                "max_account_switches": 0,
+                "max_total_attempts": 12,
+                "total_retry_deadline_ms": 150
+            },
+            "gemini": {
+                "failover": {
+                    "max_account_switches": 0
+                }
+            }
+        });
+        let eff = gateway_upstream::FailoverConfig::default().resolve_with_routing(&routing);
+        assert_eq!(eff.max_account_switches, 0);
+        assert_eq!(eff.resolve_gemini_max_switches(&routing), 0);
+        assert_eq!(eff.total_retry_deadline_ms, 150);
+        let max_attempts = eff
+            .max_account_switches
+            .saturating_add(1)
+            .min(eff.max_total_attempts.max(1))
+            .min(eff.effective_account_cap())
+            .clamp(1, 16);
+        assert_eq!(max_attempts, 1);
     }
 }

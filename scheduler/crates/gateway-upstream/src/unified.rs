@@ -6974,15 +6974,99 @@ impl FailoverRunner {
                 };
                 self.previous_responses().expand_into_request(&mut parsed);
                 if parsed.facts.has_remote_images && materialize_images_cfg {
+                    let mat_rem = deadline.saturating_duration_since(Instant::now());
+                    if mat_rem.is_zero() {
+                        if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                            hb.stop();
+                        }
+                        if let Some((guard, _)) = active_lease.take() {
+                            let _ = guard
+                                .release_aborted(Some("pre_dispatch_deadline_exceeded".into()));
+                        }
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("upstream_timeout"),
+                            message: format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded before remote image materialization"
+                            ),
+                            status: 504,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                            inbound_proto,
+                            &err,
+                        )));
+                    }
                     let http_client = self
                         .api_direct_client()
                         .client_for_proxy_with_tls(None, self.config().tls_mode)?;
-                    materialize_remote_image_sources(
-                        &mut parsed,
-                        &http_client,
-                        &RemoteImageMaterializeOptions::default(),
+                    let mat_opts = RemoteImageMaterializeOptions {
+                        fetch_timeout: crate::DEFAULT_REMOTE_IMAGE_TIMEOUT.min(mat_rem),
+                        ..Default::default()
+                    };
+                    match tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        materialize_remote_image_sources(&mut parsed, &http_client, &mat_opts),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                hb.stop();
+                            }
+                            let err_l = e.to_string().to_ascii_lowercase();
+                            let hit_deadline = Instant::now() >= deadline
+                                || (mat_rem < crate::DEFAULT_REMOTE_IMAGE_TIMEOUT
+                                    && (err_l.contains("timed out") || err_l.contains("timeout")));
+                            if hit_deadline {
+                                if let Some((guard, _)) = active_lease.take() {
+                                    let _ = guard
+                                        .release_aborted(Some("media_materialize_timeout".into()));
+                                }
+                                let err = CanonicalStreamError {
+                                    code: CompactString::const_new("upstream_timeout"),
+                                    message: format!(
+                                        "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during remote image materialization"
+                                    ),
+                                    status: 504,
+                                    retryable: false,
+                                    is_context_length_exceeded: false,
+                                };
+                                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &err,
+                                )));
+                            }
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ =
+                                    guard.release_aborted(Some("media_materialize_error".into()));
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                hb.stop();
+                            }
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ =
+                                    guard.release_aborted(Some("media_materialize_timeout".into()));
+                            }
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("upstream_timeout"),
+                                message: format!(
+                                    "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during remote image materialization"
+                                ),
+                                status: 504,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &err,
+                            )));
+                        }
+                    }
                 }
                 shared_flat_opt = Some(Arc::new(parsed));
             }
@@ -7388,8 +7472,9 @@ impl FailoverRunner {
                 };
 
                 // Step 4: Strongly-typed PlatformBuilder::fill & Upstream Dispatch.
-                let dispatched = self
-                    .dispatch_built_attempt_with_sub_key(
+                let dispatched = match tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.dispatch_built_attempt_with_sub_key(
                         &ctx,
                         &draft,
                         &slot_ctx,
@@ -7405,8 +7490,19 @@ impl FailoverRunner {
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
                         Some(deadline),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Timeout,
+                        format!(
+                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded during dispatch"
+                        ),
                     )
-                    .await;
+                    .into()),
+                };
 
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
                     match dispatched {
@@ -7676,6 +7772,9 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                        hb.stop();
+                                    }
                                     if target_channel == TargetChannel::GeminiCrag
                                         && !is_gemini_compact
                                     {
@@ -8564,6 +8663,7 @@ impl FailoverRunner {
                         } else {
                             let mut framer = SseEventFramer::default();
                             let mut frames: Vec<(Option<String>, String)> = Vec::new();
+                            let mut total_sse_bytes: usize = 0;
                             let mut stream_err: Option<CanonicalStreamError> = None;
                             loop {
                                 match tokio::time::timeout_at(
@@ -8572,7 +8672,25 @@ impl FailoverRunner {
                                 )
                                 .await
                                 {
-                                    Ok(Some(Ok(chunk))) => frames.extend(framer.push_bytes(&chunk)),
+                                    Ok(Some(Ok(chunk))) => {
+                                        total_sse_bytes =
+                                            total_sse_bytes.saturating_add(chunk.len());
+                                        if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
+                                            stream_err = Some(CanonicalStreamError {
+                                                code: CompactString::const_new(
+                                                    "upstream_response_too_large",
+                                                ),
+                                                message: format!(
+                                                    "upstream non-streaming SSE response exceeded {MAX_UPSTREAM_JSON_BYTES} bytes"
+                                                ),
+                                                status: 502,
+                                                retryable: false,
+                                                is_context_length_exceeded: false,
+                                            });
+                                            break;
+                                        }
+                                        frames.extend(framer.push_bytes(&chunk));
+                                    }
                                     Ok(Some(Err(e))) => {
                                         stream_err = Some(CanonicalStreamError {
                                             code: CompactString::const_new("upstream_truncated"),
@@ -9253,6 +9371,9 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                        hb.stop();
+                                    }
                                     if target_channel == TargetChannel::GeminiCrag
                                         && !is_gemini_compact
                                     {
@@ -9681,6 +9802,9 @@ impl FailoverRunner {
                                     break;
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
+                                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                        hb.stop();
+                                    }
                                     if target_channel == TargetChannel::GeminiCrag
                                         && !is_gemini_compact
                                     {
@@ -11773,9 +11897,26 @@ impl FailoverRunner {
                         .endpoint_path
                         .trim_end_matches("/responses/compact");
                     fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
+                    let compact_fb_timeout = if let Some(d) = pre_commit_deadline {
+                        let rem_ms = d
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64;
+                        if rem_ms == 0 {
+                            return Err(UpstreamStreamError::new(
+                                crate::error::UpstreamTransportKind::Timeout,
+                                "upstream pre-commit deadline exceeded before compact fallback dispatch"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
+                        fb_timeout.min(Duration::from_millis(rem_ms))
+                    } else {
+                        fb_timeout
+                    };
                     resp = self
                         .gemini_client()
-                        .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
+                        .dispatch_gemini(vm_rec, &fallback, compact_fb_timeout, idle_timeout)
                         .await?;
                 }
                 let mut dec = GeminiUpstreamEventDecoder::new(
@@ -11856,7 +11997,7 @@ impl FailoverRunner {
                         &outbound,
                         Some(&gap_cfg),
                         None,
-                        Some(Duration::from_millis(gap_cfg.header_timeout_ms)),
+                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
                         Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
                     )
                     .await?;
@@ -13057,6 +13198,7 @@ async fn collect_full_response_from_upstream(
     } else {
         let mut framer = SseEventFramer::default();
         let mut utf8_rem = Vec::new();
+        let mut total_sse_bytes: usize = 0;
         loop {
             let chunk_res =
                 match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await {
@@ -13081,6 +13223,18 @@ async fn collect_full_response_from_upstream(
                 retryable: false,
                 is_context_length_exceeded: false,
             })?;
+            total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
+            if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
+                return Err(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_response_too_large"),
+                    message: format!(
+                        "upstream non-streaming SSE response exceeded {MAX_UPSTREAM_JSON_BYTES} bytes"
+                    ),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                });
+            }
             let mut evs = Vec::new();
             if upstream_is_sse {
                 for (ev_name, data) in framer.push_bytes(&chunk) {
