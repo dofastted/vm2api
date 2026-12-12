@@ -13542,4 +13542,107 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         srv1.abort();
         srv2.abort();
     }
+
+    // --- Case 11: Non-stream 429/529 rewrite to `503 pool_capacity_exhausted` ONLY when pure pre-execution ---
+    // (a) Post-execution / ambiguous 429 (with usage or non-pre-execution code) MUST pass through verbatim as 429.
+    for (label, body) in [
+        (
+            "429_with_usage",
+            json!({
+                "type": "error",
+                "error": { "type": "rate_limit_error", "code": "rate_limit_error", "message": "after execution" },
+                "usage": { "input_tokens": 12, "output_tokens": 3 }
+            }),
+        ),
+        (
+            "429_ambiguous_non_pre_exec",
+            json!({
+                "type": "error",
+                "error": { "type": "upstream_error", "code": "upstream_rate_limit", "message": "mid-turn limit" }
+            }),
+        ),
+    ] {
+        let tmp = TempDir::new(label);
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_json_slot(
+            sock1.clone(),
+            Arc::clone(&s1),
+            StatusCode::TOO_MANY_REQUESTS,
+            body.clone(),
+        )
+        .await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app(tmp.path.clone(), sock1, sock2, json!({})).await;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{label}");
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(val["error"]["code"], body["error"]["code"], "{label}");
+        assert_eq!(val["error"]["message"], body["error"]["message"], "{label}");
+        assert_eq!(val.get("usage"), body.get("usage"), "{label}");
+        assert_ne!(val["error"]["code"], "pool_capacity_exhausted", "{label}");
+        assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(engine.health().active_leases, 0, "{label}");
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // (b) Pure pre-execution 429 without usage when retries exhausted still maps to 503 `pool_capacity_exhausted`.
+    {
+        let tmp = TempDir::new("429_pure_pre_exec_exhausted");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_json_slot(
+            sock1.clone(),
+            Arc::clone(&s1),
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "type": "error",
+                "error": { "type": "rate_limit_error", "code": "rate_limited", "message": "busy" }
+            }),
+        )
+        .await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app(
+            tmp.path.clone(),
+            sock1,
+            sock2,
+            json!({ "failover": { "max_account_switches": 0 } }),
+        )
+        .await;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(val["error"]["code"], "pool_capacity_exhausted");
+        assert_eq!(s1.load(Ordering::SeqCst), 1);
+        assert_eq!(s2.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.health().active_leases, 0);
+        srv1.abort();
+        srv2.abort();
+    }
 }

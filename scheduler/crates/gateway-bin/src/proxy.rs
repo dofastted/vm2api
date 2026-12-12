@@ -3535,7 +3535,10 @@ async fn handle_agent_sessions_http_inner(
                             Some(ttft_ms),
                         );
                     }
-                    if matches!(non_stream.status, 429 | 529) {
+                    if non_stream.pre_execution_rejection
+                        && non_stream.terminal_usage.is_none()
+                        && matches!(non_stream.status, 429 | 529)
+                    {
                         billing_ctx
                             .record_outcome(
                                 503,
