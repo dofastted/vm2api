@@ -274,7 +274,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 | `x-kin-cache-ttl: 1h` | Node 重写模式的首次会话 TTL 选择；不覆盖 native 透传 caller / 模板显式 TTL |
 | `x-kin-vm` | 仅 master：钉槽（虚拟机测试 loopback） |
 | `x-session-id` 等 | sticky 键，见 `routing.sticky` |
-| `x-kin-debug` / `x-kin-log` | 单请求日志模式覆盖 |
+| `x-kin-debug` / `x-kin-log` | 保留兼容但不改变日志模式；仅运营侧「设置 → 日志」可切换 `off` / `normal` / `debug` |
 | `X-Request-ID` | 回写响应头 |
 
 槽内 kernel/worker 通道通过 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传合并 usage（控制面传输客户端沿用 `go-worker-client` 历史模块命名，实际推理走 Rust `cli-hop`；仓库 `worker/` 目录中的 Go 模块仅保留为 `kin-worker` OAuth Chrome TLS、`kin-egress` 与 `kin-slot-gate` 基础设施），与非流同一终态记账。

@@ -30,6 +30,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
+regex.workspace = true
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

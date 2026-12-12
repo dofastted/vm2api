@@ -48,11 +48,12 @@ async function tmpStore(mode = 'normal') {
   return await makeLogStore({ dataDir: dir, mode })
 }
 
-test('resolveLogMode: env + header overrides', () => {
+test('resolveLogMode: only operator configuration selects retention mode', () => {
   assert.equal(resolveLogMode('normal', { headers: {} }), 'normal')
-  assert.equal(resolveLogMode('normal', { headers: { 'x-kin-debug': '1' } }), 'debug')
-  assert.equal(resolveLogMode('debug', { headers: { 'x-kin-log': 'off' } }), 'off')
-  assert.equal(resolveLogMode('off', { headers: { 'x-kin-log': 'normal' } }), 'normal')
+  assert.equal(resolveLogMode('normal', { headers: { 'x-kin-debug': '1' } }), 'normal')
+  assert.equal(resolveLogMode('debug', { headers: { 'x-kin-log': 'off' } }), 'debug')
+  assert.equal(resolveLogMode('off', { headers: { 'x-kin-log': 'normal' } }), 'off')
+  assert.equal(resolveLogMode('invalid', { headers: { 'x-kin-log': 'debug' } }), 'normal')
 })
 
 test('newRequestId keeps incoming X-Request-ID', () => {
@@ -771,9 +772,9 @@ test('finish records washed Responses path over inbound chat path', async () => 
   assert.equal(sum.protocol, 'openai.responses')
 })
 
-test('debug mode stores full redacted body', async () => {
-  const store = await tmpStore('normal')
-  const req = { method: 'POST', headers: { 'x-kin-debug': '1', authorization: 'Bearer sk-kin-abc' }, socket: {} }
+test('operator debug mode stores full redacted body', async () => {
+  const store = await tmpStore('debug')
+  const req = { method: 'POST', headers: { authorization: 'Bearer sk-kin-abc' }, socket: {} }
   const ctx = store.start(req, { protocol: 'openai.chat', pathName: '/v1/chat/completions' })
   assert.equal(ctx.mode, 'debug')
   store.finish(ctx, {
@@ -792,6 +793,54 @@ test('debug mode stores full redacted body', async () => {
   assert.deepEqual(dbg[0].hop_meta.params.dropped, ['max_tokens'])
 })
 
+test('operator debug recursively redacts generic credentials and secret-bearing text', async () => {
+  const store = await tmpStore('debug')
+  const ctx = store.start(
+    { method: 'POST', headers: { 'x-corp-token': 'tenant-custom-secret' }, socket: {} },
+    { pathName: '/v1/messages' },
+  )
+  store.finish(ctx, {
+    status: 200,
+    inbound_body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 64,
+      messages: [
+        {
+          role: 'user',
+          content:
+            'fetch https://alice:hunter2@example.test/path\n-----BEGIN PRIVATE KEY-----\nPEMSECRET\n-----END PRIVATE KEY-----',
+        },
+      ],
+      metadata: {
+        label: 'preserved',
+        password: 'generic-password',
+        refreshToken: 'oauth-refresh-value',
+        custom_token: 'organization-specific-token',
+        cloud_key: 'AKIAABCDEFGHIJKLMNOP',
+      },
+    },
+  })
+
+  const body = store.getDebug(ctx.request_id).inbound_body
+  const headers = store.getDebug(ctx.request_id).headers
+  const serialized = JSON.stringify(body)
+  for (const secret of [
+    'alice',
+    'hunter2',
+    'PEMSECRET',
+    'generic-password',
+    'oauth-refresh-value',
+    'organization-specific-token',
+    'AKIAABCDEFGHIJKLMNOP',
+  ]) {
+    assert.doesNotMatch(serialized, new RegExp(secret))
+  }
+  assert.equal(body.max_tokens, 64)
+  assert.equal(body.metadata.label, 'preserved')
+  assert.equal(headers['x-corp-token'], '***REDACTED***')
+  assert.match(serialized, /REDACTED/)
+})
+
 test('debug records retain final header provenance and a separate redacted worker envelope', async () => {
   const store = await tmpStore('debug')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'anthropic.messages' })
@@ -808,7 +857,7 @@ test('debug records retain final header provenance and a separate redacted worke
   assert.deepEqual(record.worker_envelope_headers, { 'x-app': 'cli', authorization: '***REDACTED***' })
 })
 
-test('outbound bodies are stored only when the operator configured debug, not via caller headers', async () => {
+test('debug records are stored only when the operator configured debug, not via caller headers', async () => {
   const outbound = { body: { system: 'gateway persona overlay' }, headers: { 'x-app': 'cli' } }
   const record = (store, headers) => {
     const ctx = store.start({ method: 'POST', headers, socket: {} }, { pathName: '/v1/messages' })
@@ -820,17 +869,15 @@ test('outbound bodies are stored only when the operator configured debug, not vi
       outbound_headers_source: 'cli_final',
       worker_envelope_headers: outbound.headers,
     })
-    return store.getDebug(ctx.request_id)
+    return { ctx, debug: store.repo.getDebug(ctx.request_id) }
   }
   for (const headers of [{ 'x-kin-debug': '1' }, { 'x-kin-log': 'debug' }]) {
     const forced = record(await tmpStore('normal'), headers)
-    assert.deepEqual(forced.inbound_body, { model: 'm' })
-    assert.equal(forced.outbound_body, null)
-    assert.equal(forced.outbound_headers, null)
-    assert.equal(forced.outbound_headers_source, null)
-    assert.equal(forced.worker_envelope_headers, null)
+    assert.equal(forced.ctx.mode, 'normal')
+    assert.equal(forced.debug, null)
   }
-  const operator = record(await tmpStore('debug'), {})
+  const operator = record(await tmpStore('debug'), {}).debug
+  assert.deepEqual(operator.inbound_body, { model: 'm' })
   assert.deepEqual(operator.outbound_body, outbound.body)
   assert.deepEqual(operator.outbound_headers, outbound.headers)
 })
@@ -1292,7 +1339,7 @@ test('sanitizeRequestBodySnapshot redacts secrets and summarizes tools', async (
     tools: [{ name: 'Read', type: 'custom' }, { function: { name: 'write' } }],
     messages: [{ role: 'user', content: 'x'.repeat(200) }],
   })
-  assert.equal(snap.authorization, '[REDACTED]')
+  assert.equal(snap.authorization, '***REDACTED***')
   assert.equal(snap.tools[0].name, 'Read')
   assert.ok(String(snap.messages[0].content).includes('…'))
 })
@@ -1516,11 +1563,12 @@ test('debug response body masks credentials that fit inside the capture window',
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/messages' })
   const res = fakeRes()
   store.tapResponse(ctx, res)
-  res.end('{"echo":"sk-ant-oat01-ABCDEFGH12345678"}')
+  res.end('{"echo":"sk-ant-oat01-ABCDEFGH12345678","nested":{"custom_token":"response-custom-secret"},"ok":"kept"}')
   store.finish(ctx, { status: 200 })
   const body = store.getDebug(ctx.request_id).response.body
-  assert.doesNotMatch(body, /ABCDEFGH12345678/)
+  assert.doesNotMatch(body, /ABCDEFGH12345678|response-custom-secret/)
   assert.match(body, /REDACTED/)
+  assert.match(body, /"ok":"kept"/)
 })
 
 test('tenant log scope follows the slot owner at write time, not the current owner', async () => {
