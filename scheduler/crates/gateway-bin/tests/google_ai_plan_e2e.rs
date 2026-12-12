@@ -3689,9 +3689,26 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         active_conc: Arc<AtomicUsize>,
         billing: Arc<Mutex<Vec<BillingDelta>>>,
         billing_done: Arc<AtomicUsize>,
+        billing_entered_count: Arc<AtomicUsize>,
         billing_entered: Arc<tokio::sync::Notify>,
         gate_open: Arc<AtomicBool>,
         gate_notify: Arc<tokio::sync::Notify>,
+    }
+
+    async fn wait_billing_entered(
+        count: &AtomicUsize,
+        notify: &tokio::sync::Notify,
+        target: usize,
+    ) {
+        while count.load(Ordering::SeqCst) < target {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if count.load(Ordering::SeqCst) >= target {
+                break;
+            }
+            notified.await;
+        }
     }
 
     impl SlowBillingAuthStore {
@@ -3765,6 +3782,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
             if !already_staged {
                 let _ = self.stage_billing_overlay(&delta);
             }
+            self.billing_entered_count.fetch_add(1, Ordering::SeqCst);
             self.billing_entered.notify_waiters();
             loop {
                 let notified = self.gate_notify.notified();
@@ -3842,7 +3860,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         json!({
             "failover": {
                 "max_account_switches": 0,
-                "total_retry_deadline_ms": 220
+                "total_retry_deadline_ms": 350
             },
             "gemini": {
                 "official_forward": {
@@ -3858,6 +3876,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     let active_conc = Arc::new(AtomicUsize::new(0));
     let billing = Arc::new(Mutex::new(Vec::new()));
     let billing_done = Arc::new(AtomicUsize::new(0));
+    let billing_entered_count = Arc::new(AtomicUsize::new(0));
     let billing_entered = Arc::new(tokio::sync::Notify::new());
     let gate_open = Arc::new(AtomicBool::new(false));
     let gate_notify = Arc::new(tokio::sync::Notify::new());
@@ -3891,6 +3910,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         active_conc: Arc::clone(&active_conc),
         billing: Arc::clone(&billing),
         billing_done: Arc::clone(&billing_done),
+        billing_entered_count: Arc::clone(&billing_entered_count),
         billing_entered: Arc::clone(&billing_entered),
         gate_open: Arc::clone(&gate_open),
         gate_notify: Arc::clone(&gate_notify),
@@ -3998,16 +4018,20 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         .await
         .unwrap()
     });
-    // Wait until Req 1's detached billing task actually enters slow `record_billing_delta_with_stage`
-    // (Req 1 is STILL waiting inside its 220ms bounded wait and has NOT returned HTTP 200 yet!).
-    billing_entered.notified().await;
+    // Wait until Req 1's detached billing task enters slow `record_billing_delta_with_stage`
+    // (Req 1 is STILL waiting inside its 350ms bounded wait and has NOT returned HTTP 200 yet!).
+    wait_billing_entered(&billing_entered_count, &billing_entered, 1).await;
+    assert!(
+        !req1_fut.is_finished(),
+        "Req 1 HTTP future must still be pending inside its bounded billing wait"
+    );
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
 
     // Fire Req 2 immediately while Req 1 is still pending in its bounded wait on max_concurrency=1!
-    let resp2 = app
-        .clone()
-        .oneshot(
+    let app2 = app.clone();
+    let req2_fut = tokio::spawn(async move {
+        app2.oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
@@ -4024,11 +4048,24 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+    });
+    wait_billing_entered(&billing_entered_count, &billing_entered, 2).await;
+    // Prove Req 2 acquired the max_concurrency=1 permit, completed upstream, and entered billing
+    // BEFORE Req 1 finished its bounded billing wait!
+    assert!(
+        !req1_fut.is_finished(),
+        "Req 2 must run and release permit while Req 1 HTTP future is still waiting for bounded billing deadline"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(active_conc.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.health().active_leases, 0);
+
+    let resp2 = req2_fut.await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     let resp1 = req1_fut.await.unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
-    assert!(t1.elapsed() < std::time::Duration::from_millis(750));
+    assert!(t1.elapsed() < std::time::Duration::from_millis(900));
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(log_sink.usage.lock().unwrap().len(), 2);
@@ -4157,6 +4194,7 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
     assert_eq!(billing_done.load(Ordering::SeqCst), 4);
 
     // Subcase D: Non-streaming error arm with non-zero usage also respects deadline, frees permit, and finishes billing!
+    gate_open.store(false, Ordering::SeqCst);
     let t3 = std::time::Instant::now();
     let resp3 = app
         .oneshot(
@@ -4178,14 +4216,25 @@ async fn native_gap_non_streaming_slow_billing_respects_deadline_releases_permit
         .await
         .unwrap();
     assert_eq!(resp3.status(), StatusCode::BAD_GATEWAY);
-    assert!(t3.elapsed() < std::time::Duration::from_millis(400));
+    assert!(t3.elapsed() < std::time::Duration::from_millis(700));
     assert_eq!(active_conc.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
-    assert!(
-        handover
-            .wait_inflight_drain(std::time::Duration::from_secs(2))
-            .await
-    );
+    assert_eq!(handover.in_flight_count(), 1);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 4);
+    {
+        let mut drain_fut =
+            Box::pin(handover.wait_inflight_drain(std::time::Duration::from_secs(2)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), &mut drain_fut)
+                .await
+                .is_err(),
+            "shutdown drain must wait while detached error-arm GAP billing task remains in flight"
+        );
+        gate_open.store(true, Ordering::SeqCst);
+        gate_notify.notify_waiters();
+        assert!(drain_fut.await);
+    }
+    assert_eq!(handover.in_flight_count(), 0);
     assert_eq!(billing_done.load(Ordering::SeqCst), 5);
 
     let recorded = billing.lock().unwrap();
