@@ -1394,16 +1394,17 @@ impl GatewayCache {
         match pipe_res {
             Some((Some(raw), pttl)) => match serde_json::from_str::<T>(&raw) {
                 Ok(parsed) => {
+                    let _g = self.l1_invalidation_gate.lock();
+                    if self.invalidate_epoch.load(Ordering::Acquire) != ep_before {
+                        return None;
+                    }
                     if pttl != -2 {
-                        let _g = self.l1_invalidation_gate.lock();
-                        if self.invalidate_epoch.load(Ordering::Acquire) == ep_before {
-                            let backfill_ttl = if pttl > 0 {
-                                Duration::from_millis(pttl as u64).min(max_l1_ttl)
-                            } else {
-                                max_l1_ttl
-                            };
-                            self.set_l1_raw(key, raw, backfill_ttl);
-                        }
+                        let backfill_ttl = if pttl > 0 {
+                            Duration::from_millis(pttl as u64).min(max_l1_ttl)
+                        } else {
+                            max_l1_ttl
+                        };
+                        self.set_l1_raw(key, raw, backfill_ttl);
                     }
                     Some(parsed)
                 }

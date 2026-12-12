@@ -1160,6 +1160,9 @@ export class MultiTierCacheClient {
         return true
       } catch {
         this._recordRedisFailure()
+        if (expectedVersion != null || expectedGen != null) {
+          this.l1.delete(key)
+        }
         return false
       }
     }

@@ -134,11 +134,16 @@ export class ApiKeyCache {
 
   markL2Stale(keyHash) {
     if (!keyHash) return
-    this._l2StaleUntil.set(String(keyHash), Date.now() + this._l2BypassTtlMs())
+    const hash = String(keyHash)
+    this._l2StaleUntil.set(hash, Date.now() + this._l2BypassTtlMs())
+    this.cache?.l1?.delete(`${PREFIX}${hash}`)
+    this.negCache.delete(hash)
   }
 
   markAllL2Stale() {
     this._l2AllStaleUntil = Date.now() + this._l2BypassTtlMs()
+    this.cache?.l1?.deleteByPrefix(DOMAIN_PREFIX)
+    this.negCache.clear()
   }
 
   isL2Bypassed(keyHash) {
@@ -245,10 +250,14 @@ export class ApiKeyCache {
         maxL1TtlMs: this.l1TtlMs,
       })
       if (l2Res.hit) {
-        const unpacked = this._unwrap(l2Res.value)
-        if (unpacked.valid) return unpacked.value
-        // Version mismatch: evict stale entry and reload
-        await this.cache.invalidate({ keys: [key], extraPrefixes: [DOMAIN_PREFIX, PREFIX], broadcast: false })
+        if (this.isL2Bypassed(hash)) {
+          this.cache.l1?.delete(key)
+        } else {
+          const unpacked = this._unwrap(l2Res.value)
+          if (unpacked.valid) return unpacked.value
+          // Version mismatch: evict stale entry and reload
+          await this.cache.invalidate({ keys: [key], extraPrefixes: [DOMAIN_PREFIX, PREFIX], broadcast: false })
+        }
       }
     }
 
