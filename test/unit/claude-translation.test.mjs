@@ -298,3 +298,143 @@ test('fresh install, upgrade and configured key do not opt in; disabling restore
     assert.equal(calls, 1)
   }
 })
+
+test('script conversion uses the pinned IT vocabulary in both directions, without credentials or network', async () => {
+  let calls = 0
+  let saved = {}
+  const repo = {
+    get: () => saved,
+    set: (_, v) => {
+      saved = v
+    },
+  }
+  const service = createTranslation(repo, {
+    envKey: '',
+    fetchImpl: async () => {
+      calls++
+    },
+  })
+  assert.equal(service.publicConfig().mode, 'zh-en')
+  assert.equal(service.publicConfig().translate_replies, false)
+  assert.throws(() => service.save({ mode: 'typo' }), { code: 'translation_bad_config' })
+  assert.throws(() => service.save({ translate_replies: 'true' }), { code: 'translation_bad_config' })
+  service.save({ enabled: true, mode: 's2t', translate_replies: true })
+  const protectedText = ' 『软件』 ‘信息’ “内存” 「运行时」 `实例` https://example.org/软件 [x](软件)\n~~~\n软件\n~~~'
+  const input = msg('软件信息内存运行时抽象类实例' + protectedText)
+  const { body, meta, reply } = await service.translate(input)
+  assert.deepEqual(body, msg('軟體資訊記憶體執行階段抽象類別實例' + protectedText))
+  assert.equal(meta.provider, 'opencc')
+  assert.equal((await service.preview({ text: '运行时错误' })).text, '執行階段錯誤')
+  assert.throws(() => service.save({ english_fallback: true }), { code: 'translation_key_missing' })
+  service.save({ mode: 't2s' })
+  assert.equal((await service.preview({ text: '工作階段與協定' })).text, '会话与协议')
+  assert.equal(await reply('軟體與「資訊」'), '软件与「信息」')
+  assert.equal(await reply('English reply'), 'English reply')
+  assert.equal(service.publicConfig().stats.input_tokens, 0)
+  assert.equal(calls, 0)
+  assert.throws(() => service.save({ mode: 'en-zh' }), { code: 'translation_key_missing' })
+})
+
+test('English input translates to Simplified Chinese, replies reverse the saved direction, with guarded fallback', async () => {
+  const f = fixture((t) => t.replace('Do not change', '不要修改').replace('继续', 'Continue'), {
+    mode: 'en-zh',
+    translate_replies: true,
+  })
+  const { body, reply } = await f.run('Do not change `login()`')
+  assert.deepEqual(body, msg('不要修改 `login()`'))
+  assert.match(f.calls[0].messages[0].content, /Simplified Chinese/)
+  assert.equal(await reply('继续'), 'Continue')
+  assert.equal(await reply('Continue'), 'Continue')
+  assert.deepEqual((await f.run('继续')).body, msg('继续'))
+  assert.equal(f.calls.length, 2)
+  const bad = fixture(() => 'Wrong language', { mode: 'en-zh' })
+  await assert.rejects(bad.run('Continue'), { code: 'translation_invalid' })
+  const failure = fixture(() => new Response('', { status: 401 }), { translate_replies: true })
+  const request = await failure.run('Continue')
+  assert.equal(await request.reply('Ready'), 'Ready')
+  assert.equal(failure.service.publicConfig().stats.reply_fallbacks, 1)
+  assert.equal((await fixture(() => 'Continue').run('继续')).reply, undefined)
+})
+
+test('script mode sends only unexpected English replies to DeepSeek when separately opted in', async () => {
+  const f = fixture(() => '软件信息', { mode: 't2s', translate_replies: true, english_fallback: true })
+  const { reply } = await f.run('軟體')
+  assert.equal(await reply('软件'), '軟體')
+  assert.equal(await reply('Software information'), '軟體資訊')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].messages[1].content, 'Software information')
+  assert.equal(await reply('Software information…'), '軟體資訊')
+  assert.equal(f.calls.length, 2)
+  const wrong = fixture(() => 'Wrong language', { mode: 's2t', translate_replies: true, english_fallback: true })
+  const request = await wrong.run('软件')
+  assert.equal(await request.reply('Ready'), 'Ready')
+  assert.equal(wrong.service.publicConfig().stats.reply_fallbacks, 1)
+})
+
+test('stream protects fragmented Markdown and untouched tool, thinking, citation and interrupted events', async () => {
+  const { createReplyStream, translateMessage } = await import('../../src/lib/translation/reply.mjs')
+  const f = fixture((t) => t.replace('Ready', '已就绪'), { translate_replies: true })
+  const { reply } = await f.run('Continue')
+  const message = {
+    content: [
+      { type: 'thinking', thinking: 'Hidden', signature: 'signed' },
+      { type: 'tool_use', name: 'Edit', input: { text: 'Tool' } },
+      { type: 'text', text: 'Cited', citations: [{}] },
+      { type: 'text', text: 'Ready' },
+    ],
+  }
+  const copy = structuredClone(message)
+  const result = await translateMessage(message, reply)
+  assert.deepEqual(message, copy)
+  assert.deepEqual(result.content.slice(0, 3), copy.content.slice(0, 3))
+  assert.equal(result.content.at(-1).text, '已就绪')
+  const lines = []
+  const stream = createReplyStream(reply, null, (line) => lines.push(line))
+  const start = 'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
+  const delta = (text) =>
+    'data: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })
+  const stop = 'data: {"type":"content_block_stop","index":0}'
+  for (const line of [start, delta('Rea'), delta('dy\n```\nsecret'), delta('Code\n```'), stop]) await stream.push(line)
+  assert.equal(
+    lines
+      .slice(1, 4)
+      .map((line) => JSON.parse(line.slice(6)).delta.text)
+      .join(''),
+    '已就绪\n```\nsecretCode\n```',
+  )
+  assert.doesNotMatch(JSON.stringify(f.calls), /secretCode|Hidden|Cited|Tool/)
+  const raw = [start, delta('Interrupted'), 'data: {"type":"error"}', start, delta('unfinished')]
+  for (const line of raw) await stream.push(line)
+  stream.flush()
+  assert.deepEqual(lines.slice(-raw.length), raw)
+  assert.equal(f.calls.length, 2)
+})
+
+test('reply conversion has a per-request limit and passes through large streams and cancelled work', async () => {
+  const { createReplyStream } = await import('../../src/lib/translation/reply.mjs')
+  const f = fixture(() => '好的', { translate_replies: true })
+  const { reply } = await f.run('Continue')
+  const output = []
+  const stream = createReplyStream(reply, null, (line) => output.push(line))
+  const block = [
+    'event: content_block_start',
+    'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
+    'data: ' +
+      JSON.stringify({
+        type: 'content_block_delta',
+        index: 1,
+        delta: { type: 'text_delta', text: 'a'.repeat(524288) },
+      }),
+    'data: {"type":"content_block_stop","index":1}',
+  ]
+  for (const line of block) await stream.push(line)
+  assert.deepEqual(output, block)
+  assert.equal(await reply('Ready', AbortSignal.abort()), 'Ready')
+  assert.equal(f.calls.length, 0)
+  for (let i = 0; i < 8; i++) assert.equal(await reply('Ready'), '好的')
+  assert.equal(await reply('Ready'), 'Ready')
+  assert.equal(f.calls.length, 8)
+  const next = await f.run('Continue')
+  assert.equal(await next.reply('Ready'), '好的')
+  assert.equal(f.calls.length, 9)
+})

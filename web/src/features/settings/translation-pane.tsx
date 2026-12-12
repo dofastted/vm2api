@@ -8,7 +8,20 @@ import { Switch } from '@/components/ui/switch'
 import { PaneSection } from './scheduler-controls'
 
 const path = '/api/panel/claude-translation'
+const directions = {
+  'zh-en': ['中文 → 英文', '继续优化登录接口，不要修改数据库。'],
+  'en-zh': [
+    '英文 → 简体中文',
+    'Improve the login API without changing the database.',
+  ],
+  s2t: ['简体中文 → 繁體中文（臺灣）', '检查软件的运行时错误和内存使用情况。'],
+  t2s: ['繁體中文（臺灣） → 简体中文', '檢查軟體的執行階段錯誤與記憶體用量。'],
+} as const
+type Mode = keyof typeof directions
 type Config = {
+  mode: Mode
+  translate_replies: boolean
+  english_fallback: boolean
   enabled: boolean
   model: string
   timeout_ms: number
@@ -19,6 +32,8 @@ type Config = {
   key_source: 'environment' | 'database' | 'none'
   stats: {
     translated: number
+    replies: number
+    reply_fallbacks: number
     unchanged: number
     no_input: number
     tool_result: number
@@ -49,7 +64,7 @@ export function TranslationPane() {
   const [draft, setDraft] = useState<Partial<Config>>({})
   const [key, setKey] = useState('')
   const [clear, setClear] = useState(false)
-  const [text, setText] = useState('继续优化登录接口，不要修改数据库。')
+  const [text, setText] = useState<string>()
   const [result, setResult] = useState('')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -62,13 +77,28 @@ export function TranslationPane() {
   const c = { ...data, ...draft }
   const stats = data.stats
   const pending = c.enabled !== data.enabled
+  const mode = c.mode || 'zh-en'
+  const local = mode === 's2t' || mode === 't2s'
+  const cloud = !local || (c.translate_replies && c.english_fallback)
+  const example = text ?? directions[mode]?.[1] ?? ''
   async function submit(action: 'connect' | 'preview' | 'save') {
     setBusy(true)
     setFailed(false)
     setResult('')
     try {
       const payload = c.enabled
-        ? { ...draft, api_key: key || undefined, clear_key: clear }
+        ? {
+            ...draft,
+            mode,
+            translate_replies: !!c.translate_replies,
+            english_fallback: !!(
+              local &&
+              c.translate_replies &&
+              c.english_fallback
+            ),
+            api_key: cloud ? key || undefined : undefined,
+            clear_key: cloud && clear,
+          }
         : { enabled: false, clear_key: clear }
       if (action === 'save') {
         await api(path, { method: 'PUT', body: JSON.stringify(payload) })
@@ -80,7 +110,7 @@ export function TranslationPane() {
       } else {
         const reply = await api<{ text: string; skipped?: boolean }>(path, {
           method: 'POST',
-          body: JSON.stringify({ ...payload, action, text }),
+          body: JSON.stringify({ ...payload, action, text: example }),
         })
         setResult(
           action === 'connect'
@@ -98,11 +128,11 @@ export function TranslationPane() {
   return (
     <PaneSection
       icon={Languages}
-      title='Claude 请求英译'
-      desc='默认关闭。开启后，Node 网关会将各用户本轮待翻译的需求发至 DeepSeek 官方 API，可能产生费用。跳过英文、历史与普通工具结果。翻译失败会阻止本次请求。Rust 原生直连请求不经过此功能。'
+      title='Claude 语言转换'
+      desc='默认关闭。仅处理 Node 网关各用户的本轮 Claude 需求，保留历史和普通工具结果。输入转换失败会阻止请求。Rust 原生直连不经过此功能。'
       aside={
         <Switch
-          aria-label='启用 Claude 请求英译'
+          aria-label='启用 Claude 语言转换'
           disabled={busy}
           checked={c.enabled}
           onCheckedChange={(enabled) => {
@@ -117,104 +147,188 @@ export function TranslationPane() {
         aria-live='polite'
       >
         <span>
-          {data.enabled ? '已启用' : '已关闭，Claude 请求按原流程处理'}
+          {data.enabled
+            ? '已启用 · ' +
+              (directions[data.mode || 'zh-en']?.[0] || '') +
+              (data.translate_replies ? ' · 回复反向转换' : '')
+            : '已关闭，Claude 请求按原流程处理'}
           {pending ? ' · 开关尚未保存' : ''}
         </span>
         {!c.enabled && pending && (
           <Button type='button' disabled={busy} onClick={() => submit('save')}>
-            {clear ? '关闭英译并移除已存密钥' : '确认关闭英译'}
+            {clear ? '关闭语言转换并移除已存密钥' : '确认关闭语言转换'}
           </Button>
         )}
       </div>
       {c.enabled ? (
         <fieldset disabled={busy} className='space-y-4 text-sm'>
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <label>
-              DeepSeek 模型
-              <Input
-                className='mt-1'
-                value={c.model}
-                onChange={(e) =>
-                  setDraft({ ...draft, model: e.target.value.trim() })
-                }
-              />
-            </label>
-            <label>
-              API Key ·{' '}
-              {c.key_source === 'database'
-                ? '已加密保存'
-                : c.key_source === 'environment'
-                  ? '环境变量'
-                  : '未设置'}
-              <Input
-                type='password'
-                autoComplete='new-password'
-                className='mt-1'
-                placeholder={
-                  c.key_source === 'none' ? '输入密钥' : '••••••••（留空保留）'
-                }
-                disabled={clear || !c.can_store}
-                value={key}
-                onChange={(e) => setKey(e.target.value.trim())}
-              />
-            </label>
-            {fields.map(([name, label, min, max]) => (
-              <label key={name}>
-                {label}
-                <Input
-                  className='mt-1'
-                  type='number'
-                  min={min}
-                  max={max}
-                  step={name.endsWith('_price') ? 'any' : 1}
-                  value={c[name]}
-                  onChange={(e) =>
-                    setDraft({ ...draft, [name]: Number(e.target.value) })
-                  }
-                />
-              </label>
-            ))}
-          </div>
-          {!c.can_store && (
+          <label className='block'>
+            本轮输入方向
+            <select
+              className='mt-1 block w-full rounded-md border bg-background px-3 py-2'
+              value={mode}
+              onChange={(e) => {
+                setDraft({
+                  ...draft,
+                  mode: e.target.value as Mode,
+                  english_fallback: false,
+                })
+                setText(undefined)
+                setResult('')
+                setClear(false)
+                setKey('')
+              }}
+            >
+              {Object.entries(directions).map(([value, [label]]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className='flex items-center gap-2'>
+            <input
+              type='checkbox'
+              checked={!!c.translate_replies}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  translate_replies: e.target.checked,
+                  english_fallback: false,
+                })
+              }
+            />
+            将 Claude 回复正文反向转换{mode === 'zh-en' ? '为简体中文' : ''}
+          </label>
+          {c.translate_replies && (
             <p className='text-xs text-muted-foreground'>
-              请通过 DEEPSEEK_API_KEY 提供密钥，或配置 VM2API_DB_SECRET
-              后加密保存。
+              客户端收到译文，可能将其保存为后续历史。流式回复按完整文本块转换，显示会延迟。每次最多转换
+              8 个文本块，失败时保留原文。工具调用和思考块原样返回。
             </p>
           )}
-          {c.key_source === 'database' && (
+          {local && c.translate_replies && (
             <label className='flex items-center gap-2'>
               <input
                 type='checkbox'
-                checked={clear}
-                onChange={(e) => {
-                  setClear(e.target.checked)
-                  setKey('')
-                }}
+                checked={!!c.english_fallback}
+                onChange={(e) =>
+                  setDraft({ ...draft, english_fallback: e.target.checked })
+                }
               />
-              保存时移除已存密钥，优先使用环境变量
+              Claude 意外用英文回复时，允许 DeepSeek 补译
             </label>
+          )}
+          {local && (
+            <p>
+              简繁转换使用本地 OpenCC 和软件术语表。
+              {!cloud && '无需密钥，不调用 DeepSeek。'}
+            </p>
+          )}
+          {cloud && (
+            <>
+              <p className='text-sm'>
+                {local
+                  ? '需要补译的英文回复'
+                  : c.translate_replies
+                    ? '本轮待译需求和待译回复正文'
+                    : '本轮待译需求'}
+                会发送至 DeepSeek 官方 API，可能产生费用。
+              </p>
+              <div className='grid gap-3 sm:grid-cols-2'>
+                <label>
+                  DeepSeek 模型
+                  <Input
+                    className='mt-1'
+                    value={c.model}
+                    onChange={(e) =>
+                      setDraft({ ...draft, model: e.target.value.trim() })
+                    }
+                  />
+                </label>
+                <label>
+                  API Key ·{' '}
+                  {c.key_source === 'database'
+                    ? '已加密保存'
+                    : c.key_source === 'environment'
+                      ? '环境变量'
+                      : '未设置'}
+                  <Input
+                    type='password'
+                    autoComplete='new-password'
+                    className='mt-1'
+                    placeholder={
+                      c.key_source === 'none'
+                        ? '输入密钥'
+                        : '••••••••（留空保留）'
+                    }
+                    disabled={clear || !c.can_store}
+                    value={key}
+                    onChange={(e) => setKey(e.target.value.trim())}
+                  />
+                </label>
+                {fields.map(([name, label, min, max]) => (
+                  <label key={name}>
+                    {label}
+                    <Input
+                      className='mt-1'
+                      type='number'
+                      min={min}
+                      max={max}
+                      step={name.endsWith('_price') ? 'any' : 1}
+                      value={c[name]}
+                      onChange={(e) =>
+                        setDraft({ ...draft, [name]: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+              {!c.can_store && (
+                <p className='text-xs text-muted-foreground'>
+                  请通过 DEEPSEEK_API_KEY 提供密钥，或配置 VM2API_DB_SECRET
+                  后加密保存。
+                </p>
+              )}
+              {c.key_source === 'database' && (
+                <label className='flex items-center gap-2'>
+                  <input
+                    type='checkbox'
+                    checked={clear}
+                    onChange={(e) => {
+                      setClear(e.target.checked)
+                      setKey('')
+                    }}
+                  />
+                  保存时移除已存密钥，优先使用环境变量
+                </label>
+              )}
+            </>
           )}
           <label className='block'>
             测试文本
             <Input
-              value={text}
+              value={example}
               onChange={(e) => setText(e.target.value)}
               maxLength={4000}
               className='mt-1'
             />
           </label>
           <p className='text-xs text-muted-foreground'>
-            连接测试和翻译预览会实际调用
-            DeepSeek，可能产生费用。此处配置单独保存。
+            {local
+              ? '输入预览仅在本地运行。'
+              : '预览待译文本会调用 DeepSeek，可能产生费用。'}
+            {cloud && '连接测试也会实际调用 DeepSeek。'}此处配置单独保存。
           </p>
           <div className='flex flex-wrap gap-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => submit('connect')}
-            >
-              测试连接
-            </Button>
+            {cloud && (
+              <Button
+                type='button'
+                variant='outline'
+                onClick={() => submit('connect')}
+              >
+                测试连接
+              </Button>
+            )}
             <Button
               type='button'
               variant='outline'
@@ -245,7 +359,8 @@ export function TranslationPane() {
       {data.enabled && (
         <div className='space-y-1 border-t pt-3 text-xs leading-relaxed text-muted-foreground'>
           <p>
-            本进程 · 成功 {stats.translated} · 英文跳过 {stats.english} ·
+            本进程 · 输入转换 {stats.translated} · 回复转换 {stats.replies ?? 0}{' '}
+            · 回复回退 {stats.reply_fallbacks ?? 0} · 英文跳过 {stats.english} ·
             工具续接 {stats.tool_result} · 无需翻译 {stats.unchanged} ·
             无新增文本 {stats.no_input} · 失败 {stats.failed} · 重试{' '}
             {stats.retries}

@@ -1,4 +1,4 @@
-// Input rules adapted from claude-code-fanyi 0.13.0, hooks/register.js and
+// Input rules adapted from xidongyuandong/claude-code-fanyi (see fanyi/README.md), hooks/register.js and
 // mcp/markdown.mjs (MIT, see LICENSE.fanyi). Never search earlier turns.
 import { randomBytes } from 'node:crypto'
 
@@ -49,23 +49,29 @@ const foreignLetter = /(?=[^\x00-\x7f])\p{L}/u
 const digits = (s) => s.match(/\d+(?:[.,]\d+)*/g)?.join('|') || ''
 // Single pass: a later matcher must never consume a token emitted by
 // an earlier one. Keep every alternative anchored or bounded for long inputs.
-const protectedText = new RegExp(
-  [
-    /`[^`\n]+`|\]\([^) \n]+\)|https?:\/\/[^\s)>\]，。！？；]+/,
-    /(?:[A-Za-z]:\\|(?:~|\.\.?)?\/)[^\s，。；！？、："'`<>⟦⟧]+/,
-    /(?:sk-|ghp_|github_pat_|AKIA)[a-zA-Z0-9_-]{8,}/,
-    /(?:Bearer\s+|(?<![\w-])[\w-]{0,64}(?:password|secret|token|api[_-]?key)\s*[:=]\s*)[^\s,;，。]+/,
-    /(?<![\w$.])[\w$]+(?:\.[\w$]+)*\([^()\n]*\)/,
-    /(?<![\w.-])(?:[a-f0-9]{7,64}\b|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\b|[\w]+_[\w]+\b)/,
-    /“[^”\n]*”|「[^」\n]*」|"[^"\n]*"|'[^'\n]*'|\|/,
-  ]
-    .map((pattern) => pattern.source)
-    .join('|'),
-  'gi',
-)
+const quoted = /“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|‘[^’\n]*’|"[^"\n]*"|'[^'\n]*'/
+const patterns = (reply) =>
+  new RegExp(
+    [
+      /`[^`\n]+`|\]\([^) \n]+\)|https?:\/\/[^\s)>\]，。！？；]+/,
+      /(?:[A-Za-z]:\\|(?:~|\.\.?)?\/)[^\s，。；！？、："'`<>⟦⟧]+/,
+      /(?:sk-|ghp_|github_pat_|AKIA)[a-zA-Z0-9_-]{8,}/,
+      /(?:Bearer\s+|(?<![\w-])[\w-]{0,64}(?:password|secret|token|api[_-]?key)\s*[:=]\s*)[^\s,;，。]+/,
+      /(?<![\w$.])[\w$]+(?:\.[\w$]+)*\([^()\n]*\)/,
+      /(?<![\w.-])(?:[a-f0-9]{7,64}\b|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\b|[\w]+_[\w]+\b)/,
+      /\|/,
+      ...(reply ? [] : [quoted]),
+    ]
+      .map((pattern) => pattern.source)
+      .join('|'),
+    'gi',
+  )
+const inputPatterns = patterns(false)
+const replyPatterns = patterns(true)
 const prefix = /^(?:\s*(?:[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+|#{1,6}\s+|>\s?))*/
 
-function maskText(text, keep) {
+function maskText(text, keep, reply) {
+  const protectedText = reply ? replyPatterns : inputPatterns
   if (!text.trim() || /^(?:!|\/[a-z][\w:-]*(?:\s|$))/i.test(text)) return keep(text)
   // Never pass system envelopes to the model, including multi-line reminders.
   const envelopes =
@@ -149,7 +155,13 @@ function typedAnswers(body) {
   return answers
 }
 
-export function preparePrompt(body, source, { answers = false } = {}) {
+// Same threshold as the fork's isMostlyChinese, excluding protected spans.
+function mostlyChinese(prose) {
+  const letters = prose.match(/\p{L}/gu)?.length || 0
+  return letters > 0 && (prose.match(/\p{Script=Han}/gu)?.length || 0) * 2 >= letters
+}
+
+export function preparePrompt(body, source, { answers = false, mode = 'zh-en', reply = false } = {}) {
   const last = body.messages?.at(-1)
   const actual = last?.role === 'user' ? texts(last.content) : []
   const wanted = source ?? actual
@@ -169,9 +181,14 @@ export function preparePrompt(body, source, { answers = false } = {}) {
   const boundary = '⟦' + id + ':block⟧'
   const inputs = []
   for (const [i, text] of candidates.entries()) {
-    if (!nonAscii.test(text)) continue
-    const masked = maskText(text, keep)
-    if (!foreignLetter.test(masked.replace(marker, ''))) continue
+    if (mode === 'zh-en' && !nonAscii.test(text)) continue
+    const masked = maskText(text, keep, reply)
+    const prose = masked.replace(marker, '')
+    if (mode === 'zh-en') {
+      if (!foreignLetter.test(prose)) continue
+    } else if (mode === 'en-zh') {
+      if (!/[a-z]/i.test(prose) || mostlyChinese(prose)) continue
+    } else if (!/\p{Script=Han}/u.test(prose)) continue
     const index = actual.length - wanted.length + i
     if (i < wanted.length && (index < 0 || actual[index] !== text)) throw new TranslationError('translation_ambiguous')
     selected.push(index)
@@ -197,9 +214,13 @@ export function preparePrompt(body, source, { answers = false } = {}) {
         const plain = part.replace(marker, '')
         if (
           /[\r\n]/.test(plain) ||
-          !/[a-z]/i.test(plain) ||
-          foreignLetter.test(plain) ||
-          (/(?:不要|禁止|不得|不许|勿|不能|不可|不允许)/.test(before) &&
+          (mode === 'en-zh' &&
+            (!mostlyChinese(plain) ||
+              (/\b(?:not|never|cannot|don['’]t|mustn['’]t|can['’]t)\b/i.test(before) &&
+                !/[不禁勿未没无别否]/.test(plain)))) ||
+          (mode === 'zh-en' && (!/[a-z]/i.test(plain) || foreignLetter.test(plain))) ||
+          (mode === 'zh-en' &&
+            /(?:不要|禁止|不得|不许|勿|不能|不可|不允许)/.test(before) &&
             !/\b(?:not|never|avoid|without|forbid(?:den)?|prohibited|mustn['’]t|don['’]t|cannot|can['’]t|no)\b/i.test(
               plain,
             )) ||

@@ -11245,7 +11245,7 @@ export function createPanelHandler(ctx) {
               translation_encryption_required: '请先配置数据库加密密钥，或使用 DEEPSEEK_API_KEY',
               translation_timeout: '翻译超时',
               translation_invalid: '翻译结果未通过校验',
-              translation_bad_config: '请检查模型、计价、超时和重试参数',
+              translation_bad_config: '请检查转换方向、回复选项、模型、计价、超时和重试参数',
             }[code] || '翻译服务错误 (' + code + ')'
           return json(res, 400, { ok: false, error: { code, message } })
         }

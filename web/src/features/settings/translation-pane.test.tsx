@@ -66,3 +66,37 @@ it('keeps optional translation controls collapsed when disabled, even with a con
   expect(html).not.toContain('data-masked="true"')
   client.clear()
 })
+
+it('offers four directions, local preview and separate reply consent without cloud controls', () => {
+  const client = new QueryClient()
+  client.setQueryData(['panel', 'claude-translation'], {
+    enabled: true,
+    mode: 's2t',
+    translate_replies: true,
+    english_fallback: false,
+    key_source: 'database',
+    stats: { errors: {} },
+  })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <TranslationPane />
+    </QueryClientProvider>
+  )
+  for (const value of [
+    'zh-en',
+    'en-zh',
+    's2t',
+    't2s',
+    '本地 OpenCC',
+    '反向转换',
+    '英文回复',
+    '无需密钥',
+    '测试翻译',
+    '保存翻译设置',
+  ]) {
+    expect(html).toContain(value)
+  }
+  for (const value of ['API Key', '测试连接', 'DeepSeek 模型'])
+    expect(html).not.toContain(value)
+  client.clear()
+})

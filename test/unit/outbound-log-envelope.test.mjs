@@ -1378,3 +1378,40 @@ unixTest('slot receives only the translated current text across protocols', asyn
   output = '继续'
   await fixture.send({ ...base, messages }, ordinaryHealth, { status: 503 })
 })
+
+unixTest(
+  'optional reverse translation runs before public stream encoding and leaves historical inputs alone',
+  async (t) => {
+    const seen = []
+    const claudeTranslation = createTranslation(
+      { get: () => ({ enabled: true, translate_replies: true }) },
+      {
+        envKey: 'fixture',
+        fetchImpl: async (_, opts) => {
+          seen.push(JSON.parse(opts.body).messages[1].content)
+          return Response.json({ choices: [{ message: { content: '好的' }, finish_reason: 'stop' }] })
+        },
+      },
+    )
+    const fixture = await protocolKernelFixture(t, {
+      health: ordinaryHealth,
+      staleHealth: ordinaryHealth,
+      claudeTranslation,
+    })
+    const messages = [
+      { role: 'user', content: '历史' },
+      { role: 'assistant', content: '原样' },
+      { role: 'user', content: 'Continue' },
+    ]
+    for (const protocol of ['anthropic.messages', 'openai.chat', 'openai.responses']) {
+      for (const stream of [true, false]) {
+        const base = { model: 'claude-sonnet-5-5', stream, max_tokens: 1024 }
+        const body = protocol === 'openai.responses' ? { ...base, input: messages } : { ...base, messages }
+        const { envelope, publicBody } = await fixture.send(structuredClone(body), ordinaryHealth, { protocol })
+        assert.match(JSON.stringify(envelope.body.messages), /原样/)
+        assert.match(publicBody, /好的/, protocol + ' stream=' + stream + ' ' + publicBody.slice(0, 300))
+      }
+    }
+    assert.deepEqual(seen, Array(6).fill('ok'))
+  },
+)
