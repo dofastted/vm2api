@@ -313,7 +313,14 @@ import {
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
-import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
+import {
+  withVmLock,
+  atomicWriteJson,
+  isValidVmId,
+  invalidateVmSlotReadCache,
+  findVmContainerNameCollision,
+  vmContainerName,
+} from '../vm/vm-file.mjs'
 import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
 import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
@@ -1156,10 +1163,17 @@ function pendingVmIdsIn(vmsDir) {
   return [...(pendingVmIds.get(vmsDir) || [])]
 }
 
-/** Claim `id` until the returned release runs; null when another create holds it. */
-function reserveVmId(vmsDir, id) {
+/** Claim `id` and its derived runtime name until release; null when either is already held. */
+function reserveVmId(vmsDir, id, { excludeId = null } = {}) {
   let ids = pendingVmIds.get(vmsDir)
-  if (ids?.has(id)) return null
+  const runtimeName = vmContainerName(id)
+  if (findVmContainerNameCollision(vmsDir, id, { excludeId })) return null
+  if (
+    ids &&
+    [...ids].some((pendingId) => pendingId !== excludeId && vmContainerName(pendingId) === runtimeName)
+  ) {
+    return null
+  }
   if (!ids) pendingVmIds.set(vmsDir, (ids = new Set()))
   ids.add(id)
   let held = true
@@ -6421,9 +6435,23 @@ export function createPanelHandler(ctx) {
           const requestedId =
             body && Object.prototype.hasOwnProperty.call(body, 'id') ? String(body.id ?? '').trim() : ''
           if (requestedId && requestedId !== id) {
-            const renamed = await renameVmIdAsync(cfg.paths.project, id, requestedId, {
-              discardContainer: discardSlotContainer,
+            const releaseVmId = reserveVmId(path.join(cfg.paths.project, 'vms'), requestedId, {
+              excludeId: id,
             })
+            if (!releaseVmId) {
+              return json(res, 409, {
+                ok: false,
+                error: { code: 'vm_id_taken', message: '这个编号已经有槽' },
+              })
+            }
+            let renamed
+            try {
+              renamed = await renameVmIdAsync(cfg.paths.project, id, requestedId, {
+                discardContainer: discardSlotContainer,
+              })
+            } finally {
+              releaseVmId()
+            }
             if (!renamed.ok) {
               return json(res, renamed.status || 400, {
                 ok: false,

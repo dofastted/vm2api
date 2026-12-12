@@ -4,6 +4,8 @@ import { slotRestartPolicy, syncLocalSlotRestartPolicies } from '../../src/lib/v
 import { slotContainerBody } from '../../src/lib/cluster/remote-slot.mjs'
 
 const proxy = { id: 'px-test', host: '192.0.2.1', port: 1080 }
+const inspectLine = (id, policy = 'unless-stopped') =>
+  `true|1|kin-eg-px-test|now|image|host|||false|${policy}|[]|true|sha256:image|${id}|${'a'.repeat(64)}`
 
 test('proxy slots leave all restarts to the egress-aware control plane', () => {
   assert.equal(slotRestartPolicy({ proxy }), 'no')
@@ -36,7 +38,7 @@ test('existing inherited CRAG containers are patched in place on boot, even with
     routing: { inference: { dataplane: 'crag' } },
     run: (args) => {
       calls.push(args)
-      return { ok: true, stdout: 'true|1|kin-eg-px-local|now|image|host|||false|unless-stopped' }
+      return { ok: true, stdout: inspectLine('vm-01') }
     },
   })
   assert.deepEqual(changed, ['vm-01'])
@@ -44,7 +46,7 @@ test('existing inherited CRAG containers are patched in place on boot, even with
     calls.map((args) => args[1]),
     ['inspect', 'update'],
   )
-  assert.deepEqual(calls[1], ['docker', 'update', '--restart', 'no', 'kin-01'])
+  assert.deepEqual(calls[1], ['docker', 'update', '--restart', 'no', 'a'.repeat(64)])
 })
 
 test('upgrade migrates running and paused local proxy containers without starting or replacing them', () => {
@@ -63,7 +65,7 @@ test('upgrade migrates running and paused local proxy containers without startin
       if (args[1] === 'inspect') {
         if (args.at(-1) === 'kin-05') return { ok: false, stderr: 'Error: No such object: kin-05' }
         const policy = args.at(-1) === 'kin-06' ? 'no' : 'unless-stopped'
-        return { ok: true, stdout: `true|1|kin-eg-px-test|now|image|host|||false|${policy}` }
+        return { ok: true, stdout: inspectLine(args.at(-1).replace(/^kin-/, 'vm-'), policy) }
       }
       return { ok: true }
     },
@@ -72,8 +74,8 @@ test('upgrade migrates running and paused local proxy containers without startin
   assert.deepEqual(
     calls.filter((args) => args[1] !== 'inspect'),
     [
-      ['docker', 'update', '--restart', 'no', 'kin-01'],
-      ['docker', 'update', '--restart', 'no', 'kin-02'],
+      ['docker', 'update', '--restart', 'no', 'a'.repeat(64)],
+      ['docker', 'update', '--restart', 'no', 'a'.repeat(64)],
     ],
   )
   assert.equal(
@@ -90,7 +92,7 @@ for (const failingCommand of ['inspect', 'update']) {
           run: (args) =>
             args[1] === failingCommand
               ? { ok: false, stderr: 'daemon unavailable' }
-              : { ok: true, stdout: 'true|1|kin-eg-px-test|now|image|host|||false|unless-stopped' },
+              : { ok: true, stdout: inspectLine('vm-01') },
         }),
       /daemon unavailable/,
     )

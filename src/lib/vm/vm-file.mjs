@@ -33,6 +33,22 @@ export function isValidVmId(id) {
   return /^[A-Za-z0-9_-]+$/.test(String(id || '')) && !isReservedVmId(id)
 }
 
+/** Docker runtime name shared by record reservation and runtime operations. */
+export function vmContainerName(id) {
+  return `kin-${String(id || '').replace(/^vm-/, '')}`
+}
+
+/** Existing record whose Docker runtime name aliases `id`, excluding one record when requested. */
+export function findVmContainerNameCollision(dir, id, { excludeId = null } = {}) {
+  const wanted = vmContainerName(id)
+  for (const base of listVmRecordFiles(dir)) {
+    const existingId = base.slice(0, -5)
+    if (existingId === excludeId) continue
+    if (vmContainerName(existingId) === wanted) return existingId
+  }
+  return null
+}
+
 /** True for a `vms/<id>.json` slot record — any id, not just `vm-` prefixed. */
 export function isVmRecordFile(base) {
   const name = String(base || '')

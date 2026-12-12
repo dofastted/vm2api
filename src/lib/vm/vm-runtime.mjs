@@ -20,7 +20,7 @@ import {
   RUNTIME_HOST,
   RUNTIME_KVM,
 } from './runtime-kind.mjs'
-import { isValidVmId, readJsonParsedCached, resolvePackagedBin } from './vm-file.mjs'
+import { isValidVmId, readJsonParsedCached, resolvePackagedBin, vmContainerName } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
@@ -296,25 +296,24 @@ function sh(argv, opts = {}) {
 }
 
 export function containerName(vmId) {
-  return `kin-${String(vmId || '').replace(/^vm-/, '')}`
+  return vmContainerName(vmId)
 }
 
 /** Remove a stopped slot container so the next boot is created under a new id. */
 export function discardSlotContainer(vmId, { run = sh } = {}) {
-  const name = containerName(vmId)
-  const outcome = inspectContainerOutcome(name, { run })
+  const outcome = inspectVmContainerOutcome(vmId, { run })
   if (outcome.status === 'missing') return { ok: true, removed: false }
   if (outcome.status !== 'found') {
     return {
       ok: false,
-      code: 'container_inspect_failed',
+      code: outcome.code || 'container_inspect_failed',
       error: outcome.error || '检查容器状态失败，无法确认槽位已关机',
     }
   }
   if (outcome.container.running || outcome.container.restarting) {
     return { ok: false, code: 'vm_running', error: '容器仍在运行，不能改编号' }
   }
-  const removed = run(['docker', 'rm', name])
+  const removed = run(['docker', 'rm', outcome.container.containerId || outcome.container.name])
   if (!removed.ok && !isDockerInspectNotFound(removed)) {
     return { ok: false, code: 'container_remove_failed', error: removed.stderr || '移除旧容器失败' }
   }
@@ -345,6 +344,8 @@ function parseInspectStdout(name, stdout) {
     securityOpts,
     init,
     imageId,
+    vmId,
+    containerId,
   ] = stdout.split('|')
   // Docker reports Running=true during a restart-policy backoff; nothing can be exec'd there.
   const crashLooping = restarting === 'true'
@@ -358,6 +359,8 @@ function parseInspectStdout(name, stdout) {
     startedAt: startedAt || null,
     image: image || null,
     imageId: imageId || null,
+    containerId: containerId || null,
+    vmId: vmId ? String(vmId) : null,
     hostname: hostname || null,
     runtime: String(runtime || '').trim() || null,
     role: String(role || '').trim() || null,
@@ -368,7 +371,7 @@ function parseInspectStdout(name, stdout) {
 }
 
 const INSPECT_FORMAT =
-  '{{.State.Running}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.State.StartedAt}}|{{.Config.Image}}|{{.Config.Hostname}}|{{index .Config.Labels "kin.vm.runtime"}}|{{index .Config.Labels "kin.vm.role"}}|{{.State.Restarting}}|{{.HostConfig.RestartPolicy.Name}}|{{json .HostConfig.SecurityOpt}}|{{.HostConfig.Init}}|{{.Image}}'
+  '{{.State.Running}}|{{.State.Pid}}|{{.HostConfig.NetworkMode}}|{{.State.StartedAt}}|{{.Config.Image}}|{{.Config.Hostname}}|{{index .Config.Labels "kin.vm.runtime"}}|{{index .Config.Labels "kin.vm.role"}}|{{.State.Restarting}}|{{.HostConfig.RestartPolicy.Name}}|{{json .HostConfig.SecurityOpt}}|{{.HostConfig.Init}}|{{.Image}}|{{index .Config.Labels "kin.vm.id"}}|{{.Id}}'
 
 export function resolveLocalImageId(image, { run = sh } = {}) {
   const ref = String(image || '').trim()
@@ -409,6 +412,27 @@ export function inspectContainer(name, opts) {
   return outcome.status === 'found' ? outcome.container : null
 }
 
+export function vmContainerIdentityMatches(container, vmId) {
+  return container?.vmId === String(vmId || '')
+}
+
+/** Resolve a VM record to Docker only when the immutable runtime label is exact. */
+export function inspectVmContainerOutcome(vmId, opts) {
+  const id = String(vmId || '')
+  const outcome = inspectContainerOutcome(containerName(id), opts)
+  if (outcome.status !== 'found' || vmContainerIdentityMatches(outcome.container, id)) return outcome
+  return {
+    status: 'error',
+    code: 'vm_container_identity_mismatch',
+    error: `Docker container identity does not match VM ${id}`,
+  }
+}
+
+export function inspectVmContainer(vmId, opts) {
+  const outcome = inspectVmContainerOutcome(vmId, opts)
+  return outcome.status === 'found' ? outcome.container : null
+}
+
 /** CRAG startup must reach admission; SOCKS slots also need their control-plane egress restored. */
 export function slotRestartPolicy(vm, routing) {
   return resolveKernelDataplane(vm, routing) === 'crag' || !isLocalEgressProxy(vm?.proxy) ? 'no' : 'unless-stopped'
@@ -416,7 +440,7 @@ export function slotRestartPolicy(vm, routing) {
 
 function updateSlotRestartPolicy(existing, policy, run) {
   if (!existing || existing.restartPolicy === policy) return { ok: true, changed: false }
-  const result = run(['docker', 'update', '--restart', policy, existing.name])
+  const result = run(['docker', 'update', '--restart', policy, existing.containerId || existing.name])
   return { ...result, changed: result.ok === true }
 }
 
@@ -484,7 +508,7 @@ function* subscriptionTargetChecks(projectRoot, vm, routing, { reclaim = false, 
 
   const slot = containerName(vm.id)
   const inspected = yield { argv: ['docker', 'inspect', '--format', INSPECT_FORMAT, slot], timeout: 3000 }
-  const found = inspectContainerOutcome(slot, { run: () => inspected })
+  const found = inspectVmContainerOutcome(vm.id, { run: () => inspected })
   if (found.status !== 'found' || !found.container?.running) throw unsupported()
   if (isKvmRuntime(vm)) {
     const projected = yield {
@@ -555,7 +579,7 @@ export async function isCragSubscriptionSlotEnabled(projectRoot, vm, routing, op
 
 /** A stopped installation must not be revived by Docker policy before a manual start. */
 export function suspendVmRuntimeRestart(vm, { run = sh } = {}) {
-  const outcome = inspectContainerOutcome(containerName(vm.id), { run })
+  const outcome = inspectVmContainerOutcome(vm.id, { run })
   if (outcome.status === 'error') return { ok: false, code: 'kernel_restart_policy_failed', error: outcome.error }
   if (outcome.status === 'missing' || outcome.container.restartPolicy === 'no') return { ok: true }
   const result = run(['docker', 'update', '--restart', 'no', outcome.container.name])
@@ -728,7 +752,7 @@ export function syncLocalSlotRestartPolicies(vms, { routing, run = sh } = {}) {
   const changed = []
   for (const vm of vms) {
     if (!vm?.id || vm.node_id || isHostRuntime(vm) || slotRestartPolicy(vm, routing) !== 'no') continue
-    const inspected = inspectContainerOutcome(containerName(vm.id), { run })
+    const inspected = inspectVmContainerOutcome(vm.id, { run })
     if (inspected.status === 'missing') continue
     if (inspected.status === 'error') throw new Error(`slot restart policy ${vm.id}: ${inspected.error}`)
     const result = updateSlotRestartPolicy(inspected.container, 'no', run)
@@ -1009,8 +1033,11 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
     }
     worker = paths
   }
-  const existing = inspectContainer(name)
+  const inspected = inspectVmContainerOutcome(vm.id)
+  if (inspected.status === 'error') return { ok: false, code: inspected.code, error: inspected.error }
+  const existing = inspected.status === 'found' ? inspected.container : null
   if (!existing) return startVmRuntimeAdmitted(vm, projectRoot, { recreate: false, routing })
+  const containerRef = existing.containerId || name
   // Before the KVM branch so a runner on the wrong kin-eg-* is recreated too.
   // Docker restart keeps HostConfig, so a pre-sandbox CRAG v2 container stays EPERM until rm.
   if (
@@ -1028,18 +1055,18 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
   if (!restartPolicy.ok) return { ok: false, error: restartPolicy.stderr || 'slot restart policy update failed' }
   if (isKvmRuntime(vm)) {
     if (!existing.running) {
-      const r = sh(['docker', 'start', name], { timeout: 60_000 })
+      const r = sh(['docker', 'start', containerRef], { timeout: 60_000 })
       if (!r.ok) return { ok: false, error: r.stderr || 'docker start failed' }
-      const chownErr = applyKvmBindChown(name, vm)
+      const chownErr = applyKvmBindChown(containerRef, vm)
       if (chownErr) return chownErr
-      runtimePatch(vm, inspectContainer(name), {
+      runtimePatch(vm, inspectVmContainer(vm.id), {
         ...workerRuntimeExtra(worker),
         memory: slotMemory(vm, routing),
         routing,
       })
       return { ok: true, action: 'started', runtime: vm.runtime }
     }
-    const chownErr = applyKvmBindChown(name, vm)
+    const chownErr = applyKvmBindChown(containerRef, vm)
     if (chownErr) return chownErr
     if (resolveKernelDataplane(vm, routing) === 'crag') {
       try {
@@ -1060,7 +1087,7 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
       [
         'docker',
         ...slotExecArgv(
-          { ...vm, runtime: { ...vm.runtime, container: name } },
+          { ...vm, runtime: { ...vm.runtime, container: containerRef } },
           kvmCragAppArmorCommand({ restart: true }),
           { user: '0', interactive: true },
         ),
@@ -1068,17 +1095,21 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
       { timeout: 60_000 },
     )
     if (!r.ok) return { ok: false, error: r.stderr || 'guest kernel restart failed' }
-    runtimePatch(vm, inspectContainer(name), {
+    runtimePatch(vm, inspectVmContainer(vm.id), {
       ...workerRuntimeExtra(worker),
       memory: slotMemory(vm, routing),
       routing,
     })
     return { ok: true, action: 'reloaded', runtime: vm.runtime }
   }
-  const cmd = existing.running ? ['docker', 'restart', name] : ['docker', 'start', name]
+  const cmd = existing.running ? ['docker', 'restart', containerRef] : ['docker', 'start', containerRef]
   const r = sh(cmd, { timeout: 60_000 })
   if (!r.ok) return { ok: false, error: r.stderr || `${cmd.join(' ')} failed` }
-  runtimePatch(vm, inspectContainer(name), { ...workerRuntimeExtra(worker), memory: slotMemory(vm, routing), routing })
+  runtimePatch(vm, inspectVmContainer(vm.id), {
+    ...workerRuntimeExtra(worker),
+    memory: slotMemory(vm, routing),
+    routing,
+  })
   return { ok: true, action: existing.running ? 'reloaded' : 'started', runtime: vm.runtime }
 }
 
@@ -1132,7 +1163,9 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel 
   replaceSlotOwnedFile(paths.token, token + '\n', vm)
   shareRuntimeFile(paths.token)
   const wantNet = String(slotNetworkForVm(vm) || '')
-  const liveNet = String(inspectContainer(containerName(vm.id))?.networkMode || '')
+  const liveContainer = inspectVmContainerOutcome(vm.id)
+  if (liveContainer.code === 'vm_container_identity_mismatch') throw new Error(liveContainer.error)
+  const liveNet = String((liveContainer.status === 'found' && liveContainer.container.networkMode) || '')
   const onEgress =
     transparent === true || (transparent !== false && (wantNet.startsWith('kin-eg-') || liveNet.startsWith('kin-eg-')))
   const local = isLocalEgressProxy(vm.proxy)
@@ -2030,7 +2063,9 @@ async function startVmRuntimeAdmitted(
   if (eg.ip) vm.runtime = { ...vm.runtime, egress_mode: 'shared', shared_ip: eg.ip }
   if (!eg.network && !eg.name) return { ok: false, error: 'egress network missing; refusing host fallback' }
 
-  let existing = inspectContainer(name)
+  const inspected = inspectVmContainerOutcome(vm.id)
+  if (inspected.status === 'error') return { ok: false, code: inspected.code, error: inspected.error }
+  let existing = inspected.status === 'found' ? inspected.container : null
   if (kvm && existing) {
     ensureKvmMachineRecord(vm, { projectRoot, containerName: name, run: sh, persist: true })
   }
@@ -2123,7 +2158,7 @@ async function startVmRuntimeAdmitted(
   }
   if (replaceContainer) {
     // Container only. Host bind mounts (cli-home, run, kvm/, machine-id) stay.
-    sh(['docker', 'rm', '-f', name])
+    sh(['docker', 'rm', '-f', existing?.containerId || name])
     existing = null
   }
   if (existing?.running) {
@@ -2143,7 +2178,8 @@ async function startVmRuntimeAdmitted(
     }
   }
   if (existing) {
-    const r = sh(['docker', 'start', name])
+    const containerRef = existing.containerId || name
+    const r = sh(['docker', 'start', containerRef])
     if (!r.ok) {
       if (kvm && isCustomKvmMode({ vm }) && stoppedCidCheck?.cid != null) {
         try {
@@ -2152,7 +2188,15 @@ async function startVmRuntimeAdmitted(
       }
       return { ok: false, error: r.stderr || 'docker start failed' }
     }
-    const startedInfo = inspectContainer(name)
+    const started = inspectVmContainerOutcome(vm.id)
+    if (started.status !== 'found') {
+      return {
+        ok: false,
+        code: started.code || 'container_inspect_failed',
+        error: started.error || 'docker inspect failed',
+      }
+    }
+    const startedInfo = started.container
     if (kvm && isCustomKvmMode({ vm })) {
       try {
         finalizeKvmCidAfterStart(vm.id, {
@@ -2163,7 +2207,7 @@ async function startVmRuntimeAdmitted(
         })
       } catch {}
     }
-    const chownErr = applyKvmBindChown(name, vm)
+    const chownErr = applyKvmBindChown(containerRef, vm)
     if (chownErr) return chownErr
     runtimePatch(vm, startedInfo, { ...workerRuntimeExtra(worker), memory: mem, routing: resolvedRouting })
     return { ok: true, action: 'started', runtime: vm.runtime }
@@ -2369,7 +2413,15 @@ async function startVmRuntimeAdmitted(
   // expires, which is the safe direction, and readSharedClaims discards
   // expired entries on read.
   if (slotNet.ip) releaseSharedIp(projectRoot, sharedNodeIdForVm(vm), vm.id)
-  const startedInfo = inspectContainer(name)
+  const started = inspectVmContainerOutcome(vm.id)
+  if (started.status !== 'found') {
+    return {
+      ok: false,
+      code: started.code || 'container_inspect_failed',
+      error: started.error || 'docker inspect failed',
+    }
+  }
+  const startedInfo = started.container
   if (kvm && isCustomKvmMode({ vm })) {
     try {
       finalizeKvmCidAfterStart(vm.id, { ok: true, pid: startedInfo?.pid || 0, projectRoot })
@@ -2390,24 +2442,21 @@ async function startVmRuntimeAdmitted(
 /** Explicit factory reset / delete only. Never call from Node deploy. */
 // For reclaim, the distinction between Docker returning 404 and Docker being unreachable is irreversible.
 function confirmVmTeardown(vm, run) {
-  const name = containerName(vm.id)
-  const inspect = () => run(['docker', 'container', 'inspect', '--format', '{{.Id}}', name], { timeout: 3000 })
-  const missing = (r) =>
-    !r.ok &&
-    r.code === 1 &&
-    !r.stdout &&
-    [
-      `Error: No such container: ${name}`,
-      `Error: No such object: ${name}`,
-      `Error response from daemon: No such container: ${name}`,
-    ].includes(r.stderr?.trim())
-  const failure = { ok: false, code: 'vm_teardown_unconfirmed', error: 'Could not confirm Docker container teardown' }
-  const before = inspect()
+  const failure = (outcome = null) => ({
+    ok: false,
+    code: outcome?.code || 'vm_teardown_unconfirmed',
+    error: outcome?.error || 'Could not confirm Docker container teardown',
+  })
+  const before = inspectVmContainerOutcome(vm.id, { run })
   let action = 'absent'
-  if (!missing(before)) {
-    if (!before.ok || !/^[a-f0-9]{64}$/.test(before.stdout)) return failure
-    const removed = run(['docker', 'rm', '-f', before.stdout], { timeout: 60_000 })
-    if (!removed.ok || !missing(inspect())) return failure
+  if (before.status !== 'missing') {
+    if (before.status !== 'found' || !/^[a-f0-9]{64}$/.test(String(before.container.containerId || ''))) {
+      return failure(before)
+    }
+    const removed = run(['docker', 'rm', '-f', before.container.containerId], { timeout: 60_000 })
+    if (!removed.ok) return failure()
+    const after = inspectVmContainerOutcome(vm.id, { run })
+    if (after.status !== 'missing') return failure(after)
     action = 'removed'
   }
   if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true, removed: true }
@@ -2429,29 +2478,39 @@ export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } =
     return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }
   }
   if (requireConfirmation) return confirmVmTeardown(vm, run)
-  const name = containerName(vm.id)
-  const info = inspectContainer(name)
-  if (!info) {
+  const outcome = inspectVmContainerOutcome(vm.id, { run })
+  if (outcome.status === 'error') return { ok: false, code: outcome.code, error: outcome.error }
+  if (outcome.status === 'missing') {
     if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true, removed: true }
     return { ok: true, action: 'absent', runtime: vm.runtime || null }
   }
-  const r = sh(['docker', 'rm', '-f', name], { timeout: 60_000 })
-  if (!r.ok && inspectContainer(name)) {
-    return { ok: false, error: r.stderr || 'docker rm failed' }
+  const info = outcome.container
+  if (!/^[a-f0-9]{64}$/.test(String(info.containerId || ''))) {
+    return { ok: false, code: 'vm_teardown_unconfirmed', error: 'Could not confirm Docker container identity' }
+  }
+  const r = run(['docker', 'rm', '-f', info.containerId], { timeout: 60_000 })
+  if (!r.ok) {
+    const after = inspectVmContainerOutcome(vm.id, { run })
+    if (after.status !== 'missing') {
+      return { ok: false, code: after.code, error: after.error || r.stderr || 'docker rm failed' }
+    }
   }
   if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true, removed: true }
   return { ok: true, action: 'removed', runtime: vm.runtime || null }
 }
 
-export function stopVmRuntime(vm) {
+export function stopVmRuntime(vm, { run = sh } = {}) {
   if (isHostRuntime(vm)) {
     const runtime = { ...(vm.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true }
     vm.runtime = runtime
     return { ok: true, action: 'absent', host: true, runtime }
   }
   const name = containerName(vm.id)
-  const outcome = inspectContainerOutcome(name)
+  const outcome = inspectVmContainerOutcome(vm.id, { run })
   if (outcome.status === 'error') {
+    if (outcome.code === 'vm_container_identity_mismatch') {
+      return { ok: false, code: outcome.code, error: outcome.error }
+    }
     if (usesHostCodexRuntime(vm)) {
       if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, stopped: true }
       return { ok: true, action: 'absent', host: true, runtime: vm.runtime || null }
@@ -2464,7 +2523,7 @@ export function stopVmRuntime(vm) {
   }
   const info = outcome.container
   // Do not leave a legacy restart policy on a stopped slot that may be reclaimed.
-  const restartPolicy = updateSlotRestartPolicy(info, 'no', sh)
+  const restartPolicy = updateSlotRestartPolicy(info, 'no', run)
   if (!restartPolicy.ok) return { ok: false, error: restartPolicy.stderr || 'slot restart policy update failed' }
   if (!info.running && !info.restarting) {
     runtimePatch(vm, info)
@@ -2472,9 +2531,9 @@ export function stopVmRuntime(vm) {
     return { ok: true, action: 'already-stopped', runtime: vm.runtime }
   }
   const grace = isKvmRuntime(vm) || info.runtime === 'kvm' ? '30' : '3'
-  const r = sh(['docker', 'stop', '-t', grace, name])
+  const r = run(['docker', 'stop', '-t', grace, info.containerId || name])
   if (!r.ok) return { ok: false, error: r.stderr || 'docker stop failed' }
-  runtimePatch(vm, inspectContainer(name))
+  runtimePatch(vm, { ...info, running: false, restarting: false, pid: 0 })
   vm.runtime.stopped = true
   vm.runtime.pid = null
   return { ok: true, action: 'stopped', runtime: vm.runtime }

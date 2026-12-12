@@ -122,6 +122,7 @@ test('starting a stopped host-licensed Docker slot repairs a missing entitlement
     `seccomp=${profile.pathname}`,
     ...(appArmor ? [`apparmor=${appArmor}`] : []),
   ])
+  const inspectOutput = `false|0|kin-eg-px-local||ghcr.io/dofastted/kin-os-ubuntu:24.04|fixture|docker||false|unless-stopped|${securityOpts}|true|sha256:image|vm-13|${'a'.repeat(64)}`
   fs.writeFileSync(
     path.join(root, 'docker'),
     `#!${process.execPath}
@@ -130,7 +131,7 @@ const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + '\\n')
 if (args[0] === 'network' && args[1] === 'inspect') console.log('172.20.0.0/24|172.20.0.1')
 else if (args[0] === 'inspect' && args[2] === '{{json .Mounts}}') console.log(fs.readFileSync(${JSON.stringify(mounts)}, 'utf8'))
-else if (args[0] === 'inspect') console.log(${JSON.stringify(`false|0|kin-eg-px-local||ghcr.io/dofastted/kin-os-ubuntu:24.04|fixture|docker||false|unless-stopped|${securityOpts}|true`)})
+else if (args[0] === 'inspect') console.log(${JSON.stringify(inspectOutput)})
 `,
     { mode: 0o755 },
   )

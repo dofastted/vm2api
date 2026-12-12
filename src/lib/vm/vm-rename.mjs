@@ -8,7 +8,12 @@ import path from 'node:path'
 import { isDbOpen, getDb, withTransaction } from '../db/database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../db/pg/repo-helper.mjs'
 import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
-import { invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
+import {
+  findVmContainerNameCollision,
+  invalidateReadCache,
+  invalidateVmSlotReadCache,
+  isValidVmId,
+} from './vm-file.mjs'
 import { flushVmDbSyncAsync } from './vm-db-sync.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
@@ -451,7 +456,11 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
   }
   const blocked = vmRenameBlock(vm, { trustLiveContainerCheck: Boolean(discardContainer) })
   if (blocked) return { ok: false, ...blocked }
-  if (fs.existsSync(toFile) || fs.existsSync(toHome)) {
+  if (
+    fs.existsSync(toFile) ||
+    fs.existsSync(toHome) ||
+    findVmContainerNameCollision(dir, nextId, { excludeId: fromId })
+  ) {
     return { ok: false, status: 409, code: 'vm_id_taken', message: '这个编号已经有槽' }
   }
   if (discardContainer) {
@@ -565,7 +574,11 @@ export async function renameVmIdAsync(projectRoot, fromId, toId, { discardContai
   }
   const blocked = vmRenameBlock(vm, { trustLiveContainerCheck: Boolean(discardContainer) })
   if (blocked) return { ok: false, ...blocked }
-  if (fs.existsSync(toFile) || fs.existsSync(toHome)) {
+  if (
+    fs.existsSync(toFile) ||
+    fs.existsSync(toHome) ||
+    findVmContainerNameCollision(dir, nextId, { excludeId: fromId })
+  ) {
     return { ok: false, status: 409, code: 'vm_id_taken', message: '这个编号已经有槽' }
   }
   if (discardContainer) {
