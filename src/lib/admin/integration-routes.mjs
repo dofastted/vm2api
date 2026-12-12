@@ -217,18 +217,70 @@ function sanitizeApiEndpointWriteBody(body = {}) {
   return out
 }
 
+function publicIntegrationEndpointUrl(value) {
+  if (typeof value !== 'string') return value
+  try {
+    const parsed = new URL(value)
+    if (parsed.username || parsed.password) {
+      parsed.username = ''
+      parsed.password = ''
+      return parsed.toString()
+    }
+  } catch {}
+  return value
+}
+
 function stripEndpointSecrets(ep) {
   if (!ep || typeof ep !== 'object') return ep
-  const copy = { ...ep }
-  if (Array.isArray(copy.api_key_entries)) {
-    copy.api_key_entries = copy.api_key_entries.map((entry) => {
-      if (!entry || typeof entry !== 'object') return entry
-      const safe = { ...entry }
-      delete safe.api_key
-      return safe
-    })
+  return {
+    id: ep.id,
+    name: ep.name,
+    disabled: ep.disabled,
+    prefix: ep.prefix,
+    kind: ep.kind,
+    protocol: ep.protocol,
+    risk_review_enabled: ep.risk_review_enabled,
+    body_policy: ep.body_policy,
+    base_url: publicIntegrationEndpointUrl(ep.base_url),
+    auth_scheme: ep.auth_scheme,
+    disable_cooling: ep.disable_cooling,
+    priority: ep.priority,
+    owner_user_id: ep.owner_user_id,
+    created_at: ep.created_at,
+    updated_at: ep.updated_at,
+    api_key_entries: Array.isArray(ep.api_key_entries)
+      ? ep.api_key_entries.map((entry) => ({
+          id: entry?.id,
+          proxy_id: entry?.proxy_id,
+          disabled: entry?.disabled,
+          cooldown_until: entry?.cooldown_until,
+          key_suffix: entry?.key_suffix,
+        }))
+      : [],
+    models: Array.isArray(ep.models)
+      ? ep.models.map((model) => ({
+          id: model?.id,
+          name: model?.name,
+          alias: model?.alias,
+          image: model?.image,
+          thinking: model?.thinking,
+        }))
+      : [],
   }
-  return copy
+}
+
+function projectEndpointList(data, token) {
+  const ownerId = normalizeOwnerId(token?.owner_user_id)
+  return {
+    items: Array.isArray(data?.items)
+      ? data.items
+          .filter(
+            (endpoint) =>
+              endpoint && typeof endpoint === 'object' && normalizeOwnerId(endpoint.owner_user_id) === ownerId,
+          )
+          .map(stripEndpointSecrets)
+      : [],
+  }
 }
 
 function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = false } = {}) {
@@ -495,9 +547,7 @@ export function matchIntegrationRoute(method, pathname) {
       kind: 'delegate',
       scope: 'endpoints:read',
       panelPath: '/api/panel/api-endpoints',
-      project: (d) => ({
-        items: Array.isArray(d?.items) ? d.items.map(stripEndpointSecrets) : [],
-      }),
+      project: projectEndpointList,
     }
   }
   if (m === 'POST' && sub === '/api-endpoints') {
@@ -737,7 +787,7 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
       const projectFn =
         route.project === projectOverview ? (d) => projectOverview(d, modeStore.getView()) : route.project
       const normalized = normalizeEnvelope(status, payload, {
-        project: projectFn,
+        project: typeof projectFn === 'function' ? (data) => projectFn(data, auth.token) : null,
         unwrapItem: route.unwrapItem,
       })
       return json(targetRes, normalized.status, normalized.body)
