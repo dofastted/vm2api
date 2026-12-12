@@ -369,8 +369,9 @@ pub struct AcquireRequest {
     /// but concurrent requests of one member are not serialized by SessionGate.
     #[serde(default)]
     pub skip_session_gate: bool,
-    /// Pool-level `session_affinity_first` (defaults to `true`): when `false`,
-    /// a `stood_in` spill preserves the existing session pin instead of moving it on commit.
+    /// Pool-level `session_affinity_first` (defaults to `true`): for a `stood_in` spill
+    /// that does not borrow a busy home pin, controls whether commit moves the existing pin.
+    /// A transient busy spill always borrows the home pin and remains a temporary stand-in.
     #[serde(default = "default_true")]
     pub session_affinity_first: bool,
     /// Nodes where `session_id` was already committed on an earlier calendar day

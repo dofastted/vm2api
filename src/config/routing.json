@@ -197,6 +197,8 @@
   },
 
   "compatibility": {
+    "count_tokens": true,
+    "count_tokens_mode": "calibrated",
     "persona_preset": "official_full",
     "craggemini_persona_preset": "official_full",
     "craggemini_inbound_system_mode": "default",

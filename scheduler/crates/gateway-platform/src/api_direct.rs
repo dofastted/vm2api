@@ -3044,10 +3044,8 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
         let resolved_model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
-        let bare_model = resolved_model
-            .trim()
-            .strip_prefix("models/")
-            .unwrap_or(resolved_model.trim());
+        let (bare_model, implied_effort) =
+            crate::gemini_native::normalize_gemini_model_and_effort(&resolved_model);
         if bare_model.is_empty() {
             return Err(BuildError::InvalidDraft(
                 "GeminiApiDirectBuilder requires a valid model identifier".to_owned(),
@@ -3081,7 +3079,8 @@ impl PlatformBuilder for GeminiApiDirectBuilder {
         let (tools, tool_config) = build_gemini_direct_tools_and_config(draft);
 
         // 4) Standard `generationConfig` & `safetySettings` (zero CRAGGemini private keys!)
-        let generation_config = build_gemini_direct_generation_config(draft, bare_model);
+        let generation_config =
+            build_gemini_direct_generation_config(draft, &bare_model, implied_effort.as_deref());
         let safety_settings = draft.passthrough().gemini_safety_settings.clone();
 
         let endpoint_path = if draft.facts().stream {
@@ -3468,7 +3467,11 @@ fn build_gemini_direct_tools_and_config(
     ((!tools_arr.is_empty()).then_some(tools_arr), tool_config)
 }
 
-fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str) -> Option<Value> {
+fn build_gemini_direct_generation_config(
+    draft: &AttemptDraft,
+    bare_model: &str,
+    implied_effort: Option<&str>,
+) -> Option<Value> {
     let mut cfg = draft
         .passthrough()
         .gemini_generation_config
@@ -3524,8 +3527,12 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
         }
     }
 
-    if !cfg.contains_key("thinkingConfig") {
-        if let Some(think_cfg) = build_gemini_direct_thinking_config(draft, bare_model) {
+    cfg.remove("thinkingConfig");
+    cfg.remove("thinking_config");
+    if !crate::gemini_native::is_non_thinking_gemini_model(bare_model) {
+        if let Some(think_cfg) =
+            build_gemini_direct_thinking_config(draft, bare_model, implied_effort)
+        {
             cfg.insert("thinkingConfig".to_owned(), think_cfg);
         }
     }
@@ -3533,74 +3540,161 @@ fn build_gemini_direct_generation_config(draft: &AttemptDraft, bare_model: &str)
     (!cfg.is_empty()).then_some(Value::Object(cfg))
 }
 
-fn build_gemini_direct_thinking_config(draft: &AttemptDraft, bare_model: &str) -> Option<Value> {
-    let is_gemini_2 = bare_model.to_ascii_lowercase().contains("gemini-2");
-    match &draft.params().thinking {
-        ThinkingMode::Unspecified => {
-            let eff = draft
-                .params()
-                .effort
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())?;
-            if matches!(eff.as_str(), "" | "none" | "off") {
-                return is_gemini_2.then(|| json!({ "thinkingBudget": 0 }));
-            }
-            Some(effort_to_gemini_thinking_config(&eff, is_gemini_2))
+fn build_gemini_direct_thinking_config(
+    draft: &AttemptDraft,
+    bare_model: &str,
+    implied_effort: Option<&str>,
+) -> Option<Value> {
+    use crate::gemini_native::{GeminiEffortSignal, classify_gemini_effort};
+
+    let lower_model = bare_model.to_ascii_lowercase();
+    let is_google_gemini = lower_model.starts_with("gemini-");
+    let is_gemini_3_or_newer =
+        lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+    let is_gemini_2 = !is_gemini_3_or_newer;
+    let is_flash = lower_model.contains("flash");
+    let effort_hint = draft
+        .params()
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(implied_effort);
+
+    let direct_disabled = || {
+        if is_gemini_2 {
+            json!({ "thinkingBudget": 0 })
+        } else {
+            json!({ "thinkingLevel": "LOW", "includeThoughts": false })
         }
-        ThinkingMode::Disabled => is_gemini_2.then(|| json!({ "thinkingBudget": 0 })),
-        ThinkingMode::Adaptive { .. } => Some(json!({ "includeThoughts": true })),
-        ThinkingMode::Enabled { budget_tokens, .. } => {
-            if is_gemini_2 {
-                Some(json!({
-                    "includeThoughts": true,
-                    "thinkingBudget": budget_tokens.unwrap_or(8_192),
-                }))
-            } else {
-                let b = budget_tokens.unwrap_or(8_192);
-                let lvl = if b <= 2_048 {
-                    "LOW"
-                } else if b >= 16_384 {
-                    "HIGH"
+    };
+    let direct_auto = |include_thoughts: bool| {
+        if is_gemini_2 {
+            json!({ "includeThoughts": include_thoughts, "thinkingBudget": 8_192 })
+        } else {
+            json!({ "includeThoughts": include_thoughts, "thinkingLevel": "MEDIUM" })
+        }
+    };
+    let direct_for_effort = |raw: &str, include_thoughts: bool| -> Value {
+        match classify_gemini_effort(raw) {
+            GeminiEffortSignal::Disabled => direct_disabled(),
+            GeminiEffortSignal::Auto => direct_auto(include_thoughts),
+            GeminiEffortSignal::Level(lvl) => {
+                effort_to_gemini_thinking_config(lvl, is_gemini_2, is_flash, include_thoughts)
+            }
+            GeminiEffortSignal::Budget(b) => {
+                if is_gemini_2 {
+                    json!({
+                        "includeThoughts": include_thoughts,
+                        "thinkingBudget": b.clamp(128, 24_576),
+                    })
                 } else {
-                    "MEDIUM"
-                };
-                Some(json!({
-                    "includeThoughts": true,
-                    "thinkingLevel": lvl,
-                }))
+                    let lvl = if b <= 1_024 && is_flash {
+                        "MINIMAL"
+                    } else if b <= 4_096 {
+                        "LOW"
+                    } else if b >= 16_384 {
+                        "HIGH"
+                    } else {
+                        "MEDIUM"
+                    };
+                    json!({
+                        "includeThoughts": include_thoughts,
+                        "thinkingLevel": lvl,
+                    })
+                }
             }
         }
-        ThinkingMode::Level { level } => {
-            let eff = level.trim().to_ascii_lowercase();
-            if matches!(eff.as_str(), "" | "none" | "off") {
-                is_gemini_2.then(|| json!({ "thinkingBudget": 0 }))
-            } else {
-                Some(effort_to_gemini_thinking_config(&eff, is_gemini_2))
+    };
+
+    match &draft.params().thinking {
+        ThinkingMode::Unspecified => match effort_hint {
+            Some(eff) => Some(direct_for_effort(eff, true)),
+            None if is_google_gemini => Some(direct_auto(true)),
+            None => None,
+        },
+        ThinkingMode::Disabled => Some(direct_disabled()),
+        ThinkingMode::Adaptive { display } => {
+            let inc = display.as_deref() != Some("omitted");
+            match effort_hint {
+                Some(eff) => Some(direct_for_effort(eff, inc)),
+                None => Some(direct_auto(inc)),
             }
         }
+        ThinkingMode::Enabled {
+            budget_tokens,
+            display,
+        } => {
+            if budget_tokens == &Some(0) {
+                return Some(direct_disabled());
+            }
+            let inc = display.as_deref() != Some("omitted");
+            match budget_tokens {
+                Some(b) => {
+                    if is_gemini_2 {
+                        Some(json!({
+                            "includeThoughts": inc,
+                            "thinkingBudget": (*b).clamp(128, 24_576),
+                        }))
+                    } else {
+                        let lvl = if *b <= 1_024 && is_flash {
+                            "MINIMAL"
+                        } else if *b <= 4_096 {
+                            "LOW"
+                        } else if *b >= 16_384 {
+                            "HIGH"
+                        } else {
+                            "MEDIUM"
+                        };
+                        Some(json!({
+                            "includeThoughts": inc,
+                            "thinkingLevel": lvl,
+                        }))
+                    }
+                }
+                None => match effort_hint {
+                    Some(eff) => Some(direct_for_effort(eff, inc)),
+                    None => Some(direct_auto(inc)),
+                },
+            }
+        }
+        ThinkingMode::Level { level } => Some(direct_for_effort(level, true)),
     }
 }
 
-fn effort_to_gemini_thinking_config(eff: &str, is_gemini_2: bool) -> Value {
+fn effort_to_gemini_thinking_config(
+    eff: &str,
+    is_gemini_2: bool,
+    is_flash: bool,
+    include_thoughts: bool,
+) -> Value {
     if is_gemini_2 {
         let budget = match eff {
-            "minimal" | "low" => 1_024,
-            "high" | "xhigh" | "max" | "ultra" => 24_576,
+            "minimal" => 1_024,
+            "low" => 4_096,
+            "high" => 16_384,
+            "xhigh" | "max" | "ultra" => 24_576,
             _ => 8_192,
         };
         json!({
-            "includeThoughts": true,
+            "includeThoughts": include_thoughts,
             "thinkingBudget": budget,
         })
     } else {
         let lvl = match eff {
-            "minimal" => "MINIMAL",
+            "minimal" => {
+                if is_flash {
+                    "MINIMAL"
+                } else {
+                    "LOW"
+                }
+            }
             "low" => "LOW",
             "high" | "xhigh" | "max" | "ultra" => "HIGH",
             _ => "MEDIUM",
         };
         json!({
-            "includeThoughts": true,
+            "includeThoughts": include_thoughts,
             "thinkingLevel": lvl,
         })
     }
@@ -4753,5 +4847,103 @@ mod tests {
                 && !ant_json.contains("redacted_unknown_direct_12345678"),
             "AnthropicApiDirectBuilder must not emit unknown-owner thinking/redacted_thinking on purified sessions: {ant_json}"
         );
+    }
+
+    #[test]
+    fn gemini_api_direct_falls_back_to_semantic_auto_and_strips_raw_invalid_thinking_config() {
+        let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "ep-gem-1");
+
+        // 1) Missing thinking config on Gemini 3 -> MEDIUM; Gemini 2.5 -> 8192
+        let mut req3 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            false,
+        ));
+        req3.items.push(FlatItem::user_text(0, "Hi"));
+        req3.after_parse();
+        let out3 = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req3)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out3.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" })
+        );
+
+        let mut req25 = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.5-pro",
+            false,
+        ));
+        req25.items.push(FlatItem::user_text(0, "Hi"));
+        req25.after_parse();
+        let out25 = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req25)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out25.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingBudget": 8192 })
+        );
+
+        // 2) Raw invalid passthrough thinkingConfig + invalid paren suffix must be sanitized to semantic auto
+        let mut req_bad = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro(turbo)",
+            false,
+        ));
+        req_bad.items.push(FlatItem::user_text(0, "Hi"));
+        req_bad.params.effort = Some(CompactString::const_new("bogus"));
+        req_bad.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new("bogus"),
+        };
+        req_bad.passthrough.gemini_generation_config = Some(json!({
+            "thinkingConfig": { "thinkingLevel": "bogus" },
+            "thinking_config": { "thinking_level": "bad" }
+        }));
+        req_bad.after_parse();
+        let out_bad = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req_bad)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_bad.endpoint_path.as_str(),
+            "/v1beta/models/gemini-3-pro:generateContent"
+        );
+        let gc = out_bad.payload.generation_config.as_ref().unwrap();
+        assert!(gc.get("thinking_config").is_none());
+        assert_eq!(
+            gc["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" })
+        );
+
+        // 3) Explicit disable preserved and non-thinking model stripped
+        let mut req_off = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            false,
+        ));
+        req_off.items.push(FlatItem::user_text(0, "Hi"));
+        req_off.params.thinking = ThinkingMode::Disabled;
+        req_off.after_parse();
+        let out_off = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req_off)), &ctx)
+            .unwrap();
+        assert_eq!(
+            out_off.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "thinkingLevel": "LOW", "includeThoughts": false })
+        );
+
+        let mut req_non_think = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-2.0-flash",
+            false,
+        ));
+        req_non_think.items.push(FlatItem::user_text(0, "Hi"));
+        req_non_think.passthrough.gemini_generation_config = Some(json!({
+            "thinkingConfig": { "thinkingLevel": "bogus" }
+        }));
+        req_non_think.after_parse();
+        let out_non_think = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req_non_think)), &ctx)
+            .unwrap();
+        assert!(out_non_think.payload.generation_config.is_none());
     }
 }
