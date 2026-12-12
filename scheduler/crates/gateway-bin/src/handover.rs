@@ -474,7 +474,7 @@ impl HandoverCoordinator {
     /// 1. Emit `handover-jobs-stopped`;
     /// 2. Forward `SIGUSR1` to Node child and wait for Node's `handover-released`;
     /// 3. Bounded in-flight settle barrier (never exceeds `bg-deploy.sh`'s 20s handover window);
-    /// 4. Drain Rust billing write-behind deltas + `LogSink` (flushing Redis `live:inflight`) +
+    /// 4. Drain Rust billing write-behind deltas, flush (not close) `LogSink` (incl. Redis `live:inflight`) +
     ///    sideband observability (`credential_lifecycles`, `evidence_files`, `live:recent`);
     /// 5. Durably flush & persist `DirtyDeltaRing` (`scheduler_sticky_bindings` / penalties / watermarks);
     /// 6. Switch role to `Draining`, release `FD=9` `flock`, emit exact `handover-released` JSON.
@@ -544,9 +544,12 @@ impl HandoverCoordinator {
                 warn!(error = %e, "billing drain error during SIGUSR1 handover");
             }
         }
+        // Flush, don't close: after the handover this instance keeps serving in-flight streams
+        // (and whatever haproxy still sends before the switch) until SIGTERM's drain, and their
+        // usage_logs / request_attempts / request_log_debug rows must still be written.
         if let Some(sink) = log_sink {
-            if let Err(e) = sink.drain(Duration::from_secs(5)).await {
-                warn!(error = %e, "LogSink drain error during SIGUSR1 handover");
+            if let Err(e) = sink.flush_pending(Duration::from_secs(5)).await {
+                warn!(error = %e, "LogSink flush error during SIGUSR1 handover");
             }
         }
         if let Some(obs) = observability {

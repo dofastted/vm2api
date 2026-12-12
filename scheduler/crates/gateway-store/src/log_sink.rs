@@ -2116,6 +2116,22 @@ impl LogSink for GatewayLogSink {
 
     async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
         self.closing.store(true, Ordering::Release);
+        let stats = self.flush_queued(timeout).await;
+        self.closed.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+        self.live_wake.notify_waiters();
+        Ok(stats)
+    }
+
+    async fn flush_pending(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
+        Ok(self.flush_queued(timeout).await)
+    }
+}
+
+impl GatewayLogSink {
+    /// Write out the queued usage/attempt/debug rows and pending Redis live removals within
+    /// `timeout`, without closing the sink.
+    async fn flush_queued(&self, timeout: Duration) -> DrainStats {
         let mut stats = DrainStats::default();
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -2188,10 +2204,7 @@ impl LogSink for GatewayLogSink {
             }
         }
 
-        self.closed.store(true, Ordering::Release);
-        self.wake.notify_waiters();
-        self.live_wake.notify_waiters();
-        Ok(stats)
+        stats
     }
 }
 
@@ -2906,6 +2919,43 @@ mod tests {
                 "request started during outage was never ZADD'd and must not enter flushed_in_redis"
             );
         }
+    }
+
+    fn usage_row(id: &str) -> UsageLogRow {
+        UsageLogRow {
+            id: id.to_string(),
+            request_id: id.to_string(),
+            ..UsageLogRow::default()
+        }
+    }
+
+    // Blue/green SIGUSR1: the handed-over instance keeps finishing in-flight streams, so a flush
+    // at handover must leave the sink open; only SIGTERM's `drain` closes it.
+    #[tokio::test]
+    async fn flush_pending_keeps_sink_open_but_drain_closes_it() {
+        let cfg = || LogSinkConfig {
+            auto_spawn_worker: false,
+            ..LogSinkConfig::default()
+        };
+        let handed_over = GatewayLogSink::new(lazy_test_pg_db(), cfg());
+        handed_over
+            .flush_pending(Duration::from_millis(100))
+            .await
+            .expect("flush_pending");
+        handed_over.enqueue_usage(usage_row("req_after_handover"));
+        let st = handed_over.stats();
+        assert_eq!(st.pending_usage, 1, "row finished after handover must be queued");
+        assert_eq!(st.dropped_usage, 0);
+
+        let shut_down = GatewayLogSink::new(lazy_test_pg_db(), cfg());
+        shut_down
+            .drain(Duration::from_millis(100))
+            .await
+            .expect("drain");
+        shut_down.enqueue_usage(usage_row("req_after_sigterm"));
+        let st = shut_down.stats();
+        assert_eq!(st.pending_usage, 0);
+        assert_eq!(st.dropped_usage, 1);
     }
 
     #[test]
