@@ -12356,4 +12356,260 @@ async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_sw
         assert_eq!(engine.health().active_leases, 0);
         srv2.abort();
     }
+
+    // --- Case 4: Non-2xx JSON carrying terminal result/usage on slot 1 MUST NOT replay onto slot 2 ---
+    {
+        let tmp = TempDir::new("agent-replay-non2xx-result");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let tok1 = tmp.path.join("tok-1");
+        let tok2 = tmp.path.join("tok-2");
+
+        let slot1_hits = Arc::new(AtomicUsize::new(0));
+        let slot2_hits = Arc::new(AtomicUsize::new(0));
+        let l1 = UnixListener::bind(&sock1).unwrap();
+        let h1 = Arc::clone(&slot1_hits);
+        let srv1 = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = l1.accept().await {
+                h1.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let body = serde_json::json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "result": "tool committed before 503",
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input_tokens": 12, "output_tokens": 5 }
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&slot2_hits)).await;
+
+        let mut vms = HashMap::new();
+        vms.insert(
+            "vm-agent-1".to_owned(),
+            Arc::new(make_vm_record("vm-agent-1", sock1, tok1.clone())),
+        );
+        vms.insert(
+            "vm-agent-2".to_owned(),
+            Arc::new(make_vm_record("vm-agent-2", sock2, tok2.clone())),
+        );
+        let mut tokens: HashMap<PathBuf, Arc<str>> = HashMap::new();
+        tokens.insert(tok1, Arc::<str>::from("tok-1"));
+        tokens.insert(tok2, Arc::<str>::from("tok-2"));
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(AgentReplayTestFleet { vms, tokens });
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let (n1, m1) = make_node("vm-agent-1", 10, 1);
+        let (n2, m2) = make_node("vm-agent-2", 5, 2);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-nr4"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![n1, n2],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![m1, m2],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let auth: Arc<dyn AuthStore> = Arc::new(AgentReplayAuth {
+            key: ApiKeyAuthRecord {
+                id: CompactString::const_new(MASTER_API_KEY_ID),
+                role: CompactString::const_new("master"),
+                status: CompactString::const_new("active"),
+                ..Default::default()
+            },
+        });
+        let crag = Arc::new(CragUdsClient::new(
+            tmp.path.clone(),
+            fleet.clone(),
+            Arc::new(AllowTestLicense),
+        ));
+        let log_sink: Arc<dyn LogSink> = Arc::new(NullLogSink);
+        let failover = Arc::new(FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            fleet.clone(),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let dp = GatewayDataPlane {
+            engine: Arc::clone(&engine),
+            auth_store: auth,
+            fleet_store: fleet,
+            pre_dispatch: Arc::new(NoopPreDispatchGate),
+            failover,
+            log_sink,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::default()),
+            observability: None,
+        };
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::Anthropic,
+                "127.0.0.1:1",
+                Some(dp),
+            )
+            .with_dataplane_platforms(DataplanePlatforms::all()),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-replay-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = resp.into_body().collect().await.unwrap();
+        assert_eq!(slot1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            slot2_hits.load(Ordering::SeqCst),
+            0,
+            "503 JSON carrying terminal result/usage must NEVER replay onto slot 2"
+        );
+        assert_eq!(engine.health().active_leases, 0);
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // --- Case 5: Local CRAG `403 license_*` denial must fail closed WITHOUT replaying and
+    //     WITHOUT applying upstream `AuthError` cooldown or failure strike to the selected slot! ---
+    {
+        struct DenyTestLicense;
+        impl CragLicenseVerifier for DenyTestLicense {
+            fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+                CragLicenseVerdict::Denied {
+                    code: CompactString::const_new("license_expired"),
+                    status: 403,
+                    message: "Local CRAG license expired".to_owned(),
+                }
+            }
+        }
+
+        let tmp = TempDir::new("agent-replay-license-no-auth-cooldown");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let tok1 = tmp.path.join("tok-1");
+        let tok2 = tmp.path.join("tok-2");
+        let mut vms = HashMap::new();
+        vms.insert(
+            "vm-agent-1".to_owned(),
+            Arc::new(make_vm_record("vm-agent-1", sock1, tok1)),
+        );
+        vms.insert(
+            "vm-agent-2".to_owned(),
+            Arc::new(make_vm_record("vm-agent-2", sock2, tok2)),
+        );
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(AgentReplayTestFleet {
+            vms,
+            tokens: HashMap::new(),
+        });
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let (n1, m1) = make_node("vm-agent-1", 10, 1);
+        let (n2, m2) = make_node("vm-agent-2", 5, 2);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-nr5"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![n1, n2],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![m1, m2],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let auth: Arc<dyn AuthStore> = Arc::new(AgentReplayAuth {
+            key: ApiKeyAuthRecord {
+                id: CompactString::const_new(MASTER_API_KEY_ID),
+                role: CompactString::const_new("master"),
+                status: CompactString::const_new("active"),
+                ..Default::default()
+            },
+        });
+        let crag = Arc::new(CragUdsClient::new(
+            tmp.path.clone(),
+            fleet.clone(),
+            Arc::new(DenyTestLicense),
+        ));
+        let log_sink: Arc<dyn LogSink> = Arc::new(NullLogSink);
+        let failover = Arc::new(FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth),
+            fleet.clone(),
+            Arc::clone(&log_sink),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let dp = GatewayDataPlane {
+            engine: Arc::clone(&engine),
+            auth_store: auth,
+            fleet_store: fleet,
+            pre_dispatch: Arc::new(NoopPreDispatchGate),
+            failover,
+            log_sink,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::default()),
+            observability: None,
+        };
+        let app = build_gateway_router(
+            GatewayHttpState::new(
+                Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+                DataplaneMode::Anthropic,
+                "127.0.0.1:1",
+                Some(dp),
+            )
+            .with_dataplane_platforms(DataplanePlatforms::all()),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-replay-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body_val["error"]["code"], "license_expired");
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(
+            engine.node_health_snapshot("claude_vm:vm-agent-1"),
+            (0, 0, false, 0),
+            "local license denial must NOT apply AuthError cooldown or failure strike to vm-agent-1"
+        );
+    }
 }
