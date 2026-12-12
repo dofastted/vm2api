@@ -25,6 +25,7 @@ const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
 const DEFAULT_CIRCUIT_COOLDOWNS_MS = [5_000, 10_000, 30_000]
 export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:', 'quota:']
 const RECONNECT_INVALIDATE_PREFIXES = ALL_CACHE_PREFIXES
+const MAX_ABORTED_WRITE_TOKENS = 256
 const LUA_GUARD_ABORTED = Symbol('lua_guard_aborted')
 
 const RELEASE_LOCK_LUA = `
@@ -62,14 +63,43 @@ return g
 `
 
 const SET_IF_GEN_LUA = `
-for i = 2, #KEYS do
+for i = 3, #KEYS do
   local cur = redis.call('GET', KEYS[i]) or '0'
   if cur ~= ARGV[i + 1] then
     return 0
   end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[2], ARGV[3], 'PX', tonumber(ARGV[2]))
 return 1
+`
+
+const SET_WITH_TOKEN_LUA = `
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[2], ARGV[3], 'PX', tonumber(ARGV[2]))
+return 1
+`
+
+const GET_WITH_PTTL_AND_TOKEN_LUA = `
+local v = redis.call('GET', KEYS[1])
+if not v then
+  return nil
+end
+local pttl = redis.call('PTTL', KEYS[1])
+local wt = redis.call('GET', KEYS[2]) or ''
+return { v, tostring(pttl), wt }
+`
+
+const DEL_IF_TOKEN_LUA = `
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  local v = redis.call('GET', KEYS[1])
+  redis.call('DEL', KEYS[2])
+  if v == ARGV[2] then
+    return redis.call('DEL', KEYS[1])
+  end
+  return 0
+end
+return 0
 `
 
 /** Deterministic JSON serialization with recursively sorted object keys. */
@@ -133,7 +163,7 @@ export class BoundedLruCache {
     return { hit: true, value: entry.value, expiresAt: entry.expiresAt }
   }
 
-  set(key, value, ttlMs = 60_000, now = Date.now(), writeSeq = 0) {
+  set(key, value, ttlMs = 60_000, now = Date.now(), writeSeq = 0, writeToken = null) {
     const expiresAt = ttlMs > 0 ? now + ttlMs : 0
     if (this.map.has(key)) {
       this.map.delete(key)
@@ -144,7 +174,7 @@ export class BoundedLruCache {
         this.evictions += 1
       }
     }
-    this.map.set(key, { value, expiresAt, writeSeq })
+    this.map.set(key, { value, expiresAt, writeSeq, writeToken })
     this.sets += 1
   }
 
@@ -152,10 +182,17 @@ export class BoundedLruCache {
     return this.map.delete(key)
   }
 
-  deleteIfWriteSeq(key, writeSeq) {
+  deleteIfOwnedOrToken(key, writeSeq = null, writeToken = null) {
     const entry = this.map.get(key)
-    if (!entry || entry.writeSeq !== writeSeq) return false
+    if (!entry) return false
+    const matchesSeq = writeSeq != null && entry.writeSeq === writeSeq
+    const matchesToken = writeToken != null && entry.writeToken === writeToken
+    if (!matchesSeq && !matchesToken) return false
     return this.map.delete(key)
+  }
+
+  deleteIfWriteSeq(key, writeSeq) {
+    return this.deleteIfOwnedOrToken(key, writeSeq, null)
   }
 
   deleteByPrefix(prefix) {
@@ -359,6 +396,7 @@ export class MultiTierCacheClient {
     this._l2SkipAllUntil = 0
     this._l1WriteSeq = 0
     this._activeSetOwners = new Map() // key -> writeSeq of active unguarded set()
+    this._abortedWriteTokens = new Set()
     this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
     this._luaShaCache = new Map() // script -> sha1 hex
     this._redisReconnectTimer = null
@@ -486,6 +524,7 @@ export class MultiTierCacheClient {
   _invalidateAllLocalAfterReconnect(reason) {
     this._invalidationEpoch += 1
     this.l1.clear()
+    this._abortedWriteTokens.clear()
     for (const entry of this.inflight.values()) entry.invalidated = true
     this.inflight.clear()
     for (const entry of this.swrRefreshing.values()) entry.invalidated = true
@@ -1336,14 +1375,28 @@ export class MultiTierCacheClient {
     return this._isKeyL2Skipped(key)
   }
 
-  _setL1Owned(key, value, ttlMs, ownerSeq = null) {
+  _writeTokenRedisKey(rKey) {
+    return `${this.prefix}wt:${crypto.createHash('sha1').update(String(rKey)).digest('hex').slice(0, 20)}`
+  }
+
+  _recordAbortedWriteToken(token) {
+    if (!token || this._abortedWriteTokens.has(token)) return
+    while (this._abortedWriteTokens.size >= MAX_ABORTED_WRITE_TOKENS) {
+      const oldest = this._abortedWriteTokens.values().next().value
+      if (oldest === undefined) break
+      this._abortedWriteTokens.delete(oldest)
+    }
+    this._abortedWriteTokens.add(token)
+  }
+
+  _setL1Owned(key, value, ttlMs, ownerSeq = null, writeToken = null) {
     if (ownerSeq != null) {
       this._activeSetOwners.set(key, ownerSeq)
-      this.l1.set(key, value, ttlMs, Date.now(), ownerSeq)
+      this.l1.set(key, value, ttlMs, Date.now(), ownerSeq, writeToken)
     } else {
       this._activeSetOwners.delete(key)
       this._l1WriteSeq += 1
-      this.l1.set(key, value, ttlMs, Date.now(), this._l1WriteSeq)
+      this.l1.set(key, value, ttlMs, Date.now(), this._l1WriteSeq, writeToken)
     }
   }
 
@@ -1353,6 +1406,18 @@ export class MultiTierCacheClient {
   }
 
   async _readL2WithPttl(rKey) {
+    if (typeof this.redis.eval === 'function') {
+      const res = await this._execLua(GET_WITH_PTTL_AND_TOKEN_LUA, [rKey, this._writeTokenRedisKey(rKey)], [])
+      if (res == null || !Array.isArray(res)) {
+        return { raw: null, pttl: -2, writeToken: null }
+      }
+      const pttl = Number(res[1])
+      return {
+        raw: res[0] ?? null,
+        pttl: Number.isFinite(pttl) ? pttl : -1,
+        writeToken: res[2] ? String(res[2]) : null,
+      }
+    }
     if (typeof this.redis.pipeline === 'function') {
       const pipe = this.redis.pipeline()
       pipe.get(rKey)
@@ -1361,14 +1426,14 @@ export class MultiTierCacheClient {
       const [getErr, raw] = results?.[0] || []
       const [pttlErr, pttl] = results?.[1] || []
       if (getErr) throw getErr
-      return { raw: raw ?? null, pttl: !pttlErr && typeof pttl === 'number' ? pttl : -1 }
+      return { raw: raw ?? null, pttl: !pttlErr && typeof pttl === 'number' ? pttl : -1, writeToken: null }
     }
     const raw = await this.redis.get(rKey)
     let pttl = -1
     if (raw != null && typeof this.redis.pttl === 'function') {
       pttl = await this.redis.pttl(rKey)
     }
-    return { raw: raw ?? null, pttl: typeof pttl === 'number' ? pttl : -1 }
+    return { raw: raw ?? null, pttl: typeof pttl === 'number' ? pttl : -1, writeToken: null }
   }
 
   async get(key, { useL2 = true, prefixes = null, maxL1TtlMs = null } = {}) {
@@ -1392,9 +1457,13 @@ export class MultiTierCacheClient {
         if (!rKey || !this.hasRedis || this._invalidationEpoch !== epBefore || this._isKeyL2Skipped(key)) {
           return { hit: false, value: undefined, tier: null }
         }
-        const { raw, pttl } = await this._readL2WithPttl(rKey)
+        const { raw, pttl, writeToken = null } = await this._readL2WithPttl(rKey)
         this._recordRedisSuccess()
-        if (this._invalidationEpoch !== epBefore || this._isKeyL2Skipped(key)) {
+        if (
+          this._invalidationEpoch !== epBefore ||
+          this._isKeyL2Skipped(key) ||
+          (writeToken && this._abortedWriteTokens.has(writeToken))
+        ) {
           return { hit: false, value: undefined, tier: null }
         }
         if (raw != null) {
@@ -1404,14 +1473,14 @@ export class MultiTierCacheClient {
           } catch {
             // Active self-heal on corrupted JSON in Redis
             this.l2Errors += 1
-            this.redis.del(rKey).catch(() => {})
+            this.redis.del(rKey, this._writeTokenRedisKey(rKey)).catch(() => {})
             return { hit: false, value: undefined, tier: null }
           }
           this.l2Hits += 1
           const cap = Math.max(500, Number(maxL1TtlMs) || Math.min(this.cacheConfig.defaultTtlMs, 30_000))
           if (pttl !== -2) {
             const backfillTtl = pttl > 0 ? Math.min(pttl, cap) : cap
-            this._setL1Owned(key, parsed, backfillTtl)
+            this._setL1Owned(key, parsed, backfillTtl, null, writeToken)
           }
           return { hit: true, value: parsed, tier: 'l2', pttlMs: pttl > 0 ? pttl : null }
         }
@@ -1423,42 +1492,25 @@ export class MultiTierCacheClient {
     return { hit: false, value: undefined, tier: null }
   }
 
-  async _cleanupAbortedSetWrite(key, rKey, encoded, mySeq = null) {
+  async _cleanupAbortedSetWrite(key, rKey, encoded, mySeq = null, writeToken = null) {
     const stillOwner = mySeq != null && this._activeSetOwners.get(key) === mySeq
-    if (mySeq != null) {
-      this.l1.deleteIfWriteSeq(key, mySeq)
-    }
-    if (!rKey || !this.hasRedis) return
-    const skipped = this._isKeyL2Skipped(key)
-    if (!skipped && !stillOwner) {
-      const curL1 = this.l1.map.get(key)
-      if (
-        curL1 &&
-        (mySeq == null || curL1.writeSeq !== mySeq) &&
-        !(curL1.expiresAt > 0 && curL1.expiresAt <= Date.now())
-      ) {
-        try {
-          if (JSON.stringify(curL1.value) === encoded) return
-        } catch {}
-      }
-    }
-    try {
-      if (typeof this.redis.eval === 'function') {
-        await this._execLua(RELEASE_LOCK_LUA, [rKey], [encoded])
-        this._recordRedisSuccess()
-      } else if (typeof this.redis.get === 'function' && typeof this.redis.del === 'function') {
-        const cur = await this.redis.get(rKey)
-        if (cur === encoded) {
+    if (writeToken) this._recordAbortedWriteToken(writeToken)
+    this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
+    if (rKey && this.hasRedis) {
+      try {
+        if (typeof this.redis.eval === 'function' && writeToken) {
+          const wtKey = this._writeTokenRedisKey(rKey)
+          await this._execLua(DEL_IF_TOKEN_LUA, [rKey, wtKey], [writeToken, encoded])
+          this._recordRedisSuccess()
+        } else if (stillOwner && typeof this.redis.del === 'function') {
           await this.redis.del(rKey)
+          this._recordRedisSuccess()
         }
-        this._recordRedisSuccess()
-      } else if (stillOwner && typeof this.redis.del === 'function') {
-        await this.redis.del(rKey)
-        this._recordRedisSuccess()
+      } catch {
+        this._recordRedisFailure()
       }
-    } catch {
-      this._recordRedisFailure()
     }
+    this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
   }
 
   async set(
@@ -1490,37 +1542,47 @@ export class MultiTierCacheClient {
       if (this._isKeyL2Skipped(key)) return false
       this._l1WriteSeq += 1
       const mySeq = this._l1WriteSeq
-      this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+      const writeToken = `${this.instanceId}:${mySeq}`
+      this._setL1Owned(key, value, effectiveL1Ttl, mySeq, writeToken)
       let expectedEp = epStart
+      let rKey = null
+      let encoded = null
+      let redisSetDispatched = false
       try {
         if (useL2 && this.hasRedis && effectiveTtl > 0) {
-          const encoded = JSON.stringify(value)
+          encoded = JSON.stringify(value)
           const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
           const { ok: flushedOk, selfEpochBumps } = await this._flushPendingPrefixBumpsWithCount(keyPrefixes)
           expectedEp = epStart + selfEpochBumps
           if (!flushedOk) {
             if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
-              this.l1.deleteIfWriteSeq(key, mySeq)
+              this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
             }
             return false
           }
           if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
-            this.l1.deleteIfWriteSeq(key, mySeq)
+            this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
             return false
           }
-          const rKey = await this._resolveRedisKeyChecked(key, prefixes)
+          rKey = await this._resolveRedisKeyChecked(key, prefixes)
           if (!rKey || !this.hasRedis || this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
-            this.l1.deleteIfWriteSeq(key, mySeq)
+            this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
             return false
           }
-          await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
+          redisSetDispatched = true
+          if (typeof this.redis.eval === 'function') {
+            const wtKey = this._writeTokenRedisKey(rKey)
+            await this._execLua(SET_WITH_TOKEN_LUA, [rKey, wtKey], [encoded, String(effectiveTtl), writeToken])
+          } else {
+            await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
+          }
           this._recordRedisSuccess()
           if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
-            await this._cleanupAbortedSetWrite(key, rKey, encoded, mySeq)
+            await this._cleanupAbortedSetWrite(key, rKey, encoded, mySeq, writeToken)
             return false
           }
           if (selfEpochBumps > 0 && this._activeSetOwners.get(key) === mySeq) {
-            this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
+            this._setL1Owned(key, value, effectiveL1Ttl, mySeq, writeToken)
           }
           return true
         }
@@ -1528,7 +1590,11 @@ export class MultiTierCacheClient {
       } catch {
         this._recordRedisFailure()
         if (this._invalidationEpoch !== expectedEp || this._isKeyL2Skipped(key)) {
-          this.l1.deleteIfWriteSeq(key, mySeq)
+          if (redisSetDispatched && rKey && encoded != null) {
+            await this._cleanupAbortedSetWrite(key, rKey, encoded, mySeq, writeToken)
+          } else {
+            this.l1.deleteIfOwnedOrToken(key, mySeq, writeToken)
+          }
         }
         return false
       } finally {
@@ -1565,13 +1631,18 @@ export class MultiTierCacheClient {
         const encoded = JSON.stringify(value)
         const rKey = expectedVersion ? expectedVersion.rKey : await this._resolveRedisKeyChecked(key, prefixes)
         if (!rKey || !this.hasRedis || this._invalidationEpoch !== invEp) return false
+        this._l1WriteSeq += 1
+        const writeToken = `${this.instanceId}:${this._l1WriteSeq}`
+        const wtKey = this._writeTokenRedisKey(rKey)
         const res = await this.redis.eval(
           SET_IF_GEN_LUA,
-          1 + versionKeys.length,
+          2 + versionKeys.length,
           rKey,
+          wtKey,
           ...versionKeys,
           encoded,
           effectiveTtl,
+          writeToken,
           ...expectedVals,
         )
         this._recordRedisSuccess()
@@ -1579,11 +1650,11 @@ export class MultiTierCacheClient {
           return false
         }
         if (this._invalidationEpoch !== invEp) {
-          await this._cleanupAbortedSetWrite(key, rKey, encoded, null)
+          await this._cleanupAbortedSetWrite(key, rKey, encoded, null, writeToken)
           return false
         }
         this._l2SkipKeysUntil.delete(key)
-        this._setL1Owned(key, value, effectiveL1Ttl)
+        this._setL1Owned(key, value, effectiveL1Ttl, null, writeToken)
         return true
       } catch {
         this._recordRedisFailure()
@@ -1816,18 +1887,22 @@ export class MultiTierCacheClient {
                 const defaultTag = this._computeEpochTagLocal(k, null)
                 targets.add(defaultTag ? `${this.prefix}v:${defaultTag}:${k}` : this._redisKey(k))
               }
-              const rKeys = [...targets]
+              const rKeys = []
+              for (const candidate of targets) {
+                rKeys.push(candidate, this._writeTokenRedisKey(candidate))
+              }
+              const uniqueRKeys = [...new Set(rKeys)]
               const genKey = ver.versionKeys[0] || `${this.prefix}gen:${k}`
               const epochKeys = ver.versionKeys.slice(1)
               const expectedEpochs = ver.expectedVersions.slice(1)
               const invRes = await this.redis.eval(
                 INVALIDATE_KEY_WITH_GEN_LUA,
-                1 + rKeys.length + epochKeys.length,
+                1 + uniqueRKeys.length + epochKeys.length,
                 genKey,
-                ...rKeys,
+                ...uniqueRKeys,
                 ...epochKeys,
                 String(KEY_GEN_TTL_MS),
-                String(rKeys.length),
+                String(uniqueRKeys.length),
                 ...expectedEpochs,
               )
               if (invRes == null) {
@@ -1848,7 +1923,11 @@ export class MultiTierCacheClient {
             if (keyEpochPrefixes) {
               targets.add(await this.resolveRedisKey(k))
             }
-            await this.redis.del(...targets)
+            const delTargets = []
+            for (const candidate of targets) {
+              delTargets.push(candidate, this._writeTokenRedisKey(candidate))
+            }
+            await this.redis.del(...delTargets)
             this._recordRedisSuccess()
           }
         } catch {
@@ -2391,6 +2470,7 @@ export class MultiTierCacheClient {
     this._l2SkipKeysUntil.clear()
     this._l2SkipAllUntil = 0
     this._activeSetOwners.clear()
+    this._abortedWriteTokens.clear()
     if (this.redisSub) {
       try {
         await this.redisSub.quit()

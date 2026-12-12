@@ -265,14 +265,48 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         return g
       }
-      // Atomic generation/epoch-guarded L2 backfill SET
+      // Atomic generation/epoch-guarded L2 backfill SET (keys: [rKey, wtKey, ...versionKeys])
       if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
-        for (let i = 1; i < keys.length; i += 1) {
+        for (let i = 2; i < keys.length; i += 1) {
           const cur = (await this.get(keys[i])) ?? '0'
           if (String(cur) !== String(args[i + 1])) return 0
         }
         await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        if (keys[1]) {
+          await this.set(keys[1], args[2], 'PX', Number(args[1]))
+        }
         return 1
+      }
+      // Atomic value + write-token SET (keys: [rKey, wtKey], args: [val, px, token])
+      if (
+        script.includes("redis.call('SET', KEYS[1]") &&
+        script.includes("redis.call('SET', KEYS[2]") &&
+        !script.includes("redis.call('GET', KEYS[i])")
+      ) {
+        await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        await this.set(keys[1], args[2], 'PX', Number(args[1]))
+        return 1
+      }
+      // Atomic GET + PTTL + write-token (keys: [rKey, wtKey])
+      if (script.includes("redis.call('PTTL', KEYS[1])") && script.includes("redis.call('GET', KEYS[2])")) {
+        const val = await this.get(keys[0])
+        if (val == null) return null
+        const pttl = await this.pttl(keys[0])
+        const wt = (await this.get(keys[1])) || ''
+        return [val, String(pttl), wt]
+      }
+      // Atomic token-guarded cleanup DEL (keys: [rKey, wtKey], args: [token, expectedJson])
+      if (script.includes("redis.call('GET', KEYS[2]) == ARGV[1]") && script.includes("redis.call('DEL', KEYS[1])")) {
+        const curWt = await this.get(keys[1])
+        if (curWt === String(args[0])) {
+          const curVal = await this.get(keys[0])
+          await this.del(keys[1])
+          if (curVal === String(args[1])) {
+            return await this.del(keys[0])
+          }
+          return 0
+        }
+        return 0
       }
       // Billing accumulate dirty usage (with _op: idempotency against delta & inflight hashes)
       if (
@@ -3112,17 +3146,22 @@ return g
         assert.equal(balNext, 45, 'executed balance Lua must return Redis total despite unrelated mid-Lua invalidation')
         assert.equal(clientC.l1.get('billing:bal:u_r19_bal').hit, false)
 
-        // 11i. Round-20: L1 write ownership across self-bump/failed flush and evalLuaVersioned retry on pre-dispatch epoch abort
+        // 11i. Round-20/21/22: L1 write ownership, post-SET write-token cleanup, backfill fencing, and evalLuaVersioned retry
         const origRedisSet11i = clientC.redis.set.bind(clientC.redis)
         const origFlush11i = clientC._flushPendingPrefixBumpsWithCount.bind(clientC)
         const origMget11i = clientC.redis.mget.bind(clientC.redis)
+        const origReadL211i = clientC._readL2WithPttl.bind(clientC)
         try {
           // 1) Self-bump set A must not overwrite concurrent newer set B in L1
           clientC._markPrefixPendingLocal('dash:', true)
           let raceTriggered11i = false
-          clientC.redis.set = async (...setArgs) => {
-            const out = await origRedisSet11i(...setArgs)
-            if (!raceTriggered11i && String(setArgs[0] || '').includes('dash:r20_owner_race')) {
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await mockBillingEval(script, numKeys, ...rest)
+            if (
+              !raceTriggered11i &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes('dash:r20_owner_race')
+            ) {
               raceTriggered11i = true
               const okB = await clientC.set('dash:r20_owner_race', { v: 'newer_B' }, { prefixes: ['dash:'] })
               assert.equal(okB, true, 'concurrent set B must succeed')
@@ -3130,7 +3169,7 @@ return g
             return out
           }
           const okA = await clientC.set('dash:r20_owner_race', { v: 'older_A' }, { prefixes: ['dash:'] })
-          clientC.redis.set = origRedisSet11i
+          clientC.redis.eval = mockBillingEval
           assert.equal(okA, true, 'set A must report success after its Redis SET')
           assert.deepEqual(
             clientC.getL1('dash:r20_owner_race'),
@@ -3252,12 +3291,15 @@ return g
           // 4) Round-21: post-SET cleanup must not clobber newer write B (both eval and non-eval mocks)
           if (origEvalsha11h) clientC.redis.evalsha = origEvalsha11h
           else delete clientC.redis.evalsha
-          clientC.redis.eval = origEval11h
 
           let postRaceFired = false
-          clientC.redis.set = async (...setArgs) => {
-            const out = await origRedisSet11i(...setArgs)
-            if (!postRaceFired && String(setArgs[0] || '').includes('dash:r21_post_set_race')) {
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (
+              !postRaceFired &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes('dash:r21_post_set_race')
+            ) {
               postRaceFired = true
               clientC._handleRemoteInvalidation(
                 JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
@@ -3268,7 +3310,7 @@ return g
             return out
           }
           const postRaceOk = await clientC.set('dash:r21_post_set_race', { v: 'older_A' }, { prefixes: ['dash:'] })
-          clientC.redis.set = origRedisSet11i
+          clientC.redis.eval = origEval11h
           assert.equal(postRaceOk, false)
           assert.deepEqual(clientC.getL1('dash:r21_post_set_race').value, { v: 'newer_B' })
           const postRaceRKey = await clientC.resolveRedisKey('dash:r21_post_set_race', ['dash:'])
@@ -3276,9 +3318,13 @@ return g
 
           // Identical-payload concurrent B survives post-SET cleanup in both L1 and Redis
           let postSameFired = false
-          clientC.redis.set = async (...setArgs) => {
-            const out = await origRedisSet11i(...setArgs)
-            if (!postSameFired && String(setArgs[0] || '').includes('dash:r21_post_set_same')) {
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (
+              !postSameFired &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes('dash:r21_post_set_same')
+            ) {
               postSameFired = true
               clientC._handleRemoteInvalidation(
                 JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
@@ -3289,7 +3335,7 @@ return g
             return out
           }
           assert.equal(await clientC.set('dash:r21_post_set_same', { v: 'same' }, { prefixes: ['dash:'] }), false)
-          clientC.redis.set = origRedisSet11i
+          clientC.redis.eval = origEval11h
           assert.deepEqual(clientC.getL1('dash:r21_post_set_same').value, { v: 'same' })
           const postSameRKey = await clientC.resolveRedisKey('dash:r21_post_set_same', ['dash:'])
           assert.equal(await sharedRedis.get(postSameRKey), JSON.stringify({ v: 'same' }))
@@ -3297,9 +3343,13 @@ return g
           // Solo post-SET invalidation (no concurrent B) removes own stale value from both L1 and Redis
           const postSoloRKey = await clientC.resolveRedisKey('dash:r21_post_set_solo', ['dash:'])
           let postSoloFired = false
-          clientC.redis.set = async (...setArgs) => {
-            const out = await origRedisSet11i(...setArgs)
-            if (!postSoloFired && String(setArgs[0] || '').includes('dash:r21_post_set_solo')) {
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (
+              !postSoloFired &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes('dash:r21_post_set_solo')
+            ) {
               postSoloFired = true
               clientC._handleRemoteInvalidation(
                 JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_all_l2: true }),
@@ -3308,7 +3358,7 @@ return g
             return out
           }
           assert.equal(await clientC.set('dash:r21_post_set_solo', { v: 'solo_stale' }, { prefixes: ['dash:'] }), false)
-          clientC.redis.set = origRedisSet11i
+          clientC.redis.eval = origEval11h
           clientC._l2SkipAllUntil = 0
           assert.equal(clientC.getL1('dash:r21_post_set_solo').hit, false)
           assert.equal(await sharedRedis.get(postSoloRKey), null)
@@ -3381,7 +3431,103 @@ return g
           assert.deepEqual(unavailSkipMeta, { executed: false, value: null, staleL1: false, aborted: true })
           assert.equal(await billingC.recordKeyWindowUsage('k_r21_mget_skip', '1h', 3, 60_000), null)
           assert.equal(clientC.l1.get(mgetSkipKey).hit, false)
+
+          // 6) Round-22: Cross-replica identical-bytes write B survives aborted A cleanup in L1 and Redis
+          clientC.redisReady = true
+          const xrepKey = 'dash:r22_cross_replica'
+          await clientA.get(xrepKey, { prefixes: ['dash:'] })
+          await clientC.get(xrepKey, { prefixes: ['dash:'] })
+          let xrepFired = false
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (!xrepFired && script.includes("redis.call('SET', KEYS[2]") && String(rest[0] || '').includes(xrepKey)) {
+              xrepFired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientB.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+              assert.equal(await clientA.set(xrepKey, { v: 'same_xrep' }, { prefixes: ['dash:'] }), true)
+            }
+            return out
+          }
+          assert.equal(await clientC.set(xrepKey, { v: 'same_xrep' }, { prefixes: ['dash:'] }), false)
+          clientC.redis.eval = origEval11h
+          const xrepRKey = await clientA.resolveRedisKey(xrepKey, ['dash:'])
+          assert.deepEqual(clientA.getL1(xrepKey).value, { v: 'same_xrep' })
+          assert.equal(
+            await sharedRedis.get(xrepRKey),
+            JSON.stringify({ v: 'same_xrep' }),
+            'cross-replica identical-bytes write B must survive A cleanup in Redis',
+          )
+
+          // 7) Round-22: Concurrent read backfilling A's aborted value into L1 before A cleans up
+          const bfBeforeKey = 'dash:r22_backfill_before'
+          let bfBeforeFired = false
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (
+              !bfBeforeFired &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes(bfBeforeKey)
+            ) {
+              bfBeforeFired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientB.instanceId, keys: [bfBeforeKey], prefixes: [] }),
+              )
+              const backfilled = await clientC.get(bfBeforeKey, { prefixes: ['dash:'] })
+              assert.equal(backfilled.hit, true)
+            }
+            return out
+          }
+          assert.equal(await clientC.set(bfBeforeKey, { v: 'stale_bf' }, { prefixes: ['dash:'] }), false)
+          clientC.redis.eval = origEval11h
+          const bfBeforeRKey = await clientC.resolveRedisKey(bfBeforeKey, ['dash:'])
+          assert.equal(clientC.l1.get(bfBeforeKey).hit, false, 'aborted backfilled L1 entry must be cleaned up')
+          assert.equal(await sharedRedis.get(bfBeforeRKey), null, 'aborted backfilled Redis entry must be cleaned up')
+
+          // 8) Round-22: 5-step race - in-flight read fetches A's token before cleanup, pauses, then resumes after cleanup
+          const bfDuringKey = 'dash:r22_backfill_during'
+          const bfDuringRKey = await clientC.resolveRedisKey(bfDuringKey, ['dash:'])
+          let cleanupPromise = null
+          let releaseReader = null
+          let readerPaused = null
+          clientC.redis.eval = async (script, numKeys, ...rest) => {
+            const out = await origEval11h(script, numKeys, ...rest)
+            if (
+              !cleanupPromise &&
+              script.includes("redis.call('SET', KEYS[2]") &&
+              String(rest[0] || '').includes(bfDuringKey)
+            ) {
+              readerPaused = new Promise((resolve) => {
+                releaseReader = resolve
+              })
+              let interceptedRead = false
+              clientC._readL2WithPttl = async (rk) => {
+                const l2 = await origReadL211i(rk)
+                if (!interceptedRead && rk === bfDuringRKey) {
+                  interceptedRead = true
+                  await readerPaused
+                }
+                return l2
+              }
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientB.instanceId, keys: [bfDuringKey], prefixes: [] }),
+              )
+              cleanupPromise = clientC.get(bfDuringKey, { prefixes: ['dash:'] })
+              // Yield so reader fetches { raw, pttl, writeToken } before A finishes cleanup
+              await new Promise((r) => setTimeout(r, 15))
+            }
+            return out
+          }
+          assert.equal(await clientC.set(bfDuringKey, { v: 'stale_race' }, { prefixes: ['dash:'] }), false)
+          clientC.redis.eval = origEval11h
+          releaseReader?.()
+          const inFlightReadOut = await cleanupPromise
+          clientC._readL2WithPttl = origReadL211i
+          assert.equal(inFlightReadOut.hit, false, 'stale in-flight backfill after aborted cleanup must miss')
+          assert.equal(clientC.l1.get(bfDuringKey).hit, false)
+          assert.equal(await sharedRedis.get(bfDuringRKey), null)
         } finally {
+          clientC._readL2WithPttl = origReadL211i
           clientC.redis.set = origRedisSet11i
           clientC._flushPendingPrefixBumpsWithCount = origFlush11i
           clientC.redis.mget = origMget11i
