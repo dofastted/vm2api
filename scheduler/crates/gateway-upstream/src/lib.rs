@@ -4740,19 +4740,20 @@ mod tests {
         cvm_srv.abort();
     }
 
-    async fn assert_inbound_gate_log(
+    async fn run_inbound_gate(
         request_id: &'static str,
         headers: HeaderMap,
         raw_body: &'static [u8],
         status: StatusCode,
-    ) -> (UsageLogRow, serde_json::Value) {
+        log_mode: &'static str,
+    ) -> (serde_json::Value, Arc<MockLogSink>) {
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore {
             routing_raw: serde_json::json!({
                 "compatibility": {
                     "claude_code_only": true,
                     "blocked_clients": { "openclaw": true }
                 },
-                "logging": { "mode": "debug" }
+                "logging": { "mode": log_mode }
             }),
             ..MockFleetStore::default()
         });
@@ -4795,7 +4796,17 @@ mod tests {
         };
         assert_eq!(rendered.status, status);
         let body = serde_json::from_slice(&rendered.body).unwrap();
+        (body, log_sink)
+    }
 
+    async fn assert_inbound_gate_log(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+    ) -> (UsageLogRow, serde_json::Value) {
+        let (body, log_sink) =
+            run_inbound_gate(request_id, headers, raw_body, status, "debug").await;
         let usage_rows = log_sink.usage.lock().unwrap();
         assert_eq!(usage_rows.len(), 1, "missing usage row for {request_id}");
         let usage = &usage_rows[0];
@@ -4851,6 +4862,7 @@ mod tests {
             usage.error_message.as_deref(),
             Some("当前不支持 OpenClaw 客户端调用 Claude 模型。")
         );
+        assert_eq!(usage.has_tools, Some(1));
     }
 
     #[tokio::test]
@@ -4883,6 +4895,47 @@ mod tests {
         assert_eq!(usage.attempt_count, Some(0));
         assert_eq!(usage.upstream_status, None);
         assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.user_agent.as_deref(),
+            Some("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_off_mode_writes_nothing() {
+        // `logging.mode = off` only silences the log: the reject / local probe answer is unchanged.
+        let (body, log_sink) = run_inbound_gate(
+            "req_cco_off",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+            "off",
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (probe, probe_sink) = run_inbound_gate(
+            "req_probe_off",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+            "off",
+        )
+        .await;
+        assert_eq!(probe["content"][0]["text"], "OK");
+        for sink in [&log_sink, &probe_sink] {
+            assert!(sink.usage.lock().unwrap().is_empty());
+            assert!(sink.debug.lock().unwrap().is_empty());
+            assert!(sink.attempts.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
