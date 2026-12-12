@@ -4367,6 +4367,22 @@ test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inb
   assert.equal(parenIr.thinking?.effort, 'xhigh')
 })
 
+test('#3820: Antigravity admits multi-megabyte inline images and rejects malformed base64', () => {
+  const admit = (data) =>
+    validateAntigravityTargetAdmission('gemini', {
+      model: 'gemini-4-neon',
+      contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data } }] }],
+    })
+  const large = 'AAAA'.repeat(1_126_960)
+  assert.doesNotThrow(() => admit(large))
+  for (const invalid of [`${large}===`, 'A=AA', 'AB=', 'abcde', '+-/_', 'abcd!xyz']) {
+    assert.throws(
+      () => admit(invalid),
+      (err) => err.status === 400 && err.code === 'gemini_invalid_request' && err.details?.reason === 'invalid_media',
+    )
+  }
+})
+
 test('IMG-3 & IMG-5: MIME aliasing, uppercase DATA URLs, URL-safe/unpadded base64, assistant turn admission, and single-object Anthropic tool_result media', async () => {
   const { normalizeAcpMime } = await import('../../src/lib/gemini/agy-acp-spec.mjs')
   const { ANTIGRAVITY_INLINE_IMAGE_MIMES, canonicalizeInlineBase64, normalizeGeminiMediaMime } = await import(
