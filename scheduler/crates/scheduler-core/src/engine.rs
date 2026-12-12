@@ -112,6 +112,16 @@ impl SelectionProbeBudget {
         true
     }
 
+    /// `true` when `node_key` may be probed while still keeping at least one slot
+    /// in the R8 budget reserved for `fallback` if `fallback` has not yet been probed.
+    fn can_probe_preserving_fallback(&self, node_key: &NodeKey, fallback: &NodeKey) -> bool {
+        if self.probed.contains(node_key) {
+            return true;
+        }
+        let reserve = usize::from(!self.probed.contains(fallback));
+        self.probed.len().saturating_add(reserve) < SELECTION_PROBE_LIMIT
+    }
+
     fn used(&self) -> usize {
         self.probed.len()
     }
@@ -3581,6 +3591,12 @@ impl SchedulerEngine {
                                             Some(&mut peer_explain),
                                         );
                                         for peer in ranked_peers {
+                                            if !probe_budget.can_probe_preserving_fallback(
+                                                &peer.node_key,
+                                                &home_node_key,
+                                            ) {
+                                                break;
+                                            }
                                             if let Some(slot) = self.try_reserve_candidate(
                                                 &mut probe_budget,
                                                 &mut peer_explain,

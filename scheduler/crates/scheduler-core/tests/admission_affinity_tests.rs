@@ -8251,3 +8251,66 @@ async fn jev_downgrade_ewma_escape_preserves_machine_home_and_never_pollutes_l2(
         "JEV downgrade EWMA escape + commit must NEVER pollute L2 machine_sticks"
     );
 }
+
+#[tokio::test]
+async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback() {
+    let mut member_specs: Vec<(String, String)> =
+        vec![("claude_vm:vm_home".to_owned(), "vm_home".to_owned())];
+    let mut nodes = vec![escape_node("claude_vm:vm_home", "vm_home", 8)];
+    for i in 0..64 {
+        let key = format!("claude_vm:vm_p{i:02}");
+        let id = format!("vm_p{i:02}");
+        let mut peer = escape_node(&key, &id, 8);
+        peer.capacity.max_subagents_per_session = Some(0);
+        nodes.push(peer);
+        member_specs.push((key, id));
+    }
+    let refs: Vec<(&str, &str)> = member_specs
+        .iter()
+        .map(|(k, id)| (k.as_str(), id.as_str()))
+        .collect();
+    let mut pool = escape_pool("p_r7_r8", &refs);
+    pool.slot_switch_enqueue_buffer_ms = 1;
+    let eng = boot_escape_engine(vec![pool], nodes);
+
+    pin_session_with_ttft(
+        &eng,
+        "p_r7_r8",
+        "claude_vm:vm_home",
+        "s-r7-r8",
+        None,
+        Some(40_000),
+    )
+    .await;
+
+    let mut turn2 = base_req(
+        "s-r7-r8-t2",
+        "p_r7_r8",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-r7-r8",
+        None,
+    );
+    turn2.parent_session_id = Some(CompactString::const_new("parent-r7-r8"));
+    turn2.no_queue = true;
+
+    let resp = eng
+        .acquire(turn2)
+        .await
+        .expect("healthy L1 home must still have 1 reserved probe slot for fallback");
+    assert_eq!(resp.selected_node.node_key, "claude_vm:vm_home");
+    assert_eq!(resp.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    assert!(resp.explain.sticky_escape.is_none());
+    assert!(resp.explain.probe_budget_used <= 64);
+    assert_eq!(resp.explain.probe_budget_used, 64);
+
+    let l1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        pool_id: Some(CompactString::const_new("p_r7_r8")),
+        session_id: Some(CompactString::const_new("s-r7-r8")),
+        ..Default::default()
+    });
+    assert_eq!(l1.bindings.len(), 1);
+    assert_eq!(l1.bindings[0].node_key, "claude_vm:vm_home");
+    release_ok(&eng, &resp.lease_id);
+}
