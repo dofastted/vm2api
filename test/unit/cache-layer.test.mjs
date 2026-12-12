@@ -3698,6 +3698,224 @@ return g
           assert.deepEqual((await clientC.get(customKey, { prefixes: ['customr24:'] })).value, {
             v: 'fresh_custom_r24',
           })
+
+          // 12) Round-25: Bare (prefixless) keys overflowing _pendingKeyInvalidations escalate __bare__ prefix
+          // and survive skip TTL expiry + reconnect + offline gating
+          const bareFifoKey = 'bare_r25_0'
+          await clientA.set(bareFifoKey, { v: 'stale_bare_fifo' })
+          const bareFifoRKey = await clientA.resolveRedisKey(bareFifoKey)
+          for (let i = 0; i <= 256; i += 1) {
+            clientC._handleRemoteInvalidation(
+              JSON.stringify({
+                origin: clientA.instanceId,
+                keys: [`bare_r25_${i}`],
+                prefixes: [],
+                bypass_l2_keys: [`bare_r25_${i}`],
+              }),
+            )
+          }
+          assert.equal(clientC._pendingKeyInvalidations.has(bareFifoKey), false)
+          assert.equal(clientC._epochs.get('__bare__')?.pendingRedisBump, true)
+          clientC._l2SkipKeysUntil.delete(bareFifoKey)
+          clientC._invalidateAllLocalAfterReconnect('bare_fifo_reconnect')
+          assert.equal(clientC.isKeySkipped(bareFifoKey), true)
+          clientC.redisReady = false
+          assert.equal((await clientC.get(bareFifoKey)).hit, false)
+          clientC.redisReady = true
+          assert.equal((await clientC.get(bareFifoKey)).hit, false)
+          assert.equal(Number((await sharedRedis.get('vm2api:epoch:__bare__')) || 0) >= 1, true)
+          assert.notEqual(await sharedRedis.get(bareFifoRKey), null)
+          assert.equal(await clientC.set(bareFifoKey, { v: 'fresh_bare_fifo' }), true)
+          assert.deepEqual((await clientC.get(bareFifoKey)).value, { v: 'fresh_bare_fifo' })
+
+          // Prefixless bypass_all_l2 also fences bare keys across skip expiry + reconnect via __bare__
+          const bareGlobalKey = 'bare_r25_global'
+          await clientA.set(bareGlobalKey, { v: 'stale_bare_global' })
+          clientC._pendingKeyInvalidations.clear()
+          clientC._handleRemoteInvalidation(
+            JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_all_l2: true }),
+          )
+          clientC._l2SkipAllUntil = 0
+          clientC._invalidateAllLocalAfterReconnect('bare_global_reconnect')
+          assert.equal(clientC.isKeySkipped(bareGlobalKey), true)
+          assert.equal((await clientC.get(bareGlobalKey)).hit, false)
+          assert.equal(await clientC.set(bareGlobalKey, { v: 'fresh_bare_global' }), true)
+          assert.deepEqual((await clientC.get(bareGlobalKey)).value, { v: 'fresh_bare_global' })
+          clientC._globalBypassSeq = 0
+          for (const e of clientC._epochs.values()) {
+            e.pendingRedisBump = false
+            e.speculativeEpoch = null
+            e.epoch = e.confirmedEpoch
+          }
+
+          // 13) Round-25: Paused getOrLoad & getOrSetSWR (foreground + background SWR) reject stale loads after silent peer invalidate
+          const loadKey = 'dash:r25_get_or_load'
+          await clientC.get(loadKey, { prefixes: ['dash:'] })
+          let enterLoad
+          let releaseLoad
+          const enteredLoad = new Promise((r) => {
+            enterLoad = r
+          })
+          const gateLoad = new Promise((r) => {
+            releaseLoad = r
+          })
+          const loadPromise = clientC.getOrLoad(
+            loadKey,
+            async () => {
+              enterLoad()
+              await gateLoad
+              return { v: 'stale_loader_val' }
+            },
+            { prefixes: ['dash:'], ttlMs: 30_000 },
+          )
+          await enteredLoad
+          // Peer invalidates WITHOUT notifying clientC yet
+          await clientA.invalidate({ prefixes: ['dash:'], broadcast: false })
+          releaseLoad()
+          assert.deepEqual(await loadPromise, { v: 'stale_loader_val' })
+          assert.equal(clientC.getL1(loadKey).hit, false, 'stale getOrLoad must not populate L1')
+          assert.equal(
+            (await clientA.get(loadKey, { prefixes: ['dash:'] })).hit,
+            false,
+            'stale getOrLoad must not pollute new-epoch Redis L2',
+          )
+
+          // Foreground getOrSetSWR (bypass: true) paused across silent peer invalidate
+          const swrFgKey = 'dash:r25_swr_fg'
+          let enterSwrFg
+          let releaseSwrFg
+          const enteredSwrFg = new Promise((r) => {
+            enterSwrFg = r
+          })
+          const gateSwrFg = new Promise((r) => {
+            releaseSwrFg = r
+          })
+          const swrFgP = clientC.getOrSetSWR(
+            swrFgKey,
+            async () => {
+              enterSwrFg()
+              await gateSwrFg
+              return { v: 'stale_swr_fg' }
+            },
+            { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, bypass: true },
+          )
+          await enteredSwrFg
+          await clientA.invalidate({ prefixes: ['dash:'], broadcast: false })
+          releaseSwrFg()
+          await swrFgP
+          assert.equal(clientC.getL1(swrFgKey).hit, false, 'stale fg getOrSetSWR must not populate L1')
+          assert.equal((await clientA.get(swrFgKey, { prefixes: ['dash:'] })).hit, false)
+
+          // Background SWR refresh paused across silent peer invalidate
+          const swrBgKey = 'dash:r25_swr_bg'
+          await clientC.set(
+            swrBgKey,
+            { v: 'seed_swr_bg', ts: Date.now() - 5_000 },
+            { prefixes: ['dash:'], ttlMs: 30_000 },
+          )
+          let enterSwrBg
+          let releaseSwrBg
+          const enteredSwrBg = new Promise((r) => {
+            enterSwrBg = r
+          })
+          const gateSwrBg = new Promise((r) => {
+            releaseSwrBg = r
+          })
+          const staleRet = await clientC.getOrSetSWR(
+            swrBgKey,
+            async () => {
+              enterSwrBg()
+              await gateSwrBg
+              return { v: 'stale_swr_bg' }
+            },
+            { prefixes: ['dash:'], ttlMs: 30_000, freshTtlMs: 1_000, now: Date.now() },
+          )
+          assert.equal(staleRet, 'seed_swr_bg')
+          await enteredSwrBg
+          const bgRefreshPromise = clientC.swrRefreshing.get(swrBgKey)?.promise
+          await clientA.invalidate({ prefixes: ['dash:'], broadcast: false })
+          releaseSwrBg()
+          await bgRefreshPromise
+          assert.equal(
+            (await clientA.get(swrBgKey, { prefixes: ['dash:'] })).hit,
+            false,
+            'stale background SWR refresh must not populate new-epoch Redis L2',
+          )
+
+          // 14) Round-25: PTTL === 0 and null/error PTTL skip L1 backfill while explicit PTTL === -1 keeps cap
+          const pttlZeroKey = 'dash:r25_pttl_zero'
+          const origMulti11i = sharedRedis.multi.bind(sharedRedis)
+          await clientA.set(pttlZeroKey, { v: 'zero_pttl' }, { prefixes: ['dash:'], ttlMs: 30_000 })
+          clientC.l1.delete(pttlZeroKey)
+          sharedRedis.multi = () => ({
+            get(k) {
+              this._k = k
+              return this
+            },
+            pttl() {
+              return this
+            },
+            async exec() {
+              return [
+                [null, sharedRedis.store.get(this._k)?.value ?? null],
+                [null, 0],
+              ]
+            },
+          })
+          const zeroHit = await clientC.get(pttlZeroKey, { prefixes: ['dash:'] })
+          assert.equal(zeroHit.hit, true)
+          assert.deepEqual(zeroHit.value, { v: 'zero_pttl' })
+          assert.equal(zeroHit.pttlMs, null)
+          assert.equal(clientC.getL1(pttlZeroKey).hit, false, 'PTTL === 0 must not backfill L1')
+
+          // PTTL error in MULTI/EXEC also returns L2 hit without backfilling L1
+          sharedRedis.multi = () => ({
+            get(k) {
+              this._k = k
+              return this
+            },
+            pttl() {
+              return this
+            },
+            async exec() {
+              return [
+                [null, sharedRedis.store.get(this._k)?.value ?? null],
+                [new Error('pttl failed'), null],
+              ]
+            },
+          })
+          const errHit = await clientC.get(pttlZeroKey, { prefixes: ['dash:'] })
+          assert.equal(errHit.hit, true)
+          assert.equal(clientC.getL1(pttlZeroKey).hit, false, 'failed PTTL must not backfill L1')
+          sharedRedis.multi = origMulti11i
+
+          // Missing pttl() method in non-multi fallback also skips L1 backfill
+          const noPttlClient = new MultiTierCacheClient({ enablePubSub: false })
+          try {
+            const npStore = new Map()
+            npStore.set(`${noPttlClient.prefix}dash:r25_no_pttl`, JSON.stringify({ v: 'np' }))
+            noPttlClient.redisReady = true
+            noPttlClient.redis = {
+              get: async (k) => npStore.get(k) ?? null,
+              mget: async (...ks) => ks.map((k) => npStore.get(k) ?? null),
+            }
+            const npRes = await noPttlClient.get('dash:r25_no_pttl', { prefixes: ['dash:'] })
+            assert.equal(npRes.hit, true)
+            assert.equal(noPttlClient.getL1('dash:r25_no_pttl').hit, false, 'missing pttl() must not backfill L1')
+          } finally {
+            await noPttlClient.close()
+          }
+
+          // Explicit PERSIST (pttl === -1) still backfills L1 up to maxL1TtlMs
+          const persistPttlKey = 'dash:r25_pttl_persist'
+          const persistPttlRKey = await clientA.resolveRedisKey(persistPttlKey, ['dash:'])
+          await sharedRedis.set(persistPttlRKey, JSON.stringify({ v: 'persist_ok' }))
+          clientC.l1.delete(persistPttlKey)
+          const persistHit = await clientC.get(persistPttlKey, { prefixes: ['dash:'], maxL1TtlMs: 2500 })
+          assert.equal(persistHit.hit, true)
+          assert.deepEqual(persistHit.value, { v: 'persist_ok' })
+          assert.equal(persistHit.pttlMs, null)
+          assert.equal(clientC.getL1(persistPttlKey).hit, true, 'explicit PERSIST (pttl === -1) must backfill L1')
         } finally {
           clientC.redis.publish = origPublish11i
           clientC._readL2WithPttl = origReadL211i

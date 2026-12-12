@@ -26,6 +26,7 @@ const DEFAULT_CIRCUIT_COOLDOWNS_MS = [5_000, 10_000, 30_000]
 export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:', 'quota:']
 const RECONNECT_INVALIDATE_PREFIXES = ALL_CACHE_PREFIXES
 const MAX_PENDING_KEY_INVALIDATIONS = 256
+const BARE_KEY_EPOCH_PREFIX = '__bare__'
 const LUA_GUARD_ABORTED = Symbol('lua_guard_aborted')
 
 const RELEASE_LOCK_LUA = `
@@ -166,6 +167,15 @@ export class BoundedLruCache {
 
   deleteByPrefix(prefix) {
     let removed = 0
+    if (prefix === BARE_KEY_EPOCH_PREFIX) {
+      for (const k of this.map.keys()) {
+        if (!k.includes(':')) {
+          this.map.delete(k)
+          removed += 1
+        }
+      }
+      return removed
+    }
     for (const k of this.map.keys()) {
       if (k.startsWith(prefix)) {
         this.map.delete(k)
@@ -806,7 +816,7 @@ export class MultiTierCacheClient {
       }
       if (prefixes.length) {
         for (const [k, entry] of map) {
-          if (prefixes.some((p) => k.startsWith(p))) {
+          if (prefixes.some((p) => (p === BARE_KEY_EPOCH_PREFIX ? !k.includes(':') : k.startsWith(p)))) {
             entry.invalidated = true
             if (removeActive) map.delete(k)
           }
@@ -934,6 +944,12 @@ export class MultiTierCacheClient {
     return [...out].sort()
   }
 
+  /** Return hierarchical/explicit prefixes, falling back to `BARE_KEY_EPOCH_PREFIX` for prefixless keys. */
+  _effectiveKeyPrefixes(key, extraPrefixes = null) {
+    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+    return prefixes.length ? prefixes : [BARE_KEY_EPOCH_PREFIX]
+  }
+
   _isRedisConfigured() {
     return Boolean(this.redis || this.redisConfig?.enabled)
   }
@@ -963,7 +979,7 @@ export class MultiTierCacheClient {
     if (!this._isRedisConfigured()) return
     this._globalBypassSeq += 1
     this.l1.clear()
-    const toMark = new Set(ALL_CACHE_PREFIXES)
+    const toMark = new Set([...ALL_CACHE_PREFIXES, BARE_KEY_EPOCH_PREFIX])
     for (const p of this._epochs.keys()) toMark.add(p)
     for (const p of toMark) {
       this._markPrefixPendingLocal(p, true)
@@ -990,34 +1006,15 @@ export class MultiTierCacheClient {
       this._pendingKeyInvalidations.set(key, { seq, extraPrefixes: cleanExtra })
       return
     }
-    let overflowUnprefixed = false
     while (this._pendingKeyInvalidations.size >= MAX_PENDING_KEY_INVALIDATIONS) {
-      let victimKey = null
-      let victimPrefixes = null
-      for (const [candKey, candEntry] of this._pendingKeyInvalidations) {
-        const extracted = this._extractKeyPrefixes(candKey, candEntry?.extraPrefixes)
-        if (extracted.length > 0) {
-          victimKey = candKey
-          victimPrefixes = extracted
-          break
-        }
+      const oldestKey = this._pendingKeyInvalidations.keys().next().value
+      if (oldestKey === undefined) break
+      const oldestEntry = this._pendingKeyInvalidations.get(oldestKey)
+      this._pendingKeyInvalidations.delete(oldestKey)
+      for (const p of this._effectiveKeyPrefixes(oldestKey, oldestEntry?.extraPrefixes)) {
+        this.l1.deleteByPrefix(p)
+        this._markPrefixPendingLocal(p, true)
       }
-      if (victimKey != null) {
-        this._pendingKeyInvalidations.delete(victimKey)
-        for (const p of victimPrefixes) {
-          this.l1.deleteByPrefix(p)
-          this._markPrefixPendingLocal(p, true)
-        }
-      } else {
-        const oldestKey = this._pendingKeyInvalidations.keys().next().value
-        if (oldestKey === undefined) break
-        this._pendingKeyInvalidations.delete(oldestKey)
-        overflowUnprefixed = true
-        break
-      }
-    }
-    if (overflowUnprefixed) {
-      this._markGlobalBypass(Date.now())
     }
     this._pendingKeyInvalidations.set(key, { seq, extraPrefixes: cleanExtra })
   }
@@ -1266,7 +1263,7 @@ export class MultiTierCacheClient {
     }
     if (!todo.length) return { ok: true, selfEpochBumps: 0 }
 
-    const allPrefixes = [...new Set(todo.flatMap((item) => this._extractKeyPrefixes(item.key, item.mergedExtra)))]
+    const allPrefixes = [...new Set(todo.flatMap((item) => this._effectiveKeyPrefixes(item.key, item.mergedExtra)))]
     const prefRes = await this._flushPendingPrefixBumpsWithCount(allPrefixes)
     let selfEpochBumps = prefRes.selfEpochBumps
     if (!prefRes.ok) return { ok: false, selfEpochBumps }
@@ -1385,8 +1382,7 @@ export class MultiTierCacheClient {
   }
 
   _computeEpochTagLocal(key, extraPrefixes = null) {
-    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
-    if (!prefixes.length) return ''
+    const prefixes = this._effectiveKeyPrefixes(key, extraPrefixes)
     const active = []
     for (const p of prefixes) {
       const ep = this._epochs.get(p)?.epoch || 0
@@ -1397,8 +1393,7 @@ export class MultiTierCacheClient {
   }
 
   async _computeEpochTag(key, extraPrefixes = null) {
-    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
-    if (!prefixes.length) return ''
+    const prefixes = this._effectiveKeyPrefixes(key, extraPrefixes)
     await this._syncEpochsFromRedis(prefixes)
     return this._computeEpochTagLocal(key, extraPrefixes)
   }
@@ -1420,11 +1415,11 @@ export class MultiTierCacheClient {
 
   /** Capture atomic per-key gen + prefix epochs + resolved L2 key via one MGET (returns `null` on error). */
   async readKeyVersion(key, extraPrefixes = null) {
+    const prefixes = this._effectiveKeyPrefixes(key, extraPrefixes)
     if (!this.hasRedis) {
-      if (this._isRedisConfigured() && this._pendingKeyInvalidations.has(key)) return null
+      if (this._isRedisConfigured() && this._hasPendingInvalidationFor(key, prefixes)) return null
       return { rKey: `${this.prefix}${key}`, versionKeys: [], expectedVersions: [] }
     }
-    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
     if (!(await this._flushPendingPrefixBumps(prefixes))) return null
     if (!(await this._flushPendingKeyInvalidations([key], extraPrefixes))) return null
     return this._readKeyVersionRaw(key, extraPrefixes)
@@ -1435,7 +1430,7 @@ export class MultiTierCacheClient {
       return { rKey: `${this.prefix}${key}`, versionKeys: [], expectedVersions: [] }
     }
     try {
-      const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+      const prefixes = this._effectiveKeyPrefixes(key, extraPrefixes)
       const invEpBefore = this._invalidationEpoch
       const versionKeys = [`${this.prefix}gen:${key}`, ...prefixes.map((p) => this._epochRedisKey(p))]
       const vals = await this.redis.mget(...versionKeys)
@@ -1464,7 +1459,7 @@ export class MultiTierCacheClient {
 
   /** Resolve the epoch-versioned Redis key, returning `null` if an epoch refresh fails. */
   async _resolveRedisKeyChecked(key, extraPrefixes = null) {
-    const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+    const prefixes = this._effectiveKeyPrefixes(key, extraPrefixes)
     if (prefixes.length && !(await this._syncEpochsFromRedis(prefixes))) {
       return null
     }
@@ -1567,7 +1562,7 @@ export class MultiTierCacheClient {
   }
 
   isKeySkipped(key) {
-    return this._isKeyL2Skipped(key) || this._hasPendingInvalidationFor(key, this._extractKeyPrefixes(key))
+    return this._isKeyL2Skipped(key) || this._hasPendingInvalidationFor(key, this._effectiveKeyPrefixes(key))
   }
 
   _setL1Owned(key, value, ttlMs, ownerSeq = null) {
@@ -1598,14 +1593,18 @@ export class MultiTierCacheClient {
       const [getErr, raw] = results[0] || []
       const [pttlErr, pttl] = results[1] || []
       if (getErr) throw getErr
-      return { raw: raw ?? null, pttl: !pttlErr && typeof pttl === 'number' ? pttl : -1 }
+      return {
+        raw: raw ?? null,
+        pttl: !pttlErr && typeof pttl === 'number' && Number.isFinite(pttl) ? pttl : null,
+      }
     }
     const raw = await this.redis.get(rKey)
-    let pttl = -1
+    let pttl = null
     if (raw != null && typeof this.redis.pttl === 'function') {
-      pttl = await this.redis.pttl(rKey)
+      const p = await this.redis.pttl(rKey)
+      if (typeof p === 'number' && Number.isFinite(p)) pttl = p
     }
-    return { raw: raw ?? null, pttl: typeof pttl === 'number' ? pttl : -1 }
+    return { raw: raw ?? null, pttl }
   }
 
   async get(key, { useL2 = true, prefixes = null, maxL1TtlMs = null } = {}) {
@@ -1617,7 +1616,7 @@ export class MultiTierCacheClient {
     }
 
     if (useL2 && this.hasRedis) {
-      const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
+      const keyPrefixes = this._effectiveKeyPrefixes(key, prefixes)
       if (!(await this._flushPendingPrefixBumps(keyPrefixes))) {
         return { hit: false, value: undefined, tier: null }
       }
@@ -1661,11 +1660,12 @@ export class MultiTierCacheClient {
           }
           this.l2Hits += 1
           const cap = Math.max(500, Number(maxL1TtlMs) || Math.min(this.cacheConfig.defaultTtlMs, 30_000))
-          if (pttl !== -2) {
-            const backfillTtl = pttl > 0 ? Math.min(pttl, cap) : cap
-            this._setL1Owned(key, parsed, backfillTtl)
+          if (pttl != null && pttl > 0) {
+            this._setL1Owned(key, parsed, Math.min(pttl, cap))
+          } else if (pttl === -1) {
+            this._setL1Owned(key, parsed, cap)
           }
-          return { hit: true, value: parsed, tier: 'l2', pttlMs: pttl > 0 ? pttl : null }
+          return { hit: true, value: parsed, tier: 'l2', pttlMs: pttl != null && pttl > 0 ? pttl : null }
         }
         this.l2Misses += 1
       } catch {
@@ -1698,11 +1698,11 @@ export class MultiTierCacheClient {
         : effectiveTtl
     const isGuarded = expectedVersion != null || expectedGen != null || expectedInvalidationEpoch != null
     const invEp = expectedInvalidationEpoch != null ? expectedInvalidationEpoch : this._invalidationEpoch
+    const keyPrefixes = this._effectiveKeyPrefixes(key, prefixes)
 
     if (!isGuarded) {
       const epStart = this._invalidationEpoch
       if (this._isKeyL2Skipped(key)) return false
-      const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
       this._l1WriteSeq += 1
       const mySeq = this._l1WriteSeq
       this._setL1Owned(key, value, effectiveL1Ttl, mySeq)
@@ -1813,7 +1813,7 @@ export class MultiTierCacheClient {
       }
     }
 
-    if (this._invalidationEpoch !== invEp || this._pendingKeyInvalidations.has(key)) return false
+    if (this._invalidationEpoch !== invEp || this._hasPendingInvalidationFor(key, keyPrefixes)) return false
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
       if (typeof this.redis.eval !== 'function') {
         return false
@@ -1839,7 +1839,12 @@ export class MultiTierCacheClient {
       try {
         const encoded = JSON.stringify(value)
         const rKey = expectedVersion ? expectedVersion.rKey : await this._resolveRedisKeyChecked(key, prefixes)
-        if (!rKey || !this.hasRedis || this._invalidationEpoch !== invEp || this._pendingKeyInvalidations.has(key)) {
+        if (
+          !rKey ||
+          !this.hasRedis ||
+          this._invalidationEpoch !== invEp ||
+          this._hasPendingInvalidationFor(key, keyPrefixes)
+        ) {
           return false
         }
         const res = await this.redis.eval(
@@ -1855,7 +1860,7 @@ export class MultiTierCacheClient {
         if (Number(res) !== 1) {
           return false
         }
-        if (this._invalidationEpoch !== invEp || this._pendingKeyInvalidations.has(key)) {
+        if (this._invalidationEpoch !== invEp || this._hasPendingInvalidationFor(key, keyPrefixes)) {
           return false
         }
         this._l2SkipKeysUntil.delete(key)
@@ -1866,7 +1871,13 @@ export class MultiTierCacheClient {
         return false
       }
     }
-    if (this._invalidationEpoch !== invEp || this._pendingKeyInvalidations.has(key)) return false
+    if (
+      this._invalidationEpoch !== invEp ||
+      this._isKeyL2Skipped(key) ||
+      this._hasPendingInvalidationFor(key, keyPrefixes)
+    ) {
+      return false
+    }
     this._setL1Owned(key, value, effectiveL1Ttl)
     return true
   }
@@ -1886,17 +1897,22 @@ export class MultiTierCacheClient {
     }
 
     const token = { invalidated: false, promise: null }
-    const promise = Promise.resolve()
-      .then(() => loader())
-      .then(async (value) => {
-        if (!token.invalidated && (value !== undefined || opts.cacheUndefined)) {
-          await this.set(key, value, opts)
-        }
-        return value
-      })
-      .finally(() => {
-        if (this.inflight.get(key) === token) this.inflight.delete(key)
-      })
+    const promise = (async () => {
+      const useL2 = opts.useL2 !== false
+      const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, opts.prefixes ?? null) : null
+      const invEpBefore = this._invalidationEpoch
+      const value = await loader()
+      if (!token.invalidated && (value !== undefined || opts.cacheUndefined)) {
+        await this.set(key, value, {
+          ...opts,
+          expectedVersion: verBefore,
+          expectedInvalidationEpoch: invEpBefore,
+        })
+      }
+      return value
+    })().finally(() => {
+      if (this.inflight.get(key) === token) this.inflight.delete(key)
+    })
 
     token.promise = promise
     this.inflight.set(key, token)
@@ -1968,19 +1984,22 @@ export class MultiTierCacheClient {
             if (!this.swrRefreshing.has(key)) {
               this.swrRefreshes += 1
               const bgToken = { invalidated: false, promise: null }
-              const bg = Promise.resolve()
-                .then(() => loader())
-                .then(async (freshVal) => {
-                  if (!bgToken.invalidated && (freshVal !== undefined || cacheUndefined)) {
-                    await this.set(key, envelopeOf(freshVal), {
-                      ttlMs: hardTtl,
-                      l1TtlMs: l1Cap,
-                      jitter,
-                      useL2,
-                      prefixes,
-                    })
-                  }
-                })
+              const bg = (async () => {
+                const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, prefixes) : null
+                const invEpBefore = this._invalidationEpoch
+                const freshVal = await loader()
+                if (!bgToken.invalidated && (freshVal !== undefined || cacheUndefined)) {
+                  await this.set(key, envelopeOf(freshVal), {
+                    ttlMs: hardTtl,
+                    l1TtlMs: l1Cap,
+                    jitter,
+                    useL2,
+                    prefixes,
+                    expectedVersion: verBefore,
+                    expectedInvalidationEpoch: invEpBefore,
+                  })
+                }
+              })()
                 .catch(() => {})
                 .finally(() => {
                   if (this.swrRefreshing.get(key) === bgToken) this.swrRefreshing.delete(key)
@@ -2009,19 +2028,27 @@ export class MultiTierCacheClient {
     }
 
     const token = { invalidated: false, promise: null, etag: null }
-    const promise = Promise.resolve()
-      .then(() => loader())
-      .then(async (value) => {
-        const env = envelopeOf(value)
-        if (env.etag) token.etag = env.etag
-        if (!token.invalidated && (value !== undefined || cacheUndefined)) {
-          await this.set(key, env, { ttlMs: hardTtl, l1TtlMs: l1Cap, jitter, useL2, prefixes })
-        }
-        return value
-      })
-      .finally(() => {
-        if (this.inflight.get(key) === token) this.inflight.delete(key)
-      })
+    const promise = (async () => {
+      const verBefore = useL2 && this.hasRedis ? await this.readKeyVersion(key, prefixes) : null
+      const invEpBefore = this._invalidationEpoch
+      const value = await loader()
+      const env = envelopeOf(value)
+      if (env.etag) token.etag = env.etag
+      if (!token.invalidated && (value !== undefined || cacheUndefined)) {
+        await this.set(key, env, {
+          ttlMs: hardTtl,
+          l1TtlMs: l1Cap,
+          jitter,
+          useL2,
+          prefixes,
+          expectedVersion: verBefore,
+          expectedInvalidationEpoch: invEpBefore,
+        })
+      }
+      return value
+    })().finally(() => {
+      if (this.inflight.get(key) === token) this.inflight.delete(key)
+    })
 
     token.promise = promise
     this.inflight.set(key, token)
@@ -2086,7 +2113,7 @@ export class MultiTierCacheClient {
       for (const k of cleanKeys) {
         try {
           if (typeof this.redis.eval === 'function') {
-            const keyAllPrefixes = this._extractKeyPrefixes(k, keyEpochPrefixes)
+            const keyAllPrefixes = this._effectiveKeyPrefixes(k, keyEpochPrefixes)
             if (keyAllPrefixes.length && !(await this._flushPendingPrefixBumps(keyAllPrefixes))) {
               failedL2Keys.add(k)
               continue
@@ -2257,7 +2284,7 @@ export class MultiTierCacheClient {
   async mget(keys, { prefixes = null } = {}) {
     if (!this.enabled || !this.hasRedis || !Array.isArray(keys) || !keys.length) return null
     try {
-      const allPrefixes = [...new Set(keys.flatMap((k) => this._extractKeyPrefixes(k, prefixes)))]
+      const allPrefixes = [...new Set(keys.flatMap((k) => this._effectiveKeyPrefixes(k, prefixes)))]
       if (allPrefixes.length && !(await this._flushPendingPrefixBumps(allPrefixes))) return null
       if (!(await this._flushPendingKeyInvalidations(keys, prefixes))) return null
       if (!this.hasRedis) return null
@@ -2379,7 +2406,7 @@ export class MultiTierCacheClient {
   async evalLuaVersioned(script, keys = [], args = [], { prefixes = null, withMeta = false, maxRetries = 2 } = {}) {
     const ret = (executed, value, staleL1, aborted) =>
       withMeta ? { executed, value, staleL1, aborted } : executed && !staleL1 ? value : null
-    const allPrefixes = [...new Set(keys.flatMap((k) => this._extractKeyPrefixes(k, prefixes)))]
+    const allPrefixes = [...new Set(keys.flatMap((k) => this._effectiveKeyPrefixes(k, prefixes)))]
     const isSkipped = () => keys.some((k) => this._isKeyL2Skipped(k))
     const hasPending = () => keys.some((k) => this._hasPendingInvalidationFor(k, allPrefixes))
     if (isSkipped()) return ret(false, null, false, true)

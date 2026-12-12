@@ -36,6 +36,7 @@ const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
 const KEY_GEN_TTL_MS: u64 = 3_600_000;
 const DEFAULT_L2_SKIP_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_KEY_INVALIDATIONS: usize = 256;
+const BARE_KEY_EPOCH_PREFIX: &str = "__bare__";
 
 const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
 local numDel = tonumber(ARGV[2]) or 0
@@ -135,9 +136,9 @@ impl PendingKeyInvalidationSet {
         }
     }
 
-    fn insert(&mut self, key: &str, extra_prefixes: &[&str]) -> (u64, Vec<String>, bool) {
+    fn insert(&mut self, key: &str, extra_prefixes: &[&str]) -> (u64, Vec<String>) {
         if key.is_empty() {
-            return (0, Vec::new(), false);
+            return (0, Vec::new());
         }
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let seq = self.next_seq;
@@ -148,13 +149,12 @@ impl PendingKeyInvalidationSet {
                 self.order.remove(pos);
             }
             self.order.push_back(key.to_string());
-            return (seq, Vec::new(), false);
+            return (seq, Vec::new());
         }
 
         let mut clean_extra = Vec::new();
         Self::merge_extra(&mut clean_extra, extra_prefixes);
         let mut escalated_prefixes = Vec::new();
-        let mut overflow_unprefixed = false;
 
         while self.entries.len() >= self.max_items {
             while let Some(front) = self.order.front() {
@@ -163,28 +163,15 @@ impl PendingKeyInvalidationSet {
                 }
                 self.order.pop_front();
             }
-            let prefixed_idx = self.order.iter().position(|candidate| {
-                let extra_refs: Vec<&str> = self
-                    .entries
-                    .get(candidate)
-                    .map(|(_, ext)| ext.iter().map(String::as_str).collect())
-                    .unwrap_or_default();
-                !GatewayCache::extract_key_prefixes(candidate, &extra_refs).is_empty()
-            });
-            if let Some(idx) = prefixed_idx {
-                if let Some(old_key) = self.order.remove(idx) {
-                    if let Some((_, old_extra)) = self.entries.remove(&old_key) {
-                        let extra_refs: Vec<&str> = old_extra.iter().map(String::as_str).collect();
-                        for p in GatewayCache::extract_key_prefixes(&old_key, &extra_refs) {
-                            if !escalated_prefixes.contains(&p) {
-                                escalated_prefixes.push(p);
-                            }
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some((_, old_extra)) = self.entries.remove(&old_key) {
+                    let extra_refs: Vec<&str> = old_extra.iter().map(String::as_str).collect();
+                    for p in GatewayCache::effective_key_prefixes(&old_key, &extra_refs) {
+                        if !escalated_prefixes.contains(&p) {
+                            escalated_prefixes.push(p);
                         }
                     }
                 }
-            } else if let Some(old_key) = self.order.pop_front() {
-                self.entries.remove(&old_key);
-                overflow_unprefixed = true;
             } else {
                 break;
             }
@@ -193,7 +180,7 @@ impl PendingKeyInvalidationSet {
         let owned = key.to_string();
         self.entries.insert(owned.clone(), (seq, clean_extra));
         self.order.push_back(owned);
-        (seq, escalated_prefixes, overflow_unprefixed)
+        (seq, escalated_prefixes)
     }
 
     fn get(&self, key: &str) -> Option<(u64, Vec<String>)> {
@@ -1372,13 +1359,20 @@ impl GatewayCache {
         out.into_iter().collect()
     }
 
+    /// Return hierarchical/explicit prefixes, falling back to `BARE_KEY_EPOCH_PREFIX` for prefixless keys.
+    fn effective_key_prefixes(key: &str, extra_prefixes: &[&str]) -> Vec<String> {
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        if prefixes.is_empty() {
+            vec![BARE_KEY_EPOCH_PREFIX.to_string()]
+        } else {
+            prefixes
+        }
+    }
+
     /// Compute the 10-hex-char SHA-1 prefix-epoch tag for `key`, matching Node's
     /// `_computeEpochTag`.
     pub fn compute_epoch_tag_local(&self, key: &str, extra_prefixes: &[&str]) -> String {
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
-        if prefixes.is_empty() {
-            return String::new();
-        }
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let mut active = Vec::new();
         for p in prefixes {
             let ep = self
@@ -1456,6 +1450,7 @@ impl GatewayCache {
             .iter()
             .map(|p| (*p).to_string())
             .collect();
+        to_mark.insert(BARE_KEY_EPOCH_PREFIX.to_string());
         for entry in self.epochs.iter() {
             to_mark.insert(entry.key().clone());
         }
@@ -1471,7 +1466,7 @@ impl GatewayCache {
         if !self.is_redis_configured() || key.is_empty() {
             return 0;
         }
-        let (_, escalated_prefixes, overflow_unprefixed) = self
+        let (_, escalated_prefixes) = self
             .pending_key_invalidations
             .lock()
             .insert(key, extra_prefixes);
@@ -1479,9 +1474,6 @@ impl GatewayCache {
         for p in escalated_prefixes {
             let (evicted, _) = self.invalidate_prefix_local(&p, true);
             removed += evicted;
-        }
-        if overflow_unprefixed {
-            removed += self.mark_global_bypass_locked(Instant::now());
         }
         removed
     }
@@ -1735,7 +1727,7 @@ impl GatewayCache {
             }
         }
         let merged_refs: Vec<&str> = merged_extra.iter().map(String::as_str).collect();
-        let all_prefixes = Self::extract_key_prefixes(key, &merged_refs);
+        let all_prefixes = Self::effective_key_prefixes(key, &merged_refs);
         let (pref_ok, mut total_bumps) = self
             .flush_pending_prefix_bumps_counting(&all_prefixes)
             .await;
@@ -1900,7 +1892,7 @@ impl GatewayCache {
         key: &str,
         extra_prefixes: &[&str],
     ) -> Option<String> {
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         if !self.sync_epochs_from_redis(&prefixes).await {
             return None;
         }
@@ -1913,7 +1905,7 @@ impl GatewayCache {
     }
 
     pub async fn resolve_redis_key(&self, key: &str, extra_prefixes: &[&str]) -> String {
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let _ = self.sync_epochs_from_redis(&prefixes).await;
         let tag = self.compute_epoch_tag_local(key, extra_prefixes);
         if tag.is_empty() {
@@ -2116,6 +2108,16 @@ impl GatewayCache {
             .await
     }
 
+    fn resolve_l1_backfill_ttl(pttl: i64, max_l1_ttl: Duration) -> Option<Duration> {
+        if pttl > 0 {
+            Some(Duration::from_millis(pttl as u64).min(max_l1_ttl))
+        } else if pttl == -1 {
+            Some(max_l1_ttl)
+        } else {
+            None
+        }
+    }
+
     async fn get_with_hooks<T: DeserializeOwned, F1, Fut1, F2, Fut2>(
         &self,
         key: &str,
@@ -2136,7 +2138,7 @@ impl GatewayCache {
         if let Some(val) = self.get_l1::<T>(key) {
             return Some(val);
         }
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return None;
         }
@@ -2185,12 +2187,7 @@ impl GatewayCache {
                 {
                     return None;
                 }
-                if pttl != -2 {
-                    let backfill_ttl = if pttl > 0 {
-                        Duration::from_millis(pttl as u64).min(max_l1_ttl)
-                    } else {
-                        max_l1_ttl
-                    };
+                if let Some(backfill_ttl) = Self::resolve_l1_backfill_ttl(pttl, max_l1_ttl) {
                     self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None);
                 }
                 Some(parsed)
@@ -2317,7 +2314,7 @@ impl GatewayCache {
         let Ok(json) = serde_json::to_string(value) else {
             return false;
         };
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let my_seq = self.next_l1_write_seq();
         let _owner_guard = ActiveSetOwnerGuard {
             owners: &self.active_set_owners,
@@ -2511,7 +2508,7 @@ impl GatewayCache {
                 expected_versions: Vec::new(),
             });
         }
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return None;
         }
@@ -2543,7 +2540,7 @@ impl GatewayCache {
                 expected_versions: Vec::new(),
             });
         }
-        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let Some(mut conn) = self.redis_connection() else {
             return None;
         };
@@ -2663,7 +2660,7 @@ impl GatewayCache {
         value: &T,
         l1_ttl: Duration,
         l2_ttl: Duration,
-        _extra_prefixes: &[&str],
+        extra_prefixes: &[&str],
         expected_epoch: u64,
         expected_version: Option<&L2KeyVersion>,
         before_eval: F1,
@@ -2678,11 +2675,13 @@ impl GatewayCache {
         let Ok(json) = serde_json::to_string(value) else {
             return CheckedSetOutcome::RedisUnavailable;
         };
+        let prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         if l2_ttl.is_zero() || !self.has_redis() {
             let is_fresh = {
                 let _g = self.l1_invalidation_gate.write();
                 if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch
-                    && !self.pending_key_invalidations.lock().contains(key)
+                    && !self.is_key_l2_skipped(key)
+                    && !self.has_pending_invalidation_for(key, &prefixes)
                 {
                     self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None);
                     true
@@ -2703,7 +2702,7 @@ impl GatewayCache {
             return CheckedSetOutcome::RedisUnavailable;
         };
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch
-            || self.pending_key_invalidations.lock().contains(key)
+            || self.has_pending_invalidation_for(key, &prefixes)
         {
             return CheckedSetOutcome::StaleGeneration;
         }
@@ -2712,7 +2711,7 @@ impl GatewayCache {
         };
         before_eval().await;
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch
-            || self.pending_key_invalidations.lock().contains(key)
+            || self.has_pending_invalidation_for(key, &prefixes)
         {
             return CheckedSetOutcome::StaleGeneration;
         }
@@ -2739,7 +2738,7 @@ impl GatewayCache {
                 let is_fresh = {
                     let _g = self.l1_invalidation_gate.write();
                     if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch
-                        && !self.pending_key_invalidations.lock().contains(key)
+                        && !self.has_pending_invalidation_for(key, &prefixes)
                     {
                         self.l2_skip_keys_until.remove(key);
                         self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, None);
@@ -2789,7 +2788,7 @@ impl GatewayCache {
             .lock()
             .get(key)
             .map(|(s, _)| s);
-        let all_prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let all_prefixes = Self::effective_key_prefixes(key, extra_prefixes);
         let l2_ok = if !self.is_redis_configured() {
             true
         } else if !self.flush_pending_prefix_bumps(&all_prefixes).await {
@@ -2948,11 +2947,18 @@ impl GatewayCache {
         if prefix.is_empty() {
             return 0;
         }
+        let is_bare = prefix == BARE_KEY_EPOCH_PREFIX;
         let mut removed = 0usize;
         let l1_keys: Vec<String> = self
             .l1
             .iter()
-            .filter(|e| e.key().starts_with(prefix))
+            .filter(|e| {
+                if is_bare {
+                    !e.key().contains(':')
+                } else {
+                    e.key().starts_with(prefix)
+                }
+            })
             .map(|e| e.key().clone())
             .collect();
         for k in l1_keys {
@@ -2963,7 +2969,13 @@ impl GatewayCache {
         let neg_keys: Vec<String> = self
             .neg_l1
             .iter()
-            .filter(|e| e.key().starts_with(prefix) || prefix.starts_with("apikey:"))
+            .filter(|e| {
+                if is_bare {
+                    !e.key().contains(':')
+                } else {
+                    e.key().starts_with(prefix) || prefix.starts_with("apikey:")
+                }
+            })
             .map(|e| e.key().clone())
             .collect();
         for k in neg_keys {
@@ -5713,5 +5725,121 @@ mod tests {
                 .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 1)
         );
         assert!(same_seq_peer.active_set_owners.is_empty());
+
+        // Case 13 (Round-25): Prefixless (bare) keys overflowing PendingKeyInvalidationSet escalate
+        // BARE_KEY_EPOCH_PREFIX, survive skip TTL expiry + reconnect, and fence stale unversioned Redis entries.
+        let bare_fifo_cache = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:r25barefifo:{}:", uuid::Uuid::new_v4().simple()),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        let bare_victim = "bare_r25_0";
+        assert!(
+            bare_fifo_cache
+                .set_checked(
+                    bare_victim,
+                    &"stale-bare-fifo".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+                .await
+        );
+        bare_fifo_cache.delete_l1(bare_victim);
+        for idx in 0..=MAX_PENDING_KEY_INVALIDATIONS {
+            let bare_k = format!("bare_r25_{idx}");
+            let fill_msg = serde_json::json!({
+                "origin": "peer-bare-fifo",
+                "keys": [bare_k],
+                "prefixes": [],
+                "bypass_l2_keys": [bare_k],
+            })
+            .to_string();
+            bare_fifo_cache.apply_remote_invalidation(&fill_msg);
+        }
+        assert!(
+            bare_fifo_cache
+                .epochs
+                .get(BARE_KEY_EPOCH_PREFIX)
+                .is_some_and(|e| e.pending_redis_bump),
+            "evicted bare key must escalate BARE_KEY_EPOCH_PREFIX to pending_redis_bump"
+        );
+        bare_fifo_cache.l2_skip_keys_until.clear();
+        bare_fifo_cache.invalidate_all_after_reconnect("bare_fifo_reconnect");
+        assert!(
+            bare_fifo_cache
+                .get::<String>(bare_victim, &[], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "bare key FIFO overflow must bump epoch:__bare__ and miss stale L2 across reconnect"
+        );
+        assert!(
+            bare_fifo_cache
+                .epochs
+                .get(BARE_KEY_EPOCH_PREFIX)
+                .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 1)
+        );
+        assert!(
+            bare_fifo_cache
+                .set_checked(
+                    bare_victim,
+                    &"fresh-bare-after".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+                .await
+        );
+        assert_eq!(
+            bare_fifo_cache
+                .get::<String>(bare_victim, &[], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("fresh-bare-after")
+        );
+
+        // Case 14 (Round-25): Prefixless bypass_all_l2 also fences bare keys via global_bypass_seq + BARE_KEY_EPOCH_PREFIX,
+        // and PTTL == 0 / invalid negative sentinels skip L1 backfill while PTTL == -1 uses max_l1_ttl.
+        assert!(
+            global_cache
+                .set_checked(
+                    "bare_r25_global",
+                    &"stale-bare-global".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                )
+                .await
+        );
+        global_cache.delete_l1("bare_r25_global");
+        global_cache.apply_remote_invalidation(
+            r#"{"origin":"peer-global-2","keys":[],"prefixes":[],"bypass_all_l2":true}"#,
+        );
+        *global_cache.l2_skip_all_until.lock() = None;
+        global_cache.invalidate_all_after_reconnect("global_bare_reconnect");
+        assert!(
+            global_cache
+                .get::<String>("bare_r25_global", &[], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "global_bypass_seq must bump BARE_KEY_EPOCH_PREFIX and fence bare keys across reconnect"
+        );
+        let max_cap = Duration::from_secs(30);
+        assert_eq!(GatewayCache::resolve_l1_backfill_ttl(0, max_cap), None);
+        assert_eq!(GatewayCache::resolve_l1_backfill_ttl(-2, max_cap), None);
+        assert_eq!(GatewayCache::resolve_l1_backfill_ttl(-3, max_cap), None);
+        assert_eq!(
+            GatewayCache::resolve_l1_backfill_ttl(-1, max_cap),
+            Some(max_cap)
+        );
+        assert_eq!(
+            GatewayCache::resolve_l1_backfill_ttl(500, max_cap),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            GatewayCache::resolve_l1_backfill_ttl(999_999, max_cap),
+            Some(max_cap)
+        );
     }
 }

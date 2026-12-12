@@ -195,28 +195,6 @@ function createMockRedis() {
         const z = zsets.get(keys[0])
         return z ? z.size : 0
       }
-      if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
-        const numDel = Number(argv[1]) || 0
-        const numEpoch = Math.max(0, keys.length - 1 - numDel)
-        for (let i = 1; i <= numEpoch; i += 1) {
-          const cur = kv.get(keys[1 + numDel + i - 1]) ?? '0'
-          if (String(cur) !== String(argv[2 + i - 1])) return -1
-        }
-        const g = (Number.parseInt(kv.get(keys[0]) || '0', 10) || 0) + 1
-        kv.set(keys[0], String(g))
-        for (let i = 1; i <= numDel; i += 1) {
-          if (keys[i]) kv.delete(keys[i])
-        }
-        return g
-      }
-      if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
-        for (let i = 1; i < keys.length; i += 1) {
-          const cur = kv.get(keys[i]) ?? '0'
-          if (String(cur) !== String(argv[i + 1])) return 0
-        }
-        kv.set(keys[0], String(argv[0]))
-        return 1
-      }
       return 1
     }
     return null
