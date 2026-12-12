@@ -54,8 +54,37 @@ function encodeProxyRow(p) {
   return {
     ...p,
     bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)),
+    retired_for: p.retired_for ? JSON.stringify(p.retired_for) : null,
   }
 }
+
+/**
+ * `retired_for` (JSON): the accounts whose slots were retired while bound to this exit, one entry
+ * per account. A row written by an older build may hold no column or a single object.
+ */
+function parseRetiredFor(value) {
+  if (!value) return null
+  let v = value
+  if (typeof v !== 'object') {
+    try {
+      v = JSON.parse(String(v))
+    } catch {
+      return null
+    }
+  }
+  const list = (Array.isArray(v) ? v : [v]).filter((e) => e && typeof e === 'object')
+  return list.length ? list : null
+}
+
+/**
+ * An exit that served a retired account is never auto-allocated to a new slot. It is still probed and
+ * recovered like any other, so the same account can be bound to it again when it comes back.
+ */
+export function proxyRetiredFor(p) {
+  return parseRetiredFor(p?.retired_for)
+}
+
+const retiredAccountKey = (e) => `${e.provider || ''}:${e.account_uuid || String(e.email || '').toLowerCase()}`
 
 function sameRowValues(a, b) {
   if (!a || !b || a.length !== b.length) return false
@@ -261,6 +290,7 @@ function hydrateProxy(proxy) {
     host: normalizeSocksHost(proxy.host) || proxy.host,
     bound_vm_ids: ids,
     bound_vm_id: ids[0] || null,
+    retired_for: parseRetiredFor(proxy.retired_for),
   }
 }
 
@@ -901,6 +931,7 @@ export class ProxyPool extends EventEmitter {
       latency_ms: p.latency_ms ?? null,
       last_probe_at: p.last_probe_at || null,
       last_error: p.last_error || null,
+      retired_for: proxyRetiredFor(p),
       created_at: p.created_at,
       kind: isLocalEgressProxy(p) ? 'local' : p.scheme || 'socks5',
       node_id: isLocalEgressProxy(p) ? localEgressNodeId(p.id) : undefined,
@@ -1191,6 +1222,7 @@ export class ProxyPool extends EventEmitter {
       if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
       if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
       if (boundVmIdsOf(p).length >= limit) return false
+      if (proxyRetiredFor(p)) return false
       return true
     }
     let candidates = this.state.proxies.filter((p) => eligible(p) && proxyOwnerId(p) === owner)
@@ -1271,6 +1303,28 @@ export class ProxyPool extends EventEmitter {
         )
     }
     this.save()
+  }
+
+  /**
+   * Reserve this exit for the account whose slot was retired (docs/slot-lifecycle.md §4). A slot that
+   * never logged in has no account to protect: nothing is recorded and the exit stays allocatable.
+   */
+  markRetired(proxyId, entry = {}) {
+    if (!entry.email && !entry.account_uuid) return { ok: true, skipped: 'no_account' }
+    const p = this._rawById(proxyId)
+    if (!p || isLocalEgressProxy(p)) return { ok: false, error: p ? 'local_egress' : 'proxy_not_found' }
+    const next = { ...entry, at: entry.at || new Date().toISOString() }
+    const list = (parseRetiredFor(p.retired_for) || []).filter((e) => retiredAccountKey(e) !== retiredAccountKey(next))
+    p.retired_for = [...list, next]
+    this.save()
+    return { ok: true, proxy: this.publicProxy(p) }
+  }
+
+  /** Wait for the async PG write-through and report whether it actually landed. */
+  async flushConfirmed() {
+    await this.flush()
+    if (this._pgDirtyRetained) return { ok: false, error: 'proxy pool PG write failed; will retry' }
+    return { ok: true }
   }
 
   setEnabled(proxyId, enabled) {

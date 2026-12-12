@@ -291,3 +291,28 @@ test('Docker observation distinguishes 404, HTTP failures, malformed payloads an
     'unknown',
   )
 })
+
+test('a slot persisted as retiring is never revived, whichever process set it', async () => {
+  const f = fixture({ state: 'missing', runtime: { type: 'kvm' } })
+  f.vm.lifecycle = { state: 'retiring', retire: { step: 'destroy_and_release' } }
+  for (const ms of [0, 10_000, 40_000]) {
+    f.advance(ms)
+    await f.wd.tick()
+  }
+  assert.deepEqual(f.actions, [])
+  assert.equal(f.wd.restartsInWindow(f.vm.id), 0)
+})
+
+test('forget drops every per-slot watchdog state so a reused id starts clean', async () => {
+  const f = fixture({ state: 'missing', runtime: { type: 'kvm' } })
+  await f.wd.tick()
+  f.advance(10_000)
+  await f.wd.tick()
+  assert.equal(f.wd.restartsInWindow(f.vm.id), 1)
+  await f.wd.hold(f.vm.id, 'retire:run-1')
+  assert.equal(f.wd.isHeld(f.vm.id), true)
+  f.wd.forget(f.vm.id)
+  assert.equal(f.wd.restartsInWindow(f.vm.id), 0)
+  assert.equal(kernelFaults.has(f.vm.id), false)
+  assert.equal(f.wd.isHeld(f.vm.id), false, 'the retire hold goes with the slot')
+})
