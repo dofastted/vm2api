@@ -25,6 +25,10 @@ import {
   parseAllowedVms,
 } from './key-scope.mjs'
 import { normalizeOwnerId } from './resource-owner.mjs'
+import { createHash } from 'node:crypto'
+import { promisify } from 'node:util'
+import zlib from 'node:zlib'
+import { negotiateEncoding } from '../http/respond.mjs'
 
 export const INTEGRATION_API_PREFIX = '/api/integration/v1'
 export const INTEGRATION_DELEGATED = Symbol.for('vm2api.integrationDelegated')
@@ -620,11 +624,275 @@ export function matchIntegrationRoute(method, pathname) {
   return matchAfoIntegrationRoute(m, sub)
 }
 
+/** Integration GETs answered from the shared list cache: the full lists pollers read. */
+export const INTEGRATION_CACHED_LISTS = new Set(['/api/panel/vms', '/api/panel/gemini', '/api/panel/dashboard'])
+
+/**
+ * Shared copies of the integration list reads, by panel path and query (every integration token reads
+ * them as the panel admin, so one copy serves all callers that passed the scope check).
+ * - younger than `freshMs`: answered as is;
+ * - younger than `staleMs`: answered as is, and one background rebuild is started;
+ * - older or missing: the caller waits for the rebuild (concurrent callers share it).
+ * A rebuild that fails keeps the last copy until it is `staleMs` old. `refresh=1` always rebuilds.
+ */
+export function createIntegrationReadCache({
+  enabled = process.env.KIN_INTEGRATION_READ_CACHE !== '0',
+  freshMs = 10_000,
+  staleMs = 120_000,
+  now = Date.now,
+  paths = INTEGRATION_CACHED_LISTS,
+} = {}) {
+  const entries = new Map() // key -> { at, status, body }
+  const inflight = new Map() // key -> Promise<{ status, body }>
+  let generation = 0
+
+  const keyOf = (panelPath, url) => {
+    const q = new URLSearchParams(url.search)
+    q.delete('refresh')
+    q.delete('fields') // a field list is cut from the one full copy, not built apart
+    q.sort()
+    const qs = q.toString()
+    return qs ? `${panelPath}?${qs}` : panelPath
+  }
+
+  const rebuild = (key, load) => {
+    let p = inflight.get(key)
+    if (p) return p
+    const gen = generation
+    p = Promise.resolve()
+      .then(load)
+      .then((answer) => {
+        if (answer?.status >= 200 && answer.status < 300 && gen === generation) {
+          entries.set(key, { at: now(), status: answer.status, body: answer.body })
+        }
+        return answer
+      })
+      .finally(() => {
+        if (inflight.get(key) === p) inflight.delete(key)
+      })
+    inflight.set(key, p)
+    return p
+  }
+
+  return {
+    covers: (panelPath) => enabled && paths.has(panelPath),
+    clear() {
+      generation += 1
+      entries.clear()
+      inflight.clear()
+    },
+    async read(panelPath, url, load) {
+      const key = keyOf(panelPath, url)
+      const force = url.searchParams.get('refresh') === '1'
+      const entry = entries.get(key)
+      const age = entry ? Math.max(0, now() - entry.at) : null
+      if (entry && !force && age < staleMs) {
+        if (age >= freshMs) rebuild(key, load).catch(() => {})
+        return { ...entry, entry, cache: age < freshMs ? 'hit' : 'stale', age }
+      }
+      let answer
+      try {
+        answer = await rebuild(key, load)
+      } catch (err) {
+        answer = { status: 502, body: errBody('request_failed', String(err?.message || err || 'Request failed')) }
+      }
+      if (!(answer?.status >= 200 && answer.status < 300) && entry && age < staleMs) {
+        return { ...entry, entry, cache: 'stale-error', age }
+      }
+      const fresh = entries.get(key)
+      const own = fresh && fresh.body === answer.body ? fresh : { status: answer.status, body: answer.body }
+      return { status: answer.status, body: answer.body, entry: own, cache: force ? 'bypass' : 'miss', age: null }
+    },
+  }
+}
+
+const LIST_ARRAYS = ['items', 'environments', 'vms']
+const COMPRESS_MIN_BYTES = 1024
+const gzipAsync = promisify(zlib.gzip)
+const brotliAsync = promisify(zlib.brotliCompress)
+
+/** `?fields=a,b` → sorted unique list (id always kept); '' when absent. */
+export function integrationFieldsParam(url) {
+  const raw = url.searchParams.get('fields')
+  if (!raw) return ''
+  const set = new Set(
+    raw
+      .split(',')
+      .map((f) => f.trim())
+      .filter((f) => /^[A-Za-z0-9_]+$/.test(f)),
+  )
+  if (set.size === 0) return ''
+  set.add('id')
+  return [...set].sort().join(',')
+}
+
+/** Keeps only the listed top-level keys of each list item; the rest of the envelope stays. */
+export function projectListFields(body, fields) {
+  if (!fields || !body?.data || typeof body.data !== 'object') return body
+  const keep = fields.split(',')
+  const data = { ...body.data }
+  let cut = false
+  for (const k of LIST_ARRAYS) {
+    if (!Array.isArray(data[k])) continue
+    cut = true
+    data[k] = data[k].map((it) => {
+      if (!it || typeof it !== 'object') return it
+      const out = {}
+      for (const f of keep) if (Object.hasOwn(it, f)) out[f] = it[f]
+      return out
+    })
+  }
+  return cut ? { ...body, data } : body
+}
+
+/**
+ * One cached answer as it goes on the wire: projected once per field list, serialized once, with a
+ * weak ETag, and compressed once per encoding off the main thread. Kept on the cache entry, so it is
+ * dropped with it.
+ */
+export function integrationListVariant(entry, fields = '') {
+  if (!entry.variants) entry.variants = new Map()
+  let v = entry.variants.get(fields)
+  if (!v) {
+    const body = projectListFields(entry.body, fields)
+    const raw = Buffer.from(JSON.stringify(body), 'utf8')
+    const etag = `W/"${createHash('sha1').update(raw).digest('base64url').slice(0, 22)}"`
+    v = { body, raw, etag, enc: new Map() }
+    entry.variants.set(fields, v)
+  }
+  return v
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false
+  const bare = etag.replace(/^W\//, '')
+  return String(header)
+    .split(',')
+    .some((t) => {
+      const x = t.trim()
+      return x === '*' || x.replace(/^W\//, '') === bare
+    })
+}
+
+async function encodedBytes(v, encoding) {
+  let p = v.enc.get(encoding)
+  if (!p) {
+    p =
+      encoding === 'br'
+        ? brotliAsync(v.raw, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+              [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+              [zlib.constants.BROTLI_PARAM_SIZE_HINT]: v.raw.byteLength,
+            },
+          })
+        : gzipAsync(v.raw, { level: 6 })
+    p = p.catch(() => null)
+    v.enc.set(encoding, p)
+  }
+  return p
+}
+
+/** Writes a cached list: 304 when the caller has it, else the stored bytes. False: not a raw response. */
+async function sendListVariant(req, res, status, v) {
+  if (typeof res?.writeHead !== 'function' || typeof res?.end !== 'function' || !req?.headers) return false
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-cache',
+    etag: v.etag,
+    vary: 'Accept-Encoding',
+  }
+  if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+  if (typeof res.removeHeader === 'function') res.removeHeader('Cache-Control')
+  if (etagMatches(req.headers['if-none-match'], v.etag)) {
+    res.writeHead(304, headers)
+    res.end()
+    return true
+  }
+  let bytes = v.raw
+  const encoding = v.raw.byteLength > COMPRESS_MIN_BYTES ? negotiateEncoding(req.headers['accept-encoding']) : null
+  if (encoding === 'br' || encoding === 'gzip') {
+    const packed = await encodedBytes(v, encoding)
+    if (packed && packed.byteLength < bytes.byteLength) {
+      bytes = packed
+      headers['content-encoding'] = encoding
+    }
+  }
+  headers['content-length'] = String(bytes.byteLength)
+  res.writeHead(status, headers)
+  res.end(bytes)
+  return true
+}
+
 /**
  * Handler for `/api/integration/v1/*`.
  */
-export function createIntegrationHandler({ tokenStore, backendModeStore = null, handlePanel, json, readBody }) {
+export function createIntegrationHandler({
+  tokenStore,
+  backendModeStore = null,
+  handlePanel,
+  json,
+  readBody,
+  readCache = {},
+}) {
   const modeStore = backendModeStore || new AfoBackendModeStore({ env: tokenStore?.env })
+  const lists = createIntegrationReadCache(readCache)
+
+  // Runs a delegated GET on a request and response of its own and returns what the panel answered,
+  // so a list can be read after (or apart from) the caller's response.
+  async function readDelegated(route, url, auth) {
+    const mappedUrl = new URL(url.href)
+    mappedUrl.pathname = route.panelPath
+    mappedUrl.searchParams.delete('refresh')
+    const req = {
+      method: 'GET',
+      url: `${mappedUrl.pathname}${mappedUrl.search}`,
+      headers: { host: url.host, accept: 'application/json' },
+      socket: { remoteAddress: '127.0.0.1' },
+      [INTEGRATION_DELEGATED]: true,
+      [INTEGRATION_TOKEN_ID]: auth.token?.id || null,
+    }
+    let answer = null
+    const headers = {}
+    const res = {
+      headersSent: false,
+      statusCode: 200,
+      setHeader(k, v) {
+        headers[String(k).toLowerCase()] = v
+      },
+      getHeader: (k) => headers[String(k).toLowerCase()],
+      removeHeader(k) {
+        delete headers[String(k).toLowerCase()]
+      },
+      writeHead(status) {
+        this.statusCode = status
+        this.headersSent = true
+        return this
+      },
+      write: () => true,
+      end() {
+        this.headersSent = true
+      },
+      on() {
+        return this
+      },
+      once() {
+        return this
+      },
+      _integrationJson: (_target, status, payload) => {
+        const projectFn =
+          route.project === projectOverview ? (d) => projectOverview(d, modeStore.getView()) : route.project
+        answer = normalizeEnvelope(status, payload, { project: projectFn, unwrapItem: route.unwrapItem })
+      },
+    }
+    const handled = await handlePanel(req, res, mappedUrl)
+    if (answer) return answer
+    if (handled === false) {
+      return { status: 404, body: errBody('not_found', `integration endpoint unavailable: GET ${url.pathname}`) }
+    }
+    return { status: 502, body: errBody('request_failed', 'Request failed') }
+  }
+
   return async function handleIntegration(req, res, url) {
     const p = url.pathname
     if (!p.startsWith('/api/integration')) return false
@@ -679,6 +947,26 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
       })
       return true
     }
+
+    // Full lists are read by pollers (AFO) every few seconds, and each panel build is heavy: answer from
+    // one shared copy, refreshed in the background, and keep it through a failed rebuild.
+    if (route.kind === 'delegate' && req.method === 'GET' && lists.covers(route.panelPath)) {
+      const out = await lists.read(route.panelPath, url, () => readDelegated(route, url, auth))
+      if (typeof res?.setHeader === 'function') {
+        res.setHeader('X-Integration-Cache', out.cache)
+        if (out.age != null) res.setHeader('X-Integration-Cache-Age', String(Math.round(out.age / 1000)))
+      }
+      if (!(out.status >= 200 && out.status < 300)) {
+        json(res, out.status, out.body)
+        return true
+      }
+      // Pollers ask with If-None-Match and `fields=`: an unchanged list costs a 304, and a page that
+      // needs a few fields no longer receives the whole slot record.
+      const v = integrationListVariant(out.entry, integrationFieldsParam(url))
+      if (!(await sendListVariant(req, res, out.status, v))) json(res, out.status, v.body)
+      return true
+    }
+    if (req.method !== 'GET') lists.clear() // what was just changed shows on the next read
 
     // Pre-parse and sanitize body when the route requires write-boundary filtering or inline-proxy scope checks.
     let sanitizedBody = null
