@@ -250,10 +250,50 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         }
         return 0
       }
-      // Billing accumulate dirty usage
-      if (script.includes('HINCRBYFLOAT') && script.includes('SADD') && !script.includes('inflightKey')) {
-        const [hashKey, dirtyKey] = keys
+      // Atomic per-key generation bump + DEL
+      if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
+        const g = await this.incr(keys[0])
+        await this.pexpire(keys[0], Number(args[0]))
+        for (let i = 1; i < keys.length; i += 1) {
+          if (keys[i]) await this.del(keys[i])
+        }
+        return g
+      }
+      // Atomic generation/epoch-guarded L2 backfill SET
+      if (script.includes("redis.call('GET', KEYS[i]) or '0'") && script.includes("redis.call('SET', KEYS[1]")) {
+        for (let i = 1; i < keys.length; i += 1) {
+          const cur = (await this.get(keys[i])) ?? '0'
+          if (String(cur) !== String(args[i + 1])) return 0
+        }
+        await this.set(keys[0], args[0], 'PX', Number(args[1]))
+        return 1
+      }
+      // Billing accumulate dirty usage (with _op: idempotency against delta & inflight hashes)
+      if (
+        script.includes('HINCRBYFLOAT') &&
+        script.includes('SADD') &&
+        script.includes("redis.call('HEXISTS', hashKey")
+      ) {
+        const [hashKey, dirtyKey, inflightKey] = keys
         let h = getEntry(hashKey)
+        const opId = String(args[9] || '')
+        const opPayload = String(args[10] || '')
+        const opField = opId ? `_op:${opId}` : ''
+        if (opId && h && h.type === 'hash' && h.value.has(opField)) {
+          h.expiresAt = 0
+          let s = getEntry(dirtyKey)
+          if (!s || s.type !== 'set') {
+            s = { type: 'set', value: new Set(), expiresAt: 0 }
+            store.set(dirtyKey, s)
+          }
+          s.value.add(String(args[8]))
+          s.expiresAt = 0
+          return 2
+        }
+        if (opId && inflightKey) {
+          const ih = getEntry(inflightKey)
+          if (ih && ih.type === 'hash' && ih.value.has(opField)) return 2
+        }
         if (!h || h.type !== 'hash') {
           h = { type: 'hash', value: new Map(), expiresAt: 0 }
           store.set(hashKey, h)
@@ -279,18 +319,20 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
           const prev = h.value.get('last_used_at') || ''
           if (!prev || lastUsedAt > prev) h.value.set('last_used_at', lastUsedAt)
         }
-        const ttlSec = Number(args[9]) || 86400
-        h.expiresAt = nowMs() + ttlSec * 1000
+        if (opId && opPayload) {
+          h.value.set(opField, opPayload)
+        }
+        h.expiresAt = 0
         let s = getEntry(dirtyKey)
         if (!s || s.type !== 'set') {
           s = { type: 'set', value: new Set(), expiresAt: 0 }
           store.set(dirtyKey, s)
         }
         s.value.add(String(args[8]))
-        s.expiresAt = nowMs() + ttlSec * 1000
+        s.expiresAt = 0
         return 1
       }
-      // Billing Phase-1 claim (deltaKey -> inflightKey under lease + _lease_gen)
+      // Billing Phase-1 claim (deltaKey -> inflightKey under lease + _lease_gen with _op: HSETNX dedup)
       if (script.includes("redis.call('ZSCORE', inflightZset, keyId)")) {
         const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
         const keyId = String(args[0])
@@ -302,25 +344,91 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
           const existingLease = z.value.get(keyId)
           if (existingLease !== undefined && existingLease > curNow) return []
         }
+        const fields = [
+          'requests',
+          'quota_requests_used',
+          'tokens_in',
+          'tokens_out',
+          'cache_read_tokens',
+          'cache_creation_tokens',
+          'cost',
+        ]
+        const parseLuaOp = (v) => {
+          const parts = []
+          let s = 0
+          for (let k = 0; k < 7; k += 1) {
+            const p = String(v).indexOf('|', s)
+            if (p === -1) return null
+            parts.push(String(v).slice(s, p))
+            s = p + 1
+          }
+          parts.push(String(v).slice(s))
+          return [...parts.slice(0, 7).map((x) => Number(x) || 0), parts[7] || '']
+        }
+        const readOpsRem = (entry) => {
+          const tot = [0, 0, 0, 0, 0, 0, 0, '']
+          const opList = []
+          if (entry && entry.type === 'hash') {
+            for (const [f, v] of entry.value.entries()) {
+              if (f === '_lease_gen') continue
+              if (f.startsWith('_op:')) {
+                const p = parseLuaOp(v)
+                if (p) opList.push([f, v, p])
+              } else {
+                const idx = fields.indexOf(f)
+                if (idx !== -1) tot[idx] = Number(v) || 0
+                else if (f === 'last_used_at') tot[7] = String(v || '')
+              }
+            }
+          }
+          const sum = [0, 0, 0, 0, 0, 0, 0]
+          for (const [, , p] of opList) for (let k = 0; k < 7; k += 1) sum[k] += p[k]
+          const rem = [
+            Math.max(0, tot[0] - sum[0]),
+            Math.max(0, tot[1] - sum[1]),
+            Math.max(0, tot[2] - sum[2]),
+            Math.max(0, tot[3] - sum[3]),
+            Math.max(0, tot[4] - sum[4]),
+            Math.max(0, tot[5] - sum[5]),
+            tot[6] - sum[6] > 1e-9 ? tot[6] - sum[6] : 0,
+            tot[7],
+          ]
+          return { opList, rem }
+        }
+        const hasUsageArr = (p) => p.slice(0, 6).some((x) => x > 0) || p[6] > 1e-9
+        const fmtArr = (p) =>
+          `${p
+            .slice(0, 6)
+            .map((x) => Math.round(x))
+            .join('|')}|${p[6]}|${p[7] || ''}`
+        const mergeOp = (dst, f, payload, p) => {
+          if (dst.value.has(f)) return false
+          dst.value.set(f, payload)
+          for (let k = 0; k < 7; k += 1) {
+            if (p[k] !== 0) dst.value.set(fields[k], String(Number(dst.value.get(fields[k]) || 0) + p[k]))
+          }
+          if (p[7]) {
+            const prev = dst.value.get('last_used_at') || ''
+            if (!prev || p[7] > prev) dst.value.set('last_used_at', p[7])
+          }
+          return true
+        }
         const deltaEntry = getEntry(deltaKey)
         let inflightEntry = getEntry(inflightKey)
         if (!inflightEntry || inflightEntry.type !== 'hash') {
           inflightEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
           store.set(inflightKey, inflightEntry)
         }
-        if (deltaEntry && deltaEntry.type === 'hash') {
-          for (const [f, v] of deltaEntry.value.entries()) {
-            if (f === '_lease_gen') continue
-            if (f === 'last_used_at') {
-              const prev = inflightEntry.value.get(f) || ''
-              if (!prev || v > prev) inflightEntry.value.set(f, v)
-            } else {
-              const num = Number(v) || 0
-              if (num !== 0) {
-                const cur = Number(inflightEntry.value.get(f) || 0)
-                inflightEntry.value.set(f, String(cur + num))
-              }
-            }
+        const inflInit = readOpsRem(inflightEntry)
+        if (hasUsageArr(inflInit.rem)) {
+          const lf = `_op:legacy:${keyId}:inflight:${curNow}`
+          if (!inflightEntry.value.has(lf)) inflightEntry.value.set(lf, fmtArr(inflInit.rem))
+        }
+        if (deltaEntry && deltaEntry.type === 'hash' && deltaEntry.value.size > 0) {
+          const dParsed = readOpsRem(deltaEntry)
+          for (const [f, v, p] of dParsed.opList) mergeOp(inflightEntry, f, v, p)
+          if (hasUsageArr(dParsed.rem)) {
+            mergeOp(inflightEntry, `_op:legacy:${keyId}:${leaseGen}`, fmtArr(dParsed.rem), dParsed.rem)
           }
           store.delete(deltaKey)
         }
@@ -351,9 +459,9 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
         await this.zrem(inflightZsetKey, keyId)
         return 1
       }
-      // Billing reclaim inflight -> delta + dirty set (with optional expectedGen / nowMs guard)
+      // Billing reclaim inflight -> delta + dirty set (with _op: HSETNX dedup)
       if (
-        script.includes("local vals = redis.call('HGETALL', inflightKey)") &&
+        script.includes('readHashOpsAndTotals(inflightKey)') &&
         script.includes("redis.call('SADD', dirtyKey, keyId)")
       ) {
         const [deltaKey, inflightKey, dirtyKey, inflightZsetKey] = keys
@@ -369,29 +477,96 @@ function createMockRedis({ nowMs = () => Date.now() } = {}) {
           const activeLease = z && z.type === 'zset' ? z.value.get(keyId) : undefined
           if (activeLease !== undefined && activeLease > guardNowMs) return 0
         }
-        let hadVals = false
-        if (inflightEntry && inflightEntry.type === 'hash' && inflightEntry.value.size > 0) {
-          let deltaEntry = getEntry(deltaKey)
-          if (!deltaEntry || deltaEntry.type !== 'hash') {
-            deltaEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
-            store.set(deltaKey, deltaEntry)
+        const fields = [
+          'requests',
+          'quota_requests_used',
+          'tokens_in',
+          'tokens_out',
+          'cache_read_tokens',
+          'cache_creation_tokens',
+          'cost',
+        ]
+        const parseLuaOp = (v) => {
+          const parts = []
+          let s = 0
+          for (let k = 0; k < 7; k += 1) {
+            const p = String(v).indexOf('|', s)
+            if (p === -1) return null
+            parts.push(String(v).slice(s, p))
+            s = p + 1
           }
-          for (const [f, v] of inflightEntry.value.entries()) {
-            if (f === '_lease_gen') continue
-            if (f === 'last_used_at') {
-              if (v) {
-                hadVals = true
-                const prev = deltaEntry.value.get(f) || ''
-                if (!prev || v > prev) deltaEntry.value.set(f, v)
-              }
-            } else {
-              const num = Number(v) || 0
-              if (num !== 0) {
-                hadVals = true
-                const cur = Number(deltaEntry.value.get(f) || 0)
-                deltaEntry.value.set(f, String(cur + num))
+          parts.push(String(v).slice(s))
+          return [...parts.slice(0, 7).map((x) => Number(x) || 0), parts[7] || '']
+        }
+        const readOpsRem = (entry) => {
+          const tot = [0, 0, 0, 0, 0, 0, 0, '']
+          const opList = []
+          if (entry && entry.type === 'hash') {
+            for (const [f, v] of entry.value.entries()) {
+              if (f === '_lease_gen') continue
+              if (f.startsWith('_op:')) {
+                const p = parseLuaOp(v)
+                if (p) opList.push([f, v, p])
+              } else {
+                const idx = fields.indexOf(f)
+                if (idx !== -1) tot[idx] = Number(v) || 0
+                else if (f === 'last_used_at') tot[7] = String(v || '')
               }
             }
+          }
+          const sum = [0, 0, 0, 0, 0, 0, 0]
+          for (const [, , p] of opList) for (let k = 0; k < 7; k += 1) sum[k] += p[k]
+          const rem = [
+            Math.max(0, tot[0] - sum[0]),
+            Math.max(0, tot[1] - sum[1]),
+            Math.max(0, tot[2] - sum[2]),
+            Math.max(0, tot[3] - sum[3]),
+            Math.max(0, tot[4] - sum[4]),
+            Math.max(0, tot[5] - sum[5]),
+            tot[6] - sum[6] > 1e-9 ? tot[6] - sum[6] : 0,
+            tot[7],
+          ]
+          return { opList, rem }
+        }
+        const hasUsageArr = (p) => p.slice(0, 6).some((x) => x > 0) || p[6] > 1e-9
+        const fmtArr = (p) =>
+          `${p
+            .slice(0, 6)
+            .map((x) => Math.round(x))
+            .join('|')}|${p[6]}|${p[7] || ''}`
+        const mergeOp = (dst, f, payload, p) => {
+          if (dst.value.has(f)) return false
+          dst.value.set(f, payload)
+          for (let k = 0; k < 7; k += 1) {
+            if (p[k] !== 0) dst.value.set(fields[k], String(Number(dst.value.get(fields[k]) || 0) + p[k]))
+          }
+          if (p[7]) {
+            const prev = dst.value.get('last_used_at') || ''
+            if (!prev || p[7] > prev) dst.value.set('last_used_at', p[7])
+          }
+          return true
+        }
+        let hadVals = false
+        let deltaEntry = getEntry(deltaKey)
+        if (!deltaEntry || deltaEntry.type !== 'hash') {
+          deltaEntry = { type: 'hash', value: new Map(), expiresAt: 0 }
+          store.set(deltaKey, deltaEntry)
+        }
+        const dInit = readOpsRem(deltaEntry)
+        if (hasUsageArr(dInit.rem)) {
+          const lf = `_op:legacy:${keyId}:delta:${guardNowMs}`
+          if (!deltaEntry.value.has(lf)) deltaEntry.value.set(lf, fmtArr(dInit.rem))
+        }
+        if (inflightEntry && inflightEntry.type === 'hash' && inflightEntry.value.size > 0) {
+          const iParsed = readOpsRem(inflightEntry)
+          for (const [f, v, p] of iParsed.opList) {
+            hadVals = true
+            mergeOp(deltaEntry, f, v, p)
+          }
+          if (hasUsageArr(iParsed.rem)) {
+            hadVals = true
+            const tag = expectedGen || `reclaim:${guardNowMs}`
+            mergeOp(deltaEntry, `_op:legacy:${keyId}:${tag}`, fmtArr(iParsed.rem), iParsed.rem)
           }
           if (hadVals) {
             deltaEntry.expiresAt = 0
@@ -1805,5 +1980,72 @@ test('vm_pools / vm_pool_members mutations drop cached account-pool access (key-
     }
   } finally {
     await closeCacheRuntime()
+  }
+})
+
+test('ApiKeyCache honors remote bypass_l2_keys / bypass_all_l2 and SET_IF_GEN_LUA blocks stale backfill', async () => {
+  const sharedRedis = createMockRedis()
+  const clientA = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), sharedRedis)
+  const clientB = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), sharedRedis)
+  let dbVersion = 1
+  const akB = new ApiKeyCache(clientB, { ttlMs: 30_000 })
+  try {
+    // 1. Seed Redis L2 with stale v1 via ApiKeyCache B
+    const r1 = await akB.get('hash_byp_1', async () => ({ id: 'kb1', status: 'active', v: dbVersion }))
+    assert.equal(r1.v, 1)
+    dbVersion = 2
+
+    // Simulate failed-DEL peer invalidation carrying bypass_l2_keys (L2 still has stale v1!)
+    clientB._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: clientA.instanceId,
+        keys: ['apikey:auth:hash_byp_1'],
+        prefixes: [],
+        bypass_l2_keys: ['apikey:auth:hash_byp_1'],
+      }),
+    )
+    const r2 = await akB.get('hash_byp_1', async () => ({ id: 'kb1', status: 'quota_exhausted', v: dbVersion }))
+    assert.equal(r2.status, 'quota_exhausted')
+    assert.equal(r2.v, 2, 'bypass_l2_keys must force DB loader instead of stale L2')
+
+    // 2. bypass_all_l2 forces DB reload for any key
+    clientB.l1.clear()
+    await clientB.invalidate({ keys: ['apikey:auth:hash_byp_2'] })
+    const akA = new ApiKeyCache(clientA, { ttlMs: 30_000 })
+    await akA.get('hash_byp_2', async () => ({ id: 'kb2', status: 'active', v: 1 }))
+    clientB._handleRemoteInvalidation(
+      JSON.stringify({
+        origin: clientA.instanceId,
+        keys: [],
+        prefixes: ['apikey:'],
+        bypass_all_l2: true,
+      }),
+    )
+    const r3 = await akB.get('hash_byp_2', async () => ({ id: 'kb2', status: 'disabled', v: 99 }))
+    assert.equal(r3.v, 99)
+
+    // 3. Concurrent exact-key or prefix invalidation rejects stale L2 backfill during slow DB load
+    let releaseSlowLoader
+    const slowLoadPromise = akB.get(
+      'hash_race_gen',
+      () =>
+        new Promise((resolve) => {
+          releaseSlowLoader = () => resolve({ id: 'kr1', status: 'active', stale: true })
+        }),
+    )
+    await new Promise((r) => setImmediate(r))
+    await akA.invalidateHash('hash_race_gen', 'revoked')
+    releaseSlowLoader()
+    await slowLoadPromise
+    clientB.l1.clear()
+    const freshAfterRace = await akB.get('hash_race_gen', async () => ({
+      id: 'kr1',
+      status: 'quota_exhausted',
+      stale: false,
+    }))
+    assert.equal(freshAfterRace.stale, false, 'stale backfill after concurrent invalidation must never stick in L2')
+  } finally {
+    await clientA.close()
+    await clientB.close()
   }
 })

@@ -71,6 +71,7 @@ return tostring(next)
 const ACCUMULATE_KEY_USAGE_LUA = `
 local hashKey = KEYS[1]
 local dirtyKey = KEYS[2]
+local inflightKey = KEYS[3]
 local reqs = tonumber(ARGV[1]) or 0
 local quotaReqs = tonumber(ARGV[2]) or 0
 local tokIn = tonumber(ARGV[3]) or 0
@@ -80,6 +81,21 @@ local cacheCreate = tonumber(ARGV[6]) or 0
 local cost = tonumber(ARGV[7]) or 0
 local lastUsedAt = ARGV[8] or ''
 local keyId = ARGV[9]
+local opId = ARGV[10] or ''
+local opPayload = ARGV[11] or ''
+
+if opId ~= '' then
+  local opField = '_op:' .. opId
+  if redis.call('HEXISTS', hashKey, opField) == 1 then
+    redis.call('PERSIST', hashKey)
+    redis.call('SADD', dirtyKey, keyId)
+    redis.call('PERSIST', dirtyKey)
+    return 2
+  end
+  if inflightKey and inflightKey ~= '' and redis.call('HEXISTS', inflightKey, opField) == 1 then
+    return 2
+  end
+end
 
 if reqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'requests', reqs) end
 if quotaReqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'quota_requests_used', quotaReqs) end
@@ -93,6 +109,9 @@ if lastUsedAt ~= '' then
   if (not prev) or (lastUsedAt > prev) then
     redis.call('HSET', hashKey, 'last_used_at', lastUsedAt)
   end
+end
+if opId ~= '' and opPayload ~= '' then
+  redis.call('HSET', hashKey, '_op:' .. opId, opPayload)
 end
 redis.call('PERSIST', hashKey)
 redis.call('SADD', dirtyKey, keyId)
@@ -120,25 +139,121 @@ if existingLease and tonumber(existingLease) > nowMs then
   return {}
 end
 
-local deltaVals = redis.call('HGETALL', deltaKey)
-for i = 1, #deltaVals, 2 do
-  local f = deltaVals[i]
-  local v = deltaVals[i + 1]
-  if f ~= '_lease_gen' then
-    if f == 'last_used_at' then
-      local prev = redis.call('HGET', inflightKey, f)
-      if (not prev) or (v > prev) then
-        redis.call('HSET', inflightKey, f, v)
-      end
-    else
-      local num = tonumber(v) or 0
-      if num ~= 0 then
-        redis.call('HINCRBYFLOAT', inflightKey, f, num)
+local function parsePayload(p)
+  local parts = {}
+  local start = 1
+  for k = 1, 7 do
+    local pos = string.find(p, '|', start, true)
+    if not pos then return nil end
+    parts[k] = string.sub(p, start, pos - 1)
+    start = pos + 1
+  end
+  parts[8] = string.sub(p, start)
+  return {
+    tonumber(parts[1]) or 0,
+    tonumber(parts[2]) or 0,
+    tonumber(parts[3]) or 0,
+    tonumber(parts[4]) or 0,
+    tonumber(parts[5]) or 0,
+    tonumber(parts[6]) or 0,
+    tonumber(parts[7]) or 0,
+    parts[8] or ''
+  }
+end
+
+local function hasUsage(p)
+  return p[1] > 0 or p[2] > 0 or p[3] > 0 or p[4] > 0 or p[5] > 0 or p[6] > 0 or p[7] > 1e-9
+end
+
+local function formatPayload(p)
+  return string.format(
+    '%d|%d|%d|%d|%d|%d|%.17g|%s',
+    math.floor(p[1] + 0.5),
+    math.floor(p[2] + 0.5),
+    math.floor(p[3] + 0.5),
+    math.floor(p[4] + 0.5),
+    math.floor(p[5] + 0.5),
+    math.floor(p[6] + 0.5),
+    p[7],
+    p[8] or ''
+  )
+end
+
+local function readHashOpsAndTotals(hashKey)
+  local raw = redis.call('HGETALL', hashKey)
+  local tot = {0, 0, 0, 0, 0, 0, 0, ''}
+  local ops = {}
+  for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= '_lease_gen' then
+      if string.sub(f, 1, 4) == '_op:' then
+        local p = parsePayload(v)
+        if p then
+          table.insert(ops, { f, v, p })
+        end
+      elseif f == 'requests' then tot[1] = tonumber(v) or 0
+      elseif f == 'quota_requests_used' then tot[2] = tonumber(v) or 0
+      elseif f == 'tokens_in' then tot[3] = tonumber(v) or 0
+      elseif f == 'tokens_out' then tot[4] = tonumber(v) or 0
+      elseif f == 'cache_read_tokens' then tot[5] = tonumber(v) or 0
+      elseif f == 'cache_creation_tokens' then tot[6] = tonumber(v) or 0
+      elseif f == 'cost' then tot[7] = tonumber(v) or 0
+      elseif f == 'last_used_at' then tot[8] = v or ''
       end
     end
   end
+  local sum = {0, 0, 0, 0, 0, 0, 0}
+  for _, op in ipairs(ops) do
+    local p = op[3]
+    for k = 1, 7 do sum[k] = sum[k] + p[k] end
+  end
+  local rem = {
+    math.max(0, tot[1] - sum[1]),
+    math.max(0, tot[2] - sum[2]),
+    math.max(0, tot[3] - sum[3]),
+    math.max(0, tot[4] - sum[4]),
+    math.max(0, tot[5] - sum[5]),
+    math.max(0, tot[6] - sum[6]),
+    (tot[7] - sum[7]) > 1e-9 and (tot[7] - sum[7]) or 0,
+    tot[8]
+  }
+  return #raw, ops, rem
 end
-if #deltaVals > 0 then
+
+local function mergeOpInto(dstKey, f, payload, p)
+  if redis.call('HSETNX', dstKey, f, payload) == 1 then
+    if p[1] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'requests', p[1]) end
+    if p[2] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'quota_requests_used', p[2]) end
+    if p[3] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_in', p[3]) end
+    if p[4] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_out', p[4]) end
+    if p[5] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_read_tokens', p[5]) end
+    if p[6] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_creation_tokens', p[6]) end
+    if p[7] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cost', p[7]) end
+    if p[8] ~= '' then
+      local prev = redis.call('HGET', dstKey, 'last_used_at')
+      if (not prev) or (p[8] > prev) then
+        redis.call('HSET', dstKey, 'last_used_at', p[8])
+      end
+    end
+    return true
+  end
+  return false
+end
+
+local _, _, inflRem = readHashOpsAndTotals(inflightKey)
+if hasUsage(inflRem) then
+  redis.call('HSETNX', inflightKey, '_op:legacy:' .. keyId .. ':inflight:' .. tostring(nowMs), formatPayload(inflRem))
+end
+
+local deltaLen, srcOps, srcRem = readHashOpsAndTotals(deltaKey)
+for _, op in ipairs(srcOps) do
+  mergeOpInto(inflightKey, op[1], op[2], op[3])
+end
+if hasUsage(srcRem) then
+  mergeOpInto(inflightKey, '_op:legacy:' .. keyId .. ':' .. leaseGen, formatPayload(srcRem), srcRem)
+end
+if deltaLen > 0 then
   redis.call('DEL', deltaKey)
 end
 redis.call('SREM', dirtyKey, keyId)
@@ -198,29 +313,125 @@ elseif nowMs > 0 then
   end
 end
 
-local vals = redis.call('HGETALL', inflightKey)
-local hasData = false
-for i = 1, #vals, 2 do
-  local f = vals[i]
-  local v = vals[i + 1]
-  if f ~= '_lease_gen' then
-    if f == 'last_used_at' then
-      if v ~= '' then
-        hasData = true
-        local prev = redis.call('HGET', deltaKey, f)
-        if (not prev) or (v > prev) then
-          redis.call('HSET', deltaKey, f, v)
+local function parsePayload(p)
+  local parts = {}
+  local start = 1
+  for k = 1, 7 do
+    local pos = string.find(p, '|', start, true)
+    if not pos then return nil end
+    parts[k] = string.sub(p, start, pos - 1)
+    start = pos + 1
+  end
+  parts[8] = string.sub(p, start)
+  return {
+    tonumber(parts[1]) or 0,
+    tonumber(parts[2]) or 0,
+    tonumber(parts[3]) or 0,
+    tonumber(parts[4]) or 0,
+    tonumber(parts[5]) or 0,
+    tonumber(parts[6]) or 0,
+    tonumber(parts[7]) or 0,
+    parts[8] or ''
+  }
+end
+
+local function hasUsage(p)
+  return p[1] > 0 or p[2] > 0 or p[3] > 0 or p[4] > 0 or p[5] > 0 or p[6] > 0 or p[7] > 1e-9
+end
+
+local function formatPayload(p)
+  return string.format(
+    '%d|%d|%d|%d|%d|%d|%.17g|%s',
+    math.floor(p[1] + 0.5),
+    math.floor(p[2] + 0.5),
+    math.floor(p[3] + 0.5),
+    math.floor(p[4] + 0.5),
+    math.floor(p[5] + 0.5),
+    math.floor(p[6] + 0.5),
+    p[7],
+    p[8] or ''
+  )
+end
+
+local function readHashOpsAndTotals(hashKey)
+  local raw = redis.call('HGETALL', hashKey)
+  local tot = {0, 0, 0, 0, 0, 0, 0, ''}
+  local ops = {}
+  for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= '_lease_gen' then
+      if string.sub(f, 1, 4) == '_op:' then
+        local p = parsePayload(v)
+        if p then
+          table.insert(ops, { f, v, p })
         end
-      end
-    else
-      local num = tonumber(v) or 0
-      if num ~= 0 then
-        hasData = true
-        redis.call('HINCRBYFLOAT', deltaKey, f, num)
+      elseif f == 'requests' then tot[1] = tonumber(v) or 0
+      elseif f == 'quota_requests_used' then tot[2] = tonumber(v) or 0
+      elseif f == 'tokens_in' then tot[3] = tonumber(v) or 0
+      elseif f == 'tokens_out' then tot[4] = tonumber(v) or 0
+      elseif f == 'cache_read_tokens' then tot[5] = tonumber(v) or 0
+      elseif f == 'cache_creation_tokens' then tot[6] = tonumber(v) or 0
+      elseif f == 'cost' then tot[7] = tonumber(v) or 0
+      elseif f == 'last_used_at' then tot[8] = v or ''
       end
     end
   end
+  local sum = {0, 0, 0, 0, 0, 0, 0}
+  for _, op in ipairs(ops) do
+    local p = op[3]
+    for k = 1, 7 do sum[k] = sum[k] + p[k] end
+  end
+  local rem = {
+    math.max(0, tot[1] - sum[1]),
+    math.max(0, tot[2] - sum[2]),
+    math.max(0, tot[3] - sum[3]),
+    math.max(0, tot[4] - sum[4]),
+    math.max(0, tot[5] - sum[5]),
+    math.max(0, tot[6] - sum[6]),
+    (tot[7] - sum[7]) > 1e-9 and (tot[7] - sum[7]) or 0,
+    tot[8]
+  }
+  return #raw, ops, rem
 end
+
+local function mergeOpInto(dstKey, f, payload, p)
+  if redis.call('HSETNX', dstKey, f, payload) == 1 then
+    if p[1] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'requests', p[1]) end
+    if p[2] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'quota_requests_used', p[2]) end
+    if p[3] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_in', p[3]) end
+    if p[4] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_out', p[4]) end
+    if p[5] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_read_tokens', p[5]) end
+    if p[6] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_creation_tokens', p[6]) end
+    if p[7] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cost', p[7]) end
+    if p[8] ~= '' then
+      local prev = redis.call('HGET', dstKey, 'last_used_at')
+      if (not prev) or (p[8] > prev) then
+        redis.call('HSET', dstKey, 'last_used_at', p[8])
+      end
+    end
+    return true
+  end
+  return false
+end
+
+local _, _, deltaRem = readHashOpsAndTotals(deltaKey)
+if hasUsage(deltaRem) then
+  redis.call('HSETNX', deltaKey, '_op:legacy:' .. keyId .. ':delta:' .. tostring(nowMs), formatPayload(deltaRem))
+end
+
+local _, inflOps, inflRem = readHashOpsAndTotals(inflightKey)
+local hasData = false
+for _, op in ipairs(inflOps) do
+  hasData = true
+  mergeOpInto(deltaKey, op[1], op[2], op[3])
+end
+if hasUsage(inflRem) then
+  hasData = true
+  local reclaimTag = (expectedGen ~= '' and expectedGen or ('reclaim:' .. tostring(nowMs)))
+  mergeOpInto(deltaKey, '_op:legacy:' .. keyId .. ':' .. reclaimTag, formatPayload(inflRem), inflRem)
+end
+
 if hasData then
   redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
@@ -230,6 +441,33 @@ redis.call('DEL', inflightKey)
 redis.call('ZREM', inflightZset, keyId)
 return hasData and 1 or 0
 `
+
+function encodeOpPayload(d) {
+  return `${Math.round(Number(d.requests) || 0)}|${Math.round(Number(d.quota_requests_used) || 0)}|${Math.round(Number(d.tokens_in) || 0)}|${Math.round(Number(d.tokens_out) || 0)}|${Math.round(Number(d.cache_read_tokens) || 0)}|${Math.round(Number(d.cache_creation_tokens) || 0)}|${Number(d.cost) || 0}|${d.last_used_at || ''}`
+}
+
+function parseOpPayload(raw) {
+  if (typeof raw !== 'string') return null
+  const parts = []
+  let start = 0
+  for (let k = 0; k < 7; k += 1) {
+    const pos = raw.indexOf('|', start)
+    if (pos === -1) return null
+    parts.push(raw.slice(start, pos))
+    start = pos + 1
+  }
+  parts.push(raw.slice(start))
+  return {
+    requests: Number(parts[0]) || 0,
+    quota_requests_used: Number(parts[1]) || 0,
+    tokens_in: Number(parts[2]) || 0,
+    tokens_out: Number(parts[3]) || 0,
+    cache_read_tokens: Number(parts[4]) || 0,
+    cache_creation_tokens: Number(parts[5]) || 0,
+    cost: Number(parts[6]) || 0,
+    last_used_at: parts[7] || null,
+  }
+}
 
 function normalizeUsageDelta(delta = {}) {
   const requests = Number(delta.requests ?? 0) || 0
@@ -248,6 +486,7 @@ function normalizeUsageDelta(delta = {}) {
 
 function isNonEmptyUsageDelta(d) {
   if (!d) return false
+  if (Array.isArray(d.ops) && d.ops.length > 0) return true
   if (d.last_used_at) return true
   return USAGE_NUMERIC_FIELDS.some((f) => (Number(d[f]) || 0) !== 0)
 }
@@ -258,6 +497,16 @@ function mergeUsageDeltas(target, addition) {
   }
   if (addition.last_used_at && (!target.last_used_at || addition.last_used_at > target.last_used_at)) {
     target.last_used_at = addition.last_used_at
+  }
+  if (Array.isArray(addition.ops) && addition.ops.length > 0) {
+    const existing = Array.isArray(target.ops) ? target.ops : (target.ops = [])
+    const seen = new Set(existing.map((op) => op.opId))
+    for (const op of addition.ops) {
+      if (op?.opId && !seen.has(op.opId)) {
+        seen.add(op.opId)
+        existing.push(op)
+      }
+    }
   }
   return target
 }
@@ -277,6 +526,14 @@ function parseRedisHashReply(raw) {
   } else {
     return null
   }
+  const ops = []
+  for (const [f, v] of Object.entries(obj)) {
+    if (!f.startsWith('_op:')) continue
+    const parsedOp = parseOpPayload(String(v))
+    if (parsedOp) {
+      ops.push({ opId: f.slice(4), ...parsedOp })
+    }
+  }
   return {
     requests: Number(obj.requests) || 0,
     quota_requests_used: Number(obj.quota_requests_used) || 0,
@@ -286,6 +543,7 @@ function parseRedisHashReply(raw) {
     cache_creation_tokens: Number(obj.cache_creation_tokens) || 0,
     cost: Number(obj.cost) || 0,
     last_used_at: obj.last_used_at ? String(obj.last_used_at) : null,
+    ...(ops.length ? { ops } : {}),
   }
 }
 
@@ -412,18 +670,31 @@ export class BillingCache {
     await this.cache.invalidate({ prefixes: [BALANCE_PREFIX, RATE_LIMIT_PREFIX] })
   }
 
-  _accumulateLocalDirty(keyId, delta) {
+  _accumulateLocalDirty(keyId, delta, opId) {
     const id = String(keyId)
+    const entryOp = {
+      opId,
+      requests: delta.requests,
+      quota_requests_used: delta.quota_requests_used,
+      tokens_in: delta.tokens_in,
+      tokens_out: delta.tokens_out,
+      cache_read_tokens: delta.cache_read_tokens,
+      cache_creation_tokens: delta.cache_creation_tokens,
+      cost: delta.cost,
+      last_used_at: delta.last_used_at || null,
+    }
     const existing = this._localDirtyUsage.get(id)
     if (existing) {
-      mergeUsageDeltas(existing, delta)
+      const existingOps = Array.isArray(existing.ops) ? existing.ops : (existing.ops = [])
+      if (existingOps.some((o) => o.opId === opId)) return
+      mergeUsageDeltas(existing, { ...delta, ops: [entryOp] })
     } else {
-      this._localDirtyUsage.set(id, { ...delta })
+      this._localDirtyUsage.set(id, { ...delta, ops: [entryOp] })
     }
   }
 
   /**
-   * Accumulate API key usage delta into the Redis dirty set (atomic Lua HINCRBYFLOAT + SADD)
+   * Accumulate API key usage delta into the Redis dirty set (atomic Lua HINCRBYFLOAT + SADD + `_op:` idempotency)
    * or in-process Map when Redis is unavailable.
    */
   async accumulateKeyUsage(keyId, delta = {}) {
@@ -431,11 +702,16 @@ export class BillingCache {
     const id = String(keyId)
     const norm = normalizeUsageDelta(delta)
     if (!isNonEmptyUsageDelta(norm)) return false
+    const opId =
+      (typeof delta?.op_id === 'string' && delta.op_id) ||
+      (typeof delta?.opId === 'string' && delta.opId) ||
+      `node:${crypto.randomUUID().replace(/-/g, '')}`
+    const opPayload = encodeOpPayload(norm)
 
     if (this.stateCache?.hasRedis) {
       const res = await this.stateCache.evalLua(
         ACCUMULATE_KEY_USAGE_LUA,
-        [`${DIRTY_HASH_PREFIX}${id}`, DIRTY_SET_KEY],
+        [`${DIRTY_HASH_PREFIX}${id}`, DIRTY_SET_KEY, `${DIRTY_INFLIGHT_PREFIX}${id}`],
         [
           String(norm.requests),
           String(norm.quota_requests_used),
@@ -446,12 +722,14 @@ export class BillingCache {
           String(norm.cost),
           norm.last_used_at,
           id,
+          opId,
+          opPayload,
         ],
       )
       if (res != null) return true
     }
 
-    this._accumulateLocalDirty(id, norm)
+    this._accumulateLocalDirty(id, norm, opId)
     return true
   }
 
@@ -748,8 +1026,17 @@ export class BillingCache {
     for (const entry of list) {
       const keyId = entry?.keyId || entry?.api_key_id || entry?.id
       if (!keyId) continue
-      const ok = await this.accumulateKeyUsage(keyId, entry)
-      if (ok) count += 1
+      if (Array.isArray(entry.ops) && entry.ops.length > 0) {
+        let entryOk = true
+        for (const op of entry.ops) {
+          const ok = await this.accumulateKeyUsage(keyId, op)
+          if (!ok) entryOk = false
+        }
+        if (entryOk) count += 1
+      } else {
+        const ok = await this.accumulateKeyUsage(keyId, entry)
+        if (ok) count += 1
+      }
     }
     return count
   }

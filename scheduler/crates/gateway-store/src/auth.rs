@@ -1,4 +1,4 @@
-use crate::cache::GatewayCache;
+use crate::cache::{CheckedSetOutcome, GatewayCache};
 use crate::config::{
     PanelAdminConfig, PanelSessionStoreMode, resolve_panel_admin_from_env,
     resolve_panel_session_store_mode_from_env,
@@ -2474,6 +2474,42 @@ impl GatewayAuthStore {
         self.retire_local_overlay_ops_locked(ops);
     }
 
+    /// Mark staged overlay operations as in-flight before PG commit or Redis handoff so any
+    /// concurrent `authenticate_api_key` enters MVCC reconciliation and never double-counts them.
+    fn mark_ops_in_flight_for_commit(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut marked_any = false;
+        for (op_id, acc) in ops {
+            if op_id.is_empty() || acc.key_id.is_empty() {
+                continue;
+            }
+            if let Some(mut map) = self.pending_overlay.get_mut(&acc.key_id) {
+                if let Some(op_entry) = map.get_mut(op_id) {
+                    op_entry.handed_off = true;
+                    let key_hash = self
+                        .key_snapshots
+                        .get(acc.key_id.as_str())
+                        .map(|r| r.key_hash.to_string())
+                        .filter(|h| !h.is_empty());
+                    self.handed_off_keys
+                        .entry(acc.key_id.clone())
+                        .and_modify(|v| {
+                            if v.is_none() {
+                                *v = key_hash.clone();
+                            }
+                        })
+                        .or_insert(key_hash);
+                    marked_any = true;
+                }
+            }
+        }
+        if marked_any {
+            self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     async fn claim_single_key_ops_from_redis(
         &self,
         key_id: &str,
@@ -2761,6 +2797,7 @@ impl GatewayAuthStore {
             all_ops.extend(locals.iter().cloned());
         }
 
+        self.mark_ops_in_flight_for_commit(&all_ops);
         let now_ms = current_time_ms();
         let now_iso_str = ms_to_iso(now_ms);
         match self
@@ -2940,6 +2977,7 @@ impl GatewayAuthStore {
             return Ok(None);
         }
 
+        self.mark_ops_in_flight_for_commit(&all_ops);
         // Cap-hit / `force_sync_flush` enforces strong durability (`SET LOCAL synchronous_commit = on`).
         let committed_key_ids = match self
             .commit_billing_ops_to_db(&all_ops, now_iso_str, true)
@@ -3076,10 +3114,15 @@ impl AuthStore for GatewayAuthStore {
             }
 
             // 4. Authoritative DB lookup (PG18 pool)
+            let mut l2_ver_before = None;
             let baseline = match baseline_opt {
                 Some(rec) => rec,
                 None => {
                     from_db = true;
+                    l2_ver_before = self
+                        .cache
+                        .read_key_version(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
+                        .await;
                     let Some(rec) = self.load_key_by_hash_from_db(&hash).await? else {
                         self.cache.set_neg_cached(hash, self.neg_ttl);
                         return Ok(None);
@@ -3106,36 +3149,41 @@ impl AuthStore for GatewayAuthStore {
                         v: CACHE_SCHEMA_VERSION,
                         data: baseline,
                     };
-                    if self
+                    match self
                         .cache
-                        .set_checked_if_epoch(
+                        .set_checked_if_epoch_and_gen(
                             &cache_key,
                             &wrapped,
                             self.l1_ttl,
                             self.l2_ttl,
                             &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
                             l1_ep_before,
+                            l2_ver_before.as_ref(),
                         )
                         .await
                     {
-                        if self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
-                            && self.auth_read_seq.load(Ordering::Acquire) == auth_before
-                        {
-                            self.l2_stale_until.remove(&hash);
-                        } else {
-                            let l2_ok = self
-                                .cache
-                                .invalidate_key_checked(
-                                    &cache_key,
-                                    &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
-                                )
-                                .await;
-                            if !l2_ok {
-                                self.mark_l2_stale(&hash);
+                        CheckedSetOutcome::Written => {
+                            if self.overlay_retire_seq.load(Ordering::Acquire) == ret_before
+                                && self.auth_read_seq.load(Ordering::Acquire) == auth_before
+                            {
+                                self.l2_stale_until.remove(&hash);
+                            } else {
+                                let l2_ok = self
+                                    .cache
+                                    .invalidate_key_checked(
+                                        &cache_key,
+                                        &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+                                    )
+                                    .await;
+                                if !l2_ok {
+                                    self.mark_l2_stale(&hash);
+                                }
                             }
                         }
-                    } else {
-                        self.mark_l2_stale(&hash);
+                        CheckedSetOutcome::StaleGeneration => {}
+                        CheckedSetOutcome::RedisUnavailable => {
+                            self.mark_l2_stale(&hash);
+                        }
                     }
                 }
                 self.key_snapshots
@@ -3732,25 +3780,7 @@ impl GatewayAuthStore {
         let mut failed = Vec::new();
         for (op_id, acc) in ops {
             let pushed = if let Some(mut conn) = self.cache.state_redis_connection() {
-                if let Some(mut map) = self.pending_overlay.get_mut(&acc.key_id) {
-                    if let Some(op_entry) = map.get_mut(&op_id) {
-                        op_entry.handed_off = true;
-                        let key_hash = self
-                            .key_snapshots
-                            .get(acc.key_id.as_str())
-                            .map(|r| r.key_hash.to_string())
-                            .filter(|h| !h.is_empty());
-                        self.handed_off_keys
-                            .entry(acc.key_id.clone())
-                            .and_modify(|v| {
-                                if v.is_none() {
-                                    *v = key_hash.clone();
-                                }
-                            })
-                            .or_insert(key_hash);
-                    }
-                }
-                self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
+                self.mark_ops_in_flight_for_commit(&[(op_id.clone(), acc.clone())]);
                 let hash_key = self
                     .cache
                     .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, acc.key_id));
@@ -6691,6 +6721,83 @@ mod atomic_window_tests {
         let _ = cache_b
             .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
             .await;
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() {
+        let Some(pg) = IsolatedPgSchema::open("auth_direct_pg_mvcc", 4).await else {
+            return;
+        };
+
+        let key_id = "k-direct-pg-mvcc";
+        let raw_key = "sk-direct-pg-mvcc";
+        let secret = resolve_api_key_hash_secret(None);
+        let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
+        let now_ms = current_time_ms();
+        let now_iso = ms_to_iso(now_ms);
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_direct_mvcc', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, status, user_id, group_id, quota, quota_used, quota_requests, quota_requests_used, requests, created_at, updated_at)
+                     VALUES ($1, 'direct-mvcc', $2, 'sk-', 'active', 'u_direct_mvcc', 1, 100.0, 0.0, 5, 0, 0, $3, $3)",
+                    &[&key_id, &key_hash, &now_iso],
+                )
+                .await
+                .unwrap();
+        }
+
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(pg.db(), cache, AuthStoreConfig::default());
+
+        // 1. Locally stage an op (starts with handed_off = false).
+        let delta = BillingDelta {
+            api_key_id: CompactString::from(key_id),
+            requests: 1,
+            tokens_in: 10,
+            tokens_out: 5,
+            cost_usd: 0.25,
+            now_ms,
+            force_sync_flush: true,
+            ..Default::default()
+        };
+        assert!(auth.stage_billing_overlay(&delta));
+        let staged_ops: Vec<(String, AccumulatedBillingDelta)> = auth
+            .pending_overlay
+            .get(key_id)
+            .map(|m| {
+                m.iter()
+                    .map(|(id, entry)| (id.clone(), entry.delta.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(staged_ops.len(), 1);
+
+        // 2. Simulate the exact commit-before-retire window in direct PG flush:
+        //    `mark_ops_in_flight_for_commit` + `commit_billing_ops_to_db` WITHOUT `retire_local_overlay_ops`.
+        auth.mark_ops_in_flight_for_commit(&staged_ops);
+        auth.commit_billing_ops_to_db(&staged_ops, &now_iso, true)
+            .await
+            .unwrap();
+
+        // 3. Cold auth read between PG commit and overlay retirement must reconcile via MVCC and read 1 (not 2!).
+        let rec = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
+        assert_eq!(rec.effective_quota_requests_used(), 1);
+        assert!((rec.quota_used - 0.25).abs() < 1e-9);
+        assert!(auth.pending_overlay.get(key_id).is_none());
+
         pg.cleanup().await;
     }
 }

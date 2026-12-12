@@ -1206,6 +1206,24 @@ test('F05 BillingCache + ApiKeyStore post-commit leaseGen ACK, stale ACK rejecti
       .rows[0]
     assert.equal(Number(persisted2.requests), 3)
     assert.ok(Math.abs(Number(persisted2.quota_used) - 2.25) < 1e-6)
+
+    // 3. Cross-runtime _op:<id> parity: Node flushes Redis _op:<id> into billing_applied_ops and ignores replay
+    const key3 = store.create({ name: 'f05-op-parity' })
+    await billingA.accumulateKeyUsage(key3.id, { op_id: 'rust-op-shared-1', requests: 2, tokens_in: 50, cost: 1.25 })
+    await billingA.accumulateKeyUsage(key3.id, { op_id: 'rust-op-shared-1', requests: 2, tokens_in: 50, cost: 1.25 })
+    const claimOp = await billingB.claimDirtyKeyUsage(50)
+    assert.equal(claimOp.entries.length, 1)
+    assert.equal(claimOp.entries[0].requests, 2, 'duplicate op_id in Redis must not accumulate twice')
+    assert.equal(claimOp.entries[0].ops?.length, 1)
+    await store._applyUsageBatchToPg(tdb.pgPool, claimOp.entries, new Date().toISOString())
+    await billingB.ackDirtyKeyUsage(claimOp.redisClaims)
+    // Replay the exact same op via readdDirtyKeyUsage -> billing_applied_ops ON CONFLICT DO NOTHING prevents double-charge
+    await billingB.readdDirtyKeyUsage(claimOp.entries)
+    await store.flushPendingUsage(50)
+    const persisted3 = (await tdb.pgPool.query('SELECT requests, quota_used FROM api_keys WHERE id = $1', [key3.id]))
+      .rows[0]
+    assert.equal(Number(persisted3.requests), 2, 'replayed op_id must not double-charge PG')
+    assert.ok(Math.abs(Number(persisted3.quota_used) - 1.25) < 1e-6)
   } finally {
     store.stopUsageFlusher()
     const leftover = await rawRedis.keys(`${prefix}*`).catch(() => [])

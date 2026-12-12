@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PG_NOTIFY_CHANNEL: &str = "vm2api_cache_invalidate";
@@ -33,6 +33,53 @@ const LISTENER_BACKOFF_MIN_MS: u64 = 250;
 const LISTENER_BACKOFF_MAX_MS: u64 = 30_000;
 const LISTENER_HEARTBEAT_SECS: u64 = 30;
 const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
+const KEY_GEN_TTL_MS: u64 = 3_600_000;
+
+const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
+local g = redis.call('INCR', KEYS[1])
+redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
+for i = 2, #KEYS do
+  if KEYS[i] ~= '' then
+    redis.call('DEL', KEYS[i])
+  end
+end
+return g
+"#;
+
+const SET_IF_GEN_LUA: &str = r#"
+for i = 2, #KEYS do
+  local cur = redis.call('GET', KEYS[i]) or '0'
+  if cur ~= ARGV[i + 1] then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+return 1
+"#;
+
+#[derive(Clone, Debug)]
+pub struct L2KeyVersion {
+    pub rkey: String,
+    pub version_keys: Vec<String>,
+    pub expected_versions: Vec<String>,
+}
+
+fn invalidate_key_with_gen_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(INVALIDATE_KEY_WITH_GEN_LUA))
+}
+
+fn set_if_gen_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckedSetOutcome {
+    Written,
+    StaleGeneration,
+    RedisUnavailable,
+}
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1416,6 +1463,83 @@ impl GatewayCache {
         set_res.is_some()
     }
 
+    fn gen_redis_key(&self, key: &str) -> String {
+        format!("{}gen:{}", self.key_prefix, key)
+    }
+
+    pub async fn read_key_gen(&self, key: &str) -> Option<u64> {
+        if !self.is_redis_configured() {
+            return Some(0);
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return None;
+        };
+        let gen_key = self.gen_redis_key(key);
+        let val: Option<Option<String>> = self
+            .redis_op(async { redis::cmd("GET").arg(&gen_key).query_async(&mut conn).await })
+            .await;
+        val.map(|opt| opt.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
+    }
+
+    pub async fn read_key_version(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+    ) -> Option<L2KeyVersion> {
+        if !self.is_redis_configured() {
+            return Some(L2KeyVersion {
+                rkey: self.redis_key(key),
+                version_keys: Vec::new(),
+                expected_versions: Vec::new(),
+            });
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return None;
+        };
+        let prefixes = Self::extract_key_prefixes(key, extra_prefixes);
+        let mut version_keys = Vec::with_capacity(1 + prefixes.len());
+        version_keys.push(self.gen_redis_key(key));
+        for p in &prefixes {
+            version_keys.push(self.epoch_redis_key(p));
+        }
+        let vals: Option<Vec<Option<String>>> = self
+            .redis_op(async {
+                redis::cmd("MGET")
+                    .arg(&version_keys)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        let vals = vals?;
+        if vals.len() != version_keys.len() {
+            return None;
+        }
+        let mut expected_versions = Vec::with_capacity(vals.len());
+        let mut parsed_nums = Vec::with_capacity(vals.len());
+        for raw in vals {
+            let n = raw.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            parsed_nums.push(n);
+            expected_versions.push(n.to_string());
+        }
+        let mut active = Vec::new();
+        for (p, &ep) in prefixes.iter().zip(parsed_nums.iter().skip(1)) {
+            if ep > 0 {
+                active.push(format!("{p}={ep}"));
+            }
+        }
+        let rkey = if active.is_empty() {
+            format!("{}{}", self.key_prefix, key)
+        } else {
+            let tag = &sha1_hex(active.join("|").as_bytes())[..10];
+            format!("{}v:{}:{}", self.key_prefix, tag, key)
+        };
+        Some(L2KeyVersion {
+            rkey,
+            version_keys,
+            expected_versions,
+        })
+    }
+
     /// Write to L1 and L2 Redis only while `invalidate_epoch` still equals `expected_epoch`.
     pub async fn set_checked_if_epoch<T: Serialize>(
         &self,
@@ -1426,47 +1550,92 @@ impl GatewayCache {
         extra_prefixes: &[&str],
         expected_epoch: u64,
     ) -> bool {
+        let ver_before = self.read_key_version(key, extra_prefixes).await;
+        matches!(
+            self.set_checked_if_epoch_and_gen(
+                key,
+                value,
+                l1_ttl,
+                l2_ttl,
+                extra_prefixes,
+                expected_epoch,
+                ver_before.as_ref(),
+            )
+            .await,
+            CheckedSetOutcome::Written
+        )
+    }
+
+    /// Write to L1 and L2 Redis only while local `invalidate_epoch` and Redis key/prefix generations match.
+    pub async fn set_checked_if_epoch_and_gen<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+        expected_epoch: u64,
+        expected_version: Option<&L2KeyVersion>,
+    ) -> CheckedSetOutcome {
         let Ok(json) = serde_json::to_string(value) else {
-            return false;
+            return CheckedSetOutcome::RedisUnavailable;
         };
         {
             let _g = self.l1_invalidation_gate.lock();
             if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-                return false;
+                return CheckedSetOutcome::StaleGeneration;
             }
             self.set_l1_raw(key, json.clone(), l1_ttl);
         }
         if l2_ttl.is_zero() || !self.is_redis_configured() {
-            return true;
+            return CheckedSetOutcome::Written;
         }
+        let Some(ver) = expected_version else {
+            return CheckedSetOutcome::RedisUnavailable;
+        };
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
             self.delete_l1(key);
-            return false;
+            return CheckedSetOutcome::StaleGeneration;
         }
         let Some(mut conn) = self.redis_connection() else {
-            return false;
+            return CheckedSetOutcome::RedisUnavailable;
         };
-        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
         let px = l2_ttl.as_millis().max(1) as u64;
-        let set_res: Option<()> = self
+        let script = set_if_gen_script();
+        let set_res: Option<i32> = self
             .redis_op(async {
-                redis::cmd("SET")
-                    .arg(&rkey)
-                    .arg(&json)
-                    .arg("PX")
-                    .arg(px)
-                    .query_async(&mut conn)
-                    .await
+                let mut inv = script.key(&ver.rkey);
+                for vk in &ver.version_keys {
+                    inv.key(vk);
+                }
+                inv.arg(&json).arg(px);
+                for ev in &ver.expected_versions {
+                    inv.arg(ev);
+                }
+                inv.invoke_async(&mut conn).await
             })
             .await;
-        if set_res.is_none() {
-            return false;
+        match set_res {
+            Some(0) => {
+                self.delete_l1(key);
+                CheckedSetOutcome::StaleGeneration
+            }
+            None => {
+                if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+                    let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                }
+                self.delete_l1(key);
+                CheckedSetOutcome::RedisUnavailable
+            }
+            Some(_) => {
+                if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+                    let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                    CheckedSetOutcome::StaleGeneration
+                } else {
+                    CheckedSetOutcome::Written
+                }
+            }
         }
-        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-            let _ = self.invalidate_key_checked(key, extra_prefixes).await;
-            return false;
-        }
-        true
     }
 
     /// Invalidate a single exact key in L1 (positive + negative) and best-effort delete in L2 Redis.
@@ -1474,8 +1643,8 @@ impl GatewayCache {
         let _ = self.invalidate_key_checked(key, extra_prefixes).await;
     }
 
-    /// Invalidate a single exact key in L1 and delete in L2 Redis, re-evicting L1 after Redis DEL
-    /// so concurrent L2->L1 backfills during the DEL window cannot survive.
+    /// Invalidate a single exact key in L1 and delete in L2 Redis with generation bump,
+    /// re-evicting L1 after Redis DEL so concurrent L2->L1 backfills during the DEL window cannot survive.
     pub async fn invalidate_key_checked(&self, key: &str, extra_prefixes: &[&str]) -> bool {
         self.delete_l1(key);
         self.delete_neg_cached(key);
@@ -1487,20 +1656,19 @@ impl GatewayCache {
         } else if let Some(mut conn) = self.redis_connection() {
             let rkey = self.resolve_redis_key(key, extra_prefixes).await;
             let raw_rkey = self.redis_key(key);
-            let del_res: Option<()> = self
+            let gen_key = self.gen_redis_key(key);
+            let script = invalidate_key_with_gen_script();
+            let inv_res: Option<i64> = self
                 .redis_op(async {
-                    if rkey == raw_rkey {
-                        redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await
-                    } else {
-                        redis::cmd("DEL")
-                            .arg(&rkey)
-                            .arg(&raw_rkey)
-                            .query_async(&mut conn)
-                            .await
+                    let mut inv = script.key(&gen_key);
+                    inv.key(&rkey);
+                    if raw_rkey != rkey {
+                        inv.key(&raw_rkey);
                     }
+                    inv.arg(KEY_GEN_TTL_MS).invoke_async(&mut conn).await
                 })
                 .await;
-            del_res.is_some()
+            inv_res.is_some()
         } else {
             false
         };
@@ -2340,5 +2508,85 @@ mod tests {
         );
         assert!(cache.invalidate_key_checked("apikey:auth:h1", &[]).await);
         assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
+    }
+
+    #[tokio::test]
+    async fn redis_set_if_gen_rejects_stale_backfill_after_invalidate() {
+        let Some(redis_url) = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let prefix = format!("vm2test:gen:{}:", uuid::Uuid::new_v4().simple());
+        let cfg = GatewayCacheConfig {
+            redis_url: Some(redis_url),
+            key_prefix: prefix,
+            ..GatewayCacheConfig::default()
+        };
+        let cache = GatewayCache::connect(cfg).await;
+        let key = "apikey:auth:gen_race_1";
+        let gen_before = cache.read_key_gen(key).await;
+        assert!(gen_before.is_some());
+        let ver_before = cache
+            .read_key_version(key, &["apikey:", "apikey:auth:"])
+            .await;
+        assert!(ver_before.is_some());
+        let ep_before = cache.invalidate_epoch();
+
+        // 1. Exact-key invalidation bumps key gen and rejects stale backfill.
+        assert!(cache.invalidate_key_checked(key, &[]).await);
+        assert_ne!(cache.read_key_gen(key).await, gen_before);
+
+        let outcome = cache
+            .set_checked_if_epoch_and_gen(
+                key,
+                &"stale-db-value".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                ep_before,
+                ver_before.as_ref(),
+            )
+            .await;
+        assert_eq!(outcome, CheckedSetOutcome::StaleGeneration);
+        assert!(cache.get_l1::<String>(key).is_none());
+        assert!(
+            cache
+                .get::<String>(key, &[], Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+
+        // 2. Prefix invalidation bumps prefix epoch and rejects stale backfill even via peer worker.
+        let key2 = "apikey:auth:gen_race_2";
+        let ver2_before = cache
+            .read_key_version(key2, &["apikey:", "apikey:auth:"])
+            .await;
+        assert!(ver2_before.is_some());
+        let ep2_before = cache.invalidate_epoch();
+        let (_removed, l2_ok) = cache
+            .invalidate_prefixes_async_checked(&["apikey:".to_string()], Some("prefix_race_test"))
+            .await;
+        assert!(l2_ok);
+        let outcome2 = cache
+            .set_checked_if_epoch_and_gen(
+                key2,
+                &"stale-prefix-db-value".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                ep2_before,
+                ver2_before.as_ref(),
+            )
+            .await;
+        assert_eq!(outcome2, CheckedSetOutcome::StaleGeneration);
+        assert!(
+            cache
+                .get::<String>(key2, &["apikey:", "apikey:auth:"], Duration::from_secs(30))
+                .await
+                .is_none()
+        );
     }
 }

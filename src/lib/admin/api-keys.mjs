@@ -206,6 +206,26 @@ function timingSafeEqualStr(a, b) {
   return crypto.timingSafeEqual(x, y)
 }
 
+const BILLING_OPS_TABLE_POOLS = new WeakSet()
+
+async function ensureBillingAppliedOpsTable(pgPool) {
+  if (!pgPool || typeof pgPool.connect !== 'function') return
+  if (BILLING_OPS_TABLE_POOLS.has(pgPool)) return
+  await pgPool.query(`
+    DO $$
+    BEGIN
+      CREATE TABLE IF NOT EXISTS billing_applied_ops (
+        op_id TEXT PRIMARY KEY,
+        api_key_id TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    EXCEPTION
+      WHEN duplicate_table OR unique_violation THEN NULL;
+    END $$;
+  `)
+  BILLING_OPS_TABLE_POOLS.add(pgPool)
+}
+
 export class ApiKeyStore {
   constructor({
     dataDir,
@@ -1773,6 +1793,154 @@ export class ApiKeyStore {
 
   async _applyUsageBatchToPg(pgPool, entries, nowIsoStr) {
     if (!Array.isArray(entries) || entries.length === 0) return []
+    const opRows = []
+    if (typeof pgPool?.connect === 'function') {
+      for (const entry of entries) {
+        if (Array.isArray(entry.ops) && entry.ops.length > 0) {
+          for (const op of entry.ops) {
+            if (op?.opId) {
+              opRows.push({ keyId: String(entry.keyId), op })
+            }
+          }
+        }
+      }
+    }
+    if (opRows.length > 0) {
+      await ensureBillingAppliedOpsTable(pgPool)
+      const opIds = []
+      const opKeyIds = []
+      const requests = []
+      const quotaRequestsUsed = []
+      const tokensIn = []
+      const tokensOut = []
+      const cacheReadTokens = []
+      const cacheCreationTokens = []
+      const costs = []
+      const lastUsedAts = []
+      for (const { keyId, op } of opRows) {
+        opIds.push(String(op.opId))
+        opKeyIds.push(keyId)
+        requests.push(Math.round(Number(op.requests) || 0))
+        quotaRequestsUsed.push(Math.round(Number(op.quota_requests_used) || 0))
+        tokensIn.push(Math.round(Number(op.tokens_in) || 0))
+        tokensOut.push(Math.round(Number(op.tokens_out) || 0))
+        cacheReadTokens.push(Math.round(Number(op.cache_read_tokens) || 0))
+        cacheCreationTokens.push(Math.round(Number(op.cache_creation_tokens) || 0))
+        costs.push(Number(op.cost) || 0)
+        lastUsedAts.push(op.last_used_at ? String(op.last_used_at) : nowIsoStr)
+      }
+      const idempotentSql = `
+        WITH input_ops AS (
+          SELECT * FROM UNNEST(
+            $2::text[],
+            $3::text[],
+            $4::bigint[],
+            $5::bigint[],
+            $6::bigint[],
+            $7::bigint[],
+            $8::bigint[],
+            $9::bigint[],
+            $10::double precision[],
+            $11::text[]
+          ) AS t(op_id, api_key_id, requests, quota_requests_used, tokens_in, tokens_out, cache_read_tokens, cache_creation_tokens, cost, last_used_at)
+        ),
+        inserted_ops AS (
+          INSERT INTO billing_applied_ops (op_id, api_key_id, applied_at)
+          SELECT o.op_id, o.api_key_id, ($1::text)
+          FROM input_ops o
+          ON CONFLICT (op_id) DO NOTHING
+          RETURNING op_id
+        ),
+        agg AS (
+          SELECT
+            o.api_key_id AS id,
+            SUM(o.requests)::bigint AS requests,
+            SUM(o.quota_requests_used)::bigint AS quota_requests_used,
+            SUM(o.tokens_in)::bigint AS tokens_in,
+            SUM(o.tokens_out)::bigint AS tokens_out,
+            SUM(o.cache_read_tokens)::bigint AS cache_read_tokens,
+            SUM(o.cache_creation_tokens)::bigint AS cache_creation_tokens,
+            SUM(o.cost)::double precision AS cost,
+            MAX(o.last_used_at) AS last_used_at
+          FROM input_ops o
+          INNER JOIN inserted_ops i ON i.op_id = o.op_id
+          GROUP BY o.api_key_id
+        )
+        UPDATE api_keys AS k
+        SET
+          requests = COALESCE(k.requests, 0) + v.requests,
+          quota_requests_used = COALESCE(k.quota_requests_used, 0) + v.quota_requests_used,
+          tokens_in = COALESCE(k.tokens_in, 0) + v.tokens_in,
+          tokens_out = COALESCE(k.tokens_out, 0) + v.tokens_out,
+          cache_read_tokens = COALESCE(k.cache_read_tokens, 0) + v.cache_read_tokens,
+          cache_creation_tokens = COALESCE(k.cache_creation_tokens, 0) + v.cache_creation_tokens,
+          quota_used = COALESCE(k.quota_used, 0) + v.cost,
+          usage_5h = CASE
+            WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
+            THEN v.cost
+            ELSE COALESCE(k.usage_5h, 0) + v.cost
+          END,
+          window_5h_start = CASE
+            WHEN k.window_5h_start IS NULL OR k.window_5h_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_5h_start, '')::timestamptz)) * 1000) >= 18000000
+            THEN $1::text
+            ELSE k.window_5h_start
+          END,
+          usage_1d = CASE
+            WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
+            THEN v.cost
+            ELSE COALESCE(k.usage_1d, 0) + v.cost
+          END,
+          window_1d_start = CASE
+            WHEN k.window_1d_start IS NULL OR k.window_1d_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_1d_start, '')::timestamptz)) * 1000) >= 86400000
+            THEN $1::text
+            ELSE k.window_1d_start
+          END,
+          usage_7d = CASE
+            WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
+            THEN v.cost
+            ELSE COALESCE(k.usage_7d, 0) + v.cost
+          END,
+          window_7d_start = CASE
+            WHEN k.window_7d_start IS NULL OR k.window_7d_start = ''
+              OR (EXTRACT(EPOCH FROM (($1::text)::timestamptz - NULLIF(k.window_7d_start, '')::timestamptz)) * 1000) >= 604800000
+            THEN $1::text
+            ELSE k.window_7d_start
+          END,
+          status = CASE
+            WHEN k.status = 'active' AND COALESCE(k.quota, 0) > 0 AND (COALESCE(k.quota_used, 0) + v.cost) >= k.quota
+            THEN 'quota_exhausted'
+            ELSE k.status
+          END,
+          last_used_at = CASE
+            WHEN v.last_used_at IS NOT NULL AND v.last_used_at <> '' AND (k.last_used_at IS NULL OR v.last_used_at > k.last_used_at)
+            THEN v.last_used_at
+            ELSE COALESCE(k.last_used_at, $1::text)
+          END,
+          updated_at = $1::text
+        FROM (SELECT * FROM agg ORDER BY id) AS v
+        WHERE k.id = v.id AND k.deleted_at IS NULL
+        RETURNING k.*
+      `
+      const res = await pgPool.query(idempotentSql, [
+        nowIsoStr,
+        opIds,
+        opKeyIds,
+        requests,
+        quotaRequestsUsed,
+        tokensIn,
+        tokensOut,
+        cacheReadTokens,
+        cacheCreationTokens,
+        costs,
+        lastUsedAts,
+      ])
+      return Array.isArray(res?.rows) ? res.rows : []
+    }
     // Sort deterministically by primary key to prevent cross-instance 40P01 deadlocks.
     const sorted = [...entries].sort((a, b) => {
       const ka = String(a.keyId)
@@ -1966,27 +2134,70 @@ export class ApiKeyStore {
           await cache.billing.ackDirtyKeyUsage(redisClaims).catch(() => {})
         }
 
+        const opsByKey = new Map()
         for (const entry of entries) {
           this._subtractLocalPendingUsage(entry)
+          if (entry?.keyId && Array.isArray(entry.ops)) {
+            const list = opsByKey.get(entry.keyId) || []
+            for (const op of entry.ops) {
+              if (op?.opId) list.push([String(entry.keyId), String(op.opId)])
+            }
+            if (list.length) opsByKey.set(entry.keyId, list)
+          }
         }
+        const invalidatedHashes = new Set()
+        const coveredKeys = new Set()
+        let needPrefixInvalidation = false
         for (const row of rows) {
           const prevSnap = this._keySnapshots.get(row.id)
           const merged = this._overlayDbRecord(row)
           this._setKeySnapshot(row.id, merged)
           if (merged?.key_hash) {
             const ck = this._cacheKey(merged.key_hash)
-            if (
-              (prevSnap?.status === 'active' && merged.status === 'quota_exhausted') ||
-              this._isQuotaOrWindowCapReached(merged)
-            ) {
-              await cache.apiKeys.invalidateHash(
-                ck,
-                merged.status === 'quota_exhausted' ? 'quota_exhausted' : 'quota_cap_flushed',
-              )
-            } else {
-              cache.apiKeys.putSync(ck, merged)
-            }
+            invalidatedHashes.add(ck)
+            coveredKeys.add(row.id)
+            const reason =
+              prevSnap?.status === 'active' && merged.status === 'quota_exhausted'
+                ? 'quota_exhausted'
+                : this._isQuotaOrWindowCapReached(merged)
+                  ? 'quota_cap_flushed'
+                  : 'usage_flushed'
+            await cache.apiKeys.invalidateHash(ck, reason, { committedBillingOps: opsByKey.get(row.id) || [] })
+          } else {
+            needPrefixInvalidation = true
           }
+        }
+        for (const entry of entries) {
+          const snap = this._keySnapshots.get(entry.keyId)
+          if (snap?.key_hash) {
+            const ck = this._cacheKey(snap.key_hash)
+            if (!invalidatedHashes.has(ck)) {
+              invalidatedHashes.add(ck)
+              coveredKeys.add(entry.keyId)
+              await cache.apiKeys.invalidateHash(ck, 'usage_flushed', {
+                committedBillingOps: opsByKey.get(entry.keyId) || [],
+              })
+            } else if (!coveredKeys.has(entry.keyId) && opsByKey.get(entry.keyId)?.length) {
+              coveredKeys.add(entry.keyId)
+              await cache.apiKeys.invalidateHash(ck, 'usage_flushed', {
+                committedBillingOps: opsByKey.get(entry.keyId),
+              })
+            }
+          } else if (!rows.some((r) => r.id === entry.keyId)) {
+            needPrefixInvalidation = true
+          }
+        }
+        const uncoveredOps = []
+        for (const [kid, ops] of opsByKey.entries()) {
+          if (!coveredKeys.has(kid)) uncoveredOps.push(...ops)
+        }
+        if (needPrefixInvalidation && cache.client?.invalidate) {
+          await cache.client.invalidate({
+            prefixes: ['apikey:', 'apikey:auth:'],
+            committedBillingOps: uncoveredOps,
+          })
+        } else if (uncoveredOps.length && cache.client?.invalidate) {
+          await cache.client.invalidate({ committedBillingOps: uncoveredOps })
         }
         if (this._isPrimaryDb()) {
           notifyDbTablesMutated(['api_keys:usage'])

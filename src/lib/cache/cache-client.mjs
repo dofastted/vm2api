@@ -40,6 +40,30 @@ end
 return 0
 `
 
+const KEY_GEN_TTL_MS = 3_600_000
+
+const INVALIDATE_KEY_WITH_GEN_LUA = `
+local g = redis.call('INCR', KEYS[1])
+redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
+for i = 2, #KEYS do
+  if KEYS[i] ~= '' then
+    redis.call('DEL', KEYS[i])
+  end
+end
+return g
+`
+
+const SET_IF_GEN_LUA = `
+for i = 2, #KEYS do
+  local cur = redis.call('GET', KEYS[i]) or '0'
+  if cur ~= ARGV[i + 1] then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+return 1
+`
+
 /** Deterministic JSON serialization with recursively sorted object keys. */
 export function stableStringify(value) {
   if (value === null || value === undefined) return 'null'
@@ -766,11 +790,17 @@ export class MultiTierCacheClient {
     try {
       const payload = JSON.parse(raw)
       if (!payload || payload.origin === this.instanceId) return
-      const cleanKeys = Array.isArray(payload.keys) ? payload.keys.filter(Boolean) : []
-      const cleanPrefixes = Array.isArray(payload.prefixes) ? payload.prefixes.filter(Boolean) : []
-      for (const k of cleanKeys) this.l1.delete(k)
-      for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
-      this._markInflightInvalidated(cleanKeys, cleanPrefixes)
+      const cleanKeys = Array.isArray(payload.keys) ? payload.keys.filter(Boolean).map(String) : []
+      const cleanPrefixes = Array.isArray(payload.prefixes) ? payload.prefixes.filter(Boolean).map(String) : []
+      const cleanBypassKeys = Array.isArray(payload.bypass_l2_keys)
+        ? payload.bypass_l2_keys.filter(Boolean).map(String)
+        : []
+      const bypassAllL2 = payload.bypass_all_l2 === true
+      const allKeys = [...cleanKeys, ...cleanBypassKeys]
+      const allPrefixes = bypassAllL2 ? [...new Set([...cleanPrefixes, 'apikey:'])] : cleanPrefixes
+      for (const k of allKeys) this.l1.delete(k)
+      for (const p of allPrefixes) this.l1.deleteByPrefix(p)
+      this._markInflightInvalidated(allKeys, allPrefixes)
 
       const now = Date.now()
       if (payload.epochs && typeof payload.epochs === 'object') {
@@ -865,15 +895,60 @@ export class MultiTierCacheClient {
     return crypto.createHash('sha1').update(active.join('|')).digest('hex').slice(0, 10)
   }
 
+  /** Return the current Redis invalidation generation counter for `key` (`'0'` if unset/no-Redis, `null` on error). */
+  async readKeyGen(key) {
+    if (!this.hasRedis) return '0'
+    try {
+      const raw = await this.redis.get(`${this.prefix}gen:${key}`)
+      this._recordRedisSuccess()
+      if (raw == null) return '0'
+      const parsed = Number.parseInt(String(raw), 10)
+      return String(Number.isFinite(parsed) && parsed >= 0 ? parsed : 0)
+    } catch {
+      this._recordRedisFailure()
+      return null
+    }
+  }
+
+  /** Capture atomic per-key gen + prefix epochs + resolved L2 key via one MGET (returns `null` on error). */
+  async readKeyVersion(key, extraPrefixes = null) {
+    if (!this.hasRedis) {
+      return { rKey: `${this.prefix}${key}`, versionKeys: [], expectedVersions: [] }
+    }
+    try {
+      const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+      const versionKeys = [`${this.prefix}gen:${key}`, ...prefixes.map((p) => this._epochRedisKey(p))]
+      const vals = await this.redis.mget(...versionKeys)
+      this._recordRedisSuccess()
+      if (!Array.isArray(vals) || vals.length !== versionKeys.length) return null
+      const expectedVersions = vals.map((raw) => {
+        const n = Number.parseInt(String(raw ?? '0'), 10)
+        return String(Number.isFinite(n) && n >= 0 ? n : 0)
+      })
+      const active = []
+      for (let i = 0; i < prefixes.length; i += 1) {
+        const ep = Number.parseInt(expectedVersions[i + 1], 10) || 0
+        if (ep > 0) active.push(`${prefixes[i]}=${ep}`)
+      }
+      const tag = active.length ? crypto.createHash('sha1').update(active.join('|')).digest('hex').slice(0, 10) : ''
+      const rKey = tag ? `${this.prefix}v:${tag}:${key}` : `${this.prefix}${key}`
+      return { rKey, versionKeys, expectedVersions }
+    } catch {
+      this._recordRedisFailure()
+      return null
+    }
+  }
+
   /** Resolve the epoch-versioned Redis key for a logical cache key. */
   async resolveRedisKey(key, extraPrefixes = null) {
     const tag = await this._computeEpochTag(key, extraPrefixes)
     return tag ? `${this.prefix}v:${tag}:${key}` : `${this.prefix}${key}`
   }
 
-  async _bumpPrefixEpochs(prefixes) {
+  async _bumpPrefixEpochsWithStatus(prefixes) {
     const bumped = {}
-    if (!prefixes.length) return bumped
+    if (!prefixes.length) return { bumped, l2Ok: true }
+    let l2Ok = !this.hasRedis
     const now = Date.now()
     for (const p of prefixes) {
       const next = (this._epochs.get(p)?.epoch || 0) + 1
@@ -888,8 +963,13 @@ export class MultiTierCacheClient {
           const results = await pipe.exec()
           const allFailed =
             Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
-          if (allFailed) this._recordRedisFailure()
-          else this._recordRedisSuccess()
+          if (allFailed) {
+            this._recordRedisFailure()
+            l2Ok = false
+          } else {
+            this._recordRedisSuccess()
+            l2Ok = true
+          }
           if (Array.isArray(results)) {
             for (let i = 0; i < prefixes.length; i += 1) {
               const [err, val] = results[i] || []
@@ -908,11 +988,18 @@ export class MultiTierCacheClient {
             bumped[p] = ep
           }
           this._recordRedisSuccess()
+          l2Ok = true
         }
       } catch {
         this._recordRedisFailure()
+        l2Ok = false
       }
     }
+    return { bumped, l2Ok }
+  }
+
+  async _bumpPrefixEpochs(prefixes) {
+    const { bumped } = await this._bumpPrefixEpochsWithStatus(prefixes)
     return bumped
   }
 
@@ -1007,9 +1094,11 @@ export class MultiTierCacheClient {
       jitter = false,
       useL2 = true,
       prefixes = null,
+      expectedGen = null,
+      expectedVersion = null,
     } = {},
   ) {
-    if (!this.enabled) return
+    if (!this.enabled) return false
     const effectiveTtl = this._applyJitter(ttlMs, jitterMs, jitter)
     const effectiveL1Ttl =
       l1TtlMs != null
@@ -1018,14 +1107,39 @@ export class MultiTierCacheClient {
     this.l1.set(key, value, effectiveL1Ttl)
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
       try {
+        const encoded = JSON.stringify(value)
+        if ((expectedVersion != null || expectedGen != null) && typeof this.redis.eval === 'function') {
+          const rKey = expectedVersion ? expectedVersion.rKey : await this.resolveRedisKey(key, prefixes)
+          if (!this.hasRedis) return false
+          const versionKeys = expectedVersion ? expectedVersion.versionKeys : [`${this.prefix}gen:${key}`]
+          const expectedVals = expectedVersion ? expectedVersion.expectedVersions : [String(expectedGen)]
+          const res = await this.redis.eval(
+            SET_IF_GEN_LUA,
+            1 + versionKeys.length,
+            rKey,
+            ...versionKeys,
+            encoded,
+            effectiveTtl,
+            ...expectedVals,
+          )
+          this._recordRedisSuccess()
+          if (Number(res) !== 1) {
+            this.l1.delete(key)
+            return false
+          }
+          return true
+        }
         const rKey = await this.resolveRedisKey(key, prefixes)
-        if (!this.hasRedis) return
-        await this.redis.set(rKey, JSON.stringify(value), 'PX', effectiveTtl)
+        if (!this.hasRedis) return false
+        await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
         this._recordRedisSuccess()
+        return true
       } catch {
         this._recordRedisFailure()
+        return false
       }
     }
+    return true
   }
 
   /**
@@ -1191,56 +1305,98 @@ export class MultiTierCacheClient {
     }
   }
 
-  /** Delete keys and/or prefixes locally + in Redis (via O(1) namespace epoch) + broadcast cross-instance invalidation. */
-  async invalidate({ keys = [], prefixes = [], extraPrefixes = null, broadcast = true } = {}) {
+  /** Delete keys and/or prefixes locally + in Redis (via O(1) namespace epoch + per-key generation) + broadcast cross-instance invalidation. */
+  async invalidate({
+    keys = [],
+    prefixes = [],
+    extraPrefixes = null,
+    broadcast = true,
+    bypassL2Keys = [],
+    bypassAllL2 = false,
+    committedBillingOps = [],
+  } = {}) {
     const cleanKeys = keys.filter(Boolean).map(String)
     const cleanPrefixes = prefixes.filter(Boolean).map(String)
     const cleanExtraPrefixes = Array.isArray(extraPrefixes) ? extraPrefixes.filter(Boolean).map(String) : []
-    for (const k of cleanKeys) this.l1.delete(k)
+    const cleanBypassSeed = Array.isArray(bypassL2Keys) ? bypassL2Keys.filter(Boolean).map(String) : []
+    const cleanOps = Array.isArray(committedBillingOps) ? committedBillingOps : []
+    for (const k of [...cleanKeys, ...cleanBypassSeed]) this.l1.delete(k)
     for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
-    this._markInflightInvalidated(cleanKeys, cleanPrefixes)
+    if (bypassAllL2) this.l1.deleteByPrefix('apikey:')
+    this._markInflightInvalidated(
+      [...cleanKeys, ...cleanBypassSeed],
+      bypassAllL2 ? [...cleanPrefixes, 'apikey:'] : cleanPrefixes,
+    )
     this.invalidations += 1
 
     const keyEpochPrefixes =
       cleanExtraPrefixes.length || cleanPrefixes.length ? [...new Set([...cleanExtraPrefixes, ...cleanPrefixes])] : null
-    let preBumpRedisKeys = null
+    const preBumpByKey = new Map()
     if (this.hasRedis && cleanKeys.length && cleanPrefixes.length) {
       try {
-        preBumpRedisKeys = new Set()
         for (const k of cleanKeys) {
-          preBumpRedisKeys.add(await this.resolveRedisKey(k, keyEpochPrefixes))
-          preBumpRedisKeys.add(await this.resolveRedisKey(k))
+          const s = new Set()
+          s.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+          s.add(await this.resolveRedisKey(k))
+          preBumpByKey.set(k, s)
         }
-      } catch {
-        preBumpRedisKeys = null
-      }
+      } catch {}
     }
 
-    const bumpedEpochs = cleanPrefixes.length ? await this._bumpPrefixEpochs(cleanPrefixes) : {}
+    const { bumped: bumpedEpochs, l2Ok: prefixL2Ok } = await this._bumpPrefixEpochsWithStatus(cleanPrefixes)
+    const failedL2Keys = new Set(cleanBypassSeed)
+    let effectiveBypassAllL2 = Boolean(bypassAllL2) || (cleanPrefixes.length > 0 && !cleanKeys.length && !prefixL2Ok)
 
     if (this.hasRedis && cleanKeys.length) {
-      try {
-        const redisKeysToDel = preBumpRedisKeys || new Set()
-        for (const k of cleanKeys) {
-          redisKeysToDel.add(this._redisKey(k))
-          redisKeysToDel.add(await this.resolveRedisKey(k, keyEpochPrefixes))
+      for (const k of cleanKeys) {
+        try {
+          const targets = preBumpByKey.get(k) || new Set()
+          targets.add(this._redisKey(k))
+          targets.add(await this.resolveRedisKey(k, keyEpochPrefixes))
           if (keyEpochPrefixes) {
             // Also delete the default auto-prefix versioned key when writer omitted extraPrefixes.
-            redisKeysToDel.add(await this.resolveRedisKey(k))
+            targets.add(await this.resolveRedisKey(k))
           }
+          if (typeof this.redis.eval === 'function') {
+            const genKey = `${this.prefix}gen:${k}`
+            const rKeys = [...targets]
+            const invRes = await this.redis.eval(
+              INVALIDATE_KEY_WITH_GEN_LUA,
+              1 + rKeys.length,
+              genKey,
+              ...rKeys,
+              String(KEY_GEN_TTL_MS),
+            )
+            if (invRes == null) {
+              failedL2Keys.add(k)
+            }
+          } else {
+            await this.redis.del(...targets)
+          }
+          this._recordRedisSuccess()
+        } catch {
+          this._recordRedisFailure()
+          failedL2Keys.add(k)
         }
-        await this.redis.del(...redisKeysToDel)
-        this._recordRedisSuccess()
-      } catch {
-        this._recordRedisFailure()
       }
+    } else if (!this.hasRedis && (this.redis || this.redisConfig?.enabled) && cleanKeys.length) {
+      for (const k of cleanKeys) failedL2Keys.add(k)
     }
 
+    // Re-evict L1 after Redis DEL to close the L2->L1 backfill race during DEL await.
+    for (const k of cleanKeys) this.l1.delete(k)
+    for (const p of cleanPrefixes) this.l1.deleteByPrefix(p)
+    if (effectiveBypassAllL2) this.l1.deleteByPrefix('apikey:')
+
+    const finalBypassKeys = [...failedL2Keys]
     const event = {
       origin: this.instanceId,
       keys: cleanKeys,
       prefixes: cleanPrefixes,
       ...(Object.keys(bumpedEpochs).length ? { epochs: bumpedEpochs } : {}),
+      ...(finalBypassKeys.length ? { bypass_l2_keys: finalBypassKeys } : {}),
+      ...(effectiveBypassAllL2 ? { bypass_all_l2: true } : {}),
+      ...(cleanOps.length ? { committed_billing_ops: cleanOps } : {}),
     }
 
     for (const listener of this.invalidationListeners) {
@@ -1249,19 +1405,41 @@ export class MultiTierCacheClient {
       } catch {}
     }
 
-    if (broadcast && this._enablePubSub && (cleanKeys.length || cleanPrefixes.length)) {
+    const hasPayloadContent =
+      cleanKeys.length || cleanPrefixes.length || finalBypassKeys.length || effectiveBypassAllL2 || cleanOps.length
+    if (broadcast && this._enablePubSub && hasPayloadContent) {
       const msg = JSON.stringify(event)
+      let publishedRedis = false
       if (this.hasRedis) {
         try {
           await this.redis.publish(`${this.prefix}invalidation`, msg)
           this._recordRedisSuccess()
+          publishedRedis = true
         } catch {
           this._recordRedisFailure()
         }
-      } else if (this.pgPool && msg.length < 7_500) {
-        this.pgPool.query('SELECT pg_notify($1, $2)', [NOTIFY_CHANNEL, msg]).catch(() => {})
+      }
+      if (this.pgPool && (!publishedRedis || finalBypassKeys.length > 0 || effectiveBypassAllL2)) {
+        let pgMsg = msg.length < 7_500 ? msg : null
+        if (!pgMsg && cleanOps.length) {
+          pgMsg = JSON.stringify({ ...event, committed_billing_ops: undefined })
+          if (pgMsg.length >= 7_500) pgMsg = null
+        }
+        if (!pgMsg) {
+          const compact = JSON.stringify({
+            origin: this.instanceId,
+            keys: [],
+            prefixes: cleanPrefixes.length ? cleanPrefixes : ['apikey:', 'apikey:auth:'],
+            ...(effectiveBypassAllL2 || finalBypassKeys.length ? { bypass_all_l2: true } : {}),
+          })
+          if (compact.length < 7_500) pgMsg = compact
+        }
+        if (pgMsg) {
+          this.pgPool.query('SELECT pg_notify($1, $2)', [NOTIFY_CHANNEL, pgMsg]).catch(() => {})
+        }
       }
     }
+    return { l2Ok: finalBypassKeys.length === 0 && !effectiveBypassAllL2 }
   }
 
   /** Safe Redis pipeline helper (Fail-Open: returns null when Redis is unavailable or errors). */
