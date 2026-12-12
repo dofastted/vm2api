@@ -1935,7 +1935,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
-  const cancelDirectTurn = (target, requestId) => {
+  const cancelDirectTurn = (target, requestId, { signal } = {}) => {
     if (!target || typeof requestId !== 'string' || !REQUEST_ID_RE.test(requestId)) {
       return Promise.resolve(false)
     }
@@ -1947,6 +1947,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           method: 'POST',
           path: target.cancelPath,
           agent: cancelAgent,
+          signal,
           timeout: 2000,
           headers: {
             Host: 'localhost',
@@ -1955,9 +1956,9 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
             'Content-Length': payload.length,
           },
         },
-        (res) => {
-          res.resume()
-          resolve(res.statusCode === 200)
+        async (res) => {
+          const result = await readJsonErrorBody(res)
+          resolve(res.statusCode === 200 && result?.cancelled === true)
         },
       )
       req.on('error', () => resolve(false))

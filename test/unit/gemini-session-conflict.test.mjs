@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -8,9 +8,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { promisify } from 'node:util'
+import { MultiTierCacheClient } from '../../src/lib/cache/cache-client.mjs'
 import { createDirectCragClient, mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createTurnGuard } from '../../src/lib/gemini/turn-lease.mjs'
 import { deriveAccountToolIdKey, mapToolUseIdForAccount } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -153,6 +156,182 @@ function hostStub(environments, inferHandler) {
     }),
   }
 }
+
+test('two gateway processes exclude overlapping turns without locking unrelated work', {
+  skip: !process.env.VM2API_TEST_REDIS_STATE_URL,
+  timeout: 45_000,
+}, async () => {
+  const keyPrefix = `test-turn:${crypto.randomUUID()}:`
+  const state = new MultiTierCacheClient({
+    redisConfig: { url: process.env.VM2API_TEST_REDIS_STATE_URL, keyPrefix },
+    enablePubSub: false,
+  })
+  const peer = async () => {
+    const fixture = fileURLToPath(new URL('../fixtures/gemini-turn-peer.mjs', import.meta.url))
+    const result = await promisify(execFile)(process.execPath, [fixture, keyPrefix], { timeout: 18_000 })
+    return result.stdout.trim().split(/\r?\n/)
+  }
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () => {
+      started.resolve()
+      await finish.promise
+      return sseOk('first')
+    }),
+    turnStateClient: state,
+  })
+  try {
+    await state.connect()
+    assert.equal(state.hasRedis, true)
+    const first = scheduler.complete({
+      model: 'gemini-4-neon',
+      text: 'sample',
+      inboundIdentity: { sessionId: 'shared-session' },
+    })
+    try {
+      await Promise.race([started.promise, first])
+      assert.deepEqual(await peer(), ['gemini_operation_busy', 'ok', '1'])
+    } finally {
+      finish.resolve()
+      assert.equal((await first).text, 'first')
+    }
+    assert.deepEqual(await peer(), ['ok', 'ok', '2'])
+  } finally {
+    await state.close()
+  }
+})
+
+test('shared turn ownership renews, expires after loss, and never releases a newer owner', {
+  skip: !process.env.VM2API_TEST_REDIS_STATE_URL,
+  timeout: 10_000,
+}, async () => {
+  const state = new MultiTierCacheClient({
+    redisConfig: { url: process.env.VM2API_TEST_REDIS_STATE_URL, keyPrefix: `test-turn:${crypto.randomUUID()}:` },
+    enablePubSub: false,
+  })
+  let reachable = true
+  const resources = ['env:private-fixture', 'proxy:private-fixture']
+  const acquire = createTurnGuard(
+    {
+      evalLua: (script, keys, args) => {
+        assert.equal(
+          keys.some((key) => key.includes('private-fixture')),
+          false,
+        )
+        return reachable ? state.evalLua(script, keys, args) : null
+      },
+    },
+    { ttlMs: 900 },
+  )
+  const peer = createTurnGuard(state)
+  let original
+  let replacement
+  try {
+    await state.connect()
+    original = await acquire(resources)
+    assert.ok(original)
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    assert.equal(original.signal.aborted, false)
+    assert.equal(await peer(resources), false)
+    reachable = false
+    await new Promise((resolve) => setTimeout(resolve, 1050))
+    assert.equal(original.signal.aborted, true)
+    replacement = await peer(resources)
+    assert.ok(replacement)
+    reachable = true
+    await original.release()
+    assert.equal(await peer(resources), false)
+  } finally {
+    if (original) await original.release()
+    if (replacement) await replacement.release()
+    await state.close()
+  }
+})
+
+test('unavailable shared turn state fails closed without inference or account failure', async () => {
+  let sent = 0
+  const outcomes = []
+  const stub = hostStub([OAUTH_ENV], async () => {
+    sent += 1
+    return sseOk('unexpected')
+  })
+  stub.schedulerRuntime.releaseLease = async (_id, result) => outcomes.push(result.outcome)
+  const scheduler = createGeminiScheduler({ ...stub, turnStateClient: { evalLua: async () => null } })
+  await assert.rejects(scheduler.complete({ model: 'gemini-4-neon', text: 'sample' }), {
+    code: 'gemini_turn_state_unavailable',
+    status: 503,
+    failoverable: false,
+  })
+  assert.equal(sent, 0)
+  assert.deepEqual(outcomes, ['aborted'])
+})
+
+test('unconfirmed cancellation after ambiguous submission must not replay on the host', async () => {
+  let sent = 0
+  const stub = hostStub([OAUTH_ENV], async () => {
+    sent += 1
+    return sseOk('unexpected')
+  })
+  const scheduler = createGeminiScheduler({
+    ...stub,
+    directClient: {
+      resolveTarget: async () => ({}),
+      openDirectStream: async () => ({ ok: false, fallback: true, mayHaveSubmitted: true }),
+      cancelDirectTurn: async () => false,
+      invalidate() {},
+    },
+  })
+  await assert.rejects(scheduler.complete({ model: 'gemini-4-neon', text: 'sample' }), {
+    code: 'gemini_cancellation_unconfirmed',
+    retryable: false,
+    failoverable: false,
+  })
+  assert.equal(sent, 0)
+})
+
+test('a missing cancel response cannot hang the lease or immediately reopen the seat', { timeout: 6000 }, async () => {
+  const stub = hostStub([OAUTH_ENV], async () => sseOk('alpha ### tail'))
+  const callHost = stub.callHost
+  let cancellations = 0
+  stub.callHost = async (op, payload) => {
+    if (op !== 'infer-cancel') return callHost(op, payload)
+    cancellations += 1
+    return new Promise(() => {})
+  }
+  const scheduler = createGeminiScheduler(stub)
+  const result = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    restoreContext: { stopSequences: ['###'] },
+  })
+  assert.equal(result.text.trim(), 'alpha')
+  assert.equal(cancellations, 1)
+  assert.equal(scheduler.inflightOf(OAUTH_ENV.id), 0)
+  await assert.rejects(scheduler.complete({ model: 'gemini-4-neon', text: 'sample' }), {
+    code: 'gemini_operation_busy',
+  })
+})
+
+test('direct cancel requires a positive acknowledgement, not just HTTP 200', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-cancel-'))
+  const socketPath = path.join(directory, 'test.sock')
+  const client = createDirectCragClient({})
+  const server = http.createServer((request, response) => {
+    request.resume()
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ cancelled: false }))
+  })
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve))
+    const result = await client.cancelDirectTurn({ socketPath, token: 'fixture', cancelPath: '/cancel' }, 'mock-turn')
+    assert.equal(result, false)
+  } finally {
+    client.close()
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    fs.rmdirSync(directory)
+  }
+})
 
 test('Antigravity rejects overlapping leases without touching the active SSE turn', { timeout: 5000 }, async () => {
   const primary = { ...OAUTH_ENV, email: 'primary@example.invalid' }

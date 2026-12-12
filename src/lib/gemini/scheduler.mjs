@@ -127,6 +127,7 @@ import {
   shouldInvalidateGeminiCatalog,
 } from './error-policy.mjs'
 import { createRepeatRateLimitGuard, isUpstreamResourceExhausted, repeatRateLimitKey } from './repeat-rate-limit.mjs'
+import { createTurnGuard } from './turn-lease.mjs'
 import {
   estimateGeminiInputTokens,
   isRequestScopedGeminiTimeout,
@@ -434,6 +435,8 @@ const FAILURES = {
   gemini_proxy_unavailable: [503, 'The selected Gemini account has no usable proxy.'],
   gemini_proxy_calibration_mismatch: [409, 'Bound Gemini proxy calibration digest mismatch.'],
   gemini_operation_busy: [503, 'Gemini accounts are busy. Retry shortly.'],
+  gemini_turn_state_unavailable: [503, 'Shared turn ownership could not be confirmed.'],
+  gemini_cancellation_unconfirmed: [503, 'The previous turn cancellation could not be confirmed.'],
   gemini_waf_required: [503, 'Antigravity requests require prompt sanitization.'],
   gemini_oauth_required: [503, 'The selected Gemini account needs authorization again.'],
   gemini_api_key_invalid: [503, 'The selected Gemini API key is not valid.'],
@@ -3713,6 +3716,7 @@ async function readErrorPayload(response) {
 export function createGeminiScheduler({
   callHost,
   callHostStream,
+  turnStateClient = null,
   resolveProxy,
   resolveProxyEgressOptions = null,
   resolveProxyIp = null,
@@ -3803,7 +3807,7 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
-  const activeAntigravityTurns = new Set()
+  const acquireTurn = createTurnGuard(turnStateClient)
   // Last successful turn per account (ms); a timeout right after a success is request evidence.
   const lastAccountSuccessAt = new Map()
   let hostListCache = null
@@ -5223,26 +5227,40 @@ export function createGeminiScheduler({
         return err
       }
 
-      let heldTurnKeys = []
-      const finishActiveTurn = () => {
-        for (const key of heldTurnKeys) activeAntigravityTurns.delete(key)
-        heldTurnKeys = []
+      let turnLease = null
+      let cancellationUnconfirmed = false
+      const finishActiveTurn = async () => {
+        const held = turnLease
+        turnLease = null
+        if (held) await held.release(cancellationUnconfirmed)
       }
 
       const cancelInfer = async (ref) => {
+        const controller = new AbortController()
+        let timer
+        const expired = new Promise((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort()
+            resolve(false)
+          }, 2000)
+        })
         try {
-          if (ref.directTarget && effectiveDirectClient) {
-            await effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id)
-            return
-          }
-          await callHost('infer-cancel', ref, { signal: AbortSignal.timeout(2000) })
+          const options = { signal: controller.signal }
+          const request = ref.directTarget
+            ? effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id, options)
+            : callHost('infer-cancel', ref, options)
+          const result = await Promise.race([request, expired])
+          cancellationUnconfirmed = result !== true && result?.cancelled !== true
         } catch {
-          console.warn('[gemini] Unable to confirm turn cancellation before releasing the lease')
+          cancellationUnconfirmed = true
+        } finally {
+          clearTimeout(timer)
         }
+        if (cancellationUnconfirmed) console.warn('[gemini] Cancellation not confirmed; holding turn until expiry')
       }
 
       const releaseActiveLeaseNow = async (payload) => {
-        finishActiveTurn()
+        await finishActiveTurn()
         const lid = activeLeaseId
         activeLeaseId = null
         if (!lid) return
@@ -5256,10 +5274,10 @@ export function createGeminiScheduler({
         const adminPinNodeKey =
           isAdminDiagnostic === true && typeof pinNodeKey === 'string' && pinNodeKey.trim() ? pinNodeKey.trim() : null
         const strictAdminPin = strictPin === true && Boolean(adminPinNodeKey)
-        const activePolicy = getGeminiModelPolicy()
+        const activeModelPolicy = getGeminiModelPolicy()
         const modelAllowedByPolicy =
-          isGeminiModelEnabled(activePolicy, model, { effort: requestedEffort }) ||
-          (strictAdminPin && isGeminiModelEnabled(activePolicy, classifyAntigravityModel(model).public_id))
+          isGeminiModelEnabled(activeModelPolicy, model, { effort: requestedEffort }) ||
+          (strictAdminPin && isGeminiModelEnabled(activeModelPolicy, classifyAntigravityModel(model).public_id))
         if (isBlockedUpstreamGeminiModel(model) || !modelAllowedByPolicy) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${model}' is disabled by model policy.`)
         }
@@ -5270,7 +5288,6 @@ export function createGeminiScheduler({
           : null
         const isManagedPool = !pinnedEnvId && Boolean(poolAccess && poolAccess.legacy === false)
         const effectiveAllowedEnvIds = pinnedEnvId ? [pinnedEnvId] : isManagedPool ? null : allowedEnvIds
-        const activeModelPolicy = getGeminiModelPolicy()
         const effectiveThinkingDisabled = isThinkingDisabledInput(rawInboundBody, parsedIr, thinkingDisabled)
         const rawCatalog =
           !pinnedEnvId && catalogSnapshot && Array.isArray(catalogSnapshot.accounts) && !isManagedPool
@@ -5885,6 +5902,8 @@ export function createGeminiScheduler({
           let emittedOutput = false
           let admissionDenied = false
           let earlyCancellation = null
+          let streamResponse = null
+          let turnSignal = signal
           let attemptConversationId = null
           let directFallbackMayHaveSubmitted = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
@@ -5957,16 +5976,24 @@ export function createGeminiScheduler({
               const wafDisabled =
                 policy.waf_sanitizer.enabled === false ||
                 (promptPolicy?.wafSanitizer ?? promptPolicy?.waf_sanitizer)?.enabled === false
-              if (wafDisabled || keys.some((key) => activeAntigravityTurns.has(key))) {
+              if (!wafDisabled) turnLease = await acquireTurn(keys)
+              if (!turnLease) {
                 admissionDenied = true
-                const denied = fail(503, wafDisabled ? 'gemini_waf_required' : 'gemini_operation_busy')
+                const code = wafDisabled
+                  ? 'gemini_waf_required'
+                  : turnLease === false
+                    ? 'gemini_operation_busy'
+                    : 'gemini_turn_state_unavailable'
+                const denied = fail(503, code)
                 denied.localError = true
                 denied.retryable = !wafDisabled
                 denied.failoverable = false
                 throw denied
               }
-              heldTurnKeys = keys
-              for (const key of keys) activeAntigravityTurns.add(key)
+              if (turnLease.signal) {
+                turnSignal = signal ? AbortSignal.any([signal, turnLease.signal]) : turnLease.signal
+              }
+              turnSignal?.throwIfAborted()
             }
 
             const effectivePrevConvMem = forceInboundFeatureReset ? null : prevConvMem
@@ -6479,8 +6506,8 @@ export function createGeminiScheduler({
             const sendProviderResult =
               useProviderResult || wireProtocol === 'openai-responses' || wireProtocol === 'openai-chat'
 
-            let streamResponse = null
             if (streamHost) {
+              turnSignal?.throwIfAborted()
               if (directTarget) {
                 const directOutcome = await effectiveDirectClient.openDirectStream(directTarget, {
                   model: resolved.upstreamModel,
@@ -6496,7 +6523,7 @@ export function createGeminiScheduler({
                   conversationId: outboundConversationId,
                   ...(attemptPassthroughHeaders ? { passthroughHeaders: attemptPassthroughHeaders } : {}),
                   ...(sessionPurified ? { stripThoughtSignatures: true } : {}),
-                  signal,
+                  signal: turnSignal,
                   timeoutMs: turnTimeoutMs,
                 })
                 if (directOutcome.ok) {
@@ -6519,13 +6546,13 @@ export function createGeminiScheduler({
                   effectiveDirectClient.invalidate(id)
                   if (directOutcome.mayHaveSubmitted) {
                     directFallbackMayHaveSubmitted = true
-                    try {
-                      await effectiveDirectClient.cancelDirectTurn(directTarget, attemptRequestId)
-                    } catch {}
+                    await cancelInfer({ id, request_id: attemptRequestId, directTarget })
+                    if (cancellationUnconfirmed) throw fail(503, 'gemini_cancellation_unconfirmed')
                   }
                 }
               }
               if (!streamResponse) {
+                turnSignal?.throwIfAborted()
                 const inferRequestId = directFallbackMayHaveSubmitted
                   ? buildAttemptRequestId(workerRequestIdBase, attempts, 'fb')
                   : attemptRequestId
@@ -6547,7 +6574,7 @@ export function createGeminiScheduler({
                     ...(outboundConversationId ? { conversation_id: outboundConversationId } : {}),
                     body: outboundBody,
                   },
-                  { signal, timeoutMs: turnTimeoutMs },
+                  { signal: turnSignal, timeoutMs: turnTimeoutMs },
                 )
                 if (Number.isInteger(res?.statusCode)) lastUpstreamStatus = res.statusCode
                 const contentType = String(res.headers?.['content-type'] || '')
@@ -6618,7 +6645,7 @@ export function createGeminiScheduler({
                 onRawSseFrame,
                 onLocalToolDrain: notifyLocalToolDrain,
                 onCommit: markCommitted,
-                signal,
+                signal: turnSignal,
                 startedAt: turnStartedAt,
                 now,
                 thinkingCommitGraceMs,
@@ -6632,7 +6659,7 @@ export function createGeminiScheduler({
                 target,
                 restoreContext,
                 accountToolSeed,
-                signal,
+                signal: turnSignal,
                 startedAt: turnStartedAt,
                 now,
                 onEarlyStop: cancelActiveInferEarly,
@@ -6652,6 +6679,7 @@ export function createGeminiScheduler({
             }
 
             if (earlyCancellation) await earlyCancellation
+            if (turnLease?.signal?.aborted) throw fail(503, 'gemini_turn_state_unavailable')
             const reportedConvId =
               target === 'antigravity' &&
               typeof collected.meta?.conversationId === 'string' &&
@@ -6910,10 +6938,17 @@ export function createGeminiScheduler({
             if (!emittedOutput) onResetStream?.()
             if (earlyCancellation) await earlyCancellation
             if (activeInfer) {
-              await cancelInfer(activeInfer)
+              if (!streamResponse?.readableEnded) await cancelInfer(activeInfer)
               activeInfer = null
             }
 
+            if (turnLease && !signal?.aborted && (turnLease.signal?.aborted || cancellationUnconfirmed)) {
+              admissionDenied = true
+              const code = turnLease?.signal?.aborted
+                ? 'gemini_turn_state_unavailable'
+                : 'gemini_cancellation_unconfirmed'
+              error = Object.assign(fail(503, code), { localError: true, retryable: false, failoverable: false })
+            }
             if (error?.timing) lastTiming = error.timing
             if (error?.usage) lastUsage = error.usage
             const failedAt = now()
@@ -7391,7 +7426,7 @@ export function createGeminiScheduler({
               activeResponseIdBinding = null
               const switchExclude = new Set(excludedNodeKeys)
               switchExclude.add(currentNodeKey)
-              finishActiveTurn()
+              await finishActiveTurn()
               const prevLeaseId = activeLeaseId
               activeLeaseId = null
               let switched
@@ -7510,7 +7545,7 @@ export function createGeminiScheduler({
             await reacquireForSameAccountRetry()
             continue
           } finally {
-            finishActiveTurn()
+            await finishActiveTurn()
             const remaining = (activeRequests.get(id) || 1) - 1
             if (remaining > 0) activeRequests.set(id, remaining)
             else activeRequests.delete(id)
