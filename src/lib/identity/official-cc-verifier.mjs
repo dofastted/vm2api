@@ -33,6 +33,7 @@ export const STRICT_CLAUDE_CLI_UA_RE =
   /^claude-cli\/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk|client-app|workload)\/[^\s,)]+)*\)$/
 
 const CLAUDE_CLI_PREFIX_RE = /^claude-cli\//i
+const AGENT_SDK_CLI_UA_RE = /^claude-cli\/\d+\.\d+\.\d+ \(external, [a-z0-9_-]+, agent-sdk\/\d+\.\d+\.\d+\)$/
 const DESKTOP_AGENT_SDK_RE = /(?:^|[ (,])agent-sdk\/\d+\.\d+\.\d+(?=[,)])/
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 const RUNTIME_VERSION_RE = /^v?\d+\.\d+/
@@ -357,6 +358,21 @@ export function isOfficialClaudeToolName(
 function hasOfficialOnlyToolSet(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return false
   return tools.every((tool) => tool && typeof tool === 'object' && isOfficialClaudeToolName(tool.name, tool))
+}
+
+function hasOfficialShellReadTools(tools) {
+  if (!hasOfficialOnlyToolSet(tools)) return false
+  let hasShell = false
+  let hasRead = false
+  for (const tool of tools) {
+    const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
+    if (toolType && toolType !== 'custom') continue
+    const name = typeof tool.name === 'string' ? tool.name.trim() : ''
+    if (name === 'Bash' || name === 'PowerShell') hasShell = true
+    if (name === 'Read') hasRead = true
+    if (hasShell && hasRead) return true
+  }
+  return false
 }
 
 /**
@@ -1354,7 +1370,21 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
       hasVerifiedDesktopHeaders(h) &&
       (!billing.present || billing.entrypoint === 'local-agent') &&
       hasOfficialOnlyToolSet(tools)
-    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools && !hasDesktopLocalAgentTools) {
+    const hasAgentSdkMainCliTools =
+      !hasCoreTools &&
+      AGENT_SDK_CLI_UA_RE.test(ua) &&
+      billing.fp3Verified &&
+      anchorTrimmed.startsWith("You are Claude Code, Anthropic's official CLI for Claude.") &&
+      hasOfficialShellReadTools(tools)
+    if (
+      !(
+        isExplicitAuxClass ||
+        (zeroTools && isChildOrTitleOnly) ||
+        hasCoreTools ||
+        hasDesktopLocalAgentTools ||
+        hasAgentSdkMainCliTools
+      )
+    ) {
       return makeResult('spoofed_cc', ['missing_standard_tools'])
     }
 
