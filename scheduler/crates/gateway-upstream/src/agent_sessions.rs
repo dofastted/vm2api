@@ -1168,8 +1168,11 @@ impl AgentSessionClient {
                 let raw_result = find_non_stream_result_event(&val);
                 let terminal_usage = raw_result
                     .and_then(|r| extract_agent_session_terminal_usage(r, observed_model));
-                let pre_execution_rejection =
-                    is_strict_pre_execution_error_envelope(effective_status, &val);
+                let pre_execution_rejection = parse_json_rejecting_duplicate_keys(&buf)
+                    .as_ref()
+                    .is_some_and(|strict_val| {
+                        is_strict_pre_execution_error_envelope(effective_status, strict_val)
+                    });
                 rewrite_public_agent_session_in_place(&mut val, public_sid);
                 Ok(AgentSessionDispatchResult::Json(
                     AgentSessionNonStreamResponse {
@@ -1256,6 +1259,107 @@ pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
         }
     }
     None
+}
+
+/// Parse raw JSON wire bytes while rejecting duplicate object keys at any nesting depth.
+///
+/// `serde_json::from_slice::<Value>` silently keeps the last value when a JSON object
+/// repeats a key (e.g. `error`, `type`, or `code`). Replay eligibility MUST inspect a tree
+/// verified free of duplicate keys so shadowed execution artifacts or conflicting codes
+/// always fail closed.
+fn parse_json_rejecting_duplicate_keys(bytes: &[u8]) -> Option<Value> {
+    struct StrictJsonValue(Value);
+
+    impl<'de> Deserialize<'de> for StrictJsonValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StrictVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+                type Value = StrictJsonValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Number(v.into())))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Number(v.into())))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| StrictJsonValue(Value::Number(n)))
+                        .ok_or_else(|| E::custom("non-finite JSON float"))
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::String(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::String(v)))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Null))
+                }
+
+                fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+                where
+                    D2: serde::Deserializer<'de>,
+                {
+                    StrictJsonValue::deserialize(deserializer)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(StrictJsonValue(Value::Null))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut arr = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                        arr.push(elem.0);
+                    }
+                    Ok(StrictJsonValue(Value::Array(arr)))
+                }
+
+                fn visit_map<A>(self, mut map_access: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut map = Map::with_capacity(map_access.size_hint().unwrap_or(0));
+                    while let Some((k, v)) = map_access.next_entry::<String, StrictJsonValue>()? {
+                        if map.contains_key(&k) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key: {k}"
+                            )));
+                        }
+                        map.insert(k, v.0);
+                    }
+                    Ok(StrictJsonValue(Value::Object(map)))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    serde_json::from_slice::<StrictJsonValue>(bytes)
+        .ok()
+        .map(|v| v.0)
 }
 
 fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
@@ -3354,6 +3458,49 @@ mod tests {
                 "error": { "code": "license_custom_unknown", "message": "nope" }
             })),
             None
+        );
+
+        // 10. Round-5 tightening: duplicate JSON keys in raw wire bytes (top-level `error`,
+        //     top-level `type`, nested `code`, and unicode-escaped duplicate keys) MUST fail
+        //     closed even if the final overwritten object would otherwise match the whitelist.
+        for (label, raw) in [
+            (
+                "dup_top_error",
+                br#"{"type":"error","error":{"code":"error_during_execution","message":"partial","total_cost_usd":0.02},"error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_nested_code",
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_unicode_escaped_key",
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","cod\u0065":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+            (
+                "dup_top_type",
+                br#"{"type":"result","type":"error","error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+            ),
+        ] {
+            assert!(
+                parse_json_rejecting_duplicate_keys(raw).is_none(),
+                "{label} must reject duplicate JSON key"
+            );
+            let r_dup = dispatch_raw_response(
+                "503 Service Unavailable",
+                "application/json",
+                raw.to_vec(),
+            )
+            .await;
+            assert!(
+                !r_dup.pre_execution_rejection,
+                "{label} must fail closed on pre_execution_rejection"
+            );
+        }
+        assert!(
+            parse_json_rejecting_duplicate_keys(
+                br#"{"type":"error","error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#
+            )
+            .is_some()
         );
     }
 }

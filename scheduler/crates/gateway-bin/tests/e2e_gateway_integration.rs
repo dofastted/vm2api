@@ -13067,6 +13067,44 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         })
     }
 
+    async fn spawn_raw_slot(
+        sock_path: PathBuf,
+        hits: Arc<AtomicUsize>,
+        status: StatusCode,
+        raw_body: &'static [u8],
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(&sock_path).expect("bind raw slot sock");
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/internal/v1/agent/sessions",
+                post(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::response::Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(raw_body))
+                            .unwrap()
+                    }
+                }),
+            );
+            while let Ok((stream, _)) = listener.accept().await {
+                let svc = app.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(svc),
+                    )
+                    .await;
+                });
+            }
+        })
+    }
+
     async fn build_agent_app(
         tmp_path: PathBuf,
         sock1: PathBuf,
@@ -13436,6 +13474,53 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             Arc::clone(&s1),
             StatusCode::SERVICE_UNAVAILABLE,
             body,
+        )
+        .await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app(tmp.path.clone(), sock1, sock2, json!({})).await;
+        let resp = app
+            .oneshot(
+                Request::post("/v1/agent/sessions")
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{label}");
+        assert_eq!(s1.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(s2.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(engine.health().active_leases, 0, "{label}");
+        srv1.abort();
+        srv2.abort();
+    }
+
+    // --- Case 10: Raw wire-byte duplicate JSON keys MUST fail closed and NEVER replay onto slot 2 ---
+    for (label, raw_body) in [
+        (
+            "dup_top_error_key",
+            br#"{"type":"error","error":{"code":"error_during_execution","message":"partial","total_cost_usd":0.02},"error":{"type":"overloaded_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+        ),
+        (
+            "dup_nested_code_key",
+            br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","code":"overloaded","message":"busy"}}"#.as_slice(),
+        ),
+        (
+            "dup_unicode_escaped_key",
+            br#"{"type":"error","error":{"type":"overloaded_error","code":"upstream_error","cod\u0065":"overloaded","message":"busy"}}"#.as_slice(),
+        ),
+    ] {
+        let tmp = TempDir::new(label);
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let srv1 = spawn_raw_slot(
+            sock1.clone(),
+            Arc::clone(&s1),
+            StatusCode::SERVICE_UNAVAILABLE,
+            raw_body,
         )
         .await;
         let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
