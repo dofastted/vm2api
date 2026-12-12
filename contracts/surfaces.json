@@ -17,6 +17,7 @@
    "src/lib/core/config.mjs",
    "src/lib/core/errors.mjs",
    "src/lib/core/handover.mjs",
+   "src/lib/core/map-pool.mjs",
    "src/lib/core/security.mjs",
    "src/lib/core/timezone.mjs",
    "src/lib/db/database.mjs",

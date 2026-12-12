@@ -16,6 +16,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { mapPool } from '../core/map-pool.mjs'
 import { callGeminiHostOp } from '../gemini/host-client.mjs'
 import { deriveScheduleFields, migrateScheduleRecord } from '../pool/schedule-state.mjs'
 import { normalizeVmKind } from './vm-kind.mjs'
@@ -451,20 +452,6 @@ function inRetryBackoff(autoStop, nowMs, backoffSec) {
   const lastMs = Date.parse(autoStop.last_attempt_at)
   if (!Number.isFinite(lastMs)) return false
   return nowMs < lastMs + retryBackoffMsFor(autoStop.attempts, backoffSec)
-}
-
-function mapPool(items, concurrency, fn) {
-  if (!items.length) return Promise.resolve([])
-  const out = new Array(items.length)
-  let cursor = 0
-  const workers = Math.max(1, Math.min(Number(concurrency) || 1, items.length))
-  async function work() {
-    while (cursor < items.length) {
-      const idx = cursor++
-      out[idx] = await fn(items[idx], idx)
-    }
-  }
-  return Promise.all(Array.from({ length: workers }, () => work())).then(() => out)
 }
 
 function defaultListVmsFromProject(projectRoot, readVmFn) {
