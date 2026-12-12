@@ -864,6 +864,72 @@ function scrubTextBlock(block) {
   return text === block.text ? block : { ...block, text }
 }
 
+export function rectifyAnthropicToolReferences(body) {
+  if (!Array.isArray(body?.messages)) return body
+  const declared = new Set()
+  const declare = (name) => {
+    if (typeof name === 'string') declared.add(name)
+  }
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) declare(tool?.name)
+  }
+  for (const message of body.messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block?.type === 'tool_addition' && block.tool?.type === 'tool_definition') {
+        declare(block.tool.definition?.name)
+      }
+    }
+  }
+
+  const dangling = (name) => typeof name === 'string' && !declared.has(name)
+  const filterRefs = (refs) =>
+    Array.isArray(refs) && refs.some((ref) => dangling(ref?.tool_name))
+      ? refs.filter((ref) => !dangling(ref?.tool_name))
+      : refs
+  const rectifyBlock = (block) => {
+    if ((block?.type === 'tool_addition' || block?.type === 'tool_removal') && block.tool?.type === 'tool_reference') {
+      const name = typeof block.tool.name === 'string' ? block.tool.name : block.tool.tool_name
+      if (dangling(name)) return undefined
+    }
+    if ((block?.type === 'tool_removal' || block?.type === 'tool_reference') && dangling(block.tool_name))
+      return undefined
+    if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+      const stale = (ref) => ref?.type === 'tool_reference' && dangling(ref.tool_name)
+      if (block.content.some(stale)) {
+        return {
+          ...block,
+          content: block.content.map((ref) =>
+            stale(ref) ? { type: 'text', text: `[tool_reference: ${ref.tool_name}]` } : ref,
+          ),
+        }
+      }
+    }
+    if (block?.type === 'tool_search_tool_result') {
+      let next = block
+      const refs = filterRefs(block.tool_references)
+      if (refs !== block.tool_references) next = { ...next, tool_references: refs }
+      const nested = filterRefs(block.content?.tool_references)
+      if (nested !== block.content?.tool_references)
+        next = { ...next, content: { ...block.content, tool_references: nested } }
+      return next
+    }
+    return block
+  }
+
+  let changed = false
+  const messages = body.messages.flatMap((message) => {
+    if (!Array.isArray(message?.content)) return [message]
+    const content = message.content.map(rectifyBlock)
+    if (content.every((block, index) => block === message.content[index])) return [message]
+    changed = true
+    const remaining = content.filter((block) => block !== undefined)
+    return remaining.length ? [{ ...message, content: remaining }] : []
+  })
+  if (!changed) return body
+  return { ...body, messages: messages.length ? messages : [{ role: 'user', content: 'Continue.' }] }
+}
+
 function scrubToolReferenceFields(block, rename) {
   if (!block || typeof block !== 'object') return { block, changed: false }
   if (

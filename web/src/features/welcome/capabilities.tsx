@@ -11,6 +11,7 @@ import { Reveal } from './reveal'
 
 const PROTOCOLS = [
   { path: '/v1/messages', spec: 'Anthropic' },
+  { path: '/v1/messages/count_tokens', spec: '计 token' },
   { path: '/v1/chat/completions', spec: 'OpenAI Chat' },
   { path: '/v1/responses', spec: 'OpenAI Responses' },
   { path: '/v1/models', spec: '模型目录' },

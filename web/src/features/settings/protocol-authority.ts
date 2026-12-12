@@ -1,11 +1,35 @@
 import {
+  COUNT_TOKENS_MODES,
+  DEFAULT_COUNT_TOKENS_MODE,
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
   TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT,
   TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
+  type CountTokensMode,
   type ToolResultPruneCacheMib,
 } from '@/types/panel-routing'
+
+/** `routing.compatibility.count_tokens`：缺省开，只有显式 false 才关。 */
+export function countTokensEnabledFromCompat(
+  compat: Record<string, unknown> | undefined
+): boolean {
+  return compat?.count_tokens !== false
+}
+
+/** `routing.compatibility.count_tokens_mode`：calibrated（默认）/ local / passthrough。 */
+export function countTokensModeFromCompat(
+  compat: Record<string, unknown> | undefined
+): CountTokensMode {
+  const raw =
+    typeof compat?.count_tokens_mode === 'string'
+      ? compat.count_tokens_mode.trim().toLowerCase()
+      : ''
+  if ((COUNT_TOKENS_MODES as readonly string[]).includes(raw)) {
+    return raw as CountTokensMode
+  }
+  return DEFAULT_COUNT_TOKENS_MODE
+}
 
 /** `routing.compatibility.cch_enabled`：缺省开，只有显式 false 才关。 */
 export function cchEnabledFromCompat(

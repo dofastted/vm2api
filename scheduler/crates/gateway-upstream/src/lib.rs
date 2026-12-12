@@ -4746,6 +4746,204 @@ mod tests {
         cvm_srv.abort();
     }
 
+    async fn run_inbound_gate(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+        log_mode: &'static str,
+    ) -> (serde_json::Value, Arc<MockLogSink>) {
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": true,
+                    "blocked_clients": { "openclaw": true }
+                },
+                "logging": { "mode": log_mode }
+            }),
+            ..MockFleetStore::default()
+        });
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            sample_engine_with_claude_vm(),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(request_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from_static(raw_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("k_managed"),
+                    role: CompactString::const_new("user"),
+                    rate_multiplier: 1.0,
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rendered) = outcome else {
+            panic!("expected immediate response from inbound gate");
+        };
+        assert_eq!(rendered.status, status);
+        let body = serde_json::from_slice(&rendered.body).unwrap();
+        (body, log_sink)
+    }
+
+    async fn assert_inbound_gate_log(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+    ) -> (UsageLogRow, serde_json::Value) {
+        let (body, log_sink) =
+            run_inbound_gate(request_id, headers, raw_body, status, "debug").await;
+        let usage_rows = log_sink.usage.lock().unwrap();
+        assert_eq!(usage_rows.len(), 1, "missing usage row for {request_id}");
+        let usage = &usage_rows[0];
+        assert_eq!(usage.request_id, request_id);
+        assert_eq!(usage.status, Some(i32::from(status.as_u16())));
+        assert!(log_sink.attempts.lock().unwrap().is_empty());
+        let debug_rows = log_sink.debug.lock().unwrap();
+        assert_eq!(debug_rows.len(), 1);
+        assert_eq!(debug_rows[0].request_id, request_id);
+        let debug: serde_json::Value = serde_json::from_str(&debug_rows[0].record_json).unwrap();
+        assert_eq!(debug["inbound_body"]["model"], "claude-haiku-4-5");
+        assert_eq!(debug["response"]["status"], status.as_u16());
+        (usage.clone(), body)
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_claude_code_only_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_cco",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        assert_eq!(usage.final_state.as_deref(), Some("claude_code_only"));
+        assert_eq!(usage.error_code.as_deref(), Some("claude_code_only"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。")
+        );
+        let details: serde_json::Value =
+            serde_json::from_str(usage.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details["fail_reasons"],
+            serde_json::json!(["invalid_user_id"])
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_blocked_client_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_client_blocked",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"mcp__openclaw__search","input_schema":{"type":"object"}}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "blocked_client");
+        assert_eq!(usage.final_state.as_deref(), Some("client_blocked"));
+        assert_eq!(usage.error_code.as_deref(), Some("client_blocked"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前不支持 OpenClaw 客户端调用 Claude 模型。")
+        );
+        assert_eq!(usage.has_tools, Some(1));
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_desktop_connection_probe() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (usage, body) = assert_inbound_gate_log(
+            "req_desktop_probe",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(body["content"][0]["text"], "OK");
+        assert_eq!(
+            usage.final_state.as_deref(),
+            Some("desktop-connection-probe")
+        );
+        assert_eq!(usage.via.as_deref(), Some("desktop-connection-probe"));
+        assert_eq!(usage.error_code, None);
+        assert_eq!(usage.error_message, None);
+        assert_eq!(usage.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(usage.attempt_count, Some(0));
+        assert_eq!(usage.upstream_status, None);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.user_agent.as_deref(),
+            Some("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_off_mode_writes_nothing() {
+        // `logging.mode = off` only silences the log: the reject / local probe answer is unchanged.
+        let (body, log_sink) = run_inbound_gate(
+            "req_cco_off",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+            "off",
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (probe, probe_sink) = run_inbound_gate(
+            "req_probe_off",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+            "off",
+        )
+        .await;
+        assert_eq!(probe["content"][0]["text"], "OK");
+        for sink in [&log_sink, &probe_sink] {
+            assert!(sink.usage.lock().unwrap().is_empty());
+            assert!(sink.debug.lock().unwrap().is_empty());
+            assert!(sink.attempts.lock().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
         // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;
@@ -4835,6 +5033,7 @@ mod tests {
                 "compatibility": {
                     "claude_code_only": true,
                     "count_tokens": true,
+                    "count_tokens_mode": "passthrough",
                     "blocked_clients": { "openclaw": true }
                 },
                 "anthropic": {
@@ -5007,6 +5206,191 @@ mod tests {
         assert!(
             cache_stats.system_hits >= 1 && cache_stats.turns_reused >= 1,
             "expected SanitizerPrefixCache system_hits >= 1 and turns_reused >= 1, got: {cache_stats:?}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn count_tokens_modes_calibrated_local_and_passthrough() {
+        use http::{HeaderMap, StatusCode};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1 as hyper_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let ct_hits = Arc::new(AtomicUsize::new(0));
+        let ct_hits_srv = Arc::clone(&ct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&ct_hits_srv);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(StreamBody::new(futures_util::stream::once(
+                                                async {
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(
+                                                            br#"{"input_tokens":4500}"#,
+                                                        ),
+                                                    ))
+                                                },
+                                            )))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = sample_engine_with_claude_vm();
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                virtual_cwd: Some("/workspace/slot-vm1".to_owned()),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+
+        let managed_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("k_ct_modes"),
+            role: CompactString::const_new("user"),
+            rate_multiplier: 1.0,
+            ..ApiKeyAuthRecord::default()
+        };
+        let mk_req = |id: &str, body: &'static [u8]| UnifiedRequestContext {
+            request_id: CompactString::from(id),
+            endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+            method: "POST".to_owned(),
+            path: "/v1/messages/count_tokens".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(body),
+            api_key: managed_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1) Default open + calibrated mode: hits upstream (4500), deducts injected 4-block overhead -> << 4500
+        let res_cal = runner
+            .execute_unified(mk_req(
+                "req_cal",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(cal_resp) = res_cal else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(cal_resp.status, StatusCode::OK);
+        let cal_json: serde_json::Value = serde_json::from_slice(&cal_resp.body).unwrap();
+        let cal_tokens = cal_json["input_tokens"].as_u64().unwrap();
+        assert!(
+            cal_tokens > 0 && cal_tokens < 3000,
+            "calibrated count_tokens must deduct injected official prompt overhead from 4500, got {cal_tokens}"
+        );
+        assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
+
+        // 2) `local` mode: zero upstream hits, CJK estimate == 13
+        let mut fleet_local = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false,
+                    "count_tokens": true,
+                    "count_tokens_mode": "local"
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        fleet_local.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-vm1")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..VmRuntimeRecord::default()
+            }),
+        );
+        let fleet_local_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_local);
+        let runner_local = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_local_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_local_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let res_local = runner_local
+            .execute_unified(mk_req(
+                "req_local",
+                r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界"}]}"#
+                    .as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(local_resp) = res_local else {
+            panic!("expected immediate local response");
+        };
+        assert_eq!(local_resp.status, StatusCode::OK);
+        let local_json: serde_json::Value = serde_json::from_slice(&local_resp.body).unwrap();
+        assert_eq!(local_json["input_tokens"].as_u64(), Some(13));
+        assert_eq!(
+            ct_hits.load(Ordering::SeqCst),
+            1,
+            "local mode must not dial upstream"
         );
 
         srv.abort();

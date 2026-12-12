@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.0.183 — 2026-12-12 · 历史里引用了本次未声明工具的 `tool_reference` 不再把整次请求打成 400（#4013）、Rust 数据面入站闸门拒绝补写终态日志（#4009，接管 #4004）
+
+本版按用户 12-12 “加急处理、修好第一时间合并发版”的要求发出 #4013，并带上 v2.0.182 之后已合入 `dev` 的 #4009。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置。
+
+- **请求历史里的 `tool_reference` 指向本次没有声明的工具时，不再原样上送导致 Anthropic 400**（#4013，dofastted）：
+  - 改前：出站 `tool_reference` 的名字既不在本次出站 `tools[]`、也不在内联 `tool_addition(tool_definition)` 里时，网关原样转发，上游返回 400 `Tool reference '<name>' not found in available tools`，整次请求失败。用户报告的是 `mcp__playwright_browser_navigate`；`ph24` 12-05 有一条 `mcp__TaskStop`（经 rust-kernel-stream）。来源有两类：客户端换了工具集（MCP 断开、子代理、标题 / 压缩等不带工具的旁路请求带着旧历史），以及 Rust `cc_native` 按 `tool_choice` 裁剪了 tools。
+  - 改后：Node 与 Rust 在 Claude 最终出站处按名字精确比对（出站 `tools[]` ∪ 内联 `tool_definition`），对任何工具名通用，没有按工具名的特例：`tool_result.content[]` 里的悬空引用改成文本 `[tool_reference: <name>]`（与 CRAG 6.0.20 的写法相同）；`tool_search_tool_result` 的 `tool_references` 只去掉悬空项，块本身和 `server_tool_use` 的配对保留；悬空的内联 `tool_addition` / `tool_removal` 去掉，因此变空的消息一并去掉。已声明的引用字节不变；Rust 严格直通只在确有悬空引用时才重新序列化，否则仍原样转发原字节。挂点：Node `sealPreparedPayload`（含严格直通）、预构建信封、两条 count_tokens、API Key 出站；Rust `prepare_anthropic_body` 与 `cc_native`（在 `tool_choice` 裁剪之后）。另外 Rust `cc_native` 的内联 `tool_addition(tool_reference)` 不再被错包成 `tool_definition`。Node 与 Rust 共用夹具 `test/fixtures/anthropic-tool-references-golden.json`。
+  - 不变：工具改名 / 还原、`tool_choice` 裁剪的语义；Rust API 直连路径仍不发 `loaded_tools`（初版顺带改了，审查时撤回）。
+  - 验证：`test:ci` 13/13；关联 4 个 Node 文件 194 项 193 过，唯一失败的 `convert-stream`「Step 4 E2E Parity Checklist P-01..P-10」在纯 dev 上同样失败；Rust `fmt --check`、`clippy -D warnings` 通过，`cargo test --workspace --locked` 935 过 0 败。手破：Node 去掉 `sealPreparedPayload` 的整流调用，2 例变红；Rust 去掉 `cc_native` 与严格直通的整流调用，对应用例变红。**未验证**：没有连真实 Anthropic 上游复现原 400 后再验证修复，也没有在 `ph24` 回放。
+- **Rust 数据面入站闸门拒绝（`claude_code_only`、`client_blocked`、Claude Desktop 连接探针）补写终态日志，与 Node 一致**（#4009，接管 #4004，dofastted，修 #3976）：
+  - 改前：这三个提前返回不写 `usage_logs` 和调试日志，调用方收到 403 / 200，面板里查不到记录。
+  - 改后：新增 `record_inbound_gate_log`，三处返回前经 #3673 的统一出口 `enqueue_terminal_usage_with_debug` 写 usage 行（debug 模式另写调试行），不写 attempt 行；`final_state` / `error_code` / `error_message` 与 Node `handle-protocol.mjs` 取值一致，`claude_code_only` 另把判定理由写进 `error_details.fail_reasons`。HTTP 状态码和响应体不变（Rust 响应体的错误码与文案本来就和 Node 不同，本版没改）。
+  - 验证：新用例修复前 0/3、修复后 3/3；`cargo test --workspace --locked` 932 过 0 败。接管时对新函数手破 9 处，作者原用例下存活 4 处（日志关闭守卫、`has_tools`、`user_agent`、`session_id`），补了日志关闭用例和两条断言后只剩 `session_id` 存活。**未验证**：没有在真实 PostgreSQL 与 Claude Code 客户端上看这三类拒绝是否落库。
+
+## 2.0.182 — 2026-12-12 · count_tokens 默认开启并提供三种校算模式（#4001，接管 #3960）、Gemini 思考参数缺失或非法时回落语义级 auto（#4002，接管 #3753）、Gemini 导入页改成两步流且 Google 授权在页面内走 agy 终端（#4005，接管 #3660），另含文档与测试（#3999、#4000）
+
+本版按用户 12-12 “可以合并发版、3660 尽快合并”的要求发出 #4005，并把 v2.0.181 之后已合入 `dev` 的 #3999、#4000、#4001、#4002 一起带上。**含 2 个行为变化（#4001、#4002）**：按 12-04 的惯例它们本应各自单独发，这一版因为要尽快发出而合并发布，出问题时只能整版回退。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置；`/v1/messages/count_tokens` 升级后默认对外开放，不想开放的实例在路由配置里设 `compatibility.count_tokens: false`。
+
+- **`/v1/messages/count_tokens` 默认开启，并新增三种校算模式 `calibrated` / `local` / `passthrough`**（#4001，接管 #3960，dofastted）：
+  - 改前（v2.0.181）：`countTokensEnabled` 只有 `routing.compatibility.count_tokens === true` 才开，缺省时公开入口与面板按实例的计数探测都返回 404；网关（Rust）侧同样要求显式为 `true`；没有校算，也没有模式选择（本地估算只有 Gemini 一条）。
+  - 改后：缺省即开，只有显式 `false` 才关（Node `countTokensEnabled`、Rust `is_count_tokens_enabled` 一致，网关的能力清单 / `endpoints` 与 `features` 随之带上 `count_tokens`）。`routing.compatibility.count_tokens_mode`：`calibrated`（默认）转发上游计数并扣掉网关注入的系统提示词与工具改写开销，上游返回 404 / 405 / 501 时回落本地估算；`local` 不请求上游，直接用 CJK 感知的本地估算；`passthrough` 原样透传上游 `input_tokens`，同样在 404 / 405 / 501 时回落本地估算。模式值非法时面板保存会报错、运行时按 `calibrated` 处理。设置页的协议面板新增模式选项。
+  - **影响提示**：升级后对外多出一个公开接口，且默认开；`routing.json` 里新增 `count_tokens: true`、`count_tokens_mode: "calibrated"`，已有实例即使没写这两项，行为也是开 + `calibrated`。
+  - 验证：Rust `fmt --check`、`clippy -D warnings`、4 个 crate 测试（117 / 75 / 203 / 66）通过；`test:ci` 303/303；22 个关联 Node 文件里 7 个带失败，与纯 dev 基线逐项相同；web `tsc` 通过、两个测试文件 33/33。手破新逻辑时 Node 侧原 PR 上 **3 处存活**（CJK 权重只有大小比较、`mcp__` 改名开销、内核路径 404 / 405 / 501 回落），接管时在既有用例补了精确值与回落断言后全部拦下；另有 2 个等价变异不计。**未验证**：没有对真实上游跑过校算，校算后的数值与官方计数的偏差没有量过。
+- **Gemini 思考参数缺失或非法时，统一回落语义级 `auto`，不再原样透传非法的原始配置**（#4002，接管 #3753，dofastted）：
+  - 改前：Node 侧无法识别的 effort 字符串直接按原值夹到可用档；Rust 直连路径只要请求里已经带了 `thinkingConfig`（哪怕非法）就不再构造，沿用请求里的原始配置。
+  - 改后：缺失、非对象的 `thinkingConfig` / `thinking_config`、无法识别的 effort / level、预算小于 -1 等一律回落语义级 `auto`：用 level 的模型取策略默认档（没有默认档时按 `auto` 夹到支持的档位，缺省 `medium`），用预算的模型按该档换算预算；Rust 直连路径把请求里原始的 `thinkingConfig` / `thinking_config` 剥掉，再按解析结果重建。**显式关闭保持原样**；Rust 侧非思考模型（图片、`imagen`、`nano-banana`、`gemini-1`、非 thinking 的 `gemini-2.0`）不注入思考配置。Node（`model-catalog`、`gemini-model-policy`、`gemini-convert`、`prompt-normalizer`）与 Rust（`gateway-proto`、`gateway-platform` 的 `api_direct` / `gemini_native`）两侧各一份。
+  - 接管时处理：与 dev 有 5 处冲突，其中 dev 在 #3842 新增的 `nano-banana-` 前缀规则要带进作者抽出的 `is_non_thinking_gemini_model()`，否则两条 Rust 路径都会对 `nano-banana-pro-preview` 误注入思考配置；合并后还暴露出作者这版的一个回归：`thinkingLevel: '   '`（空白）被当成“有 level 但非法”，直接回落 `auto`，不再看同对象里合法的 `thinkingBudget`，已有用例 `empty-effort-default` 从 4/4 变 3/4，该文件不在 `test:ci` 里所以 PR 自己的验收没跑到，已改为空白 level 视同缺省。
+  - 验证：Rust `fmt`、`clippy -D warnings`、4 个 crate 测试（118 / 77 / 203 / 66）通过；`test:ci` 303/303；22 个关联 Node 文件只剩 `convert-stream` 25/26、`gemini-native-tool-contract` 0/1 两个失败，与纯 dev 基线逐项相同。手破：接管提交 2 处、冲突解决 1 处、作者原有的 `api_direct.rs` 清理 1 处（两行同时去掉）都拦下；**存活 1 处**：只去掉 `api_direct.rs` 里的 `cfg.remove("thinking_config")`，对现有输入没有可观察效果，属防御性代码。**未验证**：没有对真实 Google 上游发非法思考参数，回落后的 `auto` 档位上游是否接受只验了请求体取值。
+- **Gemini 导入页改成“选代理 → 二选一导入”，Google 授权在页面内用 agy CLI 终端完成**（#4005，接管 #3660，dofastted）：
+  - 改前：导入页有三种方式（Google 授权 / Gemini API Key / 账号 JSON 或 RT），要手填环境名称并设置 Clearcut 遥测；详情和 VM 列表里散着遥测徽章、硬件指纹画像与重置入口。作者的原 PR 里“Google 授权”还是旧的“取授权链接 + 提交授权码”接口，该接口已随 #3964（agy 终端登录）从 `dev` 上去掉，直接合并后这一支必失败。
+  - 改后：步骤 1 选或粘贴 SOCKS5 / HTTP 代理，环境名称自动生成；步骤 2 只剩 `Google 授权` 与 `使用 RT 或者 JSON 格式导入`。“Google 授权”现在是建好或复用环境、换绑代理后，在页面内打开 `GeminiLogin` 终端（与重新授权面板同一个组件），登录完成后切到导入完成摘要；换代理会关掉旧终端；已导入但未授权的 RT 环境在摘要里给“启动 Google 授权终端”。详情页去掉硬件指纹重置按钮与身份区、VM 行详情去掉计算机画像区、VM 列表去掉遥测徽章；`GeminiAuthorizationChallenge` 相关接口不再被导入流程使用。
+  - **影响提示**：**导入页不再提供 Gemini API Key 方式**（后端接口和已有 API Key 环境的详情照旧）；导入时不能再填名称和遥测策略（遥测按全局默认）；详情页不再有“重置硬件指纹”。这些删除是作者的设计，原样保留。
+  - 验证：只改 `web/`；`tsc -b`、`vite build`、`prettier --check` 通过，`eslint` 0 错误；`web test:ci` 144/144；`import` / `vm` / `settings` 三个目录 72 个文件 560/560。手破 6 处（旧草稿复用、换绑、账号卡可见性两处、两处文案）全部拦下。**没有测试守护、没有真实验证的部分**：页面里终端的打开 / 关闭 / 登录后切摘要的接线（web 测试只有服务端渲染），没有在浏览器里点过，也没有连真实 Gemini 宿主跑授权终端——合并后需要有人在面板上走一遍 Google 授权导入。
+- **文档澄清：忙碌 home VM 的临时 stand-in 沿用原 home 绑定**（#3999，接管 #3970，DNAlec）：只改 `docs/API.md`、`docs/scheduler-m3-parity.md` 与 `ipc.rs` 的一处注释，并在 `admission_affinity_tests.rs` 里补一步用全新会话的断言；不改任何运行时行为。手破 3 处拦下 2 处，**存活 1 处**（WaitThenSpill 分支，用例池用 SpillImmediately 没覆盖）。
+- **只改测试：Gemini 的 count_tokens 拦截用例跟上“Google 拦截默认关闭”**（#4000，dofastted）：`user-count-tokens.test.mjs` 的 `L1-06` 自 #3825（v2.0.150）起在 dev 上就是红的，不是回归；现在用例显式打开 `google_platform_enabled`，并补一个“不打开则放行”的断言。手破 4 处拦下 3 处，存活 1 处（`intercept-gate.mjs` 约 1332 行那处同类判断，count_tokens 路径不经过它）。
+
 ## 2.0.181 — 2026-12-12 · 固定官方模式下，第三方 Claude Code 的 hook 上下文与语言设置不再被整块丢掉（#3996）、蓝绿切换读库失败时不再带空状态晋升（#3980）、agy 1.5.28 补丁特征与授权指纹补全（#3995，接管 #3919）、AFO 创建测试恢复（#3975，只改测试）
 
 本版按用户 12-12 要求尽快发出 #3996，并带上之后合入 `dev` 的 #3975、#3980、#3995。**升级后需要做的事**：没有 PG 迁移，不改 `deploy/payload.json`，不改配置；Gemini 宿主刷新维护 bundle（`prepare-gemini`）后才会用上 #3995 的 `gemini-host.py` 与补丁工具改动。

@@ -20,7 +20,7 @@ use gateway_proto::wire::error_localize::write_error_as;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_proto::{
     InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
-    evaluate_raw_sse_gate, parse_anthropic_inbound,
+    evaluate_raw_sse_gate, is_count_tokens_enabled, parse_anthropic_inbound,
 };
 use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
 use gateway_store::{
@@ -971,15 +971,10 @@ fn read_intercept_rules_count(project_root: Option<&PathBuf>) -> usize {
 }
 
 fn handle_leader_health(state: &GatewayHttpState) -> Response {
-    let count_tokens = state.dataplane.as_ref().is_some_and(|dp| {
-        let routing = dp.fleet_store.routing();
-        routing
-            .raw
-            .get("compatibility")
-            .and_then(|c| c.get("count_tokens"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-    });
+    let count_tokens = state
+        .dataplane
+        .as_ref()
+        .is_none_or(|dp| is_count_tokens_enabled(&dp.fleet_store.routing().raw));
     let (active_vm, _) = read_active_vm_info(state.runtime_meta.project_root.as_ref());
     let intercept_rules = read_intercept_rules_count(state.runtime_meta.project_root.as_ref());
     let stats_json = state
@@ -1040,16 +1035,30 @@ fn handle_leader_health(state: &GatewayHttpState) -> Response {
 }
 
 fn handle_v1_meta(state: &GatewayHttpState) -> Response {
-    let count_tokens = state.dataplane.as_ref().is_some_and(|dp| {
-        let routing = dp.fleet_store.routing();
-        routing
-            .raw
-            .get("compatibility")
-            .and_then(|c| c.get("count_tokens"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-    });
+    let count_tokens = state
+        .dataplane
+        .as_ref()
+        .is_none_or(|dp| is_count_tokens_enabled(&dp.fleet_store.routing().raw));
     let (vm_id, vm_email) = read_active_vm_info(state.runtime_meta.project_root.as_ref());
+    let mut endpoints = serde_json::Map::from_iter([
+        ("chat_completions".to_owned(), json!("/v1/chat/completions")),
+        ("responses".to_owned(), json!("/v1/responses")),
+        ("messages".to_owned(), json!("/v1/messages")),
+        ("usage".to_owned(), json!("/v1/usage")),
+        ("me_quota".to_owned(), json!("/v1/me/quota")),
+        ("me_usage".to_owned(), json!("/v1/me/usage")),
+        ("models".to_owned(), json!("/v1/models")),
+        (
+            "intercept_rules".to_owned(),
+            json!("/admin/intercept/rules"),
+        ),
+    ]);
+    if count_tokens {
+        endpoints.insert(
+            "count_tokens".to_owned(),
+            json!("/v1/messages/count_tokens"),
+        );
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -1058,16 +1067,7 @@ fn handle_v1_meta(state: &GatewayHttpState) -> Response {
             "features": gateway_features_list(count_tokens),
             "capabilities": gateway_capabilities_json(),
             "limitations": gateway_limitations_json(),
-            "endpoints": {
-                "chat_completions": "/v1/chat/completions",
-                "responses": "/v1/responses",
-                "messages": "/v1/messages",
-                "usage": "/v1/usage",
-                "me_quota": "/v1/me/quota",
-                "me_usage": "/v1/me/usage",
-                "models": "/v1/models",
-                "intercept_rules": "/admin/intercept/rules",
-            },
+            "endpoints": endpoints,
             "vm": {
                 "id": vm_id,
                 "email": vm_email,

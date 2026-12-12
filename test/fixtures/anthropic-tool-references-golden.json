@@ -1,0 +1,52 @@
+{
+  "input": {
+    "model": "claude-sonnet-4-6",
+    "max_tokens": 256,
+    "tools": [
+      { "name": "mcp__playwright__browser_navigate", "defer_loading": true, "input_schema": { "type": "object" } },
+      { "name": "web_search", "type": "web_search_20250305" }
+    ],
+    "messages": [
+      { "role": "user", "content": [{ "type": "text", "text": "Find it" }] },
+      { "role": "system", "content": [{ "type": "tool_addition", "tool": { "type": "tool_reference", "name": "TaskStop" } }] },
+      { "role": "assistant", "content": [
+        { "type": "server_tool_use", "id": "srvtoolu_1", "name": "tool_search_tool_regex", "input": { "pattern": "browser" } },
+        { "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1", "tool_references": [{ "type": "tool_reference", "tool_name": "web_search" }, { "type": "tool_reference", "tool_name": "TaskStop" }] },
+        { "type": "server_tool_use", "id": "srvtoolu_2", "name": "tool_search_tool_regex", "input": { "pattern": "browser" } },
+        { "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_2", "content": { "type": "tool_search_tool_search_result", "tool_references": [{ "type": "tool_reference", "tool_name": "TaskStop" }] } },
+        { "type": "tool_use", "id": "toolu_1", "name": "mcp__playwright__browser_navigate", "input": { "type": "tool_reference", "tool_name": "TaskStop" } }
+      ] },
+      { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": [
+        { "type": "text", "text": "unchanged" },
+        { "type": "tool_reference", "tool_name": "mcp__playwright__browser_navigate" },
+        { "type": "tool_reference", "tool_name": "playwright_browser_navigate" },
+        { "type": "tool_reference", "tool_name": "inline" }
+      ] }] },
+      { "role": "system", "content": [
+        { "type": "tool_addition", "tool": { "type": "tool_definition", "definition": { "name": "inline", "input_schema": { "type": "object" } } } },
+        { "type": "tool_removal", "tool": { "type": "tool_reference", "tool_name": "TaskStop" } },
+        { "type": "tool_removal", "tool": { "type": "tool_reference", "name": "inline" } }
+      ] }
+    ]
+  },
+  "expected_messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "Find it" }] },
+    { "role": "assistant", "content": [
+      { "type": "server_tool_use", "id": "srvtoolu_1", "name": "tool_search_tool_regex", "input": { "pattern": "browser" } },
+      { "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1", "tool_references": [{ "type": "tool_reference", "tool_name": "web_search" }] },
+      { "type": "server_tool_use", "id": "srvtoolu_2", "name": "tool_search_tool_regex", "input": { "pattern": "browser" } },
+      { "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_2", "content": { "type": "tool_search_tool_search_result", "tool_references": [] } },
+      { "type": "tool_use", "id": "toolu_1", "name": "mcp__playwright__browser_navigate", "input": { "type": "tool_reference", "tool_name": "TaskStop" } }
+    ] },
+    { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": [
+      { "type": "text", "text": "unchanged" },
+      { "type": "tool_reference", "tool_name": "mcp__playwright__browser_navigate" },
+      { "type": "text", "text": "[tool_reference: playwright_browser_navigate]" },
+      { "type": "tool_reference", "tool_name": "inline" }
+    ] }] },
+    { "role": "system", "content": [
+      { "type": "tool_addition", "tool": { "type": "tool_definition", "definition": { "name": "inline", "input_schema": { "type": "object" } } } },
+      { "type": "tool_removal", "tool": { "type": "tool_reference", "name": "inline" } }
+    ] }
+  ]
+}
