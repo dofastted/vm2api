@@ -2738,6 +2738,16 @@ impl PendingAttemptFailure {
     /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
     /// accounts, not the request, so the client gets a generic pool error; the upstream text stays
     /// in usage logs and failure reports.
+    fn client_canonical_for(
+        &self,
+        is_pinned_diagnostic: bool,
+    ) -> std::borrow::Cow<'_, CanonicalStreamError> {
+        if is_pinned_diagnostic {
+            return std::borrow::Cow::Borrowed(&self.canonical);
+        }
+        self.client_canonical()
+    }
+
     fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
         if is_explicit_policy_refusal(c) {
@@ -2904,6 +2914,7 @@ fn emit_unified_pre_commit_attempt(
 async fn resolve_unified_pre_commit_failure(
     pending: &PendingAttemptFailure,
     is_home_node: bool,
+    is_pinned_diagnostic: bool,
     allow_queue: bool,
     hop_ms: u64,
     attempt_count: u32,
@@ -2923,6 +2934,7 @@ async fn resolve_unified_pre_commit_failure(
     let action = resolve_unified_pre_commit_failure_inner(
         pending,
         is_home_node,
+        is_pinned_diagnostic,
         allow_queue,
         hop_ms,
         attempt_count,
@@ -2949,6 +2961,7 @@ async fn resolve_unified_pre_commit_failure(
 async fn resolve_unified_pre_commit_failure_inner(
     pending: &PendingAttemptFailure,
     is_home_node: bool,
+    is_pinned_diagnostic: bool,
     allow_queue: bool,
     hop_ms: u64,
     attempt_count: u32,
@@ -2970,7 +2983,7 @@ async fn resolve_unified_pre_commit_failure_inner(
             release_active_lease_with_failure(active_lease, pending, exit_id);
             return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
                 inbound_proto,
-                &pending.client_canonical(),
+                &pending.client_canonical_for(is_pinned_diagnostic),
             ));
         }
         if is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str())) {
@@ -3017,7 +3030,7 @@ async fn resolve_unified_pre_commit_failure_inner(
         release_active_lease_with_failure(active_lease, pending, exit_id);
         return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
             inbound_proto,
-            &pending.client_canonical(),
+            &pending.client_canonical_for(is_pinned_diagnostic),
         ));
     }
 
@@ -3028,7 +3041,7 @@ async fn resolve_unified_pre_commit_failure_inner(
     release_active_lease_with_failure(active_lease, pending, exit_id);
     UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
         inbound_proto,
-        &pending.client_canonical(),
+        &pending.client_canonical_for(is_pinned_diagnostic),
     ))
 }
 
@@ -3561,6 +3574,12 @@ fn resolve_pinned_node_key(
     fleet_store: &dyn gateway_store::FleetSnapshotStore,
 ) -> Option<NodeKey> {
     let raw = extract_pinned_vm_id(headers)?;
+    if let Some(rest) = raw.strip_prefix("gemini:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(CompactString::from(format!("gemini_env:{trimmed}")));
+        }
+    }
     if raw.contains(':') {
         return Some(CompactString::from(raw));
     }
@@ -5960,6 +5979,11 @@ impl FailoverRunner {
             .clone()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
+        let pinned_node_key = if panel_diagnostics {
+            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
+        } else {
+            None
+        };
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {
@@ -5967,11 +5991,21 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let effective_node_cap = account_cap.min(max_switches.saturating_add(1));
-        let max_attempts = eff_cfg.max_total_attempts.max(1);
+        let effective_node_cap = if pinned_node_key.is_some() {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
+        };
+        let max_attempts = if pinned_node_key.is_some() {
+            1
+        } else {
+            eff_cfg.max_total_attempts.max(1)
+        };
         let deadline = started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         let can_switch_next = |distinct_count: usize| -> bool {
-            distinct_count < effective_node_cap && Instant::now() < deadline
+            pinned_node_key.is_none()
+                && distinct_count < effective_node_cap
+                && Instant::now() < deadline
         };
         let has_previous_response_id = inbound_body_json
             .get("previous_response_id")
@@ -6024,11 +6058,6 @@ impl FailoverRunner {
         let mut total_hops: usize = 0;
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
-        let pinned_node_key = if panel_diagnostics {
-            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
-        } else {
-            None
-        };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
@@ -6280,7 +6309,7 @@ impl FailoverRunner {
                         if let Some(fail) = last_attempt_failure.take() {
                             return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                 inbound_proto,
-                                &fail.client_canonical(),
+                                &fail.client_canonical_for(pinned_node_key.is_some()),
                             )));
                         }
                         self.record_schedule_rejection(
@@ -6672,6 +6701,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -7192,6 +7222,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -7523,7 +7554,10 @@ impl FailoverRunner {
                     // only trigger session stop-loss when `refusal_gemini_429_block_enabled` is
                     // explicitly enabled and multiple distinct accounts hit the same 429 or no
                     // switch budget remains.
-                    if gemini_ban_eligible_429 && self.pre_dispatch().gemini_429_block_enabled() {
+                    if !panel_diagnostics
+                        && gemini_ban_eligible_429
+                        && self.pre_dispatch().gemini_429_block_enabled()
+                    {
                         gemini_429_nodes_hit.insert(node.node_key.clone());
                         if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
                         {
@@ -7688,6 +7722,7 @@ impl FailoverRunner {
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
+                        pinned_node_key.is_some(),
                         allow_queue,
                         hop_started_at.elapsed().as_millis() as u64,
                         total_hops as u32,
@@ -8189,6 +8224,7 @@ impl FailoverRunner {
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
+                                    pinned_node_key.is_some(),
                                     allow_queue,
                                     hop_started_at.elapsed().as_millis() as u64,
                                     total_hops as u32,
@@ -8482,7 +8518,8 @@ impl FailoverRunner {
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
                             }
-                            if target_channel == TargetChannel::GeminiCrag
+                            if !panel_diagnostics
+                                && target_channel == TargetChannel::GeminiCrag
                                 && self.pre_dispatch().gemini_429_block_enabled()
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
@@ -8556,6 +8593,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -8786,6 +8824,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -9270,7 +9309,8 @@ impl FailoverRunner {
                                     target_channel = TargetChannel::GeminiCrag;
                                     continue;
                                 }
-                                if target_channel == TargetChannel::GeminiCrag
+                                if !panel_diagnostics
+                                    && target_channel == TargetChannel::GeminiCrag
                                     && self.pre_dispatch().gemini_429_block_enabled()
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
@@ -9348,6 +9388,7 @@ impl FailoverRunner {
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
+                                    pinned_node_key.is_some(),
                                     allow_queue,
                                     hop_started_at.elapsed().as_millis() as u64,
                                     total_hops as u32,
@@ -10032,7 +10073,7 @@ impl FailoverRunner {
         release_active_lease_with_failure(&mut active_lease, &final_failure, exit_id);
         Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
             inbound_proto,
-            &final_failure.client_canonical(),
+            &final_failure.client_canonical_for(pinned_node_key.is_some()),
         )))
     }
 
@@ -17164,6 +17205,7 @@ mod tests {
                 &pending,
                 true,
                 false,
+                false,
                 0,
                 1,
                 1,
@@ -18964,6 +19006,23 @@ mod tests {
         assert_eq!(
             node.unschedulable_reason.as_deref(),
             Some("verification_required")
+        );
+    }
+
+    #[test]
+    fn resolve_pinned_node_key_normalizes_gemini_colon_prefix() {
+        let fleet = StubFleetStore { vms: Vec::new() };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kin-vm", HeaderValue::from_static("gemini:gem-01"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-01"))
+        );
+
+        headers.insert("x-kin-pin-vm", HeaderValue::from_static("gem-02"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-02"))
         );
     }
 }

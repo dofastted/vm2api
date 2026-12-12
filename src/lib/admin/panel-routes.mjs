@@ -294,7 +294,7 @@ import { parseActiveHoursInput } from '../pool/active-hours.mjs'
 import { parseVmQuotaOverride } from '../pool/vm-quota-override.mjs'
 import { validateOpenAIQuotaPatch, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { validateQuotaRoutingPatch } from '../pool/pool-scheduler.mjs'
-import { validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
+import { codexUserAgentOverride, validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
 import { validateRedactionPatch } from '../redaction/policy.mjs'
 import { ensureRedaction, redactionStatus } from '../redaction/runtime.mjs'
 import {
@@ -388,7 +388,7 @@ import {
 } from '../vm/vm-package.mjs'
 import { createSlotInventoryRunner, handleSlotInventoryRoute } from './slot-inventory-runner.mjs'
 import { resolveMigratedVmName } from '../vm/slot-code.mjs'
-import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
+import { deriveCredentialKey, deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { slotMigrationBusy, slotMigrationJob, startSlotMigration } from '../cluster/slot-migration.mjs'
 import { isNativeNodeVm, preflightNode, vmNodeId } from '../cluster/placement.mjs'
 import { stageFreshClaudeKernels } from '../cluster/remote-slot-files.mjs'
@@ -907,6 +907,7 @@ async function commitImportedCodexVm({
       rotate: true,
       catalogClientVersion,
       codexKernelOps,
+      userAgent: codexUserAgentOverride(routingConfig) || undefined,
     })
   } catch {
     catalog = null
@@ -5381,24 +5382,86 @@ export function createPanelHandler(ctx) {
           limit,
           offset,
         }
+        const enrichLifecycles = async (rawItems) => {
+          if (!Array.isArray(rawItems) || !rawItems.length) return []
+          let vmsById = new Map()
+          try {
+            const list = listVms(cfg.paths.project)
+            if (Array.isArray(list)) {
+              vmsById = new Map(list.filter((v) => v?.id).map((v) => [v.id, v]))
+            }
+          } catch {}
+          let geminiById = new Map()
+          try {
+            const envs =
+              typeof ctx.geminiScheduler?.listEnvironments === 'function' ? ctx.geminiScheduler.listEnvironments() : []
+            if (Array.isArray(envs)) {
+              geminiById = new Map(envs.filter((e) => e?.id).map((e) => [e.id, e]))
+            }
+          } catch {}
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime || null
+          let liveNodesByKey = new Map()
+          try {
+            const liveSnap =
+              typeof rt?.fetchLiveSnapshot === 'function'
+                ? await rt.fetchLiveSnapshot().catch(() => null)
+                : typeof rt?.liveSnapshot === 'function'
+                  ? await rt.liveSnapshot().catch(() => null)
+                  : null
+            if (Array.isArray(liveSnap?.nodes)) {
+              liveNodesByKey = new Map(liveSnap.nodes.filter((n) => n?.node_key).map((n) => [n.node_key, n]))
+            }
+          } catch {}
+          return rawItems.map((item) => {
+            if (!item || typeof item !== 'object') return item
+            if (item.status !== 'active') return item
+            const slotId = String(item.slot_id || '').trim()
+            const isGemini = item.provider === 'gemini' || slotId.startsWith('gemini:')
+            const envId = isGemini && slotId.startsWith('gemini:') ? slotId.slice('gemini:'.length) : slotId
+            if (isGemini) {
+              const env = geminiById.get(envId) || null
+              const pref = ctx.geminiSlotPrefs?.resolved?.(envId) || null
+              const liveNode =
+                liveNodesByKey.get(formatNodeKey('gemini_env', envId)) ||
+                rt?.liveNodeState?.(formatNodeKey('gemini_env', envId)) ||
+                null
+              return {
+                ...item,
+                ...deriveLiveLifecycleHealth({ item, env, pref, liveNode }),
+              }
+            }
+            const vm = vmsById.get(slotId) || null
+            const nodeType = (vm && isCodexVm(vm)) || (!vm && item.provider === 'openai') ? 'codex_vm' : 'claude_vm'
+            const liveNode =
+              liveNodesByKey.get(formatNodeKey(nodeType, slotId)) ||
+              rt?.liveNodeState?.(formatNodeKey(nodeType, slotId)) ||
+              null
+            return {
+              ...item,
+              ...deriveLiveLifecycleHealth({ item, vm, liveNode }),
+            }
+          })
+        }
         if (includeSummary && typeof lifecycleTracker.queryLifecyclesWithSummaryAsync === 'function') {
           const resList = await lifecycleTracker.queryLifecyclesWithSummaryAsync(filters)
+          const enrichedItems = await enrichLifecycles(resList?.items || [])
           return json(
             res,
             200,
             panel.ok({
-              lifecycles: resList?.items || [],
+              lifecycles: enrichedItems,
               total: Number(resList?.total || 0),
               summary: resList?.summary || createEmptyLifecycleSummary(),
             }),
           )
         }
         const resList = await lifecycleTracker.listLifecyclesAsync(filters)
+        const enrichedItems = await enrichLifecycles(resList?.items || [])
         return json(
           res,
           200,
           panel.ok({
-            lifecycles: resList?.items || [],
+            lifecycles: enrichedItems,
             total: Number(resList?.total || 0),
             ...(includeSummary ? { summary: createEmptyLifecycleSummary() } : {}),
           }),
@@ -7314,6 +7377,45 @@ export function createPanelHandler(ctx) {
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
         })
+        if (result?.ok) {
+          const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
+          const hasUnrest = typeof rt?.unrestNode === 'function'
+          const vm = getVm(cfg.paths.project, id)
+          if (vm) {
+            try {
+              panel.clearVmCooldown({
+                cfg,
+                accountQuota,
+                poolScheduler: ctx.poolScheduler,
+                schedulerRuntime: ctx.schedulerRuntime,
+                id,
+                clearBan: true,
+                skipRuntimeUnrest: hasUnrest,
+              })
+            } catch {}
+            const nodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', vm.id)
+            if (hasUnrest) {
+              await rt.unrestNode(nodeKey, { clearBan: true }).catch(() => {})
+            }
+            await rt
+              ?.observeCredentialHealth?.({
+                node_key: nodeKey,
+                source: 'test_chat',
+                http_status: 200,
+              })
+              .catch(() => {})
+            try {
+              lifecycleTracker?.onCredentialStateChange?.({
+                slotId: id,
+                provider: isCodexVm(vm) ? 'openai' : 'anthropic',
+                isHealthy: true,
+                state: 'active',
+                reason: 'test_chat_recovered',
+                actor: 'system',
+              })
+            } catch {}
+          }
+        }
         return json(res, 200, panel.ok(result))
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/count-tokens$/.test(p)) {
@@ -10104,6 +10206,7 @@ export function createPanelHandler(ctx) {
               const tok = await refreshCodexAccessToken({
                 refreshToken: account.refresh_token,
                 proxyUrl: slotProxy.proxyUrl,
+                userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
               })
               if (!tok.ok) {
                 return json(res, 502, {
@@ -10370,6 +10473,7 @@ export function createPanelHandler(ctx) {
               vm: existing,
               proxyPool,
               vmId: id,
+              userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
             })
             const committed = await commitImportedCodexVm({
               cfg,
@@ -10721,6 +10825,7 @@ export function createPanelHandler(ctx) {
               const result = await refreshCodexAccessToken({
                 refreshToken: liveRefreshToken,
                 proxyUrl: hostProxyUrlForVm(vm),
+                userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
               })
               if (!result?.ok) return result
               const latest = readCodexAccounts(cfg.paths.project, id)[0] || {}
@@ -11197,6 +11302,7 @@ export function createPanelHandler(ctx) {
             body?.catalogClientVersion ||
             ctx.routingConfig.codex?.catalog_client_version ||
             'auto',
+          userAgent: codexUserAgentOverride(ctx.routingConfig) || undefined,
         })
         if (!result.ok) {
           const status =

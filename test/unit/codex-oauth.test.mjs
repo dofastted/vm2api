@@ -30,6 +30,27 @@ test('generateCodexAuthUrl wraps official desktop-auth authorize URL', () => {
   assert.equal(inner.searchParams.get('originator'), 'Codex Desktop')
 })
 
+test('exchangeCodexAuthCode hands the panel User-Agent to the token exchange', async () => {
+  resetCodexAuthUrlSessions()
+  for (const userAgent of ['panel-ua/9.9.9', undefined]) {
+    const generated = generateCodexAuthUrl({ vmId: 'vm-codex-01', proxyUrl: 'socks5h://127.0.0.1:1080' })
+    const seen = []
+    const out = await exchangeCodexAuthCode({
+      sessionId: generated.session_id,
+      code: 'code=abc',
+      vmId: 'vm-codex-01',
+      vm: { id: 'vm-codex-01', proxy: { url: 'socks5h://127.0.0.1:1080' } },
+      ...(userAgent === undefined ? {} : { userAgent }),
+      exchange: async (opts) => {
+        seen.push(opts.userAgent)
+        return { ok: true, access_token: 'at', refresh_token: 'rt', id_token: 'id', expires_at: 1 }
+      },
+    })
+    assert.equal(out.access_token, 'at')
+    assert.deepEqual(seen, [userAgent])
+  }
+})
+
 test('parseCodexOAuthCallback reads loopback URL', () => {
   const parsed = parseCodexOAuthCallback('http://localhost:1455/auth/callback?code=abc&state=xyz&foo=1')
   assert.equal(parsed.code, 'abc')

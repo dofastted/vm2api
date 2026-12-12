@@ -5278,17 +5278,35 @@ export function createGeminiScheduler({
         const policyAliasMap = getGeminiPolicyAliasMap(activeModelPolicy)
         const resolveAccountCandidate = (account) => {
           const enabledModels = account.models.filter((id) => isGeminiModelEnabled(activeModelPolicy, id))
-          const pre = resolveUpstreamModel(model, enabledModels, {
+          const directAllowProbe = strictAdminPin && !isBlockedUpstreamGeminiModel(model) && modelAllowedByPolicy
+          const directPre = resolveUpstreamModel(model, enabledModels, {
             allowUnprefixedNonGemini: allowUnprefixed,
             catalogIndex: account.catalogIndex,
             requestedEffort,
             thinkingDisabled: effectiveThinkingDisabled,
             aliasMap: policyAliasMap,
           })
+          const candidateModels =
+            directPre || !directAllowProbe
+              ? enabledModels
+              : enabledModels.includes(model)
+                ? enabledModels
+                : [...enabledModels, model]
+          const pre =
+            directPre ||
+            (directAllowProbe
+              ? resolveUpstreamModel(model, candidateModels, {
+                  allowUnprefixedNonGemini: allowUnprefixed,
+                  catalogIndex: account.catalogIndex,
+                  requestedEffort,
+                  thinkingDisabled: effectiveThinkingDisabled,
+                  aliasMap: policyAliasMap,
+                })
+              : null)
           if (!pre || !isGeminiModelEnabled(activeModelPolicy, pre.upstreamModel, { effort: pre.resolvedEffort }))
             return null
           if (!isAntigravityPolicyModelId(pre.publicId)) return pre
-          const collapsed = collapseAntigravityModels(enabledModels, {
+          const collapsed = collapseAntigravityModels(candidateModels, {
             catalogIndex: account.catalogIndex,
           })
           const collapsedEntry = collapsed.find((entry) => entry.publicId === pre.publicId) || null
@@ -5300,7 +5318,7 @@ export function createGeminiScheduler({
             policy: activeModelPolicy,
             availableTiers,
           })
-          const resolved = resolveUpstreamModel(model, enabledModels, {
+          const resolved = resolveUpstreamModel(model, candidateModels, {
             allowUnprefixedNonGemini: allowUnprefixed,
             catalogIndex: account.catalogIndex,
             requestedEffort,

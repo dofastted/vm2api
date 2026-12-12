@@ -24,6 +24,7 @@ import shutil
 import stat
 import struct
 import sys
+from types import MappingProxyType
 
 BAK = ".agybak"
 CHUNK_SIZE = 1 << 20
@@ -35,7 +36,28 @@ AGY_UNPATCHED_SHA256 = (
 AGY_PATCHED_SHA256 = (
     "bca88dab4d2b921d95e1228326631837ff468efef505088d9ab5dbb057f26157"
 )
-AGY_ALLOWED_SHA256S = frozenset({AGY_UNPATCHED_SHA256, AGY_PATCHED_SHA256})
+
+AGY_DEFAULT_VERSION = "1.5.27"
+AGY_SUPPORTED = MappingProxyType({
+    "1.5.27": MappingProxyType({
+        "version": "1.5.27",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.27-6126849739325440/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 110165050,
+        "archive_sha512": "10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be",
+        "binary_size": 323187688,
+        "unpatched_sha256": "fc82b2d1a2bd7e70eca6aca6e77094cc05026be44ded2de33019f5cb5749ae10",
+        "patched_sha256": "72d5d7901ee3c93adc996f674c8bd73e106e9e058d0086386314ee760796583f",
+    }),
+    "1.5.20": MappingProxyType({
+        "version": "1.5.20",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
+        "archive_size": 103733851,
+        "archive_sha512": "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c",
+        "binary_size": 281662176,
+        "unpatched_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48",
+        "patched_sha256": "b3f82aa288fc50b956c2d629709e6467e97317aa462492620a6a9f84d1e57259",
+    }),
+})
 
 
 class SignatureNotFound(LookupError):
@@ -66,6 +88,44 @@ def file_sha256(path: Path | str) -> str:
         while chunk := stream.read(CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def classify_agy(path, sha256=None) -> dict:
+    """Classify a regular file by digest; an empty cached digest means hashing failed."""
+    result = dict(
+        present=False, executable=False, sha256=None, version=None, patched=None,
+        supported=False, issue="missing",
+    )
+    if path is None:
+        return result
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return result
+    except OSError:
+        return result
+    result["present"] = True
+    result["executable"] = os.access(path, os.X_OK)
+    try:
+        digest = file_sha256(path) if sha256 is None else sha256 or None
+    except FileNotFoundError:
+        return dict(result, present=False, executable=False)
+    except (OSError, ValueError):
+        digest = None
+    result["sha256"] = digest
+    for version, pin in AGY_SUPPORTED.items():
+        if digest in (pin["unpatched_sha256"], pin["patched_sha256"]):
+            result.update(
+                version=version, patched=digest == pin["patched_sha256"],
+                supported=True,
+            )
+            break
+    if not result["executable"]:
+        result["issue"] = "not_executable"
+    elif not result["supported"]:
+        result["issue"] = "unsupported"
+    else:
+        result["issue"] = None if result["patched"] else "unpatched"
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -209,6 +269,26 @@ X64_PATCHED = (
 X64_FIX = b"\x48\x85\xc9\x90"
 X64_OFFSET = 9
 
+# x64 (agy 1.5.28+):
+#   48 85 c9                 test rcx,rcx
+#   0f 84 xx xx xx xx        je   <eligible>
+#   80 79 08 00              cmp  byte ptr [rcx+8],0     <- 4-byte patch target
+#   0f 85 xx xx xx xx        jne  <eligible>
+#   48 89 c8                 mov  rax,rcx                (no trailing 0x90 nop)
+#   e8 ..                    call IneligibilityFromResult
+#   48 8b 0c 24              mov  rcx,[rsp]
+#   48 89 8c 24 .. .. .. ..  mov  [rsp+disp32],rcx
+#   48 8b 4c 24 08           mov  rcx,[rsp+8]
+#   48 89 4c 24 ..           mov  [rsp+disp8],rcx
+X64_V2_SIG = (
+    rb"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8"
+    rb"\xe8....\x48\x8b\x0c\x24\x48\x89\x8c\x24....\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24."
+)
+X64_V2_PATCHED = (
+    rb"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8"
+    rb"\xe8....\x48\x8b\x0c\x24\x48\x89\x8c\x24....\x48\x8b\x4c\x24\x08\x48\x89\x4c\x24."
+)
+
 # arm64:
 #   02 20 40 39           ldrb w2,[x0,#8]             <- 4-byte patch target
 #   .. .. .. 37           tbnz w2,#0,<eligible>
@@ -224,6 +304,22 @@ ARM64_PATCHED = (
     rb"...[\x94-\x97]\xe0\x87\x0e\xa9\xe2\x8f\x0f\xa9\xe4\x97\x10\xa9\xe6\x9f\x11\xa9"
 )
 ARM64_FIX = b"\x22\x00\x80\x52"
+
+# arm64 (agy 1.5.28+):
+#   02 20 40 39           ldrb w2,[x0,#8]             <- 4-byte patch target
+#   .. .. .. 37           tbnz w2,#0,<eligible>
+#   .. .. .. 94-97        bl   IneligibilityFromResult
+#   e0 .. 00 f9           str  x0,[sp,#imm]
+#   e1 .. 00 f9           str  x1,[sp,#imm]
+#   e0 03 7c b2           mov  x0,#0x10
+ARM64_V2_SIG = (
+    rb"\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+    rb"...[\x94-\x97]\xe0.\x00\xf9\xe1.\x00\xf9\xe0\x03\x7c\xb2"
+)
+ARM64_V2_PATCHED = (
+    rb"\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37"
+    rb"...[\x94-\x97]\xe0.\x00\xf9\xe1.\x00\xf9\xe0\x03\x7c\xb2"
+)
 
 
 def _arm64_context(data, match, start, _end):
@@ -276,12 +372,22 @@ class Gate:
 
 GATES = (
     Gate(X64_SIG, X64_PATCHED, X64_FIX, X64_OFFSET, "eligibility off (x64)", "x64"),
+    Gate(X64_V2_SIG, X64_V2_PATCHED, X64_FIX, X64_OFFSET, "eligibility off (x64 v2)", "x64"),
     Gate(
         ARM64_SIG,
         ARM64_PATCHED,
         ARM64_FIX,
         0,
         "eligibility off (arm64)",
+        "arm64",
+        accept=_arm64_context,
+    ),
+    Gate(
+        ARM64_V2_SIG,
+        ARM64_V2_PATCHED,
+        ARM64_FIX,
+        0,
+        "eligibility off (arm64 v2)",
         "arm64",
         accept=_arm64_context,
     ),

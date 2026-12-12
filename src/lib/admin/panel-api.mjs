@@ -98,6 +98,7 @@ import { lastClosedWindow } from '../pool/window-history.mjs'
 import { hardBlockOf } from '../pool/rate-limit-service.mjs'
 import { kernelFaults } from '../transport/rust-kernel-client.mjs'
 import { formatNodeKey } from '../scheduler/scheduler-runtime.mjs'
+import { deriveLiveLifecycleHealth } from '../stats/credential-lifecycle-tracker.mjs'
 import { accountIdOf, familyLimitsOf, normalizePoolRouting } from '../pool/pool-scheduler.mjs'
 import { codexMaxSessions, codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
 import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
@@ -151,7 +152,7 @@ import {
   TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
   normalizeToolResultPruneCacheMib,
 } from '../protocol/tool-result-prune-cache.mjs'
-import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
+import { codexUserAgentOverride, normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
@@ -1346,6 +1347,21 @@ export async function buildVmDetail({
     credentialAggregate: lcDetail ? lcDetail.credential_aggregate : lifecycleTracker ? null : undefined,
     credentialHistory: lcDetail ? lcDetail.credential_history : lifecycleTracker ? [] : undefined,
   })
+  if (lcDetail?.credential_lifecycle?.status === 'active') {
+    const liveNodeKey = formatNodeKey(isCodexVm(vm) ? 'codex_vm' : 'claude_vm', id)
+    const liveNode = liveNodesByKey.get(liveNodeKey) || rt?.liveNodeState?.(liveNodeKey) || null
+    summary.credential_lifecycle = {
+      ...lcDetail.credential_lifecycle,
+      ...deriveLiveLifecycleHealth({
+        item: lcDetail.credential_lifecycle,
+        vm: {
+          ...vm,
+          ...summary,
+        },
+        liveNode,
+      }),
+    }
+  }
   const acc = findAccount(accountQuota, summary, snap)
   const billingVms = (() => {
     try {
@@ -1418,7 +1434,7 @@ export async function buildVmDetail({
     vm: summary,
     ...(lcDetail
       ? {
-          credential_lifecycle: lcDetail.credential_lifecycle,
+          credential_lifecycle: summary.credential_lifecycle ?? lcDetail.credential_lifecycle,
           credential_aggregate: lcDetail.credential_aggregate,
           credential_history: lcDetail.credential_history,
         }
@@ -1515,6 +1531,7 @@ export async function buildOpenaiQuotaRefresh({ cfg, id, rotate = true, routingC
     vmId: id,
     rotate,
     policy: normalizeCodexRouting(routingConfig.codex).quota,
+    userAgent: codexUserAgentOverride(routingConfig) || '',
   })
   if (!result.ok) return gptQuotaFail(result)
   return ok({
@@ -1530,6 +1547,7 @@ export async function buildOpenaiQuotaReset({ cfg, id, rotate = true, routingCon
     vmId: id,
     rotate,
     policy: normalizeCodexRouting(routingConfig.codex).quota,
+    userAgent: codexUserAgentOverride(routingConfig) || '',
   })
   if (!result.ok) return gptQuotaFail(result)
   return ok({
@@ -1739,6 +1757,7 @@ export async function buildProbeOne({
       vmId: id,
       rotate: true,
       policy: normalizeCodexRouting(routingConfig.codex).quota,
+      userAgent: codexUserAgentOverride(routingConfig) || '',
       slotRegistry,
       lifecycleTracker,
     })
