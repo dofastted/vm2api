@@ -753,6 +753,37 @@ class MaintenanceAppArmorAndSandboxTests(unittest.TestCase):
             self.service_info["AppArmorProfile"] = ""
             self.assertEqual(self.m.assess_sandbox(self.service_info), ("pass", None))
 
+    def test_host_path_accepts_path_constants_and_strings(self):
+        # GEMINI_BWRAP_ENTRY is a Path constant while every other caller passes a str.
+        self.assertEqual(self.m._host_path("/etc/vm2api"), self.host_root / "etc/vm2api")
+        self.assertEqual(
+            self.m._host_path(self.mod.GEMINI_BWRAP_ENTRY),
+            self.host_root / str(self.mod.GEMINI_BWRAP_ENTRY).lstrip("/"),
+        )
+
+    def test_static_sandbox_inspection_survives_bwrap_missing_from_path(self):
+        # With bwrap absent from PATH the managed-entry fallback is evaluated. It used to raise
+        # AttributeError ('PosixPath' has no 'lstrip') and kill the maintenance thread, which is
+        # exactly the host state (dependencies not installed yet) that diagnosis must report.
+        (self.host_root / "proc/sys/kernel/apparmor_restrict_unprivileged_userns").write_text(
+            "0\n", encoding="utf-8"
+        )
+
+        def which(name, path=None):
+            return "/usr/bin/setpriv" if name == "setpriv" else None
+
+        with patch.object(self.mod.shutil, "which", side_effect=which):
+            self.assertEqual(
+                self.m.inspect_static_sandbox(self.service_info),
+                ("warning", "gemini_sandbox_unavailable"),
+            )
+            entry = self.host_root / str(self.mod.GEMINI_BWRAP_ENTRY).lstrip("/")
+            entry.parent.mkdir(parents=True)
+            entry.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertEqual(
+                self.m.inspect_static_sandbox(self.service_info), ("pass", None)
+            )
+
     def test_active_service_reads_live_sandbox_status_from_host_socket(self):
         received = []
         reply_payload = {"ok": False, "code": "gemini_sandbox_apparmor_restricted"}

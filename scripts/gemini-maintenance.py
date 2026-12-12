@@ -34,6 +34,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from gemini_agy_patch import (
     AGY_PATCHED_SHA256,
     AGY_UNPATCHED_SHA256,
+    classify_agy,
     file_sha256,
     inspect_agy_patch,
     patch_agy,
@@ -132,26 +133,6 @@ BUNDLE_DIR_VERSION = re.compile(
     r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
 )
 MAX_MEMBER = 512 * 1024 * 1024
-DEFAULT_MIN_AGY_VERSION = "1.5.20"
-
-
-def _load_min_agy_version(bundle_dir=None):
-    candidates = []
-    if bundle_dir is not None:
-        candidates.append(Path(bundle_dir) / "src/config/agy-acp-spec.json")
-    candidates.append(Path(__file__).resolve().parents[1] / "src/config/agy-acp-spec.json")
-    for spec_path in candidates:
-        try:
-            data = json.loads(spec_path.read_text(encoding="utf-8"))
-            val = data.get("min_agy_version") if isinstance(data, dict) else None
-            if isinstance(val, str) and SAFE_VERSION.fullmatch(val.strip()):
-                return val.strip()
-        except (OSError, ValueError):
-            continue
-    return DEFAULT_MIN_AGY_VERSION
-
-
-MIN_AGY_VERSION = _load_min_agy_version()
 
 
 def fail(code, status=503):
@@ -743,6 +724,7 @@ class Maintenance:
         self.egress_ok = None
         self.agy_patch_status = None
         self.agy_patch_cache = None
+        self.agy_version_cache = None
         self.sandbox_status = None
         self.sandbox_checked_at = 0.0
 
@@ -921,6 +903,7 @@ class Maintenance:
                 if action != "diagnose":
                     self.agy_patch_status = None
                     self.agy_patch_cache = None
+                    self.agy_version_cache = None
                     self.sandbox_status = None
                     self.sandbox_checked_at = 0.0
                 self.job.update(
@@ -1031,14 +1014,13 @@ class Maintenance:
                 else ("warning", "gemini_maintenance_agy_patch_unverified")
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
-        min_agy = _load_min_agy_version(self.bundle)
-        cli_ver = payload.get("cli_version")
+        agy = self.assess_agy_version()
         if not exists(self.current):
             check("agy_version", "warning", "gemini_payload_not_installed")
-        elif not cli_ver or version_order(cli_ver) is None:
-            check("agy_version", "warning", "gemini_maintenance_agy_version_unknown")
-        elif version_order(cli_ver) < version_order(min_agy):
-            check("agy_version", "warning", "gemini_maintenance_agy_below_min")
+        elif agy["issue"] in {"missing", "not_executable"}:
+            check("agy_version", "fail", "gemini_maintenance_agy_missing")
+        elif agy["issue"] == "unsupported":
+            check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
         else:
             check("agy_version", "pass", None)
         check(
@@ -1259,7 +1241,7 @@ class Maintenance:
 
     def _host_path(self, relative):
         root = getattr(self, "host_root", Path("/"))
-        return root / relative.lstrip("/")
+        return root / os.fspath(relative).lstrip("/")
 
     def _read_sys_text(self, relative, limit=64):
         path = self._host_path(relative)
@@ -2016,6 +1998,31 @@ class Maintenance:
             "cli_version": verified["cli_version"],
             "activation_required": locked,
         }
+
+    def assess_agy_version(self):
+        agy_path = self.current / "agy"
+        try:
+            info = require_root(agy_path, stat.S_ISREG)
+        except (OSError, ValueError):
+            with self.guard:
+                self.agy_version_cache = None
+            return classify_agy(None)
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        with self.guard:
+            cached = self.agy_version_cache
+        if cached is not None and cached[0] == stat_key:
+            return cached[1]
+        # Hash outside the guard (a cache miss reads ~300 MB); /status polling must not stall on it.
+        classification = classify_agy(agy_path)
+        with self.guard:
+            self.agy_version_cache = (stat_key, classification)
+        return classification
 
     def assess_agy_patch(self):
         agy_path = self.current / "agy"

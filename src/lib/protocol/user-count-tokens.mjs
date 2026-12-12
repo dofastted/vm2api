@@ -73,15 +73,24 @@ import { getSlotSessionEpoch } from './issued-tool-replay.mjs'
 import { detectCallerCwdFromBody } from '../identity/cwd-mapping.mjs'
 import { applySlotForwardPipeline, resolveSlotMachineProfileForVm } from './slot-boundary.mjs'
 
+export const COUNT_TOKENS_MODES = ['calibrated', 'local', 'passthrough']
+export const DEFAULT_COUNT_TOKENS_MODE = 'calibrated'
+
 /** routing.compatibility.count_tokens — whether the count_tokens entries are served.
  *
- * Both entries (public `/v1/messages/count_tokens` and the panel's per-VM probe) were
- * stubbed to 404 by 94b6f728 with the implementations left in place. Default off keeps
- * that: these are a public API surface and a panel route, so turning them on is the
- * operator's decision, not something a routing file gains by omission.
+ * Default on unless explicitly set to `false` (`routing.compatibility.count_tokens === false`
+ * closes both public `/v1/messages/count_tokens` and the panel's per-VM probe with 404).
  */
 export function countTokensEnabled(routing) {
-  return routing?.compatibility?.count_tokens === true
+  return routing?.compatibility?.count_tokens !== false
+}
+
+/** routing.compatibility.count_tokens_mode — 'calibrated' | 'local' | 'passthrough' (default 'calibrated'). */
+export function countTokensMode(routing) {
+  const raw = String(routing?.compatibility?.count_tokens_mode || '')
+    .trim()
+    .toLowerCase()
+  return COUNT_TOKENS_MODES.includes(raw) ? raw : DEFAULT_COUNT_TOKENS_MODE
 }
 
 export function usageUnsupportedError() {
@@ -422,59 +431,197 @@ function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = fal
   return forwardHeaders ? json(res, 200, payload, forwardHeaders) : json(res, 200, payload)
 }
 
-export function estimateGeminiCountTokens(body = {}) {
-  let chars = 0
-  let nonAscii = 0
-  let mediaTokens = 0
-  const addText = (val) => {
-    if (typeof val !== 'string' || !val) return
-    chars += val.length
-    for (let i = 0; i < val.length; i += 1) {
-      if (val.charCodeAt(i) > 0x7f) nonAscii += 1
+function isCjkCodePoint(cp) {
+  return (
+    (cp >= 0x2e80 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0x20000 && cp <= 0x2fa1f)
+  )
+}
+
+export function estimateCalibratedTextTokens(text) {
+  const s = String(text || '')
+  if (!s) return 0
+  let cjk = 0
+  let nonCjk = 0
+  for (const ch of s) {
+    const cp = ch.codePointAt(0)
+    if (isCjkCodePoint(cp)) cjk += 1
+    else nonCjk += 1
+  }
+  return Math.ceil(cjk * 1.5 + nonCjk / 3.5)
+}
+
+function estimateInjectedPromptTokens(text) {
+  const s = String(text || '')
+  if (!s) return 0
+  for (const ch of s) {
+    if (isCjkCodePoint(ch.codePointAt(0))) {
+      return estimateCalibratedTextTokens(s)
     }
   }
+  return Math.floor(s.length / 4)
+}
+
+export function estimateCountTokensLocally(body = {}, { isGemini = false } = {}) {
+  const mediaTokens = isGemini ? 258 : 1600
+  let total = 0
+
+  const addSystem = (sys) => {
+    if (typeof sys === 'string') {
+      if (sys.trim()) total += estimateCalibratedTextTokens(sys) + 4
+      return
+    }
+    if (!Array.isArray(sys)) return
+    for (const block of sys) {
+      const text = typeof block === 'string' ? block : typeof block?.text === 'string' ? block.text : ''
+      if (text.trim()) total += estimateCalibratedTextTokens(text) + 4
+    }
+  }
+
   const addContent = (content) => {
     if (typeof content === 'string') {
-      addText(content)
+      total += estimateCalibratedTextTokens(content)
       return
     }
     if (!Array.isArray(content)) return
     for (const block of content) {
       if (typeof block === 'string') {
-        addText(block)
+        total += estimateCalibratedTextTokens(block)
       } else if (block && typeof block === 'object') {
-        if (typeof block.text === 'string') addText(block.text)
-        if (typeof block.thinking === 'string') addText(block.thinking)
+        if (typeof block.text === 'string') total += estimateCalibratedTextTokens(block.text)
+        if (typeof block.thinking === 'string') total += estimateCalibratedTextTokens(block.thinking)
         if (block.type === 'tool_use') {
-          addText(block.name)
-          if (block.input != null) addText(JSON.stringify(block.input))
+          total += estimateCalibratedTextTokens(block.name)
+          if (block.input != null) {
+            try {
+              total += estimateCalibratedTextTokens(JSON.stringify(block.input))
+            } catch {}
+          }
+          total += 16
         } else if (block.type === 'tool_result') {
           addContent(block.content)
+          total += 12
         } else if (block.type === 'image' || block.type === 'document') {
-          mediaTokens += 258
+          total += mediaTokens
         }
       }
     }
   }
-  addContent(body.system)
-  if (Array.isArray(body.tools)) {
+
+  addSystem(body?.system)
+  if (Array.isArray(body?.tools) && body.tools.length > 0) {
+    total += 16
     for (const tool of body.tools) {
       if (!tool || typeof tool !== 'object') continue
-      addText(tool.name)
-      addText(tool.description)
-      if (tool.input_schema != null) addText(JSON.stringify(tool.input_schema))
+      total += estimateCalibratedTextTokens(tool.name)
+      total += estimateCalibratedTextTokens(tool.description)
+      if (tool.input_schema != null) {
+        try {
+          total += estimateCalibratedTextTokens(JSON.stringify(tool.input_schema))
+        } catch {}
+      }
+      total += 16
     }
   }
-  if (Array.isArray(body.messages)) {
-    for (const msg of body.messages) {
-      if (!msg || typeof msg !== 'object') continue
-      addContent(msg.content)
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue
+    total += 4
+    addContent(msg.content)
+  }
+  if (messages.length > 0) total += 3
+  return Math.max(1, total)
+}
+
+export function estimateGeminiCountTokens(body = {}) {
+  return estimateCountTokensLocally(body, { isGemini: true })
+}
+
+function collectSystemBlockTexts(sys) {
+  if (typeof sys === 'string') return sys.trim() ? [sys.trim()] : []
+  if (!Array.isArray(sys)) return []
+  const out = []
+  for (const b of sys) {
+    const t = typeof b === 'string' ? b : typeof b?.text === 'string' ? b.text : ''
+    if (t.trim()) out.push(t.trim())
+  }
+  return out
+}
+
+function isOfficialCountTokensSystemText(trimmed) {
+  const lower = trimmed.toLowerCase()
+  return (
+    lower.startsWith('x-anthropic-billing-header:') ||
+    trimmed.startsWith('You are Claude Code, Anthropic') ||
+    trimmed === "You are a Claude agent, built on Anthropic's Claude Agent SDK." ||
+    trimmed.startsWith('x-anthropic-cli') ||
+    trimmed.includes('Agent SDK')
+  )
+}
+
+export function calibrateUpstreamCountTokens(upstreamTokens, inboundBody, outboundBody) {
+  const upstream = Number(upstreamTokens)
+  if (!Number.isFinite(upstream) || upstream <= 0) return 0
+  if (!outboundBody || outboundBody === inboundBody) return upstream
+
+  const inboundSysTexts = new Set(collectSystemBlockTexts(inboundBody?.system))
+  const outboundSysTexts = collectSystemBlockTexts(outboundBody?.system)
+
+  let injected = 0
+  let replacedOfficial = 0
+
+  for (const text of outboundSysTexts) {
+    if (inboundSysTexts.has(text)) continue
+    if (text.toLowerCase().startsWith('x-anthropic-billing-header:')) {
+      injected += Math.max(3, estimateInjectedPromptTokens(text))
+    } else if (isOfficialCountTokensSystemText(text)) {
+      injected += estimateInjectedPromptTokens(text)
+    } else {
+      injected += estimateCalibratedTextTokens(text)
     }
   }
-  const ascii = Math.max(0, chars - nonAscii)
-  const textTokens = Math.ceil(ascii / 4 + nonAscii / 1.5)
-  const overhead = (Array.isArray(body.messages) ? body.messages.length * 4 : 0) + 3
-  return Math.max(1, textTokens + mediaTokens + overhead)
+
+  for (const text of inboundSysTexts) {
+    if (!outboundSysTexts.includes(text) && isOfficialCountTokensSystemText(text)) {
+      replacedOfficial += text.toLowerCase().startsWith('x-anthropic-billing-header:')
+        ? Math.max(3, estimateInjectedPromptTokens(text))
+        : estimateInjectedPromptTokens(text)
+    }
+  }
+
+  // Account for injected `role: "system"` messages not in inbound
+  const inSysRole = new Set(
+    (Array.isArray(inboundBody?.messages) ? inboundBody.messages : [])
+      .filter((m) => m?.role === 'system' || m?.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content.trim() : ''))
+      .filter(Boolean),
+  )
+  for (const msg of Array.isArray(outboundBody?.messages) ? outboundBody.messages : []) {
+    if (msg?.role !== 'system') continue
+    const text = typeof msg.content === 'string' ? msg.content.trim() : ''
+    if (text && !inSysRole.has(text) && !inboundSysTexts.has(text)) {
+      injected += estimateCalibratedTextTokens(text)
+    }
+  }
+
+  // Account for `mcp__` prefix rewrites added to third-party tool definitions
+  const inMcpCount = (Array.isArray(inboundBody?.tools) ? inboundBody.tools : []).filter((t) =>
+    String(t?.name || '').startsWith('mcp__'),
+  ).length
+  const outMcpCount = (Array.isArray(outboundBody?.tools) ? outboundBody.tools : []).filter((t) =>
+    String(t?.name || '').startsWith('mcp__'),
+  ).length
+  const addedPrefixes = Math.max(0, outMcpCount - inMcpCount)
+  injected += addedPrefixes * 2
+
+  const netOverhead = Math.max(0, injected - replacedOfficial)
+  if (netOverhead === 0) return upstream
+  const inboundEst = estimateCountTokensLocally(inboundBody)
+  const floor = Math.min(upstream, Math.max(1, Math.floor((inboundEst * 6) / 10)))
+  return Math.min(upstream, Math.max(floor, upstream - netOverhead))
 }
 
 export async function handleUserCountTokens(req, res, deps) {
@@ -670,6 +817,12 @@ export async function handleUserCountTokens(req, res, deps) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
     return json(res, gate.error.status, gate.error.body)
   }
+  const ctMode = countTokensMode(routing)
+  if (ctMode === 'local') {
+    return json(res, 200, {
+      input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
+    })
+  }
   const activePoolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
   const activeSchedulerRuntime =
     (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
@@ -808,13 +961,14 @@ export async function handleUserCountTokens(req, res, deps) {
       const beta = req?.headers?.['anthropic-beta']
       if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
     }
+    const rectifiedBody = rectifyCrag321Request(forwardBody, {
+      strictPassthrough: officialTraffic === true && !countTokensFixedOfficial,
+      fixedOfficial: countTokensFixedOfficial && !preserveCountTokensSystem,
+      countTokens: true,
+    })
     const callCountTokens = () =>
       (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
-        body: rectifyCrag321Request(forwardBody, {
-          strictPassthrough: officialTraffic === true && !countTokensFixedOfficial,
-          fixedOfficial: countTokensFixedOfficial && !preserveCountTokensSystem,
-          countTokens: true,
-        }),
+        body: rectifiedBody,
         headers: kernelHeaders,
         timeoutMs: 45000,
       })
@@ -850,7 +1004,22 @@ export async function handleUserCountTokens(req, res, deps) {
       }
     }
     observeCountTokens400(hop)
-    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true, panelDiagnostics })
+    if (!hop?.ok && (hop?.status === 404 || hop?.status === 405 || hop?.status === 501)) {
+      return json(res, 200, {
+        input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
+      })
+    }
+    const calibratedHop =
+      hop?.ok && ctMode === 'calibrated' && hop?.body && typeof hop.body === 'object'
+        ? {
+            ...hop,
+            body: {
+              ...hop.body,
+              input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, rectifiedBody),
+            },
+          }
+        : hop
+    return sendCountTokensHopResult(res, json, calibratedHop, { preserveOfficialErrors: true, panelDiagnostics })
   }
   const mode = credentialModeOfVm(peeked.vm)
   if (!canCountTokens(mode)) {
@@ -875,7 +1044,22 @@ export async function handleUserCountTokens(req, res, deps) {
     timeoutMs: 45000,
   })
   observeCountTokens400(hop)
-  return sendCountTokensHopResult(res, json, hop, { panelDiagnostics })
+  if (!hop?.ok && (hop?.status === 404 || hop?.status === 405 || hop?.status === 501)) {
+    return json(res, 200, {
+      input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
+    })
+  }
+  const calibratedHop =
+    hop?.ok && ctMode === 'calibrated' && hop?.body && typeof hop.body === 'object'
+      ? {
+          ...hop,
+          body: {
+            ...hop.body,
+            input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, outboundBody),
+          },
+        }
+      : hop
+  return sendCountTokensHopResult(res, json, calibratedHop, { panelDiagnostics })
 }
 
 export async function resolveUsageWindows({

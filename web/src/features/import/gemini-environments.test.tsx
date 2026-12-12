@@ -5,8 +5,8 @@ import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import {
-  GeminiAuthorizationChallenge,
   GeminiEnvironments,
+  GeminiLogin,
   GeminiOperationError,
   GeminiReauthPanel,
   type GeminiEnvironment,
@@ -168,6 +168,12 @@ test('VM details distinguish missing Antigravity files from OAuth host prerequis
   expect(html).toContain('Antigravity 签名载荷不完整')
   expect(html).toContain('宿主缺少可用的 kin-egress')
   expect(html).toContain('Antigravity 额度与使用分析')
+
+  const missingAgyHtml = showGemini(true, 'vm', 'oauth', {
+    payload_state: 'not_configured',
+    payload_issue: 'gemini_agy_missing',
+  })
+  expect(missingAgyHtml).toContain('缺少 Antigravity CLI（agy）')
 
   const apparmorHtml = showGemini(true, 'vm', 'oauth', {
     payload_state: 'installed',
@@ -425,17 +431,15 @@ test('CRAG host resource exhaustion does not offer seat rebind', () => {
   expect(html).not.toContain('绑定 CRAG 席位')
 })
 
-test('Gemini authorization challenge exposes copyable link alongside open action', () => {
+test('GeminiLogin exposes terminal OAuth instructions, backfill code form, and copyable link alongside open action', () => {
   const url =
     'https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&code_challenge_method=S256&state=s1&code_challenge=c1'
   const html = renderToStaticMarkup(
-    <GeminiAuthorizationChallenge
+    <GeminiLogin
       environmentId='gemini-one'
-      url={url}
-      code=''
-      busy={false}
-      onCodeChange={() => {}}
-      onSubmit={() => {}}
+      oauthAvailable
+      proxyReady
+      initialAuthUrl={url}
     />
   )
   expect(html).toContain('Google 授权链接')
@@ -445,6 +449,8 @@ test('Gemini authorization challenge exposes copyable link alongside open action
   expect(html).toContain('accounts.google.com/o/oauth2/auth')
   expect(html).toContain('target="_blank"')
   expect(html).toContain('rel="noreferrer"')
+  expect(html).toContain('回填授权码')
+  expect(html).toContain('agy')
 })
 
 test('GeminiOperationError renders remediation guidance and maintenance link for host launch failures', () => {
@@ -1278,18 +1284,29 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
       proxyReady
       busy={false}
       submittingRt={false}
-      challenge={null}
-      code=''
-      onCodeChange={() => {}}
-      onStartOAuth={() => {}}
-      onCompleteOAuth={() => {}}
+      onLoggedIn={() => {}}
       onSubmitRt={() => {}}
     />
   )
   expect(reauthHtml).toContain('RT / JSON 登录')
-  expect(reauthHtml).toContain('OAuth 浏览器授权')
+  expect(reauthHtml).toContain('agy CLI 终端授权')
   expect(reauthHtml).toContain('选择 JSON 文件')
   expect(reauthHtml).toContain('使用 RT 重新授权')
+
+  const reauthOauthHtml = renderToStaticMarkup(
+    <GeminiReauthPanel
+      environmentId='gemini-two'
+      oauthAvailable
+      proxyReady
+      busy={false}
+      submittingRt={false}
+      defaultMode='oauth'
+      onLoggedIn={() => {}}
+      onSubmitRt={() => {}}
+    />
+  )
+  expect(reauthOauthHtml).toContain('data-gemini-cli-login=""')
+  expect(reauthOauthHtml).toContain('gemini-code-gemini-two')
 
   // 3. Filename helper sanitizes slot code / id cleanly
   expect(buildGeminiCredentialFilename('g-01', 'gemini-abc')).toBe(

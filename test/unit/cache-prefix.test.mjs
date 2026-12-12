@@ -974,16 +974,25 @@ test('verified-read: a miss that started later keeps an older, later-finishing h
   verifiedReads.remember(request, 'acct', readOrderingHit, readOrderingQuota, 1050)
   assert.equal(readOrderingRisk(verifiedReads, request, 1100).coldReason, 'verified_cache_read')
 
-  verifiedReads.remember({ ...request, startedAt: 2100 }, 'acct', readOrderingMiss, readOrderingQuota, 2150)
+  const newerMiss = { ...request, startedAt: 2100 }
+  const olderHit = { ...request, startedAt: 2000 }
+  verifiedReads.begin(newerMiss)
+  verifiedReads.begin(olderHit)
+  verifiedReads.remember(newerMiss, 'acct', readOrderingMiss, readOrderingQuota, 2150)
+  verifiedReads.finish(newerMiss)
   assert.equal(readOrderingRisk(verifiedReads, request, 2200).largeCold, true)
-  verifiedReads.remember({ ...request, startedAt: 2000 }, 'acct', readOrderingHit, readOrderingQuota, 2250)
+  verifiedReads.remember(olderHit, 'acct', readOrderingHit, readOrderingQuota, 2250)
+  verifiedReads.finish(olderHit)
   assert.equal(
     readOrderingRisk(verifiedReads, request, 2300).largeCold,
     true,
     'an older hit must not undo the newer miss',
   )
 
-  verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
+  const laterHit = { ...request, startedAt: 2400 }
+  verifiedReads.begin(laterHit)
+  verifiedReads.remember(laterHit, 'acct', readOrderingHit, readOrderingQuota, 2450)
+  verifiedReads.finish(laterHit)
   assert.equal(
     readOrderingRisk(verifiedReads, request, 2500).coldReason,
     'verified_cache_read',
@@ -997,11 +1006,21 @@ test('verified-read: a miss wins a startedAt tie in either completion order', ()
     [readOrderingHit, readOrderingMiss],
   ]) {
     const verifiedReads = new VerifiedQuotaReads()
-    const request = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 2000 }
-    verifiedReads.remember(request, 'acct', completions[0], readOrderingQuota, 2100)
-    verifiedReads.remember(request, 'acct', completions[1], readOrderingQuota, 2200)
+    const missRequest = { body: readOrderingBody, readScope: 'caller-scope', startedAt: 2000 }
+    const hitRequest = { ...missRequest }
+    verifiedReads.begin(missRequest)
+    verifiedReads.begin(hitRequest)
+    const completionRequests = completions.map((usage) => (usage === readOrderingMiss ? missRequest : hitRequest))
+    verifiedReads.remember(completionRequests[0], 'acct', completions[0], readOrderingQuota, 2100)
+    verifiedReads.finish(completionRequests[0])
+    verifiedReads.remember(completionRequests[1], 'acct', completions[1], readOrderingQuota, 2200)
+    verifiedReads.finish(completionRequests[1])
+    const request = missRequest
     assert.equal(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2300), null)
-    verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
+    const laterHit = { ...request, startedAt: 2400 }
+    verifiedReads.begin(laterHit)
+    verifiedReads.remember(laterHit, 'acct', readOrderingHit, readOrderingQuota, 2450)
+    verifiedReads.finish(laterHit)
     assert.notEqual(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2500), null)
   }
 })
@@ -1047,35 +1066,37 @@ test('verified-read: a hit that completes after its own five-minute lifetime is 
   assert.equal(verifiedReads.uncachedTokens(request, 'acct', 1_000_000), null)
 })
 
-test('verified-read: a flood of misses neither evicts warm evidence nor grows the watermarks without bound', () => {
+test('verified-read: miss flood retains only relevant watermarks and does not reject unrelated in-flight hits', () => {
   const verifiedReads = new VerifiedQuotaReads()
   const warm = { body: readOrderingBody, readScope: 'warm-scope', startedAt: 1000 }
   verifiedReads.remember(warm, 'acct', readOrderingHit, readOrderingQuota, 1050)
-  const first = { body: readOrderingBody, readScope: 'flood-0', startedAt: 2000 }
-  verifiedReads.remember(first, 'acct', readOrderingMiss, readOrderingQuota, 2050)
-  // More distinct sessions than the evidence LRU holds (8192) and than the watermark cap (4096).
+
+  const staleHit = { body: readOrderingBody, readScope: 'flood-0', startedAt: 1500 }
+  const firstMiss = { ...staleHit, startedAt: 2000 }
+  const unrelatedHit = { body: readOrderingBody, readScope: 'unrelated-scope', startedAt: 1800 }
+  verifiedReads.begin(staleHit)
+  verifiedReads.begin(firstMiss)
+  verifiedReads.begin(unrelatedHit)
+  verifiedReads.remember(firstMiss, 'acct', readOrderingMiss, readOrderingQuota, 2050)
+  verifiedReads.finish(firstMiss)
+
   for (let i = 1; i < 9000; i++) {
-    verifiedReads.remember({ ...first, readScope: `flood-${i}` }, 'acct', readOrderingMiss, readOrderingQuota, 2050)
+    const miss = { ...firstMiss, readScope: `flood-${i}` }
+    verifiedReads.begin(miss)
+    verifiedReads.remember(miss, 'acct', readOrderingMiss, readOrderingQuota, 2050)
+    verifiedReads.finish(miss)
   }
+
   assert.equal(readOrderingRisk(verifiedReads, warm, 2100).coldReason, 'verified_cache_read', 'warm evidence survives')
-  // The newest watermark is still enforced; the oldest was dropped to honour the cap (a late hit there is accepted).
-  verifiedReads.remember(
-    { ...first, readScope: 'flood-8999', startedAt: 1500 },
-    'acct',
-    readOrderingHit,
-    readOrderingQuota,
-    2200,
+  verifiedReads.remember(staleHit, 'acct', readOrderingHit, readOrderingQuota, 2200)
+  verifiedReads.finish(staleHit)
+  assert.equal(readOrderingRisk(verifiedReads, staleHit, 2300).largeCold, true, 'the related stale hit is rejected')
+
+  verifiedReads.remember(unrelatedHit, 'acct', readOrderingHit, readOrderingQuota, 2200)
+  verifiedReads.finish(unrelatedHit)
+  assert.equal(
+    readOrderingRisk(verifiedReads, unrelatedHit, 2300).coldReason,
+    'verified_cache_read',
+    'an unrelated valid in-flight hit remains usable',
   )
-  assert.equal(readOrderingRisk(verifiedReads, first, 2300, { readScope: 'flood-8999' }).largeCold, true)
-  // A watermark well inside the newest 4096 is still enforced (the cap is not tiny).
-  verifiedReads.remember(
-    { ...first, readScope: 'flood-5000', startedAt: 1500 },
-    'acct',
-    readOrderingHit,
-    readOrderingQuota,
-    2200,
-  )
-  assert.equal(readOrderingRisk(verifiedReads, first, 2300, { readScope: 'flood-5000' }).largeCold, true)
-  verifiedReads.remember({ ...first, startedAt: 1500 }, 'acct', readOrderingHit, readOrderingQuota, 2200)
-  assert.equal(readOrderingRisk(verifiedReads, first, 2300).coldReason, 'verified_cache_read')
 })

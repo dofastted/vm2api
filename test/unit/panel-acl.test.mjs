@@ -662,6 +662,31 @@ test('lifecycle events and auto-stop cancel ACL + SQL tenant isolation (includin
   assert.ok(aliceEvents.body.data.total >= 3)
   assert.ok(aliceEvents.body.data.events.every((e) => e.owner_user_id === 'u-alice'))
   assert.ok(aliceEvents.body.data.by_event_type.auto_close_cancelled >= 1)
+
+  // 6. deriveLiveLifecycleHealth never leaks benign 'valid'/'unknown' states or ended-row faults
+  const { deriveLiveLifecycleHealth } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
+  const healthyLive = deriveLiveLifecycleHealth({
+    item: { status: 'active', provider: 'gemini', slot_id: 'gemini:gem-ok', last_state: 'valid', last_reason: 'old' },
+    env: {
+      id: 'gem-ok',
+      auth_state: 'authorized',
+      last_inference: { state: 'failed', error_detail: 'stale error from yesterday' },
+    },
+    liveNode: {
+      availability_state: 'available',
+      restricted: false,
+      health_verdict: { credential: { kind: 'valid' }, summary: 'Credential valid' },
+    },
+  })
+  assert.equal(healthyLive.current_availability, 'available')
+  assert.equal(healthyLive.current_health_reason, undefined)
+  assert.equal(healthyLive.current_health_detail, undefined)
+
+  const endedHistorical = deriveLiveLifecycleHealth({
+    item: { status: 'banned', provider: 'gemini', slot_id: 'gemini:gem-ok' },
+    env: { id: 'gem-ok', auth_state: 'reauth_required', unschedulable_reason: 'reauth_required' },
+  })
+  assert.deepEqual(endedHistorical, {})
 })
 
 test('anthropic brand sanitizer panel API: ACL, buildRouting catalog, persistRoutingPatch hot-save, and read-only preview endpoint', async () => {
@@ -1044,6 +1069,133 @@ test('PATCH /api/panel/vms/:id is admin-only and its detail response keeps the f
     assert.equal(admin.body.data.credential_aggregate?.total_cost, 7)
     assert.equal(admin.body.data.credential_lifecycle?.actor, 'ops-admin')
     assert.equal(admin.body.data.credential_history.length, 1)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('buildVmDetail enriches active credential_lifecycle without TDZ crash and GET /api/panel/credentials/lifecycles calls fetchLiveSnapshot', async () => {
+  const os = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const { buildVmDetail } = await import('../../src/lib/admin/panel-api.mjs')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-vm-detail-lc-'))
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'vms'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpDir, 'vms', 'vm-lc-1.json'),
+      JSON.stringify({
+        id: 'vm-lc-1',
+        name: 'lc-vm',
+        platform: 'openai',
+        codex_kernel: true,
+        status: 'running',
+        schedulable: false,
+        unschedulable: {
+          reason: 'auth_dead',
+          detail: 'refresh token revoked',
+        },
+        codex: { email: 'lc@example.com' },
+      }),
+    )
+
+    let fetchLiveCalls = 0
+    const schedulerRuntime = {
+      async fetchLiveSnapshot() {
+        fetchLiveCalls += 1
+        return {
+          ok: true,
+          nodes: [
+            {
+              node_key: 'codex_vm:vm-lc-1',
+              availability_state: 'unavailable',
+              restricted: false,
+              unavailable_reasons: ['auth_dead'],
+              health_verdict: {
+                credential: { kind: 'auth_dead' },
+                summary: 'refresh token revoked',
+              },
+            },
+          ],
+        }
+      },
+    }
+
+    const activeRow = {
+      lifecycle_id: 'lc-active-1',
+      credential_key: 'openai:acc-lc-1',
+      provider: 'openai',
+      slot_id: 'vm-lc-1',
+      status: 'active',
+      loaded_at: '2026-12-11T00:00:00.000Z',
+    }
+    const lifecycleTracker = {
+      getSlotLifecycleDetailAsync: async () => ({
+        credential_lifecycle: { ...activeRow },
+        credential_aggregate: { total_cost: 0 },
+        credential_history: [],
+      }),
+      listLifecyclesAsync: async () => ({ items: [{ ...activeRow }], total: 1 }),
+      queryLifecyclesWithSummaryAsync: async () => ({
+        items: [{ ...activeRow }],
+        total: 1,
+        summary: {
+          total_imported: 1,
+          distinct_accounts: 1,
+          by_status: { active: 1 },
+          dead_total: 0,
+          by_provider: {},
+          totals: {},
+        },
+      }),
+    }
+
+    const accountQuota = {
+      snapshot: () => ({ accounts: [] }),
+      config: {},
+    }
+
+    const detailRes = await buildVmDetail({
+      cfg: { paths: { project: tmpDir, data: tmpDir } },
+      accountQuota,
+      id: 'vm-lc-1',
+      schedulerRuntime,
+      lifecycleTracker,
+      role: 'admin',
+    })
+    assert.equal(detailRes.ok, true)
+    assert.equal(detailRes.data.vm.credential_lifecycle.current_availability, 'unavailable')
+    assert.equal(detailRes.data.vm.credential_lifecycle.current_health_reason, 'auth_dead')
+    assert.equal(detailRes.data.vm.credential_lifecycle.current_health_detail, 'refresh token revoked')
+    assert.deepEqual(detailRes.data.credential_lifecycle, detailRes.data.vm.credential_lifecycle)
+    assert.equal(fetchLiveCalls, 1)
+
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: { project: tmpDir, data: tmpDir }, limits: { max_body_bytes: 1024 * 1024 } },
+      routingConfig: {},
+      poolScheduler: { snapshot: () => ({}), nodePenalties: () => null },
+      schedulerRuntime,
+      lifecycleTracker,
+      requireAuth(req) {
+        req.panelRole = 'admin'
+        req.panelUser = 'admin'
+        req.apiKeyKind = 'master'
+        return true
+      },
+      json(_res, status, payload) {
+        response.status = status
+        response.body = payload
+      },
+    })
+    const req = Readable.from([])
+    req.method = 'GET'
+    req.headers = {}
+    await handlePanel(req, { setHeader() {} }, new URL('http://localhost/api/panel/credentials/lifecycles'))
+    assert.equal(response.status, 200)
+    assert.equal(fetchLiveCalls, 2)
+    assert.equal(response.body.data.lifecycles[0].current_availability, 'unavailable')
+    assert.equal(response.body.data.lifecycles[0].current_health_reason, 'auth_dead')
+    assert.equal(response.body.data.lifecycles[0].current_health_detail, 'refresh token revoked')
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

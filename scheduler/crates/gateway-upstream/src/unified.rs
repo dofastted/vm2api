@@ -70,7 +70,7 @@ use gateway_platform::api_direct::{
 };
 use gateway_platform::cc_native::{
     CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
-    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
+    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -114,13 +114,15 @@ use gateway_proto::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
 };
 use gateway_proto::{
-    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
-    OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker,
-    PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
-    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_official_auxiliary_request,
+    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, CountTokensMode, InboundGateOutcome,
+    OfficialCcTier, OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig,
+    PersonaTextStreamMasker, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
+    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, blocked_client_for,
+    calibrate_upstream_count_tokens, claude_code_only_from_routing, compute_policy_digest,
+    compute_segment_digest, estimate_calibrated_flat_input_tokens, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
     parse_anthropic_inbound, resolve_outbound_session_id,
@@ -2496,37 +2498,6 @@ pub fn classify_model_family_for_request(
     Some(base)
 }
 
-fn estimate_flat_request_input_tokens(req: &NormalizedFlatRequest) -> u64 {
-    let mut total_chars = 0usize;
-    for d in &req.directives {
-        total_chars += d.text.len() + 16;
-    }
-    for it in &req.items {
-        match &it.block {
-            FlatBlock::Text { text, .. } => total_chars += text.len() + 8,
-            FlatBlock::Thinking { text, .. } => {
-                total_chars += text.as_deref().map_or(0, str::len) + 8;
-            }
-            FlatBlock::ToolCall {
-                name, args_json, ..
-            } => total_chars += name.len() + args_json.len() + 24,
-            FlatBlock::ToolResult {
-                output_text,
-                attachments,
-                ..
-            } => total_chars += output_text.len() + attachments.len() * 1024 + 24,
-            FlatBlock::Media(_) => total_chars += 1024,
-            FlatBlock::InlineToolOp(_) => total_chars += 64,
-        }
-    }
-    for t in &req.tools {
-        total_chars += t.name.len()
-            + t.description.as_deref().map_or(0, str::len)
-            + t.input_schema.to_string().len();
-    }
-    ((total_chars as u64).div_ceil(4)).max(1)
-}
-
 const ATTEMPT_ERROR_DETAIL_MAX_BYTES: usize = 2048;
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -2738,6 +2709,16 @@ impl PendingAttemptFailure {
     /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
     /// accounts, not the request, so the client gets a generic pool error; the upstream text stays
     /// in usage logs and failure reports.
+    fn client_canonical_for(
+        &self,
+        is_pinned_diagnostic: bool,
+    ) -> std::borrow::Cow<'_, CanonicalStreamError> {
+        if is_pinned_diagnostic {
+            return std::borrow::Cow::Borrowed(&self.canonical);
+        }
+        self.client_canonical()
+    }
+
     fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
         if is_explicit_policy_refusal(c) {
@@ -2904,6 +2885,7 @@ fn emit_unified_pre_commit_attempt(
 async fn resolve_unified_pre_commit_failure(
     pending: &PendingAttemptFailure,
     is_home_node: bool,
+    is_pinned_diagnostic: bool,
     allow_queue: bool,
     hop_ms: u64,
     attempt_count: u32,
@@ -2923,6 +2905,7 @@ async fn resolve_unified_pre_commit_failure(
     let action = resolve_unified_pre_commit_failure_inner(
         pending,
         is_home_node,
+        is_pinned_diagnostic,
         allow_queue,
         hop_ms,
         attempt_count,
@@ -2949,6 +2932,7 @@ async fn resolve_unified_pre_commit_failure(
 async fn resolve_unified_pre_commit_failure_inner(
     pending: &PendingAttemptFailure,
     is_home_node: bool,
+    is_pinned_diagnostic: bool,
     allow_queue: bool,
     hop_ms: u64,
     attempt_count: u32,
@@ -2970,7 +2954,7 @@ async fn resolve_unified_pre_commit_failure_inner(
             release_active_lease_with_failure(active_lease, pending, exit_id);
             return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
                 inbound_proto,
-                &pending.client_canonical(),
+                &pending.client_canonical_for(is_pinned_diagnostic),
             ));
         }
         if is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str())) {
@@ -3017,7 +3001,7 @@ async fn resolve_unified_pre_commit_failure_inner(
         release_active_lease_with_failure(active_lease, pending, exit_id);
         return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
             inbound_proto,
-            &pending.client_canonical(),
+            &pending.client_canonical_for(is_pinned_diagnostic),
         ));
     }
 
@@ -3028,7 +3012,7 @@ async fn resolve_unified_pre_commit_failure_inner(
     release_active_lease_with_failure(active_lease, pending, exit_id);
     UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
         inbound_proto,
-        &pending.client_canonical(),
+        &pending.client_canonical_for(is_pinned_diagnostic),
     ))
 }
 
@@ -3532,14 +3516,10 @@ fn render_nonstream_for_endpoint(
     }
 }
 
-/// Matches `countTokensEnabled(routing)` in `src/lib/protocol/user-count-tokens.mjs:83-85`.
-/// Default is `false` (returns 404 unless `routing.compatibility.count_tokens === true`).
+/// Matches `countTokensEnabled(routing)` in `src/lib/protocol/user-count-tokens.mjs`.
+/// Default is `true` (open) unless `routing.compatibility.count_tokens === false`.
 pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
-    routing_raw
-        .get("compatibility")
-        .and_then(|c| c.get("count_tokens"))
-        .and_then(Value::as_bool)
-        == Some(true)
+    proto_is_count_tokens_enabled(routing_raw)
 }
 
 fn extract_pinned_vm_id(headers: &HeaderMap) -> Option<String> {
@@ -3561,6 +3541,12 @@ fn resolve_pinned_node_key(
     fleet_store: &dyn gateway_store::FleetSnapshotStore,
 ) -> Option<NodeKey> {
     let raw = extract_pinned_vm_id(headers)?;
+    if let Some(rest) = raw.strip_prefix("gemini:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(CompactString::from(format!("gemini_env:{trimmed}")));
+        }
+    }
     if raw.contains(':') {
         return Some(CompactString::from(raw));
     }
@@ -5856,11 +5842,14 @@ impl FailoverRunner {
             };
 
         // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
-        // AND Anthropic `/v1/messages/count_tokens` targeting Gemini / Google AI Plan which have no
-        // Anthropic count_tokens upstream) short-circuit cleanly with exact per-protocol response
-        // schemas (#22 Rule 6) without burning an upstream generation request.
+        // `count_tokens_mode == "local"`, AND Anthropic `/v1/messages/count_tokens` targeting
+        // Gemini / Google AI Plan which have no Anthropic count_tokens upstream) short-circuit
+        // cleanly with exact per-protocol response schemas (#22 Rule 6) without burning an upstream
+        // generation request.
+        let ct_mode = CountTokensMode::from_routing_json(&routing_snap.raw);
         let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
-            && (ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+            && (ct_mode == CountTokensMode::Local
+                || ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
                 || model_family == ModelFamily::Gemini
                 || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
         if local_count_tokens {
@@ -5877,7 +5866,9 @@ impl FailoverRunner {
                 }
             };
             self.previous_responses().expand_into_request(&mut parsed);
-            let tokens = estimate_flat_request_input_tokens(&parsed);
+            let is_gemini_ct = model_family == ModelFamily::Gemini
+                || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
+            let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
             let rendered = match ctx.endpoint_kind {
                 InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
                 InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -5923,6 +5914,11 @@ impl FailoverRunner {
             .clone()
             .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
+        let pinned_node_key = if panel_diagnostics {
+            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
+        } else {
+            None
+        };
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
         let max_switches = if model_family == ModelFamily::Gemini {
@@ -5930,11 +5926,21 @@ impl FailoverRunner {
         } else {
             eff_cfg.max_account_switches
         };
-        let effective_node_cap = account_cap.min(max_switches.saturating_add(1));
-        let max_attempts = eff_cfg.max_total_attempts.max(1);
+        let effective_node_cap = if pinned_node_key.is_some() {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
+        };
+        let max_attempts = if pinned_node_key.is_some() {
+            1
+        } else {
+            eff_cfg.max_total_attempts.max(1)
+        };
         let deadline = started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
         let can_switch_next = |distinct_count: usize| -> bool {
-            distinct_count < effective_node_cap && Instant::now() < deadline
+            pinned_node_key.is_none()
+                && distinct_count < effective_node_cap
+                && Instant::now() < deadline
         };
         let has_previous_response_id = inbound_body_json
             .get("previous_response_id")
@@ -5987,11 +5993,6 @@ impl FailoverRunner {
         let mut total_hops: usize = 0;
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
-        let pinned_node_key = if panel_diagnostics {
-            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
-        } else {
-            None
-        };
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
         let (anthropic_is_large_cold, anthropic_uncached_tokens) =
@@ -6236,7 +6237,7 @@ impl FailoverRunner {
                         if let Some(fail) = last_attempt_failure.take() {
                             return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                                 inbound_proto,
-                                &fail.client_canonical(),
+                                &fail.client_canonical_for(pinned_node_key.is_some()),
                             )));
                         }
                         self.record_schedule_rejection(
@@ -6628,6 +6629,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -7148,6 +7150,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -7196,6 +7199,7 @@ impl FailoverRunner {
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
+                let attempt_count_tokens_net_overhead = attempt_meta.count_tokens_net_overhead;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -7254,7 +7258,10 @@ impl FailoverRunner {
                                 to_scheduler_quota_headers(&up_headers),
                             );
                         }
-                        let est = estimate_flat_request_input_tokens(&shared_flat);
+                        let est = estimate_calibrated_flat_input_tokens(
+                            &shared_flat,
+                            model_family == ModelFamily::Gemini,
+                        );
                         return Ok(UnifiedExecutionOutcome::Immediate(
                             render_anthropic_count_tokens(est),
                         ));
@@ -7479,7 +7486,10 @@ impl FailoverRunner {
                     // only trigger session stop-loss when `refusal_gemini_429_block_enabled` is
                     // explicitly enabled and multiple distinct accounts hit the same 429 or no
                     // switch budget remains.
-                    if gemini_ban_eligible_429 && self.pre_dispatch().gemini_429_block_enabled() {
+                    if !panel_diagnostics
+                        && gemini_ban_eligible_429
+                        && self.pre_dispatch().gemini_429_block_enabled()
+                    {
                         gemini_429_nodes_hit.insert(node.node_key.clone());
                         if gemini_429_nodes_hit.len() >= 2 || !can_switch_next(distinct_nodes.len())
                         {
@@ -7644,6 +7654,7 @@ impl FailoverRunner {
                     let resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
+                        pinned_node_key.is_some(),
                         allow_queue,
                         hop_started_at.elapsed().as_millis() as u64,
                         total_hops as u32,
@@ -7807,7 +7818,39 @@ impl FailoverRunner {
                         let _ = guard.release_ok(None, None, quota_hdrs);
                     }
                     if let Ok(mut parsed) = serde_json::from_slice::<Value>(&body_bytes) {
-                        if parsed.get("input_tokens").and_then(Value::as_u64).is_some() {
+                        if let Some(upstream_tokens) =
+                            parsed.get("input_tokens").and_then(Value::as_u64)
+                        {
+                            if ct_mode == CountTokensMode::Calibrated {
+                                let inbound_est = estimate_calibrated_flat_input_tokens(
+                                    &shared_flat,
+                                    model_family == ModelFamily::Gemini,
+                                );
+                                let calibrated = calibrate_upstream_count_tokens(
+                                    upstream_tokens,
+                                    inbound_est,
+                                    attempt_count_tokens_net_overhead.unwrap_or(0),
+                                );
+                                if calibrated != upstream_tokens {
+                                    if let Some(obj) = parsed.as_object_mut() {
+                                        obj.insert(
+                                            "input_tokens".to_owned(),
+                                            Value::from(calibrated),
+                                        );
+                                    }
+                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
+                                        return Ok(UnifiedExecutionOutcome::Immediate(
+                                            RenderedClientResponse::json(
+                                                StatusCode::OK,
+                                                Bytes::from(modified_bytes),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                return Ok(UnifiedExecutionOutcome::Immediate(
+                                    RenderedClientResponse::json(StatusCode::OK, body_bytes),
+                                ));
+                            }
                             if let Some(ref hide_cfg) = attempt_persona_hide {
                                 if hide_cfg.is_active()
                                     && hide_persona_usage_in_place(&mut parsed, hide_cfg)
@@ -7827,7 +7870,10 @@ impl FailoverRunner {
                             ));
                         }
                     }
-                    let est = estimate_flat_request_input_tokens(&shared_flat);
+                    let est = estimate_calibrated_flat_input_tokens(
+                        &shared_flat,
+                        model_family == ModelFamily::Gemini,
+                    );
                     return Ok(UnifiedExecutionOutcome::Immediate(
                         render_anthropic_count_tokens(est),
                     ));
@@ -8145,6 +8191,7 @@ impl FailoverRunner {
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
+                                    pinned_node_key.is_some(),
                                     allow_queue,
                                     hop_started_at.elapsed().as_millis() as u64,
                                     total_hops as u32,
@@ -8438,7 +8485,8 @@ impl FailoverRunner {
                                 target_channel = TargetChannel::GeminiCrag;
                                 continue;
                             }
-                            if target_channel == TargetChannel::GeminiCrag
+                            if !panel_diagnostics
+                                && target_channel == TargetChannel::GeminiCrag
                                 && self.pre_dispatch().gemini_429_block_enabled()
                                 && is_gemini_ban_eligible_429_message(
                                     err.status,
@@ -8512,6 +8560,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -8742,6 +8791,7 @@ impl FailoverRunner {
                             match resolve_unified_pre_commit_failure(
                                 &pending,
                                 is_home_node,
+                                pinned_node_key.is_some(),
                                 allow_queue,
                                 hop_started_at.elapsed().as_millis() as u64,
                                 total_hops as u32,
@@ -9226,7 +9276,8 @@ impl FailoverRunner {
                                     target_channel = TargetChannel::GeminiCrag;
                                     continue;
                                 }
-                                if target_channel == TargetChannel::GeminiCrag
+                                if !panel_diagnostics
+                                    && target_channel == TargetChannel::GeminiCrag
                                     && self.pre_dispatch().gemini_429_block_enabled()
                                     && is_gemini_ban_eligible_429_message(
                                         err.status,
@@ -9304,6 +9355,7 @@ impl FailoverRunner {
                                 match resolve_unified_pre_commit_failure(
                                     &pending,
                                     is_home_node,
+                                    pinned_node_key.is_some(),
                                     allow_queue,
                                     hop_started_at.elapsed().as_millis() as u64,
                                     total_hops as u32,
@@ -9988,7 +10040,7 @@ impl FailoverRunner {
         release_active_lease_with_failure(&mut active_lease, &final_failure, exit_id);
         Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
             inbound_proto,
-            &final_failure.client_canonical(),
+            &final_failure.client_canonical_for(pinned_node_key.is_some()),
         )))
     }
 
@@ -10320,6 +10372,16 @@ impl FailoverRunner {
                     (None, None)
                 };
 
+                let count_tokens_net_overhead = draft.semantics().is_count_tokens.then(|| {
+                    estimate_cc_count_tokens_net_overhead(
+                        inbound_val.as_ref(),
+                        draft,
+                        slot_ctx,
+                        &outbound.payload,
+                        outbound.transport_envelope.as_ref(),
+                    )
+                });
+
                 if let Some(mock_url) = http_mock {
                     let body_bytes =
                         Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
@@ -10341,6 +10403,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        count_tokens_net_overhead,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -10431,6 +10494,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    count_tokens_net_overhead,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -10636,6 +10700,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
 
                 let default_vm;
@@ -10750,6 +10815,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -10815,6 +10881,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -10919,6 +10986,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -10996,6 +11064,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11079,6 +11148,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -11146,6 +11216,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -12192,6 +12263,7 @@ struct DispatchedAttemptMeta {
     outbound_max_tokens: Option<u32>,
     persona_hide: Option<PersonaHideConfig>,
     persona_mask: Option<PersonaResponseMaskConfig>,
+    count_tokens_net_overhead: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -15662,7 +15734,7 @@ mod tests {
             &HeaderMap::new(),
         )
         .unwrap();
-        let est = estimate_flat_request_input_tokens(&req);
+        let est = estimate_calibrated_flat_input_tokens(&req, false);
         assert!(est > 0);
         let resp_gem = render_gemini_count_tokens(est);
         assert_eq!(resp_gem.status, StatusCode::OK);
@@ -17119,6 +17191,7 @@ mod tests {
             resolve_unified_pre_commit_failure_inner(
                 &pending,
                 true,
+                false,
                 false,
                 0,
                 1,
@@ -18920,6 +18993,23 @@ mod tests {
         assert_eq!(
             node.unschedulable_reason.as_deref(),
             Some("verification_required")
+        );
+    }
+
+    #[test]
+    fn resolve_pinned_node_key_normalizes_gemini_colon_prefix() {
+        let fleet = StubFleetStore { vms: Vec::new() };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kin-vm", HeaderValue::from_static("gemini:gem-01"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-01"))
+        );
+
+        headers.insert("x-kin-pin-vm", HeaderValue::from_static("gem-02"));
+        assert_eq!(
+            resolve_pinned_node_key(&headers, ModelFamily::Gemini, &fleet),
+            Some(CompactString::const_new("gemini_env:gem-02"))
         );
     }
 }

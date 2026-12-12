@@ -15,6 +15,8 @@ import {
   formatTerminalCloseNote,
   loginAuthUrl,
   parseTerminalFrame,
+  reconnectTerminalSocket,
+  type LoginAuthProvider,
   type LoginCommit,
 } from '@/lib/login-terminal'
 import { apiBase } from '@/lib/session'
@@ -67,6 +69,7 @@ function withBuiltins(own: SlashCommand[]): SlashCommand[] {
 export type LoginTerminalHandle = {
   paste: (text: string) => boolean
   focus: () => void
+  reconnect?: () => void
 }
 
 export const WsTerminal = forwardRef<
@@ -77,6 +80,7 @@ export const WsTerminal = forwardRef<
     commands?: SlashCommand[]
     startupCommand?: string
     officialLogin?: boolean
+    authProvider?: LoginAuthProvider
     onCliBin?: (path: string) => void
     onConnectionChange?: (connected: boolean) => void
     canReconnect?: boolean
@@ -92,6 +96,7 @@ export const WsTerminal = forwardRef<
     commands,
     startupCommand,
     officialLogin,
+    authProvider = 'claude',
     onCliBin,
     onConnectionChange,
     canReconnect = true,
@@ -115,6 +120,18 @@ export const WsTerminal = forwardRef<
   const [note, setNote] = useState('')
   const [session, setSession] = useState(0)
   const [running, setRunning] = useState('')
+  const wsRef = useRef<WebSocket | null>(null)
+  const mountedRef = useRef(true)
+  const cancelReconnectRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      cancelReconnectRef.current?.()
+      cancelReconnectRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     commandsRef.current = commands || []
@@ -172,6 +189,8 @@ export const WsTerminal = forwardRef<
     if (shellLineEmpty) sendRef.current('\r')
   }, [])
 
+  const onReconnectRef = useRef(onReconnect)
+  onReconnectRef.current = onReconnect
   const onLoginRef = useRef(onLogin)
   onLoginRef.current = onLogin
   const onAuthUrlRef = useRef(onAuthUrl)
@@ -214,7 +233,7 @@ export const WsTerminal = forwardRef<
       if (!payload || payload === '?') return true
       try {
         const text = atob(payload)
-        if (officialLogin) publishUrl(loginAuthUrl(text))
+        if (officialLogin) publishUrl(loginAuthUrl(text, true, authProvider))
         else void navigator.clipboard?.writeText(text).catch(() => {})
       } catch {
         /* CLI copy is best-effort; the URL stays selectable. */
@@ -334,6 +353,7 @@ export const WsTerminal = forwardRef<
           ...(officialLogin ? { login: '1' } : {}),
         }).toString()
         ws = new WebSocket(base.toString())
+        wsRef.current = ws
         ws.binaryType = 'arraybuffer'
         ws.onopen = () => {
           if (disposed) return
@@ -356,7 +376,8 @@ export const WsTerminal = forwardRef<
             if (decoder) {
               const found = captureLoginAuthUrl(
                 urlTail,
-                decoder.decode(bytes, { stream: true })
+                decoder.decode(bytes, { stream: true }),
+                authProvider
               )
               urlTail = found.pending
               publishUrl(found.url)
@@ -389,6 +410,7 @@ export const WsTerminal = forwardRef<
           }
         }
         ws.onclose = (event) => {
+          if (wsRef.current === ws) wsRef.current = null
           if (disposed) return
           stopHeartbeat()
           connectedRef.current = false
@@ -421,6 +443,9 @@ export const WsTerminal = forwardRef<
       observer.disconnect()
       onData.dispose()
       onResize.dispose()
+      cancelReconnectRef.current?.()
+      cancelReconnectRef.current = null
+      if (wsRef.current === ws) wsRef.current = null
       ws?.close()
       pendingMessagesRef.current = []
       sendRef.current = () => {}
@@ -434,15 +459,48 @@ export const WsTerminal = forwardRef<
     execute,
     startupCommand,
     officialLogin,
+    authProvider,
     fontSize,
   ])
+
+  const triggerReconnect = useCallback(() => {
+    if (!mountedRef.current || cancelReconnectRef.current) return
+    connectedRef.current = false
+    let active = true
+    const clearPending = () => {
+      active = false
+      cancel()
+    }
+    const cancel = reconnectTerminalSocket({
+      socket: wsRef.current,
+      isMounted: () => mountedRef.current,
+      onBeforeReconnect: () => onReconnectRef.current?.(),
+      onReconnect: () => {
+        active = false
+        if (cancelReconnectRef.current === clearPending) {
+          cancelReconnectRef.current = null
+        }
+        setSession((n) => n + 1)
+      },
+    })
+    if (active && mountedRef.current) {
+      cancelReconnectRef.current = clearPending
+    }
+  }, [])
 
   useImperativeHandle(
     ref,
     () => ({
       paste(text) {
         const value = String(text || '')
-        if (!value || !termRef.current || !connectedRef.current) return false
+        if (
+          !value ||
+          !termRef.current ||
+          !connectedRef.current ||
+          wsRef.current?.readyState !== WebSocket.OPEN
+        ) {
+          return false
+        }
         termRef.current.paste(value.replace(/[\r\n]+$/, ''))
         sendRef.current('\r')
         if (!officialLogin) termRef.current.focus()
@@ -451,8 +509,9 @@ export const WsTerminal = forwardRef<
       focus() {
         termRef.current?.focus()
       },
+      reconnect: triggerReconnect,
     }),
-    [officialLogin]
+    [officialLogin, triggerReconnect]
   )
   return (
     <div className='flex h-full min-h-0 flex-col gap-2'>
@@ -491,10 +550,7 @@ export const WsTerminal = forwardRef<
               size='sm'
               variant='outline'
               className='h-7'
-              onClick={() => {
-                onReconnect?.()
-                setSession((n) => n + 1)
-              }}
+              onClick={triggerReconnect}
             >
               {officialLogin ? '重新连接并生成链接' : '重新打开'}
             </Button>

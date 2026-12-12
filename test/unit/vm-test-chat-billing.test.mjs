@@ -18,9 +18,11 @@ import {
   runVmTestChat,
   runVmCountTokensLoopback,
   buildVmTestInbound,
+  syncCodexCatalog,
   testChatCredentialMode,
   resolveSelfLoopbackBaseUrl,
 } from '../../src/lib/admin/vm-test-chat.mjs'
+import { CODEX_USER_AGENT } from '../../src/lib/protocol/codex-models.mjs'
 
 function seedVm(root, id = 'vm-01') {
   const vms = path.join(root, 'vms')
@@ -44,10 +46,33 @@ function seedVm(root, id = 'vm-01') {
   )
 }
 
-function seedRouting(root) {
+function seedRouting(root, routing = {}) {
   const configDir = path.join(root, 'src', 'config')
   fs.mkdirSync(configDir, { recursive: true })
-  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify({}))
+  fs.writeFileSync(path.join(configDir, 'routing.json'), JSON.stringify(routing))
+}
+
+function seedCodexVm(root, id = 'vm-codex-01') {
+  const vms = path.join(root, 'vms')
+  fs.mkdirSync(path.join(vms, id), { recursive: true })
+  fs.writeFileSync(
+    path.join(vms, `${id}.json`),
+    JSON.stringify({
+      id,
+      name: id,
+      status: 'running',
+      schedulable: true,
+      platform: 'openai',
+      family: 'codex',
+      proxy_cli_enabled: true,
+      proxy: { id: `proxy-${id}`, url: 'socks5h://127.0.0.1:1080', host: '127.0.0.1', port: 1080 },
+      codex: { has_access: true },
+    }),
+  )
+  fs.writeFileSync(
+    path.join(vms, id, 'codex-credentials.json'),
+    JSON.stringify({ accounts: [{ access_token: 'codex-access', refresh_token: 'codex-refresh' }] }),
+  )
 }
 
 async function startLoopbackServer(t, respond) {
@@ -134,6 +159,86 @@ test('runVmTestChat loopbacks /v1/messages with x-kin-vm pin and never calls a w
   assert.equal(result.official_cc_inference, 'cli-hop')
   assert.ok(result.log.some((l) => /\/v1\/messages/.test(l.message)))
   assert.ok(!result.log.some((l) => /Go slot worker|streamGoWorker|callGoWorker/i.test(l.message)))
+})
+
+for (const [label, codex, expectedUa] of [
+  ['follows the panel codex.user_agent', { user_agent: 'panel-ua/9.9.9 (x)' }, 'panel-ua/9.9.9 (x)'],
+  ['keeps the built-in User-Agent for auto', { user_agent: 'auto' }, CODEX_USER_AGENT],
+]) {
+  test(`runVmTestChat Codex slot 401 token refresh ${label}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-codex-401-ua-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    seedCodexVm(root)
+    seedRouting(root, { codex })
+    let hits = 0
+    const { baseUrl } = await startLoopbackServer(t, () => {
+      hits += 1
+      if (hits === 1) {
+        return {
+          status: 502,
+          body: { error: { type: 'api_error', code: 'upstream_transport', message: 'HTTP error: 401 Unauthorized' } },
+        }
+      }
+      return {
+        status: 200,
+        body: { id: 'resp_ua', object: 'response', model: 'gpt-5.4', output_text: 'ok', status: 'completed' },
+      }
+    })
+    const tokenCalls = []
+    const result = await runVmTestChat({
+      projectRoot: root,
+      vmId: 'vm-codex-01',
+      model: 'gpt-5.4',
+      prompt: 'hello',
+      max_tokens: 16,
+      baseUrl,
+      apiKey: 'test-master-key',
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).includes('/oauth/token')) {
+          tokenCalls.push(init.headers?.['user-agent'])
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ access_token: 'at-new', refresh_token: 'rt-new', expires_in: 60 }),
+          }
+        }
+        throw new Error(`unexpected fetch ${url}`)
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(tokenCalls, [expectedUa])
+  })
+}
+
+test('syncCodexCatalog sends the panel User-Agent on its 401 token refresh (catalog stays 401, no policy write)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-sync-codex-ua-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  seedCodexVm(root)
+  const run = async (userAgent) => {
+    const tokenUserAgents = []
+    const result = await syncCodexCatalog({
+      projectRoot: root,
+      vmId: 'vm-codex-01',
+      rotate: true,
+      catalogClientVersion: '0.158.0',
+      ...(userAgent === undefined ? {} : { userAgent }),
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).includes('/oauth/token')) {
+          tokenUserAgents.push(init.headers?.['user-agent'])
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ access_token: 'at-rotated', refresh_token: 'rt-rotated', expires_in: 60 }),
+          }
+        }
+        return { ok: false, status: 401, json: async () => ({}) }
+      },
+    })
+    assert.equal(result.ok, false)
+    return tokenUserAgents
+  }
+  assert.deepEqual(await run('panel-ua/9.9.9'), ['panel-ua/9.9.9'])
+  assert.deepEqual(await run(undefined), [CODEX_USER_AGENT])
 })
 
 test('testChatCredentialMode treats inference-only as official-setup-token', () => {

@@ -738,11 +738,25 @@ cleanup() {
   done
 }
 
+# custom-erofs guests run kin-guest-init as PID 1. It shuts down cleanly on TERM (shutdown_guest: stop crag,
+# sync, unmount the state disk, poweroff), but the image has no acpid / logind to turn the ACPI power-button
+# event of QMP system_powerdown into a shutdown, so every stop used to wait out the powerdown window and
+# end in QMP quit. Ask PID 1 directly over the guest ssh; legacy (systemd) guests already honour the ACPI
+# event and must not get TERM (systemd re-execs on it). Any failure falls back to the ACPI path.
+guest_term_init() {
+  [ "${KIN_KVM_MODE:-legacy}" = custom-erofs ] || return 1
+  timeout "${KIN_KVM_GUEST_TERM_TIMEOUT_SEC:-5}" kin-guest-exec -- sh -c 'kill -TERM 1' >/dev/null 2>&1
+}
+
 powerdown() {
   STOPPING=1
-  log "SIGTERM: QMP system_powerdown"
-  if [ -S "$SLOT_KVM/qmp.sock" ]; then
-    qmp_cmd system_powerdown || true
+  if guest_term_init; then
+    log "SIGTERM: guest init asked to shut down (TERM to PID 1)"
+  else
+    log "SIGTERM: QMP system_powerdown"
+    if [ -S "$SLOT_KVM/qmp.sock" ]; then
+      qmp_cmd system_powerdown || true
+    fi
   fi
   local i=0 max_wait="${KIN_KVM_POWERDOWN_WAIT_SEC:-25}" poll_sec="${KIN_KVM_POWERDOWN_POLL_SEC:-1}"
   while [ "$i" -lt "$max_wait" ]; do

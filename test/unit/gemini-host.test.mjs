@@ -9,6 +9,7 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { WebSocket } from 'ws'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
@@ -31,6 +32,7 @@ import {
   buildGeminiLoopbackPayload,
   createGeminiPanelHandler,
   createGeminiPanelUsageProbeMonitor,
+  createGeminiTerminal,
   callGeminiHost,
   createGeminiPublicHandler,
   geminiKeyAllowsPath,
@@ -507,6 +509,21 @@ test('reachable Gemini host reports lazy install without dependencies on an exis
   const result = await invalidPayload('POST', `${root}/environments`, { name: record.name, proxy_id: record.proxy_id })
   assert.equal(result.status, 503)
   assert.equal(result.body.error.code, 'gemini_payload_invalid')
+})
+
+test('Gemini inventory and create preserve the missing agy payload code', async () => {
+  const code = 'gemini_agy_missing'
+  const run = setup((operation) => {
+    if (operation === 'list') return { payload_state: 'not_configured', payload_issue: code, environments: [] }
+    throw Object.assign(new Error(), { code })
+  })
+  const inventory = await run('GET', root)
+  assert.equal(inventory.body.data.payload_state, 'not_configured')
+  assert.equal(inventory.body.data.payload_issue, code)
+  const create = await run('POST', `${root}/environments`, { name: record.name, proxy_id: record.proxy_id })
+  assert.equal(create.status, 503)
+  assert.equal(create.body.error.code, code)
+  assert.match(create.body.error.message, /缺少 Antigravity CLI/)
 })
 
 test('Gemini host reports an unredeemed installation source separately from runtime', async () => {
@@ -1072,45 +1089,185 @@ test('Gemini panel exposes scoped quota windows without inventing missing fracti
   assert.doesNotMatch(JSON.stringify(result.body), /private fixture/)
 })
 
-test('official login links are validated and code is returned only to its selected environment', async () => {
+test('agy CLI terminal OAuth flow validates links, backfills code over WS, commits profile, and retires old authorization service', async (t) => {
   assert.equal(officialGeminiAuthUrl(official), official)
   assert.equal(officialGeminiAuthUrl(official.replace('accounts.google.com', 'accounts.google.com.example.test')), null)
   assert.equal(officialGeminiAuthUrl(official.replace('antigravity.google', 'example.test')), null)
-  const auth = `${root}/environments/${record.id}/authorization`
   const operations = []
-  const run = setup((operation, payload) => {
-    operations.push(operation)
-    assert.equal(payload.id, record.id)
-    if (operation === 'get') return record
-    assert.equal(payload.proxy_id, record.proxy_id)
-    if (operation === 'authorize') return { url: official, attempt_id: 'login-fixture' }
-    assert.equal(payload.attempt_id, 'login-fixture')
-    assert.equal(payload.code, 'fixture/code')
-    if (operations.length > 4) assert.equal(payload.state, 'fixture')
-    return { ...record, auth_state: 'authorizing' }
+  let receivedInput = ''
+  let ioPolls = 0
+  let syncCalls = 0
+  const pool = {
+    snapshot: () => ({ proxies: [bound] }),
+    getProxyByIdWithAuth: (id) => (id === bound.id ? { url: proxyUrl } : null),
+  }
+  const terminal = createGeminiTerminal({
+    proxyPool: () => pool,
+    callHost: async (operation, payload) => {
+      operations.push([operation, payload])
+      if (operation === 'get') return record
+      if (operation === 'terminal-start') {
+        assert.equal(payload.id, record.id)
+        assert.equal(payload.login, true)
+        assert.equal(payload.proxy_id, record.proxy_id)
+        return { ok: true }
+      }
+      if (operation === 'terminal-io') {
+        ioPolls += 1
+        if (payload.input) receivedInput += payload.input
+        if (ioPolls === 1) {
+          const osc = `\x1b]8;;${official}\x07Sign in\x1b]8;;\x07\r\nEnter authorization code: `
+          return { data: Buffer.from(osc, 'utf8').toString('base64'), closed: false }
+        }
+        if (receivedInput.includes('fixture/code')) {
+          return {
+            data: Buffer.from('Authenticated\r\n', 'utf8').toString('base64'),
+            closed: true,
+            login_complete: true,
+            environment: {
+              ...record,
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              account: { state: 'ok', email: 'u@example.test' },
+            },
+          }
+        }
+        return { data: '', closed: false }
+      }
+      if (operation === 'terminal-stop') return {}
+      throw new Error(`unexpected op ${operation}`)
+    },
   })
-  assert.deepEqual((await run('POST', auth)).body.data, { url: official, attempt_id: 'login-fixture' })
-  assert.equal((await run('PUT', auth, { attempt_id: 'login-fixture', code: 'fixture\n/quit' })).status, 400)
-  const result = await run('PUT', auth, { attempt_id: 'login-fixture', code: 'fixture/code' })
-  assert.equal(result.body.data.auth_state, 'authorizing')
-  assert.deepEqual(operations, ['get', 'authorize', 'get', 'complete'])
-  assert.equal(
-    (
-      await run('PUT', auth, {
-        attempt_id: 'login-fixture',
-        code: 'https://antigravity.google/oauth-callback?code=fixture%2Fcode&state=fixture',
-      })
-    ).status,
-    200,
+  const run = setup(
+    () => record,
+    bound,
+    () => proxyUrl,
+    {
+      terminal,
+      syncSchedulerConfig: async () => {
+        syncCalls += 1
+      },
+    },
   )
+  // Old interactive POST /authorization OAuth endpoint is retired; PUT without RT rejects 400.
+  assert.equal((await run('POST', `${environmentPath}/authorization`)).status, 404)
   assert.equal(
-    (
-      await run('PUT', auth, {
-        attempt_id: 'login-fixture',
-        code: 'https://antigravity.google/oauth-callback?code=one&code=two&state=fixture',
-      })
-    ).status,
+    (await run('PUT', `${environmentPath}/authorization`, { attempt_id: 'login-fixture', code: 'fixture/code' }))
+      .status,
     400,
+  )
+
+  const ticketRes = await run('POST', `${environmentPath}/terminal-ticket`, { login: true })
+  assert.equal(ticketRes.status, 200)
+  assert.equal(ticketRes.body.data.login, true)
+  assert.ok(ticketRes.body.data.ticket)
+
+  const server = http.createServer()
+  server.on('upgrade', (req, socket, head) => {
+    if (!terminal.handleUpgrade(req, socket, head)) socket.destroy()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await terminal.close()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  const { port } = server.address()
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${port}${environmentPath}/terminal/ws?ticket=${ticketRes.body.data.ticket}&cols=80&rows=24`,
+  )
+  const frames = []
+  let outputText = ''
+  await new Promise((resolve, reject) => {
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        outputText += Buffer.from(data).toString('utf8')
+        if (outputText.includes('accounts.google.com/o/oauth2/auth')) {
+          ws.send(JSON.stringify({ t: 'd', d: 'fixture/code\r' }))
+        }
+        return
+      }
+      frames.push(JSON.parse(data.toString('utf8')))
+    })
+    ws.on('close', resolve)
+    ws.on('error', reject)
+  })
+  assert.ok(outputText.includes(official))
+  const loginFrame = frames.find((f) => f.t === 'login')
+  assert.equal(loginFrame?.ok, true)
+  assert.equal(loginFrame?.environment?.auth_state, 'authorized')
+  assert.equal(syncCalls, 1)
+  assert.ok(operations.some(([op]) => op === 'terminal-start'))
+  assert.ok(operations.some(([op]) => op === 'terminal-stop'))
+
+  // Reconnecting while the previous session is awaiting terminal-stop must not spuriously 429,
+  // and a panel onLoginComplete error must never mask a host-committed login frame.
+  let releaseStop
+  let stopPending = false
+  const slowStopBridge = createGeminiTerminal({
+    proxyPool: () => pool,
+    onLoginComplete: async () => {
+      throw new Error('transient scheduler sync error')
+    },
+    callHost: async (op) => {
+      if (op === 'get') return record
+      if (op === 'terminal-start') return { ok: true }
+      if (op === 'terminal-io') {
+        if (!stopPending) return { data: '', closed: false }
+        return { data: '', closed: true, login_complete: true, environment: { ...record, auth_state: 'authorized' } }
+      }
+      if (op === 'terminal-stop') {
+        await new Promise((resolve) => {
+          releaseStop = resolve
+        })
+        return {}
+      }
+      return {}
+    },
+  })
+  const slowServer = http.createServer()
+  slowServer.on('upgrade', (req, socket, head) => {
+    if (!slowStopBridge.handleUpgrade(req, socket, head)) socket.destroy()
+  })
+  await new Promise((resolve) => slowServer.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    releaseStop?.()
+    await slowStopBridge.close()
+    await new Promise((resolve) => slowServer.close(resolve))
+  })
+  const slowPort = slowServer.address().port
+  const t1 = await slowStopBridge.issueTicket(record.id, { login: true })
+  const ws1 = new WebSocket(
+    `ws://127.0.0.1:${slowPort}${environmentPath}/terminal/ws?ticket=${t1.ticket}&cols=80&rows=24`,
+  )
+  await new Promise((resolve, reject) => {
+    ws1.once('open', resolve)
+    ws1.once('error', reject)
+  })
+  // Issuing a ticket while ws1 is still OPEN (before its close frame reaches the server) hits 429 capacity.
+  await assert.rejects(slowStopBridge.issueTicket(record.id, { login: true }), {
+    code: 'gemini_terminal_limit',
+  })
+  ws1.close()
+  await new Promise((resolve) => ws1.once('close', resolve))
+  const t2Promise = slowStopBridge.issueTicket(record.id, { login: true })
+  setTimeout(() => releaseStop?.(), 25)
+  const t2 = await t2Promise
+  stopPending = true
+  const ws2 = new WebSocket(
+    `ws://127.0.0.1:${slowPort}${environmentPath}/terminal/ws?ticket=${t2.ticket}&cols=80&rows=24`,
+  )
+  const ws2Frames = []
+  await new Promise((resolve, reject) => {
+    ws2.on('message', (data, isBinary) => {
+      if (!isBinary) ws2Frames.push(JSON.parse(data.toString('utf8')))
+    })
+    ws2.once('close', resolve)
+    ws2.once('error', reject)
+  })
+  assert.equal(ws2Frames.find((f) => f.t === 'login')?.ok, true)
+  assert.equal(
+    ws2Frames.some((f) => f.t === 'error'),
+    false,
   )
 })
 
@@ -1860,18 +2017,45 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(scaled.body.data.active_slots, 2)
 
   const expectedDigest = createHash('sha256').update(proxyUrl).digest('hex')
-  const authStart = await run('POST', `${environmentPath}/authorization`)
-  assert.equal(authStart.status, 200)
-  const authDone = await run('PUT', `${environmentPath}/authorization`, {
-    attempt_id: 'attempt-calibrated',
-    code: 'calibrated-code',
+  const startPayloads = []
+  const pool = {
+    snapshot: () => ({ proxies: [bound] }),
+    getProxyByIdWithAuth: (id) => (id === bound.id ? { url: proxyUrl } : null),
+  }
+  const term = createGeminiTerminal({
+    proxyPool: () => pool,
+    callHost: async (op, payload) => {
+      if (op === 'get') return record
+      if (op === 'terminal-start') {
+        startPayloads.push(payload)
+        return { ok: true }
+      }
+      if (op === 'terminal-io')
+        return { data: '', closed: true, login_complete: true, environment: { ...record, auth_state: 'authorized' } }
+      return {}
+    },
   })
-  assert.equal(authDone.status, 200)
-
-  const authorizeOp = operations.find(([op]) => op === 'authorize')
-  const completeOp = operations.find(([op]) => op === 'complete')
-  assert.equal(authorizeOp[1].proxy_sha256, expectedDigest)
-  assert.equal(completeOp[1].proxy_sha256, expectedDigest)
+  const ticket = await term.issueTicket(record.id, { login: true })
+  assert.equal(ticket.login, true)
+  const wsServer = http.createServer()
+  wsServer.on('upgrade', (req, socket, head) => {
+    if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+  })
+  await new Promise((resolve) => wsServer.listen(0, '127.0.0.1', resolve))
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${wsServer.address().port}${environmentPath}/terminal/ws?ticket=${ticket.ticket}&cols=80&rows=24`,
+    )
+    await new Promise((resolve, reject) => {
+      ws.on('close', resolve)
+      ws.on('error', reject)
+    })
+  } finally {
+    await term.close()
+    await new Promise((resolve) => wsServer.close(resolve))
+  }
+  assert.equal(startPayloads[0]?.proxy_sha256, expectedDigest)
+  assert.equal(startPayloads[0]?.login, true)
 })
 
 test('Gemini scheduler allows 10 concurrent slots on acc1 with strict per-account proxy calibration', async () => {
@@ -2085,34 +2269,61 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
     server.listen(socketPath, resolve)
   })
 
-  await assert.rejects(callGeminiHost('authorize', { id: record.id }), (err) => {
+  await assert.rejects(callGeminiHost('terminal-start', { id: record.id, login: true }), (err) => {
     assert.equal(err.code, 'gemini_authorization_unavailable')
     assert.equal(err.status, 503)
     assert.equal(err.stage, 'proxy_probe')
     return true
   })
 
-  // Panel route formats allowlisted stage into stage-specific guidance + error.stage.
-  const panelStage = setup((op) => {
-    if (op === 'get') return record
-    if (op === 'authorize') {
-      throw Object.assign(new Error('gemini_authorization_unavailable'), {
-        code: 'gemini_authorization_unavailable',
-        status: 503,
-        stage: 'proxy_probe',
-      })
+  // Terminal login bridge formats allowlisted stage into stage-specific guidance over WS.
+  const openTerminalError = async (callHostImpl, envRecord = record) => {
+    const pool = {
+      snapshot: () => ({ proxies: [bound] }),
+      getProxyByIdWithAuth: (id) => (id === bound.id ? { url: proxyUrl } : null),
     }
-    throw new Error(`unexpected ${op}`)
+    const term = createGeminiTerminal({
+      proxyPool: () => pool,
+      callHost: async (op, payload) => (op === 'get' ? envRecord : callHostImpl(op, payload)),
+    })
+    const issued = await term.issueTicket(envRecord.id, { login: true })
+    const wsSrv = http.createServer()
+    wsSrv.on('upgrade', (req, socket, head) => {
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => wsSrv.listen(0, '127.0.0.1', resolve))
+    try {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${wsSrv.address().port}/api/panel/gemini/environments/${envRecord.id}/terminal/ws?ticket=${issued.ticket}&cols=80&rows=24`,
+      )
+      return await new Promise((resolve, reject) => {
+        let errorFrame = null
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary) {
+            const parsed = JSON.parse(data.toString('utf8'))
+            if (parsed.t === 'error') errorFrame = parsed
+          }
+        })
+        ws.on('close', () => resolve(errorFrame))
+        ws.on('error', reject)
+      })
+    } finally {
+      await term.close()
+      await new Promise((resolve) => wsSrv.close(resolve))
+    }
+  }
+  const errStage = await openTerminalError(() => {
+    throw Object.assign(new Error('gemini_authorization_unavailable'), {
+      code: 'gemini_authorization_unavailable',
+      status: 503,
+      stage: 'proxy_probe',
+    })
   })
-  const resStage = await panelStage('POST', `/api/panel/gemini/environments/${record.id}/authorization`)
-  assert.equal(resStage.status, 503)
-  assert.equal(resStage.body.error.code, 'gemini_authorization_unavailable')
-  assert.equal(resStage.body.error.stage, 'proxy_probe')
-  assert.match(resStage.body.error.message, /隔离出口无法连通绑定代理/)
+  assert.match(errStage?.message || '', /隔离出口无法连通绑定代理/)
 
   // Unknown stage values are dropped rather than forwarded unvetted.
   stage = 'raw_secret_exception_text'
-  await assert.rejects(callGeminiHost('authorize', { id: record.id }), (err) => {
+  await assert.rejects(callGeminiHost('terminal-start', { id: record.id, login: true }), (err) => {
     assert.equal(err.code, 'gemini_authorization_unavailable')
     assert.equal(err.stage, undefined)
     return true
@@ -2195,22 +2406,14 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
     ['sandbox_denied', /沙箱策略/],
     ['cli_early_exit', /异常退出/],
   ]) {
-    const panelNewStage = setup((op) => {
-      if (op === 'get') return record
-      if (op === 'authorize') {
-        throw Object.assign(new Error('gemini_authorization_unavailable'), {
-          code: 'gemini_authorization_unavailable',
-          status: 503,
-          stage: newStage,
-        })
-      }
-      throw new Error(`unexpected ${op}`)
+    const errFrame = await openTerminalError(() => {
+      throw Object.assign(new Error('gemini_authorization_unavailable'), {
+        code: 'gemini_authorization_unavailable',
+        status: 503,
+        stage: newStage,
+      })
     })
-    const res = await panelNewStage('POST', `/api/panel/gemini/environments/${record.id}/authorization`)
-    assert.equal(res.status, 503)
-    assert.equal(res.body.error.code, 'gemini_authorization_unavailable')
-    assert.equal(res.body.error.stage, newStage)
-    assert.match(res.body.error.message, pattern)
+    assert.match(errFrame?.message || '', pattern)
   }
 
   for (const [sandboxCode, pattern] of [
@@ -2225,24 +2428,23 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
           environments: [],
         }
       }
-      if (op === 'get') return record
-      if (op === 'authorize') {
-        throw Object.assign(new Error(sandboxCode), {
-          code: sandboxCode,
-          status: 503,
-          stage: 'sandbox_denied',
-        })
-      }
       throw new Error(`unexpected ${op}`)
     })
     const listRes = await panelSandbox('GET', '/api/panel/gemini')
     assert.equal(listRes.status, 200)
     assert.equal(listRes.body.data.oauth_runtime_issue, sandboxCode)
-    const authRes = await panelSandbox('POST', `/api/panel/gemini/environments/${record.id}/authorization`)
-    assert.equal(authRes.status, 503)
-    assert.equal(authRes.body.error.code, sandboxCode)
-    assert.equal(authRes.body.error.stage, 'sandbox_denied')
-    assert.match(authRes.body.error.message, pattern)
+    await assert.rejects(
+      () => openTerminalError(() => ({ ok: true }), { ...record, oauth_runtime_issue: sandboxCode }),
+      { code: sandboxCode, status: 503 },
+    )
+    const errFrame = await openTerminalError(() => {
+      throw Object.assign(new Error(sandboxCode), {
+        code: sandboxCode,
+        status: 503,
+        stage: 'sandbox_denied',
+      })
+    })
+    assert.match(errFrame?.message || '', pattern)
   }
 })
 
@@ -3574,9 +3776,9 @@ test('#2912: a stage-only host failure keeps its stage through host-client and t
     server.listen(socketPath, resolve)
   })
 
-  // host-client: with no `code` in the body, authorize keeps its own code and every other operation gets the egress code.
-  await assert.rejects(callGeminiHostOp('authorize', { id: record.id }, { socketPath }), {
-    code: 'gemini_authorization_unavailable',
+  // host-client: stage-only 503 without `code` maps to gemini_egress_setup_failed across host ops.
+  await assert.rejects(callGeminiHostOp('terminal-start', { id: record.id, login: true }, { socketPath }), {
+    code: 'gemini_egress_setup_failed',
     status: 503,
     stage: 'proxy_probe',
   })

@@ -185,7 +185,9 @@ original_is_dir = pathlib.Path.is_dir
 def fixture_lstat(p, *args, **kwargs):
     info = list(original_lstat(p, *args, **kwargs))
     info[4] = 1000 if str(p) == untrusted_owner else 0
-    if p == fixture.parent:
+    # The probe walks every ancestor up to /. Model them all as root-owned and not
+    # group/other-writable (the CI runner puts TMPDIR under /tmp, which is 1777).
+    if p != fixture and fixture.is_relative_to(p):
         info[0] &= ~0o022
     return os.stat_result(info)
 def fixture_read_bytes(p):
@@ -218,7 +220,7 @@ subprocess.run = record_execution
   })
 }
 
-test('gemini-host.py and gemini-maintenance.py enforce min_agy_version 1.5.20, pass through /status capabilities, and serialize validation_url in send_json_error', () => {
+test('host keeps the ACP minimum and validation_url; maintenance uses the pinned agy versions', () => {
   const pyCheck = `
 import importlib.util, io, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -256,9 +258,10 @@ assert captured['status'] == 403
 assert body['validation_url'] == 'https://forms.gle/test123', body
 
 maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
-assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
-assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
-assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+patch_mod = load_mod('gemini_agy_patch_contract', 'scripts/gemini_agy_patch.py')
+assert patch_mod.AGY_DEFAULT_VERSION == '1.5.27'
+assert list(patch_mod.AGY_SUPPORTED) == ['1.5.27', '1.5.20']
+assert maint_mod.classify_agy.__module__ == host_mod.classify_agy.__module__ == 'gemini_agy_patch'
 import tempfile
 with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
     td_path = pathlib.Path(td)
@@ -275,7 +278,7 @@ with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
     assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
 print('PY_CONTRACT_OK')
 `
-  const res = spawnSync('python3', ['-c', pyCheck, root], {
+  const res = spawnSync('python3', ['-B', '-c', pyCheck, root], {
     encoding: 'utf8',
     timeout: 15_000,
   })

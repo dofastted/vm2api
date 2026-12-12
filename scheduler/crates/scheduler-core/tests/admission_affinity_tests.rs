@@ -642,6 +642,117 @@ async fn pin_node_key_requires_admin_diagnostic_and_routes_directly() {
 }
 
 #[tokio::test]
+async fn admin_diagnostic_pin_switch_never_fails_over_to_other_node() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_1"),
+                members: vec![
+                    member_cfg("claude_vm:vm_bad", NodeType::ClaudeVm, "vm_bad", 1),
+                    member_cfg("claude_vm:vm_good", NodeType::ClaudeVm, "vm_good", 2),
+                ],
+                ..Default::default()
+            }],
+            nodes: vec![
+                node_cfg(
+                    "claude_vm:vm_bad",
+                    NodeType::ClaudeVm,
+                    "vm_bad",
+                    Provider::Anthropic,
+                    1,
+                    1,
+                    4,
+                ),
+                node_cfg(
+                    "claude_vm:vm_good",
+                    NodeType::ClaudeVm,
+                    "vm_good",
+                    Provider::Anthropic,
+                    1,
+                    1,
+                    4,
+                ),
+            ],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        credential_health_states: vec![],
+    });
+
+    // Acquire pinned diagnostic lease on vm_bad while vm_good is healthy in the same pool.
+    let mut admin = base_req("r_pin_1", "pool_1", "m", ModelFamily::Claude, "s_pin", None);
+    admin.is_admin_diagnostic = true;
+    admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm_bad"));
+    let acquired = eng.acquire(admin.clone()).await.unwrap();
+    assert_eq!(acquired.selected_node.node_key, "claude_vm:vm_bad");
+    assert_eq!(
+        acquired.explain.affinity.why,
+        Some(AffinityWhy::PinnedDiagnostic)
+    );
+
+    // Switching after failure on a pinned diagnostic request MUST fail closed rather than
+    // silently routing attempt 2 to healthy vm_good.
+    let mut next_attempt = admin;
+    next_attempt.attempt_no = 2;
+    let err = eng
+        .switch(SwitchRequest {
+            release_lease_id: acquired.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 400,
+                error_class: ErrorClass::PermanentBan,
+                error_message: Some("This organization has been disabled".to_owned()),
+                ..Default::default()
+            },
+            next_attempt,
+        })
+        .await
+        .expect_err("pinned diagnostic switch must never fail over to another node");
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    let ScheduleError::PoolExhausted { explain, .. } = err else {
+        panic!("expected PoolExhausted");
+    };
+    assert!(
+        explain
+            .excluded
+            .iter()
+            .any(|e| e.node == "claude_vm:vm_bad" && e.detail == "pinned_diagnostic_no_failover"),
+        "expected pinned_diagnostic_no_failover exclusion detail, got: {:?}",
+        explain.excluded
+    );
+
+    // Non-admin switch with pin_node_key must also be rejected as Forbidden.
+    let normal = base_req("r_norm", "pool_1", "m", ModelFamily::Claude, "s_norm", None);
+    let acq2 = eng.acquire(normal.clone()).await.unwrap();
+    assert_eq!(acq2.selected_node.node_key, "claude_vm:vm_good");
+    let mut forged_next = normal;
+    forged_next.attempt_no = 2;
+    forged_next.is_admin_diagnostic = false;
+    forged_next.pin_node_key = Some(CompactString::const_new("claude_vm:vm_bad"));
+    let forged_err = eng
+        .switch(SwitchRequest {
+            release_lease_id: acq2.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 500,
+                error_class: ErrorClass::Server5xx,
+                ..Default::default()
+            },
+            next_attempt: forged_next,
+        })
+        .await
+        .expect_err("non-admin pin_node_key on switch must be forbidden");
+    assert_eq!(forged_err.code(), ErrorCode::Forbidden);
+}
+
+#[tokio::test]
 async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_affecting_normal_routing()
  {
     let eng = SchedulerEngine::new(EngineOptions::default());
@@ -3468,6 +3579,68 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         .unwrap();
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
+
+    // 1b. session_affinity_first = true (default): a transient busy spill is still only a stand-in,
+    //     so the home pin stays on vm1 and the next turn goes back there. A fresh session is used so
+    //     no stand-in node is remembered from step 1.
+    let r1b = eng
+        .acquire(base_req(
+            "r1b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1b.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: r1b.lease_id.clone(),
+    });
+    release_ok(&eng, &r1b.lease_id);
+    let mut hold2_req = base_req(
+        "r-hold-2",
+        "pool_1",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s-other",
+        None,
+    );
+    hold2_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let holder2 = eng.acquire(hold2_req).await.unwrap();
+    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+    let r3b = eng
+        .acquire(base_req(
+            "r3b",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3b.selected_node.node_key, "claude_vm:vm2");
+    assert!(r3b.stood_in);
+    eng.commit(CommitRequest {
+        lease_id: r3b.lease_id.clone(),
+    });
+    release_ok(&eng, &r3b.lease_id);
+    release_ok(&eng, &holder2.lease_id);
+    let r3c = eng
+        .acquire(base_req(
+            "r3c",
+            "pool_1",
+            "claude-opus-4-6",
+            ModelFamily::Claude,
+            "s-home-2",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3c.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &r3c.lease_id);
 
     // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
     //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
