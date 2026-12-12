@@ -36,9 +36,12 @@ import {
 import { isCustomKvmMode, isCustomOsSlot, resolveHostSharedStoreDir } from './custom-os-runtime.mjs'
 import {
   cragSlotArch,
+  cragV2MemberMatches,
   cragV2PackageRoot,
   installedCragV2Root,
+  linkOrCopyCragFile,
   materializeResolvedKernel,
+  publishCragV2Delta,
   stageCragV2Tree,
   syncSharedStoreCrag,
   verifyCragV2Tree,
@@ -55,6 +58,47 @@ const INTERRUPTED_COMMAND =
 // Exceptional switch holds may be cleared by a later explicit start.
 // Key by record path so independent projects cannot release each other's slot.
 const safetyHolds = new Map()
+const installWaiters = []
+let runningInstalls = 0
+const authorizationTails = new Map()
+const nodeDeployTails = new Map()
+
+export function kernelInstallConcurrency() {
+  const value = process.env.KIN_KERNEL_INSTALL_CONCURRENCY?.trim()
+  const parsed = Number(value)
+  return value && Number.isFinite(parsed) ? Math.max(1, Math.min(32, Math.trunc(parsed))) : 16
+}
+
+function admitKernelInstalls() {
+  const limit = kernelInstallConcurrency()
+  while (runningInstalls < limit && installWaiters.length) {
+    runningInstalls++
+    installWaiters.shift()()
+  }
+}
+
+async function withKernelInstallPermit(fn) {
+  await new Promise((resolve) => {
+    installWaiters.push(resolve)
+    admitKernelInstalls()
+  })
+  try {
+    return await fn()
+  } finally {
+    runningInstalls--
+    admitKernelInstalls()
+  }
+}
+
+function runSerialized(tails, key, fn) {
+  const run = (tails.get(key) || Promise.resolve()).then(fn)
+  const clear = () => {
+    if (tails.get(key) === tail) tails.delete(key)
+  }
+  const tail = run.then(clear, clear)
+  tails.set(key, tail)
+  return run
+}
 
 export function hasKernelInstallSafetyHold(projectRoot, id, watchdog) {
   return !!watchdog && safetyHolds.get(path.join(projectRoot, 'vms', `${id}.json`))?.watchdog === watchdog
@@ -157,7 +201,7 @@ function cragVerifyOptsForVm(projectRoot, vm, slotArch) {
   }
 }
 
-function prepareCragRollback(projectRoot, vm, routing, licenseCheck) {
+function prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck) {
   const dest = installedCragV2Root(projectRoot, vm)
   if (!dest && vm.kernel_installation?.kernel !== 'crag') return null
   const slotArch = cragSlotArch(projectRoot, vm)
@@ -169,18 +213,30 @@ function prepareCragRollback(projectRoot, vm, routing, licenseCheck) {
       code: 'crag_rollback_unverified',
     })
   }
+  let candidateHashes
+  try {
+    const candidateArch = cragSlotArch(projectRoot, desired)
+    const source = cragV2PackageRoot(projectRoot, candidateArch)
+    const candidate = source && verifyCragV2Tree(source, cragVerifyOptsForVm(projectRoot, desired, candidateArch))
+    if (candidate?.ok) candidateHashes = candidate.manifest.sha256
+  } catch {
+    // If the candidate cannot be resolved, preserve the complete verified rollback source.
+  }
   const digest = manifestDigest(dest)
+  const members = Object.entries(verified.manifest.sha256).filter(([rel, sha]) => candidateHashes?.[rel] !== sha)
   // Copy distribution files only; never snapshot a license, H2 roster or slot identity.
   const backup = fs.mkdtempSync(path.join(projectRoot, 'vms', vm.id, 'crag-rollback-'))
   const pkg = path.join(backup, 'package')
   try {
-    for (const rel of ['manifest.json', ...Object.keys(verified.manifest.sha256)]) {
+    for (const [rel, sha] of [['manifest.json', digest], ...members]) {
       const out = path.join(pkg, rel)
       fs.mkdirSync(path.dirname(out), { recursive: true })
-      fs.copyFileSync(path.join(dest, rel), out)
-    }
-    if (manifestDigest(pkg) !== digest || !verifyCragV2Tree(pkg, verifyOpts).ok) {
-      throw Object.assign(new Error('CRAG rollback copy failed verification'), { code: 'crag_rollback_unverified' })
+      linkOrCopyCragFile(path.join(dest, rel), out)
+      if (!cragV2MemberMatches(out, sha)) {
+        throw Object.assign(new Error(`CRAG rollback copy failed verification: ${rel}`), {
+          code: 'crag_rollback_unverified',
+        })
+      }
     }
     return { backup, pkg, dest, digest }
   } catch (error) {
@@ -200,9 +256,16 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   }
   const slotArch = cragSlotArch(projectRoot, vm)
   const verifyOpts = cragVerifyOptsForVm(projectRoot, vm, slotArch)
-  if (!verifyCragV2Tree(rollback.pkg, verifyOpts).ok || manifestDigest(rollback.pkg) !== rollback.digest) return null
-  const tree = stageCragV2Tree(rollback.pkg, rollback.dest, verifyOpts)
+  const manifest = fs.readFileSync(path.join(rollback.pkg, 'manifest.json'))
+  if (createHash('sha256').update(manifest).digest('hex') !== rollback.digest) return null
+  const tree =
+    publishCragV2Delta(rollback.pkg, rollback.dest, JSON.parse(manifest), verifyOpts) ??
+    stageCragV2Tree(rollback.pkg, rollback.dest, verifyOpts)
   if (!tree.ok) return null
+  if (manifestDigest(rollback.dest) !== rollback.digest) {
+    tree.rollback()
+    return null
+  }
   tree.commit()
   if (isCustomOsSlot(vm) && !vm.node_id) {
     const storeHost = resolveHostSharedStoreDir(projectRoot)
@@ -210,8 +273,9 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
       const storeRestored = syncSharedStoreCrag(projectRoot, {
         sharedStoreHostDir: storeHost,
         arch: slotArch,
-        srcDir: rollback.pkg,
+        srcDir: rollback.dest,
         allowUnbundledStore: true,
+        allowPreviousClaude: true,
       })
       if (!storeRestored.ok && isCustomKvmMode({ vm })) return null
     }
@@ -356,8 +420,8 @@ const activeInstalls = new Map()
 
 /**
  * Force-cancel one VM's install (or the whole enclosing batch when `batch: true`).
- * Frees the kernel cache reservation at once so other VMs can install, aborts a pending
- * kernel start, and stops the installer at its next checkpoint.
+ * Releases this install's cache reservation, aborts a pending kernel start, and stops
+ * the installer at its next checkpoint. Other reservations still block cache publication.
  */
 export function cancelKernelInstall(vmId, { batch = false } = {}) {
   const active = activeInstalls.get(String(vmId || ''))
@@ -414,15 +478,11 @@ export async function installKernelTargets({
     }
   }
   const batch = { cancelled: false }
-  const items = []
-  for (const target of targets) {
-    if (batch.cancelled) {
-      items.push(failure(target, CANCELLED, '批量安装已取消', false))
-      continue
-    }
-    const file = path.join(projectRoot, 'vms', `${target.id}.json`)
-    items.push(
-      await withVmLock(file, async () => {
+  const installTarget = (target) =>
+    withKernelInstallPermit(() => {
+      if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
+      const file = path.join(projectRoot, 'vms', `${target.id}.json`)
+      return withVmLock(file, async () => {
         if (batch.cancelled) return failure(target, CANCELLED, '批量安装已取消', false)
         let held = false
         let stopped = false
@@ -483,10 +543,6 @@ export async function installKernelTargets({
             updateExisting && (resumeId ? vm.kernel_operation.keep_stopped === true : vm.status === 'stopped')
           if (target.expected_tag || target.payload_tag) {
             releaseCache = reserveKernelInstallCache(projectRoot, target.kernel)
-            if (!releaseCache) {
-              interrupted = Boolean(resumeId)
-              return failure(target, 'kernel_pull_busy', '正在重装同类内核，请稍后重试或强制取消进行中的安装')
-            }
             active.releaseCache = releaseCache
           }
           const desired = desiredVm(vm, target.kernel)
@@ -637,7 +693,9 @@ export async function installKernelTargets({
                 // The panel already authorized this intent (`mayBindSubscription`);
                 // without passing it on, migrating a slot that holds an old grant
                 // is unreachable.
-                await cragSubscription.authorizeInstall(desired, { allowLegacyReissue: target.reissue === true })
+                await runSerialized(authorizationTails, 'authorizeInstall', () =>
+                  cragSubscription.authorizeInstall(desired, { allowLegacyReissue: target.reissue === true }),
+                )
               } catch (error) {
                 const code = error?.code || 'crag_subscription_install_failed'
                 const messages = {
@@ -664,7 +722,7 @@ export async function installKernelTargets({
               resolveKernelDataplane(vm, routing) === 'crag'
             ) {
               phase = 'crag_rollback_unverified'
-              rollback = prepareCragRollback(projectRoot, vm, routing, licenseCheck)
+              rollback = prepareCragRollback(projectRoot, vm, desired, routing, licenseCheck)
               if (rollback) {
                 patchVmRecord(projectRoot, target.id, (record) => {
                   record.kernel_operation.rollback_package = path.basename(rollback.backup)
@@ -697,7 +755,7 @@ export async function installKernelTargets({
             let candidate
             if (!hotReload) {
               phase = 'kernel_stop_failed'
-              const halt = await (ops.stopSlot || stopSlot)(vm)
+              const halt = await (ops.stopSlot || stopSlot)(vm, { nonBlockingDocker: true })
               if (!halt?.ok) {
                 interrupted = !!vm.node_id && INTERRUPTED_COMMAND.test(halt?.code || '')
                 return failure(target, halt?.code || phase, halt?.error || '虚拟机停止失败')
@@ -764,7 +822,9 @@ export async function installKernelTargets({
             phase = 'kernel_materialize_failed'
             const baked = !!String(candidate.node_id || '').trim()
             const laid = baked
-              ? await (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel)
+              ? await runSerialized(nodeDeployTails, String(candidate.node_id).trim(), () =>
+                  (ops.deployBakedKernel || deployBakedKernel)(projectRoot, candidate, target.kernel),
+                )
               : await (ops.materializeResolvedKernel || materializeResolvedKernel)(projectRoot, candidate, {
                   ...owner,
                   routing,
@@ -979,9 +1039,9 @@ export async function installKernelTargets({
             watchdog?.release?.(target.id, watchdogOwner)
           }
         }
-      }),
-    )
-  }
+      })
+    })
+  const items = await Promise.all(targets.map(installTarget))
   return report(items)
 }
 

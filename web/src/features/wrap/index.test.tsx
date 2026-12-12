@@ -7,6 +7,7 @@ import { ApiError } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
 import { formatCragReleaseLabel, WrapSamplePage } from './index'
 import {
+  cancelKernelInstall,
   installKernelTargets,
   pullKernelRelease,
   updateCragTargets,
@@ -35,6 +36,8 @@ const state = vi.hoisted(() => ({
     { 'cli-node': string[]; crag: string[]; craggemini?: string[] } | undefined,
   values: [] as unknown[],
   cursor: 0,
+  refs: [] as { current: unknown }[],
+  refCursor: 0,
   buttons: [] as ButtonProps[],
   confirm: undefined as ConfirmProps | undefined,
   invalidateQueries: vi.fn(),
@@ -42,6 +45,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock('react', async (importOriginal) => ({
   ...(await importOriginal<typeof import('react')>()),
+  useRef: (initial: unknown) => {
+    const index = state.refCursor++
+    return (state.refs[index] ??= { current: initial })
+  },
   useState: (initial: unknown) => {
     const index = state.cursor++
     if (index >= state.values.length)
@@ -154,6 +161,7 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
 })
 vi.mock('./queries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./queries')>()),
+  cancelKernelInstall: vi.fn(),
   installKernelTargets: vi.fn(),
   updateCragTargets: vi.fn(),
   pullKernelRelease: vi.fn(),
@@ -164,6 +172,7 @@ vi.mock('sonner', () => ({
 
 function render(vm: Partial<Vm> = {}, otherVms: Vm[] = []) {
   state.cursor = 0
+  state.refCursor = 0
   state.buttons.length = 0
   state.confirm = undefined
   state.vms = [
@@ -186,6 +195,7 @@ beforeEach(() => {
   state.cragPin = { tag: 'payload-2026.11.21-crag-3.1.12' }
   state.versions = undefined
   state.values = []
+  state.refs = []
   state.cursor = 0
   state.buttons = []
   state.confirm = undefined
@@ -337,9 +347,7 @@ it('pauses a bulk installation when the first slot result is unconfirmed', async
   vi.mocked(installKernelTargets).mockRejectedValueOnce(
     new ApiError('无法确认安装结果', 0, 'kernel_install_unconfirmed')
   )
-  const otherVms: Vm[] = [
-    { id: 'vm-next', resolved_dataplane: 'crag', runtime_type: 'docker' },
-  ]
+  const otherVms = bulkCragSlots()
   render({}, otherVms)
   const button = state.buttons.find(
     (entry) => entry['aria-label'] === '把 CRAG 更新到全部槽位'
@@ -352,13 +360,98 @@ it('pauses a bulk installation when the first slot result is unconfirmed', async
   await vi.waitFor(() =>
     expect(render({}, otherVms)).toContain('当前槽位结果未确认')
   )
-  expect(installKernelTargets).toHaveBeenCalledExactlyOnceWith([
+  expect(vi.mocked(installKernelTargets).mock.calls[0]?.[0]).toEqual([
     {
       id: 'vm-old',
       kernel: 'crag',
       payload_tag: 'payload-2026.11.16-crag-3.0.8',
     },
   ])
+  expect(
+    vi.mocked(installKernelTargets).mock.calls.map(([targets]) => targets[0].id)
+  ).toEqual(['vm-old', ...otherVms.slice(0, 15).map(({ id }) => id)])
+  expect(toast.success).not.toHaveBeenCalled()
+})
+
+function bulkCragSlots(): Vm[] {
+  return Array.from({ length: 17 }, (_, index) => ({
+    id: `vm-next-${index + 1}`,
+    resolved_dataplane: 'crag',
+    runtime_type: 'docker',
+  }))
+}
+
+function confirmBulkInstall(otherVms: Vm[]) {
+  render({}, otherVms)
+  const button = state.buttons.find(
+    (entry) => entry['aria-label'] === '把 CRAG 更新到全部槽位'
+  )
+  expect(button?.disabled).toBe(false)
+  button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  render({}, otherVms)
+  expect(state.confirm?.open).toBe(true)
+  state.confirm?.handleConfirm?.()
+}
+
+it('submits up to sixteen single-slot jobs at once and continues as they settle', async () => {
+  const otherVms = bulkCragSlots()
+  const submit = vi.mocked(installKernelTargets).getMockImplementation()!
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let active = 0
+  let peak = 0
+  vi.mocked(installKernelTargets).mockImplementation(async (targets) => {
+    peak = Math.max(peak, ++active)
+    await blocked
+    active--
+    return submit(targets)
+  })
+  confirmBulkInstall(otherVms)
+  expect(render({}, otherVms)).toContain('正在安装 16/18')
+  expect(installKernelTargets).toHaveBeenCalledTimes(16)
+  release()
+  await vi.waitFor(() =>
+    expect(render({}, otherVms)).toContain('已完成：18 台成功')
+  )
+  expect(peak).toBe(16)
+  expect(installKernelTargets).toHaveBeenCalledTimes(18)
+  expect(
+    vi
+      .mocked(installKernelTargets)
+      .mock.calls.every(([targets]) => targets.length === 1)
+  ).toBe(true)
+})
+
+it('force cancel requests cancellation for every in-flight slot and never submits the remainder', async () => {
+  const otherVms = bulkCragSlots()
+  const submit = vi.mocked(installKernelTargets).getMockImplementation()!
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  vi.mocked(installKernelTargets).mockImplementation(async (targets) => {
+    await blocked
+    return submit(targets)
+  })
+  vi.mocked(cancelKernelInstall)
+    .mockReset()
+    .mockRejectedValueOnce(new Error('request not confirmed'))
+  confirmBulkInstall(otherVms)
+  render({}, otherVms)
+  const button = state.buttons.find((entry) => entry.children === '强制取消')
+  expect(button).toBeDefined()
+  button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  expect(vi.mocked(cancelKernelInstall).mock.calls).toEqual(
+    ['vm-old', ...otherVms.slice(0, 15).map(({ id }) => id)].map((id) => [id])
+  )
+  release()
+  await vi.waitFor(() => expect(render({}, otherVms)).toContain('2 台未提交'))
+  expect(installKernelTargets).toHaveBeenCalledTimes(16)
+  expect(toast.error).toHaveBeenCalledWith('已停止提交，部分取消请求未确认', {
+    description: 'request not confirmed',
+  })
   expect(toast.success).not.toHaveBeenCalled()
 })
 

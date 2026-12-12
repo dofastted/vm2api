@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import {
   installKernelTargets,
   releaseKernelInstallSafetyHold,
@@ -95,6 +96,26 @@ function fixture(t, patch = {}) {
   return { root, vm, home, run }
 }
 const target = (kernel = 'crag') => [{ id: 'vm-13', kernel }]
+
+function addSlots(root, vm, count) {
+  return Array.from({ length: count }, (_, index) => {
+    const id = `${vm.id}-${index + 1}`
+    const runtime = { ...vm.runtime, worker_run_dir: path.join(root, 'linux-private-run', id) }
+    const slot = { ...vm, id, runtime }
+    fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(slot))
+    return slot
+  })
+}
+
+function setInstallConcurrency(t, limit) {
+  const previous = process.env.KIN_KERNEL_INSTALL_CONCURRENCY
+  if (limit === undefined) delete process.env.KIN_KERNEL_INSTALL_CONCURRENCY
+  else process.env.KIN_KERNEL_INSTALL_CONCURRENCY = limit
+  t.after(() => {
+    if (previous === undefined) delete process.env.KIN_KERNEL_INSTALL_CONCURRENCY
+    else process.env.KIN_KERNEL_INSTALL_CONCURRENCY = previous
+  })
+}
 
 for (const kernel of ['crag', 'cli-node']) {
   for (const existing of [false, true]) {
@@ -219,6 +240,163 @@ test('versioned reinstall refuses stale caches before stopping and prevents comp
   const success = await install('v1.2.3')
   assert.equal(success.ok, true, JSON.stringify(success))
   assert.equal(getVm(root, vm.id).kernel_installation.version, '1.2.3')
+})
+
+for (const [limit, count, expectedPeak] of [
+  [undefined, 20, 16],
+  ['1', 20, 1],
+]) {
+  test(`kernel install batch has concurrency ${expectedPeak} and returns target order`, async (t) => {
+    setInstallConcurrency(t, limit)
+    const { root, vm } = fixture(t)
+    const targets = [vm, ...addSlots(root, vm, count - 1)].map(({ id }) => ({ id, kernel: 'cli-node' }))
+    const life = lifecycle(root)
+    let active = 0
+    let peak = 0
+    const completed = []
+    const anotherFinished = Promise.withResolvers()
+    const startedAt = performance.now()
+    const result = await installKernelTargets({
+      projectRoot: root,
+      targets,
+      ops: {
+        ...life.ops,
+        async stopSlot(current) {
+          peak = Math.max(peak, ++active)
+          await sleep(50)
+          return life.ops.stopSlot(current)
+        },
+        async startSlotReady(current) {
+          await sleep(50)
+          if (expectedPeak > 1 && current.id === vm.id) {
+            await Promise.race([anotherFinished.promise, sleep(500)])
+          }
+          active--
+          completed.push(current.id)
+          if (current.id !== vm.id) anotherFinished.resolve()
+          return life.ops.startSlotReady(current)
+        },
+      },
+    })
+    const elapsed = performance.now() - startedAt
+    t.diagnostic(`${count} slots: ${elapsed.toFixed(0)}ms, peak ${peak}`)
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(peak, expectedPeak)
+    assert.deepEqual(
+      result.items.map(({ id }) => id),
+      targets.map(({ id }) => id),
+    )
+    if (expectedPeak > 1) {
+      assert.notDeepEqual(
+        completed,
+        targets.map(({ id }) => id),
+      )
+      assert.ok(elapsed < 1700, `parallel batch took ${elapsed.toFixed(0)}ms vs at least 2000ms serial`)
+    }
+  })
+}
+
+test('independent installs share kernel cache and exclude pulls until the last install leaves', async (t) => {
+  setInstallConcurrency(t, '2')
+  const { root, vm } = fixture(t)
+  const [other, queued] = addSlots(root, vm, 2)
+  fs.writeFileSync(path.join(root, 'share/wrap-cli/RELEASE.json'), JSON.stringify({ version: '1.2.3', tag: 'v1.2.3' }))
+  const gates = new Map(
+    [vm, other, queued].map(({ id }) => [
+      id,
+      {
+        entered: Promise.withResolvers(),
+        release: Promise.withResolvers(),
+      },
+    ]),
+  )
+  const life = lifecycle(root, {
+    async startSlotReady(current) {
+      const gate = gates.get(current.id)
+      gate.entered.resolve()
+      await gate.release.promise
+      return { ok: true, rust_ok: true }
+    },
+  })
+  const install = ({ id }) =>
+    installKernelTargets({
+      projectRoot: root,
+      targets: [{ id, kernel: 'cli-node', expected_tag: 'v1.2.3' }],
+      ops: life.ops,
+    })
+  const pull = () =>
+    pullKernelRelease(
+      root,
+      { kernel: 'cli-node' },
+      {
+        fetchImpl: async (url) =>
+          String(url).includes('/assets/')
+            ? new Response(null, { status: 404 })
+            : Response.json({
+                tag_name: 'v1.2.4',
+                assets: ['kin-kernel', 'cli-node'].map((name, index) => ({
+                  name,
+                  url: `https://api.github.com/repos/dofastted/vm2api/releases/assets/${index + 1}`,
+                })),
+              }),
+      },
+    )
+  const installs = [install(vm), install(other), install(queued)]
+  try {
+    const reached = ({ id }, index) =>
+      Promise.race([
+        gates.get(id).entered.promise.then(() => id),
+        installs[index].then((report) => report.items[0].code),
+      ])
+    assert.deepEqual(await Promise.all([reached(vm, 0), reached(other, 1)]), [vm.id, other.id])
+    assert.equal(await Promise.race([gates.get(queued.id).entered.promise.then(() => true), sleep(20, false)]), false)
+    assert.equal((await pull()).code, 'kernel_pull_busy')
+    gates.get(vm.id).release.resolve()
+    assert.equal((await installs[0]).ok, true)
+    assert.equal(await reached(queued, 2), queued.id)
+    gates.get(queued.id).release.resolve()
+    assert.equal((await installs[2]).ok, true)
+    assert.equal((await pull()).code, 'kernel_pull_busy')
+  } finally {
+    for (const { release } of gates.values()) release.resolve()
+    await Promise.all(installs)
+  }
+  assert.equal((await installs[1]).ok, true)
+  assert.notEqual((await pull()).code, 'kernel_pull_busy')
+})
+
+test('cluster kernel uploads serialize only on the same node', async (t) => {
+  setInstallConcurrency(t, '3')
+  const { root, vm } = fixture(t, { node_id: 'node-one' })
+  const [same, different] = addSlots(root, vm, 2)
+  patchVmRecord(root, different.id, (record) => {
+    record.node_id = 'node-two'
+  })
+  const activeByNode = new Map()
+  let sameNodeOverlap = false
+  let peakNodes = 0
+  const life = lifecycle(root, {
+    async deployBakedKernel(_root, candidate) {
+      const node = candidate.node_id
+      const active = activeByNode.get(node) || 0
+      if (active) sameNodeOverlap = true
+      activeByNode.set(node, active + 1)
+      peakNodes = Math.max(peakNodes, activeByNode.size)
+      await sleep(50)
+      const remaining = activeByNode.get(node) - 1
+      if (remaining) activeByNode.set(node, remaining)
+      else activeByNode.delete(node)
+      return { ok: true }
+    },
+  })
+  const result = await installKernelTargets({
+    projectRoot: root,
+    targets: [vm, same, different].map(({ id }) => ({ id, kernel: 'cli-node' })),
+    ops: life.ops,
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(sameNodeOverlap, false)
+  assert.equal(peakNodes, 2)
 })
 
 test('native switch stops before real replacement, writes candidate config and commits only after success', async (t) => {
@@ -355,12 +533,16 @@ for (const health of [{ ok: false }, { ok: true, rust_ok: false }, { ok: true, r
   })
 }
 
-for (const [label, health, recovered] of [
+for (const [label, health, recovered, fallback, damage] of [
   ['healthy idle pool', { internalTokenAuthenticated: true, ready_slots: 1, cli_pid: 0 }, true],
+  ['hard-link fallback restores old version', { internalTokenAuthenticated: true, ready_slots: 1 }, true, 'copy'],
+  ['hard-link fallback rejects a corrupt copy before stop', {}, false, 'corrupt'],
   ['unauthenticated', { internalTokenAuthenticated: false, ready_slots: 1, cli_pid: 0 }, false],
   ['not ready', { internalTokenAuthenticated: true, ready_slots: 0, cli_pid: 0 }, false],
   ['license invalid', { internalTokenAuthenticated: true, ready_slots: 1, license_valid: false, cli_pid: 0 }, false],
   ['recovering', { internalTokenAuthenticated: true, ready_slots: 1, recovering: true, cli_pid: 0 }, false],
+  ['missing changed backup member', {}, false, null, 'missing'],
+  ['tampered live unchanged member', {}, false, null, 'tampered'],
 ]) {
   test(`failed pinned CRAG update verifies rollback readiness (${label})`, async (t) => {
     const previous = { kernel: 'crag', version: '3.1.2', installed_at: '2026-11-16T00:00:00Z' }
@@ -373,17 +555,69 @@ for (const [label, health, recovered] of [
     assert.equal(materializeResolvedKernel(root, vm).ok, true)
     const manifest = path.join(home, '.kin', 'crag-v2', 'manifest.json')
     const oldManifest = fs.readFileSync(manifest)
+    const claudeRel = 'claude-code-2.1.321/claude'
+    const claude = path.join(path.dirname(manifest), claudeRel)
+    const claudeStat = () => {
+      const { ino, ctimeNs, mtimeNs } = fs.statSync(claude, { bigint: true })
+      return { ino, ctimeNs, mtimeNs }
+    }
+    const claudeBefore = claudeStat()
+    const { uid, gid } = fs.statSync(claude)
+    const member = 'crag-v2.payload.enc'
+    const isBackupMember = (file) =>
+      typeof file === 'string' && file.includes('/crag-rollback-') && path.basename(file) === member
+    let openedBackup = false
+    if (recovered || fallback) {
+      const open = fs.openSync
+      t.mock.method(fs, 'openSync', (file, ...args) => {
+        if (isBackupMember(file)) openedBackup = true
+        return open(file, ...args)
+      })
+    }
+    if (fallback) {
+      const link = fs.linkSync
+      t.mock.method(fs, 'linkSync', (src, dest) => {
+        if (isBackupMember(dest)) throw Object.assign(new Error('link unavailable'), { code: 'EXDEV' })
+        return link(src, dest)
+      })
+    }
+    if (fallback === 'corrupt') {
+      const copy = fs.copyFileSync
+      t.mock.method(fs, 'copyFileSync', (src, dest, ...args) => {
+        copy(src, dest, ...args)
+        if (isBackupMember(dest)) fs.appendFileSync(dest, 'corrupt')
+      })
+    }
     const registration = path.join(cragLicenseDirectory(root, vm), 'registration.code')
     const oldGrant = fs.readFileSync(registration)
     const pkg = seedEncryptedPackage(root, { revision: 'candidate' })
-    const newManifest = fs.readFileSync(path.join(pkg, 'manifest.json'))
+    const candidateManifest = path.join(pkg, 'manifest.json')
+    const parsed = JSON.parse(fs.readFileSync(candidateManifest))
+    parsed.sha256[claudeRel] = JSON.parse(oldManifest).sha256[claudeRel]
+    fs.copyFileSync(claude, path.join(pkg, claudeRel))
+    fs.writeFileSync(candidateManifest, JSON.stringify(parsed))
+    const newManifest = fs.readFileSync(candidateManifest)
     assert.notDeepEqual(newManifest, oldManifest)
     let starts = 0
     let stops = 0
+    let prepared
+    let backupPkg
     const life = lifecycle(root, {
       describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104', version: '3.1.3' }],
+      materializeResolvedKernel(project, candidate, options) {
+        return materializeResolvedKernel(project, candidate, { ...options, uid, gid })
+      },
       stopSlot(current) {
         assert.equal(current.id, vm.id)
+        if (!stops) {
+          const backup = getVm(root, vm.id).kernel_operation.rollback_package
+          backupPkg = path.join(root, 'vms', vm.id, backup, 'package')
+          assert.deepEqual(fs.readdirSync(backupPkg).sort(), ['crag-v2', member, 'manifest.json'])
+          assert.deepEqual(claudeStat(), claudeBefore)
+          const saved = fs.statSync(path.join(backupPkg, member), { bigint: true })
+          const live = fs.statSync(path.join(path.dirname(manifest), member), { bigint: true })
+          prepared = { linked: saved.dev === live.dev && saved.ino === live.ino, hashed: openedBackup }
+        }
         assert.equal(getVm(root, vm.id).status, stops++ === 0 ? 'running' : 'stopped')
         return { ok: true }
       },
@@ -393,6 +627,9 @@ for (const [label, health, recovered] of [
         assert.equal(record.schedulable, false)
         if (++starts === 1) {
           assert.deepEqual(fs.readFileSync(manifest), newManifest)
+          assert.deepEqual(claudeStat(), claudeBefore)
+          if (damage === 'missing') fs.unlinkSync(path.join(backupPkg, member))
+          if (damage === 'tampered') fs.appendFileSync(claude, 'tampered')
           return { ok: false, code: 'kernel_health_timeout' }
         }
         assert.deepEqual(fs.readFileSync(manifest), oldManifest)
@@ -410,16 +647,27 @@ for (const [label, health, recovered] of [
       targets: [{ ...target()[0], expected_tag: 'v1.4.104' }],
       ops: life.ops,
     })
-    assert.equal(starts, 2, JSON.stringify(result))
+    if (fallback === 'corrupt') {
+      assert.equal(result.items[0].code, 'crag_rollback_unverified')
+      assert.equal(openedBackup, true)
+      assert.equal(stops, 0)
+      assert.equal(getVm(root, vm.id).status, 'running')
+      assert.deepEqual(fs.readFileSync(manifest), oldManifest)
+      return
+    }
+    if (recovered) assert.deepEqual(prepared, { linked: !fallback, hashed: true })
+    assert.equal(starts, damage ? 1 : 2, JSON.stringify(result))
     assert.equal(result.ok, false, 'the requested version never became ready')
     assert.equal(result.items[0].code, 'kernel_health_timeout')
     assert.equal(result.items[0].rolled_back, recovered)
     assert.equal(result.items[0].stopped, !recovered)
-    assert.equal(stops, recovered ? 2 : 3)
+    assert.equal(stops, recovered || damage ? 2 : 3)
     assert.deepEqual(fs.readFileSync(registration), oldGrant)
-    assert.deepEqual(fs.readFileSync(manifest), oldManifest)
+    assert.deepEqual(fs.readFileSync(manifest), damage ? newManifest : oldManifest)
+    if (damage !== 'tampered') assert.deepEqual(claudeStat(), claudeBefore)
     const saved = getVm(root, vm.id)
-    assert.deepEqual(saved.kernel_installation, previous)
+    if (damage) assert.equal(saved.kernel_installation.version, '3.1.3')
+    else assert.deepEqual(saved.kernel_installation, previous)
     assert.equal(saved.schedulable, recovered)
     assert.equal(saved.status, recovered ? 'running' : 'stopped')
     if (recovered) assert.equal(saved.kernel_operation, undefined)
@@ -673,6 +921,50 @@ test('a pinned CRAG install verifies runtime admission before authorizing, stopp
   })
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.deepEqual(events, ['verify', 'admit', 'verify', 'bind', 'verify', 'stop', 'health', 'release'])
+})
+
+test('pinned CRAG targets serialize Authority install authorization without serializing admission', async (t) => {
+  setInstallConcurrency(t, '2')
+  const { root, vm } = fixture(t)
+  const [other] = addSlots(root, vm, 1)
+  let admitted = 0
+  let peakAdmission = 0
+  let busy = false
+  const authorized = new Set()
+  configureCragRuntimeAdmission(root, async (_desired, _options, run) => {
+    peakAdmission = Math.max(peakAdmission, ++admitted)
+    try {
+      return await run()
+    } finally {
+      admitted--
+    }
+  })
+  t.after(() => configureCragRuntimeAdmission(root))
+  const result = await installKernelTargets({
+    projectRoot: root,
+    targets: [vm, other].map(({ id }) => ({ id, kernel: 'crag', expected_tag: 'v1.4.104' })),
+    cragSubscription: {
+      async authorizeInstall(desired) {
+        if (busy) throw Object.assign(new Error('Authority is busy'), { code: 'crag_subscription_busy' })
+        busy = true
+        try {
+          await sleep(40)
+          activateFixture(root, desired)
+          authorized.add(desired.id)
+        } finally {
+          busy = false
+        }
+      },
+    },
+    ops: lifecycle(root, {
+      describeKernelCatalog: () => [{ id: 'crag', ready: true, release_tag: 'v1.4.104' }],
+      checkCragLicense: (_root, desired) =>
+        authorized.has(desired.id) ? { ok: true } : { ok: false, code: 'license_required' },
+    }).ops,
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual([...authorized], [vm.id, other.id])
+  assert.equal(peakAdmission, 2)
 })
 
 for (const [label, reissue, expected] of [
@@ -1325,7 +1617,7 @@ test('VM lock and watchdog drain complete before stop; newer credentials are pre
   assert.equal(getVm(root, vm.id).claude.account_uuid, 'newer-account')
 })
 
-test('a failed stop leaves the previous record and package untouched and releases the watchdog', async (t) => {
+test('a restarted slot leaves the previous record and package untouched and releases the watchdog', async (t) => {
   const { root, vm, home } = fixture(t)
   const before = fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`))
   let released = false
@@ -1339,7 +1631,10 @@ test('a failed stop leaves the previous record and package untouched and release
       },
     },
     ops: {
-      stopSlot: () => ({ ok: false, error: 'stop denied' }),
+      stopSlot(_vm, opts) {
+        assert.equal(opts?.nonBlockingDocker, true, 'the primary install stop must opt in')
+        return { ok: false, code: 'slot_restarted_during_stop', error: '停机期间槽位被重新启动，已放弃本次操作' }
+      },
       materializeResolvedKernel() {
         assert.fail('cannot replace a running kernel')
       },
@@ -1347,9 +1642,12 @@ test('a failed stop leaves the previous record and package untouched and release
   })
   assert.equal(result.ok, false)
   assert.equal(result.items[0].stopped, false)
-  assert.equal(result.items[0].code, 'kernel_stop_failed')
+  assert.equal(result.items[0].code, 'slot_restarted_during_stop')
+  assert.equal(result.items[0].error, '停机期间槽位被重新启动，已放弃本次操作')
   assert.equal(released, true)
   const saved = getVm(root, vm.id)
+  assert.equal(saved.status, 'running')
+  assert.notEqual(saved.runtime.stopped, true)
   for (const [key, value] of Object.entries(JSON.parse(before))) assert.deepEqual(saved[key], value)
   assert.equal(saved.kernel_operation, undefined)
   assert.equal(saved.schedule_hold, undefined)
@@ -1769,14 +2067,19 @@ test('reinstalling CRAG preserves native telemetry settings when telemetry_disab
 })
 
 test('batch cancel aborts remaining queued targets without touching subsequent VMs', async (t) => {
+  setInstallConcurrency(t, '2')
   const { root, vm: vm1 } = fixture(t, { id: 'vm-batch-1' })
-  const vm2 = { ...vm1, id: 'vm-batch-2', name: 'batch-2' }
-  fs.writeFileSync(path.join(root, 'vms', `${vm2.id}.json`), JSON.stringify(vm2))
+  const [locked, queued] = addSlots(root, vm1, 2)
+  const releaseLock = Promise.withResolvers()
+  const releaseQueuedLock = Promise.withResolvers()
+  const lock = withVmLock(path.join(root, 'vms', `${locked.id}.json`), () => releaseLock.promise)
+  const queuedLock = withVmLock(path.join(root, 'vms', `${queued.id}.json`), () => releaseQueuedLock.promise)
   let releaseStop
   const stopping = new Promise((resolve) => (releaseStop = resolve))
   let stopEntered
   const entered = new Promise((resolve) => (stopEntered = resolve))
   const touched = []
+  const materialized = []
   const life = lifecycle(root, {
     async stopSlot(current) {
       touched.push(current.id)
@@ -1786,13 +2089,14 @@ test('batch cancel aborts remaining queued targets without touching subsequent V
       }
       return { ok: true, runtime: { ...current.runtime, stopped: true } }
     },
+    materializeResolvedKernel(project, candidate, options) {
+      materialized.push(candidate.id)
+      return materializeResolvedKernel(project, candidate, options)
+    },
   })
   const running = installKernelTargets({
     projectRoot: root,
-    targets: [
-      { id: vm1.id, kernel: 'cli-node' },
-      { id: vm2.id, kernel: 'cli-node' },
-    ],
+    targets: [vm1, locked, queued].map(({ id }) => ({ id, kernel: 'cli-node' })),
     ops: life.ops,
   })
   await entered
@@ -1800,12 +2104,29 @@ test('batch cancel aborts remaining queued targets without touching subsequent V
   assert.equal(cancelled.ok, true)
   assert.equal(cancelled.batch, true)
   releaseStop()
-  const result = await running
+  releaseLock.resolve()
+  let result
+  try {
+    result = await Promise.race([running, sleep(800, null)])
+    assert.ok(result, 'cancelled semaphore waiter must not acquire its VM lock')
+  } finally {
+    releaseQueuedLock.resolve()
+    await Promise.all([lock, queuedLock, running])
+  }
   assert.equal(result.ok, false)
-  assert.equal(result.items.length, 2)
-  assert.equal(result.items[0].code, 'kernel_install_cancelled')
-  assert.equal(result.items[1].code, 'kernel_install_cancelled')
+  assert.deepEqual(
+    result.items.map(({ code }) => code),
+    Array(3).fill('kernel_install_cancelled'),
+  )
+  assert.deepEqual(
+    result.items.slice(1).map(({ stopped }) => stopped),
+    [false, false],
+  )
   assert.deepEqual(touched, [vm1.id])
+  assert.deepEqual(
+    materialized.filter((id) => id !== vm1.id),
+    [],
+  )
   assert.deepEqual(cancelAllKernelInstalls(), [])
 })
 

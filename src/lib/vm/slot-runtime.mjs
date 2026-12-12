@@ -115,7 +115,7 @@ export async function stopSlot(vm, opts = {}) {
     }
   }
   if (vm?.desktop?.enabled === true) await quietDesktop(vm, stopSlotDesktop)
-  return slotHost(vm).stop(vm)
+  return slotHost(vm).stop(vm, opts)
 }
 
 /** Destroy the slot container. Used only by explicit reset / delete. */

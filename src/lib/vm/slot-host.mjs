@@ -278,7 +278,7 @@ const LOCAL_HOST = Object.freeze({
   },
   start: (vm, projectRoot, opts) => startVmRuntime(vm, projectRoot, opts),
   reload: (vm, projectRoot, opts) => reloadSlotWorker(vm, projectRoot, opts),
-  stop: (vm) => stopVmRuntime(vm),
+  stop: (vm, opts) => stopVmRuntime(vm, opts),
   destroy: (vm, opts) => destroyVmRuntime(vm, opts),
   setProxyEgressEnabled: async (vm, projectRoot, enabled) => {
     if (isCodexVm(vm)) {
