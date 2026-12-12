@@ -18,7 +18,7 @@ UDP/QUIC 被槽位出口规则丢弃，不会旁路泄露）。面板槽位详�
 - 面板：槽位详情 →「桌面」页签（与「运维」同级，仅管理员）→ 打开开关，再点「打开桌面」。
 - API：`POST /api/panel/vms/:id/desktop` `{"enabled": true}`；建槽时 `POST /api/panel/vms/create` 带 `"desktop": true`。
 
-只有管理员可用（浏览器资料里有登录态）。GPT 槽、KVM 槽、macOS 原生节点不支持。
+只有管理员可用（浏览器资料里有登录态）。已有 Docker 容器的 GPT 槽可从详情页手动启用桌面。默认宿主机模式（包括仅标记为 Docker 的 GPT 槽）、KVM 槽、macOS 原生节点不支持。
 
 ## 设计要点
 

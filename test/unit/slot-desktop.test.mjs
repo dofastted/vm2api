@@ -105,7 +105,12 @@ test('desktop is refused for slots without a docker netns', () => {
   const kvm = { id: 'vm-2', runtime: { type: 'kvm' } }
   assert.equal(isCodexVm(codex), true)
   assert.equal(isKvmRuntime(kvm), true)
-  assert.equal(desktopUnsupported(codex).code, 'no_container')
+  const docker = { ...codex, runtime: { type: 'docker' } }
+  const required = { env: { KIN_CODEX_REQUIRE_VM: '1' } }
+  assert.equal(desktopUnsupported(docker, { env: {} }).code, 'no_container')
+  assert.equal(desktopUnsupported(docker, required), null)
+  assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'host' } }, required).code, 'no_container')
+  assert.equal(desktopUnsupported({ ...codex, runtime: { type: 'kvm' } }, required).code, 'kvm_unsupported')
   assert.equal(desktopUnsupported(kvm).code, 'kvm_unsupported')
   assert.equal(desktopUnsupported(null).code, 'vm_not_found')
   assert.equal(desktopUnsupported({ id: 'vm-3' }), null)

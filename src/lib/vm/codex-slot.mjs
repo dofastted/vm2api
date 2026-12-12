@@ -754,6 +754,7 @@ function stripStaleContainerFields(record, { oldType, migratedAt, installationId
   delete next.runtime_type
   delete next.container
   delete next.machine
+  delete next.desktop
   if (installationId) {
     next.codex = {
       ...(next.codex && typeof next.codex === 'object' ? next.codex : {}),
@@ -805,6 +806,12 @@ export async function migrateCodexSlotToHost(vm, deps = {}) {
     }
   }
 
+  if (vm.desktop && oldType === 'docker') {
+    // End the companion before dropping its network namespace. Migration is
+    // not deletion: retain the profile volume for a possible rollback.
+    const stopDesktop = deps.stopDesktop || (await import('./slot-desktop.mjs')).stopSlotDesktop
+    await stopDesktop(vm)
+  }
   let containerRemoved = false
   if (typeof deps.stopCodexKernel === 'function') {
     await deps.stopCodexKernel(vm.id)
