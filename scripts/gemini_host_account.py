@@ -411,6 +411,14 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
             "error_message": msg or "无法通过绑定代理连接 Google 上游",
             "http_status": 0,
         }
+    if _is_proxy_edge_response(status, payload):
+        # Non-JSON HTML 401/403 page from a proxy/edge layer (e.g. Google ÜberProxy in front of
+        # the sandbox endpoint). It says nothing about the account, so never derive eligibility.
+        return {
+            "error_code": "gemini_proxy_error",
+            "error_message": msg or f"上游代理或边缘节点拒绝请求 (HTTP {status})",
+            "http_status": 502,
+        }
     if status == 401:
         return {
             "error_code": "gemini_oauth_required",
@@ -962,6 +970,24 @@ _TOS_DISABLED_TEXT_RE = re.compile(
 _ACCOUNT_SUSPENDED_TEXT_RE = re.compile(
     r"\baccount\s+(?:has been\s+|is\s+)?(?:suspended|disabled|banned)\b", re.IGNORECASE
 )
+_PROXY_EDGE_PAGE_RE = re.compile(
+    r"<html|<!doctype|uberproxy|&uuml;berproxy|überproxy|cloudflare|cf-ray|just a moment",
+    re.IGNORECASE,
+)
+
+
+def _is_proxy_edge_response(status, payload):
+    """True for a non-JSON HTML 401/403 page from a proxy/edge layer.
+
+    get_json() stores non-JSON error bodies as ``_raw_error``; structured Google API errors
+    (``{"error": {...}}``) are never treated as proxy/edge responses.
+    """
+    if status not in (401, 403) or not isinstance(payload, dict):
+        return False
+    if isinstance(payload.get("error"), dict):
+        return False
+    raw = payload.get("_raw_error")
+    return isinstance(raw, str) and bool(_PROXY_EDGE_PAGE_RE.search(raw))
 
 
 def safe_google_validation_url(value):
@@ -1425,6 +1451,11 @@ def _fetch_available_models_request(
                     return last_status, last_data
                 req_timeout = max(4, min(timeout, int(remaining)))
             status, data = get_json(proxy_url, url, headers, body, timeout=req_timeout)
+            if base_idx > 0 and _is_proxy_edge_response(status, data):
+                # Fallback base sits behind a proxy/edge page (sandbox -> ÜberProxy 403):
+                # keep the primary endpoint's result instead of surfacing the HTML 403.
+                should_fallback_base = True
+                break
             last_status, last_data = status, data
             if status == 200:
                 parsed_names, _ = models(data)
@@ -1479,6 +1510,10 @@ def _fetch_quota_summary_request(
             project_body,
             timeout=req_timeout,
         )
+        if base_idx > 0 and _is_proxy_edge_response(status, data):
+            # Same as fetchAvailableModels: a fallback proxy/edge page must not replace the
+            # primary endpoint's 429/5xx with a 403 that would be read as an account verdict.
+            continue
         last_status, last_data = status, data
         if status == 200 or status in (401, 403):
             return status, data
@@ -1858,6 +1893,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                 assist_base = fb_base
                 assist_status, assist_data = fb_status, fb_data
                 break
+            if _is_proxy_edge_response(fb_status, fb_data):
+                continue
             if fb_status in (401, 403, 429):
                 assist_status, assist_data = fb_status, fb_data
                 break
