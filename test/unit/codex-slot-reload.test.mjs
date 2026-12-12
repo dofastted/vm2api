@@ -211,6 +211,7 @@ test('migrateCodexSlotToHost removes legacy shell container, preserves installat
     codex_kernel: true,
     status: 'running',
     proxy: { id: 'px-1', host: '203.0.113.9', port: 1080, url: 'socks5h://203.0.113.9:1080' },
+    desktop: { enabled: true },
     stats: { requests: 42 },
     machine: { memory: '1g', vcpus: 1 },
     runtime: { type: 'docker', container: 'kin-vm-codex-mig', pid: 999, network: 'kin-eg-px-1' },
@@ -221,6 +222,7 @@ test('migrateCodexSlotToHost removes legacy shell container, preserves installat
   const calls = []
   let receivedPreserve = null
   const migrated = await migrateCodexSlotToHost(vm, {
+    stopDesktop: async () => { calls.push('desktop') },
     projectRoot: root,
     now: () => '2026-12-03T12:00:00.000Z',
     stopContainer: async () => {
@@ -245,7 +247,8 @@ test('migrateCodexSlotToHost removes legacy shell container, preserves installat
   assert.equal(migrated.already_host, false)
   assert.equal(migrated.previous_runtime, 'docker')
   assert.equal(migrated.container_removed, true)
-  assert.deepEqual(calls, ['stop', 'destroy'])
+  assert.deepEqual(calls, ['desktop', 'stop', 'destroy'])
+  assert.equal(migrated.vm.desktop, undefined)
   assert.equal(receivedPreserve, legacyInstallId)
   assert.equal(migrated.installation_id, legacyInstallId)
   assert.equal(migrated.installation_id_preserved, true)
