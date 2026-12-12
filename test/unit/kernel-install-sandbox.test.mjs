@@ -111,6 +111,13 @@ test('policy suspension is idempotent and refuses uncertain Docker state rather 
     [
       (argv) => {
         assert.equal(argv[1], 'inspect')
+        return { ok: true, stdout: output([]).slice(0, -64) }
+      },
+      false,
+    ],
+    [
+      (argv) => {
+        assert.equal(argv[1], 'inspect')
         return { ok: false, code: 1, stderr: 'Error: No such object: kin-13' }
       },
       true,

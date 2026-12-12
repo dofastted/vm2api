@@ -1100,13 +1100,14 @@ test('panel-routes reset-fingerprint preserves physical guest_machine_id and cre
       'reset-fingerprint must keep physical guest_machine_id',
     )
     assert.equal(fs.readFileSync(path.join(slotDir, 'machine-id'), 'utf8').trim(), physicalMid)
-    assert.notEqual(
-      afterReset.machine_profile.device_id,
-      initialProfile.device_id,
-      'reset-fingerprint must reseed profile',
-    )
-    const kernelAfterReset = JSON.parse(fs.readFileSync(path.join(slotDir, 'run', 'kernel.json'), 'utf8'))
-    assert.equal(kernelAfterReset.machine_profile.device_id, afterReset.machine_profile.device_id)
+    // KVM keeps its physical identity and must not inherit a synthetic slot profile.
+    assert.equal(afterReset.machine_profile, undefined)
+    assert.equal(afterReset.machine_profile_opt_in, undefined)
+    const kernelPath = path.join(slotDir, 'run', 'kernel.json')
+    const kernelAfterReset = JSON.parse(fs.readFileSync(kernelPath, 'utf8'))
+    assert.equal(kernelAfterReset.machine_profile, undefined)
+    // Seed a stale profile so credential/clear still has to remove it independently.
+    fs.writeFileSync(kernelPath, JSON.stringify({ ...kernelAfterReset, machine_profile: initialProfile }))
 
     const reqClear = Readable.from([])
     reqClear.method = 'POST'
@@ -1327,7 +1328,7 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
       active: true,
     })
 
-    // Both downstream readers (scheduler-runtime & availability) must still see the active quota park.
+    // Availability respects the local park; Rust gates soft quotas from utilization, not a hard cooldown.
     const avail = evaluateAccount({ vm, now })
     assert.equal(avail.accept, false)
     assert.equal(avail.key, 'cool')
@@ -1343,9 +1344,9 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
     })
     const tel = schedRuntime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:vm-m1')
     assert.ok(tel)
-    assert.equal(tel.schedulable, false)
-    assert.equal(tel.temp_unschedulable_until_ms, quotaUntil)
-    assert.equal(tel.temp_unschedulable_reason, 'quota_5h')
+    assert.equal(tel.schedulable, true)
+    assert.equal(tel.temp_unschedulable_until_ms, 0)
+    assert.equal(tel.temp_unschedulable_reason, null)
 
     // 2. Legacy skewed record: top-level quota park + claude auth cooldown -> refresh drops auth cooldown & preserves quota park on both mirrors
     vm.temp_unschedulable_until = quotaUntil
@@ -1815,11 +1816,7 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
       'resetSessionState must keep credentials.json',
     )
     assert.equal(fs.existsSync(path.join(home, '.claude.json')), true, 'resetSessionState must keep .claude.json')
-    assert.equal(
-      fs.existsSync(panelWorkerCredentialPath(home)),
-      true,
-      'resetSessionState must keep panel credentials',
-    )
+    assert.equal(fs.existsSync(panelWorkerCredentialPath(home)), true, 'resetSessionState must keep panel credentials')
     assert.equal(
       fs.existsSync(path.join(claudeDir, 'crag-v3-continuations')),
       false,

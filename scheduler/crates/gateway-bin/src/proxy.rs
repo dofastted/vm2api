@@ -467,15 +467,11 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 3c. Anonymous liveness stays local and minimal. Credential-bearing diagnostics and
     // metadata are proxied to Node so its shared authentication boundary validates them.
-    if method == Method::GET
-        && path == "/health"
-        && extract_api_key_token(req.headers()).is_none()
+    if method == Method::GET && path == "/health" && extract_api_key_token(req.headers()).is_none()
     {
         return handle_public_health(false);
     }
-    if method == Method::GET
-        && path == "/v1/meta"
-        && extract_api_key_token(req.headers()).is_none()
+    if method == Method::GET && path == "/v1/meta" && extract_api_key_token(req.headers()).is_none()
     {
         return localized_error_response(
             WireProtocol::OpenAiChat,
@@ -3741,14 +3737,12 @@ async fn run_responses_ws_session(
                 .unwrap_or(0);
             let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
-            dp.failover
-                .previous_responses()
-                .record(
-                    live_key.id.as_str(),
-                    warmup_id,
-                    parsed.directives,
-                    parsed.items,
-                );
+            dp.failover.previous_responses().record(
+                live_key.id.as_str(),
+                warmup_id,
+                parsed.directives,
+                parsed.items,
+            );
             let mut send_failed = false;
             for frame in frames {
                 if socket.send(WsMessage::Text(frame.into())).await.is_err() {

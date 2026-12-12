@@ -4157,7 +4157,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   })
   assert.equal(primeRes.ok, true)
 
-  // Step B: Send toxic request that triggers 403 permission_denied cooldown on Hop 1 and PoisonAbort on Hop 2.
+  // Step B: Identical proxy 403s get a transient cooldown; account-level 403 auth errors must retain theirs.
   const visited = []
   const toxicRes = await runner.run({
     requestId: 'l2-15a-toxic',
@@ -4174,8 +4174,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
           type: 'error',
           error: {
             type: 'permission_error',
-            code: 'toxic_forbidden_payload',
-            message: 'toxic request rejected identically across healthy slots',
+            code: 'proxy_edge_403',
+            message: 'proxy rejected request identically across healthy slots',
           },
         },
       }

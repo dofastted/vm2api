@@ -311,7 +311,7 @@ export function discardSlotContainer(vmId, { run = sh } = {}) {
   if (outcome.status !== 'found') {
     return {
       ok: false,
-      code: outcome.code || 'container_inspect_failed',
+      code: outcome.code === 'vm_container_identity_mismatch' ? outcome.code : 'container_inspect_failed',
       error: outcome.error || '检查容器状态失败，无法确认槽位已关机',
     }
   }
@@ -587,7 +587,11 @@ export function suspendVmRuntimeRestart(vm, { run = sh } = {}) {
   const outcome = inspectVmContainerOutcome(vm.id, { run })
   if (outcome.status === 'error') return { ok: false, code: 'kernel_restart_policy_failed', error: outcome.error }
   if (outcome.status === 'missing' || outcome.container.restartPolicy === 'no') return { ok: true }
-  const result = run(['docker', 'update', '--restart', 'no', outcome.container.name])
+  const { containerId } = outcome.container
+  if (!/^[a-f0-9]{64}$/.test(containerId || '')) {
+    return { ok: false, code: 'kernel_restart_policy_failed', error: 'Missing or invalid Docker container ID' }
+  }
+  const result = run(['docker', 'update', '--restart', 'no', containerId])
   return { ok: result.ok === true, code: result.ok ? undefined : 'kernel_restart_policy_failed', error: result.stderr }
 }
 

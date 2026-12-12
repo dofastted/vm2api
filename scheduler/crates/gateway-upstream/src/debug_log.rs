@@ -163,9 +163,8 @@ static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_CREDENTIALED_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@").unwrap());
-static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+").unwrap()
-});
+static RE_BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+").unwrap());
 static RE_SECRET_QUERY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)([?&](?:api[_-]?key|key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|secret|credential)=)[^&#"'\\\s]+"#,

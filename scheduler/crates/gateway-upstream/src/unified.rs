@@ -122,15 +122,15 @@ use gateway_proto::{
     RawSseGateInput, SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode,
     SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
     blocked_client_for, calibrate_upstream_count_tokens, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, estimate_calibrated_flat_input_tokens,
-    derive_principal_scoped_session_id,
-    evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    compute_policy_digest, compute_segment_digest, derive_principal_scoped_session_id,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
     parse_anthropic_inbound, resolve_outbound_session_id,
-    resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
-    unwrap_ws_response_envelope,
+    resolve_scheduler_session_identity_with_model, session_context_discriminator,
+    unwrap_ws_response_envelope, uuid_from_seed,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
@@ -571,12 +571,15 @@ struct StoredResponseTurn {
     stored_at: Instant,
 }
 
+type PreviousResponseKey = (String, String);
+type PreviousResponseEntries = (
+    HashMap<PreviousResponseKey, StoredResponseTurn>,
+    VecDeque<PreviousResponseKey>,
+);
+
 #[derive(Debug, Default)]
 pub struct PreviousResponseStore {
-    inner: Mutex<(
-        HashMap<(String, String), StoredResponseTurn>,
-        VecDeque<(String, String)>,
-    )>,
+    inner: Mutex<PreviousResponseEntries>,
 }
 
 impl PreviousResponseStore {
@@ -670,11 +673,7 @@ impl PreviousResponseStore {
     }
 
     /// Expands `req.passthrough.previous_response_id` in-place if cached in memory.
-    pub fn expand_into_request(
-        &self,
-        api_key_id: &str,
-        req: &mut NormalizedFlatRequest,
-    ) -> bool {
+    pub fn expand_into_request(&self, api_key_id: &str, req: &mut NormalizedFlatRequest) -> bool {
         let Some(prev_id) = req
             .passthrough
             .previous_response_id
@@ -700,7 +699,7 @@ impl PreviousResponseStore {
         true
     }
 
-    fn key(api_key_id: &str, response_id: &str) -> Option<(String, String)> {
+    fn key(api_key_id: &str, response_id: &str) -> Option<PreviousResponseKey> {
         let principal = api_key_id.trim();
         let response = response_id.trim();
         if principal.is_empty() || response.is_empty() {

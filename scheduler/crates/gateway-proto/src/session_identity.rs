@@ -2032,9 +2032,7 @@ pub fn resolve_scheduler_session_identity_with_model(
         .explicit_parent_session_id
         .and_then(sanitize_explicit_session_id);
     let scoped_explicit_parent = || {
-        explicit_parent.map(|parent| {
-            derive_principal_scoped_session_id(input.api_key_id, parent)
-        })
+        explicit_parent.map(|parent| derive_principal_scoped_session_id(input.api_key_id, parent))
     };
 
     // Tier 0: Gemini explicit `cachedContent` resource pin (account-scoped on Google API).
@@ -2615,7 +2613,10 @@ mod tests {
         assert_eq!(sub.session_id_source.as_deref(), Some("subagent"));
         let scoped_root = derive_principal_scoped_session_id("ak_1", "sess-explicit-123");
         assert_eq!(sub.parent_session_id.as_ref(), Some(&scoped_root));
-        assert_eq!(sub.session_id, derive_agent_session_id(&scoped_root, "agent-7"));
+        assert_eq!(
+            sub.session_id,
+            derive_agent_session_id(&scoped_root, "agent-7")
+        );
         assert_eq!(sub.audit_session_id.as_deref(), Some("sess-explicit-123"));
     }
 
@@ -2758,10 +2759,7 @@ mod tests {
         });
         assert_eq!(sub_res.session_id_source.as_deref(), Some("subagent"));
         let scoped_root = derive_principal_scoped_session_id("ak-1", "sess-main-shared");
-        assert_eq!(
-            sub_res.parent_session_id.as_ref(),
-            Some(&scoped_root)
-        );
+        assert_eq!(sub_res.parent_session_id.as_ref(), Some(&scoped_root));
         assert_ne!(sub_res.session_id, scoped_root);
     }
 

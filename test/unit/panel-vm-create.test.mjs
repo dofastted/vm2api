@@ -8,6 +8,7 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
+import { migrateCodexSlotToHost } from '../../src/lib/vm/codex-slot.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
@@ -81,7 +82,7 @@ test('tenant create rejects a VM id whose Docker runtime name aliases another re
 
   assert.equal(response.status, 409)
   assert.equal(fs.existsSync(path.join(root, 'vms', '001.json')), false)
-}
+})
 
 test('empty slot create preserves the name and option-looking ID without redrawing identity', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-option-id-'))
@@ -773,10 +774,23 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
       return { ok: true, host: true, engine: 'codex' }
     },
   })
+  const containerCalls = []
   // Override readBody dynamically by creating per-request handlers sharing the same project root.
   const invoke = async (method, urlPath, body = {}) => {
     const h = makeCreateHandler(root, body, proxyPool, null, {
       codexKernelOps,
+      migrateCodexSlotToHost: (vm, deps) =>
+        migrateCodexSlotToHost(vm, {
+          ...deps,
+          stopContainer: (slot) => {
+            containerCalls.push(['stop', slot.id])
+            return { ok: true, action: 'stopped' }
+          },
+          destroyContainer: (slot) => {
+            containerCalls.push(['destroy', slot.id])
+            return { ok: true, action: 'removed' }
+          },
+        }),
       requireSlotProxy: (vm) => ({ ok: true, proxyUrl: vm.proxy?.url || 'socks5://198.51.100.10:1080' }),
       probeLocalKvm: async () => {
         kvmProbes += 1
@@ -893,6 +907,10 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   const mig2 = await invoke('POST', `/api/panel/vms/${legacyId}/migrate-host`, {})
   assert.equal(mig2.status, 200)
   assert.equal(mig2.body.data.already_host, true)
+  assert.deepEqual(containerCalls, [
+    ['stop', legacyId],
+    ['destroy', legacyId],
+  ])
 })
 
 test('Codex ABI 2 single-writer: import, refresh (including reauthRequired->grantDead), clear and delete go through shared kernel ops', async (t) => {
