@@ -4342,12 +4342,23 @@ async fn execute_codex_account_op_with_failover(
                 {
                     Ok(Ok(bytes)) => bytes,
                     Ok(Err(e)) => {
+                        let is_to = matches!(
+                            e.kind,
+                            gateway_upstream::UpstreamTransportKind::Timeout
+                                | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                        );
+                        let st = if is_to { 504 } else { 502 };
+                        let code = if is_to {
+                            "worker_timeout"
+                        } else {
+                            "upstream_transport"
+                        };
                         if let Some(guard) = active_lease.take() {
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
                                 action_failure_report(
-                                    502,
-                                    Some("upstream_transport"),
+                                    st,
+                                    Some(code),
                                     Some(&e.to_string()),
                                     None,
                                     vm_exit_id.clone(),
@@ -4358,8 +4369,8 @@ async fn execute_codex_account_op_with_failover(
                         }
                         return Err(localized_error_response(
                             WireProtocol::OpenAiResponses,
-                            502,
-                            "upstream_transport",
+                            st,
+                            code,
                             e.to_string(),
                         ));
                     }
@@ -4489,13 +4500,20 @@ async fn execute_codex_account_op_with_failover(
                 last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_ref, qh));
             }
             Err(e) => {
+                let is_to = e.is_timeout();
+                let st = if is_to { 504 } else { 502 };
+                let code = if is_to {
+                    "worker_timeout"
+                } else {
+                    "upstream_transport"
+                };
                 if attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
                         guard.release_failure(
                             scheduler_proto::ReleaseOutcome::Error,
                             action_failure_report(
-                                502,
-                                Some("upstream_transport"),
+                                st,
+                                Some(code),
                                 Some(&e.to_string()),
                                 None,
                                 vm_exit_id.clone(),
@@ -4506,26 +4524,30 @@ async fn execute_codex_account_op_with_failover(
                     }
                     return Err(localized_error_response(
                         WireProtocol::OpenAiResponses,
-                        502,
-                        "upstream_transport",
+                        st,
+                        code,
                         e.to_string(),
                     ));
                 }
                 classify_action_failed_node(
                     node.node_key.clone(),
-                    502,
+                    st,
                     queue_recovered,
                     &node_attempt_counts,
                     &mut hard_exclude_nodes,
                     &mut transient_tried_nodes,
                 );
                 last_outcome = Some((
-                    StatusCode::BAD_GATEWAY,
+                    if is_to {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     HeaderMap::new(),
                     json!({
                         "error": {
                             "type": "api_error",
-                            "code": "upstream_transport",
+                            "code": code,
                             "message": e.to_string(),
                         }
                     }),
@@ -5179,11 +5201,17 @@ async fn handle_images_inner(
                     {
                         Ok(Ok(b)) => b,
                         Ok(Err(e)) => {
+                            let is_to = matches!(
+                                e.kind,
+                                gateway_upstream::UpstreamTransportKind::Timeout
+                                    | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                            );
+                            let st = if is_to { 504 } else { 502 };
                             if let Some(guard) = active_lease.take() {
                                 guard.release_failure(
                                     scheduler_proto::ReleaseOutcome::Error,
                                     action_failure_report(
-                                        502,
+                                        st,
                                         Some("gemini_inference_failed"),
                                         Some(&e.to_string()),
                                         None,
@@ -5195,7 +5223,7 @@ async fn handle_images_inner(
                             }
                             return localized_error_response(
                                 WireProtocol::OpenAiResponses,
-                                502,
+                                st,
                                 "gemini_inference_failed",
                                 e.to_string(),
                             );
@@ -5296,12 +5324,14 @@ async fn handle_images_inner(
                     last_outcome = Some((resp.status, resp.headers, parsed, vm_id, acct_id, qh));
                 }
                 Err(e) => {
+                    let is_to = e.is_timeout();
+                    let st = if is_to { 504 } else { 502 };
                     if attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
                                 action_failure_report(
-                                    502,
+                                    st,
                                     Some("gemini_inference_failed"),
                                     Some(&e.to_string()),
                                     None,
@@ -5313,21 +5343,25 @@ async fn handle_images_inner(
                         }
                         return localized_error_response(
                             WireProtocol::OpenAiResponses,
-                            502,
+                            st,
                             "gemini_inference_failed",
                             e.to_string(),
                         );
                     }
                     classify_action_failed_node(
                         node.node_key.clone(),
-                        502,
+                        st,
                         queue_recovered,
                         &node_attempt_counts,
                         &mut hard_exclude_nodes,
                         &mut transient_tried_nodes,
                     );
                     last_outcome = Some((
-                        StatusCode::BAD_GATEWAY,
+                        if is_to {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
                         HeaderMap::new(),
                         json!({
                             "error": {

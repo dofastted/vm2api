@@ -3285,3 +3285,323 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_drip_without_cutting_committed_stream()
+ {
+    use futures_util::stream;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let dir = temp_test_dir("gap_native_precommit_deadline");
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let non_stream_hits = Arc::new(AtomicUsize::new(0));
+    let non_stream_chunks = Arc::new(AtomicUsize::new(0));
+    let stream_hits = Arc::new(AtomicUsize::new(0));
+    let ns_hits_srv = Arc::clone(&non_stream_hits);
+    let ns_chunks_srv = Arc::clone(&non_stream_chunks);
+    let st_hits_srv = Arc::clone(&stream_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let ns_h = Arc::clone(&ns_hits_srv);
+            let ns_c = Arc::clone(&ns_chunks_srv);
+            let st_h = Arc::clone(&st_hits_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let ns_h = Arc::clone(&ns_h);
+                    let ns_c = Arc::clone(&ns_c);
+                    let st_h = Arc::clone(&st_h);
+                    async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        let is_stream_test = v.to_string().contains("committed-stream-test");
+                        if !is_stream_test {
+                            ns_h.fetch_add(1, Ordering::SeqCst);
+                            let drip = stream::unfold((), move |_| {
+                                let ns_c = Arc::clone(&ns_c);
+                                async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                    ns_c.fetch_add(1, Ordering::SeqCst);
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            b": keepalive\n\n",
+                                        ))),
+                                        (),
+                                    ))
+                                }
+                            });
+                            return Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(BodyExt::boxed(StreamBody::new(drip)))
+                                    .unwrap(),
+                            );
+                        }
+                        st_h.fetch_add(1, Ordering::SeqCst);
+                        let committed_sse = stream::unfold(0u8, |step| async move {
+                            match step {
+                                0 => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            b"data: {\"event_type\":\"interaction.start\"}\n\n",
+                                        ))),
+                                        1,
+                                    ))
+                                }
+                                1 => {
+                                    // Sleep longer than 120ms pre-commit deadline, well within 2000ms idle timeout
+                                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                                    let done = concat!(
+                                        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i-dl\",\"status\":\"completed\",\"outputs\":[{\"type\":\"text\",\"text\":\"ok\"}],\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":3}}}\n\n",
+                                        "data: [DONE]\n\n"
+                                    );
+                                    Some((
+                                        Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                            done.as_bytes(),
+                                        ))),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        });
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(BodyExt::boxed(StreamBody::new(committed_sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let fleet = FileBackedTestFleet::new(
+        data_dir.join("routing.json"),
+        json!({
+            "failover": {
+                "max_account_switches": 0,
+                "total_retry_deadline_ms": 120
+            },
+            "gemini": {
+                "official_forward": {
+                    "enabled": true,
+                    "base_url": format!("http://127.0.0.1:{port}/v1beta"),
+                    "header_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 2000
+                }
+            }
+        }),
+    );
+    let auth_store = TestAuthStore::new();
+    let log_sink = Arc::new(TestLogSink::default());
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gap-dl"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("gemini_env:env-dl"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("env-dl"),
+                provider: Provider::Google,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:env-dl"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("env-dl"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let gap_store = GoogleAiPlanStore::new(data_dir.clone(), None).unwrap();
+    gap_store
+        .save_credential(
+            "env-dl",
+            StoredGoogleAiPlanCredential {
+                access_token: "tok-dl".to_owned(),
+                refresh_token: "rt-dl".to_owned(),
+                expires_at_ms: current_time_ms() + 3_600_000,
+                dpop_key: generate_dpop_key().unwrap(),
+                dpop_nonce: None,
+                granted_scopes: vec!["openid".to_owned()],
+                email: Some("dl@ultra.dev".to_owned()),
+                sub: Some("sub-dl".to_owned()),
+                reauth_required: false,
+                last_error: None,
+                updated_at_ms: current_time_ms(),
+            },
+        )
+        .await
+        .unwrap();
+    let gap_client = GoogleAiPlanClient::new(Arc::clone(&gap_store), fleet.clone());
+    gap_store.sync_standalone_envs_to_scheduler(&engine);
+
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let crag_client = Arc::new(CragUdsClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::new(AllowAllLicense),
+    ));
+    let gemini_client = Arc::new(CragGeminiClient::new(
+        dir.clone(),
+        fleet.clone(),
+        Arc::clone(&api_direct),
+    ));
+    let failover = Arc::new(
+        FailoverRunner::new(
+            Arc::clone(&engine),
+            auth_store.clone(),
+            fleet.clone(),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag_client),
+            api_direct,
+        )
+        .with_gemini_client(gemini_client)
+        .with_google_ai_plan_client(Arc::clone(&gap_client)),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth_store.clone(),
+        fleet_store: fleet.clone(),
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let app = build_gateway_router(
+        GatewayHttpState::new(
+            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+            DataplaneMode::Anthropic,
+            "127.0.0.1:1",
+            Some(dp),
+        )
+        .with_dataplane_platforms(DataplanePlatforms::all())
+        .with_runtime_meta(GatewayRuntimeMeta {
+            project_root: Some(dir.clone()),
+            data_dir: Some(data_dir),
+            base_url: Some("https://gw.example.test".to_owned()),
+            rewrite_enabled: false,
+        }),
+    );
+
+    // 1) Non-streaming dripping response MUST stop at 120ms pre-commit deadline with 504 + clean lease release
+    let t_ns = std::time::Instant::now();
+    let ns_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": false,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "drip-non-stream" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ns_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(t_ns.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(non_stream_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        non_stream_chunks.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 dripped chunks before 504, got {}",
+        non_stream_chunks.load(Ordering::SeqCst)
+    );
+    assert_eq!(engine.health().active_leases, 0);
+
+    // Clear node timeout penalty, then verify committed streaming (`stream: true`) still runs past 120ms!
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: CompactString::const_new("gemini_env:env-dl"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: false,
+    });
+    let st_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/google-ai-plan/v1beta/interactions:createPerUserQuota")
+                .header("authorization", "Bearer sk-user-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-hydrogen",
+                        "stream": true,
+                        "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "committed-stream-test" }] }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_bytes = st_resp.into_body().collect().await.unwrap().to_bytes();
+    let st_text = String::from_utf8_lossy(&st_bytes);
+    assert!(st_text.contains("interaction.completed"), "got: {st_text}");
+    assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(engine.health().active_leases, 0);
+
+    mock_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

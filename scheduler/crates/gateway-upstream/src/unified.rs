@@ -7015,10 +7015,7 @@ impl FailoverRunner {
                             if let Some(hb) = lease_heartbeat_guard.as_mut() {
                                 hb.stop();
                             }
-                            let err_l = e.to_string().to_ascii_lowercase();
-                            let hit_deadline = Instant::now() >= deadline
-                                || (mat_rem < crate::DEFAULT_REMOTE_IMAGE_TIMEOUT
-                                    && (err_l.contains("timed out") || err_l.contains("timeout")));
+                            let hit_deadline = Instant::now() >= deadline || e.is_timeout();
                             if hit_deadline {
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard
@@ -8353,17 +8350,29 @@ impl FailoverRunner {
                             device_id: effective_device_id.clone(),
                             client_ip: ctx.client_ip.clone(),
                         };
-                        let _ = self
-                            .pre_dispatch()
-                            .record_upstream_400_refusal_or_session_ban(
-                                &risk_principal,
-                                ctx.request_id.as_str(),
-                                up_status.as_u16(),
-                                Some(canonical.code.as_str()),
-                                &err_text,
-                                None,
+                        if Instant::now() < deadline {
+                            if tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                self.pre_dispatch()
+                                    .record_upstream_400_refusal_or_session_ban(
+                                        &risk_principal,
+                                        ctx.request_id.as_str(),
+                                        up_status.as_u16(),
+                                        Some(canonical.code.as_str()),
+                                        &err_text,
+                                        None,
+                                    ),
                             )
-                            .await;
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    request_id = %ctx.request_id,
+                                    status = up_status.as_u16(),
+                                    "timed out recording upstream refusal to risk store within pre-commit deadline"
+                                );
+                            }
+                        }
                     }
 
                     let non_2xx_quota_headers = to_scheduler_quota_headers_with_context(

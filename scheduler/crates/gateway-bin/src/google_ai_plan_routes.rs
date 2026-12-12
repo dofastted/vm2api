@@ -636,13 +636,47 @@ pub async fn handle_native_interactions(
     let allowed_node_keys = access.allowed_node_keys;
     let (sched_owner_id, strict_tenant_only) = api_key.resolve_scheduler_owner_scope(false);
 
+    let routing_snap = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let req_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(eff_deadline_ms);
+    let max_attempts = eff_cfg
+        .resolve_gemini_max_switches(&routing_snap.raw)
+        .saturating_add(1)
+        .min(eff_cfg.max_total_attempts.max(1))
+        .min(eff_cfg.effective_account_cap())
+        .clamp(1, 3) as u32;
+
     let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
     let mut last_err_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_err_msg = "No eligible Google AI Plan account available".to_owned();
     let mut last_raw_err: Option<(StatusCode, HeaderMap, Vec<u8>)> = None;
     let mut last_failure_report = FailureReport::default();
 
-    for attempt_no in 1..=3u32 {
+    for attempt_no in 1..=max_attempts {
+        let acq_rem = req_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if acq_rem.is_zero() {
+            if let Some((guard, _)) = active_lease.take() {
+                if attempt_no > 1 {
+                    let _ = guard.release_failure(
+                        ReleaseOutcome::Error,
+                        std::mem::take(&mut last_failure_report),
+                        None,
+                    );
+                } else {
+                    let _ = guard.release_aborted(Some("pre_commit_deadline_exceeded".into()));
+                }
+            }
+            if last_raw_err.is_none() {
+                last_err_status = StatusCode::GATEWAY_TIMEOUT;
+                last_err_msg = format!(
+                    "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                );
+            }
+            break;
+        }
+        let max_wait_ms = Some(acq_rem.as_millis().min(u64::MAX as u128) as u64);
         let acq_req = AcquireRequest {
             request_id: req_id.clone(),
             attempt_no,
@@ -690,7 +724,7 @@ pub async fn handle_native_interactions(
             bypass_model_group_quota: false,
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
-            max_wait_ms: None,
+            max_wait_ms,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {
@@ -737,23 +771,56 @@ pub async fn handle_native_interactions(
             exclude_nodes.push(acquired.selected_node.node_key.clone());
         }
 
-        match gap_client
-            .dispatch_prewritten_native_interactions(
+        let dispatch_rem = req_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if dispatch_rem.is_zero() {
+            if let Some((guard, _)) = active_lease.take() {
+                let _ = guard.release_aborted(Some("pre_commit_deadline_exceeded".into()));
+            }
+            if last_raw_err.is_none() {
+                last_err_status = StatusCode::GATEWAY_TIMEOUT;
+                last_err_msg = format!(
+                    "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                );
+            }
+            break;
+        }
+        let eff_fb_timeout =
+            std::time::Duration::from_millis(cfg.header_timeout_ms).min(dispatch_rem);
+        let eff_idle_timeout = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+        let dispatched = match tokio::time::timeout_at(
+            req_deadline,
+            gap_client.dispatch_prewritten_native_interactions_with_timeouts(
                 &env_id,
                 spec.id,
                 rewritten_body.clone(),
                 Some(&cfg),
                 None,
-            )
-            .await
+                Some(eff_fb_timeout),
+                Some(eff_idle_timeout),
+            ),
+        )
+        .await
         {
+            Ok(res) => res,
+            Err(_) => Err(gateway_upstream::GatewayError::UpstreamTimeout(format!(
+                "Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+            ))),
+        };
+
+        match dispatched {
             Ok(mut up_resp) => {
                 if !up_resp.status.is_success() {
                     let mut err_buf = Vec::new();
-                    while let Some(Ok(chunk)) = up_resp.body.next_chunk().await {
-                        err_buf.extend_from_slice(&chunk);
-                        if err_buf.len() > 64 * 1024 {
-                            break;
+                    loop {
+                        match tokio::time::timeout_at(req_deadline, up_resp.body.next_chunk()).await
+                        {
+                            Ok(Some(Ok(chunk))) => {
+                                err_buf.extend_from_slice(&chunk);
+                                if err_buf.len() > 64 * 1024 {
+                                    break;
+                                }
+                            }
+                            _ => break,
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_buf).to_string();
@@ -805,7 +872,10 @@ pub async fn handle_native_interactions(
                         ..FailureReport::default()
                     };
 
-                    if retry_next_account && attempt_no < 3 {
+                    if retry_next_account
+                        && attempt_no < max_attempts
+                        && tokio::time::Instant::now() < req_deadline
+                    {
                         last_failure_report = fail_report;
                         continue;
                     }
@@ -831,8 +901,8 @@ pub async fn handle_native_interactions(
                 }
 
                 // Success! If caller asked for non-streaming JSON (`stream: false`), aggregate cleanly
-                // and fail closed on stream errors or truncation; otherwise stream SSE frames verbatim
-                // while tapping `interaction.completed` / `error` status + usage.
+                // under the request-level pre-commit deadline and 32 MiB size limit; otherwise stream
+                // SSE frames verbatim while preserving independent `stream_idle_timeout_ms`.
                 let lease_guard = active_lease.take().map(|(g, _)| g);
                 let dp_clone = dp.clone();
                 let api_key_clone = api_key.clone();
@@ -844,10 +914,12 @@ pub async fn handle_native_interactions(
                 let device_id_clone = device_id.clone();
 
                 if !client_stream {
+                    const MAX_NATIVE_GAP_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
                     let mut line_buf = String::new();
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut final_interaction: Option<Value> = None;
                     let mut stream_err: Option<(u16, String)> = None;
+                    let mut total_bytes: usize = 0;
 
                     let process_line =
                         |line: &str,
@@ -893,9 +965,20 @@ pub async fn handle_native_interactions(
                             }
                         };
 
-                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
-                        match chunk_res {
-                            Ok(chunk) => {
+                    loop {
+                        match tokio::time::timeout_at(req_deadline, up_resp.body.next_chunk()).await
+                        {
+                            Ok(Some(Ok(chunk))) => {
+                                total_bytes = total_bytes.saturating_add(chunk.len());
+                                if total_bytes > MAX_NATIVE_GAP_NON_STREAM_BYTES {
+                                    stream_err = Some((
+                                        502,
+                                        format!(
+                                            "Google Interactions response exceeded {MAX_NATIVE_GAP_NON_STREAM_BYTES} bytes"
+                                        ),
+                                    ));
+                                    break;
+                                }
                                 line_buf.push_str(&String::from_utf8_lossy(&chunk));
                                 while let Some(nl) = line_buf.find('\n') {
                                     let line = line_buf[..nl].trim_end_matches('\r').to_owned();
@@ -908,13 +991,32 @@ pub async fn handle_native_interactions(
                                     );
                                 }
                             }
-                            Err(e) => {
-                                stream_err = Some((502, e.to_string()));
+                            Ok(Some(Err(e))) => {
+                                let st = if matches!(
+                                    e.kind,
+                                    gateway_upstream::UpstreamTransportKind::Timeout
+                                        | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                                ) {
+                                    504
+                                } else {
+                                    502
+                                };
+                                stream_err = Some((st, e.to_string()));
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                stream_err = Some((
+                                    504,
+                                    format!(
+                                        "Google Interactions non-streaming deadline ({eff_deadline_ms}ms) exceeded"
+                                    ),
+                                ));
                                 break;
                             }
                         }
                     }
-                    if !line_buf.trim().is_empty() {
+                    if stream_err.is_none() && !line_buf.trim().is_empty() {
                         process_line(
                             line_buf.trim_end_matches('\r'),
                             &mut usage_tuple,
@@ -932,7 +1034,7 @@ pub async fn handle_native_interactions(
                     if stream_err.is_some() || !interaction_ok {
                         let (err_status, err_msg, final_state) = if let Some((st, msg)) = stream_err
                         {
-                            (st, msg, "error")
+                            (st, msg, if st == 504 { "timeout" } else { "error" })
                         } else if let Some(ref inter) = final_interaction {
                             let st_str = inter
                                 .get("status")
@@ -951,7 +1053,20 @@ pub async fn handle_native_interactions(
                             )
                         };
                         if let Some(guard) = lease_guard {
-                            let _ = guard.release_aborted(Some(final_state.to_owned()));
+                            if err_status == 504 {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: 504,
+                                        error_class: ErrorClass::Timeout,
+                                        error_message: Some(err_msg.clone()),
+                                        ..FailureReport::default()
+                                    },
+                                    None,
+                                );
+                            } else {
+                                let _ = guard.release_aborted(Some(final_state.to_owned()));
+                            }
                         }
                         record_native_interactions_usage(
                             &dp_clone,
@@ -974,7 +1089,11 @@ pub async fn handle_native_interactions(
                         return localized_error_response(
                             WireProtocol::Gemini,
                             err_status,
-                            "google_interactions_stream_error",
+                            if err_status == 504 {
+                                "upstream_timeout"
+                            } else {
+                                "google_interactions_stream_error"
+                            },
                             err_msg,
                         );
                     }
@@ -1165,7 +1284,9 @@ pub async fn handle_native_interactions(
                 last_err_msg = err.to_string();
                 last_failure_report = FailureReport {
                     http_status: last_err_status.as_u16(),
-                    error_class: if last_err_status == StatusCode::UNAUTHORIZED
+                    error_class: if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else if last_err_status == StatusCode::UNAUTHORIZED
                         || last_err_status == StatusCode::FORBIDDEN
                     {
                         ErrorClass::AuthError
@@ -1175,7 +1296,7 @@ pub async fn handle_native_interactions(
                     error_message: Some(last_err_msg.clone()),
                     ..FailureReport::default()
                 };
-                if attempt_no < 3 {
+                if attempt_no < max_attempts && tokio::time::Instant::now() < req_deadline {
                     continue;
                 }
             }
@@ -1183,7 +1304,11 @@ pub async fn handle_native_interactions(
     }
 
     if let Some((guard, _)) = active_lease.take() {
-        let _ = guard.release_aborted(Some("google_ai_plan_exhausted".into()));
+        if last_failure_report.http_status != 0 {
+            let _ = guard.release_failure(ReleaseOutcome::Error, last_failure_report, None);
+        } else {
+            let _ = guard.release_aborted(Some("google_ai_plan_exhausted".into()));
+        }
     }
     if let Some((st, hdrs, raw_body)) = last_raw_err {
         let ct = hdrs

@@ -219,6 +219,31 @@ impl GoogleAiPlanClient {
         config_override: Option<&GoogleAiPlanConfig>,
         proxy_override: Option<&str>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
+        self.dispatch_prewritten_native_interactions_with_timeouts(
+            env_id,
+            model_id,
+            rewritten_body,
+            config_override,
+            proxy_override,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
+    /// with explicit first-byte/header deadline and body stream idle timeout overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_prewritten_native_interactions_with_timeouts(
+        &self,
+        env_id: &str,
+        model_id: &str,
+        rewritten_body: Bytes,
+        config_override: Option<&GoogleAiPlanConfig>,
+        proxy_override: Option<&str>,
+        first_byte_timeout: Option<Duration>,
+        stream_idle_timeout: Option<Duration>,
+    ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
         let cfg = config_override
             .cloned()
             .unwrap_or_else(|| self.current_config());
@@ -232,8 +257,8 @@ impl GoogleAiPlanClient {
             &headers,
             &cfg,
             proxy_override,
-            None,
-            None,
+            first_byte_timeout,
+            stream_idle_timeout,
         )
         .await
     }
@@ -250,21 +275,29 @@ impl GoogleAiPlanClient {
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        let proxy_url = self
-            .store
-            .resolve_proxy_url(env_id, proxy_override)
-            .await
-            .map_err(|e| GatewayError::Upstream(format!("resolve proxy for '{env_id}': {e}")))?;
-        let http_client = self
-            .http_client_for_proxy(proxy_url.as_deref())
-            .map_err(|e| GatewayError::Upstream(format!("proxy client init failed: {e}")))?;
-
-        let endpoint_url = cfg.interactions_endpoint_url();
         let header_timeout =
             first_byte_timeout.unwrap_or_else(|| Duration::from_millis(cfg.header_timeout_ms));
         let idle_timeout = stream_idle_timeout
             .unwrap_or_else(|| Duration::from_millis(cfg.stream_idle_timeout_ms));
         let call_deadline = tokio::time::Instant::now() + header_timeout;
+
+        let proxy_url = tokio::time::timeout_at(
+            call_deadline,
+            self.store.resolve_proxy_url(env_id, proxy_override),
+        )
+        .await
+        .map_err(|_| {
+            GatewayError::UpstreamTimeout(format!(
+                "Google proxy lookup timed out after {}ms",
+                header_timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| GatewayError::Upstream(format!("resolve proxy for '{env_id}': {e}")))?;
+        let http_client = self
+            .http_client_for_proxy(proxy_url.as_deref())
+            .map_err(|e| GatewayError::Upstream(format!("proxy client init failed: {e}")))?;
+
+        let endpoint_url = cfg.interactions_endpoint_url();
 
         const MAX_GAP_ERROR_BODY_BYTES: usize = 256 * 1024;
 
@@ -291,7 +324,7 @@ impl GoogleAiPlanClient {
             })
             .await
             .map_err(|_| {
-                GatewayError::Upstream(format!(
+                GatewayError::UpstreamTimeout(format!(
                     "Google error response body timed out after {}ms",
                     total_timeout.as_millis()
                 ))
@@ -304,7 +337,7 @@ impl GoogleAiPlanClient {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .is_zero()
             {
-                return Err(GatewayError::Upstream(format!(
+                return Err(GatewayError::UpstreamTimeout(format!(
                     "Google response headers timed out after {}ms",
                     header_timeout.as_millis()
                 )));
@@ -316,7 +349,7 @@ impl GoogleAiPlanClient {
             )
             .await
             .map_err(|_| {
-                GatewayError::Upstream(format!(
+                GatewayError::UpstreamTimeout(format!(
                     "Google OAuth token refresh timed out after {}ms",
                     header_timeout.as_millis()
                 ))
@@ -345,12 +378,18 @@ impl GoogleAiPlanClient {
             let resp = match tokio::time::timeout_at(call_deadline, send_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
-                    return Err(GatewayError::Upstream(format!(
-                        "Google Interactions HTTP request failed: {e}"
-                    )));
+                    return Err(if e.is_timeout() {
+                        GatewayError::UpstreamTimeout(format!(
+                            "Google Interactions HTTP request timed out: {e}"
+                        ))
+                    } else {
+                        GatewayError::Upstream(format!(
+                            "Google Interactions HTTP request failed: {e}"
+                        ))
+                    });
                 }
                 Err(_) => {
-                    return Err(GatewayError::Upstream(format!(
+                    return Err(GatewayError::UpstreamTimeout(format!(
                         "Google response headers timed out after {}ms",
                         header_timeout.as_millis()
                     )));
@@ -384,10 +423,12 @@ impl GoogleAiPlanClient {
                     classified.kind,
                     gateway_platform::google_interactions::GoogleInteractionsErrorKind::ReauthRequired
                 ) {
-                    let _ = self
-                        .store
-                        .mark_reauth_required(env_id, &classified.message)
-                        .await;
+                    let _ = tokio::time::timeout_at(
+                        call_deadline,
+                        self.store
+                            .mark_reauth_required(env_id, &classified.message),
+                    )
+                    .await;
                 }
                 // Preserve exact raw Google response body (including `google.rpc.*` details) so
                 // downstream classifiers and native `pi` clients never suffer double-wrapping.
