@@ -16751,8 +16751,10 @@ mod tests {
         };
         let main_sid = "11111111-2222-4333-8444-555555555555";
 
-        // 1. OfficialAuxiliary tier carrying the main session_id MUST be ephemeral (bypasses SessionGate)
-        //    while keeping the main session_id for read-only sticky affinity.
+        let scoped_main_sid = derive_principal_scoped_session_id(api_key.id.as_str(), main_sid);
+
+        // 1. OfficialAuxiliary must remain ephemeral while retaining the same
+        //    API-key-scoped sticky affinity as the main turn.
         let aux_body = json!({
             "model": "claude-haiku-4-5",
             "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
@@ -16791,7 +16793,10 @@ mod tests {
             false,
         );
         assert!(aux_res.is_ephemeral_probe);
-        assert_eq!(aux_res.effective_pre_session_id.as_deref(), Some(main_sid));
+        assert_eq!(
+            aux_res.effective_pre_session_id.as_ref(),
+            Some(&scoped_main_sid)
+        );
 
         // 2. CC mid-turn side-call (0 tools, billing header + CC banner, <=120 chars) carrying main session_id
         //    MUST be ephemeral even when client_origin is OfficialDirect.
@@ -16821,7 +16826,10 @@ mod tests {
             false,
         );
         assert!(side_res.is_ephemeral_probe);
-        assert_eq!(side_res.effective_pre_session_id.as_deref(), Some(main_sid));
+        assert_eq!(
+            side_res.effective_pre_session_id.as_ref(),
+            Some(&scoped_main_sid)
+        );
 
         // 3. Regular CC main turn (with tools) carrying main session_id MUST stay serialized (`is_ephemeral_probe == false`).
         let main_body = json!({
@@ -16845,6 +16853,10 @@ mod tests {
         );
         assert!(!main_res.is_ephemeral_probe);
         assert!(main_res.has_stable_session);
+        assert_eq!(
+            main_res.effective_pre_session_id.as_ref(),
+            Some(&scoped_main_sid)
+        );
     }
 
     #[test]
