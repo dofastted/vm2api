@@ -78,8 +78,17 @@ function endpointAuthScheme(ep = {}, fallbackProtocol = '') {
   )
 }
 
+function isPlainHeadersObject(headers) {
+  return Boolean(headers) && typeof headers === 'object' && !Array.isArray(headers)
+}
+
+function rawStoredAuthScheme(headers) {
+  if (!isPlainHeadersObject(headers)) return ''
+  return headers.auth_scheme || headers.authScheme || headers.anthropic_apikey_auth_scheme || ''
+}
+
 function stripAuthSchemeHeader(headers = {}) {
-  const next = { ...(headers || {}) }
+  const next = isPlainHeadersObject(headers) ? { ...headers } : {}
   delete next.auth_scheme
   delete next.authScheme
   delete next.anthropic_apikey_auth_scheme
@@ -88,8 +97,57 @@ function stripAuthSchemeHeader(headers = {}) {
 
 function headersWithAuthScheme(headers = {}, scheme) {
   const next = stripAuthSchemeHeader(headers)
-  if (scheme) next.auth_scheme = scheme
+  const trimmed = scheme == null ? '' : String(scheme).trim()
+  if (trimmed) next.auth_scheme = trimmed
   return next
+}
+
+function normalizeModelRows(models = []) {
+  return models
+    .map((m, i) => ({
+      id: m.id || nid('em_'),
+      sort: i,
+      name: String(m.name || m.upstream_name || '').trim(),
+      alias: String(m.alias || m.name || '').trim(),
+      image: !!m.image,
+      thinking: m.thinking,
+    }))
+    .filter((m) => m.name && m.alias)
+}
+
+function normalizeKeyRows(endpointId, entries = [], createdAt = nowIso()) {
+  return entries.map((input) => {
+    const api_key = String(input?.api_key || '').trim()
+    if (api_key.length < 4) throw Object.assign(new Error('api_key too short'), { code: 'key_too_short' })
+    return {
+      id: nid('ek_'),
+      endpoint_id: endpointId,
+      api_key,
+      proxy_url: String(input?.proxy_url || '').trim(),
+      proxy_id: String(input?.proxy_id || '').trim(),
+      disabled: !!input?.disabled,
+      cooldown_until: null,
+      created_at: createdAt,
+    }
+  })
+}
+
+function mergeUpdatedHeaders(currentHeaders, patch) {
+  let baseHeaders = isPlainHeadersObject(currentHeaders) ? currentHeaders : {}
+  const prevScheme = rawStoredAuthScheme(baseHeaders)
+  if (patch.headers != null) {
+    if (!isPlainHeadersObject(patch.headers)) {
+      throw Object.assign(new Error('headers must be an object'), { code: 'invalid_headers' })
+    }
+    const inlineScheme = rawStoredAuthScheme(patch.headers)
+    baseHeaders = headersWithAuthScheme(patch.headers, inlineScheme || prevScheme)
+  }
+  const hasExplicitScheme = Object.hasOwn(patch, 'auth_scheme') || Object.hasOwn(patch, 'authScheme')
+  if (hasExplicitScheme) {
+    const explicit = Object.hasOwn(patch, 'auth_scheme') ? patch.auth_scheme : patch.authScheme
+    baseHeaders = headersWithAuthScheme(baseHeaders, explicit)
+  }
+  return baseHeaders
 }
 
 export function publicEndpointView(ep, { reveal = false } = {}) {
@@ -161,8 +219,20 @@ export class ApiEndpointStore {
     if (!/^https?:\/\//i.test(base_url)) {
       throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
     }
+    if (input.headers != null && !isPlainHeadersObject(input.headers)) {
+      throw Object.assign(new Error('headers must be an object'), { code: 'invalid_headers' })
+    }
+    const now = nowIso()
+    const id = nid('ep_')
+    const rawHeaders = isPlainHeadersObject(input.headers) ? input.headers : {}
+    const hasExplicitScheme = Object.hasOwn(input, 'auth_scheme') || Object.hasOwn(input, 'authScheme')
+    const effectiveScheme = hasExplicitScheme
+      ? Object.hasOwn(input, 'auth_scheme')
+        ? input.auth_scheme
+        : input.authScheme
+      : rawStoredAuthScheme(rawHeaders)
     const rec = {
-      id: nid('ep_'),
+      id,
       name:
         String(preset.name || 'api')
           .trim()
@@ -174,22 +244,16 @@ export class ApiEndpointStore {
       protocol: preset.protocol,
       risk_review_enabled: riskReviewEnabled(input.risk_review_enabled),
       body_policy: bodyPolicy(input.body_policy),
-      headers: headersWithAuthScheme(
-        input.headers && typeof input.headers === 'object' ? input.headers : {},
-        input.auth_scheme || input.authScheme,
-      ),
+      headers: headersWithAuthScheme(rawHeaders, effectiveScheme),
       disable_cooling: !!input.disable_cooling,
       priority: Number(input.priority) || 0,
       owner_user_id: input.owner_user_id ? String(input.owner_user_id).trim() || null : null,
-      created_at: nowIso(),
-      updated_at: nowIso(),
+      created_at: now,
+      updated_at: now,
     }
-    const stored = this.repo.insertEndpoint(rec)
-    const models = Array.isArray(input.models) ? input.models : []
-    if (models.length) this.replaceModels(stored.id, models)
-    const keys = Array.isArray(input.api_key_entries) ? input.api_key_entries : []
-    for (const k of keys) this.addKey(stored.id, k)
-    return this.repo.getHydrated(stored.id)
+    const models = Array.isArray(input.models) ? normalizeModelRows(input.models) : []
+    const keys = Array.isArray(input.api_key_entries) ? normalizeKeyRows(id, input.api_key_entries, now) : []
+    return this.repo.createEndpointBundle(rec, models, keys)
   }
 
   update(id, patch = {}) {
@@ -213,19 +277,15 @@ export class ApiEndpointStore {
         throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
       }
     }
-    if (patch.headers != null && typeof patch.headers === 'object') rec.headers = patch.headers
-    if (patch.auth_scheme != null || patch.authScheme != null) {
-      rec.headers = headersWithAuthScheme(rec.headers, patch.auth_scheme || patch.authScheme)
-    }
+    rec.headers = mergeUpdatedHeaders(rec.headers, patch)
     if (patch.disable_cooling != null) rec.disable_cooling = !!patch.disable_cooling
     if (patch.priority != null) rec.priority = Number(patch.priority) || 0
     if (Object.prototype.hasOwnProperty.call(patch, 'owner_user_id')) {
       rec.owner_user_id = patch.owner_user_id ? String(patch.owner_user_id).trim() || null : null
     }
     rec.updated_at = nowIso()
-    this.repo.updateEndpoint(rec)
-    if (Array.isArray(patch.models)) this.replaceModels(id, patch.models)
-    return this.repo.getHydrated(id)
+    const models = Array.isArray(patch.models) ? normalizeModelRows(patch.models) : null
+    return this.repo.updateEndpointBundle(rec, models)
   }
 
   remove(id) {
@@ -258,17 +318,7 @@ export class ApiEndpointStore {
   }
 
   replaceModels(endpointId, models = []) {
-    const rows = models
-      .map((m, i) => ({
-        id: m.id || nid('em_'),
-        sort: i,
-        name: String(m.name || m.upstream_name || '').trim(),
-        alias: String(m.alias || m.name || '').trim(),
-        image: !!m.image,
-        thinking: m.thinking,
-      }))
-      .filter((m) => m.name && m.alias)
-    return this.repo.replaceModels(endpointId, rows)
+    return this.repo.replaceModels(endpointId, normalizeModelRows(models))
   }
 
   setKeyCooldown(id, untilIso) {
@@ -299,8 +349,20 @@ export class ApiEndpointStore {
     if (!/^https?:\/\//i.test(base_url)) {
       throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
     }
+    if (input.headers != null && !isPlainHeadersObject(input.headers)) {
+      throw Object.assign(new Error('headers must be an object'), { code: 'invalid_headers' })
+    }
+    const now = nowIso()
+    const id = nid('ep_')
+    const rawHeaders = isPlainHeadersObject(input.headers) ? input.headers : {}
+    const hasExplicitScheme = Object.hasOwn(input, 'auth_scheme') || Object.hasOwn(input, 'authScheme')
+    const effectiveScheme = hasExplicitScheme
+      ? Object.hasOwn(input, 'auth_scheme')
+        ? input.auth_scheme
+        : input.authScheme
+      : rawStoredAuthScheme(rawHeaders)
     const rec = {
-      id: nid('ep_'),
+      id,
       name:
         String(preset.name || 'api')
           .trim()
@@ -312,22 +374,16 @@ export class ApiEndpointStore {
       protocol: preset.protocol,
       risk_review_enabled: riskReviewEnabled(input.risk_review_enabled),
       body_policy: bodyPolicy(input.body_policy),
-      headers: headersWithAuthScheme(
-        input.headers && typeof input.headers === 'object' ? input.headers : {},
-        input.auth_scheme || input.authScheme,
-      ),
+      headers: headersWithAuthScheme(rawHeaders, effectiveScheme),
       disable_cooling: !!input.disable_cooling,
       priority: Number(input.priority) || 0,
       owner_user_id: input.owner_user_id ? String(input.owner_user_id).trim() || null : null,
-      created_at: nowIso(),
-      updated_at: nowIso(),
+      created_at: now,
+      updated_at: now,
     }
-    const stored = await this.repo.insertEndpointAsync(rec)
-    const models = Array.isArray(input.models) ? input.models : []
-    if (models.length) await this.replaceModelsAsync(stored.id, models)
-    const keys = Array.isArray(input.api_key_entries) ? input.api_key_entries : []
-    for (const k of keys) await this.addKeyAsync(stored.id, k)
-    return this.repo.getHydratedAsync(stored.id)
+    const models = Array.isArray(input.models) ? normalizeModelRows(input.models) : []
+    const keys = Array.isArray(input.api_key_entries) ? normalizeKeyRows(id, input.api_key_entries, now) : []
+    return this.repo.createEndpointBundleAsync(rec, models, keys)
   }
 
   async updateAsync(id, patch = {}) {
@@ -351,19 +407,15 @@ export class ApiEndpointStore {
         throw Object.assign(new Error('base_url must be http(s)'), { code: 'invalid_base_url' })
       }
     }
-    if (patch.headers != null && typeof patch.headers === 'object') rec.headers = patch.headers
-    if (patch.auth_scheme != null || patch.authScheme != null) {
-      rec.headers = headersWithAuthScheme(rec.headers, patch.auth_scheme || patch.authScheme)
-    }
+    rec.headers = mergeUpdatedHeaders(rec.headers, patch)
     if (patch.disable_cooling != null) rec.disable_cooling = !!patch.disable_cooling
     if (patch.priority != null) rec.priority = Number(patch.priority) || 0
     if (Object.prototype.hasOwnProperty.call(patch, 'owner_user_id')) {
       rec.owner_user_id = patch.owner_user_id ? String(patch.owner_user_id).trim() || null : null
     }
     rec.updated_at = nowIso()
-    await this.repo.updateEndpointAsync(rec)
-    if (Array.isArray(patch.models)) await this.replaceModelsAsync(id, patch.models)
-    return this.repo.getHydratedAsync(id)
+    const models = Array.isArray(patch.models) ? normalizeModelRows(patch.models) : null
+    return this.repo.updateEndpointBundleAsync(rec, models)
   }
 
   async removeAsync(id) {
@@ -396,17 +448,7 @@ export class ApiEndpointStore {
   }
 
   async replaceModelsAsync(endpointId, models = []) {
-    const rows = models
-      .map((m, i) => ({
-        id: m.id || nid('em_'),
-        sort: i,
-        name: String(m.name || m.upstream_name || '').trim(),
-        alias: String(m.alias || m.name || '').trim(),
-        image: !!m.image,
-        thinking: m.thinking,
-      }))
-      .filter((m) => m.name && m.alias)
-    return this.repo.replaceModelsAsync(endpointId, rows)
+    return this.repo.replaceModelsAsync(endpointId, normalizeModelRows(models))
   }
 
   async setKeyCooldownAsync(id, untilIso) {

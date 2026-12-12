@@ -29,6 +29,8 @@ const RECOVERY_GROUP = 5
 // more than a handful of tries; brute force does.
 const MAX_ATTEMPTS = 5
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000
+const MAX_TRACKED_ATTEMPT_USERS = 4_096
+const PANEL_2FA_LIKE_SQL = "SELECT key, value FROM settings WHERE key LIKE 'panel\\_2fa:%' ESCAPE '\\'"
 
 export class TwoFactorError extends Error {
   constructor(message, code, status = 400) {
@@ -95,22 +97,24 @@ function optionsOf(rec) {
 }
 
 /** Whether the account must present a code after its password. */
-export function isTwoFactorEnabled(username) {
-  const rec = loadRecord(username)
+export function isTwoFactorEnabled(username, { db } = {}) {
+  const rec = loadRecord(username, settings(db))
   return !!(rec?.enabled && rec?.secret)
 }
 
 /** Batch form of {@link isTwoFactorEnabled} for the user list. */
-export function twoFactorEnabledFor(usernames = []) {
+export function twoFactorEnabledFor(usernames = [], { db = getDb() } = {}) {
   const out = new Map()
   if (!Array.isArray(usernames) || !usernames.length) return out
-  const rows = getDb().prepare("SELECT key, value FROM settings WHERE key LIKE 'panel_2fa:%'").all()
+  const rows = db.prepare(PANEL_2FA_LIKE_SQL).all()
   const enabledKeys = new Set()
   for (const row of rows) {
+    const key = String(row?.key || '')
+    if (!key.startsWith(KEY_PREFIX)) continue
     try {
       const rec = row?.value ? JSON.parse(row.value) : null
       if (rec && typeof rec === 'object' && rec.enabled && rec.secret) {
-        enabledKeys.add(String(row.key))
+        enabledKeys.add(key)
       }
     } catch {}
   }
@@ -122,8 +126,8 @@ export function twoFactorEnabledFor(usernames = []) {
 }
 
 /** Public status for the settings pane. */
-export function twoFactorStatus(username) {
-  const rec = loadRecord(username)
+export function twoFactorStatus(username, { db } = {}) {
+  const rec = loadRecord(username, settings(db))
   const recovery = Array.isArray(rec?.recovery) ? rec.recovery : []
   return {
     enabled: !!(rec?.enabled && rec?.secret),
@@ -179,10 +183,10 @@ function recoveryHash(item) {
  * app needs. The secret stays unconfirmed until a valid code proves the app
  * actually holds it, so an abandoned setup never locks anyone out.
  */
-export function beginTwoFactorSetup(username, { issuer = 'vm2api', account = '' } = {}) {
+export function beginTwoFactorSetup(username, { issuer = 'vm2api', account = '', db } = {}) {
   const name = String(username || '').trim()
   if (!name) throw new TwoFactorError('缺少用户名', 'invalid_user')
-  const repo = settings()
+  const repo = settings(db)
   const existing = loadRecord(name, repo)
   if (existing?.enabled && existing?.secret) {
     throw new TwoFactorError('两步验证已开启，请先关闭再重新绑定', 'totp_already_enabled', 409)
@@ -216,9 +220,9 @@ export function beginTwoFactorSetup(username, { issuer = 'vm2api', account = '' 
  * Confirms enrollment with a code from the app and returns the one-time
  * recovery codes. They are shown exactly once; only hashes are kept.
  */
-export function confirmTwoFactorSetup(username, code) {
+export function confirmTwoFactorSetup(username, code, { db } = {}) {
   const name = String(username || '').trim()
-  const repo = settings()
+  const repo = settings(db)
   const rec = loadRecord(name, repo)
   if (!rec?.secret) throw new TwoFactorError('请先获取绑定密钥', 'totp_setup_missing', 409)
   if (rec.enabled) throw new TwoFactorError('两步验证已开启', 'totp_already_enabled', 409)
@@ -236,14 +240,16 @@ export async function twoFactorEnabledForAsync(usernames = [], { db = getDb(), p
   const out = new Map()
   if (!Array.isArray(usernames) || !usernames.length) return out
   const pool = resolveRepoPgPool(db, pgPool)
-  if (!pool) return twoFactorEnabledFor(usernames)
-  const res = await pool.query("SELECT key, value FROM settings WHERE key LIKE 'panel_2fa:%'")
+  if (!pool) return twoFactorEnabledFor(usernames, { db })
+  const res = await pool.query(PANEL_2FA_LIKE_SQL)
   const enabledKeys = new Set()
   for (const row of res?.rows || []) {
+    const key = String(row?.key || '')
+    if (!key.startsWith(KEY_PREFIX)) continue
     try {
       const rec = row?.value ? JSON.parse(row.value) : null
       if (rec && typeof rec === 'object' && rec.enabled && rec.secret) {
-        enabledKeys.add(String(row.key))
+        enabledKeys.add(key)
       }
     } catch {}
   }
@@ -277,9 +283,9 @@ export async function disableTwoFactorAsync(username, { db, pgPool = null } = {}
 }
 
 /** Issues a fresh set of recovery codes, invalidating the previous ones. */
-export function regenerateRecoveryCodes(username) {
+export function regenerateRecoveryCodes(username, { db } = {}) {
   const name = String(username || '').trim()
-  const repo = settings()
+  const repo = settings(db)
   const rec = loadRecord(name, repo)
   if (!rec?.enabled || !rec?.secret) throw new TwoFactorError('两步验证未开启', 'totp_not_enabled', 409)
   const { plain, stored } = mintRecoveryCodes()
@@ -304,11 +310,25 @@ export function clearAttempts(username) {
   attempts.delete(attemptKey(username))
 }
 
+function pruneAttemptsIfFull(now) {
+  if (attempts.size < MAX_TRACKED_ATTEMPT_USERS) return
+  for (const [k, v] of attempts) {
+    if (now - v.first > ATTEMPT_WINDOW_MS) attempts.delete(k)
+  }
+  while (attempts.size >= MAX_TRACKED_ATTEMPT_USERS) {
+    const oldest = attempts.keys().next().value
+    if (oldest === undefined) break
+    attempts.delete(oldest)
+  }
+}
+
 function noteFailure(username) {
   const key = attemptKey(username)
+  if (!key) return
   const now = Date.now()
   const entry = attempts.get(key)
   if (!entry || now - entry.first > ATTEMPT_WINDOW_MS) {
+    if (!entry) pruneAttemptsIfFull(now)
     attempts.set(key, { count: 1, first: now })
     return
   }
@@ -339,9 +359,9 @@ function assertNotLocked(username) {
  *
  * @returns {{ ok: true, method: 'totp' | 'recovery', recovery_remaining?: number }}
  */
-export function verifyTwoFactorCode(username, code) {
+export function verifyTwoFactorCode(username, code, { db } = {}) {
   const name = String(username || '').trim()
-  const repo = settings()
+  const repo = settings(db)
   const rec = loadRecord(name, repo)
   if (!rec?.enabled || !rec?.secret) throw new TwoFactorError('两步验证未开启', 'totp_not_enabled', 409)
   assertNotLocked(name)
@@ -390,18 +410,24 @@ export function verifyTwoFactorCode(username, code) {
 // Sign-in challenge
 // ---------------------------------------------------------------------------
 
-function challengeSecret() {
-  const repo = settings()
+function challengeSecret(db) {
+  const repo = settings(db)
   let secret = repo.get(CHALLENGE_SECRET_KEY, null)
   if (typeof secret !== 'string' || secret.length < 32) {
-    secret = crypto.randomBytes(32).toString('hex')
-    repo.set(CHALLENGE_SECRET_KEY, secret)
+    const candidate = crypto.randomBytes(32).toString('hex')
+    if (secret === null) {
+      secret = repo.setIfAbsent(CHALLENGE_SECRET_KEY, candidate)
+    }
+    if (typeof secret !== 'string' || secret.length < 32) {
+      secret = candidate
+      repo.set(CHALLENGE_SECRET_KEY, secret)
+    }
   }
   return secret
 }
 
-function sign(payload) {
-  return crypto.createHmac('sha256', challengeSecret()).update(payload).digest('base64url')
+function sign(payload, db) {
+  return crypto.createHmac('sha256', challengeSecret(db)).update(payload).digest('base64url')
 }
 
 /**
@@ -412,14 +438,14 @@ function sign(payload) {
  * identity without the password. It is a fallback only — the code step still
  * re-reads the account, so a role change or a disable in between wins.
  */
-export function issueTwoFactorChallenge(username, { ttlMs = CHALLENGE_TTL_MS, claims = {} } = {}) {
+export function issueTwoFactorChallenge(username, { ttlMs = CHALLENGE_TTL_MS, claims = {}, db } = {}) {
   const name = String(username || '').trim()
   if (!name) throw new TwoFactorError('缺少用户名', 'invalid_user')
   const expiresAt = Date.now() + ttlMs
   const payload = Buffer.from(
     JSON.stringify({ u: name, exp: expiresAt, n: crypto.randomBytes(8).toString('base64url'), c: claims }),
   ).toString('base64url')
-  return { challenge: `${payload}.${sign(payload)}`, expires_in: Math.floor(ttlMs / 1000) }
+  return { challenge: `${payload}.${sign(payload, db)}`, expires_in: Math.floor(ttlMs / 1000) }
 }
 
 /**
@@ -427,13 +453,13 @@ export function issueTwoFactorChallenge(username, { ttlMs = CHALLENGE_TTL_MS, cl
  *
  * @returns {{ username: string, claims: Record<string, unknown> }}
  */
-export function consumeTwoFactorChallenge(challenge) {
+export function consumeTwoFactorChallenge(challenge, { db } = {}) {
   const text = String(challenge || '')
   const dot = text.lastIndexOf('.')
   if (dot <= 0) throw new TwoFactorError('验证会话无效，请重新登录', 'totp_challenge_invalid', 401)
   const payload = text.slice(0, dot)
   const provided = Buffer.from(text.slice(dot + 1))
-  const expected = Buffer.from(sign(payload))
+  const expected = Buffer.from(sign(payload, db))
   if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
     throw new TwoFactorError('验证会话无效，请重新登录', 'totp_challenge_invalid', 401)
   }

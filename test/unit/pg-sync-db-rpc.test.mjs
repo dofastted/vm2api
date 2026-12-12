@@ -295,4 +295,111 @@ describe('PgSyncDb synchronous RPC framing & correlation', () => {
       db.close()
     }
   })
+
+  it('clears buffered _txMutatedTables on failed COMMIT and suppresses rolled-back multi-statement exec mutations', async () => {
+    let failNextCommit = true
+    const { worker, port } = await spawnMockSyncWorker(`async (msg, reply) => {
+      if (msg.op === 'begin') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: true } })
+        return
+      }
+      if (msg.op === 'commit') {
+        if (msg._failCommit) {
+          reply(msg.sab, { id: msg.id, ok: false, inTransaction: false, error: { message: 'commit rejected', code: '23503' } })
+          return
+        }
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      if (msg.op === 'rollback') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { inTransaction: false } })
+        return
+      }
+      if (msg.op === 'run') {
+        reply(msg.sab, { id: msg.id, ok: true, result: { changes: 1, lastInsertRowid: 0 } })
+        return
+      }
+      if (msg.op === 'exec') {
+        if (msg.sql.includes('ROLLBACK')) {
+          reply(msg.sab, {
+            id: msg.id,
+            ok: true,
+            result: {
+              inTransaction: false,
+              committedStatements: [],
+              inTxStatements: [],
+              committedOuterTx: false,
+              rolledBackOuterTx: true,
+            },
+          })
+          return
+        }
+        if (msg.sql.includes('FAIL_MID_EXEC')) {
+          reply(msg.sab, {
+            id: msg.id,
+            ok: false,
+            inTransaction: false,
+            execMeta: {
+              inTransaction: false,
+              committedStatements: [],
+              inTxStatements: [],
+              committedOuterTx: false,
+              rolledBackOuterTx: false,
+            },
+            error: { message: 'mid-exec statement failed', code: '23505' },
+          })
+          return
+        }
+      }
+      reply(msg.sab, { id: msg.id, ok: true, result: { ok: 1 } })
+    }`)
+    const origPost = port.postMessage.bind(port)
+    port.postMessage = (payload) => {
+      if (payload?.op === 'commit' && failNextCommit) {
+        failNextCommit = false
+        return origPost({ ...payload, _failCommit: true })
+      }
+      return origPost(payload)
+    }
+    const emitted = []
+    const db = new PgSyncDb({
+      worker,
+      port,
+      ownsWorker: true,
+      rpcTimeoutMs: 2_000,
+      onMutation: (tables) => emitted.push(tables),
+    })
+    try {
+      db.exec('BEGIN TRANSACTION')
+      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run('k1', '"v1"')
+      assert.throws(
+        () => db.exec('COMMIT TRANSACTION'),
+        (err) => err?.code === '23503',
+      )
+      assert.equal(db.isTransaction, false)
+      assert.deepEqual(emitted, [], 'failed COMMIT must not emit or retain aborted settings mutation')
+
+      // Next transaction touching only `vms` must NOT emit stale `settings` from failed COMMIT.
+      db.exec('BEGIN')
+      db.prepare('DELETE FROM vms WHERE id = ?').run('vm-1')
+      db.exec('COMMIT')
+      assert.deepEqual(emitted, [['vms']])
+
+      // Rolled-back multi-statement script must not emit false invalidations.
+      emitted.length = 0
+      db.exec("BEGIN; UPDATE api_keys SET status = 'disabled'; ROLLBACK;")
+      assert.equal(db.isTransaction, false)
+      assert.deepEqual(emitted, [])
+
+      // Mid-exec failure that opened BEGIN inside exec rolls back cleanly and keeps isTransaction=false.
+      assert.throws(
+        () => db.exec("BEGIN; INSERT INTO groups (name) VALUES ('g'); FAIL_MID_EXEC; COMMIT;"),
+        (err) => err?.code === '23505',
+      )
+      assert.equal(db.isTransaction, false)
+      assert.deepEqual(emitted, [])
+    } finally {
+      db.close()
+    }
+  })
 })
