@@ -1458,13 +1458,14 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(proxiedOk.official, true, JSON.stringify(proxiedOk))
   assert.equal(proxiedOk.tier, 'official_proxied')
 
-  // Boundary 1: Read and Edit are still individually required even with PowerShell
+  // Boundary 1: Without the Agent SDK UA marker, PowerShell still requires both Read and Edit.
+  const nonSdkHeaders = { ...desktopHeaders, 'user-agent': 'claude-cli/2.1.334 (external, claude-desktop-3p)' }
   for (const [label, tools] of [
     ['pwsh_no_read', [{ name: 'PowerShell' }, { name: 'Edit' }, { name: 'Glob' }]],
     ['pwsh_no_edit', [{ name: 'PowerShell' }, { name: 'Read' }, { name: 'Glob' }]],
   ]) {
     assert.equal(hasStandardOfficialCoreTools(tools), false, label)
-    const res = verifyOfficialClaudeCode(desktopHeaders, { ...desktopBody, tools })
+    const res = verifyOfficialClaudeCode(nonSdkHeaders, { ...desktopBody, tools })
     assert.equal(res.official, false, label)
     assert.ok(res.failReasons.includes('missing_standard_tools'), label)
   }
@@ -1480,6 +1481,77 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(spoofedRes.official, false)
   assert.equal(spoofedRes.tier, 'spoofed_cc')
   assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
+})
+
+test('Agent SDK main CLI accepts an official-only shell and Read without Edit (#3931)', () => {
+  const version = '2.1.340'
+  const prompt = 'Inspect the repository without changing any files.'
+  const headers = makeDirectHeaders({ 'user-agent': `claude-cli/${version} (external, sdk-cli, agent-sdk/0.3.330)` })
+  const identity = { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }
+  const billing = { type: 'text', text: billingLine(version, prompt, 'sdk-cli', 'cch=00000;') }
+  const tools = ['Bash', 'Read', 'Glob', 'Grep'].map((name) => ({ name, input_schema: { type: 'object' } }))
+  const body = {
+    model: 'claude-sonnet-4-6',
+    max_tokens: 4096,
+    system: [billing, identity],
+    tools,
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: prompt }],
+  }
+  const routing = { compatibility: { claude_code_only: true, detect_proxied_official_cc: true } }
+  const verify = (candidateHeaders, candidateBody) => {
+    const rawBodyBytes = Buffer.from(sealClaudeCodeCch(JSON.stringify(candidateBody)))
+    return verifyOfficialClaudeCode(candidateHeaders, JSON.parse(rawBodyBytes), {
+      rawBodyBytes,
+      detectProxiedOfficialCc: true,
+    })
+  }
+
+  for (const shell of ['Bash', 'PowerShell']) {
+    const candidate = { ...body, tools: [{ ...tools[0], name: shell }, ...tools.slice(1)] }
+    const result = verify(headers, candidate)
+    assert.equal(result.tier, 'official_direct', `${shell}: ${result.failReasons}`)
+    assert.equal(result.allowPassthrough, true, shell)
+    assert.equal(isClaudeCodeFamilyRequest(headers, sealClaudeCodeCch(candidate), { routing }), true, shell)
+  }
+
+  const missingTools = 'missing_standard_tools'
+  for (const [label, headerChanges, bodyChanges, reason, tier = 'spoofed_cc'] of [
+    ['no Agent SDK', { 'user-agent': `claude-cli/${version} (external, sdk-cli)` }, {}, missingTools],
+    ['no Read', {}, { tools: tools.filter((tool) => tool.name !== 'Read') }, missingTools],
+    ['no shell', {}, { tools: tools.slice(1) }, missingTools],
+    ['non-official tool', {}, { tools: [...tools, { name: 'read_file' }] }, missingTools],
+    [
+      'no fp3',
+      {},
+      {
+        system: [
+          { ...billing, text: `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=sdk-cli; cch=00000;` },
+          identity,
+        ],
+      },
+      missingTools,
+    ],
+    ['no billing', {}, { system: [identity] }, missingTools],
+    ['fp3 mismatch', {}, { messages: [{ role: 'user', content: 'A different first user message.' }] }, 'fp3_mismatch'],
+    [
+      'entrypoint mismatch',
+      {},
+      { system: [{ ...billing, text: billingLine(version, prompt, 'cli', 'cch=00000;') }, identity] },
+      'billing_entrypoint_mismatch',
+    ],
+    [
+      'different official prefix',
+      {},
+      { system: [billing, { ...identity, text: "You are Claude Code, built on Anthropic's Claude Agent SDK." }] },
+      missingTools,
+    ],
+    ['proxied', { 'user-agent': 'Go-http-client/2.0' }, {}, missingTools, 'third_party'],
+  ]) {
+    const result = verify({ ...headers, ...headerChanges }, { ...body, ...bodyChanges })
+    assert.equal(result.tier, tier, `${label}: ${result.failReasons}`)
+    assert.ok(result.failReasons.includes(reason), `${label}: ${result.failReasons}`)
+  }
 })
 
 test('Desktop Chat & Cowork local-agent accepts official-only non-core toolsets while keeping spoofer boundaries (#3054)', () => {

@@ -3970,7 +3970,7 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     assert_eq!(proxied.tier, OfficialCcTier::OfficialProxied);
     assert!(proxied.official);
 
-    // Boundary: missing Edit still fails with missing_standard_tools; bad fp3 still fails as SpoofedCc
+    // Boundary: without the Agent SDK UA marker, PowerShell still requires Edit.
     let missing_edit_ph = json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 1024,
@@ -3988,8 +3988,13 @@ fn issue_3203_powershell_satisfies_shell_core_tool_alongside_bash() {
     });
     let sealed_missing = seal_cch_in_raw_json(&missing_edit_ph.to_string());
     let body_missing: serde_json::Value = serde_json::from_slice(&sealed_missing).unwrap();
+    let non_sdk_headers = build_headers_with_ua(
+        "claude-cli/2.1.334 (external, claude-desktop-3p)",
+        session_id,
+        true,
+    );
     let v_missing = verify_official_claude_code_detailed(
-        &headers,
+        &non_sdk_headers,
         &body_missing,
         OfficialCcVerifyOptions {
             raw_body_bytes: Some(&sealed_missing),
