@@ -68,14 +68,38 @@ function nowIso() {
 export function normalizeRemoteIp(raw) {
   let addr = String(raw || '').trim()
   if (!addr) return ''
+  if (addr.startsWith('[') && addr.endsWith(']')) {
+    addr = addr.slice(1, -1).trim()
+  }
   // Strip IPv6 zone index (e.g., fe80::1%eth0)
   const zoneIdx = addr.indexOf('%')
   if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx)
-  if (addr.startsWith('::ffff:')) {
-    const v4 = addr.slice(7)
+  if (!addr) return ''
+
+  const lower = addr.toLowerCase()
+  if (lower.startsWith('::ffff:')) {
+    const v4 = lower.slice(7)
     if (isIP(v4) === 4) return v4
   }
-  return addr.toLowerCase()
+  if (isIP(addr) === 4) return addr
+  if (isIP(addr) === 6) {
+    let canonical = lower
+    try {
+      canonical = new URL(`http://[${addr}]`).hostname.slice(1, -1).toLowerCase()
+    } catch {}
+    if (canonical.startsWith('::ffff:')) {
+      const tail = canonical.slice(7)
+      if (isIP(tail) === 4) return tail
+      const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+      if (hexMatch) {
+        const hi = Number.parseInt(hexMatch[1], 16)
+        const lo = Number.parseInt(hexMatch[2], 16)
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+      }
+    }
+    return canonical
+  }
+  return lower
 }
 
 export function isLoopbackAddress(raw) {
@@ -381,17 +405,28 @@ export class IntegrationTokenStore {
     }
     const scopes = normalizeScopes(input?.scopes, { fallback: DEFAULT_INTEGRATION_SCOPES })
     let expiresAt = null
-    if (input?.expires_at != null && String(input.expires_at).trim() !== '') {
-      const ts = Date.parse(String(input.expires_at))
+    if (input?.expires_at != null && !(typeof input.expires_at === 'string' && input.expires_at.trim() === '')) {
+      if (typeof input.expires_at !== 'string') {
+        throw Object.assign(new Error('expires_at must be a valid future ISO timestamp'), {
+          code: 'invalid_expires_at',
+        })
+      }
+      const ts = Date.parse(input.expires_at)
       if (!Number.isFinite(ts) || ts <= Date.now()) {
         throw Object.assign(new Error('expires_at must be a valid future ISO timestamp'), {
           code: 'invalid_expires_at',
         })
       }
       expiresAt = new Date(ts).toISOString()
-    } else if (input?.expires_in_days != null && Number(input.expires_in_days) > 0) {
+    } else if (
+      input?.expires_in_days != null &&
+      !(typeof input.expires_in_days === 'string' && input.expires_in_days.trim() === '')
+    ) {
+      if (typeof input.expires_in_days !== 'number' && typeof input.expires_in_days !== 'string') {
+        throw Object.assign(new Error('expires_in_days must be between 1 and 3650'), { code: 'invalid_expires_at' })
+      }
       const days = Number(input.expires_in_days)
-      if (!Number.isFinite(days) || days > 3650) {
+      if (!Number.isFinite(days) || days <= 0 || days > 3650) {
         throw Object.assign(new Error('expires_in_days must be between 1 and 3650'), { code: 'invalid_expires_at' })
       }
       expiresAt = new Date(Date.now() + days * 86400_000).toISOString()

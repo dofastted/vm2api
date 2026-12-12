@@ -305,45 +305,140 @@ function sanitizeApiKeyWriteBody(body = {}, { isCreate = false, allowGlobal = fa
     })
   }
 
+  const hasOwnerId = Object.hasOwn(out, 'owner_id')
+  const hasAllowedVms = Object.hasOwn(out, 'allowed_vms')
+  const hasAllowedEndpoints = Object.hasOwn(out, 'allowed_endpoints')
+  const hasApiEndpointId = Object.hasOwn(out, 'api_endpoint_id')
+  const hasAllowedGeminiEnvs = Object.hasOwn(out, 'allowed_gemini_envs')
+  const hasAnyResourcePinField = hasAllowedVms || hasAllowedEndpoints || hasApiEndpointId || hasAllowedGeminiEnvs
+
   const vms = parseAllowedVms(out.allowed_vms)
   const endpoints = parseAllowedIds(out.allowed_endpoints)
   const geminiEnvs = parseAllowedIds(out.allowed_gemini_envs)
   const pinnedEndpointId = normalizeOwnerId(out.api_endpoint_id)
+  const hasEndpointPins = endpoints.length > 0 || Boolean(pinnedEndpointId)
+  const hasAnyPinnedResource = vms.length > 0 || hasEndpointPins || geminiEnvs.length > 0
 
   // Enforce strict isolation unless the integration token explicitly has `keys:global`:
   // - `tenant` tier with explicit `owner_id` is isolated to that owner's resources.
   // - `resource` tier with explicit non-empty resource pins is isolated to those exact IDs.
-  // - `platform` tier cannot create unscoped `group_type: 'all'` keys without `keys:global`.
+  // - `platform` tier cannot create or widen into unscoped platform keys without `keys:global`.
   if (!allowGlobal) {
+    if (!isCreate && hasOwnerId && !ownerId) {
+      throw Object.assign(new Error('owner_id cannot be cleared without the keys:global integration scope'), {
+        status: 400,
+        code: 'key_owner_required',
+      })
+    }
     if (tier === 'resource') {
-      if (isCreate && vms.length === 0 && endpoints.length === 0 && !pinnedEndpointId && geminiEnvs.length === 0) {
+      if ((isCreate || hasTier || hasAnyResourcePinField) && !hasAnyPinnedResource) {
         throw Object.assign(
           new Error('resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment'),
           { status: 400, code: 'key_resources_required' },
         )
       }
     } else if (tier === 'platform') {
-      if (groupType === 'all') {
+      if (groupType === 'all' || (!isCreate && hasTier && !groupType)) {
         throw Object.assign(
           new Error(
-            'Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms',
+            'Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed resources',
           ),
           { status: 403, code: 'scope_denied' },
         )
       }
-      if (isCreate && groupType !== 'gemini') {
+      if (isCreate) {
         if (category === 'api') {
-          if (endpoints.length === 0 && !pinnedEndpointId) {
+          if (!hasEndpointPins) {
             throw Object.assign(new Error('allowed_endpoints or api_endpoint_id is required for scoped api keys'), {
               status: 400,
               code: 'key_resources_required',
             })
           }
-        } else if (vms.length === 0) {
+        } else if (groupType === 'gemini') {
+          if (geminiEnvs.length === 0) {
+            throw Object.assign(new Error('allowed_gemini_envs must be a non-empty list of Gemini environment IDs'), {
+              status: 400,
+              code: 'key_resources_required',
+            })
+          }
+          if (category === 'all' && !hasEndpointPins) {
+            throw Object.assign(new Error('allowed_endpoints or api_endpoint_id is required when category is all'), {
+              status: 400,
+              code: 'key_resources_required',
+            })
+          }
+        } else {
+          if (vms.length === 0) {
+            throw Object.assign(new Error('allowed_vms must be a non-empty list of VM IDs'), {
+              status: 400,
+              code: 'key_vms_required',
+            })
+          }
+          if (category === 'all' && !hasEndpointPins) {
+            throw Object.assign(new Error('allowed_endpoints or api_endpoint_id is required when category is all'), {
+              status: 400,
+              code: 'key_resources_required',
+            })
+          }
+        }
+      } else {
+        if (hasAllowedVms && vms.length === 0 && category !== 'api' && groupType !== 'gemini') {
           throw Object.assign(new Error('allowed_vms must be a non-empty list of VM IDs'), {
             status: 400,
             code: 'key_vms_required',
           })
+        }
+        if (
+          (hasAllowedEndpoints || hasApiEndpointId) &&
+          !hasEndpointPins &&
+          !(hasAllowedVms && vms.length > 0) &&
+          !(hasAllowedGeminiEnvs && geminiEnvs.length > 0)
+        ) {
+          throw Object.assign(new Error('allowed_endpoints or api_endpoint_id cannot be cleared without keys:global'), {
+            status: 400,
+            code: 'key_resources_required',
+          })
+        }
+        if (hasAllowedGeminiEnvs && geminiEnvs.length === 0 && groupType !== 'anthropic' && groupType !== 'openai') {
+          throw Object.assign(new Error('allowed_gemini_envs must be a non-empty list of Gemini environment IDs'), {
+            status: 400,
+            code: 'key_resources_required',
+          })
+        }
+        if (hasCat && (category === 'api' || category === 'all') && !hasEndpointPins) {
+          throw Object.assign(new Error('allowed_endpoints or api_endpoint_id is required for scoped api keys'), {
+            status: 400,
+            code: 'key_resources_required',
+          })
+        }
+        if (hasCat && (category === 'oauth' || category === 'all')) {
+          if (groupType === 'gemini') {
+            if (geminiEnvs.length === 0) {
+              throw Object.assign(new Error('allowed_gemini_envs must be a non-empty list of Gemini environment IDs'), {
+                status: 400,
+                code: 'key_resources_required',
+              })
+            }
+          } else if (vms.length === 0) {
+            throw Object.assign(new Error('allowed_vms must be a non-empty list of VM IDs'), {
+              status: 400,
+              code: 'key_vms_required',
+            })
+          }
+        }
+        if (hasType && category !== 'api') {
+          if (groupType === 'gemini' && geminiEnvs.length === 0) {
+            throw Object.assign(new Error('allowed_gemini_envs must be a non-empty list of Gemini environment IDs'), {
+              status: 400,
+              code: 'key_resources_required',
+            })
+          }
+          if ((groupType === 'anthropic' || groupType === 'openai') && vms.length === 0) {
+            throw Object.assign(new Error('allowed_vms must be a non-empty list of VM IDs'), {
+              status: 400,
+              code: 'key_vms_required',
+            })
+          }
         }
       }
     }
@@ -691,6 +786,10 @@ export function createIntegrationHandler({ tokenStore, backendModeStore = null, 
         json(res, err?.status || 400, errBody(err?.code || 'invalid_json', err?.message || 'Invalid JSON body'))
         return true
       }
+      if (rawBody != null && (typeof rawBody !== 'object' || Array.isArray(rawBody))) {
+        json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
+        return true
+      }
       if (route.requireProxyWriteWhenInline && packageBodyHasInlineProxy(rawBody)) {
         if (!hasIntegrationScope(auth.token, 'proxies:write')) {
           json(
@@ -781,7 +880,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
   }
   if (req.method === 'PUT' && pathname === '/api/panel/integration/config') {
     const body = await readBody(req, 16 * 1024).catch(() => null)
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
       return true
     }
@@ -805,7 +904,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
   }
   if (req.method === 'POST' && pathname === '/api/panel/integration/tokens') {
     const body = await readBody(req, 16 * 1024).catch(() => null)
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
       return true
     }
@@ -829,7 +928,7 @@ export async function handleIntegrationAdminRoute(req, res, pathname, { tokenSto
     const id = decodeURIComponent(tokenMatch[1])
     if (req.method === 'PATCH') {
       const body = await readBody(req, 16 * 1024).catch(() => null)
-      if (!body || typeof body !== 'object') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
         json(res, 400, errBody('invalid_json', 'Request body must be a JSON object'))
         return true
       }

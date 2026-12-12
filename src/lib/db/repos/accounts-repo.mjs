@@ -8,7 +8,7 @@
  * The unified/blocked/rate-limit snapshots live inside the `extra` JSON.
  */
 
-import { getDb } from '../database.mjs'
+import { getDb, withTransaction } from '../database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool, withPgTransaction } from '../pg/repo-helper.mjs'
 
 const MAX_ALLOCATIONS_PER_ACCOUNT = 50
@@ -93,15 +93,17 @@ export class AccountsRepo {
     this._list = db.prepare('SELECT * FROM accounts ORDER BY id')
     this._insert = db.prepare(`
       INSERT INTO accounts (id, vm_id, email, name, platform, type, status,
+                            priority, rate_multiplier, schedulable,
                             concurrency, concurrency_override,
                             max_rpm, rpm_override,
                             requests, tokens_in, tokens_out,
                             cache_read_tokens, cache_creation_tokens,
                             extra, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     this._update = db.prepare(`
-      UPDATE accounts SET vm_id = ?, email = ?, name = ?, type = ?,
+      UPDATE accounts SET vm_id = ?, email = ?, name = ?, platform = ?, type = ?, status = ?,
+                          priority = ?, rate_multiplier = ?, schedulable = ?,
                           concurrency = ?, concurrency_override = ?,
                           max_rpm = ?, rpm_override = ?,
                           requests = ?, tokens_in = ?, tokens_out = ?,
@@ -162,6 +164,9 @@ export class AccountsRepo {
       acc.platform ?? 'claude',
       acc.type ?? 'oauth',
       acc.status ?? 'active',
+      acc.priority ?? 50,
+      acc.rate_multiplier ?? 1,
+      acc.schedulable == null || acc.schedulable ? 1 : 0,
       acc.max_concurrency ?? 2,
       acc.concurrency_override ? 1 : 0,
       acc.max_rpm ?? 0,
@@ -184,12 +189,13 @@ export class AccountsRepo {
     const now = new Date().toISOString()
     const res = await pgPool.query(
       `INSERT INTO accounts (id, vm_id, email, name, platform, type, status,
+                             priority, rate_multiplier, schedulable,
                              concurrency, concurrency_override,
                              max_rpm, rpm_override,
                              requests, tokens_in, tokens_out,
                              cache_read_tokens, cache_creation_tokens,
                              extra, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
        RETURNING *`,
       [
         acc.account_id,
@@ -199,6 +205,9 @@ export class AccountsRepo {
         acc.platform ?? 'claude',
         acc.type ?? 'oauth',
         acc.status ?? 'active',
+        acc.priority ?? 50,
+        acc.rate_multiplier ?? 1,
+        acc.schedulable == null || acc.schedulable ? 1 : 0,
         acc.max_concurrency ?? 2,
         acc.concurrency_override ? 1 : 0,
         acc.max_rpm ?? 0,
@@ -223,7 +232,12 @@ export class AccountsRepo {
       acc.vm_id ?? null,
       acc.email ?? null,
       acc.name ?? acc.email ?? acc.account_id,
+      acc.platform ?? 'claude',
       acc.type ?? 'oauth',
+      acc.status ?? 'active',
+      acc.priority ?? 50,
+      acc.rate_multiplier ?? 1,
+      acc.schedulable == null || acc.schedulable ? 1 : 0,
       acc.max_concurrency ?? 2,
       acc.concurrency_override ? 1 : 0,
       acc.max_rpm ?? 0,
@@ -244,19 +258,25 @@ export class AccountsRepo {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.save(acc)
     const res = await pgPool.query(
-      `UPDATE accounts SET vm_id = $1, email = $2, name = $3, type = $4,
-                           concurrency = $5, concurrency_override = $6,
-                           max_rpm = $7, rpm_override = $8,
-                           requests = $9, tokens_in = $10, tokens_out = $11,
-                           cache_read_tokens = $12, cache_creation_tokens = $13,
-                           extra = $14, updated_at = $15
-       WHERE id = $16
+      `UPDATE accounts SET vm_id = $1, email = $2, name = $3, platform = $4, type = $5, status = $6,
+                           priority = $7, rate_multiplier = $8, schedulable = $9,
+                           concurrency = $10, concurrency_override = $11,
+                           max_rpm = $12, rpm_override = $13,
+                           requests = $14, tokens_in = $15, tokens_out = $16,
+                           cache_read_tokens = $17, cache_creation_tokens = $18,
+                           extra = $19, updated_at = $20
+       WHERE id = $21
        RETURNING *`,
       [
         acc.vm_id ?? null,
         acc.email ?? null,
         acc.name ?? acc.email ?? acc.account_id,
+        acc.platform ?? 'claude',
         acc.type ?? 'oauth',
+        acc.status ?? 'active',
+        acc.priority ?? 50,
+        acc.rate_multiplier ?? 1,
+        acc.schedulable == null || acc.schedulable ? 1 : 0,
         acc.max_concurrency ?? 2,
         acc.concurrency_override ? 1 : 0,
         acc.max_rpm ?? 0,
@@ -276,9 +296,11 @@ export class AccountsRepo {
   }
 
   remove(accountId) {
-    this._removeAllocs.run(accountId)
-    const info = this._remove.run(accountId)
-    return info.changes > 0
+    return withTransaction(this.db, () => {
+      this._removeAllocs.run(accountId)
+      const info = this._remove.run(accountId)
+      return info.changes > 0
+    })
   }
 
   async removeAsync(accountId) {
@@ -289,34 +311,13 @@ export class AccountsRepo {
       const res = await client.query('DELETE FROM accounts WHERE id = $1', [accountId])
       return (res?.rowCount || 0) > 0
     })
-    if (removed) notifyPrimaryTablesMutated(this.db, ['accounts'])
+    if (removed) notifyPrimaryTablesMutated(this.db, ['accounts', 'account_allocations'])
     return removed
   }
 
   addAllocation(accountId, alloc, { max = MAX_ALLOCATIONS_PER_ACCOUNT } = {}) {
-    this._insertAlloc.run(
-      accountId,
-      alloc.at || new Date().toISOString(),
-      alloc.source ?? null,
-      alloc.util_5h ?? null,
-      alloc.util_7d ?? null,
-      alloc.status_5h ?? null,
-      alloc.status_7d ?? null,
-      alloc.claim ?? null,
-      alloc.tokens_in ?? null,
-      alloc.tokens_out ?? null,
-    )
-    this._trimAlloc.run(accountId, accountId, max)
-  }
-
-  async addAllocationAsync(accountId, alloc, { max = MAX_ALLOCATIONS_PER_ACCOUNT } = {}) {
-    const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.addAllocation(accountId, alloc, { max })
-    await pgPool.query(
-      `INSERT INTO account_allocations
-         (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [
+    withTransaction(this.db, () => {
+      this._insertAlloc.run(
         accountId,
         alloc.at || new Date().toISOString(),
         alloc.source ?? null,
@@ -327,15 +328,41 @@ export class AccountsRepo {
         alloc.claim ?? null,
         alloc.tokens_in ?? null,
         alloc.tokens_out ?? null,
-      ],
-    )
-    await pgPool.query(
-      `DELETE FROM account_allocations
-       WHERE account_id = $1 AND id NOT IN (
-         SELECT id FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2
-       )`,
-      [accountId, max],
-    )
+      )
+      this._trimAlloc.run(accountId, accountId, max)
+    })
+  }
+
+  async addAllocationAsync(accountId, alloc, { max = MAX_ALLOCATIONS_PER_ACCOUNT } = {}) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.addAllocation(accountId, alloc, { max })
+    await withPgTransaction(pgPool, async (client) => {
+      await client.query(
+        `INSERT INTO account_allocations
+           (account_id, at, source, util_5h, util_7d, status_5h, status_7d, claim, tokens_in, tokens_out)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          accountId,
+          alloc.at || new Date().toISOString(),
+          alloc.source ?? null,
+          alloc.util_5h ?? null,
+          alloc.util_7d ?? null,
+          alloc.status_5h ?? null,
+          alloc.status_7d ?? null,
+          alloc.claim ?? null,
+          alloc.tokens_in ?? null,
+          alloc.tokens_out ?? null,
+        ],
+      )
+      await client.query(
+        `DELETE FROM account_allocations
+         WHERE account_id = $1 AND id NOT IN (
+           SELECT id FROM account_allocations WHERE account_id = $1 ORDER BY id DESC LIMIT $2
+         )`,
+        [accountId, max],
+      )
+    })
+    notifyPrimaryTablesMutated(this.db, ['account_allocations'])
   }
 
   recentAllocations(accountId, limit = 5) {
