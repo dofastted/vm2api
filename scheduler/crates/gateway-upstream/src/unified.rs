@@ -18080,7 +18080,7 @@ mod tests {
                     }))
                     .unwrap(),
                 ),
-                api_key,
+                api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
                 enabled_platforms: EnabledTargetPlatforms::all(),
@@ -18100,8 +18100,65 @@ mod tests {
             assert!(mock_json.get("crag_env").is_none());
         }
 
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
+        let mut cache_marks = Vec::new();
+        for (idx, model) in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+            .into_iter()
+            .enumerate()
+        {
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-http-mock-short-{idx}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "model": model,
+                            "stream": false,
+                            "max_tokens": 32,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                        }))
+                        .unwrap(),
+                    ),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "short {model} inference must succeed"
+            );
+            let bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(bodies.len(), idx + 2);
+            let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+            assert_eq!(wire["model"], model);
+            assert_eq!(wire["system"].as_array().unwrap().len(), 2);
+            assert!(wire.get("tools").is_none_or(|tools| tools == &json!([])));
+            assert_eq!(wire["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(wire["messages"][0]["content"][0]["text"], "Hi");
+            if bodies
+                .last()
+                .unwrap()
+                .windows(b"\"cache_control\"".len())
+                .any(|key| key == b"\"cache_control\"")
+            {
+                cache_marks.push((
+                    model,
+                    wire["messages"][0]["content"][0]["cache_control"].clone(),
+                ));
+            }
+        }
         uds_handle.abort();
         mock_handle.abort();
+        assert!(
+            cache_marks.is_empty(),
+            "official short HTTP wire must omit implicit cache_control (512-token minimum): {cache_marks:?}"
+        );
     }
 
     #[tokio::test]
