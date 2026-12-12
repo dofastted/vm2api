@@ -514,7 +514,7 @@ ted 原话：
 - 适用范围：**所有**切槽入队，不只 ban 触发的切槽（包括粘性逃离、跨号 429、SessionGate 溢出等引起的切槽）。
 - 入队时不立即参与派发，先经过一段缓冲时间，缓冲结束后才成为可派发的排队票。
 - 缓冲时间是一个需要设计的配置值，ted 举例 **1ms**。建议做成可配置项（例如 `slot_switch_enqueue_buffer_ms`，建议默认 1ms），三池可分别配置，默认一致。
-- 与 §5 三类等待的关系：切槽队列可以作为 StickyWait 的一个子类，或独立为 SwitchWait；无论哪种，入队缓冲都适用。排队本身的上限、超时仍按 §5。
+- 与 §5 三类等待的关系：切槽队列可以作为 StickyWait 的一个子类，或独立为 SwitchWait；无论哪种，入队缓冲都适用。排队本身的上限、超时仍按 §5。（2026-12-12 ted 决定 4 改为：上限沿用 §5 的 `sticky_max_waiting`；等待时长与普通排队相同，不用 `sticky_wait_timeout_ms`，见 §13.5。）
 
 ```mermaid
 sequenceDiagram
@@ -534,7 +534,9 @@ sequenceDiagram
 ### 13.5 仍待明确
 
 - 「实际恢复状态」在 `credential_health` 默认 `off` 时具体看哪些字段，需要实现前定下来。
+  - 2026-12-12 已定（ted，Q2）：以 enforce 为主路径，只看 `Scope::Account` finding 的 `Recovery`；off/shadow 只做最简兜底（账号无效或永久 → 不解除；节点冷却 / 额度停车未到期 → 等到期；其余 30 秒到期即放开）。
 - 切槽队列的排队上限和超时是否沿用 §5 StickyWait 的建议值。
+  - 2026-12-12 已定（ted，决定 4）：上限沿用 `sticky_max_waiting`；等待时长**不**沿用 `sticky_wait_timeout_ms`，与普通排队相同（有可等座位时取 `queue_wait_ms` 与恢复窗口的较大者，只有恢复窗口时取恢复窗口）。理由：切槽票是离开原号去找任意可用号，性质是普通排队，不是「原号忙、等原号」的 StickyWait；沿用 120 秒会让目标号排队期间变得不可服务的换号请求挂满 120 秒，Node 客户端先按自己的截止报 503。`sticky_wait_timeout_ms` 键保留给 §5 原号 StickyWait。
 
 ---
 
