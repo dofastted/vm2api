@@ -1037,6 +1037,29 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// The private provider result can arrive after message_stop. Enrich only the
+// buffered final delta, never the billed output total or an upstream breakdown.
+function fillAnthropicThinkingUsage(frames, thinkingTokens) {
+  if (!Number.isSafeInteger(thinkingTokens) || thinkingTokens < 0) return
+  for (let i = frames.length - 1; i >= 0; i--) {
+    const { eventName, dataText } = parseRawSseFrameMeta(frames[i])
+    if (eventName && eventName !== 'message_delta') continue
+    const payload = JSON.parse(dataText)
+    if ((eventName || payload.type) !== 'message_delta') continue
+    const usage = payload.usage
+    if (!Number.isSafeInteger(usage?.output_tokens) || thinkingTokens > usage.output_tokens) return
+    if (usage.output_tokens_details?.thinking_tokens != null) return
+    usage.output_tokens_details = { ...usage.output_tokens_details, thinking_tokens: thinkingTokens }
+
+    // Keep event, id, retry and comment lines, including for multi-line JSON.
+    const lines = frames[i].split('\n')
+    const first = lines.findIndex((line) => line.startsWith('data:'))
+    lines[first] = `data: ${JSON.stringify(payload)}`
+    frames[i] = lines.filter((line, index) => index === first || !line.startsWith('data:')).join('\n')
+    return
+  }
+}
+
 // Native wire names are already final. Validate only this turn's declarations;
 // history and normalized IR aliases must not authorize additional native calls.
 function nativeToolContract(body, protocol) {
@@ -3391,6 +3414,7 @@ async function consumePassthroughStreamResponse(
   }
 
   if (wantStream && wireProtocol === 'anthropic' && (anthropicMessageStop || synthesizeTerminal)) {
+    fillAnthropicThinkingUsage(terminalFrames, providerResult?.usage?.thinking_tokens)
     terminalFrames.push(anthropicStopFrame || 'event: message_stop\ndata: {"type":"message_stop"}\n\n')
   }
   if (
