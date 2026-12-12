@@ -4,6 +4,16 @@
     {"version":"2.1.332","entrypoint":"claude-vscode","userAgent":"claude-cli/2.1.332 (external, claude-vscode, agent-sdk/0.3.332)","proxied":false},
     {"version":"2.1.332","entrypoint":"cli","userAgent":"synthetic-relay/1.0","proxied":true}
   ],
+  "proxiedEntrypoints": [
+    {"entrypoint":"cli"},
+    {"entrypoint":"foo-app","failure":"proxied_entrypoint_not_allowed"},
+    {"entrypoint":"orca","badFp3":true,"failure":"fp3_mismatch"},
+    {"entrypoint":"cli","omitUserId":true,"failure":"invalid_user_id"},
+    {"entrypoint":"t3-code"},
+    {"entrypoint":"orca"},
+    {"entrypoint":"lobehub"},
+    {"entrypoint":"orca","omitUserId":true,"failure":"invalid_user_id"}
+  ],
   "localCommands": [
     {"name":"plain_user_unchanged","messages":[{"role":"user","content":[{"type":"text","text":"Please explain the synthetic parser regression."}]}],"fingerprintText":"Please explain the synthetic parser regression.","valid":true},
     {"name":"reminder_then_user_unchanged","messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>Synthetic repository instructions.</system-reminder>"},{"type":"text","text":"Please explain the synthetic parser regression."}]}],"fingerprintText":"Please explain the synthetic parser regression.","valid":true},

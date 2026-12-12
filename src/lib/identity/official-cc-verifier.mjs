@@ -204,6 +204,9 @@ const ALLOWED_PROXIED_ENTRYPOINTS = new Set([
   'cowork',
   'desktop',
   'local-agent',
+  'orca',
+  't3-code',
+  'lobehub',
 ])
 
 const OFFICIAL_SERVER_TOOL_NAMES = new Set([
