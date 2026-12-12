@@ -1,3 +1,4 @@
+import { createReplyStream } from '../translation/reply.mjs'
 import { OFFICIAL_CLAUDE_CLI_UA } from '../identity/vm-identity.mjs'
 import { stripIllegalCacheControlFields } from '../protocol/cache-ttl.mjs'
 import { officialMessagesBody } from '../protocol/anthropic-messages.mjs'
@@ -396,6 +397,7 @@ export async function runApiInference({
   cacheTtl,
   converters,
   onPublicLine = null,
+  translateReply = null,
   requestContext = null,
   passthrough = false,
   officialTraffic = false,
@@ -818,17 +820,24 @@ export async function runApiInference({
       writeChunks(converters.claudeSSELineToOpenAICompletionChunks(line, state))
     else writeChunks(converters.claudeSSELineToResponsesEvents(line, state))
   }
-  await readUpstreamLines(async (line) => {
-    if (redaction) line = await restoreSseLine(line, redaction)
-    if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+  const replyStream = translateReply ? createReplyStream(translateReply, signal, emitStreamLine) : null
+  try {
+    await readUpstreamLines(async (line) => {
+      if (redaction) line = await restoreSseLine(line, redaction)
+      if (hasToolNames) line = restoreToolNamesInSSELine(line, toolNames)
+      for (const masked of sseMasker ? sseMasker.transformLine(line) : [line]) {
+        if (replyStream) await replyStream.push(masked)
+        else emitStreamLine(masked)
+      }
+    })
     if (sseMasker) {
-      for (const maskedLine of sseMasker.transformLine(line)) emitStreamLine(maskedLine)
-      return
+      for (const tailLine of sseMasker.flush()) {
+        if (replyStream) await replyStream.push(tailLine)
+        else emitStreamLine(tailLine)
+      }
     }
-    emitStreamLine(line)
-  })
-  if (sseMasker) {
-    for (const tailLine of sseMasker.flush()) emitStreamLine(tailLine)
+  } finally {
+    replyStream?.flush()
   }
 
   const failure = classifierFailure()

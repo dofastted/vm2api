@@ -1,4 +1,5 @@
 import test, { beforeEach, afterEach } from 'node:test'
+import { createTranslation } from '../../src/lib/translation/translate.mjs'
 import assert from 'node:assert/strict'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -497,6 +498,7 @@ test('API backend applies the global official_full persona setting', async () =>
  * `body_policy` the way an operator would (#1321).
  */
 async function apiBackendHop({
+  claudeTranslation,
   endpoint = {},
   body,
   reqHeaders = {},
@@ -529,7 +531,14 @@ async function apiBackendHop({
     kernel.once('error', reject)
     kernel.listen(socketPath, resolve)
   })
-  const response = Object.assign(new EventEmitter(), { headersSent: false, write() {}, end() {} })
+  const response = Object.assign(new EventEmitter(), {
+    headersSent: false,
+    stream: '',
+    write(chunk) {
+      this.stream += chunk
+    },
+    end() {},
+  })
   const picks = []
   const finished = []
   const handler = createHandleProtocol({
@@ -539,7 +548,10 @@ async function apiBackendHop({
       response.body = payload
       return payload
     },
-    writeSSEHeaders() {},
+    writeSSEHeaders(res) {
+      res.headersSent = true
+    },
+    claudeTranslation,
     readBody: async () => body || { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
     requireAuth: () => true,
     cfg: {
@@ -3143,3 +3155,106 @@ for (const effort of ['high', 'none']) {
     assert.equal(finished[0].actual_reasoning_effort, effort)
   })
 }
+
+unixTest('API kernel gets translated current prompt or no request on translation failure', async () => {
+  let output = 'Continue'
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true }) },
+    {
+      envKey: 'fixture',
+      fetchImpl: async (_, opts) => {
+        assert.equal(JSON.parse(opts.body).messages[1].content, '继续')
+        return Response.json({ choices: [{ message: { content: output }, finish_reason: 'stop' }] })
+      },
+    },
+  )
+  const body = {
+    ...callerBody(),
+    messages: [
+      { role: 'user', content: '历史' },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: '继续' },
+    ],
+  }
+  for (const body_policy of ['caller', 'persona']) {
+    const { outbound, response } = await apiBackendHop({
+      claudeTranslation,
+      body: structuredClone(body),
+      endpoint: { body_policy },
+    })
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.match(JSON.stringify(outbound.messages.at(-1)), /Continue/)
+    assert.match(JSON.stringify(outbound.messages), /历史/)
+  }
+  assert.equal(claudeTranslation.publicConfig().stats.translated, 2)
+  output = '继续'
+  const { received, response } = await apiBackendHop({ claudeTranslation, body })
+  assert.equal(response.status, 503)
+  assert.equal(received, null)
+})
+
+unixTest('non-Anthropic API endpoints do not run Claude translation even with a Messages caller', async () => {
+  let calls = 0
+  const claudeTranslation = {
+    enabled: true,
+    async translate() {
+      calls++
+      throw new Error('unexpected')
+    },
+  }
+  for (const protocol of ['openai', 'gemini']) {
+    const body = { ...callerBody(), messages: [{ role: 'user', content: '继续' }] }
+    const { picks } = await apiBackendHop({ body, claudeTranslation, endpoint: { protocol, kind: protocol } })
+    assert.ok(picks.length > 0)
+    assert.equal(calls, 0)
+  }
+})
+
+unixTest('API replies convert visible text only, in a collected message and split SSE deltas', async () => {
+  const claudeTranslation = createTranslation(
+    { get: () => ({ enabled: true, mode: 's2t', translate_replies: true }) },
+    { envKey: '' },
+  )
+  const events = [
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '記憶' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '體與軟體' } },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'tool_use', name: 'Read', id: 'toolu_abc', input: {} },
+    },
+    { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"軟體"}' } },
+    { type: 'content_block_stop', index: 1 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 7 } },
+  ]
+  const upstreamSse = completeAnthropicSse(
+    events.map((x) => 'event: ' + x.type + '\ndata: ' + JSON.stringify(x) + '\n\n').join(''),
+  )
+  for (const stream of [false, true]) {
+    const { response } = await apiBackendHop({ claudeTranslation, body: { ...callerBody(), stream }, upstreamSse })
+    if (!stream) {
+      assert.equal(response.body.content[0].text, '内存与软件')
+      assert.equal(response.body.content[1].input.path, '軟體')
+      assert.equal(response.body.usage.output_tokens, 7)
+    } else {
+      const data = response.stream
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)))
+      assert.equal(
+        data
+          .filter((x) => x.delta?.type === 'text_delta')
+          .map((x) => x.delta.text)
+          .join(''),
+        '内存与软件',
+      )
+      assert.deepEqual(
+        data.find((x) => x.delta?.type === 'input_json_delta'),
+        events[5],
+      )
+      assert.equal(data.at(-1).type, 'message_stop')
+    }
+  }
+})
