@@ -14,9 +14,11 @@
 import { execFile, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { selectedCodexKernel } from './codex-kernel-selection.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
 import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
@@ -125,7 +127,7 @@ function existingBin(candidate) {
   }
 }
 
-export function codexKernelBinPath() {
+export function bundledCodexKernelPath() {
   const env = existingBin(process.env.KIN_CODEX_KERNEL_BIN)
   if (env) return env
   const kernel = String(process.env.KIN_KERNEL_BIN || process.env.KIN_API_KERNEL_BIN || '').trim()
@@ -134,6 +136,36 @@ export function codexKernelBinPath() {
     if (sibling) return sibling
   }
   return existingBin(path.resolve('bin/kin-codex-kernel'))
+}
+
+export function codexKernelBinPath() {
+  const bin = bundledCodexKernelPath()
+  if (getCodexKernelMode() !== 'shared') return bin
+  const root = path.resolve(process.env.KIN_PROJECT_ROOT || '.')
+  if (!bin || path.resolve(bin) !== path.join(root, 'bin', 'kin-codex-kernel')) return bin
+  return selectedCodexKernel(bin, codexKernelBinDigest).bin
+}
+
+// Exercise only the local ABI, on a private socket with no registered accounts.
+export async function probeCodexKernel(bin) {
+  const vmsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-check-'))
+  const paths = sharedCodexKernelPaths({ vmsDir })
+  let child
+  try {
+    const { secret } = writeSharedKernelConfig(paths)
+    const target = { mode: 'shared', socketPath: paths.socketPath, token: secret }
+    child = spawn(bin, ['--shared', paths.configPath], { stdio: 'ignore', env: { PATH: process.env.PATH } })
+    await new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('spawn', resolve)
+    })
+    if (!(await waitForSharedHealth(target, child, 5000)).ok) return false
+    const info = await describeCodexKernel(target, { timeoutMs: 2000 })
+    return Number(info.abi ?? info.abi_version) === 2 && kernelSupportsSharedAbi2(info)
+  } finally {
+    if (child?.pid) await finishCodexRecycle(child, paths.socketPath)
+    fs.rmSync(vmsDir, { recursive: true, force: true })
+  }
 }
 
 function normalizeDistroId(raw) {
@@ -804,6 +836,8 @@ async function ensureSharedCodexKernelOnce(
   paths,
   {
     timeoutMs = 8000,
+    requestLease,
+    requestVmId,
     healthCacheTtlMs = DEFAULT_HEALTH_CACHE_TTL_MS,
     forceHealthCheck = false,
     token,
@@ -840,7 +874,8 @@ async function ensureSharedCodexKernelOnce(
   const trackedAlive = Boolean(state?.child && !childHasExited(state.child))
   const stampedBinDigest = (trackedAlive && state?.binDigest) || readStampFile(paths.binStampPath)
   const binChanged = Boolean(binDigest && stampedBinDigest && binDigest !== stampedBinDigest)
-  if (binChanged && getTotalCodexKernelInFlight() === 0 && !isOverlap() && handoverRole() === 'leader') {
+  const ownSeat = ownsCodexKernelInFlight(requestVmId, requestLease) ? 1 : 0
+  if (binChanged && getTotalCodexKernelInFlight() <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
     const stopped = await stopSharedCodexKernel({
       vmsDir: paths.vmsDir,
       configPath: paths.configPath,
@@ -1358,7 +1393,7 @@ export async function upsertSharedCodexAccount(vm, opts = {}) {
   const ref = String(vm.id).trim()
   const projectRoot = resolveProjectRootFromExecOrOpts(opts.exec || null, opts)
   const vmsDir = resolveVmsDir(opts, opts.exec || null)
-  const shared = await ensureSharedCodexKernel({ ...opts, vmsDir })
+  const shared = await ensureSharedCodexKernel({ ...opts, vmsDir, requestVmId: ref })
   if (!shared.ok) return shared
 
   // Single-writer red line: stop any residual ABI 1 per-slot kernel before registering in ABI 2.
@@ -1637,7 +1672,7 @@ async function ensurePerSlotCodexKernelOnce(
     const stopped = await stopping
     if (!stopped.ok) return stopped
   }
-  const bin = codexKernelBinPath()
+  const bin = bundledCodexKernelPath()
   if (!bin) return { ok: false, reason: 'bin_missing' }
   const paths = codexKernelPaths(exec)
   if (!paths.configPath) return { ok: false, reason: 'config_missing' }
@@ -1795,7 +1830,8 @@ export async function recycleStaleCodexKernels({
     else if (!res.ok) failed.push('shared')
   }
 
-  // 2. Check ABI 1 per-slot kernels.
+  // ABI 1 slots always use the bundled binary.
+  const perSlotDigest = codexKernelBinDigest(bundledCodexKernelPath())
   const candidates = new Map([...startedMeta].map(([vmId, meta]) => [vmId, { ...meta }]))
   if (projectRoot) {
     let ids = []
@@ -1816,7 +1852,7 @@ export async function recycleStaleCodexKernels({
     }
   }
   for (const [vmId, meta] of candidates) {
-    if (meta.binDigest === currentDigest) continue
+    if (!perSlotDigest || meta.binDigest === perSlotDigest) continue
     const inFlight = Math.max(
       getCodexKernelInFlight(vmId),
       typeof getInFlight === 'function' ? getInFlight(vmId) : effectiveCodexInFlight(vmId),

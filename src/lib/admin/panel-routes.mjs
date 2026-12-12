@@ -332,6 +332,7 @@ import {
   startHostUpgrade,
 } from './release.mjs'
 import { downloadReleaseKernel, kernelReleaseHttpStatus, listKernelReleaseVersions } from './release-kernel.mjs'
+import { createCodexKernelMaintenance } from './codex-kernel-maintenance.mjs'
 import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRelease } from './kernel-catalog.mjs'
 import {
   hasKernelInstallSafetyHold,
@@ -1172,6 +1173,7 @@ function reserveVmId(vmsDir, id) {
 }
 
 export function createPanelHandler(ctx) {
+  const codexMaintenance = createCodexKernelMaintenance({ fetchImpl: ctx.fetchImpl })
   let slotInventoryRunner = null
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
@@ -5525,6 +5527,22 @@ export function createPanelHandler(ctx) {
           })
         }
         return json(res, 200, panel.ok(report))
+      }
+      if (p === '/api/panel/kernels/codex' && ['GET', 'POST'].includes(req.method)) {
+        const root = cfg.paths.project
+        const body = req.method === 'POST' ? await readBody(req, 2048) : null
+        try {
+          if (req.method === 'POST') return json(res, 200, panel.ok(await codexMaintenance.select(root, body ?? {})))
+          if (url.searchParams.get('check') === '1') {
+            return json(res, 200, panel.ok({ releases: await codexMaintenance.releases(root) }))
+          }
+          return json(res, 200, panel.ok(codexMaintenance.status(root)))
+        } catch (err) {
+          if (err.status && String(err.code).startsWith('codex_')) {
+            return json(res, err.status, { ok: false, error: { code: err.code, message: err.message } })
+          }
+          return json(res, 500, { ok: false, error: { code: 'codex_kernel_io', message: '无法保存 Codex 内核选择' } })
+        }
       }
       if (req.method === 'GET' && p === '/api/panel/kernels') {
         const vms = keyScopeVms(req).filter((vm) => !isCodexVm(vm))

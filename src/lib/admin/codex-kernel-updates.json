@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "controller": "2.0.186",
+      "bundle": "871b6d61b9b26950d08e8ba16a096e72accf9c72ef31b4dc45940571d7dfd26c",
+      "platform": "linux-amd64",
+      "abi": 2,
+      "version": "0.5.9",
+      "tag": "payload-2026.12.12-codex-kernel-0.5.9",
+      "size": 16393728,
+      "sha256": "b44a46c27c42286e409ff3598da724ce14658ffcc303073c840048099e7e3537"
+    }
+  ]
+}

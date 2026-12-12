@@ -28,7 +28,7 @@ import {
   wrapKernelWrapperScript,
   WRAP_GLIBC_DIR,
 } from '../vm/wrap-cli-runtime.mjs'
-import { codexKernelBinPath } from '../transport/codex-kernel-supervisor.mjs'
+import { bundledCodexKernelPath } from '../transport/codex-kernel-supervisor.mjs'
 import { ClusterError } from './ssh-link.mjs'
 import { tarStream } from './tar.mjs'
 
@@ -163,7 +163,7 @@ export function slotPayload(
     env,
   })
   if (crag) files.push(...crag.files)
-  const codex = codexKernelBinPath() || path.join(projectRoot, 'bin', 'kin-codex-kernel')
+  const codex = bundledCodexKernelPath() || path.join(projectRoot, 'bin', 'kin-codex-kernel')
   requireElf(codex, 'kin-codex-kernel')
   files.push({ name: 'usr/local/bin/kin-codex-kernel', src: codex, mode: 0o755 })
   return files
