@@ -14,7 +14,7 @@ const profileUrl = new URL('../../src/lib/vm/crag-v2-seccomp.json', import.meta.
 const profile = JSON.parse(fs.readFileSync(profileUrl, 'utf8'))
 const native = { id: 'vm-13', dataplane: 'crag', crag_kernel_version: 'v2' }
 const output = (securityOpts, restart = 'unless-stopped', init = 'true') =>
-  `false|0|kin-eg-local||kin-os/ubuntu:24.04|existing-host|docker||false|${restart}|${JSON.stringify(securityOpts)}|${init}`
+  `false|0|kin-eg-local||kin-os/ubuntu:24.04|existing-host|docker||false|${restart}|${JSON.stringify(securityOpts)}|${init}|sha256:image|vm-13|${'a'.repeat(64)}`
 
 const reorderedProfile = Object.fromEntries(Object.entries(profile).reverse())
 
@@ -91,7 +91,7 @@ test('stopped kernel installation disables only Docker restart policy, without s
     run(argv) {
       if (argv[1] === 'inspect') return { ok: true, stdout: output(['no-new-privileges']) }
       mutations.push(argv)
-      assert.deepEqual(argv, ['docker', 'update', '--restart', 'no', 'kin-13'])
+      assert.deepEqual(argv, ['docker', 'update', '--restart', 'no', 'a'.repeat(64)])
       return { ok: true }
     },
   })

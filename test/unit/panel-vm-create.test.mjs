@@ -61,6 +61,28 @@ function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   return { handlePanel, response }
 }
 
+test('tenant create rejects a VM id whose Docker runtime name aliases another record', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-runtime-alias-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-001.json'),
+    JSON.stringify({ id: 'vm-001', status: 'running', owner_user_id: 'victim' }),
+  )
+  const { handlePanel, response } = makeCreateHandler(
+    root,
+    { id: '001', start: false, auto_allocate_proxy: false },
+    undefined,
+    undefined,
+    { role: 'user' },
+  )
+
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
+
+  assert.equal(response.status, 409)
+  assert.equal(fs.existsSync(path.join(root, 'vms', '001.json')), false)
+}
+
 test('empty slot create preserves the name and option-looking ID without redrawing identity', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-option-id-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

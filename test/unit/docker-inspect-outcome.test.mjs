@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { destroyVmRuntime, inspectContainerOutcome } from '../../src/lib/vm/vm-runtime.mjs'
+import { destroyVmRuntime, inspectContainerOutcome, stopVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
 import { isDockerInspectNotFound } from '../../src/lib/vm/docker-container.mjs'
 
 test('isDockerInspectNotFound matches docker inspect stderr for absent names', () => {
@@ -48,7 +48,9 @@ test('inspectContainerOutcome: found parses running state', () => {
 })
 
 const containerId = 'a'.repeat(64)
-const found = { ok: true, stdout: containerId }
+const inspectLine = ({ vmId = 'vm-01', running = true, restartPolicy = 'unless-stopped' } = {}) =>
+  `${running}|12345|kin-eg-test|2026-01-01T00:00:00Z|img|host|docker||false|${restartPolicy}|[]|true|sha256:image|${vmId}|${containerId}`
+const found = { ok: true, stdout: inspectLine() }
 const removed = { ok: true, stdout: containerId }
 const missing = { ok: false, code: 1, stderr: 'Error: No such container: kin-01' }
 const unavailable = { ok: false, code: 1, stderr: 'Cannot connect to the Docker daemon' }
@@ -68,11 +70,11 @@ test('reclaim teardown removes the inspected container ID and confirms absence b
   )
   assert.equal(outcome.teardownConfirmed, true)
   assert.equal(outcome.action, 'removed')
-  assert.deepEqual(calls, [
-    ['docker', 'container', 'inspect', '--format', '{{.Id}}', 'kin-01'],
-    ['docker', 'rm', '-f', containerId],
-    ['docker', 'container', 'inspect', '--format', '{{.Id}}', 'kin-01'],
-  ])
+  assert.equal(calls[0][1], 'inspect')
+  assert.equal(calls[0].at(-1), 'kin-01')
+  assert.deepEqual(calls[1], ['docker', 'rm', '-f', containerId])
+  assert.equal(calls[2][1], 'inspect')
+  assert.equal(calls[2].at(-1), 'kin-01')
 })
 
 test('no verified teardown on daemon failure, failed removal, or a replaced container', () => {
@@ -84,4 +86,61 @@ test('no verified teardown on daemon failure, failed removal, or a replaced cont
   const absent = destroyVmRuntime({ id: 'vm-01' }, { requireConfirmation: true, run: () => missing })
   assert.equal(absent.teardownConfirmed, true)
   assert.equal(absent.action, 'absent')
+})
+
+test('stop rejects a colliding container label before restart-policy or stop mutations', () => {
+  for (const vmId of ['vm-001', ' 001', '001 ']) {
+    const calls = []
+    const outcome = stopVmRuntime(
+      { id: '001' },
+      {
+        run(argv) {
+          calls.push(argv)
+          return { ok: true, stdout: inspectLine({ vmId }) }
+        },
+      },
+    )
+
+    assert.equal(outcome.ok, false)
+    assert.equal(outcome.code, 'vm_container_identity_mismatch')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0][1], 'inspect')
+  }
+})
+
+test('stop preserves the exact-label lifecycle and targets the inspected immutable id', () => {
+  const calls = []
+  const outcome = stopVmRuntime(
+    { id: '001' },
+    {
+      run(argv) {
+        calls.push(argv)
+        if (argv[1] === 'inspect') return { ok: true, stdout: inspectLine({ vmId: '001' }) }
+        return { ok: true, stdout: '' }
+      },
+    },
+  )
+
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.action, 'stopped')
+  assert.deepEqual(calls[1], ['docker', 'update', '--restart', 'no', containerId])
+  assert.deepEqual(calls[2], ['docker', 'stop', '-t', '3', containerId])
+})
+
+test('destroy rejects a colliding container label without removing it', () => {
+  const calls = []
+  const outcome = destroyVmRuntime(
+    { id: '001' },
+    {
+      run(argv) {
+        calls.push(argv)
+        return { ok: true, stdout: inspectLine({ vmId: 'vm-001' }) }
+      },
+    },
+  )
+
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.code, 'vm_container_identity_mismatch')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][1], 'inspect')
 })

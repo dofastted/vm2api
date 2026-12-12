@@ -82,6 +82,23 @@ test('renameVmId refuses an invalid id without writing', () => {
   }
 })
 
+test('renameVmId refuses a target whose Docker runtime name aliases another record', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-alias-'))
+  try {
+    seed(root, 'slot-a')
+    seed(root, 'vm-001')
+
+    const renamed = renameVmId(root, 'slot-a', '001')
+
+    assert.equal(renamed.ok, false)
+    assert.equal(renamed.code, 'vm_id_taken')
+    assert.equal(fs.existsSync(path.join(root, 'vms', 'slot-a.json')), true)
+    assert.equal(fs.existsSync(path.join(root, 'vms', '001.json')), false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('renameVmId and retargetVmId update PostgreSQL 18 and unified scheduler tables atomically', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-rename-db-'))
   const now = new Date().toISOString()

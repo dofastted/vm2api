@@ -122,7 +122,9 @@ test('the async target probe keeps the event loop free and matches the sync chec
         ]),
       }
     }
-    if (argv[1] === 'inspect') return { ok: true, stdout: 'true|1|bridge|||||||no|[]|false' }
+    if (argv[1] === 'inspect') {
+      return { ok: true, stdout: `true|1|bridge|||||||no|[]|false|sha256:image|vm-async|${'a'.repeat(64)}` }
+    }
     return { ok: true, stdout: JSON.stringify(flags) }
   }
   const calls = []
