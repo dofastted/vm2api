@@ -1271,6 +1271,166 @@ test('agy CLI terminal OAuth flow validates links, backfills code over WS, commi
   )
 })
 
+test('terminal login still runs onLoginComplete if WS disconnects or backpressures during final terminal-io', async (t) => {
+  const pool = {
+    snapshot: () => ({ proxies: [bound] }),
+    getProxyByIdWithAuth: (id) => (id === bound.id ? { url: proxyUrl } : null),
+  }
+
+  // Case 1: Client WS closes while the final `terminal-io` poll returning `login_complete: true` is in flight.
+  {
+    const committedEnv = { ...record, auth_state: 'authorized', auth_method: 'oauth' }
+    const loginCalls = []
+    let releaseFinalIo
+    let stopCalls = 0
+    const ioInFlight = new Promise((resolve) => {
+      releaseFinalIo = () =>
+        resolve({
+          data: '',
+          closed: true,
+          login_complete: true,
+          environment: committedEnv,
+        })
+    })
+    let ioStarted
+    const ioStartedPromise = new Promise((resolve) => {
+      ioStarted = resolve
+    })
+    let stopResolve
+    const stopped = new Promise((resolve) => {
+      stopResolve = resolve
+    })
+
+    const term = createGeminiTerminal({
+      proxyPool: () => pool,
+      onLoginComplete: async (id, env) => {
+        loginCalls.push([id, env])
+        return env
+      },
+      callHost: async (op) => {
+        if (op === 'get') return record
+        if (op === 'terminal-start') return { ok: true }
+        if (op === 'terminal-io') {
+          ioStarted()
+          return ioInFlight
+        }
+        if (op === 'terminal-stop') {
+          stopCalls += 1
+          stopResolve()
+          return {}
+        }
+        return {}
+      },
+    })
+
+    const server = http.createServer()
+    server.on('upgrade', (req, socket, head) => {
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(async () => {
+      await term.close()
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    const ticket = await term.issueTicket(record.id, { login: true })
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${server.address().port}${environmentPath}/terminal/ws?ticket=${ticket.ticket}&cols=80&rows=24`,
+    )
+    const wsOpened = new Promise((resolve, reject) => {
+      ws.once('open', resolve)
+      ws.once('error', reject)
+    })
+    const wsClosed = new Promise((resolve) => ws.once('close', resolve))
+    await Promise.all([wsOpened, ioStartedPromise])
+    ws.close()
+    await wsClosed
+    // Wait briefly so the server-side `disconnect` signal is definitely aborted before `terminal-io` settles.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    releaseFinalIo()
+    await stopped
+    await term.close()
+
+    assert.equal(loginCalls.length, 1)
+    assert.equal(loginCalls[0][0], record.id)
+    assert.equal(loginCalls[0][1]?.auth_state, 'authorized')
+    assert.equal(stopCalls, 1)
+  }
+
+  // Case 2: `ws.bufferedAmount` exceeds `MAX_BUFFERED_OUTPUT` when final `terminal-io` commits login.
+  {
+    const committedEnv = { ...record, auth_state: 'authorized', auth_method: 'oauth' }
+    const loginCalls = []
+    let simulateBackpressure = false
+    const term = createGeminiTerminal({
+      proxyPool: () => pool,
+      onLoginComplete: async (id, env) => {
+        simulateBackpressure = false
+        loginCalls.push([id, env])
+        return env
+      },
+      callHost: async (op) => {
+        if (op === 'get') return record
+        if (op === 'terminal-start') return { ok: true }
+        if (op === 'terminal-io') {
+          simulateBackpressure = true
+          return {
+            data: Buffer.from('Authenticated\r\n', 'utf8').toString('base64'),
+            closed: true,
+            login_complete: true,
+            environment: committedEnv,
+          }
+        }
+        return {}
+      },
+    })
+
+    const server = http.createServer()
+    server.on('upgrade', (req, socket, head) => {
+      // Simulate saturated WS outbound buffer (> MAX_BUFFERED_OUTPUT = 256 KiB).
+      const wsState = socket._writableState
+      let realLen = wsState.length
+      Object.defineProperty(wsState, 'length', {
+        configurable: true,
+        get: () => (simulateBackpressure ? 512 * 1024 : realLen),
+        set: (v) => {
+          realLen = v
+        },
+      })
+      if (!term.handleUpgrade(req, socket, head)) socket.destroy()
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(async () => {
+      await term.close()
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    const ticket = await term.issueTicket(record.id, { login: true })
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${server.address().port}${environmentPath}/terminal/ws?ticket=${ticket.ticket}&cols=80&rows=24`,
+    )
+    const binaryChunks = []
+    const frames = []
+    await new Promise((resolve, reject) => {
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) binaryChunks.push(Buffer.from(data))
+        else frames.push(JSON.parse(data.toString('utf8')))
+      })
+      ws.once('close', resolve)
+      ws.once('error', reject)
+    })
+
+    assert.equal(binaryChunks.length, 0)
+    assert.equal(loginCalls.length, 1)
+    assert.equal(loginCalls[0][0], record.id)
+    assert.equal(frames.find((f) => f.t === 'login')?.ok, true)
+    assert.equal(
+      frames.some((f) => f.t === 'error'),
+      false,
+    )
+  }
+})
+
 test('Gemini public routes schedule one plain-text turn and reject other keys', async () => {
   const respond = (_res, status, body) => ({ status, body })
   const calls = []
