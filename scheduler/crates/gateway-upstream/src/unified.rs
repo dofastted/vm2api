@@ -7772,10 +7772,69 @@ impl FailoverRunner {
 
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
-                    let err_bytes = up_stream
-                        .collect_bounded(MAX_ERROR_SNIPPET_BYTES)
-                        .await
-                        .unwrap_or_default();
+                    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                    let err_bytes = match tokio::time::timeout_at(
+                        tokio_deadline,
+                        up_stream.collect_bounded(MAX_ERROR_SNIPPET_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(res) => res.unwrap_or_default(),
+                        Err(_) => {
+                            let msg = format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded while reading error body (status {})",
+                                up_status.as_u16()
+                            );
+                            let canonical = CanonicalStreamError {
+                                code: CompactString::const_new("upstream_timeout"),
+                                message: msg,
+                                status: 504,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            let mut pending = PendingAttemptFailure::from_canonical(
+                                canonical,
+                                to_scheduler_quota_headers(&up_headers),
+                                false,
+                            );
+                            pending.error_class = ErrorClass::Timeout;
+                            pending.upstream_reason =
+                                Some(CompactString::const_new("upstream_timeout"));
+                            if let Some(hb) = lease_heartbeat_guard.as_mut() {
+                                hb.stop();
+                            }
+                            if let Some((guard, _)) = active_lease.take() {
+                                let _ = guard.release_failure(
+                                    ReleaseOutcome::Error,
+                                    FailureReport {
+                                        http_status: 504,
+                                        error_class: ErrorClass::Timeout,
+                                        error_signature: Some("upstream_timeout".to_owned()),
+                                        error_message: Some(pending.canonical.message.clone()),
+                                        quota_headers: pending.quota_headers.clone(),
+                                        exit_id: attempt_exit_id.clone(),
+                                        ..FailureReport::default()
+                                    },
+                                    None,
+                                );
+                            }
+                            let resp = write_error_as(inbound_proto, &pending.canonical);
+                            self.record_terminal_attempt_failure(
+                                &ctx,
+                                &facts,
+                                log_cfg,
+                                started_at,
+                                &pending,
+                                &resp,
+                                make_post_dispatch_log_snap(
+                                    Some(up_status.as_u16() as i32),
+                                    Some("upstream_timeout".to_owned()),
+                                    false,
+                                ),
+                            );
+                            return Ok(UnifiedExecutionOutcome::Immediate(resp));
+                        }
+                    };
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
                     let _ = apply_upstream_response_telemetry(
                         self.engine(),
@@ -8323,10 +8382,14 @@ impl FailoverRunner {
                 // return upstream JSON directly (zero billing, no sticky mutation), with clean
                 // fallback to local estimation only if upstream body lacks `input_tokens`.
                 if is_anthropic_count_tokens {
-                    let body_bytes = up_stream
-                        .collect_bounded(1024 * 1024)
-                        .await
-                        .unwrap_or_default();
+                    let body_bytes = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        up_stream.collect_bounded(1024 * 1024),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or_default();
                     if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                         self.sanitizer_prefix_cache()
                             .lock()
@@ -8466,19 +8529,34 @@ impl FailoverRunner {
                             .tool_id_seed()
                             .map(str::to_owned)
                             .or_else(|| slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
+                        let tokio_deadline = tokio::time::Instant::from_std(deadline);
                         let native_res = if !upstream_is_sse {
-                            match up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES).await {
-                                Ok(bytes) => finalize_native_anthropic_json(
+                            match tokio::time::timeout_at(
+                                tokio_deadline,
+                                up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+                            )
+                            .await
+                            {
+                                Ok(Ok(bytes)) => finalize_native_anthropic_json(
                                     &bytes,
                                     Some(slot_ctx.account_id.as_str()),
                                     effective_tool_id_seed.as_deref(),
                                     (!tool_id_restore.is_empty()).then_some(&tool_id_restore),
                                     (!tool_name_restore.is_empty()).then_some(&tool_name_restore),
                                 ),
-                                Err(e) => Err(CanonicalStreamError {
+                                Ok(Err(e)) => Err(CanonicalStreamError {
                                     code: CompactString::const_new("upstream_stream_error"),
                                     message: e.to_string(),
                                     status: 502,
+                                    retryable: true,
+                                    is_context_length_exceeded: false,
+                                }),
+                                Err(_) => Err(CanonicalStreamError {
+                                    code: CompactString::const_new("upstream_timeout"),
+                                    message: format!(
+                                        "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                    ),
+                                    status: 504,
                                     retryable: true,
                                     is_context_length_exceeded: false,
                                 }),
@@ -8487,15 +8565,33 @@ impl FailoverRunner {
                             let mut framer = SseEventFramer::default();
                             let mut frames: Vec<(Option<String>, String)> = Vec::new();
                             let mut stream_err: Option<CanonicalStreamError> = None;
-                            while let Some(chunk_res) = up_stream.next_chunk().await {
-                                match chunk_res {
-                                    Ok(chunk) => frames.extend(framer.push_bytes(&chunk)),
-                                    Err(e) => {
+                            loop {
+                                match tokio::time::timeout_at(
+                                    tokio_deadline,
+                                    up_stream.next_chunk(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(Ok(chunk))) => frames.extend(framer.push_bytes(&chunk)),
+                                    Ok(Some(Err(e))) => {
                                         stream_err = Some(CanonicalStreamError {
                                             code: CompactString::const_new("upstream_truncated"),
                                             message: e.to_string(),
                                             status: 502,
                                             retryable: false,
+                                            is_context_length_exceeded: false,
+                                        });
+                                        break;
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        stream_err = Some(CanonicalStreamError {
+                                            code: CompactString::const_new("upstream_timeout"),
+                                            message: format!(
+                                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                            ),
+                                            status: 504,
+                                            retryable: true,
                                             is_context_length_exceeded: false,
                                         });
                                         break;
@@ -8773,6 +8869,8 @@ impl FailoverRunner {
                         &upstream_model,
                         &draft.id_map,
                         &mut client_output_limiter,
+                        deadline,
+                        eff_deadline_ms,
                     )
                     .await;
 
@@ -9319,7 +9417,24 @@ impl FailoverRunner {
                                         let proc_ref = processor_opt
                                             .as_mut()
                                             .expect("processor active during pre_commit");
-                                        if let Err(proto_err) = proc_ref.push_chunk(line).await {
+                                        let push_res = match tokio::time::timeout_at(
+                                            tokio_deadline,
+                                            proc_ref.push_chunk(line),
+                                        )
+                                        .await
+                                        {
+                                            Ok(r) => r,
+                                            Err(_) => {
+                                                pre_commit_err = Some(UpstreamStreamError::new(
+                                                    crate::error::UpstreamTransportKind::Timeout,
+                                                    format!(
+                                                        "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                                    ),
+                                                ));
+                                                break 'pre_commit;
+                                            }
+                                        };
+                                        if let Err(proto_err) = push_res {
                                             if matches!(
                                                 &proto_err,
                                                 gateway_proto::ProtoError::DownstreamClosed
@@ -9378,13 +9493,12 @@ impl FailoverRunner {
                             && pre_commit_sse_err.is_none()
                             && !committed_first_byte
                         {
-                            let finish_res = processor_opt
+                            let finish_fut = processor_opt
                                 .take()
                                 .expect("processor active before EOF finish")
-                                .finish()
-                                .await;
-                            match finish_res {
-                                Ok(mut outcome) => {
+                                .finish();
+                            match tokio::time::timeout_at(tokio_deadline, finish_fut).await {
+                                Ok(Ok(mut outcome)) => {
                                     if let Some(sse_err) = outcome.pre_commit_error.take() {
                                         pre_commit_sse_err = Some(sse_err);
                                     } else if outcome.error_class.is_some()
@@ -9410,7 +9524,7 @@ impl FailoverRunner {
                                         pre_commit_verified_outcome = Some(outcome);
                                     }
                                 }
-                                Err(gateway_proto::ProtoError::DownstreamClosed) => {
+                                Ok(Err(gateway_proto::ProtoError::DownstreamClosed)) => {
                                     if let Some((guard, _)) = active_lease.take() {
                                         let _ = guard
                                             .release_aborted(Some("client_disconnected".into()));
@@ -9419,10 +9533,18 @@ impl FailoverRunner {
                                         gateway_proto::ProtoError::DownstreamClosed,
                                     ));
                                 }
-                                Err(proto_err) => {
+                                Ok(Err(proto_err)) => {
                                     pre_commit_err = Some(UpstreamStreamError::new(
                                         crate::error::UpstreamTransportKind::Protocol,
                                         proto_err.to_string(),
+                                    ));
+                                }
+                                Err(_) => {
+                                    pre_commit_err = Some(UpstreamStreamError::new(
+                                        crate::error::UpstreamTransportKind::Timeout,
+                                        format!(
+                                            "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                                        ),
                                     ));
                                 }
                             }
@@ -12812,6 +12934,7 @@ impl ExtraBillingUsage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_full_response_from_upstream(
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
@@ -12820,6 +12943,8 @@ async fn collect_full_response_from_upstream(
     upstream_model: &str,
     id_map: &AttemptIdMap,
     limiter: &mut Option<ClientOutputLimiter>,
+    deadline: Instant,
+    eff_deadline_ms: u64,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -12828,6 +12953,7 @@ async fn collect_full_response_from_upstream(
     ),
     CanonicalStreamError,
 > {
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let mut extra_billing = ExtraBillingUsage::default();
     let mut json_usage_iterations: Option<Vec<Value>> = None;
     let mut restorer = SseRedactionRestorer::new();
@@ -12876,16 +13002,25 @@ async fn collect_full_response_from_upstream(
     };
 
     let json_service_tier = if !upstream_is_sse && !decoder.is_gemini() {
-        let bytes = up_stream
-            .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
-            .await
-            .map_err(|e| CanonicalStreamError {
-                code: CompactString::const_new("upstream_stream_error"),
-                message: e.to_string(),
-                status: 502,
-                retryable: true,
-                is_context_length_exceeded: false,
-            })?;
+        let bytes = tokio::time::timeout_at(
+            tokio_deadline,
+            up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+        )
+        .await
+        .map_err(|_| CanonicalStreamError {
+            code: CompactString::const_new("upstream_timeout"),
+            message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+            status: 504,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?
+        .map_err(|e| CanonicalStreamError {
+            code: CompactString::const_new("upstream_stream_error"),
+            message: e.to_string(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?;
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
             extra_billing.merge_from_json(&val);
             if let Some(iters) = val
@@ -12922,7 +13057,23 @@ async fn collect_full_response_from_upstream(
     } else {
         let mut framer = SseEventFramer::default();
         let mut utf8_rem = Vec::new();
-        while let Some(chunk_res) = up_stream.next_chunk().await {
+        loop {
+            let chunk_res =
+                match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(CanonicalStreamError {
+                            code: CompactString::const_new("upstream_timeout"),
+                            message: format!(
+                                "upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"
+                            ),
+                            status: 504,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        });
+                    }
+                };
             let chunk = chunk_res.map_err(|e| CanonicalStreamError {
                 code: CompactString::const_new("upstream_truncated"),
                 message: e.to_string(),

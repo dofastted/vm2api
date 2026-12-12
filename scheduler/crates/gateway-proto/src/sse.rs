@@ -572,9 +572,8 @@ impl SseStreamProcessor {
             {
                 let staged = std::mem::take(&mut self.pre_commit_staging);
                 self.pre_commit_staging_bytes = 0;
-                for frame in staged {
-                    self.send_downstream(frame.bytes).await?;
-                }
+                let frames: Vec<Bytes> = staged.into_iter().map(|f| f.bytes).collect();
+                self.flush_coalesced_frames(frames, None).await?;
                 self.outcome.committed = true;
             }
             if let Some(recovery_bytes) = build_recovered_thinking_only_sse_frames(
@@ -673,9 +672,8 @@ impl SseStreamProcessor {
         {
             let staged = std::mem::take(&mut self.pre_commit_staging);
             self.pre_commit_staging_bytes = 0;
-            for frame in staged {
-                self.send_downstream(frame.bytes).await?;
-            }
+            let frames: Vec<Bytes> = staged.into_iter().map(|f| f.bytes).collect();
+            self.flush_coalesced_frames(frames, None).await?;
             self.outcome.committed = true;
         } else if self.config.defer_pre_commit_frames && !self.outcome.committed {
             self.pre_commit_staging.clear();
@@ -1281,6 +1279,31 @@ impl SseStreamProcessor {
         out
     }
 
+    /// Coalesce buffered pre-commit / verified frames into a single bounded channel
+    /// send so large frame counts never deadlock an un-polled downstream `mpsc::Receiver`.
+    async fn flush_coalesced_frames(
+        &mut self,
+        frames: Vec<Bytes>,
+        trailing: Option<Bytes>,
+    ) -> Result<(), ProtoError> {
+        let total_len: usize = frames
+            .iter()
+            .map(Bytes::len)
+            .sum::<usize>()
+            .saturating_add(trailing.as_ref().map_or(0, Bytes::len));
+        if total_len == 0 {
+            return Ok(());
+        }
+        let mut combined = BytesMut::with_capacity(total_len);
+        for prev in frames {
+            combined.extend_from_slice(&prev);
+        }
+        if let Some(tail) = trailing {
+            combined.extend_from_slice(&tail);
+        }
+        self.send_downstream(combined.freeze()).await
+    }
+
     async fn emit_public_frame(
         &mut self,
         frame: Bytes,
@@ -1335,11 +1358,9 @@ impl SseStreamProcessor {
                     }
                     let staged = std::mem::take(&mut self.pre_commit_staging);
                     self.pre_commit_staging_bytes = 0;
-                    for prev in staged {
-                        self.send_downstream(prev.bytes).await?;
-                    }
+                    let frames: Vec<Bytes> = staged.into_iter().map(|prev| prev.bytes).collect();
+                    self.flush_coalesced_frames(frames, Some(frame)).await?;
                     self.outcome.committed = true;
-                    self.send_downstream(frame).await?;
                     return Ok(());
                 }
                 if commit_eligible {
@@ -1573,18 +1594,19 @@ mod tests {
             let outcome = proc.finish().await.unwrap();
             assert!(outcome.terminal_verified);
 
-            let mut frames = Vec::new();
+            let mut combined = String::new();
             while let Ok(chunk) = rx.try_recv() {
-                frames.push(String::from_utf8(chunk.to_vec()).unwrap());
+                combined.push_str(std::str::from_utf8(&chunk).unwrap());
             }
+            let frames: Vec<&str> = combined.split_inclusive("\n\n").collect();
             assert_eq!(
                 frames[0],
                 std::str::from_utf8(&essential_pre_commit).unwrap(),
                 "non-evictable staged frame must not be evicted by pings (ping_count={ping_count})"
             );
-            let delivered_pings = frames.iter().filter(|f| *f == raw_ping).count();
+            let delivered_pings = frames.iter().filter(|f| **f == raw_ping).count();
             assert_eq!(delivered_pings, 4, "staged pings should stay capped at 4");
-            let start_pos = frames.iter().position(|f| f == raw_start).unwrap();
+            let start_pos = frames.iter().position(|f| *f == raw_start).unwrap();
             assert!(start_pos > 0);
         }
 
@@ -1619,5 +1641,56 @@ mod tests {
         assert!(joined.contains("content_block_start"));
         assert!(joined.contains("content_block_delta"));
         assert!(joined.contains("message_stop"));
+    }
+
+    #[tokio::test]
+    async fn pre_commit_staging_coalesces_many_non_ping_frames_without_channel_deadlock() {
+        // Channel capacity = 2 while 16 non-evictable pre-commit frames arrive before `message_start`
+        // without polling `rx`: coalesced flush uses 1 channel slot instead of deadlocking.
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+
+        let mut expected_custom_frames = Vec::new();
+        for idx in 0..16 {
+            let f = Bytes::from(format!("event: custom_init\ndata: {{\"idx\":{idx}}}\n\n"));
+            expected_custom_frames.push(String::from_utf8(f.to_vec()).unwrap());
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                proc.emit_public_frame(f, false, false),
+            )
+            .await
+            .expect("staging non-evictable pre-commit frame must not block")
+            .unwrap();
+        }
+        assert!(!proc.is_committed());
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_coalesce\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            proc.push_chunk(raw_start.as_bytes()),
+        )
+        .await
+        .expect("coalesced pre-commit flush must not deadlock tiny bounded channel")
+        .unwrap();
+        assert!(proc.is_committed());
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let frames: Vec<&str> = combined.split_inclusive("\n\n").collect();
+        assert_eq!(frames.len(), 17);
+        for (idx, expected) in expected_custom_frames.iter().enumerate() {
+            assert_eq!(frames[idx], expected);
+        }
+        assert_eq!(frames[16], raw_start);
     }
 }

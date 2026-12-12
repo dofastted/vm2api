@@ -1727,4 +1727,238 @@ mod pre_first_frame_failure_exits {
 
         ping_srv.abort();
     }
+
+    #[tokio::test]
+    async fn unified_non_streaming_dripping_sse_and_error_body_enforce_total_retry_deadline() {
+        use scheduler_proto::ProviderScope;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::time::Duration;
+
+        let return_error_body = Arc::new(AtomicBool::new(false));
+        let err_flag = Arc::clone(&return_error_body);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let err_flag = Arc::clone(&err_flag);
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let is_err = err_flag.load(AtomicOrdering::SeqCst);
+                                async move {
+                                    let drip_stream = futures_util::stream::unfold(0usize, move |n| async move {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                        let bytes = if is_err {
+                                            Bytes::from_static(b"slow-error-byte ")
+                                        } else if n == 0 {
+                                            Bytes::from_static(
+                                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_drip\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-4-5-20251001\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                                            )
+                                        } else {
+                                            Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
+                                        };
+                                        Some((Ok::<_, Infallible>(Frame::data(bytes)), n + 1))
+                                    });
+                                    let boxed: BoxBody<Bytes, Infallible> =
+                                        BodyExt::boxed(StreamBody::new(drip_stream));
+                                    let builder = if is_err {
+                                        Response::builder()
+                                            .status(StatusCode::BAD_GATEWAY)
+                                            .header("content-type", "text/plain")
+                                    } else {
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                    };
+                                    Ok::<_, Infallible>(builder.body(boxed).unwrap())
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-drip"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-drip"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    provider_scope: ProviderScope::Anthropic,
+                    enabled: true,
+                    slot_switch_enqueue_buffer_ms: 1,
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm-drip"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-drip"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            daily_session_creations: vec![],
+            credential_health_states: vec![],
+        });
+
+        let mut fleet = TestFleet {
+            routing_raw: json!({
+                "failover": {
+                    "max_account_switches": 1,
+                    "max_total_attempts": 1,
+                    "max_same_account_retries": 0,
+                    "first_byte_timeout_ms": 10000,
+                    "stream_idle_timeout_ms": 10000,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+            ..Default::default()
+        };
+        fleet.vms.insert(
+            "vm-drip".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-drip"),
+                node_key: CompactString::const_new("claude_vm:vm-drip"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acc-vm-drip")),
+                proxy_url: Some(format!("http://{addr}")),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let log_sink = Arc::new(RecordingLogSink::default());
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(NoopAuthStore),
+            Arc::clone(&fleet_arc),
+            Arc::clone(&log_sink) as Arc<dyn LogSink>,
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/nonexistent-uds"),
+                fleet_arc,
+                Arc::new(AllowAllLicense),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let master_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("__master__"),
+            role: CompactString::const_new("master"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+        let non_stream_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 32,
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        );
+
+        // 1. Dripping SSE in non-streaming mode must enforce `total_retry_deadline_ms`.
+        let t0 = std::time::Instant::now();
+        let out_sse = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_non_stream_drip_sse"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: non_stream_body.clone(),
+                api_key: master_key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("non-streaming dripping SSE must obey total_retry_deadline_ms")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_sse) = out_sse else {
+            panic!("expected immediate response");
+        };
+        assert!(resp_sse.status.as_u16() >= 500);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(engine.health().active_leases, 0);
+
+        // 2. Dripping non-2xx error body must also enforce `total_retry_deadline_ms`.
+        engine.unrest(scheduler_proto::UnrestRequest {
+            node_key: CompactString::const_new("claude_vm:vm-drip"),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: false,
+        });
+        return_error_body.store(true, AtomicOrdering::SeqCst);
+        let t1 = std::time::Instant::now();
+        let out_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_non_stream_drip_err"),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: non_stream_body,
+                api_key: master_key,
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            }),
+        )
+        .await
+        .expect("dripping error body must obey total_retry_deadline_ms")
+        .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_err) = out_err else {
+            panic!("expected immediate response");
+        };
+        assert!(resp_err.status.as_u16() >= 500);
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        assert_eq!(engine.health().active_leases, 0);
+
+        srv.abort();
+    }
 }

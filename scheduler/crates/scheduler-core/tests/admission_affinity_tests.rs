@@ -8643,3 +8643,103 @@ async fn acquire_and_switch_respect_caller_max_wait_ms() {
         t1.elapsed()
     );
 }
+
+#[tokio::test]
+async fn session_gate_zero_max_wait_fails_fast_without_default_60s_fallback() {
+    let mut pool = escape_pool("p_gate_zero", &[("claude_vm:n1", "n1")]);
+    pool.session_queue_timeout_ms = 5_000;
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            4,
+            4,
+        )],
+    );
+
+    // Hold SessionGate for session `s_zero`.
+    let hold = eng
+        .acquire(base_req(
+            "hold-gate-zero",
+            "p_gate_zero",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_zero",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Same-session request with `max_wait_ms: Some(0)` MUST fail fast rather than treating `0` as 60s.
+    let mut zero_req = base_req(
+        "zero-gate-req",
+        "p_gate_zero",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_zero",
+        None,
+    );
+    zero_req.max_wait_ms = Some(0);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(zero_req).await.unwrap_err();
+    assert!(
+        matches!(err, ScheduleError::SessionQueueTimeout),
+        "expected SessionQueueTimeout, got {err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "SessionGate with 0ms max_wait fell back to long wait: {:?}",
+        t0.elapsed()
+    );
+
+    release_ok(&eng, &hold.lease_id);
+}
+
+#[tokio::test]
+async fn ensure_fresh_snapshot_respects_request_max_wait_ms() {
+    let pool = escape_pool("p_cfg_dl", &[("claude_vm:n1", "n1")]);
+    let eng = boot_escape_engine(
+        vec![pool],
+        vec![node_cfg(
+            "claude_vm:n1",
+            NodeType::ClaudeVm,
+            "n1",
+            Provider::Anthropic,
+            8,
+            4,
+            4,
+        )],
+    );
+
+    let mut req = base_req(
+        "cfg-barrier-dl",
+        "p_cfg_dl",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s-cfg-dl",
+        None,
+    );
+    req.min_config_version = 99;
+    req.max_wait_ms = Some(30);
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(req).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ScheduleError::ConfigVersionTimeout {
+                requested: 99,
+                current: 1
+            }
+        ),
+        "expected ConfigVersionTimeout, got {err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "config barrier slept past caller max_wait_ms: {:?}",
+        t0.elapsed()
+    );
+}

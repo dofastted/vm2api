@@ -4074,12 +4074,14 @@ async fn record_action_billing_and_log(
     dp.log_sink.enqueue_usage(row);
 }
 
-fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
-    let cfg = dp.failover.config();
+fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize, u64) {
+    let routing = dp.fleet_store.routing();
+    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     (
-        Duration::from_millis(cfg.first_byte_timeout_ms.max(1_000)),
-        Duration::from_millis(cfg.stream_idle_timeout_ms.max(1_000)),
+        Duration::from_millis(cfg.first_byte_timeout_ms.max(1)),
+        Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         cfg.max_account_switches.max(1),
+        cfg.total_retry_deadline_ms.max(1),
     )
 }
 
@@ -4108,9 +4110,9 @@ async fn execute_codex_account_op_with_failover(
         jev_downgrade_pool_id,
         exclude_nodes,
     } = spec;
-    let (fb_timeout, idle_timeout, max_switches) = action_timeouts_for_codex(dp);
+    let (fb_timeout, idle_timeout, max_switches, action_deadline_ms) =
+        action_timeouts_for_codex(dp);
     let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
-    let action_deadline_ms = dp.failover.config().total_retry_deadline_ms.max(1_000);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
@@ -4250,39 +4252,126 @@ async fn execute_codex_account_op_with_failover(
         let acct_ref = codex_account_ref(&vm).to_owned();
         let env_gen = resolve_codex_env_generation(dp, &vm).await;
 
-        let hop_rem = action_deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(Duration::from_millis(1));
-        let dispatch_res = dp
-            .failover
-            .codex_client()
-            .dispatch_account_op(
-                &vm,
-                &acct_ref,
-                op,
-                env_gen,
-                Some(request_id.as_str()),
-                Some(outbound_body),
-                &op_headers,
-                fb_timeout.min(hop_rem),
-                idle_timeout.min(hop_rem),
-            )
-            .await;
+        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if hop_rem.is_zero() {
+            if let Some(guard) = active_lease.take() {
+                guard.release_failure(
+                    scheduler_proto::ReleaseOutcome::Error,
+                    action_failure_report(
+                        504,
+                        Some("worker_timeout"),
+                        Some("Codex operation retry deadline exceeded"),
+                        None,
+                        vm_exit_id.clone(),
+                        None,
+                    ),
+                    None,
+                );
+            }
+            if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+            }
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex operation retry deadline exceeded",
+            ));
+        }
+        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+            &vm,
+            &acct_ref,
+            op,
+            env_gen,
+            Some(request_id.as_str()),
+            Some(outbound_body),
+            &op_headers,
+            fb_timeout.min(hop_rem),
+            idle_timeout.min(hop_rem),
+        );
+        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            504,
+                            Some("worker_timeout"),
+                            Some("Codex operation retry deadline exceeded"),
+                            None,
+                            vm_exit_id.clone(),
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                    return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
+        };
 
         match dispatch_res {
             Ok(mut resp) => {
-                let raw = resp
-                    .body
-                    .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
-                    .await
-                    .map_err(|e| {
-                        localized_error_response(
+                let raw = match tokio::time::timeout_at(
+                    action_deadline,
+                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(e)) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                scheduler_proto::ReleaseOutcome::Error,
+                                action_failure_report(
+                                    502,
+                                    Some("upstream_transport"),
+                                    Some(&e.to_string()),
+                                    None,
+                                    vm_exit_id.clone(),
+                                    None,
+                                ),
+                                None,
+                            );
+                        }
+                        return Err(localized_error_response(
                             WireProtocol::OpenAiResponses,
                             502,
                             "upstream_transport",
                             e.to_string(),
-                        )
-                    })?;
+                        ));
+                    }
+                    Err(_) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                scheduler_proto::ReleaseOutcome::Error,
+                                action_failure_report(
+                                    504,
+                                    Some("worker_timeout"),
+                                    Some("Codex operation response body deadline exceeded"),
+                                    None,
+                                    vm_exit_id.clone(),
+                                    None,
+                                ),
+                                None,
+                            );
+                        }
+                        return Err(localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            504,
+                            "worker_timeout",
+                            "Codex operation response body deadline exceeded",
+                        ));
+                    }
+                };
                 let raw_text = String::from_utf8_lossy(&raw).into_owned();
                 let qh = if !resp.status.is_success() {
                     let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
@@ -4859,19 +4948,13 @@ async fn handle_images_inner(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-        let (fb_ms, idle_ms) = dp
-            .failover
-            .config()
-            .resolve_gemini_timeouts_ms(&routing.raw);
-        let fb_timeout = Duration::from_millis(fb_ms);
-        let idle_timeout = Duration::from_millis(idle_ms);
-        let max_switches = dp
-            .failover
-            .config()
-            .resolve_gemini_max_switches(&routing.raw)
-            .max(1);
+        let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+        let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
+        let fb_timeout = Duration::from_millis(fb_ms.max(1));
+        let idle_timeout = Duration::from_millis(idle_ms.max(1));
+        let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw).max(1);
         let max_attempts = max_switches.saturating_add(1).clamp(1, 16);
-        let action_deadline_ms = dp.failover.config().total_retry_deadline_ms.max(1_000);
+        let action_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
         let action_deadline =
             tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
 
@@ -5017,38 +5100,121 @@ async fn handle_images_inner(
                     fwd_hdrs.insert(header::HeaderName::from_static("x-account-id"), hv);
                 }
             }
-            let hop_rem = action_deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .max(Duration::from_millis(1));
-            match dp
-                .failover
-                .gemini_client()
-                .dispatch_images(
-                    vm_rec.as_deref(),
-                    kind,
-                    &outbound,
-                    &fwd_hdrs,
-                    fb_timeout.min(hop_rem),
-                    idle_timeout.min(hop_rem),
-                )
-                .await
-            {
+            let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if hop_rem.is_zero() {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            504,
+                            Some("gemini_inference_failed"),
+                            Some("Gemini images retry deadline exceeded"),
+                            None,
+                            vm_exit_id.clone(),
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                if last_outcome.is_some() {
+                    break;
+                }
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "gemini_inference_failed",
+                    "Gemini images retry deadline exceeded",
+                );
+            }
+            let dispatch_fut = dp.failover.gemini_client().dispatch_images(
+                vm_rec.as_deref(),
+                kind,
+                &outbound,
+                &fwd_hdrs,
+                fb_timeout.min(hop_rem),
+                idle_timeout.min(hop_rem),
+            );
+            let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                504,
+                                Some("gemini_inference_failed"),
+                                Some("Gemini images retry deadline exceeded"),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
+                        );
+                    }
+                    if last_outcome.is_some() {
+                        break;
+                    }
+                    return localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "gemini_inference_failed",
+                        "Gemini images retry deadline exceeded",
+                    );
+                }
+            };
+            match dispatch_res {
                 Ok(mut resp) => {
-                    let raw = resp
-                        .body
-                        .collect_bounded(MAX_ACTION_RESPONSE_BYTES)
-                        .await
-                        .map_err(|e| {
-                            localized_error_response(
+                    let raw = match tokio::time::timeout_at(
+                        action_deadline,
+                        resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(e)) => {
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        502,
+                                        Some("gemini_inference_failed"),
+                                        Some(&e.to_string()),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return localized_error_response(
                                 WireProtocol::OpenAiResponses,
                                 502,
                                 "gemini_inference_failed",
                                 e.to_string(),
-                            )
-                        });
-                    let raw = match raw {
-                        Ok(b) => b,
-                        Err(r) => return r,
+                            );
+                        }
+                        Err(_) => {
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        504,
+                                        Some("gemini_inference_failed"),
+                                        Some("Gemini images response body deadline exceeded"),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                504,
+                                "gemini_inference_failed",
+                                "Gemini images response body deadline exceeded",
+                            );
+                        }
                     };
                     let raw_text = String::from_utf8_lossy(&raw).into_owned();
                     let qh = if !resp.status.is_success() {
