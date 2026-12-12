@@ -619,7 +619,8 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
 
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
-    if method == Method::POST && (path == "/v1/agent/sessions" || path == "/agent/sessions") {
+    //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
+    if is_agent_sessions_request(&method, req.uri()) {
         if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
@@ -4859,5 +4860,65 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     }
     if !preserve_upgrade {
         headers.remove(header::UPGRADE);
+    }
+}
+
+pub(crate) fn is_agent_sessions_request(method: &Method, uri: &http::Uri) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let raw_target = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let normalized_path = reqwest::Url::parse("http://127.0.0.1")
+        .ok()
+        .and_then(|base| base.join(raw_target).ok())
+        .map(|u| u.path().to_owned());
+    matches!(
+        normalized_path.as_deref().unwrap_or_else(|| uri.path()),
+        "/v1/agent/sessions" | "/agent/sessions"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
+        for raw in [
+            "/v1/agent/sessions",
+            "/agent/sessions",
+            "/v1/agent/sessions?foo=bar",
+            "/v1/./agent/sessions",
+            "/v1/foo/../agent/sessions",
+            "/%2e/agent/sessions",
+            "/a/%2e%2e/agent/sessions",
+            "/%2e/v1/./foo/../agent/sessions?x=1",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} to match Agent Sessions"
+            );
+            assert!(
+                !is_agent_sessions_request(&Method::GET, &uri),
+                "expected GET {raw} not to match"
+            );
+        }
+        for raw in [
+            "/v1/agent/sessions/",
+            "/agent/sessions/",
+            "/v1/Agent/Sessions",
+            "/v1/agent/sessions/extra",
+            "/v1/messages",
+        ] {
+            let uri: http::Uri = raw.parse().unwrap();
+            assert!(
+                !is_agent_sessions_request(&Method::POST, &uri),
+                "expected {raw} NOT to match Agent Sessions"
+            );
+        }
     }
 }

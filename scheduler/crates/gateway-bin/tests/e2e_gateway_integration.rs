@@ -13645,4 +13645,48 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
         srv1.abort();
         srv2.abort();
     }
+
+    // --- Case 12: Dot-segment Agent Sessions paths (`/v1/./agent/sessions`, `/v1/foo/../agent/sessions`)
+    //     MUST match Rust `handle_agent_sessions_http` and enforce no-blind-replay ---
+    for path in [
+        "/v1/./agent/sessions",
+        "/v1/foo/../agent/sessions",
+        "/%2e/agent/sessions",
+    ] {
+        let tmp = TempDir::new("agent-dot-segment");
+        let sock1 = tmp.path.join("vm-1.sock");
+        let sock2 = tmp.path.join("vm-2.sock");
+        let s1 = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::new(AtomicUsize::new(0));
+        let body = json!({
+            "type": "error",
+            "error": { "type": "rate_limit_error", "code": "rate_limit_error", "message": "after execution" },
+            "usage": { "input_tokens": 9, "output_tokens": 2 }
+        });
+        let srv1 = spawn_json_slot(
+            sock1.clone(),
+            Arc::clone(&s1),
+            StatusCode::TOO_MANY_REQUESTS,
+            body.clone(),
+        )
+        .await;
+        let srv2 = spawn_ok_slot(sock2.clone(), Arc::clone(&s2)).await;
+        let (app, engine) = build_agent_app(tmp.path.clone(), sock1, sock2, json!({})).await;
+        let resp = app
+            .oneshot(
+                Request::post(path)
+                    .header("x-api-key", "sk-agent-r3-test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hi","stream":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "path={path}");
+        assert_eq!(s1.load(Ordering::SeqCst), 1, "path={path}");
+        assert_eq!(s2.load(Ordering::SeqCst), 0, "path={path}");
+        assert_eq!(engine.health().active_leases, 0, "path={path}");
+        srv1.abort();
+        srv2.abort();
+    }
 }
