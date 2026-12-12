@@ -6664,7 +6664,9 @@ export function createPanelHandler(ctx) {
             return json(res, 400, { ok: false, error: { message: parsedQuotaOverride.error } })
           }
           if (parsedQuotaOverride) {
-            if (isCodexVm(currentVm)) {
+            if (isCodexVm(currentVm) && Object.keys(parsedQuotaOverride.value || {}).some(
+              (key) => key !== 'limit_5h' && key !== 'limit_7d',
+            )) {
               return json(res, 400, {
                 ok: false,
                 error: { code: 'gpt_quota_override_forbidden', message: 'GPT slots do not use Claude quota tiers' },

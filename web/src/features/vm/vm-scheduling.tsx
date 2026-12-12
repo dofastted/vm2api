@@ -52,6 +52,8 @@ import {
   HHMM,
   LEVELS,
   QUOTA_FIELDS,
+  quotaBaseOf,
+  quotaFieldsOf,
   SLOT_WEIGHT_MAX,
   SLOT_WEIGHT_MIN,
   WEIGHT_STEPS,
@@ -160,7 +162,9 @@ export function VmSchedulingBlock({
   const seatsUsed = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
-  const policy = vm.quota_policy
+  const policy = codex
+    ? vm.openai_quota_inherited && { ...quotaBaseOf(vm), ...vm.quota_override }
+    : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
   const canEdit = useVmPerms().admin
@@ -378,9 +382,9 @@ export function VmSchedulingBlock({
               : '跟随全局：24h 接单'
           }
         />
-        {codex || !policy
+        {!policy
           ? null
-          : QUOTA_FIELDS.map(({ key, label }) => {
+          : quotaFieldsOf(vm).map(({ key, label }) => {
               const dailyInfo =
                 key === 'daily_session_limit' &&
                 vm.daily_sessions &&
@@ -407,7 +411,7 @@ export function VmSchedulingBlock({
                   own={quotaOverride[key] != null}
                   title={
                     quotaOverride[key] != null
-                      ? `全局 ${fmtQuota(key, vm.quota_inherited?.[key])}${tzHint}`
+                      ? `全局 ${fmtQuota(key, quotaBaseOf(vm)?.[key])}${tzHint}`
                       : `跟随全局${tzHint}`
                   }
                 />
@@ -490,7 +494,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
-  const quotaBase = vm.quota_inherited
+  const quotaBase = quotaBaseOf(vm)
 
   const save = useMutation({
     mutationFn: (body: VmPatch) => patchVm(vm.id, body),
@@ -937,13 +941,13 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               </KnobRow>
             </section>
 
-            {codex || !quotaBase ? null : (
+            {!quotaBase ? null : (
               <section className='space-y-2'>
                 <h4 className='text-xs font-medium text-muted-foreground'>
                   配额闸
                 </h4>
                 <div className='grid gap-2 sm:grid-cols-2'>
-                  {QUOTA_FIELDS.map(({ key, kind, label, desc }) => {
+                  {quotaFieldsOf(vm).map(({ key, kind, label, desc }) => {
                     const k = draft.quota[key]
                     const row = (
                       <KnobRow
