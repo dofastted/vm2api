@@ -1347,6 +1347,9 @@ impl SseStreamProcessor {
                                 .saturating_sub(dropped.bytes.len());
                         }
                         if self.pre_commit_staging_bytes.saturating_add(frame.len()) > max_buf {
+                            if evictable {
+                                return Ok(());
+                            }
                             return Err(ProtoError::BufferLimitExceeded(max_buf));
                         }
                         self.pre_commit_staging_bytes += frame.len();
@@ -1692,5 +1695,43 @@ mod tests {
             assert_eq!(frames[idx], expected);
         }
         assert_eq!(frames[16], raw_start);
+    }
+
+    #[tokio::test]
+    async fn pre_commit_staging_drops_incoming_evictable_ping_when_required_frames_fill_budget() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let init_frame = Bytes::from_static(b"event: custom_init\ndata: {\"ok\":true}\n\n");
+        let ping_frame = Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Realtime,
+            SseTransformPlan::RawFastPath,
+            SseProcessorConfig {
+                defer_pre_commit_frames: true,
+                max_buffer_bytes: Some(init_frame.len()),
+                ..SseProcessorConfig::default()
+            },
+            tx,
+        );
+
+        proc.emit_public_frame(init_frame.clone(), false, false)
+            .await
+            .unwrap();
+        // Required frames fill the exact budget; incoming evictable ping must be discarded cleanly (Ok).
+        proc.emit_public_frame(ping_frame, false, true)
+            .await
+            .unwrap();
+        assert!(!proc.is_committed());
+
+        let raw_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ping_drop\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n";
+        proc.push_chunk(raw_start.as_bytes()).await.unwrap();
+        assert!(proc.is_committed());
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        assert!(combined.contains("custom_init"));
+        assert!(!combined.contains("event: ping"));
+        assert!(combined.contains("message_start"));
     }
 }

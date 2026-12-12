@@ -8,11 +8,10 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, acquire_key_and_user_conc_or_429,
-    authenticate_and_check_quota, authenticate_and_peek_quota, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    flatten_headers_lowercase, is_model_allowed_by_key, localized_error_response,
-    proxy_http_streaming,
+    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, authenticate_and_check_quota,
+    authenticate_and_peek_quota, current_time_ms, extract_api_key_token_with_uri,
+    extract_client_ip, extract_device_id, flatten_headers_lowercase, is_model_allowed_by_key,
+    localized_error_response, proxy_http_streaming,
 };
 use axum::Json;
 use axum::body::Body;
@@ -26,9 +25,10 @@ use gateway_ir::{AttemptIdMap, WireProtocol};
 use gateway_risk::{PreDispatchDecision, PreDispatchInput};
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{
-    ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, KeyRecentCursor, KeyUsagePeriodSpec,
-    MASTER_API_KEY_ID, NO_ELIGIBLE_NODE_SENTINEL, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict,
-    UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
+    ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, FleetSnapshotStore, KeyRecentCursor,
+    KeyUsagePeriodSpec, MASTER_API_KEY_ID, NO_ELIGIBLE_NODE_SENTINEL, PANEL_SESSION_KEY_PREFIX,
+    QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, WINDOW_1D_MS, WINDOW_5H_MS,
+    WINDOW_7D_MS, check_api_key_quota,
 };
 use gateway_upstream::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
@@ -3875,10 +3875,199 @@ struct ActionBillingLogSpec<'a> {
     error_message: Option<String>,
 }
 
+async fn run_action_pre_dispatch_with_deadline(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    req_id: &CompactString,
+    protocol: &'static str,
+    model: &str,
+    default_pool: &'static str,
+    body: &Value,
+    action_deadline: tokio::time::Instant,
+) -> Result<(Option<CompactString>, Option<String>), Response> {
+    match tokio::time::timeout_at(
+        action_deadline,
+        run_pre_dispatch_gate(
+            dp,
+            api_key,
+            headers,
+            req_id,
+            protocol,
+            model,
+            default_pool,
+            body,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(localized_error_response(
+            WireProtocol::OpenAiResponses,
+            504,
+            "action_deadline_exceeded",
+            "Request exceeded action retry deadline in pre-dispatch gate",
+        )),
+    }
+}
+
+async fn acquire_action_conc_and_recheck_quota(
+    dp: &GatewayDataPlane,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    api_key: ApiKeyAuthRecord,
+    proto: WireProtocol,
+) -> Result<(ConcurrencyPermit, ApiKeyAuthRecord), Response> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    let mut waited = false;
+    let permit = loop {
+        match dp
+            .auth_store
+            .acquire_key_and_user_concurrency(
+                api_key.id.as_str(),
+                api_key.max_concurrency.unwrap_or(0),
+                api_key.owner_id.as_deref(),
+                api_key.effective_owner_max_concurrency(),
+            )
+            .await
+        {
+            Ok(p) => break p,
+            Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+                waited = true;
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "concurrency_limit_exceeded",
+                    format!("API key max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
+                waited = true;
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "user_concurrency_limit",
+                    format!("User max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(_) => {
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "concurrency_limiter_unavailable",
+                    "Concurrency limiter unavailable",
+                ));
+            }
+        }
+    };
+
+    if !waited {
+        return Ok((permit, api_key));
+    }
+
+    // After waiting on concurrency, re-check key auth/quota so usage staged by an earlier
+    // request before dropping its permit blocks a queued waiter before dispatching upstream.
+    let raw_key = extract_api_key_token_with_uri(headers, Some(uri)).unwrap_or_default();
+    let fresh = match dp.auth_store.authenticate_api_key(&raw_key).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            drop(permit);
+            return Err(localized_error_response(
+                proto,
+                401,
+                "invalid_api_key",
+                "Invalid API key",
+            ));
+        }
+        Err(_) => {
+            drop(permit);
+            return Err(localized_error_response(
+                proto,
+                503,
+                "auth_unavailable",
+                "Authentication service unavailable",
+            ));
+        }
+    };
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&fresh, now_ms) {
+        QuotaCheckVerdict::Allowed => Ok((permit, fresh)),
+        QuotaCheckVerdict::StatusDisabled { status } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                403,
+                "api_key_disabled",
+                format!("API key status is {status}"),
+            ))
+        }
+        QuotaCheckVerdict::Expired { expires_at } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                403,
+                "api_key_expired",
+                format!("API key expired at {expires_at}"),
+            ))
+        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                429,
+                "api_key_quota_exhausted",
+                format!("API key request quota exhausted ({used}/{limit})"),
+            ))
+        }
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            drop(permit);
+            Err(localized_error_response(
+                proto,
+                429,
+                "quota_exhausted",
+                "API key quota exhausted",
+            ))
+        }
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            drop(permit);
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            Err(resp)
+        }
+    }
+}
+
 async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
+    mut conc: Option<ConcurrencyPermit>,
     inflight: InflightGuard,
     req_deadline: tokio::time::Instant,
     spec: ActionBillingLogSpec<'_>,
@@ -3945,6 +4134,7 @@ async fn record_action_billing_and_log(
             force_sync_flush: force_sync,
         };
         let staged = dp.auth_store.stage_billing_overlay(&delta);
+        drop(conc.take());
         let auth_store = Arc::clone(&dp.auth_store);
         let mut billing_task = tokio::spawn(async move {
             let _inflight = inflight;
@@ -3961,6 +4151,7 @@ async fn record_action_billing_and_log(
             let _ = tokio::time::timeout_at(billing_wait_until, &mut billing_task).await;
         }
     } else {
+        drop(conc.take());
         drop(inflight);
     }
 
@@ -4092,7 +4283,7 @@ async fn record_action_billing_and_log(
     dp.log_sink.enqueue_usage(row);
 }
 
-fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize, u64) {
+fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
     let routing = dp.fleet_store.routing();
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg
@@ -4105,7 +4296,6 @@ fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usiz
         Duration::from_millis(cfg.first_byte_timeout_ms.max(1)),
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         max_attempts,
-        cfg.total_retry_deadline_ms.max(1),
     )
 }
 
@@ -4117,6 +4307,7 @@ struct CodexAccountOpSpec<'a> {
     outbound_body: &'a Value,
     jev_downgrade_pool_id: Option<CompactString>,
     exclude_nodes: Vec<NodeKey>,
+    action_deadline: tokio::time::Instant,
 }
 
 async fn execute_codex_account_op_with_failover(
@@ -4133,10 +4324,9 @@ async fn execute_codex_account_op_with_failover(
         outbound_body,
         jev_downgrade_pool_id,
         exclude_nodes,
+        action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_attempts, action_deadline_ms) =
-        action_timeouts_for_codex(dp);
-    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
+    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
@@ -4628,12 +4818,19 @@ async fn handle_alpha_search_inner(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let mut conc = Some(
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        },
-    );
+    let (conc_permit, api_key) = match acquire_action_conc_and_recheck_quota(
+        dp,
+        &parts.headers,
+        &parts.uri,
+        api_key,
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut conc = Some(conc_permit);
 
     let group_type = api_key.effective_group_type();
     if !matches!(group_type, "all" | "openai") {
@@ -4694,7 +4891,7 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
         dp,
         &api_key,
         &parts.headers,
@@ -4703,6 +4900,7 @@ async fn handle_alpha_search_inner(
         &model,
         "__virtual_codex__",
         &body,
+        action_deadline,
     )
     .await
     {
@@ -4735,6 +4933,7 @@ async fn handle_alpha_search_inner(
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: Vec::new(),
+                action_deadline,
             },
         )
         .await
@@ -4772,11 +4971,11 @@ async fn handle_alpha_search_inner(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    drop(conc.take());
     record_action_billing_and_log(
         dp,
         &api_key,
         &parts.headers,
+        conc.take(),
         inflight,
         action_deadline,
         ActionBillingLogSpec {
@@ -4914,12 +5113,19 @@ async fn handle_images_inner(
     let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
     let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
 
-    let mut conc = Some(
-        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        },
-    );
+    let (conc_permit, api_key) = match acquire_action_conc_and_recheck_quota(
+        dp,
+        &parts.headers,
+        &parts.uri,
+        api_key,
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut conc = Some(conc_permit);
 
     if !api_key.is_master_session()
         && !api_key.allowed_models.is_empty()
@@ -4943,6 +5149,9 @@ async fn handle_images_inner(
     }
 
     let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let action_deadline =
+        tokio::time::Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
     let snap = dp.engine.config_snapshot();
 
     if wants_gemini_images {
@@ -4979,7 +5188,7 @@ async fn handle_images_inner(
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
-        let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+        let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
             dp,
             &api_key,
             &parts.headers,
@@ -4988,6 +5197,7 @@ async fn handle_images_inner(
             &effective_model,
             "__virtual_gemini__",
             &body,
+            action_deadline,
         )
         .await
         {
@@ -5009,7 +5219,6 @@ async fn handle_images_inner(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-        let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
         let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
         let fb_timeout = Duration::from_millis(fb_ms.max(1));
         let idle_timeout = Duration::from_millis(idle_ms.max(1));
@@ -5019,9 +5228,6 @@ async fn handle_images_inner(
             .min(eff_cfg.max_total_attempts.max(1))
             .min(eff_cfg.effective_account_cap())
             .clamp(1, 16);
-        let action_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
-        let action_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(action_deadline_ms);
 
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
@@ -5442,11 +5648,11 @@ async fn handle_images_inner(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
-        drop(conc.take());
         record_action_billing_and_log(
             dp,
             &api_key,
             &parts.headers,
+            conc.take(),
             inflight,
             action_deadline,
             ActionBillingLogSpec {
@@ -5569,7 +5775,7 @@ async fn handle_images_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_pre_dispatch_gate(
+    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
         dp,
         &api_key,
         &parts.headers,
@@ -5578,6 +5784,7 @@ async fn handle_images_inner(
         &raw_model,
         "__virtual_codex__",
         &body,
+        action_deadline,
     )
     .await
     {
@@ -5596,9 +5803,6 @@ async fn handle_images_inner(
     } else {
         "images_generate"
     };
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
-    let action_deadline =
-        tokio::time::Instant::now() + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
@@ -5612,6 +5816,7 @@ async fn handle_images_inner(
                 outbound_body: &outbound,
                 jev_downgrade_pool_id,
                 exclude_nodes: free_excluded_nodes,
+                action_deadline,
             },
         )
         .await
@@ -5650,11 +5855,11 @@ async fn handle_images_inner(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    drop(conc.take());
     record_action_billing_and_log(
         dp,
         &api_key,
         &parts.headers,
+        conc.take(),
         inflight,
         action_deadline,
         ActionBillingLogSpec {

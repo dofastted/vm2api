@@ -9294,15 +9294,22 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
     let tmp = TempDir::new("p2-action-slow-billing");
     let codex_sock = tmp.path.join("codex-kernel.sock");
     let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_delay_ms = Arc::new(AtomicUsize::new(0));
     let h_srv = Arc::clone(&hits);
+    let delay_srv = Arc::clone(&upstream_delay_ms);
     let listener = UnixListener::bind(&codex_sock).unwrap();
     let srv = tokio::spawn(async move {
         let app = Router::new().route(
             "/internal/v1/accounts/{acct}/ops/{op}",
             post(move || {
                 let h = Arc::clone(&h_srv);
+                let d = Arc::clone(&delay_srv);
                 async move {
                     h.fetch_add(1, Ordering::SeqCst);
+                    let ms = d.load(Ordering::SeqCst);
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+                    }
                     axum::response::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
@@ -9383,6 +9390,18 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
         "sk-action-capped".to_owned(),
         ApiKeyAuthRecord {
             id: CompactString::const_new("ak_action_capped"),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            max_concurrency: Some(1),
+            quota_requests: 1,
+            quota_requests_used: 0,
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "sk-action-waiter-cap".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_action_waiter_cap"),
             role: CompactString::const_new("user"),
             status: CompactString::const_new("active"),
             max_concurrency: Some(1),
@@ -9574,6 +9593,7 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
     assert_eq!(billing_done.load(Ordering::SeqCst), 1);
 
     let cap2 = app
+        .clone()
         .oneshot(
             Request::post("/v1/alpha/search")
                 .header("x-api-key", "sk-action-capped")
@@ -9591,6 +9611,50 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
     assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
     assert_eq!(handover.in_flight_count(), 0);
     assert_eq!(billing_done.load(Ordering::SeqCst), 2);
+
+    // 3. Concurrent waiter at quota boundary (`max_concurrency=1`, `quota_requests=1`):
+    //    Req B waits in concurrency loop while Req A is in flight; Req A stages quota BEFORE dropping
+    //    its permit, so Req B wakes up, rechecks quota, and returns 429 without hitting upstream.
+    gate_open.store(false, Ordering::SeqCst);
+    upstream_delay_ms.store(120, Ordering::SeqCst);
+    let hits_before_waiter = hits.load(Ordering::SeqCst);
+    let app_w1 = app.clone();
+    let req_w1 = tokio::spawn(async move {
+        app_w1
+            .oneshot(
+                Request::post("/v1/alpha/search")
+                    .header("x-api-key", "sk-action-waiter-cap")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"gpt-5.4","query":"w1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    while active_conc.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let req_w2 = tokio::spawn(async move {
+        app.oneshot(
+            Request::post("/v1/alpha/search")
+                .header("x-api-key", "sk-action-waiter-cap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"gpt-5.4","query":"w2"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+    let (resp_w1, resp_w2) = tokio::join!(req_w1, req_w2);
+    assert_eq!(resp_w1.unwrap().status(), StatusCode::OK);
+    assert_eq!(resp_w2.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_waiter + 1);
+
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    assert!(handover.wait_inflight_drain(Duration::from_secs(2)).await);
+    assert_eq!(handover.in_flight_count(), 0);
+    assert_eq!(billing_done.load(Ordering::SeqCst), 3);
 
     srv.abort();
 }

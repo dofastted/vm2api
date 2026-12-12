@@ -60,10 +60,11 @@ const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
 const CACHE_SCHEMA_VERSION: u32 = 1;
 
 // Exact Lua scripts matching `src/lib/cache/billing-cache.mjs` & `concurrency-cache.mjs`.
-// `ARGV[10]` (opId) and `ARGV[11]` (opPayload) are optional per-operation idempotency metadata.
+// `ARGV[10]` (opId), `ARGV[11]` (opPayload), and optional `KEYS[3]` (inflightKey) prevent replay double-counting.
 const ACCUMULATE_KEY_USAGE_LUA: &str = r#"
 local hashKey = KEYS[1]
 local dirtyKey = KEYS[2]
+local inflightKey = KEYS[3]
 local reqs = tonumber(ARGV[1]) or 0
 local quotaReqs = tonumber(ARGV[2]) or 0
 local tokIn = tonumber(ARGV[3]) or 0
@@ -76,11 +77,17 @@ local keyId = ARGV[9]
 local opId = ARGV[10] or ''
 local opPayload = ARGV[11] or ''
 
-if opId ~= '' and redis.call('HEXISTS', hashKey, '_op:' .. opId) == 1 then
-  redis.call('PERSIST', hashKey)
-  redis.call('SADD', dirtyKey, keyId)
-  redis.call('PERSIST', dirtyKey)
-  return 2
+if opId ~= '' then
+  local opField = '_op:' .. opId
+  if redis.call('HEXISTS', hashKey, opField) == 1 then
+    redis.call('PERSIST', hashKey)
+    redis.call('SADD', dirtyKey, keyId)
+    redis.call('PERSIST', dirtyKey)
+    return 2
+  end
+  if inflightKey and inflightKey ~= '' and redis.call('HEXISTS', inflightKey, opField) == 1 then
+    return 2
+  end
 end
 
 if reqs ~= 0 then redis.call('HINCRBYFLOAT', hashKey, 'requests', reqs) end
@@ -123,27 +130,122 @@ if existingLease and tonumber(existingLease) > nowMs then
   return {}
 end
 
-local deltaVals = redis.call('HGETALL', deltaKey)
-for i = 1, #deltaVals, 2 do
-  local f = deltaVals[i]
-  local v = deltaVals[i + 1]
-  if f ~= '_lease_gen' then
-    if string.sub(f, 1, 4) == '_op:' then
-      redis.call('HSETNX', inflightKey, f, v)
-    elseif f == 'last_used_at' then
-      local prev = redis.call('HGET', inflightKey, f)
-      if (not prev) or (v > prev) then
-        redis.call('HSET', inflightKey, f, v)
-      end
-    else
-      local num = tonumber(v) or 0
-      if num ~= 0 then
-        redis.call('HINCRBYFLOAT', inflightKey, f, num)
+local function parsePayload(p)
+  local parts = {}
+  local start = 1
+  for k = 1, 7 do
+    local pos = string.find(p, '|', start, true)
+    if not pos then return nil end
+    parts[k] = string.sub(p, start, pos - 1)
+    start = pos + 1
+  end
+  parts[8] = string.sub(p, start)
+  return {
+    tonumber(parts[1]) or 0,
+    tonumber(parts[2]) or 0,
+    tonumber(parts[3]) or 0,
+    tonumber(parts[4]) or 0,
+    tonumber(parts[5]) or 0,
+    tonumber(parts[6]) or 0,
+    tonumber(parts[7]) or 0,
+    parts[8] or ''
+  }
+end
+
+local function hasUsage(p)
+  return p[1] > 0 or p[2] > 0 or p[3] > 0 or p[4] > 0 or p[5] > 0 or p[6] > 0 or p[7] > 1e-9
+end
+
+local function formatPayload(p)
+  return string.format(
+    '%d|%d|%d|%d|%d|%d|%.17g|%s',
+    math.floor(p[1] + 0.5),
+    math.floor(p[2] + 0.5),
+    math.floor(p[3] + 0.5),
+    math.floor(p[4] + 0.5),
+    math.floor(p[5] + 0.5),
+    math.floor(p[6] + 0.5),
+    p[7],
+    p[8] or ''
+  )
+end
+
+local function readHashOpsAndTotals(hashKey)
+  local raw = redis.call('HGETALL', hashKey)
+  local tot = {0, 0, 0, 0, 0, 0, 0, ''}
+  local ops = {}
+  for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= '_lease_gen' then
+      if string.sub(f, 1, 4) == '_op:' then
+        local p = parsePayload(v)
+        if p then
+          table.insert(ops, { f, v, p })
+        end
+      elseif f == 'requests' then tot[1] = tonumber(v) or 0
+      elseif f == 'quota_requests_used' then tot[2] = tonumber(v) or 0
+      elseif f == 'tokens_in' then tot[3] = tonumber(v) or 0
+      elseif f == 'tokens_out' then tot[4] = tonumber(v) or 0
+      elseif f == 'cache_read_tokens' then tot[5] = tonumber(v) or 0
+      elseif f == 'cache_creation_tokens' then tot[6] = tonumber(v) or 0
+      elseif f == 'cost' then tot[7] = tonumber(v) or 0
+      elseif f == 'last_used_at' then tot[8] = v or ''
       end
     end
   end
+  local sum = {0, 0, 0, 0, 0, 0, 0}
+  for _, op in ipairs(ops) do
+    local p = op[3]
+    for k = 1, 7 do sum[k] = sum[k] + p[k] end
+  end
+  local rem = {
+    math.max(0, tot[1] - sum[1]),
+    math.max(0, tot[2] - sum[2]),
+    math.max(0, tot[3] - sum[3]),
+    math.max(0, tot[4] - sum[4]),
+    math.max(0, tot[5] - sum[5]),
+    math.max(0, tot[6] - sum[6]),
+    (tot[7] - sum[7]) > 1e-9 and (tot[7] - sum[7]) or 0,
+    tot[8]
+  }
+  return #raw, ops, rem
 end
-if #deltaVals > 0 then
+
+local function mergeOpInto(dstKey, f, payload, p)
+  if redis.call('HSETNX', dstKey, f, payload) == 1 then
+    if p[1] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'requests', p[1]) end
+    if p[2] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'quota_requests_used', p[2]) end
+    if p[3] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_in', p[3]) end
+    if p[4] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_out', p[4]) end
+    if p[5] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_read_tokens', p[5]) end
+    if p[6] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_creation_tokens', p[6]) end
+    if p[7] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cost', p[7]) end
+    if p[8] ~= '' then
+      local prev = redis.call('HGET', dstKey, 'last_used_at')
+      if (not prev) or (p[8] > prev) then
+        redis.call('HSET', dstKey, 'last_used_at', p[8])
+      end
+    end
+    return true
+  end
+  return false
+end
+
+-- Materialize any pre-existing un-op'd legacy counters on inflightKey once before merging deltaKey.
+local _, _, inflRem = readHashOpsAndTotals(inflightKey)
+if hasUsage(inflRem) then
+  redis.call('HSETNX', inflightKey, '_op:legacy:' .. keyId .. ':inflight:' .. tostring(nowMs), formatPayload(inflRem))
+end
+
+local deltaLen, srcOps, srcRem = readHashOpsAndTotals(deltaKey)
+for _, op in ipairs(srcOps) do
+  mergeOpInto(inflightKey, op[1], op[2], op[3])
+end
+if hasUsage(srcRem) then
+  mergeOpInto(inflightKey, '_op:legacy:' .. keyId .. ':' .. leaseGen, formatPayload(srcRem), srcRem)
+end
+if deltaLen > 0 then
   redis.call('DEL', deltaKey)
 end
 redis.call('SREM', dirtyKey, keyId)
@@ -151,34 +253,6 @@ redis.call('SREM', dirtyKey, keyId)
 redis.call('HDEL', inflightKey, '_lease_gen')
 local vals = redis.call('HGETALL', inflightKey)
 if #vals > 0 then
-  local hasOp = false
-  local req = '0'
-  local qreq = '0'
-  local tin = '0'
-  local tout = '0'
-  local crd = '0'
-  local ccr = '0'
-  local cost = '0'
-  local lastAt = ''
-  for i = 1, #vals, 2 do
-    local f = vals[i]
-    local v = vals[i + 1]
-    if string.sub(f, 1, 4) == '_op:' then
-      hasOp = true
-    elseif f == 'requests' then req = v
-    elseif f == 'quota_requests_used' then qreq = v
-    elseif f == 'tokens_in' then tin = v
-    elseif f == 'tokens_out' then tout = v
-    elseif f == 'cache_read_tokens' then crd = v
-    elseif f == 'cache_creation_tokens' then ccr = v
-    elseif f == 'cost' then cost = v
-    elseif f == 'last_used_at' then lastAt = v
-    end
-  end
-  if not hasOp then
-    local synth = req .. '|' .. qreq .. '|' .. tin .. '|' .. tout .. '|' .. crd .. '|' .. ccr .. '|' .. cost .. '|' .. lastAt
-    redis.call('HSETNX', inflightKey, '_op:legacy:' .. leaseGen, synth)
-  end
   redis.call('HSET', inflightKey, '_lease_gen', leaseGen)
   redis.call('PERSIST', inflightKey)
   redis.call('ZADD', inflightZset, leaseUntil, keyId)
@@ -229,32 +303,125 @@ elseif nowMs > 0 then
   end
 end
 
-local vals = redis.call('HGETALL', inflightKey)
-local hasData = false
-for i = 1, #vals, 2 do
-  local f = vals[i]
-  local v = vals[i + 1]
-  if f ~= '_lease_gen' then
-    if string.sub(f, 1, 4) == '_op:' then
-      hasData = true
-      redis.call('HSETNX', deltaKey, f, v)
-    elseif f == 'last_used_at' then
-      if v ~= '' then
-        hasData = true
-        local prev = redis.call('HGET', deltaKey, f)
-        if (not prev) or (v > prev) then
-          redis.call('HSET', deltaKey, f, v)
+local function parsePayload(p)
+  local parts = {}
+  local start = 1
+  for k = 1, 7 do
+    local pos = string.find(p, '|', start, true)
+    if not pos then return nil end
+    parts[k] = string.sub(p, start, pos - 1)
+    start = pos + 1
+  end
+  parts[8] = string.sub(p, start)
+  return {
+    tonumber(parts[1]) or 0,
+    tonumber(parts[2]) or 0,
+    tonumber(parts[3]) or 0,
+    tonumber(parts[4]) or 0,
+    tonumber(parts[5]) or 0,
+    tonumber(parts[6]) or 0,
+    tonumber(parts[7]) or 0,
+    parts[8] or ''
+  }
+end
+
+local function hasUsage(p)
+  return p[1] > 0 or p[2] > 0 or p[3] > 0 or p[4] > 0 or p[5] > 0 or p[6] > 0 or p[7] > 1e-9
+end
+
+local function formatPayload(p)
+  return string.format(
+    '%d|%d|%d|%d|%d|%d|%.17g|%s',
+    math.floor(p[1] + 0.5),
+    math.floor(p[2] + 0.5),
+    math.floor(p[3] + 0.5),
+    math.floor(p[4] + 0.5),
+    math.floor(p[5] + 0.5),
+    math.floor(p[6] + 0.5),
+    p[7],
+    p[8] or ''
+  )
+end
+
+local function readHashOpsAndTotals(hashKey)
+  local raw = redis.call('HGETALL', hashKey)
+  local tot = {0, 0, 0, 0, 0, 0, 0, ''}
+  local ops = {}
+  for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= '_lease_gen' then
+      if string.sub(f, 1, 4) == '_op:' then
+        local p = parsePayload(v)
+        if p then
+          table.insert(ops, { f, v, p })
         end
-      end
-    else
-      local num = tonumber(v) or 0
-      if num ~= 0 then
-        hasData = true
-        redis.call('HINCRBYFLOAT', deltaKey, f, num)
+      elseif f == 'requests' then tot[1] = tonumber(v) or 0
+      elseif f == 'quota_requests_used' then tot[2] = tonumber(v) or 0
+      elseif f == 'tokens_in' then tot[3] = tonumber(v) or 0
+      elseif f == 'tokens_out' then tot[4] = tonumber(v) or 0
+      elseif f == 'cache_read_tokens' then tot[5] = tonumber(v) or 0
+      elseif f == 'cache_creation_tokens' then tot[6] = tonumber(v) or 0
+      elseif f == 'cost' then tot[7] = tonumber(v) or 0
+      elseif f == 'last_used_at' then tot[8] = v or ''
       end
     end
   end
+  local sum = {0, 0, 0, 0, 0, 0, 0}
+  for _, op in ipairs(ops) do
+    local p = op[3]
+    for k = 1, 7 do sum[k] = sum[k] + p[k] end
+  end
+  local rem = {
+    math.max(0, tot[1] - sum[1]),
+    math.max(0, tot[2] - sum[2]),
+    math.max(0, tot[3] - sum[3]),
+    math.max(0, tot[4] - sum[4]),
+    math.max(0, tot[5] - sum[5]),
+    math.max(0, tot[6] - sum[6]),
+    (tot[7] - sum[7]) > 1e-9 and (tot[7] - sum[7]) or 0,
+    tot[8]
+  }
+  return #raw, ops, rem
 end
+
+local function mergeOpInto(dstKey, f, payload, p)
+  if redis.call('HSETNX', dstKey, f, payload) == 1 then
+    if p[1] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'requests', p[1]) end
+    if p[2] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'quota_requests_used', p[2]) end
+    if p[3] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_in', p[3]) end
+    if p[4] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'tokens_out', p[4]) end
+    if p[5] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_read_tokens', p[5]) end
+    if p[6] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cache_creation_tokens', p[6]) end
+    if p[7] ~= 0 then redis.call('HINCRBYFLOAT', dstKey, 'cost', p[7]) end
+    if p[8] ~= '' then
+      local prev = redis.call('HGET', dstKey, 'last_used_at')
+      if (not prev) or (p[8] > prev) then
+        redis.call('HSET', dstKey, 'last_used_at', p[8])
+      end
+    end
+    return true
+  end
+  return false
+end
+
+local _, _, deltaRem = readHashOpsAndTotals(deltaKey)
+if hasUsage(deltaRem) then
+  redis.call('HSETNX', deltaKey, '_op:legacy:' .. keyId .. ':delta:' .. tostring(nowMs), formatPayload(deltaRem))
+end
+
+local _, inflOps, inflRem = readHashOpsAndTotals(inflightKey)
+local hasData = false
+for _, op in ipairs(inflOps) do
+  hasData = true
+  mergeOpInto(deltaKey, op[1], op[2], op[3])
+end
+if hasUsage(inflRem) then
+  hasData = true
+  local reclaimTag = (expectedGen ~= '' and expectedGen or ('reclaim:' .. tostring(nowMs)))
+  mergeOpInto(deltaKey, '_op:legacy:' .. keyId .. ':' .. reclaimTag, formatPayload(inflRem), inflRem)
+end
+
 if hasData then
   redis.call('PERSIST', deltaKey)
   redis.call('SADD', dirtyKey, keyId)
@@ -917,6 +1084,12 @@ pub fn resolve_api_key_hash_secret(explicit: Option<&str>) -> String {
     "kin-development-api-key-hash-secret".to_string()
 }
 
+#[derive(Clone, Debug)]
+struct StagedOverlayOp {
+    delta: AccumulatedBillingDelta,
+    handed_off: bool,
+}
+
 /// Concrete production `AuthStore` supporting L1 (`DashMap`) + L2 Redis + PG18,
 /// rolling 5h/1d/7d windows, distributed concurrency slots, two-phase Redis Lua billing
 /// write-behind (routed to `redis-state` when configured), and synchronous cap-hit
@@ -941,7 +1114,9 @@ pub struct GatewayAuthStore {
     /// Latest known record per `key_id` (updated on auth + local billing overlays).
     key_snapshots: Arc<DashMap<String, ApiKeyAuthRecord>>,
     /// Unflushed per-op local billing delta overlay per `key_id -> op_id` (for instant read-your-writes).
-    pending_overlay: Arc<DashMap<String, BTreeMap<String, AccumulatedBillingDelta>>>,
+    pending_overlay: Arc<DashMap<String, BTreeMap<String, StagedOverlayOp>>>,
+    /// Keys that have at least one local overlay op already handed off to Redis (`key_id -> Option<key_hash>`).
+    handed_off_keys: Arc<DashMap<String, Option<String>>>,
     /// Per-op local dirty queue fallback when Redis is absent or transiently unavailable.
     local_dirty_queue: Arc<DashMap<String, BTreeMap<String, AccumulatedBillingDelta>>>,
     /// Keys whose Redis claim/reclaim needs recovery on the next pass (`key_id -> Option<lease_gen>`).
@@ -962,6 +1137,7 @@ pub struct GatewayAuthStore {
     billing_ops_table_ready: Arc<AtomicBool>,
     slot_seq: Arc<AtomicU64>,
     quota_consistency_lock: Arc<tokio::sync::RwLock<()>>,
+    post_commit_cache_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GatewayAuthStore {
@@ -993,6 +1169,7 @@ impl GatewayAuthStore {
             write_behind_enabled: config.write_behind_enabled,
             key_snapshots: Arc::new(DashMap::new()),
             pending_overlay: Arc::new(DashMap::new()),
+            handed_off_keys: Arc::new(DashMap::new()),
             local_dirty_queue: Arc::new(DashMap::new()),
             pending_recover_keys: Arc::new(Mutex::new(HashMap::new())),
             local_slots: Arc::new(DashMap::new()),
@@ -1007,6 +1184,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::new(AtomicBool::new(false)),
             slot_seq: Arc::new(AtomicU64::new(1)),
             quota_consistency_lock: Arc::new(tokio::sync::RwLock::new(())),
+            post_commit_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
 
         // Wire cache invalidation listener so `apikey:` or `billing:` prefix invalidations
@@ -1024,6 +1202,48 @@ impl GatewayAuthStore {
             if hit {
                 auth_read_seq.fetch_add(1, Ordering::AcqRel);
                 snapshots.clear();
+            }
+        });
+
+        // Propagate peer L2 bypasses and committed op retirements (foreign flushers).
+        let weak_store = Arc::downgrade(&store);
+        cache.register_remote_payload_listener(move |payload| {
+            let Some(store) = weak_store.upgrade() else {
+                return;
+            };
+            let mut changed = false;
+            if payload.bypass_all_l2 {
+                store.mark_all_l2_stale();
+                changed = true;
+            }
+            for key in &payload.bypass_l2_keys {
+                if let Some(hash) = key.strip_prefix(APIKEY_AUTH_PREFIX) {
+                    store.mark_l2_stale(hash);
+                    changed = true;
+                }
+            }
+            let mut matching_ops: Vec<(String, AccumulatedBillingDelta)> = Vec::new();
+            for (kid, op_id) in &payload.committed_billing_ops {
+                if let Some(map) = store.pending_overlay.get(kid.as_str()) {
+                    if let Some(op_entry) = map.get(op_id.as_str()) {
+                        matching_ops.push((op_id.clone(), op_entry.delta.clone()));
+                    }
+                }
+            }
+            if !matching_ops.is_empty() {
+                changed = true;
+                if let Ok(_w) = store.quota_consistency_lock.try_write() {
+                    store.retire_local_overlay_ops_locked(&matching_ops);
+                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let store_bg = Arc::clone(&store);
+                    handle.spawn(async move {
+                        store_bg.retire_local_overlay_ops(&matching_ops).await;
+                    });
+                }
+            }
+            if changed {
+                store.auth_read_seq.fetch_add(1, Ordering::AcqRel);
+                store.key_snapshots.clear();
             }
         });
 
@@ -1050,6 +1270,7 @@ impl GatewayAuthStore {
             write_behind_enabled: self.write_behind_enabled,
             key_snapshots: Arc::clone(&self.key_snapshots),
             pending_overlay: Arc::clone(&self.pending_overlay),
+            handed_off_keys: Arc::clone(&self.handed_off_keys),
             local_dirty_queue: Arc::clone(&self.local_dirty_queue),
             pending_recover_keys: Arc::clone(&self.pending_recover_keys),
             local_slots: Arc::clone(&self.local_slots),
@@ -1064,6 +1285,7 @@ impl GatewayAuthStore {
             billing_ops_table_ready: Arc::clone(&self.billing_ops_table_ready),
             slot_seq: Arc::clone(&self.slot_seq),
             quota_consistency_lock: Arc::clone(&self.quota_consistency_lock),
+            post_commit_cache_lock: Arc::clone(&self.post_commit_cache_lock),
         }
     }
 
@@ -1621,6 +1843,15 @@ impl GatewayAuthStore {
     }
 
     fn apply_overlay_to_record(&self, rec: ApiKeyAuthRecord, now_ms: u64) -> ApiKeyAuthRecord {
+        self.apply_overlay_excluding(rec, &std::collections::HashSet::new(), now_ms)
+    }
+
+    fn apply_overlay_excluding(
+        &self,
+        rec: ApiKeyAuthRecord,
+        excluded_ops: &std::collections::HashSet<&str>,
+        now_ms: u64,
+    ) -> ApiKeyAuthRecord {
         let Some(overlay_map) = self.pending_overlay.get(rec.id.as_str()) else {
             return rec;
         };
@@ -1628,15 +1859,132 @@ impl GatewayAuthStore {
             return rec;
         }
         let mut combined: Option<AccumulatedBillingDelta> = None;
-        for delta in overlay_map.values() {
+        for (op_id, entry) in overlay_map.iter() {
+            if excluded_ops.contains(op_id.as_str()) {
+                continue;
+            }
             match combined.as_mut() {
-                Some(c) => c.merge_from(delta),
-                None => combined = Some(delta.clone()),
+                Some(c) => c.merge_from(&entry.delta),
+                None => combined = Some(entry.delta.clone()),
             }
         }
         match combined {
             Some(acc) => Self::apply_accumulated_delta_to_record(rec, &acc, now_ms),
             None => rec,
+        }
+    }
+
+    fn has_handed_off_ops_for_hash(&self, hash: &str) -> bool {
+        self.handed_off_keys
+            .iter()
+            .any(|e| e.value().as_deref().is_none_or(|h| h == hash))
+    }
+
+    async fn authenticate_with_mvcc_reconcile(
+        &self,
+        hash: &str,
+        cache_key: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+        let (effective, to_retire) = {
+            let _r = self.quota_consistency_lock.read().await;
+            let Some((rec, applied_op_ids)) = self.load_key_by_hash_with_applied_ops(hash).await?
+            else {
+                self.cache.set_neg_cached(hash.to_string(), self.neg_ttl);
+                return Ok(None);
+            };
+            self.cache.delete_neg_cached(hash);
+            let applied_set: std::collections::HashSet<&str> =
+                applied_op_ids.iter().map(String::as_str).collect();
+            let to_retire: Vec<(String, AccumulatedBillingDelta)> = self
+                .pending_overlay
+                .get(rec.id.as_str())
+                .map(|map| {
+                    applied_op_ids
+                        .iter()
+                        .filter_map(|op_id| {
+                            map.get(op_id)
+                                .map(|entry| (op_id.clone(), entry.delta.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let remaining_handed_off =
+                self.pending_overlay
+                    .get(rec.id.as_str())
+                    .is_some_and(|map| {
+                        map.iter().any(|(op_id, entry)| {
+                            entry.handed_off && !applied_set.contains(op_id.as_str())
+                        })
+                    });
+            if remaining_handed_off && !rec.key_hash.is_empty() {
+                self.handed_off_keys
+                    .insert(rec.id.to_string(), Some(rec.key_hash.to_string()));
+            } else {
+                self.handed_off_keys.remove(rec.id.as_str());
+            }
+            let effective = self.apply_overlay_excluding(rec, &applied_set, now_ms);
+            self.key_snapshots
+                .insert(effective.id.to_string(), effective.clone());
+            (effective, to_retire)
+        };
+        if !to_retire.is_empty() {
+            self.cache.delete_l1(cache_key);
+            self.retire_local_overlay_ops(&to_retire).await;
+        }
+        Ok(Some(effective))
+    }
+
+    async fn load_key_by_hash_with_applied_ops(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<(ApiKeyAuthRecord, Vec<String>)>, StoreError> {
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let mut client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                ensure_billing_ops_table_pg(&client, &self.billing_ops_table_ready).await?;
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                let Some(rec) = load_api_key_pg_with_client(&tx, key_hash, false).await? else {
+                    let _ = tx.commit().await;
+                    return Ok(None);
+                };
+                let handed_off_ids: Vec<String> = self
+                    .pending_overlay
+                    .get(rec.id.as_str())
+                    .map(|map| {
+                        map.iter()
+                            .filter(|(_, entry)| entry.handed_off)
+                            .map(|(op_id, _)| op_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let applied_op_ids: Vec<String> = if handed_off_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    tx.query(
+                        "SELECT op_id FROM billing_applied_ops WHERE op_id = ANY($1::text[])",
+                        &[&handed_off_ids],
+                    )
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?
+                    .into_iter()
+                    .map(|r| r.get::<_, String>(0))
+                    .collect()
+                };
+                tx.commit()
+                    .await
+                    .map_err(|e| StoreError::Database(e.to_string()))?;
+                Ok(Some((rec, applied_op_ids)))
+            }
         }
     }
 
@@ -1668,6 +2016,9 @@ impl GatewayAuthStore {
                 .cache
                 .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, entry.key_id));
             let dirty_key = self.cache.redis_key(BILLING_DIRTY_SET_KEY);
+            let inflight_key = self
+                .cache
+                .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, entry.key_id));
             let script = accumulate_key_usage_script();
             let op_payload = if op_id.is_empty() {
                 String::new()
@@ -1680,6 +2031,7 @@ impl GatewayAuthStore {
                     script
                         .key(&hash_key)
                         .key(&dirty_key)
+                        .key(&inflight_key)
                         .arg(entry.requests.to_string())
                         .arg(entry.quota_requests_used.to_string())
                         .arg(entry.tokens_in.to_string())
@@ -2082,7 +2434,7 @@ impl GatewayAuthStore {
         (batch.entries, batch.reclaimed)
     }
 
-    async fn retire_local_overlay_ops(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+    fn retire_local_overlay_ops_locked(&self, ops: &[(String, AccumulatedBillingDelta)]) {
         if ops.is_empty() {
             return;
         }
@@ -2093,18 +2445,30 @@ impl GatewayAuthStore {
                 .or_default()
                 .push(op_id.as_str());
         }
-        let _w = self.quota_consistency_lock.write().await;
         self.overlay_retire_seq.fetch_add(1, Ordering::AcqRel);
         for (key_id, op_ids) in by_key {
+            let mut has_remaining_handed_off = false;
             self.pending_overlay.remove_if_mut(key_id, |_, map| {
                 for op_id in &op_ids {
                     map.remove(*op_id);
                 }
+                has_remaining_handed_off = map.values().any(|entry| entry.handed_off);
                 map.is_empty()
             });
+            if !has_remaining_handed_off {
+                self.handed_off_keys.remove(key_id);
+            }
         }
         self.overlay_retire_seq.fetch_add(1, Ordering::AcqRel);
         self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    async fn retire_local_overlay_ops(&self, ops: &[(String, AccumulatedBillingDelta)]) {
+        if ops.is_empty() {
+            return;
+        }
+        let _w = self.quota_consistency_lock.write().await;
+        self.retire_local_overlay_ops_locked(ops);
     }
 
     async fn claim_single_key_ops_from_redis(
@@ -2211,76 +2575,41 @@ impl GatewayAuthStore {
         committed_key_ids: &[String],
         committed_ops: &[(String, AccumulatedBillingDelta)],
         now_ms: u64,
-        invalidate_all_committed: bool,
+        _invalidate_all_committed: bool,
     ) -> AppliedBillingBatch {
+        let _cache_guard = self.post_commit_cache_lock.lock().await;
         // Bump read sequence BEFORE touching L1/L2 so any concurrent `authenticate_api_key`
         // straddling commit->cache->retire discards stale baselines and never backfills L1/L2.
         self.auth_read_seq.fetch_add(1, Ordering::AcqRel);
 
         let applied = self.refresh_api_keys_by_ids(committed_key_ids).await;
-        let mut exhausted_cache_keys = Vec::new();
+        let mut invalidated_cache_keys = Vec::new();
+        let mut bypass_l2_keys = Vec::new();
         let mut need_prefix_fallback = false;
         let mut refreshed_ids = std::collections::HashSet::with_capacity(applied.refreshed.len());
 
         for row in &applied.refreshed {
             refreshed_ids.insert(row.id.as_str());
             if row.key_hash.is_empty() {
+                need_prefix_fallback = true;
                 continue;
             }
-            let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, row.key_hash);
-            let capped = is_record_quota_capped(row, now_ms)
-                || self
-                    .key_snapshots
-                    .get(row.id.as_str())
-                    .is_some_and(|r| r.status == "quota_exhausted");
-            if invalidate_all_committed || capped {
-                let l2_ok = self
-                    .cache
-                    .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
-                    .await;
-                self.cache.delete_l1(&cache_key);
-                if !l2_ok {
-                    self.mark_l2_stale(row.key_hash.as_str());
-                }
-                exhausted_cache_keys.push(cache_key);
-            } else if self.cache.is_redis_configured() {
-                if self.cache.get_l1_raw(&cache_key).is_some() {
-                    let wrapped = VersionedCacheEnvelope {
-                        v: CACHE_SCHEMA_VERSION,
-                        data: row.clone(),
-                    };
-                    let l2_ok = self
-                        .cache
-                        .set_checked(
-                            &cache_key,
-                            &wrapped,
-                            self.l1_ttl,
-                            self.l2_ttl,
-                            &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
-                        )
-                        .await;
-                    if !l2_ok {
-                        self.mark_l2_stale(row.key_hash.as_str());
-                    }
-                } else {
-                    let l2_ok = self
-                        .cache
-                        .invalidate_key_checked(
-                            &cache_key,
-                            &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
-                        )
-                        .await;
-                    if !l2_ok {
-                        self.mark_l2_stale(row.key_hash.as_str());
-                    }
-                }
-            } else if self.cache.get_l1_raw(&cache_key).is_some() {
-                let wrapped = VersionedCacheEnvelope {
-                    v: CACHE_SCHEMA_VERSION,
-                    data: row.clone(),
-                };
-                self.cache.set_l1(cache_key, &wrapped, self.l1_ttl);
+            if self.handed_off_keys.contains_key(row.id.as_str()) {
+                self.handed_off_keys
+                    .insert(row.id.to_string(), Some(row.key_hash.to_string()));
             }
+            let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, row.key_hash);
+            // Always invalidate L1 and L2 on commit (never overwrite cache with potentially older baseline).
+            let l2_ok = self
+                .cache
+                .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
+                .await;
+            self.cache.delete_l1(&cache_key);
+            if !l2_ok {
+                self.mark_l2_stale(row.key_hash.as_str());
+                bypass_l2_keys.push(cache_key.clone());
+            }
+            invalidated_cache_keys.push(cache_key);
         }
 
         // Also handle committed key IDs whose post-commit refresh failed (or returned no row).
@@ -2299,14 +2628,14 @@ impl GatewayAuthStore {
                 self.cache.delete_l1(&cache_key);
                 if !l2_ok {
                     self.mark_l2_stale(&hash);
+                    bypass_l2_keys.push(cache_key.clone());
                 }
-                exhausted_cache_keys.push(cache_key);
+                invalidated_cache_keys.push(cache_key);
             } else {
                 need_prefix_fallback = true;
             }
         }
-        // If any key was updated (e.g. deleted row or caller passed committed key without refresh),
-        // also check snapshots if `refreshed` omitted it and `refresh_failed_ids` didn't cover it.
+        // Also cover any requested key_id missing from both refreshed and failed lists.
         for key_id in committed_key_ids {
             if !refreshed_ids.contains(key_id.as_str())
                 && !applied.refresh_failed_ids.contains(key_id)
@@ -2328,14 +2657,20 @@ impl GatewayAuthStore {
                     self.cache.delete_l1(&cache_key);
                     if !l2_ok {
                         self.mark_l2_stale(&hash);
+                        bypass_l2_keys.push(cache_key.clone());
                     }
-                    exhausted_cache_keys.push(cache_key);
+                    invalidated_cache_keys.push(cache_key);
                 } else {
                     need_prefix_fallback = true;
                 }
             }
         }
 
+        let mut bypass_all_l2 = false;
+        let mut publish_prefixes = vec![
+            APIKEY_DOMAIN_PREFIX.to_string(),
+            APIKEY_AUTH_PREFIX.to_string(),
+        ];
         if need_prefix_fallback {
             let (_removed, l2_ok) = self
                 .cache
@@ -2346,31 +2681,37 @@ impl GatewayAuthStore {
                 .await;
             if !l2_ok {
                 self.mark_all_l2_stale();
+                bypass_all_l2 = true;
             }
+        } else if invalidated_cache_keys.is_empty() && !committed_ops.is_empty() {
+            publish_prefixes.clear();
+        }
+
+        let committed_billing_ops: Vec<(String, String)> = committed_ops
+            .iter()
+            .filter(|(op_id, d)| !op_id.is_empty() && !d.key_id.is_empty())
+            .map(|(op_id, d)| (d.key_id.clone(), op_id.clone()))
+            .collect();
+
+        if need_prefix_fallback
+            || !invalidated_cache_keys.is_empty()
+            || bypass_all_l2
+            || !bypass_l2_keys.is_empty()
+            || !committed_billing_ops.is_empty()
+        {
             self.cache
-                .publish_invalidation_with_keys(
-                    &[],
-                    &[
-                        APIKEY_DOMAIN_PREFIX.to_string(),
-                        APIKEY_AUTH_PREFIX.to_string(),
-                    ],
-                    Some(&self.db),
-                )
-                .await;
-        } else if !exhausted_cache_keys.is_empty() {
-            self.cache
-                .publish_invalidation_with_keys(
-                    &exhausted_cache_keys,
-                    &[
-                        APIKEY_DOMAIN_PREFIX.to_string(),
-                        APIKEY_AUTH_PREFIX.to_string(),
-                    ],
+                .publish_invalidation_payload(
+                    &invalidated_cache_keys,
+                    &publish_prefixes,
+                    &bypass_l2_keys,
+                    bypass_all_l2,
+                    &committed_billing_ops,
                     Some(&self.db),
                 )
                 .await;
         }
 
-        // Step 2 (AFTER L1/L2 update/invalidation): retire committed op_ids under seqlock.
+        // Step 2 (AFTER L1/L2 invalidation): retire committed op_ids under seqlock.
         self.retire_local_overlay_ops(committed_ops).await;
 
         // Step 3: refresh local snapshots with remaining un-retired overlay ops.
@@ -2429,11 +2770,16 @@ impl GatewayAuthStore {
                 if !batch.redis_claims.is_empty() {
                     let _ = self.ack_claimed_billing_entries(&batch.redis_claims).await;
                 }
-                let refresh_ids: Vec<String> = if committed_key_ids.is_empty() {
-                    batch.entries.iter().map(|e| e.key_id.clone()).collect()
-                } else {
-                    committed_key_ids
-                };
+                let mut affected_set = std::collections::BTreeSet::new();
+                for id in committed_key_ids {
+                    affected_set.insert(id);
+                }
+                for (_, delta) in &all_ops {
+                    if !delta.key_id.is_empty() {
+                        affected_set.insert(delta.key_id.clone());
+                    }
+                }
+                let refresh_ids: Vec<String> = affected_set.into_iter().collect();
                 let _ = self
                     .apply_cache_and_retire_after_commit(&refresh_ids, &all_ops, now_ms, false)
                     .await;
@@ -2615,11 +2961,12 @@ impl GatewayAuthStore {
                 .await;
         }
 
-        let target_ids = if committed_key_ids.is_empty() {
-            vec![key_id.to_string()]
-        } else {
-            committed_key_ids
-        };
+        let mut affected_set = std::collections::BTreeSet::new();
+        for id in committed_key_ids {
+            affected_set.insert(id);
+        }
+        affected_set.insert(key_id.to_string());
+        let target_ids: Vec<String> = affected_set.into_iter().collect();
         let applied = self
             .apply_cache_and_retire_after_commit(&target_ids, &all_ops, now_ms, true)
             .await;
@@ -2660,9 +3007,16 @@ impl AuthStore for GatewayAuthStore {
         let hash = self.hash_api_key(raw_key);
         let cache_key = format!("{}{}", APIKEY_AUTH_PREFIX, hash);
 
+        if self.has_handed_off_ops_for_hash(&hash) {
+            return self
+                .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
+                .await;
+        }
+
         for _attempt in 0..4usize {
             let ret_before = self.overlay_retire_seq.load(Ordering::Acquire);
             let auth_before = self.auth_read_seq.load(Ordering::Acquire);
+            let l1_ep_before = self.cache.invalidate_epoch();
             if (ret_before & 1) == 1 {
                 tokio::task::yield_now().await;
                 continue;
@@ -2746,12 +3100,13 @@ impl AuthStore for GatewayAuthStore {
                     };
                     if self
                         .cache
-                        .set_checked(
+                        .set_checked_if_epoch(
                             &cache_key,
                             &wrapped,
                             self.l1_ttl,
                             self.l2_ttl,
                             &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX],
+                            l1_ep_before,
                         )
                         .await
                     {
@@ -2784,6 +3139,11 @@ impl AuthStore for GatewayAuthStore {
 
         // All lock-free attempts raced with concurrent overlay retirement or cache invalidation:
         // serialize against `retire_local_overlay_ops` and read authoritative PG baseline.
+        if self.has_handed_off_ops_for_hash(&hash) {
+            return self
+                .authenticate_with_mvcc_reconcile(&hash, &cache_key, now_ms)
+                .await;
+        }
         let _r = self.quota_consistency_lock.read().await;
         let Some(rec) = self.load_key_by_hash_from_db(&hash).await? else {
             self.cache.set_neg_cached(hash, self.neg_ttl);
@@ -3251,7 +3611,13 @@ impl AuthStore for GatewayAuthStore {
         self.pending_overlay
             .entry(delta.api_key_id.to_string())
             .or_default()
-            .insert(op_id.clone(), acc.clone());
+            .insert(
+                op_id.clone(),
+                StagedOverlayOp {
+                    delta: acc.clone(),
+                    handed_off: false,
+                },
+            );
         // Synchronously enqueue into durable `local_dirty_queue` before HTTP response returns so
         // shutdown `drain_billing_with_timeout` never loses the delta even if `wait_inflight_drain`
         // times out while `record_billing_delta_with_stage` is still blocked in cold DB lookup.
@@ -3356,6 +3722,9 @@ impl GatewayAuthStore {
                     .cache
                     .redis_key(&format!("{}{}", BILLING_DELTA_HASH_PREFIX, acc.key_id));
                 let dirty_key = self.cache.redis_key(BILLING_DIRTY_SET_KEY);
+                let inflight_key = self
+                    .cache
+                    .redis_key(&format!("{}{}", BILLING_INFLIGHT_PREFIX, acc.key_id));
                 let script = accumulate_key_usage_script();
                 let op_payload = encode_redis_op_payload(&acc);
                 let res: Option<i32> = self
@@ -3364,6 +3733,7 @@ impl GatewayAuthStore {
                         script
                             .key(&hash_key)
                             .key(&dirty_key)
+                            .key(&inflight_key)
                             .arg(acc.requests.to_string())
                             .arg(acc.quota_requests_used.to_string())
                             .arg(acc.tokens_in.to_string())
@@ -3384,6 +3754,19 @@ impl GatewayAuthStore {
                 false
             };
             if pushed {
+                if let Some(mut map) = self.pending_overlay.get_mut(&acc.key_id) {
+                    if let Some(op_entry) = map.get_mut(&op_id) {
+                        op_entry.handed_off = true;
+                        let key_hash = self
+                            .key_snapshots
+                            .get(acc.key_id.as_str())
+                            .map(|r| r.key_hash.to_string())
+                            .filter(|h| !h.is_empty());
+                        self.handed_off_keys
+                            .entry(acc.key_id.clone())
+                            .or_insert(key_hash);
+                    }
+                }
                 self.dirty_seq.fetch_add(1, Ordering::AcqRel);
             } else {
                 failed.push((op_id, acc));
@@ -3481,41 +3864,18 @@ fn parse_redis_hash_ops(
         i += 2;
     }
 
-    if ops.is_empty() && !total.is_empty() {
-        ops.push((format!("legacy:{key_id}:{lease_gen}"), total.clone()));
-    } else if !total.is_empty() {
-        let mut sum = AccumulatedBillingDelta {
+    if !ops.is_empty() {
+        let mut op_sum = AccumulatedBillingDelta {
             key_id: key_id.to_string(),
             ..Default::default()
         };
         for (_, d) in &ops {
-            sum.merge_from(d);
+            op_sum.merge_from(d);
         }
-        let rem = AccumulatedBillingDelta {
-            key_id: key_id.to_string(),
-            requests: (total.requests - sum.requests).max(0),
-            quota_requests_used: (total.quota_requests_used - sum.quota_requests_used).max(0),
-            tokens_in: (total.tokens_in - sum.tokens_in).max(0),
-            tokens_out: (total.tokens_out - sum.tokens_out).max(0),
-            cache_read_tokens: (total.cache_read_tokens - sum.cache_read_tokens).max(0),
-            cache_creation_tokens: (total.cache_creation_tokens - sum.cache_creation_tokens).max(0),
-            cost_usd: if (total.cost_usd - sum.cost_usd) > 1e-7 {
-                total.cost_usd - sum.cost_usd
-            } else {
-                0.0
-            },
-            last_used_at: total.last_used_at.clone(),
-        };
-        if rem.requests > 0
-            || rem.quota_requests_used > 0
-            || rem.tokens_in > 0
-            || rem.tokens_out > 0
-            || rem.cache_read_tokens > 0
-            || rem.cache_creation_tokens > 0
-            || rem.cost_usd > 1e-7
-        {
-            ops.push((format!("legacy_rem:{key_id}:{lease_gen}"), rem));
-        }
+        return Some((op_sum, ops));
+    }
+    if !total.is_empty() {
+        ops.push((format!("legacy:{key_id}:{lease_gen}"), total.clone()));
     }
     Some((total, ops))
 }
@@ -3686,7 +4046,7 @@ async fn load_api_key_pg(
 }
 
 async fn load_api_key_pg_with_client(
-    client: &deadpool_postgres::Client,
+    client: &impl deadpool_postgres::GenericClient,
     lookup: &str,
     by_id: bool,
 ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
@@ -5152,11 +5512,11 @@ mod atomic_window_tests {
                 .expect("second concurrently staged op must survive retirement of op1");
             assert_eq!(map.len(), 1);
             let remaining = map.get(&op2_id).unwrap();
-            assert_eq!(remaining.requests, 2);
-            assert_eq!(remaining.quota_requests_used, 2);
-            assert_eq!(remaining.tokens_in, 50);
-            assert_eq!(remaining.tokens_out, 10);
-            assert!((remaining.cost_usd - 0.75).abs() < 1e-9);
+            assert_eq!(remaining.delta.requests, 2);
+            assert_eq!(remaining.delta.quota_requests_used, 2);
+            assert_eq!(remaining.delta.tokens_in, 50);
+            assert_eq!(remaining.delta.tokens_out, 10);
+            assert!((remaining.delta.cost_usd - 0.75).abs() < 1e-9);
         }
 
         let acc2 = AccumulatedBillingDelta::from_billing_delta(&delta2);
@@ -5798,6 +6158,519 @@ mod atomic_window_tests {
         assert_eq!(post.effective_quota_requests_used(), 1);
         assert_eq!(post.status.as_str(), "quota_exhausted");
 
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn p1_1_redis_lua_claim_and_reclaim_prevent_duplicate_counter_amplification() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p1_1_lua", 4).await else {
+            return;
+        };
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(redis_url) = redis_url else {
+            pg.cleanup().await;
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_p11', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);
+                     INSERT INTO api_keys (id, name, key_hash, status, user_id, group_id, quota, quota_used, quota_requests, quota_requests_used)
+                     VALUES ('ak_p11', 'p11', 'h_p11', 'active', 'u_p11', 1, 100.0, 0.0, 100, 0)",
+                )
+                .await
+                .unwrap();
+        }
+        let cache = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: format!("test_r9_p11_{}:", uuid::Uuid::new_v4().simple()),
+                redis_url: Some(redis_url),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let auth = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
+
+        // 1. Seed mixed legacy counters (raw HINCRBYFLOAT without `_op:`) + per-op `op-a` into delta hash.
+        let delta_key = cache.redis_key(&format!("{BILLING_DELTA_HASH_PREFIX}ak_p11"));
+        let dirty_key = cache.redis_key(BILLING_DIRTY_SET_KEY);
+        let inflight_key = cache.redis_key(&format!("{BILLING_INFLIGHT_PREFIX}ak_p11"));
+        let zset_key = cache.redis_key(BILLING_INFLIGHT_ZSET_KEY);
+        {
+            let mut rconn = cache.state_redis_connection().unwrap();
+            let _: String = redis::cmd("HINCRBYFLOAT")
+                .arg(&delta_key)
+                .arg("requests")
+                .arg(1.0)
+                .query_async(&mut rconn)
+                .await
+                .unwrap();
+            let _: String = redis::cmd("HINCRBYFLOAT")
+                .arg(&delta_key)
+                .arg("quota_requests_used")
+                .arg(1.0)
+                .query_async(&mut rconn)
+                .await
+                .unwrap();
+            let _: String = redis::cmd("HINCRBYFLOAT")
+                .arg(&delta_key)
+                .arg("cost")
+                .arg(1.5)
+                .query_async(&mut rconn)
+                .await
+                .unwrap();
+            let _: i64 = redis::cmd("SADD")
+                .arg(&dirty_key)
+                .arg("ak_p11")
+                .query_async(&mut rconn)
+                .await
+                .unwrap();
+        }
+        let op_a = AccumulatedBillingDelta {
+            key_id: "ak_p11".to_string(),
+            requests: 1,
+            quota_requests_used: 1,
+            cost_usd: 2.0,
+            last_used_at: Some(ms_to_iso(base_ms)),
+            ..Default::default()
+        };
+        auth.accumulate_dirty_usage_with_op("op-a", &op_a).await;
+
+        // 2. Claim into inflight, then simulate timed-out ACCUMULATE retry for `op-a` (must return 2, NOT add counters).
+        let (ops1, lease1) = auth
+            .claim_single_key_ops_from_redis("ak_p11", base_ms)
+            .await
+            .unwrap();
+        auth.accumulate_dirty_usage_with_op("op-a", &op_a).await;
+
+        // Commit ops1 to PG WITHOUT acking Redis, then force-expire lease1 so reclaim + re-claim runs!
+        auth.commit_billing_ops_to_db(&ops1, &ms_to_iso(base_ms), false)
+            .await
+            .unwrap();
+        {
+            let mut rconn = cache.state_redis_connection().unwrap();
+            let _: i64 = redis::cmd("ZADD")
+                .arg(&zset_key)
+                .arg(0)
+                .arg("ak_p11")
+                .query_async(&mut rconn)
+                .await
+                .unwrap();
+        }
+        let batch2 = auth.claim_dirty_billing_entries(50).await;
+        assert!(!batch2.redis_claims.is_empty());
+        let rep = auth.flush_pending_billing(50).await.unwrap();
+        assert_eq!(rep.failed, 0);
+
+        // PG must reflect exact 1 legacy + 1 op-a = 2 requests, 3.5 USD (ZERO double charge!).
+        let client = pg.pool.get().await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT requests::bigint, quota_used::double precision FROM api_keys WHERE id = 'ak_p11'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 2);
+        assert!((row.get::<_, f64>(1) - 3.5).abs() < 1e-9);
+        let _ = lease1;
+
+        if let Some(mut rconn) = cache.state_redis_connection() {
+            let _: Option<i64> = cache
+                .state_redis_op(async {
+                    redis::cmd("DEL")
+                        .arg(&delta_key)
+                        .arg(&dirty_key)
+                        .arg(&inflight_key)
+                        .arg(&zset_key)
+                        .query_async(&mut rconn)
+                        .await
+                })
+                .await;
+        }
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg_reconcile() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p1_2_foreign_retire", 4).await else {
+            return;
+        };
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(redis_url) = redis_url else {
+            pg.cleanup().await;
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        let secret = resolve_api_key_hash_secret(None);
+        let raw_key = "sk-p1-2-foreign";
+        let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_p12', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, status, user_id, group_id, quota, quota_used, quota_requests, quota_requests_used)
+                     VALUES ('ak_p12', 'p12', $1, 'active', 'u_p12', 1, 100.0, 0.0, 10, 0)",
+                    &[&key_hash],
+                )
+                .await
+                .unwrap();
+        }
+        let prefix = format!("test_r9_p12_{}:", uuid::Uuid::new_v4().simple());
+        let cache_a = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let cache_b = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let auth_a =
+            GatewayAuthStore::new(pg.db(), Arc::clone(&cache_a), AuthStoreConfig::default());
+        let auth_b =
+            GatewayAuthStore::new(pg.db(), Arc::clone(&cache_b), AuthStoreConfig::default());
+
+        assert!(
+            auth_a
+                .authenticate_api_key(raw_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Case A: Worker A writes op1 -> hands off to Redis. Worker B flushes op1. NO pub/sub delivered to A yet!
+        auth_a
+            .record_billing_delta(BillingDelta {
+                api_key_id: CompactString::const_new("ak_p12"),
+                requests: 1,
+                cost_usd: 2.0,
+                now_ms: base_ms,
+                force_sync_flush: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(auth_b.flush_pending_billing(50).await.unwrap().flushed, 1);
+
+        // Meanwhile Worker A also stages local uncommitted op2 (1 req, 0.50 USD).
+        assert!(auth_a.stage_billing_overlay(&BillingDelta {
+            api_key_id: CompactString::const_new("ak_p12"),
+            requests: 1,
+            cost_usd: 0.5,
+            now_ms: base_ms + 100,
+            force_sync_flush: false,
+            ..Default::default()
+        }));
+
+        // Even with ZERO pub/sub delivered, auth_a reconciles via REPEATABLE READ PG snapshot:
+        // op1 is retired (present in billing_applied_ops), op2 stays staged -> total = 2 reqs, 2.50 USD (NOT 3 reqs / 4.50)!
+        let rec_a = auth_a.authenticate_api_key(raw_key).await.unwrap().unwrap();
+        assert_eq!(rec_a.effective_quota_requests_used(), 2);
+        assert!((rec_a.quota_used - 2.5).abs() < 1e-9);
+        assert_eq!(
+            auth_a.pending_overlay.get("ak_p12").map(|m| m.len()),
+            Some(1)
+        );
+
+        // Case B: Eager retirement via `apply_remote_invalidation` payload carrying `committed_billing_ops`.
+        let op2_id = auth_a
+            .pending_overlay
+            .get("ak_p12")
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let msg = serde_json::json!({
+            "origin": "worker-b",
+            "keys": [format!("{APIKEY_AUTH_PREFIX}{key_hash}")],
+            "prefixes": [APIKEY_AUTH_PREFIX],
+            "committed_billing_ops": [["ak_p12", op2_id]],
+        })
+        .to_string();
+        cache_a.apply_remote_invalidation(&msg);
+        assert!(auth_a.pending_overlay.get("ak_p12").is_none());
+
+        if let Some(mut rconn) = cache_a.state_redis_connection() {
+            for sfx in [
+                BILLING_DIRTY_SET_KEY.to_string(),
+                BILLING_INFLIGHT_ZSET_KEY.to_string(),
+                format!("{BILLING_DELTA_HASH_PREFIX}ak_p12"),
+                format!("{BILLING_INFLIGHT_PREFIX}ak_p12"),
+            ] {
+                let _: Option<i64> = cache_a
+                    .state_redis_op(async {
+                        redis::cmd("DEL")
+                            .arg(cache_a.redis_key(&sfx))
+                            .query_async(&mut rconn)
+                            .await
+                    })
+                    .await;
+            }
+        }
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn p1_3_mixed_duplicate_and_new_key_batch_invalidates_both_keys() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p1_3_mixed", 4).await else {
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        let secret = resolve_api_key_hash_secret(None);
+        let h_dup = hmac_sha256_hex(secret.as_bytes(), b"sk-p13-dup");
+        let h_new = hmac_sha256_hex(secret.as_bytes(), b"sk-p13-new");
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_p13', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, status, user_id, group_id, quota, quota_used, quota_requests, quota_requests_used)
+                     VALUES ('ak_p13_dup', 'dup', $1, 'active', 'u_p13', 1, 100.0, 0.0, 10, 0),
+                            ('ak_p13_new', 'new', $2, 'active', 'u_p13', 1, 100.0, 0.0, 10, 0)",
+                    &[&h_dup, &h_new],
+                )
+                .await
+                .unwrap();
+        }
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+        let auth = GatewayAuthStore::new(pg.db(), Arc::clone(&cache), AuthStoreConfig::default());
+
+        // Populate stale L1 for ak_p13_dup and pre-commit op-dup-already-in-pg.
+        assert!(
+            auth.authenticate_api_key("sk-p13-dup")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let l1_dup_key = format!("{APIKEY_AUTH_PREFIX}{h_dup}");
+        assert!(cache.get_l1_raw(&l1_dup_key).is_some());
+
+        let dup_acc = AccumulatedBillingDelta {
+            key_id: "ak_p13_dup".to_string(),
+            requests: 1,
+            quota_requests_used: 1,
+            cost_usd: 1.0,
+            last_used_at: Some(ms_to_iso(base_ms)),
+            ..Default::default()
+        };
+        let new_acc = AccumulatedBillingDelta {
+            key_id: "ak_p13_new".to_string(),
+            requests: 1,
+            quota_requests_used: 1,
+            cost_usd: 1.0,
+            last_used_at: Some(ms_to_iso(base_ms)),
+            ..Default::default()
+        };
+        auth.commit_billing_ops_to_db(
+            &[("op-dup-already".to_string(), dup_acc.clone())],
+            &ms_to_iso(base_ms),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Now flush a mixed batch containing the already-committed dup op + new op.
+        auth.accumulate_local_dirty_with_op("op-dup-already", &dup_acc);
+        auth.accumulate_local_dirty_with_op("op-new-fresh", &new_acc);
+        let rep = auth.flush_pending_billing(50).await.unwrap();
+        assert_eq!(rep.flushed, 2);
+
+        // Stale L1 for `ak_p13_dup` MUST have been invalidated even though PG `RETURNING` omitted it!
+        assert!(cache.get_l1_raw(&l1_dup_key).is_none());
+        let rec_dup = auth
+            .authenticate_api_key("sk-p13-dup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_dup.effective_quota_requests_used(), 1);
+
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn p1_5_two_cache_workers_propagate_l2_bypass_so_peer_avoids_stale_redis_l2() {
+        let Some(pg) = IsolatedPgSchema::open("auth_p1_5_peer_l2", 4).await else {
+            return;
+        };
+        let redis_url = std::env::var("VM2API_TEST_REDIS_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(redis_url) = redis_url else {
+            pg.cleanup().await;
+            return;
+        };
+        let base_ms: u64 = 1_800_000_000_000;
+        let secret = resolve_api_key_hash_secret(None);
+        let raw_key = "sk-p15-peer-l2";
+        let key_hash = hmac_sha256_hex(secret.as_bytes(), raw_key.as_bytes());
+        {
+            let client = pg.pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
+                     CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                     INSERT INTO users (id, role, status, concurrency) VALUES ('u_p15', 'user', 'active', 5);
+                     INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO api_keys (id, name, key_hash, status, user_id, group_id, quota, quota_used, quota_requests, quota_requests_used)
+                     VALUES ('ak_p15', 'p15', $1, 'active', 'u_p15', 1, 10.0, 0.0, 1, 0)",
+                    &[&key_hash],
+                )
+                .await
+                .unwrap();
+        }
+
+        let prefix = format!("test_r9_p15_{}:", uuid::Uuid::new_v4().simple());
+        // Worker B has live Redis; warm stale `used=0, active` into BOTH Worker B's L1 and Redis L2!
+        let cache_b = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let auth_b =
+            GatewayAuthStore::new(pg.db(), Arc::clone(&cache_b), AuthStoreConfig::default());
+        let pre_b = auth_b.authenticate_api_key(raw_key).await.unwrap().unwrap();
+        assert_eq!(pre_b.status.as_str(), "active");
+        assert_eq!(pre_b.effective_quota_requests_used(), 0);
+
+        let pg_url = std::env::var("VM2API_TEST_PG_URL").unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let listener_handle =
+            crate::cache::spawn_pg_notify_listener(pg_url, Arc::clone(&cache_b), shutdown_rx);
+        // Wait until Worker B's PG LISTEN connection is active (`ping` notify roundtrip).
+        {
+            let client = pg.pool.get().await.unwrap();
+            let mut connected = false;
+            for _ in 0..40 {
+                let probe = serde_json::json!({
+                    "origin": "probe-wait",
+                    "keys": [],
+                    "prefixes": [format!("probe:{}", uuid::Uuid::new_v4().simple())],
+                })
+                .to_string();
+                let before = cache_b.invalidation_count();
+                let _ = client
+                    .execute(
+                        "SELECT pg_notify($1, $2)",
+                        &[&crate::cache::PG_NOTIFY_CHANNEL, &probe],
+                    )
+                    .await;
+                for _ in 0..10 {
+                    if cache_b.invalidation_count() > before {
+                        connected = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if connected {
+                    break;
+                }
+            }
+            assert!(
+                connected,
+                "PG notify listener on Worker B did not become ready in time"
+            );
+        }
+
+        // Worker A's Redis is broken, so Worker A commits exhaustion to PG and fails L2 DEL,
+        // automatically propagating `bypass_l2_keys` over real PG NOTIFY to Worker B.
+        let cache_a = Arc::new(GatewayCache::new(GatewayCacheConfig {
+            key_prefix: prefix,
+            redis_url: Some("redis://127.0.0.1:1".to_string()),
+            ..GatewayCacheConfig::default()
+        }));
+        let auth_a =
+            GatewayAuthStore::new(pg.db(), Arc::clone(&cache_a), AuthStoreConfig::default());
+        auth_a
+            .record_billing_delta(BillingDelta {
+                api_key_id: CompactString::const_new("ak_p15"),
+                requests: 1,
+                cost_usd: 1.0,
+                now_ms: base_ms,
+                force_sync_flush: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(auth_a.is_l2_bypassed(&key_hash));
+
+        // Poll up to 2s for Worker B's real PG LISTEN task to receive A's `bypass_l2_keys` while L2 Redis STILL holds stale `used=0`.
+        let cache_key = format!("{APIKEY_AUTH_PREFIX}{key_hash}");
+        let mut peer_bypassed = false;
+        for _ in 0..200 {
+            if auth_b.is_l2_bypassed(&key_hash) {
+                peer_bypassed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            peer_bypassed,
+            "Worker B did not receive bypass_l2_keys via real PG NOTIFY"
+        );
+
+        let post_b = auth_b.authenticate_api_key(raw_key).await.unwrap().unwrap();
+        assert_eq!(post_b.effective_quota_requests_used(), 1);
+        assert_eq!(post_b.status.as_str(), "quota_exhausted");
+
+        let _ = shutdown_tx.send(true);
+        listener_handle.abort();
+        let _ = cache_b
+            .invalidate_key_checked(&cache_key, &[APIKEY_DOMAIN_PREFIX, APIKEY_AUTH_PREFIX])
+            .await;
         pg.cleanup().await;
     }
 }

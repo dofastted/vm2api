@@ -137,17 +137,28 @@ impl RedisCircuitState {
 }
 
 type InvalidationListener = Arc<dyn Fn(&[String], Option<&str>) + Send + Sync + 'static>;
+pub type RemotePayloadListener = Arc<dyn Fn(&RemoteInvalidationPayload) + Send + Sync + 'static>;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct RemoteInvalidationPayload {
+pub struct RemoteInvalidationPayload {
     #[serde(default)]
-    origin: Option<String>,
+    pub origin: Option<String>,
     #[serde(default)]
-    keys: Vec<String>,
+    pub keys: Vec<String>,
     #[serde(default)]
-    prefixes: Vec<String>,
+    pub prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    epochs: BTreeMap<String, u64>,
+    pub epochs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_l2_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass_all_l2: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_billing_ops: Vec<(String, String)>,
 }
 
 fn redis_urls_equivalent(a: &str, b: &str) -> bool {
@@ -411,8 +422,10 @@ pub struct GatewayCache {
     /// `None` aliases `cache_slot` (zero extra connections in single-Redis mode).
     state_slot: RwLock<Option<Arc<RedisSlot>>>,
     listeners: RwLock<Vec<InvalidationListener>>,
+    remote_payload_listeners: RwLock<Vec<RemotePayloadListener>>,
     invalidations: AtomicU64,
     invalidate_epoch: Arc<AtomicU64>,
+    l1_invalidation_gate: Arc<Mutex<()>>,
 }
 
 impl GatewayCache {
@@ -457,8 +470,10 @@ impl GatewayCache {
             cache_slot,
             state_slot: RwLock::new(state_slot),
             listeners: RwLock::new(Vec::new()),
+            remote_payload_listeners: RwLock::new(Vec::new()),
             invalidations: AtomicU64::new(0),
             invalidate_epoch: Arc::new(AtomicU64::new(0)),
+            l1_invalidation_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -704,6 +719,17 @@ impl GatewayCache {
         self.listeners.write().push(Arc::new(f));
     }
 
+    pub fn register_remote_payload_listener<F>(&self, f: F)
+    where
+        F: Fn(&RemoteInvalidationPayload) + Send + Sync + 'static,
+    {
+        self.remote_payload_listeners.write().push(Arc::new(f));
+    }
+
+    pub fn invalidate_epoch(&self) -> u64 {
+        self.invalidate_epoch.load(Ordering::Acquire)
+    }
+
     pub fn l1_len(&self) -> usize {
         self.l1.len()
     }
@@ -796,10 +822,14 @@ impl GatewayCache {
     /// Clear all L1 caches, reset epoch sync timestamps, and broadcast `ALL_CACHE_PREFIXES`
     /// to local listeners after a Redis / PG-NOTIFY reconnect so no stale entries survive a partition.
     pub fn invalidate_all_after_reconnect(&self, reason: &str) -> usize {
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
-        let mut removed = self.l1.len() + self.neg_l1.len();
-        self.l1.clear();
-        self.neg_l1.clear();
+        let mut removed = {
+            let _g = self.l1_invalidation_gate.lock();
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            let n = self.l1.len() + self.neg_l1.len();
+            self.l1.clear();
+            self.neg_l1.clear();
+            n
+        };
         for mut entry in self.epochs.iter_mut() {
             entry.synced_at = None;
         }
@@ -818,7 +848,7 @@ impl GatewayCache {
     /// `{"origin":"<id>","prefixes":["apikey:",...],"keys":[...],"epochs":{"apikey:":3}}`.
     /// Self-origin messages (`origin == self.instance_id`) are ignored.
     pub fn apply_remote_invalidation(&self, raw_json: &str) -> usize {
-        let Ok(payload) = serde_json::from_str::<RemoteInvalidationPayload>(raw_json) else {
+        let Ok(mut payload) = serde_json::from_str::<RemoteInvalidationPayload>(raw_json) else {
             return 0;
         };
         if payload.origin.as_deref() == Some(self.instance_id.as_str()) {
@@ -827,53 +857,70 @@ impl GatewayCache {
 
         let clean_keys: Vec<String> = payload
             .keys
-            .into_iter()
+            .drain(..)
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
         let clean_prefixes: Vec<String> = payload
             .prefixes
-            .into_iter()
+            .drain(..)
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect();
+        let clean_bypass_keys: Vec<String> = payload
+            .bypass_l2_keys
+            .drain(..)
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        payload.keys = clean_keys.clone();
+        payload.prefixes = clean_prefixes.clone();
+        payload.bypass_l2_keys = clean_bypass_keys.clone();
 
-        if clean_keys.is_empty() && clean_prefixes.is_empty() && payload.epochs.is_empty() {
+        if clean_keys.is_empty()
+            && clean_prefixes.is_empty()
+            && payload.epochs.is_empty()
+            && clean_bypass_keys.is_empty()
+            && !payload.bypass_all_l2
+            && payload.committed_billing_ops.is_empty()
+        {
             return 0;
         }
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
 
         let mut removed = 0usize;
-        for k in &clean_keys {
-            if self.l1.remove(k).is_some() {
-                removed += 1;
-            }
-            if self.neg_l1.remove(k).is_some() {
-                removed += 1;
-            }
-            if let Some(hash) = k.strip_prefix("apikey:auth:") {
-                if self.neg_l1.remove(hash).is_some() {
+        {
+            let _g = self.l1_invalidation_gate.lock();
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            for k in clean_keys.iter().chain(clean_bypass_keys.iter()) {
+                if self.l1.remove(k).is_some() {
                     removed += 1;
                 }
+                if self.neg_l1.remove(k).is_some() {
+                    removed += 1;
+                }
+                if let Some(hash) = k.strip_prefix("apikey:auth:") {
+                    if self.neg_l1.remove(hash).is_some() {
+                        removed += 1;
+                    }
+                }
             }
-        }
-
-        for p in &clean_prefixes {
-            removed += self.evict_l1_by_prefix(p);
+            for p in &clean_prefixes {
+                removed += self.evict_l1_by_prefix(p);
+            }
         }
 
         let now = Instant::now();
         if !payload.epochs.is_empty() {
-            for (p, ep) in payload.epochs {
+            for (p, ep) in &payload.epochs {
                 if p.is_empty() {
                     continue;
                 }
-                let cur = self.epochs.get(&p).map(|e| e.epoch).unwrap_or(0);
-                if ep >= cur {
+                let cur = self.epochs.get(p).map(|e| e.epoch).unwrap_or(0);
+                if *ep >= cur {
                     self.epochs.insert(
-                        p,
+                        p.clone(),
                         EpochEntry {
-                            epoch: ep,
+                            epoch: *ep,
                             synced_at: Some(now),
                         },
                     );
@@ -888,7 +935,7 @@ impl GatewayCache {
         }
 
         let mut listener_prefixes: BTreeSet<String> = clean_prefixes.into_iter().collect();
-        for k in &clean_keys {
+        for k in clean_keys.iter().chain(clean_bypass_keys.iter()) {
             for auto_p in Self::extract_key_prefixes(k, &[]) {
                 listener_prefixes.insert(auto_p);
             }
@@ -901,6 +948,10 @@ impl GatewayCache {
             for listener in listeners {
                 listener(&notify_list, Some("remote_invalidation"));
             }
+        }
+        let payload_listeners = self.remote_payload_listeners.read().clone();
+        for listener in payload_listeners {
+            listener(&payload);
         }
         removed
     }
@@ -918,6 +969,19 @@ impl GatewayCache {
         prefixes: &[String],
         db: Option<&StoreDatabase>,
     ) {
+        self.publish_invalidation_payload(keys, prefixes, &[], false, &[], db)
+            .await;
+    }
+
+    pub async fn publish_invalidation_payload(
+        &self,
+        keys: &[String],
+        prefixes: &[String],
+        bypass_l2_keys: &[String],
+        bypass_all_l2: bool,
+        committed_billing_ops: &[(String, String)],
+        db: Option<&StoreDatabase>,
+    ) {
         let clean_keys: Vec<String> = keys
             .iter()
             .map(|k| k.trim().to_string())
@@ -928,7 +992,17 @@ impl GatewayCache {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect();
-        if clean_keys.is_empty() && clean_prefixes.is_empty() {
+        let clean_bypass_keys: Vec<String> = bypass_l2_keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if clean_keys.is_empty()
+            && clean_prefixes.is_empty()
+            && clean_bypass_keys.is_empty()
+            && !bypass_all_l2
+            && committed_billing_ops.is_empty()
+        {
             return;
         }
 
@@ -941,19 +1015,23 @@ impl GatewayCache {
             }
         }
 
-        let payload = RemoteInvalidationPayload {
+        let mut payload = RemoteInvalidationPayload {
             origin: Some(self.instance_id.clone()),
             keys: clean_keys,
             prefixes: clean_prefixes,
             epochs,
+            bypass_l2_keys: clean_bypass_keys.clone(),
+            bypass_all_l2,
+            committed_billing_ops: committed_billing_ops.to_vec(),
         };
         let Ok(msg) = serde_json::to_string(&payload) else {
             return;
         };
 
+        let mut published_redis = false;
         if let Some(mut conn) = self.redis_connection() {
             let channel = self.invalidation_channel();
-            let _: Option<i64> = self
+            let pub_res: Option<i64> = self
                 .redis_op(async {
                     redis::cmd("PUBLISH")
                         .arg(&channel)
@@ -962,14 +1040,26 @@ impl GatewayCache {
                         .await
                 })
                 .await;
+            published_redis = pub_res.is_some();
+        }
+        // Only skip PG NOTIFY when Redis PUBLISH succeeded AND no L2 bypass needs reliable cross-worker propagation.
+        if published_redis && clean_bypass_keys.is_empty() && !bypass_all_l2 {
             return;
         }
 
         if let Some(StoreDatabase::Postgres(pool)) = db {
-            if msg.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES {
+            let pg_msg = if msg.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES {
+                Some(msg)
+            } else {
+                payload.committed_billing_ops.clear();
+                serde_json::to_string(&payload)
+                    .ok()
+                    .filter(|s| s.len() < PG_NOTIFY_MAX_PAYLOAD_BYTES)
+            };
+            if let Some(pg_msg) = pg_msg {
                 if let Ok(client) = pool.get().await {
                     let _ = client
-                        .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &msg])
+                        .execute("SELECT pg_notify($1, $2)", &[&PG_NOTIFY_CHANNEL, &pg_msg])
                         .await;
                 }
             }
@@ -1128,6 +1218,7 @@ impl GatewayCache {
     }
 
     pub fn delete_l1(&self, key: &str) -> bool {
+        let _g = self.l1_invalidation_gate.lock();
         self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         self.l1.remove(key).is_some()
     }
@@ -1228,13 +1319,16 @@ impl GatewayCache {
         match pipe_res {
             Some((Some(raw), pttl)) => match serde_json::from_str::<T>(&raw) {
                 Ok(parsed) => {
-                    if pttl != -2 && self.invalidate_epoch.load(Ordering::Acquire) == ep_before {
-                        let backfill_ttl = if pttl > 0 {
-                            Duration::from_millis(pttl as u64).min(max_l1_ttl)
-                        } else {
-                            max_l1_ttl
-                        };
-                        self.set_l1_raw(key, raw, backfill_ttl);
+                    if pttl != -2 {
+                        let _g = self.l1_invalidation_gate.lock();
+                        if self.invalidate_epoch.load(Ordering::Acquire) == ep_before {
+                            let backfill_ttl = if pttl > 0 {
+                                Duration::from_millis(pttl as u64).min(max_l1_ttl)
+                            } else {
+                                max_l1_ttl
+                            };
+                            self.set_l1_raw(key, raw, backfill_ttl);
+                        }
                     }
                     Some(parsed)
                 }
@@ -1301,14 +1395,67 @@ impl GatewayCache {
         set_res.is_some()
     }
 
+    /// Write to L1 and L2 Redis only while `invalidate_epoch` still equals `expected_epoch`.
+    pub async fn set_checked_if_epoch<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        l1_ttl: Duration,
+        l2_ttl: Duration,
+        extra_prefixes: &[&str],
+        expected_epoch: u64,
+    ) -> bool {
+        let Ok(json) = serde_json::to_string(value) else {
+            return false;
+        };
+        {
+            let _g = self.l1_invalidation_gate.lock();
+            if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+                return false;
+            }
+            self.set_l1_raw(key, json.clone(), l1_ttl);
+        }
+        if l2_ttl.is_zero() || !self.is_redis_configured() {
+            return true;
+        }
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+            self.delete_l1(key);
+            return false;
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return false;
+        };
+        let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        let px = l2_ttl.as_millis().max(1) as u64;
+        let set_res: Option<()> = self
+            .redis_op(async {
+                redis::cmd("SET")
+                    .arg(&rkey)
+                    .arg(&json)
+                    .arg("PX")
+                    .arg(px)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        if set_res.is_none() {
+            return false;
+        }
+        if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+            let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+            return false;
+        }
+        true
+    }
+
     /// Invalidate a single exact key in L1 (positive + negative) and best-effort delete in L2 Redis.
     pub async fn invalidate_key(&self, key: &str, extra_prefixes: &[&str]) {
         let _ = self.invalidate_key_checked(key, extra_prefixes).await;
     }
 
-    /// Invalidate a single exact key in L1 and delete in L2 Redis, returning `false` if L2 delete fails.
+    /// Invalidate a single exact key in L1 and delete in L2 Redis, re-evicting L1 after Redis DEL
+    /// so concurrent L2->L1 backfills during the DEL window cannot survive.
     pub async fn invalidate_key_checked(&self, key: &str, extra_prefixes: &[&str]) -> bool {
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         self.delete_l1(key);
         self.delete_neg_cached(key);
         if let Some(hash) = key.strip_prefix("apikey:auth:") {
@@ -1336,7 +1483,12 @@ impl GatewayCache {
         } else {
             false
         };
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+        // Second L1 eviction after L2 DEL closes the L2->L1 backfill race during the Redis DEL await.
+        self.delete_l1(key);
+        self.delete_neg_cached(key);
+        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+            self.delete_neg_cached(hash);
+        }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
         l2_ok
     }
@@ -1359,7 +1511,7 @@ impl GatewayCache {
         prefixes: &[String],
         reason: Option<&str>,
     ) -> (usize, bool) {
-        let removed = self.invalidate_prefixes(prefixes, reason);
+        let mut removed = self.invalidate_prefixes(prefixes, reason);
         let non_empty: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
         if non_empty.is_empty() || !self.is_redis_configured() {
             return (removed, true);
@@ -1376,9 +1528,9 @@ impl GatewayCache {
             .await;
         let l2_ok = if let Some(vals) = vals {
             let now = Instant::now();
-            for (p, ep) in non_empty.into_iter().zip(vals.into_iter()) {
+            for (p, ep) in non_empty.iter().zip(vals.into_iter()) {
                 self.epochs.insert(
-                    p.clone(),
+                    (*p).clone(),
                     EpochEntry {
                         epoch: ep.max(1) as u64,
                         synced_at: Some(now),
@@ -1389,7 +1541,13 @@ impl GatewayCache {
         } else {
             false
         };
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let _g = self.l1_invalidation_gate.lock();
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            for p in &non_empty {
+                removed += self.evict_l1_by_prefix(p);
+            }
+        }
         (removed, l2_ok)
     }
 
@@ -1445,7 +1603,6 @@ impl GatewayCache {
 
 impl CacheInvalidator for GatewayCache {
     fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         let mut removed = 0usize;
         let clean: Vec<String> = prefixes
             .iter()
@@ -1455,8 +1612,12 @@ impl CacheInvalidator for GatewayCache {
         if clean.is_empty() {
             return 0;
         }
-        for p in &clean {
-            removed += self.invalidate_prefix_local(p);
+        {
+            let _g = self.l1_invalidation_gate.lock();
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            for p in &clean {
+                removed += self.invalidate_prefix_local(p);
+            }
         }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
         let listeners = self.listeners.read().clone();
@@ -2112,5 +2273,51 @@ mod tests {
             prefix[1], 0x03,
             "rediss:// TLS record major version must be 0x03"
         );
+    }
+
+    #[tokio::test]
+    async fn l1_invalidation_gate_blocks_stale_backfill_and_re_evicts_after_del() {
+        let cache = GatewayCache::new(GatewayCacheConfig::default());
+        cache.set_l1(
+            "apikey:auth:h1",
+            &"stale".to_string(),
+            Duration::from_secs(30),
+        );
+
+        // 1. Holding `l1_invalidation_gate` during simulated remote invalidation serializes with backfill.
+        let ep_before = cache.invalidate_epoch();
+        let remote_msg = serde_json::json!({
+            "origin": "peer-worker",
+            "keys": ["apikey:auth:h1"],
+            "prefixes": [],
+            "epochs": {},
+            "bypass_l2_keys": ["apikey:auth:h1"],
+        })
+        .to_string();
+        assert!(cache.apply_remote_invalidation(&remote_msg) >= 1);
+        assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
+        // Simulated stale writer attempting `set_checked_if_epoch` with old epoch MUST NOT repopulate L1.
+        assert!(
+            !cache
+                .set_checked_if_epoch(
+                    "apikey:auth:h1",
+                    &"stale-after-remote".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &[],
+                    ep_before,
+                )
+                .await
+        );
+        assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
+
+        // 2. `invalidate_key_checked` re-evicts L1 cleanly.
+        cache.set_l1(
+            "apikey:auth:h1",
+            &"stale-again".to_string(),
+            Duration::from_secs(30),
+        );
+        assert!(cache.invalidate_key_checked("apikey:auth:h1", &[]).await);
+        assert!(cache.get_l1::<String>("apikey:auth:h1").is_none());
     }
 }
