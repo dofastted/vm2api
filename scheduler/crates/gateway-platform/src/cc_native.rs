@@ -42,7 +42,7 @@ use gateway_proto::wire::anthropic::{
 use gateway_proto::{
     ClaudeCodeSpec, DEFAULT_CC_REQUEST_CLASS, PersonaHideConfig, PersonaResponseMaskConfig,
     compute_fingerprint_from_text_utf16, current_spec, estimate_calibrated_text_tokens,
-    estimate_injected_prompt_tokens, extract_injected_parked_reminders,
+    estimate_injected_prompt_tokens, extract_injected_parked_reminders, min_cacheable_tokens,
     normalize_allowed_cc_1p_request_class, normalize_allowed_cc_code_request_class,
     strip_billing_lines_from_text, uuid_from_seed, wire_tool_name_with_spec,
 };
@@ -822,6 +822,9 @@ impl CcNativeBuilder {
         } else {
             0
         };
+        let implicit_cache_minimum = (!draft.semantics().has_client_cache_marks
+            && reserved_gateway_system_breakpoints == 0)
+            .then(|| min_cacheable_tokens(&model_lower) as u64);
         apply_cc_2_1_337_rolling_cache_and_repair(
             &mut tools_val,
             &mut system_blocks,
@@ -831,6 +834,7 @@ impl CcNativeBuilder {
             is_multi_turn,
             system_is_gateway_injected,
             reserved_gateway_system_breakpoints,
+            implicit_cache_minimum,
             default_ttl,
             allow_caching_scope,
             allow_extended_ttl,
@@ -3164,6 +3168,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     is_multi_turn: bool,
     system_is_gateway_injected: bool,
     reserved_gateway_system_breakpoints: usize,
+    implicit_cache_minimum: Option<u64>,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
     allow_extended_ttl: bool,
@@ -3210,32 +3215,54 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         && existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
         && top_level_cache_control.is_none()
     {
-        if is_multi_turn {
-            // Turn 2+: strip `cache_control` from `messages[1]` (`role: "system"`) and stamp
-            // breakpoint #3 on the last non-thinking block of the trailing message.
-            if let Some(msg1) = messages.get_mut(1) {
-                if msg1.get("role").and_then(Value::as_str) == Some("system") {
-                    clear_message_cache_controls(msg1);
-                }
-            }
-            if let Some(tail_msg) = messages
-                .iter_mut()
-                .rev()
-                .find(|m| !is_pure_control_wire_msg(m))
-            {
-                stamp_last_cacheable_block(tail_msg, default_ttl);
-            }
+        let delegated_system = system_is_gateway_injected && system.is_none();
+        let target_idx = if is_multi_turn {
+            messages.iter().rposition(|m| !is_pure_control_wire_msg(m))
         } else {
             // Turn 1: ensure breakpoint #3 sits on `messages[1]` when already populated.
             // Never fall back to stamping `messages[0]` when `messages[1]` is a pure-control
             // `role: "system"` turn awaiting CRAG `# Environment` rebuild, or when CRAG owns
             // Turn-1 `system` / `# Environment` injection (`system_is_gateway_injected && system.is_none()`).
-            let awaiting_crag_env = (system_is_gateway_injected && system.is_none())
-                || messages.get(1).is_some_and(is_pure_control_wire_msg);
-            if !awaiting_crag_env {
-                let target_idx = if messages.len() > 1 { 1 } else { 0 };
-                stamp_last_cacheable_block(&mut messages[target_idx], default_ttl);
+            let awaiting_crag_env =
+                delegated_system || messages.get(1).is_some_and(is_pure_control_wire_msg);
+            (!awaiting_crag_env).then_some(usize::from(messages.len() > 1))
+        };
+        if let Some((msg_idx, block_idx)) = target_idx.and_then(|msg_idx| {
+            let block_idx = messages[msg_idx]
+                .get("content")?
+                .as_array()?
+                .iter()
+                .rposition(|b| {
+                    !matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })?;
+            implicit_cache_minimum
+                .is_none_or(|minimum| {
+                    let minimal_system = delegated_system
+                        .then(|| build_cc_2_1_337_minimal_official_blocks("000", false));
+                    rolling_prefix_reaches_cache_minimum(
+                        tools.as_deref().unwrap_or_default(),
+                        system
+                            .as_deref()
+                            .or(minimal_system.as_deref())
+                            .unwrap_or_default(),
+                        &messages[..=msg_idx],
+                        block_idx,
+                        minimum,
+                    )
+                })
+                .then_some((msg_idx, block_idx))
+        }) {
+            if is_multi_turn {
+                if let Some(msg1) = messages.get_mut(1) {
+                    if msg1.get("role").and_then(Value::as_str) == Some("system") {
+                        clear_message_cache_controls(msg1);
+                    }
+                }
             }
+            stamp_cacheable_block(&mut messages[msg_idx]["content"][block_idx], default_ttl);
         }
     }
 
@@ -3468,27 +3495,69 @@ fn clear_message_cache_controls(msg: &mut Value) {
     }
 }
 
-fn stamp_last_cacheable_block(msg: &mut Value, ttl: CacheTtl) {
-    let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
-        return;
-    };
-    if let Some(target) = blocks.iter_mut().rev().find(|b| {
-        !matches!(
-            b.get("type").and_then(Value::as_str),
-            Some("thinking" | "redacted_thinking")
-        )
-    }) {
-        if let Some(obj) = target.as_object_mut() {
-            if !obj.contains_key("cache_control") {
-                obj.insert(
-                    "cache_control".to_owned(),
-                    json!({
-                        "type": "ephemeral",
-                        "ttl": ttl.as_str(),
+fn rolling_prefix_reaches_cache_minimum(
+    tools: &[Value],
+    system: &[Value],
+    messages_through_target: &[Value],
+    target_block: usize,
+    minimum: u64,
+) -> bool {
+    let last_msg = messages_through_target.len() - 1;
+    let prefix =
+        tools
+            .iter()
+            .chain(system)
+            .chain(
+                messages_through_target
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(idx, msg)| {
+                        let blocks = msg["content"].as_array().map_or(&[][..], Vec::as_slice);
+                        if idx == last_msg {
+                            &blocks[..=target_block]
+                        } else {
+                            blocks
+                        }
                     }),
-                );
-            }
+            );
+    let mut remaining = minimum;
+    for block in prefix {
+        remaining = remaining.saturating_sub(estimate_cache_prefix_block_tokens(block));
+        if remaining == 0 {
+            return true;
         }
+    }
+    false
+}
+
+fn estimate_cache_prefix_block_tokens(block: &Value) -> u64 {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => block["text"]
+            .as_str()
+            .map_or(0, estimate_calibrated_text_tokens),
+        Some("thinking") => block["thinking"]
+            .as_str()
+            .map_or(0, estimate_calibrated_text_tokens),
+        Some("redacted_thinking") => 0,
+        Some("image" | "document") if block["source"]["type"] != "text" => 1_600,
+        Some("tool_result") if block["content"].is_array() => block["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(estimate_cache_prefix_block_tokens)
+            .sum(),
+        _ => estimate_calibrated_text_tokens(&block.to_string()),
+    }
+}
+
+fn stamp_cacheable_block(block: &mut Value, ttl: CacheTtl) {
+    if let Some(obj) = block.as_object_mut() {
+        obj.entry("cache_control").or_insert_with(|| {
+            json!({
+                "type": "ephemeral",
+                "ttl": ttl.as_str(),
+            })
+        });
     }
 }
 
@@ -8427,6 +8496,115 @@ mod tests {
             Some(json!({ "type": "ephemeral", "ttl": "5m" })),
             "top-level 1h after 5m block must be downgraded to 5m for monotonic TTL"
         );
+    }
+
+    #[test]
+    fn cc_native_rolling_cache_uses_model_and_candidate_prefix() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let build = |body: &Value, preset: &str, emit_fixed_system_on_crag| {
+            let mut parsed = AnthropicWireParser
+                .parse(body.to_string().as_bytes(), &HeaderMap::new())
+                .unwrap();
+            parsed.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(parsed));
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-prefix");
+            ctx.persona_preset = Some(CompactString::new(preset));
+            ctx.fixed_official = preset == "official";
+            CcNativeBuilder
+                .fill_with_options(
+                    &draft,
+                    &ctx,
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .payload
+        };
+        let messages = json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "Hi again"}
+        ]);
+        let long_prefix = "A fox ran by the old oak and hid. ".repeat(64);
+        let mut body =
+            json!({"model": "claude-sonnet-5-5", "max_tokens": 64, "messages": messages});
+        let tail_mark = |p: CcNativeMessagesPayload| {
+            p.messages.last().unwrap()["content"][0]["cache_control"].clone()
+        };
+
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"] {
+            body["model"] = json!(model);
+            body["messages"][0]["content"] = json!("Hi");
+            assert!(
+                tail_mark(build(&body, "official", true)).is_null(),
+                "{model}"
+            );
+            assert!(
+                tail_mark(build(&body, "official", false)).is_null(),
+                "{model}"
+            );
+
+            body["messages"][0]["content"] = json!(long_prefix);
+            assert_eq!(
+                tail_mark(build(&body, "official", true))["ttl"],
+                "1h",
+                "{model}"
+            );
+            assert_eq!(
+                tail_mark(build(&body, "official", false))["ttl"],
+                "1h",
+                "{model}"
+            );
+        }
+        body["model"] = json!("claude-sonnet-5");
+        assert!(tail_mark(build(&body, "official", true)).is_null());
+
+        body["model"] = json!("claude-haiku-5-5");
+        body["messages"] = json!([{"role": "user", "content": "Hi"}]);
+        body["tools"] = json!([{
+            "name": "read_notes", "description": long_prefix,
+            "input_schema": {"type": "object"}
+        }]);
+        assert_eq!(tail_mark(build(&body, "official", true))["ttl"], "1h");
+
+        body.as_object_mut().unwrap().remove("tools");
+        body["system"] = json!(long_prefix);
+        assert_eq!(tail_mark(build(&body, "custom", true))["ttl"], "1h");
+
+        body.as_object_mut().unwrap().remove("system");
+        body["messages"][0]["content"] = json!([
+            {"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+            {"type": "text", "text": "again"}
+        ]);
+        let payload = build(&body, "official", true);
+        for block in payload.messages[0]["content"].as_array().unwrap() {
+            assert_eq!(block["cache_control"]["ttl"], "5m");
+        }
+    }
+
+    #[test]
+    fn cc_native_rolling_cache_ignores_blocks_after_the_candidate() {
+        let messages = [json!({"content": [
+            {"type": "text", "text": "Hi"},
+            {"type": "thinking", "thinking": "Not in the cached prefix. ".repeat(200)}
+        ]})];
+        assert!(!rolling_prefix_reaches_cache_minimum(
+            &[],
+            &[],
+            &messages,
+            0,
+            512
+        ));
+        assert!(rolling_prefix_reaches_cache_minimum(
+            &[],
+            &[],
+            &messages,
+            1,
+            512
+        ));
     }
 
     #[test]

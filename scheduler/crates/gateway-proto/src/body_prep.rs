@@ -751,7 +751,7 @@ fn stamp_ephemeral_if_missing(node: &mut Value, ttl: CacheTtl) {
     }
 }
 
-fn min_cacheable_tokens(model: &str) -> usize {
+pub fn min_cacheable_tokens(model: &str) -> usize {
     let id = model.trim().to_ascii_lowercase();
     let id = id.strip_suffix("[1m]").unwrap_or(&id);
     if id.contains("opus-4-6")
@@ -769,7 +769,14 @@ fn min_cacheable_tokens(model: &str) -> usize {
         || id.contains("mythos-preview")
     {
         2048
-    } else if id.contains("opus-5") || id.contains("fable-5") || id.contains("mythos-5") {
+    } else if id.contains("opus-5")
+        || id.contains("fable-5")
+        || id.contains("mythos-5")
+        || id.contains("sonnet-5-5")
+        || id.contains("sonnet-5.5")
+        || id.contains("haiku-5-5")
+        || id.contains("haiku-5.5")
+    {
         512
     } else {
         1024
