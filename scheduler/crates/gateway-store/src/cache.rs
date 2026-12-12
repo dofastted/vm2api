@@ -985,10 +985,14 @@ impl GatewayCache {
             for k in &clean_bypass_keys {
                 self.mark_key_l2_skipped(k, DEFAULT_L2_SKIP_TTL);
             }
+            let mut applied_epoch_prefixes: BTreeSet<&str> = BTreeSet::new();
             if !payload.epochs.is_empty() {
                 for (p, &ep) in &payload.epochs {
                     if p.is_empty() {
                         continue;
+                    }
+                    if ep > 0 {
+                        applied_epoch_prefixes.insert(p.as_str());
                     }
                     self.epochs
                         .entry(p.clone())
@@ -1014,11 +1018,13 @@ impl GatewayCache {
                             synced_at: Some(now),
                         });
                 }
-            } else {
-                for p in &clean_prefixes {
-                    if let Some(mut entry) = self.epochs.get_mut(p) {
-                        entry.synced_at = None;
-                    }
+            }
+            for p in &clean_prefixes {
+                if applied_epoch_prefixes.contains(p.as_str()) {
+                    continue;
+                }
+                if let Some(mut entry) = self.epochs.get_mut(p) {
+                    entry.synced_at = None;
                 }
             }
             if payload.bypass_all_l2 && self.is_redis_configured() {
@@ -1299,6 +1305,53 @@ impl GatewayCache {
         false
     }
 
+    /// Caller must hold `l1_invalidation_gate`.
+    fn complete_pending_prefix_bump(
+        &self,
+        prefix: &str,
+        ep_u64: u64,
+        now: Instant,
+        seq_before: u64,
+    ) -> (bool, bool) {
+        let mut res = (true, true);
+        self.epochs
+            .entry(prefix.to_string())
+            .and_modify(|cur| {
+                if cur.pending_bump_seq == seq_before {
+                    cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
+                    cur.speculative_epoch = None;
+                    cur.pending_redis_bump = false;
+                    cur.synced_at = Some(now);
+                    res = (true, true);
+                } else if cur.pending_redis_bump {
+                    cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
+                    cur.speculative_epoch =
+                        Some(cur.effective_epoch().max(ep_u64.saturating_add(1)));
+                    cur.synced_at = None;
+                    res = (false, true);
+                } else {
+                    let prev_confirmed = cur.confirmed_epoch;
+                    let next_confirmed = prev_confirmed.max(ep_u64);
+                    let advanced = next_confirmed > prev_confirmed;
+                    cur.confirmed_epoch = next_confirmed;
+                    cur.speculative_epoch = None;
+                    cur.pending_redis_bump = false;
+                    if advanced || cur.synced_at.is_none() {
+                        cur.synced_at = Some(now);
+                    }
+                    res = (true, advanced);
+                }
+            })
+            .or_insert(EpochEntry {
+                confirmed_epoch: ep_u64,
+                speculative_epoch: None,
+                pending_redis_bump: false,
+                pending_bump_seq: seq_before,
+                synced_at: Some(now),
+            });
+        res
+    }
+
     async fn flush_pending_prefix_bumps(&self, prefixes: &[String]) -> bool {
         self.flush_pending_prefix_bumps_with_hook(prefixes, || async {})
             .await
@@ -1349,34 +1402,22 @@ impl GatewayCache {
         before_state_update().await;
         let now = Instant::now();
         let _g = self.l1_invalidation_gate.lock();
-        self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         let mut all_cleared = true;
+        let mut any_evict = false;
         for ((p, seq_before), ep) in pending.into_iter().zip(vals.into_iter()) {
             let ep_u64 = ep.max(1) as u64;
-            self.epochs
-                .entry(p.clone())
-                .and_modify(|cur| {
-                    cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
-                    if cur.pending_bump_seq == seq_before {
-                        cur.speculative_epoch = None;
-                        cur.pending_redis_bump = false;
-                        cur.synced_at = Some(now);
-                    } else {
-                        cur.pending_redis_bump = true;
-                        cur.speculative_epoch =
-                            Some(cur.effective_epoch().max(ep_u64.saturating_add(1)));
-                        cur.synced_at = None;
-                        all_cleared = false;
-                    }
-                })
-                .or_insert(EpochEntry {
-                    confirmed_epoch: ep_u64,
-                    speculative_epoch: None,
-                    pending_redis_bump: false,
-                    pending_bump_seq: seq_before,
-                    synced_at: Some(now),
-                });
-            let _ = self.evict_l1_by_prefix(&p);
+            let (cleared, should_evict) =
+                self.complete_pending_prefix_bump(&p, ep_u64, now, seq_before);
+            if !cleared {
+                all_cleared = false;
+            }
+            if should_evict {
+                any_evict = true;
+                let _ = self.evict_l1_by_prefix(&p);
+            }
+        }
+        if any_evict {
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
         }
         all_cleared
     }
@@ -1570,6 +1611,21 @@ impl GatewayCache {
         extra_prefixes: &[&str],
         max_l1_ttl: Duration,
     ) -> Option<T> {
+        self.get_with_after_flush_hook(key, extra_prefixes, max_l1_ttl, || async {})
+            .await
+    }
+
+    async fn get_with_after_flush_hook<T: DeserializeOwned, F, Fut>(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+        max_l1_ttl: Duration,
+        after_flush: F,
+    ) -> Option<T>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         if self.is_key_l2_skipped(key) {
             return None;
         }
@@ -1580,9 +1636,17 @@ impl GatewayCache {
         if !self.flush_pending_prefix_bumps(&prefixes).await {
             return None;
         }
+        after_flush().await;
+        if self.is_key_l2_skipped(key) {
+            return None;
+        }
         let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let mut conn = self.redis_connection()?;
         let rkey = self.resolve_redis_key(key, extra_prefixes).await;
+        if self.invalidate_epoch.load(Ordering::Acquire) != ep_before || self.is_key_l2_skipped(key)
+        {
+            return None;
+        }
         let pipe_res: Option<(Option<String>, i64)> = self
             .redis_op(async {
                 redis::pipe()
@@ -1598,7 +1662,9 @@ impl GatewayCache {
             Some((Some(raw), pttl)) => match serde_json::from_str::<T>(&raw) {
                 Ok(parsed) => {
                     let _g = self.l1_invalidation_gate.lock();
-                    if self.invalidate_epoch.load(Ordering::Acquire) != ep_before {
+                    if self.invalidate_epoch.load(Ordering::Acquire) != ep_before
+                        || self.is_key_l2_skipped(key)
+                    {
                         return None;
                     }
                     if pttl != -2 {
@@ -2016,15 +2082,19 @@ impl GatewayCache {
             }
             ok
         };
-        if self.is_redis_configured() {
-            if l2_ok {
-                self.l2_skip_keys_until.remove(key);
-            } else {
-                self.mark_key_l2_skipped(key, DEFAULT_L2_SKIP_TTL);
+        // Second L1 eviction + skip-state update atomically under l1_invalidation_gate.
+        {
+            let _g = self.l1_invalidation_gate.lock();
+            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            if self.is_redis_configured() {
+                if l2_ok {
+                    self.l2_skip_keys_until.remove(key);
+                } else {
+                    self.mark_key_l2_skipped(key, DEFAULT_L2_SKIP_TTL);
+                }
             }
+            self.l1.remove(key);
         }
-        // Second L1 eviction after L2 DEL closes the L2->L1 backfill race during the Redis DEL await.
-        self.delete_l1(key);
         self.delete_neg_cached(key);
         if let Some(hash) = key.strip_prefix("apikey:auth:") {
             self.delete_neg_cached(hash);
@@ -2069,37 +2139,25 @@ impl GatewayCache {
         let l2_ok = vals.as_ref().is_some_and(|v| v.len() == tracked.len());
         {
             let _g = self.l1_invalidation_gate.lock();
-            self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            let mut any_evict = !l2_ok;
             if l2_ok && let Some(vals) = vals {
                 let now = Instant::now();
                 for ((p, seq_before), ep) in tracked.iter().zip(vals.into_iter()) {
                     let ep_u64 = ep.max(1) as u64;
-                    self.epochs
-                        .entry(p.clone())
-                        .and_modify(|cur| {
-                            cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
-                            if cur.pending_bump_seq == *seq_before {
-                                cur.speculative_epoch = None;
-                                cur.pending_redis_bump = false;
-                                cur.synced_at = Some(now);
-                            } else {
-                                cur.pending_redis_bump = true;
-                                cur.speculative_epoch =
-                                    Some(cur.effective_epoch().max(ep_u64.saturating_add(1)));
-                                cur.synced_at = None;
-                            }
-                        })
-                        .or_insert(EpochEntry {
-                            confirmed_epoch: ep_u64,
-                            speculative_epoch: None,
-                            pending_redis_bump: false,
-                            pending_bump_seq: *seq_before,
-                            synced_at: Some(now),
-                        });
+                    let (_cleared, should_evict) =
+                        self.complete_pending_prefix_bump(p, ep_u64, now, *seq_before);
+                    if should_evict {
+                        any_evict = true;
+                        removed += self.evict_l1_by_prefix(p);
+                    }
+                }
+            } else {
+                for (p, _) in &tracked {
+                    removed += self.evict_l1_by_prefix(p);
                 }
             }
-            for (p, _) in &tracked {
-                removed += self.evict_l1_by_prefix(p);
+            if any_evict {
+                self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
         (removed, l2_ok)
@@ -3476,13 +3534,82 @@ mod tests {
             Some((1, None, false))
         );
 
-        // 7b. Peer remote invalidation with bypass_all_l2 on non-apikey prefix + bypass_l2_keys skips stale L2.
+        // 7b. Isolated exact-only bypass_l2_keys (no prefix bump) AND peer non-apikey prefix remote bypass_all_l2.
         let peer_cfg = GatewayCacheConfig {
             redis_url: Some(redis_url.clone()),
             key_prefix: live_breaker.key_prefix.clone(),
             ..GatewayCacheConfig::default()
         };
         let peer_cache = GatewayCache::connect(peer_cfg).await;
+        peer_cache
+            .set(
+                "dash:exact_only_r16",
+                &"stale-exact-only".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        peer_cache.delete_l1("dash:exact_only_r16");
+        assert_eq!(
+            peer_cache
+                .get::<String>("dash:exact_only_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("stale-exact-only"),
+            "exact_only_r16 must hit L2 before exact-only remote bypass_l2_keys invalidation"
+        );
+        peer_cache.delete_l1("dash:exact_only_r16");
+        let exact_only_payload = RemoteInvalidationPayload {
+            origin: Some("origin-down".to_string()),
+            keys: vec!["dash:exact_only_r16".to_string()],
+            prefixes: Vec::new(),
+            epochs: BTreeMap::new(),
+            bypass_l2_keys: vec!["dash:exact_only_r16".to_string()],
+            bypass_all_l2: false,
+            committed_billing_ops: Vec::new(),
+        };
+        peer_cache.apply_remote_invalidation(&serde_json::to_string(&exact_only_payload).unwrap());
+        assert!(
+            peer_cache
+                .epochs
+                .get("dash:")
+                .is_none_or(|e| !e.pending_redis_bump),
+            "exact-only bypass must not mark dash: prefix bump pending"
+        );
+        assert!(
+            peer_cache
+                .get::<String>("dash:exact_only_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "exact bypass_l2_keys without prefix bump must suppress stale L2 lookup even with Redis connected"
+        );
+        let exact_ver = peer_cache
+            .read_key_version("dash:exact_only_r16", &["dash:"])
+            .await
+            .expect("exact_ver");
+        assert_eq!(
+            peer_cache
+                .set_checked_if_epoch_and_gen(
+                    "dash:exact_only_r16",
+                    &"fresh-exact-only".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    peer_cache.invalidate_epoch(),
+                    Some(&exact_ver),
+                )
+                .await,
+            CheckedSetOutcome::Written
+        );
+        assert_eq!(
+            peer_cache
+                .get::<String>("dash:exact_only_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("fresh-exact-only")
+        );
+
         peer_cache
             .set(
                 "dash:peer_r15",
@@ -3492,21 +3619,12 @@ mod tests {
                 &["dash:"],
             )
             .await;
-        peer_cache
-            .set(
-                "dash:exact_r15",
-                &"stale-exact-dash".to_string(),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-                &["dash:"],
-            )
-            .await;
         let peer_payload = RemoteInvalidationPayload {
             origin: Some("origin-down".to_string()),
-            keys: vec!["dash:exact_r15".to_string()],
+            keys: Vec::new(),
             prefixes: vec!["dash:".to_string()],
             epochs: BTreeMap::new(),
-            bypass_l2_keys: vec!["dash:exact_r15".to_string()],
+            bypass_l2_keys: Vec::new(),
             bypass_all_l2: true,
             committed_billing_ops: Vec::new(),
         };
@@ -3520,13 +3638,6 @@ mod tests {
         );
         assert!(
             peer_cache
-                .get::<String>("dash:exact_r15", &["dash:"], Duration::from_secs(30))
-                .await
-                .is_none(),
-            "bypass_l2_keys must suppress stale L2 lookup even with Redis connected"
-        );
-        assert!(
-            peer_cache
                 .get::<String>("dash:peer_r15", &["dash:"], Duration::from_secs(30))
                 .await
                 .is_none(),
@@ -3537,31 +3648,6 @@ mod tests {
                 .epochs
                 .get("dash:")
                 .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 2)
-        );
-        let exact_ver = peer_cache
-            .read_key_version("dash:exact_r15", &["dash:"])
-            .await
-            .expect("exact_ver");
-        assert_eq!(
-            peer_cache
-                .set_checked_if_epoch_and_gen(
-                    "dash:exact_r15",
-                    &"fresh-exact-dash".to_string(),
-                    Duration::from_secs(30),
-                    Duration::from_secs(30),
-                    &["dash:"],
-                    peer_cache.invalidate_epoch(),
-                    Some(&exact_ver),
-                )
-                .await,
-            CheckedSetOutcome::Written
-        );
-        assert_eq!(
-            peer_cache
-                .get::<String>("dash:exact_r15", &["dash:"], Duration::from_secs(30))
-                .await
-                .as_deref(),
-            Some("fresh-exact-dash")
         );
 
         // 7c. Concurrent second offline invalidation during flush INCR #1 preserves pending_redis_bump and flushes INCR #2.
@@ -3629,6 +3715,194 @@ mod tests {
                 .epochs
                 .get("dash:")
                 .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= ep_conf + 1)
+        );
+
+        // 7d. Exact-only bypass_l2_keys arriving between flush_pending_prefix_bumps and L2 read must miss and not backfill L1.
+        peer_cache
+            .set(
+                "dash:inflight_skip_r16",
+                &"stale-inflight-r16".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        peer_cache.delete_l1("dash:inflight_skip_r16");
+        assert_eq!(
+            peer_cache
+                .get::<String>(
+                    "dash:inflight_skip_r16",
+                    &["dash:"],
+                    Duration::from_secs(30)
+                )
+                .await
+                .as_deref(),
+            Some("stale-inflight-r16")
+        );
+        peer_cache.delete_l1("dash:inflight_skip_r16");
+        let peer_ref = &peer_cache;
+        let inflight_res = peer_cache
+            .get_with_after_flush_hook::<String, _, _>(
+                "dash:inflight_skip_r16",
+                &["dash:"],
+                Duration::from_secs(30),
+                || async move {
+                    let p = RemoteInvalidationPayload {
+                        origin: Some("origin-inflight".to_string()),
+                        keys: vec!["dash:inflight_skip_r16".to_string()],
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: vec!["dash:inflight_skip_r16".to_string()],
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    peer_ref.apply_remote_invalidation(&serde_json::to_string(&p).unwrap());
+                },
+            )
+            .await;
+        assert!(inflight_res.is_none());
+        assert!(
+            peer_cache
+                .get_l1::<String>("dash:inflight_skip_r16")
+                .is_none()
+        );
+
+        // 7e. Partial payload.epochs must reset synced_at on listed prefixes omitted from payload.epochs.
+        let partial_cfg = GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: format!("vm2test:partial:{}:", uuid::Uuid::new_v4().simple()),
+            ..GatewayCacheConfig::default()
+        };
+        let partial_peer = GatewayCache::connect(partial_cfg.clone()).await;
+        let mut partial_conn = partial_peer.redis_connection().expect("partial conn");
+        let _: () = redis::cmd("SET")
+            .arg(partial_peer.epoch_redis_key("entity:"))
+            .arg("1")
+            .query_async(&mut partial_conn)
+            .await
+            .expect("seed entity epoch 1");
+        let _: () = redis::cmd("SET")
+            .arg(partial_peer.epoch_redis_key("dash:"))
+            .arg("1")
+            .query_async(&mut partial_conn)
+            .await
+            .expect("seed dash epoch 1");
+        partial_peer
+            .set(
+                "dash:partial_r16",
+                &"stale-partial-r16".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        partial_peer.delete_l1("dash:partial_r16");
+        let partial_now = Instant::now();
+        partial_peer.epochs.insert(
+            "entity:".to_string(),
+            EpochEntry {
+                confirmed_epoch: 1,
+                speculative_epoch: None,
+                pending_redis_bump: false,
+                pending_bump_seq: 0,
+                synced_at: Some(partial_now),
+            },
+        );
+        partial_peer.epochs.insert(
+            "dash:".to_string(),
+            EpochEntry {
+                confirmed_epoch: 1,
+                speculative_epoch: None,
+                pending_redis_bump: false,
+                pending_bump_seq: 0,
+                synced_at: Some(partial_now),
+            },
+        );
+        assert_eq!(
+            partial_peer
+                .get::<String>("dash:partial_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("stale-partial-r16")
+        );
+        partial_peer.delete_l1("dash:partial_r16");
+        let _: () = redis::cmd("SET")
+            .arg(partial_peer.epoch_redis_key("dash:"))
+            .arg("2")
+            .query_async(&mut partial_conn)
+            .await
+            .expect("bump dash epoch to 2");
+        let partial_payload = RemoteInvalidationPayload {
+            origin: Some("origin-partial".to_string()),
+            keys: Vec::new(),
+            prefixes: vec!["entity:".to_string(), "dash:".to_string()],
+            epochs: BTreeMap::from([("entity:".to_string(), 2)]),
+            bypass_l2_keys: Vec::new(),
+            bypass_all_l2: false,
+            committed_billing_ops: Vec::new(),
+        };
+        partial_peer.apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
+        assert!(
+            partial_peer
+                .epochs
+                .get("entity:")
+                .is_some_and(|e| e.confirmed_epoch == 2 && e.synced_at.is_some())
+        );
+        assert!(
+            partial_peer
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| e.synced_at.is_none()),
+            "dash: omitted from partial payload.epochs must reset synced_at to None"
+        );
+        assert!(
+            partial_peer
+                .get::<String>("dash:partial_r16", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "partial_peer.get must resync dash: epoch from Redis and miss stale L2"
+        );
+
+        // 7f. Late completion of older seq 1 after seq 2 already completed must not re-arm pending_redis_bump or evict L1.
+        live_breaker.record_l2_error();
+        live_breaker.record_l2_error();
+        let (_, ok_rev_off) = live_breaker
+            .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("rev_off_1"))
+            .await;
+        assert!(!ok_rev_off);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(live_breaker.has_redis());
+        let breaker_for_rev = &live_breaker;
+        let flushed_rev = live_breaker
+            .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
+                let (_rm2, ok2) = breaker_for_rev
+                    .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("rev_on_2"))
+                    .await;
+                assert!(ok2);
+                breaker_for_rev.set_l1(
+                    "dash:rev_r16",
+                    &"fresh-rev-r16".to_string(),
+                    Duration::from_secs(30),
+                );
+            })
+            .await;
+        assert!(
+            flushed_rev,
+            "late seq 1 completion after completed seq 2 must report cleared = true"
+        );
+        assert!(
+            live_breaker
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| !e.pending_redis_bump
+                    && e.speculative_epoch.is_none()
+                    && e.confirmed_epoch >= 6),
+            "late seq 1 must preserve seq 2 confirmed epoch and not re-arm pending_redis_bump"
+        );
+        assert_eq!(
+            live_breaker.get_l1::<String>("dash:rev_r16").as_deref(),
+            Some("fresh-rev-r16"),
+            "late seq 1 must not evict fresh L1 written after seq 2 completed"
         );
     }
 }

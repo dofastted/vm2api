@@ -2489,35 +2489,31 @@ return g
       assert.equal(clientC.l1.get('apikey:auth:null_ver_online').hit, false)
       assert.equal(akC.isL2Bypassed('null_ver_online'), true)
 
-      // 11d. Peer non-apikey prefix remote bypass_all_l2 + bypass_l2_keys prevent stale L2 backfill
+      // 11d. Isolated exact-only bypass_l2_keys (no prefix bump) AND peer non-apikey prefix bypass_all_l2
+      const dashExactKey = 'dash:r16_exact_only'
       const dashPeerKey = 'dash:r15_peer_widget'
-      const dashExactKey = 'dash:r15_exact_widget'
+      clientA._epochs.delete('dash:')
+      clientC._epochs.delete('dash:')
       await sharedRedis.del(clientA._epochRedisKey('dash:'))
-      const dashPeerVer = await clientA.readKeyVersion(dashPeerKey, ['dash:'])
-      await clientA.set(dashPeerKey, { v: 'stale_dash' }, { prefixes: ['dash:'], expectedVersion: dashPeerVer })
       const dashExactVer = await clientA.readKeyVersion(dashExactKey, ['dash:'])
-      await clientA.set(dashExactKey, { v: 'stale_exact' }, { prefixes: ['dash:'], expectedVersion: dashExactVer })
+      await clientA.set(dashExactKey, { v: 'stale_exact_only' }, { prefixes: ['dash:'], expectedVersion: dashExactVer })
+      const exactPreHit = await clientC.get(dashExactKey, { prefixes: ['dash:'] })
+      assert.equal(exactPreHit.hit, true)
+      assert.equal(exactPreHit.tier, 'l2')
+      clientC.l1.delete(dashExactKey)
 
-      clientC.l1.set(dashPeerKey, { v: 'stale_dash' }, 30_000)
-      clientC.l1.set(dashExactKey, { v: 'stale_exact' }, 30_000)
       clientC._handleRemoteInvalidation(
         JSON.stringify({
           origin: clientA.instanceId,
           keys: [dashExactKey],
-          prefixes: ['dash:'],
+          prefixes: [],
           bypass_l2_keys: [dashExactKey],
-          bypass_all_l2: true,
+          bypass_all_l2: false,
         }),
       )
-      assert.equal(clientC.l1.get(dashPeerKey).hit, false)
-      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, true)
-
+      assert.ok(!clientC._epochs.get('dash:')?.pendingRedisBump, 'exact-only bypass must not set dash: pending')
       const exactWhileSkipped = await clientC.get(dashExactKey, { prefixes: ['dash:'] })
-      assert.equal(exactWhileSkipped.hit, false, 'exact bypass_l2_keys must skip L1+L2 until guarded rewrite')
-      const dashPeerRead = await clientC.get(dashPeerKey, { prefixes: ['dash:'] })
-      assert.equal(dashPeerRead.hit, false, 'peer bypass_all_l2 must flush dash: epoch INCR before L2 read')
-      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
-
+      assert.equal(exactWhileSkipped.hit, false, 'exact bypass_l2_keys without prefix bump must skip L2')
       const freshExactVer = await clientC.readKeyVersion(dashExactKey, ['dash:'])
       const exactRewritten = await clientC.set(
         dashExactKey,
@@ -2527,6 +2523,23 @@ return g
       assert.equal(exactRewritten, true)
       const exactAfterRewrite = await clientC.get(dashExactKey, { prefixes: ['dash:'] })
       assert.deepEqual(exactAfterRewrite.value, { v: 'fresh_exact' })
+
+      const dashPeerVer = await clientA.readKeyVersion(dashPeerKey, ['dash:'])
+      await clientA.set(dashPeerKey, { v: 'stale_dash' }, { prefixes: ['dash:'], expectedVersion: dashPeerVer })
+      clientC.l1.set(dashPeerKey, { v: 'stale_dash' }, 30_000)
+      clientC._handleRemoteInvalidation(
+        JSON.stringify({
+          origin: clientA.instanceId,
+          keys: [],
+          prefixes: ['dash:'],
+          bypass_all_l2: true,
+        }),
+      )
+      assert.equal(clientC.l1.get(dashPeerKey).hit, false)
+      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, true)
+      const dashPeerRead = await clientC.get(dashPeerKey, { prefixes: ['dash:'] })
+      assert.equal(dashPeerRead.hit, false, 'peer bypass_all_l2 must flush dash: epoch INCR before L2 read')
+      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
 
       // 11e. Second offline invalidation during paused INCR #1 preserves pendingRedisBump and flushes INCR #2
       await sharedRedis.set(clientC._epochRedisKey('dash:'), '9')
@@ -2591,6 +2604,138 @@ return g
       assert.equal(raceApikeyRead.hit, false, 'apikey: get must flush its INCR #2 to epoch 11 as well')
       assert.equal(clientC._epochs.get('apikey:')?.pendingRedisBump, false)
       assert.equal(await sharedRedis.get(clientC._epochRedisKey('apikey:')), '11')
+
+      // 11f. Exact-skip during in-flight get, partial payload.epochs sync reset, and reverse INCR completion order
+      const inflightSkipKey = 'dash:r16_inflight_skip'
+      const infSkipVer = await clientA.readKeyVersion(inflightSkipKey, ['dash:'])
+      await clientA.set(inflightSkipKey, { v: 'stale_inf' }, { prefixes: ['dash:'], expectedVersion: infSkipVer })
+      const preInfHit = await clientC.get(inflightSkipKey, { prefixes: ['dash:'] })
+      assert.equal(preInfHit.hit, true)
+      clientC.l1.delete(inflightSkipKey)
+
+      const origFlush11f = clientC._flushPendingPrefixBumps.bind(clientC)
+      let deliveredOnce = false
+      clientC._flushPendingPrefixBumps = async (prefixesArg) => {
+        const res = await origFlush11f(prefixesArg)
+        if (!deliveredOnce) {
+          deliveredOnce = true
+          clientC._handleRemoteInvalidation(
+            JSON.stringify({
+              origin: clientA.instanceId,
+              keys: [inflightSkipKey],
+              prefixes: [],
+              bypass_l2_keys: [inflightSkipKey],
+              bypass_all_l2: false,
+            }),
+          )
+        }
+        return res
+      }
+      let infGetRes
+      try {
+        infGetRes = await clientC.get(inflightSkipKey, { prefixes: ['dash:'] })
+      } finally {
+        clientC._flushPendingPrefixBumps = origFlush11f
+      }
+      assert.equal(infGetRes.hit, false, 'in-flight exact bypass arriving during flush must miss')
+      assert.equal(clientC.l1.get(inflightSkipKey).hit, false)
+
+      // Partial payload.epochs must reset syncedAt for listed prefixes omitted from payload.epochs
+      const partialKey = 'dash:r16_partial'
+      await sharedRedis.set(clientC._epochRedisKey('entity:'), '1')
+      await sharedRedis.set(clientC._epochRedisKey('dash:'), '1')
+      const now11f = Date.now()
+      clientC._epochs.set('entity:', {
+        epoch: 1,
+        confirmedEpoch: 1,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: 0,
+        syncedAt: now11f,
+      })
+      clientC._epochs.set('dash:', {
+        epoch: 1,
+        confirmedEpoch: 1,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: 0,
+        syncedAt: now11f,
+      })
+      clientA._epochs.set('dash:', {
+        epoch: 1,
+        confirmedEpoch: 1,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: 0,
+        syncedAt: now11f,
+      })
+      const partialVer = await clientA.readKeyVersion(partialKey, ['dash:'])
+      await clientA.set(partialKey, { v: 'stale_partial' }, { prefixes: ['dash:'], expectedVersion: partialVer })
+      const partialPre = await clientC.get(partialKey, { prefixes: ['dash:'] })
+      assert.equal(partialPre.hit, true)
+      clientC.l1.delete(partialKey)
+
+      await sharedRedis.set(clientC._epochRedisKey('dash:'), '2')
+      const prevSubReady = clientC.redisSubReady
+      clientC.redisSubReady = true
+      try {
+        clientC._handleRemoteInvalidation(
+          JSON.stringify({
+            origin: clientA.instanceId,
+            keys: [],
+            prefixes: ['entity:', 'dash:'],
+            epochs: { 'entity:': 2 },
+          }),
+        )
+        assert.equal(clientC._epochs.get('entity:')?.confirmedEpoch, 2)
+        assert.ok((clientC._epochs.get('entity:')?.syncedAt || 0) > 0)
+        assert.equal(clientC._epochs.get('dash:')?.syncedAt, 0)
+        const partialAfter = await clientC.get(partialKey, { prefixes: ['dash:'] })
+        assert.equal(partialAfter.hit, false, 'omitted dash: prefix must resync epoch 2 and miss stale L2')
+      } finally {
+        clientC.redisSubReady = prevSubReady
+      }
+
+      // Late completion of older seq 1 after seq 2 already completed must not re-arm pendingRedisBump or evict L1
+      await sharedRedis.set(clientC._epochRedisKey('dash:'), '19')
+      clientC._epochs.set('dash:', {
+        epoch: 19,
+        confirmedEpoch: 19,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: 0,
+        syncedAt: Date.now(),
+      })
+      clientC.redisReady = false
+      await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+      clientC.redisReady = true
+
+      const origPipeRev = clientC.redis.pipeline.bind(clientC.redis)
+      let revIntercepted = false
+      clientC.redis.pipeline = () => {
+        const realPipe = origPipeRev()
+        if (revIntercepted) return realPipe
+        revIntercepted = true
+        const origExec = realPipe.exec.bind(realPipe)
+        realPipe.exec = async () => {
+          const res = await origExec()
+          await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+          clientC.l1.set('dash:r16_rev', { v: 'fresh_rev' }, 30_000)
+          return res
+        }
+        return realPipe
+      }
+      let revFlushed
+      try {
+        revFlushed = await clientC._flushPendingPrefixBumps(['dash:'])
+      } finally {
+        clientC.redis.pipeline = origPipeRev
+      }
+      assert.equal(revFlushed, true, 'late seq 1 completion after completed seq 2 must return true')
+      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
+      assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 21)
+      assert.equal(clientC._epochs.get('dash:')?.speculativeEpoch, null)
+      assert.deepEqual(clientC.l1.get('dash:r16_rev').value, { v: 'fresh_rev' })
     } finally {
       await clientC.close()
     }
