@@ -345,9 +345,11 @@ export class MultiTierCacheClient {
     this.pgPool = null
     this.prefix = this.redisConfig?.keyPrefix || 'vm2api:'
     this.invalidationListeners = new Set()
-    this._epochs = new Map() // prefix -> { epoch: number, syncedAt: number }
+    this._epochs = new Map() // prefix -> { epoch, confirmedEpoch, speculativeEpoch, pendingRedisBump, pendingBumpSeq, syncedAt }
     this._epochSyncTtlMs = EPOCH_SYNC_TTL_MS
     this._invalidationEpoch = 0
+    this._l2SkipKeysUntil = new Map() // key -> expiresAtMs
+    this._l2SkipAllUntil = 0
     this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
     this._luaShaCache = new Map() // script -> sha1 hex
     this._redisReconnectTimer = null
@@ -813,6 +815,7 @@ export class MultiTierCacheClient {
       this._invalidationEpoch += 1
 
       const now = Date.now()
+      for (const k of cleanBypassKeys) this._markKeyL2Skipped(k, now)
       if (payload.epochs && typeof payload.epochs === 'object') {
         for (const [p, ep] of Object.entries(payload.epochs)) {
           const n = Math.max(0, Number(ep) || 0)
@@ -823,6 +826,7 @@ export class MultiTierCacheClient {
               confirmedEpoch: n,
               speculativeEpoch: null,
               pendingRedisBump: false,
+              pendingBumpSeq: 0,
               syncedAt: now,
             })
           } else if (n > (cur.confirmedEpoch || 0)) {
@@ -832,11 +836,13 @@ export class MultiTierCacheClient {
               confirmedEpoch: n,
               speculativeEpoch: nextSpec,
               pendingRedisBump: Boolean(cur.pendingRedisBump),
+              pendingBumpSeq: cur.pendingBumpSeq || 0,
               syncedAt: cur.pendingRedisBump ? 0 : now,
             })
           } else if (n === (cur.confirmedEpoch || 0) && !cur.pendingRedisBump && cur.speculativeEpoch == null) {
             this._epochs.set(p, {
               ...cur,
+              pendingBumpSeq: cur.pendingBumpSeq || 0,
               syncedAt: now,
             })
           }
@@ -845,6 +851,15 @@ export class MultiTierCacheClient {
         for (const p of cleanPrefixes) {
           const cur = this._epochs.get(p)
           if (cur) cur.syncedAt = 0
+        }
+      }
+      if (bypassAllL2 && this._isRedisConfigured()) {
+        if (cleanPrefixes.length === 0) {
+          this._l2SkipAllUntil = now + this._l2SkipTtlMs()
+        } else {
+          for (const p of cleanPrefixes) {
+            this._markPrefixPendingLocal(p, true)
+          }
         }
       }
 
@@ -888,6 +903,70 @@ export class MultiTierCacheClient {
     return Boolean(this.redis || this.redisConfig?.enabled)
   }
 
+  _l2SkipTtlMs() {
+    return Math.max(5_000, Number(this.cacheConfig?.defaultTtlMs) || 60_000)
+  }
+
+  _markKeyL2Skipped(key, now = Date.now()) {
+    if (!key) return
+    this._l2SkipKeysUntil.set(key, now + this._l2SkipTtlMs())
+  }
+
+  _isKeyL2Skipped(key, now = Date.now()) {
+    if (this._l2SkipAllUntil > now) return true
+    if (this._l2SkipAllUntil > 0) this._l2SkipAllUntil = 0
+    const until = this._l2SkipKeysUntil.get(key)
+    if (until != null) {
+      if (until > now) return true
+      this._l2SkipKeysUntil.delete(key)
+    }
+    return false
+  }
+
+  _markPrefixPendingLocal(prefix, pendingRedisBump) {
+    if (!prefix) return 0
+    const cur = this._epochs.get(prefix)
+    const curConfirmed = cur?.confirmedEpoch || 0
+    const nextSpec = Math.max(curConfirmed, cur?.speculativeEpoch || 0) + 1
+    const nextSeq = pendingRedisBump ? (cur?.pendingBumpSeq || 0) + 1 : cur?.pendingBumpSeq || 0
+    this._epochs.set(prefix, {
+      epoch: nextSpec,
+      confirmedEpoch: curConfirmed,
+      speculativeEpoch: nextSpec,
+      pendingRedisBump: Boolean(pendingRedisBump || cur?.pendingRedisBump),
+      pendingBumpSeq: nextSeq,
+      syncedAt: 0,
+    })
+    return nextSeq
+  }
+
+  _completePendingPrefixBump(prefix, ep, now, seqBefore, bumped = null) {
+    const cur = this._epochs.get(prefix)
+    const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
+    if ((cur?.pendingBumpSeq || 0) === seqBefore) {
+      this._epochs.set(prefix, {
+        epoch: confirmed,
+        confirmedEpoch: confirmed,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        pendingBumpSeq: seqBefore,
+        syncedAt: now,
+      })
+      if (bumped) bumped[prefix] = confirmed
+      return true
+    }
+    const nextSpec = Math.max(cur?.speculativeEpoch || 0, confirmed + 1)
+    this._epochs.set(prefix, {
+      epoch: nextSpec,
+      confirmedEpoch: confirmed,
+      speculativeEpoch: nextSpec,
+      pendingRedisBump: true,
+      pendingBumpSeq: cur?.pendingBumpSeq || seqBefore,
+      syncedAt: 0,
+    })
+    return false
+  }
+
   _mergeSyncedEpoch(prefix, ep, fetchedAt, sameInvEpoch) {
     const cur = this._epochs.get(prefix)
     const syncedAt = sameInvEpoch ? fetchedAt : 0
@@ -897,6 +976,7 @@ export class MultiTierCacheClient {
         confirmedEpoch: ep,
         speculativeEpoch: null,
         pendingRedisBump: false,
+        pendingBumpSeq: 0,
         syncedAt,
       })
       return
@@ -909,6 +989,7 @@ export class MultiTierCacheClient {
         confirmedEpoch: ep,
         speculativeEpoch: nextSpec,
         pendingRedisBump: Boolean(cur.pendingRedisBump),
+        pendingBumpSeq: cur.pendingBumpSeq || 0,
         syncedAt: cur.pendingRedisBump ? 0 : syncedAt,
       })
     } else if (ep === curConfirmed && sameInvEpoch && !cur.pendingRedisBump) {
@@ -917,6 +998,7 @@ export class MultiTierCacheClient {
         confirmedEpoch: ep,
         speculativeEpoch: null,
         pendingRedisBump: false,
+        pendingBumpSeq: cur.pendingBumpSeq || 0,
         syncedAt: Math.max(cur.syncedAt || 0, fetchedAt),
       })
     }
@@ -924,14 +1006,21 @@ export class MultiTierCacheClient {
 
   async _flushPendingPrefixBumps(prefixes) {
     if (!this._isRedisConfigured() || !Array.isArray(prefixes) || !prefixes.length) return true
-    const pending = prefixes.filter((p) => this._epochs.get(p)?.pendingRedisBump)
+    const seen = new Set()
+    const pending = []
+    for (const p of prefixes) {
+      if (!p || seen.has(p)) continue
+      seen.add(p)
+      const cur = this._epochs.get(p)
+      if (cur?.pendingRedisBump) pending.push([p, cur.pendingBumpSeq || 0])
+    }
     if (!pending.length) return true
     if (!this.hasRedis) return false
     try {
       let succeeded = 0
       if (typeof this.redis.pipeline === 'function') {
         const pipe = this.redis.pipeline()
-        for (const p of pending) pipe.incr(this._epochRedisKey(p))
+        for (const [p] of pending) pipe.incr(this._epochRedisKey(p))
         const results = await pipe.exec()
         const allFailed = Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
         if (allFailed) {
@@ -942,41 +1031,25 @@ export class MultiTierCacheClient {
         if (Array.isArray(results)) {
           const now = Date.now()
           for (let i = 0; i < pending.length; i += 1) {
-            const p = pending[i]
+            const [p, seqBefore] = pending[i]
             const [err, val] = results[i] || []
             if (!err && val != null) {
               const ep = Math.max(1, Number(val) || 1)
-              const cur = this._epochs.get(p)
-              const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
-              this._epochs.set(p, {
-                epoch: confirmed,
-                confirmedEpoch: confirmed,
-                speculativeEpoch: null,
-                pendingRedisBump: false,
-                syncedAt: now,
-              })
+              const cleared = this._completePendingPrefixBump(p, ep, now, seqBefore)
               this._invalidationEpoch += 1
               this.l1.deleteByPrefix(p)
-              succeeded += 1
+              if (cleared) succeeded += 1
             }
           }
         }
       } else if (typeof this.redis.incr === 'function') {
-        for (const p of pending) {
+        for (const [p, seqBefore] of pending) {
           const val = await this.redis.incr(this._epochRedisKey(p))
           const ep = Math.max(1, Number(val) || 1)
-          const cur = this._epochs.get(p)
-          const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
-          this._epochs.set(p, {
-            epoch: confirmed,
-            confirmedEpoch: confirmed,
-            speculativeEpoch: null,
-            pendingRedisBump: false,
-            syncedAt: Date.now(),
-          })
+          const cleared = this._completePendingPrefixBump(p, ep, Date.now(), seqBefore)
           this._invalidationEpoch += 1
           this.l1.deleteByPrefix(p)
-          succeeded += 1
+          if (cleared) succeeded += 1
         }
         this._recordRedisSuccess()
       }
@@ -1096,21 +1169,15 @@ export class MultiTierCacheClient {
 
   async _bumpPrefixEpochsWithStatus(prefixes) {
     const bumped = {}
-    if (!prefixes.length) return { bumped, l2Ok: true }
+    const uniquePrefixes = [...new Set(prefixes.filter(Boolean))]
+    if (!uniquePrefixes.length) return { bumped, l2Ok: true }
     const redisConfigured = this._isRedisConfigured()
+    const seqByPrefix = new Map()
     const optimistic = {}
-    for (const p of prefixes) {
-      const cur = this._epochs.get(p)
-      const curConfirmed = cur?.confirmedEpoch || 0
-      const nextSpec = Math.max(curConfirmed, cur?.speculativeEpoch || 0) + 1
-      this._epochs.set(p, {
-        epoch: nextSpec,
-        confirmedEpoch: curConfirmed,
-        speculativeEpoch: nextSpec,
-        pendingRedisBump: redisConfigured,
-        syncedAt: 0,
-      })
-      optimistic[p] = nextSpec
+    for (const p of uniquePrefixes) {
+      const seq = this._markPrefixPendingLocal(p, redisConfigured)
+      seqByPrefix.set(p, seq)
+      optimistic[p] = this._epochs.get(p)?.speculativeEpoch || 1
     }
     if (!redisConfigured) return { bumped, l2Ok: true }
     if (!this.hasRedis) return { bumped, l2Ok: false }
@@ -1119,7 +1186,7 @@ export class MultiTierCacheClient {
       let succeeded = 0
       if (typeof this.redis.pipeline === 'function') {
         const pipe = this.redis.pipeline()
-        for (const p of prefixes) pipe.incr(this._epochRedisKey(p))
+        for (const p of uniquePrefixes) pipe.incr(this._epochRedisKey(p))
         const results = await pipe.exec()
         const allFailed = Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
         if (allFailed) {
@@ -1129,44 +1196,26 @@ export class MultiTierCacheClient {
         this._recordRedisSuccess()
         if (Array.isArray(results)) {
           const now = Date.now()
-          for (let i = 0; i < prefixes.length; i += 1) {
-            const p = prefixes[i]
+          for (let i = 0; i < uniquePrefixes.length; i += 1) {
+            const p = uniquePrefixes[i]
             const [err, val] = results[i] || []
             if (!err && val != null) {
               const ep = Math.max(1, Number(val) || optimistic[p])
-              const cur = this._epochs.get(p)
-              const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
-              this._epochs.set(p, {
-                epoch: confirmed,
-                confirmedEpoch: confirmed,
-                speculativeEpoch: null,
-                pendingRedisBump: false,
-                syncedAt: now,
-              })
-              bumped[p] = confirmed
+              this._completePendingPrefixBump(p, ep, now, seqByPrefix.get(p), bumped)
               succeeded += 1
             }
           }
         }
-        l2Ok = succeeded === prefixes.length
+        l2Ok = succeeded === uniquePrefixes.length
       } else if (typeof this.redis.incr === 'function') {
-        for (const p of prefixes) {
+        for (const p of uniquePrefixes) {
           const val = await this.redis.incr(this._epochRedisKey(p))
           const ep = Math.max(1, Number(val) || optimistic[p])
-          const cur = this._epochs.get(p)
-          const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
-          this._epochs.set(p, {
-            epoch: confirmed,
-            confirmedEpoch: confirmed,
-            speculativeEpoch: null,
-            pendingRedisBump: false,
-            syncedAt: Date.now(),
-          })
-          bumped[p] = confirmed
+          this._completePendingPrefixBump(p, ep, Date.now(), seqByPrefix.get(p), bumped)
           succeeded += 1
         }
         this._recordRedisSuccess()
-        l2Ok = succeeded === prefixes.length
+        l2Ok = succeeded === uniquePrefixes.length
       }
     } catch {
       this._recordRedisFailure()
@@ -1225,6 +1274,7 @@ export class MultiTierCacheClient {
 
   async get(key, { useL2 = true, prefixes = null, maxL1TtlMs = null } = {}) {
     if (!this.enabled) return { hit: false, value: undefined, tier: null }
+    if (this._isKeyL2Skipped(key)) return { hit: false, value: undefined, tier: null }
     const l1Res = this.l1.get(key)
     if (l1Res.hit) return { hit: true, value: l1Res.value, tier: 'l1' }
 
@@ -1359,6 +1409,7 @@ export class MultiTierCacheClient {
           await this.invalidate({ keys: [key], extraPrefixes: prefixes, broadcast: false }).catch(() => {})
           return false
         }
+        this._l2SkipKeysUntil.delete(key)
         this.l1.set(key, value, effectiveL1Ttl)
         return true
       } catch {
@@ -1643,6 +1694,14 @@ export class MultiTierCacheClient {
     if (effectiveBypassAllL2) this.l1.deleteByPrefix('apikey:')
 
     const finalBypassKeys = [...failedL2Keys]
+    const now = Date.now()
+    for (const k of cleanKeys) {
+      if (!failedL2Keys.has(k)) this._l2SkipKeysUntil.delete(k)
+    }
+    for (const k of finalBypassKeys) this._markKeyL2Skipped(k, now)
+    if (effectiveBypassAllL2 && cleanPrefixes.length === 0 && this._isRedisConfigured()) {
+      this._l2SkipAllUntil = now + this._l2SkipTtlMs()
+    }
     const event = {
       origin: this.instanceId,
       keys: cleanKeys,
@@ -2121,6 +2180,8 @@ export class MultiTierCacheClient {
     this.swrRefreshing.clear()
     this._epochs.clear()
     this._localLocks.clear()
+    this._l2SkipKeysUntil.clear()
+    this._l2SkipAllUntil = 0
     if (this.redisSub) {
       try {
         await this.redisSub.quit()

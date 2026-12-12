@@ -34,6 +34,7 @@ const LISTENER_BACKOFF_MAX_MS: u64 = 30_000;
 const LISTENER_HEARTBEAT_SECS: u64 = 30;
 const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
 const KEY_GEN_TTL_MS: u64 = 3_600_000;
+const DEFAULT_L2_SKIP_TTL: Duration = Duration::from_secs(60);
 
 const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
 local numDel = tonumber(ARGV[2]) or 0
@@ -115,6 +116,7 @@ struct EpochEntry {
     confirmed_epoch: u64,
     speculative_epoch: Option<u64>,
     pending_redis_bump: bool,
+    pending_bump_seq: u64,
     synced_at: Option<Instant>,
 }
 
@@ -481,6 +483,8 @@ pub struct GatewayCache {
     l1: DashMap<String, L1Entry>,
     neg_l1: DashMap<String, NegEntry>,
     epochs: DashMap<String, EpochEntry>,
+    l2_skip_keys_until: DashMap<String, Instant>,
+    l2_skip_all_until: Mutex<Option<Instant>>,
     cache_slot: Arc<RedisSlot>,
     /// `Some` only when a dedicated `redis_state_url` distinct from `redis_url` is configured.
     /// `None` aliases `cache_slot` (zero extra connections in single-Redis mode).
@@ -531,6 +535,8 @@ impl GatewayCache {
             l1: DashMap::new(),
             neg_l1: DashMap::new(),
             epochs: DashMap::new(),
+            l2_skip_keys_until: DashMap::new(),
+            l2_skip_all_until: Mutex::new(None),
             cache_slot,
             state_slot: RwLock::new(state_slot),
             listeners: RwLock::new(Vec::new()),
@@ -976,6 +982,9 @@ impl GatewayCache {
             }
 
             let now = Instant::now();
+            for k in &clean_bypass_keys {
+                self.mark_key_l2_skipped(k, DEFAULT_L2_SKIP_TTL);
+            }
             if !payload.epochs.is_empty() {
                 for (p, &ep) in &payload.epochs {
                     if p.is_empty() {
@@ -1001,6 +1010,7 @@ impl GatewayCache {
                             confirmed_epoch: ep,
                             speculative_epoch: None,
                             pending_redis_bump: false,
+                            pending_bump_seq: 0,
                             synced_at: Some(now),
                         });
                 }
@@ -1008,6 +1018,16 @@ impl GatewayCache {
                 for p in &clean_prefixes {
                     if let Some(mut entry) = self.epochs.get_mut(p) {
                         entry.synced_at = None;
+                    }
+                }
+            }
+            if payload.bypass_all_l2 && self.is_redis_configured() {
+                if clean_prefixes.is_empty() {
+                    *self.l2_skip_all_until.lock() = Some(now + DEFAULT_L2_SKIP_TTL);
+                } else {
+                    for p in &clean_prefixes {
+                        let (evicted, _) = self.invalidate_prefix_local(p, true);
+                        removed += evicted;
                     }
                 }
             }
@@ -1245,24 +1265,71 @@ impl GatewayCache {
                     confirmed_epoch: ep,
                     speculative_epoch: None,
                     pending_redis_bump: false,
+                    pending_bump_seq: 0,
                     synced_at,
                 });
         }
     }
 
+    fn mark_key_l2_skipped(&self, key: &str, ttl: Duration) {
+        if !key.is_empty() && !ttl.is_zero() {
+            self.l2_skip_keys_until
+                .insert(key.to_string(), Instant::now() + ttl);
+        }
+    }
+
+    fn is_key_l2_skipped(&self, key: &str) -> bool {
+        let now = Instant::now();
+        {
+            let mut global = self.l2_skip_all_until.lock();
+            if let Some(exp) = *global {
+                if exp > now {
+                    return true;
+                }
+                *global = None;
+            }
+        }
+        if let Some(exp) = self.l2_skip_keys_until.get(key) {
+            if *exp > now {
+                return true;
+            }
+            drop(exp);
+            self.l2_skip_keys_until.remove(key);
+        }
+        false
+    }
+
     async fn flush_pending_prefix_bumps(&self, prefixes: &[String]) -> bool {
+        self.flush_pending_prefix_bumps_with_hook(prefixes, || async {})
+            .await
+    }
+
+    async fn flush_pending_prefix_bumps_with_hook<F, Fut>(
+        &self,
+        prefixes: &[String],
+        before_state_update: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         if !self.is_redis_configured() || prefixes.is_empty() {
             return true;
         }
-        let pending: Vec<String> = prefixes
-            .iter()
-            .filter(|p| {
-                self.epochs
-                    .get(p.as_str())
-                    .is_some_and(|e| e.pending_redis_bump)
-            })
-            .cloned()
-            .collect();
+        let pending: Vec<(String, u64)> = {
+            let _g = self.l1_invalidation_gate.lock();
+            let mut seen = BTreeSet::new();
+            prefixes
+                .iter()
+                .filter(|p| !p.is_empty() && seen.insert((*p).clone()))
+                .filter_map(|p| {
+                    self.epochs
+                        .get(p.as_str())
+                        .filter(|e| e.pending_redis_bump)
+                        .map(|e| (p.clone(), e.pending_bump_seq))
+                })
+                .collect()
+        };
         if pending.is_empty() {
             return true;
         }
@@ -1270,7 +1337,7 @@ impl GatewayCache {
             return false;
         };
         let mut pipe = redis::pipe();
-        for p in &pending {
+        for (p, _) in &pending {
             pipe.cmd("INCR").arg(self.epoch_redis_key(p));
         }
         let vals: Option<Vec<i64>> = self
@@ -1279,28 +1346,39 @@ impl GatewayCache {
         let Some(vals) = vals.filter(|v| v.len() == pending.len()) else {
             return false;
         };
+        before_state_update().await;
         let now = Instant::now();
         let _g = self.l1_invalidation_gate.lock();
         self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
-        for (p, ep) in pending.into_iter().zip(vals.into_iter()) {
+        let mut all_cleared = true;
+        for ((p, seq_before), ep) in pending.into_iter().zip(vals.into_iter()) {
             let ep_u64 = ep.max(1) as u64;
             self.epochs
                 .entry(p.clone())
                 .and_modify(|cur| {
                     cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
-                    cur.speculative_epoch = None;
-                    cur.pending_redis_bump = false;
-                    cur.synced_at = Some(now);
+                    if cur.pending_bump_seq == seq_before {
+                        cur.speculative_epoch = None;
+                        cur.pending_redis_bump = false;
+                        cur.synced_at = Some(now);
+                    } else {
+                        cur.pending_redis_bump = true;
+                        cur.speculative_epoch =
+                            Some(cur.effective_epoch().max(ep_u64.saturating_add(1)));
+                        cur.synced_at = None;
+                        all_cleared = false;
+                    }
                 })
                 .or_insert(EpochEntry {
                     confirmed_epoch: ep_u64,
                     speculative_epoch: None,
                     pending_redis_bump: false,
+                    pending_bump_seq: seq_before,
                     synced_at: Some(now),
                 });
             let _ = self.evict_l1_by_prefix(&p);
         }
-        true
+        all_cleared
     }
 
     async fn sync_epochs_from_redis(&self, prefixes: &[String]) {
@@ -1492,6 +1570,9 @@ impl GatewayCache {
         extra_prefixes: &[&str],
         max_l1_ttl: Duration,
     ) -> Option<T> {
+        if self.is_key_l2_skipped(key) {
+            return None;
+        }
         if let Some(val) = self.get_l1::<T>(key) {
             return Some(val);
         }
@@ -1832,6 +1913,7 @@ impl GatewayCache {
                 let is_fresh = {
                     let _g = self.l1_invalidation_gate.lock();
                     if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
+                        self.l2_skip_keys_until.remove(key);
                         self.set_l1_raw(key, json, l1_ttl);
                         true
                     } else {
@@ -1934,6 +2016,13 @@ impl GatewayCache {
             }
             ok
         };
+        if self.is_redis_configured() {
+            if l2_ok {
+                self.l2_skip_keys_until.remove(key);
+            } else {
+                self.mark_key_l2_skipped(key, DEFAULT_L2_SKIP_TTL);
+            }
+        }
         // Second L1 eviction after L2 DEL closes the L2->L1 backfill race during the Redis DEL await.
         self.delete_l1(key);
         self.delete_neg_cached(key);
@@ -1962,47 +2051,54 @@ impl GatewayCache {
         prefixes: &[String],
         reason: Option<&str>,
     ) -> (usize, bool) {
-        let mut removed =
+        let (mut removed, tracked) =
             self.invalidate_prefixes_internal(prefixes, reason, self.is_redis_configured());
-        let non_empty: Vec<&String> = prefixes.iter().filter(|p| !p.is_empty()).collect();
-        if non_empty.is_empty() || !self.is_redis_configured() {
+        if tracked.is_empty() || !self.is_redis_configured() {
             return (removed, true);
         }
         let Some(mut conn) = self.redis_connection() else {
             return (removed, false);
         };
         let mut pipe = redis::pipe();
-        for p in &non_empty {
+        for (p, _) in &tracked {
             pipe.cmd("INCR").arg(self.epoch_redis_key(p));
         }
         let vals: Option<Vec<i64>> = self
             .redis_op(async { pipe.query_async(&mut conn).await })
             .await;
-        let l2_ok = vals.as_ref().is_some_and(|v| v.len() == non_empty.len());
+        let l2_ok = vals.as_ref().is_some_and(|v| v.len() == tracked.len());
         {
             let _g = self.l1_invalidation_gate.lock();
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
             if l2_ok && let Some(vals) = vals {
                 let now = Instant::now();
-                for (p, ep) in non_empty.iter().zip(vals.into_iter()) {
+                for ((p, seq_before), ep) in tracked.iter().zip(vals.into_iter()) {
                     let ep_u64 = ep.max(1) as u64;
                     self.epochs
-                        .entry((*p).clone())
+                        .entry(p.clone())
                         .and_modify(|cur| {
                             cur.confirmed_epoch = cur.confirmed_epoch.max(ep_u64);
-                            cur.speculative_epoch = None;
-                            cur.pending_redis_bump = false;
-                            cur.synced_at = Some(now);
+                            if cur.pending_bump_seq == *seq_before {
+                                cur.speculative_epoch = None;
+                                cur.pending_redis_bump = false;
+                                cur.synced_at = Some(now);
+                            } else {
+                                cur.pending_redis_bump = true;
+                                cur.speculative_epoch =
+                                    Some(cur.effective_epoch().max(ep_u64.saturating_add(1)));
+                                cur.synced_at = None;
+                            }
                         })
                         .or_insert(EpochEntry {
                             confirmed_epoch: ep_u64,
                             speculative_epoch: None,
                             pending_redis_bump: false,
+                            pending_bump_seq: *seq_before,
                             synced_at: Some(now),
                         });
                 }
             }
-            for p in &non_empty {
+            for (p, _) in &tracked {
                 removed += self.evict_l1_by_prefix(p);
             }
         }
@@ -2041,26 +2137,36 @@ impl GatewayCache {
 
     /// Helper: delete all L1 positive and negative entries matching `prefix`
     /// and record a speculative local epoch bump without discarding `confirmed_epoch`.
-    fn invalidate_prefix_local(&self, prefix: &str, pending_redis_bump: bool) -> usize {
+    fn invalidate_prefix_local(&self, prefix: &str, pending_redis_bump: bool) -> (usize, u64) {
         let removed = self.evict_l1_by_prefix(prefix);
         if prefix.is_empty() {
-            return 0;
+            return (0, 0);
         }
+        let mut seq_out = 0u64;
         self.epochs
             .entry(prefix.to_string())
             .and_modify(|cur| {
                 let next_spec = cur.effective_epoch().saturating_add(1);
                 cur.speculative_epoch = Some(next_spec);
                 cur.synced_at = None;
-                cur.pending_redis_bump |= pending_redis_bump;
+                if pending_redis_bump {
+                    cur.pending_redis_bump = true;
+                    cur.pending_bump_seq = cur.pending_bump_seq.saturating_add(1);
+                }
+                seq_out = cur.pending_bump_seq;
             })
-            .or_insert(EpochEntry {
-                confirmed_epoch: 0,
-                speculative_epoch: Some(1),
-                pending_redis_bump,
-                synced_at: None,
+            .or_insert_with(|| {
+                let init_seq = u64::from(pending_redis_bump);
+                seq_out = init_seq;
+                EpochEntry {
+                    confirmed_epoch: 0,
+                    speculative_epoch: Some(1),
+                    pending_redis_bump,
+                    pending_bump_seq: init_seq,
+                    synced_at: None,
+                }
             });
-        removed
+        (removed, seq_out)
     }
 
     fn invalidate_prefixes_internal(
@@ -2068,21 +2174,25 @@ impl GatewayCache {
         prefixes: &[String],
         reason: Option<&str>,
         pending_redis_bump: bool,
-    ) -> usize {
+    ) -> (usize, Vec<(String, u64)>) {
         let mut removed = 0usize;
+        let mut seen = BTreeSet::new();
         let clean: Vec<String> = prefixes
             .iter()
             .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
+            .filter(|p| !p.is_empty() && seen.insert(p.clone()))
             .collect();
         if clean.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
+        let mut tracked = Vec::with_capacity(clean.len());
         {
             let _g = self.l1_invalidation_gate.lock();
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
             for p in &clean {
-                removed += self.invalidate_prefix_local(p, pending_redis_bump);
+                let (evicted, seq) = self.invalidate_prefix_local(p, pending_redis_bump);
+                removed += evicted;
+                tracked.push((p.clone(), seq));
             }
         }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -2090,13 +2200,13 @@ impl GatewayCache {
         for listener in listeners {
             listener(&clean, reason);
         }
-        removed
+        (removed, tracked)
     }
 }
 
 impl CacheInvalidator for GatewayCache {
     fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
-        self.invalidate_prefixes_internal(prefixes, reason, false)
+        self.invalidate_prefixes_internal(prefixes, reason, false).0
     }
 }
 
@@ -3364,6 +3474,161 @@ mod tests {
                 e.pending_redis_bump
             )),
             Some((1, None, false))
+        );
+
+        // 7b. Peer remote invalidation with bypass_all_l2 on non-apikey prefix + bypass_l2_keys skips stale L2.
+        let peer_cfg = GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: live_breaker.key_prefix.clone(),
+            ..GatewayCacheConfig::default()
+        };
+        let peer_cache = GatewayCache::connect(peer_cfg).await;
+        peer_cache
+            .set(
+                "dash:peer_r15",
+                &"stale-peer-dash".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        peer_cache
+            .set(
+                "dash:exact_r15",
+                &"stale-exact-dash".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        let peer_payload = RemoteInvalidationPayload {
+            origin: Some("origin-down".to_string()),
+            keys: vec!["dash:exact_r15".to_string()],
+            prefixes: vec!["dash:".to_string()],
+            epochs: BTreeMap::new(),
+            bypass_l2_keys: vec!["dash:exact_r15".to_string()],
+            bypass_all_l2: true,
+            committed_billing_ops: Vec::new(),
+        };
+        peer_cache.apply_remote_invalidation(&serde_json::to_string(&peer_payload).unwrap());
+        assert!(peer_cache.get_l1::<String>("dash:peer_r15").is_none());
+        assert!(
+            peer_cache
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| e.pending_redis_bump)
+        );
+        assert!(
+            peer_cache
+                .get::<String>("dash:exact_r15", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "bypass_l2_keys must suppress stale L2 lookup even with Redis connected"
+        );
+        assert!(
+            peer_cache
+                .get::<String>("dash:peer_r15", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "peer bypass_all_l2 on dash: must flush INCR before L2 read"
+        );
+        assert!(
+            peer_cache
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= 2)
+        );
+        let exact_ver = peer_cache
+            .read_key_version("dash:exact_r15", &["dash:"])
+            .await
+            .expect("exact_ver");
+        assert_eq!(
+            peer_cache
+                .set_checked_if_epoch_and_gen(
+                    "dash:exact_r15",
+                    &"fresh-exact-dash".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                    peer_cache.invalidate_epoch(),
+                    Some(&exact_ver),
+                )
+                .await,
+            CheckedSetOutcome::Written
+        );
+        assert_eq!(
+            peer_cache
+                .get::<String>("dash:exact_r15", &["dash:"], Duration::from_secs(30))
+                .await
+                .as_deref(),
+            Some("fresh-exact-dash")
+        );
+
+        // 7c. Concurrent second offline invalidation during flush INCR #1 preserves pending_redis_bump and flushes INCR #2.
+        live_breaker.record_l2_error();
+        live_breaker.record_l2_error();
+        assert!(!live_breaker.has_redis());
+        let (_rm_r15, ok_r15_off) = live_breaker
+            .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("off_1"))
+            .await;
+        assert!(!ok_r15_off);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(live_breaker.has_redis());
+
+        let breaker_for_hook = &live_breaker;
+        let flushed = live_breaker
+            .flush_pending_prefix_bumps_with_hook(&["dash:".to_string()], || async move {
+                breaker_for_hook.record_l2_error();
+                breaker_for_hook.record_l2_error();
+                let _ = breaker_for_hook
+                    .invalidate_prefixes_async_checked(&["dash:".to_string()], Some("off_2"))
+                    .await;
+            })
+            .await;
+        assert!(
+            !flushed,
+            "concurrent second invalidation must keep pending_redis_bump = true"
+        );
+        let ep_after_hook = live_breaker.epochs.get("dash:").map(|e| {
+            (
+                e.confirmed_epoch,
+                e.speculative_epoch,
+                e.pending_redis_bump,
+                e.pending_bump_seq,
+            )
+        });
+        assert!(ep_after_hook.is_some_and(|(conf, spec, pend, _seq)| pend
+            && conf >= 3
+            && spec.is_some_and(|s| s >= conf.saturating_add(1))));
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let ep_conf = ep_after_hook.unwrap().0;
+        let seed_cache = GatewayCache::connect(GatewayCacheConfig {
+            redis_url: Some(redis_url.clone()),
+            key_prefix: live_breaker.key_prefix.clone(),
+            ..GatewayCacheConfig::default()
+        })
+        .await;
+        seed_cache
+            .set(
+                "dash:race_r15",
+                &"stale-at-conf".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+            )
+            .await;
+        assert!(
+            live_breaker
+                .get::<String>("dash:race_r15", &["dash:"], Duration::from_secs(30))
+                .await
+                .is_none(),
+            "post-recovery get must flush INCR #2 past intermediate confirmed epoch"
+        );
+        assert!(
+            live_breaker
+                .epochs
+                .get("dash:")
+                .is_some_and(|e| !e.pending_redis_bump && e.confirmed_epoch >= ep_conf + 1)
         );
     }
 }
