@@ -4740,6 +4740,151 @@ mod tests {
         cvm_srv.abort();
     }
 
+    async fn assert_inbound_gate_log(
+        request_id: &'static str,
+        headers: HeaderMap,
+        raw_body: &'static [u8],
+        status: StatusCode,
+    ) -> (UsageLogRow, serde_json::Value) {
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": true,
+                    "blocked_clients": { "openclaw": true }
+                },
+                "logging": { "mode": "debug" }
+            }),
+            ..MockFleetStore::default()
+        });
+        let log_sink = Arc::new(MockLogSink::default());
+        let runner = FailoverRunner::new(
+            sample_engine_with_claude_vm(),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            log_sink.clone(),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let outcome = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(request_id),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                headers,
+                raw_body: Bytes::from_static(raw_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("k_managed"),
+                    role: CompactString::const_new("user"),
+                    rate_multiplier: 1.0,
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(rendered) = outcome else {
+            panic!("expected immediate response from inbound gate");
+        };
+        assert_eq!(rendered.status, status);
+        let body = serde_json::from_slice(&rendered.body).unwrap();
+
+        let usage_rows = log_sink.usage.lock().unwrap();
+        assert_eq!(usage_rows.len(), 1, "missing usage row for {request_id}");
+        let usage = &usage_rows[0];
+        assert_eq!(usage.request_id, request_id);
+        assert_eq!(usage.status, Some(i32::from(status.as_u16())));
+        assert!(log_sink.attempts.lock().unwrap().is_empty());
+        let debug_rows = log_sink.debug.lock().unwrap();
+        assert_eq!(debug_rows.len(), 1);
+        assert_eq!(debug_rows[0].request_id, request_id);
+        let debug: serde_json::Value = serde_json::from_str(&debug_rows[0].record_json).unwrap();
+        assert_eq!(debug["inbound_body"]["model"], "claude-haiku-4-5");
+        assert_eq!(debug["response"]["status"], status.as_u16());
+        (usage.clone(), body)
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_claude_code_only_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_cco",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "claude_code_only");
+        assert_eq!(usage.final_state.as_deref(), Some("claude_code_only"));
+        assert_eq!(usage.error_code.as_deref(), Some("claude_code_only"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。")
+        );
+        let details: serde_json::Value =
+            serde_json::from_str(usage.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            details["fail_reasons"],
+            serde_json::json!(["invalid_user_id"])
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_blocked_client_rejection() {
+        let (usage, body) = assert_inbound_gate_log(
+            "req_client_blocked",
+            HeaderMap::new(),
+            br#"{"model":"claude-haiku-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"mcp__openclaw__search","input_schema":{"type":"object"}}]}"#,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "blocked_client");
+        assert_eq!(usage.final_state.as_deref(), Some("client_blocked"));
+        assert_eq!(usage.error_code.as_deref(), Some("client_blocked"));
+        assert_eq!(
+            usage.error_message.as_deref(),
+            Some("当前不支持 OpenClaw 客户端调用 Claude 模型。")
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_gate_log_desktop_connection_probe() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 Claude/1.0.0 Electron/35.0.0"),
+        );
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static("2023-06-01"),
+        );
+        let (usage, body) = assert_inbound_gate_log(
+            "req_desktop_probe",
+            headers,
+            br#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"."}]}"#,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(body["content"][0]["text"], "OK");
+        assert_eq!(
+            usage.final_state.as_deref(),
+            Some("desktop-connection-probe")
+        );
+        assert_eq!(usage.via.as_deref(), Some("desktop-connection-probe"));
+        assert_eq!(usage.error_code, None);
+        assert_eq!(usage.error_message, None);
+        assert_eq!(usage.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(usage.attempt_count, Some(0));
+        assert_eq!(usage.upstream_status, None);
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+    }
+
     #[tokio::test]
     async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
         // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;

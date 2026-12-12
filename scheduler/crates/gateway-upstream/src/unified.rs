@@ -5432,9 +5432,26 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::FORBIDDEN, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("client_blocked".to_owned()),
+                                error_code: Some("client_blocked".to_owned()),
+                                error_message: Some(format!(
+                                    "当前不支持 {} 客户端调用 Claude 模型。",
+                                    blocked.label
+                                )),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     InboundGateOutcome::ClaudeDesktopProbe
                         if model_family == ModelFamily::Claude =>
@@ -5452,11 +5469,26 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::OK, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("desktop-connection-probe".to_owned()),
+                                via: Some("desktop-connection-probe".to_owned()),
+                                attempt_count: Some(0),
+                                stop_reason: Some("end_turn".to_owned()),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    InboundGateOutcome::ClaudeCodeOnlyRejected { .. }
+                    InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }
                         if model_family == ModelFamily::Claude =>
                     {
                         let body = Bytes::from(
@@ -5470,9 +5502,29 @@ impl FailoverRunner {
                             }))
                             .unwrap_or_default(),
                         );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            RenderedClientResponse::json(StatusCode::FORBIDDEN, body),
-                        ));
+                        let rendered = RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                        self.record_inbound_gate_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            &inbound.body_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("claude_code_only".to_owned()),
+                                error_code: Some("claude_code_only".to_owned()),
+                                error_message: Some(
+                                    "当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。"
+                                        .to_owned(),
+                                ),
+                                error_details: Some(
+                                    json!({ "fail_reasons": verdict.fail_reasons }).to_string(),
+                                ),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
                     InboundGateOutcome::Allowed { verdict, .. } => {
                         if effective_device_id.is_none() {
@@ -11286,6 +11338,65 @@ impl FailoverRunner {
             self.log_sink().enqueue_attempt(attempt);
         }
         self.log_sink().enqueue_usage(row);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inbound_gate_log(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        log_cfg: ResolvedRequestLog,
+        effective_device_id: Option<&str>,
+        started_at: Instant,
+        inbound_body: &Value,
+        rendered: &RenderedClientResponse,
+        gate_fields: UsageLogRow,
+    ) {
+        if log_cfg.is_off() {
+            return;
+        }
+        let now_ms = self.engine().now_ms();
+        let row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some(log_cfg.as_str().to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            has_tools: Some(i32::from(inbound_body_has_tools(inbound_body))),
+            status: Some(i32::from(rendered.status.as_u16())),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: group_id_for_log(&ctx.api_key),
+            rate_multiplier: Some(ctx.api_key.rate_multiplier),
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            inbound_device_id: session_id_for_log(effective_device_id),
+            reasoning_effort: reasoning_effort_of_inbound(inbound_body).map(str::to_owned),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent: ctx
+                .headers
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            ..gate_fields
+        };
+        self.enqueue_terminal_usage_with_debug(
+            ctx,
+            row,
+            log_cfg,
+            now_ms,
+            Some(inbound_body),
+            None,
+            rendered,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
