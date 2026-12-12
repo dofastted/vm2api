@@ -9,7 +9,7 @@ import { IMAGE_TOOL_MODELS, canonicalImageToolModel } from './image-tool-models.
 const SETTINGS_KEY = 'gpt_model_policy'
 
 /** Generation of the static fallback catalog below. Stored policies without the field are gen 1. */
-export const GPT_SEED_VERSION = 2
+export const GPT_SEED_VERSION = 3
 
 /**
  * Ids each seed generation added over the previous one. The load-time migration touches only
@@ -18,6 +18,7 @@ export const GPT_SEED_VERSION = 2
  */
 const SEED_ADDITIONS = Object.freeze({
   2: Object.freeze(['gpt-6.2-astra', 'gpt-6.2-sol']),
+  3: Object.freeze(['gpt-6.3-astra']),
 })
 
 const CAP_GPT = {
@@ -137,6 +138,7 @@ function normalizeImageTools(raw, base = null) {
 export function seedGptPolicy() {
   const models = {}
   for (const [id, extra] of [
+    ['gpt-6.3-astra', { display_name: 'GPT-6.3 Astra', sort: 61 }],
     ['gpt-6.2-astra', { display_name: 'GPT-6.2 Astra', sort: 62 }],
     ['gpt-6.2-sol', { display_name: 'GPT-6.2 Sol', sort: 63 }],
     ['gpt-6-astra', { display_name: 'GPT-6 Astra', sort: 66 }],
