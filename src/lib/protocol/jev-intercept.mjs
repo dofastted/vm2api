@@ -604,6 +604,7 @@ export function defaultJevConfig() {
     fail_open: true,
     dedup_sec: 60,
     max_state_chars: 16000,
+    bypass_keys: [],
     expand_base64: true,
     strip_reminders: true,
     patterns: [],
@@ -1156,6 +1157,9 @@ export function normalizeJevConfig(raw) {
     expand_base64: raw.expand_base64 !== false,
     strip_reminders: raw.strip_reminders !== false,
     distill_question_removed: raw.distill_question_removed === true,
+    bypass_keys: Array.isArray(raw.bypass_keys)
+      ? raw.bypass_keys.map((k) => String(k || '').trim()).filter(Boolean)
+      : [],
     patterns,
     rules: normalizeRules(raw.rules),
     prescreen: normalizePrescreenConfig(raw.prescreen),
@@ -1503,6 +1507,7 @@ export function applyJevPatch(settings, body = {}) {
             : []
           : current.api_keys,
     patterns: Object.hasOwn(body, 'patterns') ? body.patterns : current.patterns,
+    bypass_keys: Object.hasOwn(body, 'bypass_keys') ? body.bypass_keys : current.bypass_keys,
     rules: Object.hasOwn(body, 'rules') ? body.rules : current.rules,
     prescreen: Object.hasOwn(body, 'prescreen')
       ? {
@@ -1520,6 +1525,14 @@ export function applyJevPatch(settings, body = {}) {
   settings.set(JEV_SETTING, next)
   if (flat || Object.hasOwn(body, 'api_keys') || Object.hasOwn(body, 'api_key')) rearmJevKeys(next)
   return { ok: true, config: publicJevConfig(next) }
+}
+
+export function isJevBypassKey(key, config) {
+  if (!key) return false
+  const c = normalizeJevConfig(config)
+  if (!c.bypass_keys || c.bypass_keys.length === 0) return false
+  const fingerprint = jevKeyFingerprint(key)
+  return c.bypass_keys.includes(fingerprint)
 }
 
 export function policyBlockError(requestId, opts = {}) {

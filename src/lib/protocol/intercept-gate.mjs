@@ -42,6 +42,7 @@ import {
   isJailbreakForceBanHardRule,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
+  isJevBypassKey,
   jevDocument,
   jevAccountInScope,
   jevModelDocument,
@@ -1380,6 +1381,13 @@ export async function evaluateProtocolIntercept({
   const isAutoModeClassifier = classifier?.purpose === 'auto_mode_classifier'
   const geminiScope = isGeminiChannelScope({ channel, inbound, body })
   const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
+
+  const authHeader = headers?.['authorization']
+  const bypassKey = authHeader ? (authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader) : null
+  if (bypassKey && isJevBypassKey(bypassKey, policy?.jev_intercept)) {
+    return pass('jev-bypass', 'bypass')
+  }
+
   const reject = (fields) => block({ deviceId: effectiveIdentity.deviceId, identity: effectiveIdentity, ...fields })
   const interceptOpts = { interceptSession, ctx: bodyCtx }
   let scanPair = null
