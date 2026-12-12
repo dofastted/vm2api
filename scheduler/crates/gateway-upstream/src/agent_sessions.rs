@@ -1163,40 +1163,17 @@ impl AgentSessionClient {
         // `invalid_kernel_response` fail-closed when non-JSON.
         match parsed {
             Some(mut val) => {
+                let effective_status = if status == 0 { 502 } else { status };
                 let observed_model = extract_observed_model(&val).or(initial_model);
                 let raw_result = find_non_stream_result_event(&val);
                 let terminal_usage = raw_result
                     .and_then(|r| extract_agent_session_terminal_usage(r, observed_model));
-                let has_execution_artifacts = raw_result.is_some()
-                    || val
-                        .get("events")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-                    || val.get("usage").is_some_and(Value::is_object)
-                    || val.get("result").is_some_and(|r| !r.is_null())
-                    || val.get("content").is_some_and(|c| !c.is_null())
-                    || val
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .is_some_and(|m| !m.is_empty());
-                let is_pure_error_envelope = val.as_object().is_some_and(|obj| {
-                    obj.get("error").is_some_and(Value::is_object)
-                        && obj
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .is_none_or(|t| t == "error")
-                });
-                let is_local_license_err = val
-                    .get("error")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.starts_with("license_"));
                 let pre_execution_rejection =
-                    is_pure_error_envelope && !has_execution_artifacts && !is_local_license_err;
+                    is_strict_pre_execution_error_envelope(effective_status, &val);
                 rewrite_public_agent_session_in_place(&mut val, public_sid);
                 Ok(AgentSessionDispatchResult::Json(
                     AgentSessionNonStreamResponse {
-                        status: if status == 0 { 502 } else { status },
+                        status: effective_status,
                         headers,
                         body: val,
                         terminal_usage,
@@ -1225,6 +1202,181 @@ impl AgentSessionClient {
                 ))
             }
         }
+    }
+}
+
+/// Extract CRAG license rejection code across all supported wire formats
+/// (aligned with `extractCragLicenseCode` in `src/lib/core/errors.mjs`).
+pub fn extract_crag_license_code(body: &Value) -> Option<CompactString> {
+    let candidates = [
+        body.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str),
+        body.get("error")
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str),
+        body.get("code").and_then(Value::as_str),
+    ];
+    for c in candidates.into_iter().flatten() {
+        let trimmed = c.trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("license_"))
+        {
+            return Some(CompactString::from(trimmed));
+        }
+    }
+    let msg_candidates = [
+        body.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str),
+        body.get("error").and_then(Value::as_str),
+        body.get("message").and_then(Value::as_str),
+        body.get("raw").and_then(Value::as_str),
+    ];
+    for msg in msg_candidates.into_iter().flatten() {
+        if msg
+            .to_ascii_lowercase()
+            .contains("the license or encrypted package is invalid")
+        {
+            return Some(CompactString::const_new("license_invalid"));
+        }
+    }
+    None
+}
+
+fn is_strict_pre_execution_error_envelope(status: u16, val: &Value) -> bool {
+    if !matches!(status, 401 | 402 | 403 | 429 | 503 | 529) {
+        return false;
+    }
+    if extract_crag_license_code(val).is_some() || find_non_stream_result_event(val).is_some() {
+        return false;
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "type" | "error" | "request_id" | "retry_after"))
+    {
+        return false;
+    }
+    if obj.get("type").is_some_and(|v| v.as_str() != Some("error")) {
+        return false;
+    }
+    if obj
+        .get("request_id")
+        .is_some_and(|v| !v.is_string() && !v.is_null())
+    {
+        return false;
+    }
+    if obj
+        .get("retry_after")
+        .is_some_and(|v| !v.is_number() && !v.is_string() && !v.is_null())
+    {
+        return false;
+    }
+    let Some(err_obj) = obj.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    if !err_obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "type" | "code" | "message" | "param" | "details" | "retry_after"
+        )
+    }) {
+        return false;
+    }
+    let code = err_obj
+        .get("code")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let etype = err_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let msg_lower = err_obj
+        .get("message")
+        .and_then(Value::as_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        code.as_str(),
+        "invalid_kernel_response"
+            | "agent_session_incomplete"
+            | "agent_session_stream_error"
+            | "error_during_execution"
+            | "execution_interrupted"
+    ) || matches!(
+        etype.as_str(),
+        "invalid_kernel_response"
+            | "agent_session_incomplete"
+            | "agent_session_stream_error"
+            | "error_during_execution"
+            | "execution_interrupted"
+    ) || msg_lower.contains("execution interrupted")
+        || msg_lower.contains("error_during_execution")
+    {
+        return false;
+    }
+    match status {
+        429 => {
+            matches!(
+                code.as_str(),
+                "rate_limited"
+                    | "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "too_many_requests"
+                    | "usage_limit_reached"
+                    | "quota_exceeded"
+                    | "runtime_queue_full"
+                    | "slot_busy"
+            ) || matches!(etype.as_str(), "rate_limit_error" | "overloaded_error")
+        }
+        529 => {
+            matches!(
+                code.as_str(),
+                "overloaded"
+                    | "overloaded_error"
+                    | "runtime_queue_full"
+                    | "slot_busy"
+                    | "service_unavailable"
+            ) || etype == "overloaded_error"
+        }
+        503 => {
+            matches!(
+                code.as_str(),
+                "overloaded"
+                    | "overloaded_error"
+                    | "runtime_queue_full"
+                    | "slot_busy"
+                    | "service_unavailable"
+                    | "temporarily_unavailable"
+            ) || etype == "overloaded_error"
+        }
+        401 | 403 => {
+            matches!(
+                code.as_str(),
+                "authentication_error"
+                    | "unauthorized"
+                    | "invalid_api_key"
+                    | "permission_error"
+                    | "forbidden"
+                    | "account_disabled"
+                    | "account_suspended"
+                    | "token_expired"
+            ) || matches!(etype.as_str(), "authentication_error" | "permission_error")
+        }
+        402 => {
+            matches!(
+                code.as_str(),
+                "billing_error" | "insufficient_quota" | "quota_exceeded" | "payment_required"
+            ) || etype == "billing_error"
+        }
+        _ => false,
     }
 }
 
@@ -3021,5 +3173,103 @@ mod tests {
         )
         .await;
         assert!(!r_non_json.pre_execution_rejection);
+
+        // 6. 403 CRAG license wire variants: all recognized by `extract_crag_license_code` and
+        //    strictly excluded from `pre_execution_rejection`.
+        let r_lic_type = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "license_invalid", "message": "License check failed" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_lic_type.pre_execution_rejection);
+        assert_eq!(
+            extract_crag_license_code(&r_lic_type.body).as_deref(),
+            Some("license_invalid")
+        );
+
+        let r_lic_top = dispatch_raw_response(
+            "403 Forbidden",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "code": "license_expired",
+                "message": "expired"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_lic_top.pre_execution_rejection);
+        assert_eq!(
+            extract_crag_license_code(&r_lic_top.body).as_deref(),
+            Some("license_expired")
+        );
+
+        let msg_pkg_err = serde_json::json!({
+            "error": { "message": "The license or encrypted package is invalid on host" }
+        });
+        assert_eq!(
+            extract_crag_license_code(&msg_pkg_err).as_deref(),
+            Some("license_invalid")
+        );
+
+        // 7. 503 carrying `modelUsage` + `total_cost_usd` or generic `upstream_error` or unknown extra field:
+        //    strictly fail-closed (`pre_execution_rejection == false`).
+        let r_model_usage = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "overloaded", "message": "execution interrupted" },
+                "modelUsage": {
+                    "claude-sonnet-4-6": { "inputTokens": 120, "outputTokens": 45 }
+                },
+                "total_cost_usd": 0.012
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_model_usage.pre_execution_rejection);
+
+        let r_generic_503 = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "upstream_error", "message": "execution interrupted" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_generic_503.pre_execution_rejection);
+
+        let r_unknown_extra = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "code": "overloaded", "message": "busy" },
+                "extra_exec_field": true
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(!r_unknown_extra.pre_execution_rejection);
+
+        // 8. Explicit pre-execution 503 `overloaded`: allowed (`pre_execution_rejection == true`).
+        let r_explicit_503 = dispatch_raw_response(
+            "503 Service Unavailable",
+            "application/json",
+            serde_json::to_vec(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "overloaded_error", "code": "overloaded", "message": "Overloaded" }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(r_explicit_503.pre_execution_rejection);
     }
 }

@@ -3012,11 +3012,12 @@ async fn handle_agent_sessions_http_inner(
                 parent_pub,
             ))
         });
-    let max_attempts = dp
-        .failover
-        .config()
+    let eff_failover_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let max_attempts = eff_failover_cfg
         .max_account_switches
         .saturating_add(1)
+        .min(eff_failover_cfg.max_total_attempts.max(1))
+        .min(eff_failover_cfg.effective_account_cap())
         .clamp(1, 16);
     let client_ip = extract_client_ip(&parts.headers).map(|s| s.to_string());
     let user_agent = parts
@@ -3478,16 +3479,10 @@ async fn handle_agent_sessions_http_inner(
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .filter(|&n| n > 0);
-                    let is_license_err = err_code_opt
-                        .as_deref()
-                        .is_some_and(|c| c.starts_with("license_"));
-                    if is_license_err {
-                        let _ = guard.release_aborted(Some(
-                            err_code_opt
-                                .as_deref()
-                                .unwrap_or("license_denied")
-                                .to_owned(),
-                        ));
+                    if let Some(lic_code) =
+                        gateway_upstream::extract_crag_license_code(&non_stream.body)
+                    {
+                        let _ = guard.release_aborted(Some(lic_code.to_string()));
                     } else {
                         let _ = guard.release_failure(
                             ReleaseOutcome::Error,
