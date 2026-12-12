@@ -272,6 +272,7 @@ export class ApiKeyCache {
 
     const token = { invalidated: false, promise: null }
     const promise = (async () => {
+      const invEpBefore = typeof this.cache._invalidationEpoch === 'number' ? this.cache._invalidationEpoch : null
       const verBefore =
         this.cache.hasRedis && typeof this.cache.readKeyVersion === 'function'
           ? await this.cache.readKeyVersion(key, [DOMAIN_PREFIX, PREFIX])
@@ -285,17 +286,20 @@ export class ApiKeyCache {
         }
         this.negCache.delete(hash)
         const allowL2 = !this.cache.hasRedis || verBefore != null
-        const wrote = await this.cache.set(key, this._wrap(rec), {
-          ttlMs: this.l2TtlMs,
-          l1TtlMs: this.l1TtlMs,
-          jitter: true,
-          useL2: allowL2,
-          prefixes: [DOMAIN_PREFIX, PREFIX],
-          expectedVersion: verBefore,
-        })
+        const wrote = allowL2
+          ? await this.cache.set(key, this._wrap(rec), {
+              ttlMs: this.l2TtlMs,
+              l1TtlMs: this.l1TtlMs,
+              jitter: true,
+              useL2: true,
+              prefixes: [DOMAIN_PREFIX, PREFIX],
+              expectedVersion: verBefore,
+              expectedInvalidationEpoch: invEpBefore,
+            })
+          : false
         if (allowL2 && wrote !== false && !token.invalidated) {
           this._l2StaleUntil.delete(hash)
-        } else if (!allowL2 || wrote === false) {
+        } else {
           this.markL2Stale(hash)
         }
       }

@@ -1185,6 +1185,30 @@ impl GatewayCache {
         sha1_hex(joined.as_bytes())[..10].to_string()
     }
 
+    fn merge_synced_epoch(
+        &self,
+        prefix: String,
+        ep: u64,
+        fetched_at: Instant,
+        same_inv_epoch: bool,
+    ) {
+        let synced_at = same_inv_epoch.then_some(fetched_at);
+        self.epochs
+            .entry(prefix)
+            .and_modify(|cur| {
+                if ep > cur.epoch {
+                    cur.epoch = ep;
+                    cur.synced_at = synced_at;
+                } else if ep == cur.epoch && same_inv_epoch {
+                    cur.synced_at = Some(fetched_at);
+                }
+            })
+            .or_insert(EpochEntry {
+                epoch: ep,
+                synced_at,
+            });
+    }
+
     async fn sync_epochs_from_redis(&self, prefixes: &[String]) {
         let Some(mut conn) = self.redis_connection() else {
             return;
@@ -1208,6 +1232,7 @@ impl GatewayCache {
         if stale.is_empty() {
             return;
         }
+        let inv_ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let redis_keys: Vec<String> = stale.iter().map(|p| self.epoch_redis_key(p)).collect();
         let vals: Option<Vec<Option<String>>> = self
             .redis_op(async {
@@ -1219,18 +1244,13 @@ impl GatewayCache {
             .await;
         if let Some(vals) = vals {
             let fetched_at = Instant::now();
+            let same_inv_epoch = self.invalidate_epoch.load(Ordering::Acquire) == inv_ep_before;
             for (p, raw) in stale.into_iter().zip(vals.into_iter()) {
                 let ep = raw
                     .as_deref()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
-                self.epochs.insert(
-                    p,
-                    EpochEntry {
-                        epoch: ep,
-                        synced_at: Some(fetched_at),
-                    },
-                );
+                self.merge_synced_epoch(p, ep, fetched_at, same_inv_epoch);
             }
         }
     }
@@ -1510,6 +1530,7 @@ impl GatewayCache {
         for p in &prefixes {
             version_keys.push(self.epoch_redis_key(p));
         }
+        let inv_ep_before = self.invalidate_epoch.load(Ordering::Acquire);
         let vals: Option<Vec<Option<String>>> = self
             .redis_op(async {
                 redis::cmd("MGET")
@@ -1530,15 +1551,10 @@ impl GatewayCache {
             expected_versions.push(n.to_string());
         }
         let fetched_at = Instant::now();
+        let same_inv_epoch = self.invalidate_epoch.load(Ordering::Acquire) == inv_ep_before;
         let mut active = Vec::new();
         for (p, &ep) in prefixes.iter().zip(parsed_nums.iter().skip(1)) {
-            self.epochs.insert(
-                p.clone(),
-                EpochEntry {
-                    epoch: ep,
-                    synced_at: Some(fetched_at),
-                },
-            );
+            self.merge_synced_epoch(p.clone(), ep, fetched_at, same_inv_epoch);
             if ep > 0 {
                 active.push(format!("{p}={ep}"));
             }
@@ -1596,21 +1612,29 @@ impl GatewayCache {
         let Ok(json) = serde_json::to_string(value) else {
             return CheckedSetOutcome::RedisUnavailable;
         };
-        {
-            let _g = self.l1_invalidation_gate.lock();
-            if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+        if l2_ttl.is_zero() || !self.has_redis() {
+            let is_fresh = {
+                let _g = self.l1_invalidation_gate.lock();
+                if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
+                    self.set_l1_raw(key, json, l1_ttl);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !is_fresh {
                 return CheckedSetOutcome::StaleGeneration;
             }
-            self.set_l1_raw(key, json.clone(), l1_ttl);
-        }
-        if l2_ttl.is_zero() || !self.is_redis_configured() {
-            return CheckedSetOutcome::Written;
+            return if !l2_ttl.is_zero() && self.is_redis_configured() {
+                CheckedSetOutcome::RedisUnavailable
+            } else {
+                CheckedSetOutcome::Written
+            };
         }
         let Some(ver) = expected_version else {
             return CheckedSetOutcome::RedisUnavailable;
         };
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-            self.delete_l1(key);
             return CheckedSetOutcome::StaleGeneration;
         }
         let Some(mut conn) = self.redis_connection() else {
@@ -1632,23 +1656,28 @@ impl GatewayCache {
             })
             .await;
         match set_res {
-            Some(0) => {
-                self.delete_l1(key);
-                CheckedSetOutcome::StaleGeneration
-            }
+            Some(0) => CheckedSetOutcome::StaleGeneration,
             None => {
                 if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
                     let _ = self.invalidate_key_checked(key, extra_prefixes).await;
                 }
-                self.delete_l1(key);
                 CheckedSetOutcome::RedisUnavailable
             }
             Some(_) => {
-                if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
+                let is_fresh = {
+                    let _g = self.l1_invalidation_gate.lock();
+                    if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
+                        self.set_l1_raw(key, json, l1_ttl);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_fresh {
+                    CheckedSetOutcome::Written
+                } else {
                     let _ = self.invalidate_key_checked(key, extra_prefixes).await;
                     CheckedSetOutcome::StaleGeneration
-                } else {
-                    CheckedSetOutcome::Written
                 }
             }
         }
@@ -1662,6 +1691,20 @@ impl GatewayCache {
     /// Invalidate a single exact key in L1 and delete in L2 Redis with generation bump,
     /// re-evicting L1 after Redis DEL so concurrent L2->L1 backfills during the DEL window cannot survive.
     pub async fn invalidate_key_checked(&self, key: &str, extra_prefixes: &[&str]) -> bool {
+        self.invalidate_key_checked_with_hook(key, extra_prefixes, |_attempt| async {})
+            .await
+    }
+
+    async fn invalidate_key_checked_with_hook<F, Fut>(
+        &self,
+        key: &str,
+        extra_prefixes: &[&str],
+        mut before_eval: F,
+    ) -> bool
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         self.delete_l1(key);
         self.delete_neg_cached(key);
         if let Some(hash) = key.strip_prefix("apikey:auth:") {
@@ -1680,13 +1723,14 @@ impl GatewayCache {
             let gen_key = self.gen_redis_key(key);
             let script = invalidate_key_with_gen_script();
             let mut ok = false;
-            for _attempt in 0..3 {
+            for attempt in 0..3 {
                 let Some(mut conn) = self.redis_connection() else {
                     break;
                 };
                 let Some(ver) = self.read_key_version(key, extra_prefixes).await else {
                     break;
                 };
+                before_eval(attempt).await;
                 let mut del_keys = Vec::with_capacity(3);
                 del_keys.push(ver.rkey.clone());
                 if !del_keys.contains(&raw_rkey) {
@@ -2706,6 +2750,174 @@ mod tests {
                 .get::<String>(key3, &["apikey:", "apikey:auth:"], Duration::from_secs(30))
                 .await
                 .is_none()
+        );
+
+        // 4. Delayed MGET does not roll back a newer local epoch in `cache.epochs`.
+        cache.epochs.insert(
+            "apikey:".to_string(),
+            EpochEntry {
+                epoch: 99,
+                synced_at: Some(Instant::now()),
+            },
+        );
+        let mono_ver = cache
+            .read_key_version("apikey:auth:mono_1", &["apikey:", "apikey:auth:"])
+            .await
+            .expect("mono_ver");
+        let apikey_idx = mono_ver
+            .version_keys
+            .iter()
+            .position(|k| k == &cache.epoch_redis_key("apikey:"))
+            .expect("apikey epoch key present");
+        let live_ep: u64 = mono_ver.expected_versions[apikey_idx].parse().unwrap();
+        assert!(live_ep < 99, "MGET must capture live Redis epoch (< 99)");
+        assert_eq!(
+            cache.epochs.get("apikey:").map(|e| e.epoch),
+            Some(99),
+            "read_key_version must not roll back a higher local epoch"
+        );
+        cache.epochs.remove("apikey:");
+
+        // 5. Guarded set never publishes unverified entry into L1 when Redis rejects or is unavailable.
+        let guard_key = "apikey:auth:guard_l1_only_after_ok";
+        let none_outcome = cache
+            .set_checked_if_epoch_and_gen(
+                guard_key,
+                &"unverified-none".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                cache.invalidate_epoch(),
+                None,
+            )
+            .await;
+        assert_eq!(none_outcome, CheckedSetOutcome::RedisUnavailable);
+        assert!(cache.get_l1::<String>(guard_key).is_none());
+
+        let stale_outcome = cache
+            .set_checked_if_epoch_and_gen(
+                key3,
+                &"unverified-stale".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["apikey:", "apikey:auth:"],
+                cache.invalidate_epoch(),
+                Some(&stale_ver3),
+            )
+            .await;
+        assert_eq!(stale_outcome, CheckedSetOutcome::StaleGeneration);
+        assert!(cache.get_l1::<String>(key3).is_none());
+
+        // 6. Real Redis -1 retry success (1 mismatch -> attempt 2 succeeds) & 3-attempt exhaustion.
+        let retry_ok_key = "apikey:auth:hook_retry_ok";
+        let ep_key_name = cache.epoch_redis_key("apikey:");
+        let mut hook_attempts_a = 0usize;
+        let cache_ref = &cache;
+        let retry_res = cache
+            .invalidate_key_checked_with_hook(
+                retry_ok_key,
+                &["apikey:", "apikey:auth:"],
+                |attempt| {
+                    hook_attempts_a += 1;
+                    let ep_k = ep_key_name.clone();
+                    async move {
+                        if attempt == 0 {
+                            if let Some(mut c) = cache_ref.redis_connection() {
+                                let _: i64 = redis::cmd("INCR")
+                                    .arg(&ep_k)
+                                    .query_async(&mut c)
+                                    .await
+                                    .expect("incr on attempt 0");
+                            }
+                            if let Some(new_ver) = cache_ref
+                                .read_key_version(retry_ok_key, &["apikey:", "apikey:auth:"])
+                                .await
+                                && let Some(mut c2) = cache_ref.redis_connection()
+                            {
+                                let _: () = redis::cmd("SET")
+                                    .arg(&new_ver.rkey)
+                                    .arg("\"new-epoch-stale\"")
+                                    .arg("PX")
+                                    .arg(30_000u64)
+                                    .query_async(&mut c2)
+                                    .await
+                                    .expect("seed new-epoch entry");
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+        assert!(
+            retry_res,
+            "invalidate must recover after a single -1 mismatch"
+        );
+        assert_eq!(hook_attempts_a, 2);
+        assert!(
+            cache
+                .get::<String>(
+                    retry_ok_key,
+                    &["apikey:", "apikey:auth:"],
+                    Duration::from_secs(30)
+                )
+                .await
+                .is_none(),
+            "retry attempt 2 must delete the new-epoch Redis entry"
+        );
+
+        let exhaust_key = "apikey:auth:hook_retry_exhaust";
+        let exhaust_ver = cache
+            .read_key_version(exhaust_key, &["apikey:", "apikey:auth:"])
+            .await
+            .expect("exhaust_ver");
+        assert_eq!(
+            cache
+                .set_checked_if_epoch_and_gen(
+                    exhaust_key,
+                    &"keep-on-exhaust".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["apikey:", "apikey:auth:"],
+                    cache.invalidate_epoch(),
+                    Some(&exhaust_ver),
+                )
+                .await,
+            CheckedSetOutcome::Written
+        );
+        let mut hook_attempts_b = 0usize;
+        let exhaust_res = cache
+            .invalidate_key_checked_with_hook(
+                exhaust_key,
+                &["apikey:", "apikey:auth:"],
+                |_attempt| {
+                    hook_attempts_b += 1;
+                    let ep_k = ep_key_name.clone();
+                    async move {
+                        if let Some(mut c) = cache_ref.redis_connection() {
+                            let _: i64 = redis::cmd("INCR")
+                                .arg(&ep_k)
+                                .query_async(&mut c)
+                                .await
+                                .expect("incr on every attempt");
+                        }
+                    }
+                },
+            )
+            .await;
+        assert!(
+            !exhaust_res,
+            "invalidate must fail closed (false) after 3 consecutive -1 mismatches"
+        );
+        assert_eq!(hook_attempts_b, 3);
+        let kept_raw: Option<String> = redis::cmd("GET")
+            .arg(&exhaust_ver.rkey)
+            .query_async(&mut raw_conn)
+            .await
+            .expect("raw get after 3 mismatches");
+        assert_eq!(
+            kept_raw.as_deref(),
+            Some("\"keep-on-exhaust\""),
+            "every aborted -1 attempt must preserve the live Redis key"
         );
     }
 }

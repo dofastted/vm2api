@@ -2148,6 +2148,158 @@ return g
     sharedRedis.set = rSetBefore
     assert.equal(akA.getSync('hash_putsync_l1_only').hit, true)
     assert.equal(unguardedL2Writes, 0, 'putSync must not perform unguarded fire-and-forget L2 writes')
+
+    // 7. Delayed readKeyVersion MGET must never roll back a newer local _epochs entry
+    const clientC = attachMockRedis(new MultiTierCacheClient({ redisConfig: null }), sharedRedis)
+    const akC = new ApiKeyCache(clientC, { ttlMs: 30_000 })
+    try {
+      const epKey = clientC._epochRedisKey('apikey:')
+      await sharedRedis.set(epKey, '1')
+      const origMget = clientC.redis.mget.bind(clientC.redis)
+      let releaseDelayedMget
+      const delayedGate = new Promise((r) => {
+        releaseDelayedMget = r
+      })
+      clientC.redis.mget = async (...keys) => {
+        const res = await origMget(...keys)
+        await delayedGate
+        return res
+      }
+      const delayedVerP = clientC.readKeyVersion('apikey:auth:delayed_mono', ['apikey:', 'apikey:auth:'])
+      await new Promise((r) => setImmediate(r))
+      clientC._handleRemoteInvalidation(
+        JSON.stringify({
+          origin: clientA.instanceId,
+          keys: [],
+          prefixes: ['apikey:'],
+          epochs: { 'apikey:': 3 },
+        }),
+      )
+      await sharedRedis.set(epKey, '3')
+      releaseDelayedMget()
+      const delayedVer = await delayedVerP
+      clientC.redis.mget = origMget
+      assert.ok(delayedVer)
+      assert.equal(
+        clientC._epochs.get('apikey:')?.epoch,
+        3,
+        'delayed MGET reply must not overwrite newer local epoch 3 with stale epoch 1',
+      )
+      const resolvedAfter = await clientC.resolveRedisKey('apikey:auth:delayed_mono', ['apikey:', 'apikey:auth:'])
+      assert.notEqual(resolvedAfter, delayedVer.rKey, 'lookup must resolve epoch 3, not stale epoch 1')
+
+      // 8. Guarded set() must not expose unverified L1 while SET_IF_GEN_LUA is in flight
+      const pendKey = 'apikey:auth:guarded_pending_l1'
+      const pendVer = await clientC.readKeyVersion(pendKey, ['apikey:', 'apikey:auth:'])
+      const origEvalPend = clientC.redis.eval.bind(clientC.redis)
+      let releasePendingSet
+      let forceRejectSet = false
+      clientC.redis.eval = async (script, numKeys, ...rest) => {
+        if (script.includes("redis.call('SET', KEYS[1]")) {
+          await new Promise((r) => {
+            releasePendingSet = r
+          })
+          if (forceRejectSet) return 0
+        }
+        return origEvalPend(script, numKeys, ...rest)
+      }
+      const rejectP = clientC.set(
+        pendKey,
+        { v: 'stale_pend' },
+        {
+          prefixes: ['apikey:', 'apikey:auth:'],
+          expectedVersion: pendVer,
+        },
+      )
+      await new Promise((r) => setImmediate(r))
+      assert.equal(clientC.l1.get(pendKey).hit, false, 'L1 must remain empty while guarded SET is pending')
+      forceRejectSet = true
+      releasePendingSet()
+      assert.equal(await rejectP, false)
+      assert.equal(clientC.l1.get(pendKey).hit, false, 'L1 must remain empty after guarded SET rejection')
+
+      forceRejectSet = false
+      const invRaceP = clientC.set(
+        pendKey,
+        { v: 'race_inv_pend' },
+        {
+          prefixes: ['apikey:', 'apikey:auth:'],
+          expectedVersion: await clientC.readKeyVersion(pendKey, ['apikey:', 'apikey:auth:']),
+        },
+      )
+      await new Promise((r) => setImmediate(r))
+      clientC._handleRemoteInvalidation(JSON.stringify({ origin: clientA.instanceId, keys: [pendKey], prefixes: [] }))
+      releasePendingSet()
+      assert.equal(await invRaceP, false, 'concurrent invalidation during SET_IF_GEN_LUA must fail guarded set')
+      assert.equal(clientC.l1.get(pendKey).hit, false, 'L1 must remain empty on concurrent invalidation')
+
+      clientC.redis.eval = origEvalPend
+      const okSetRes = await clientC.set(
+        pendKey,
+        { v: 'confirmed' },
+        {
+          prefixes: ['apikey:', 'apikey:auth:'],
+          expectedVersion: await clientC.readKeyVersion(pendKey, ['apikey:', 'apikey:auth:']),
+        },
+      )
+      assert.equal(okSetRes, true)
+      assert.equal(clientC.l1.get(pendKey).hit, true, 'L1 is populated only after guarded SET confirmation')
+
+      // 9. Drive clientC.invalidate() directly through -1 retry success AND 3-attempt exhaustion
+      const retryKey = 'apikey:auth:inv_retry_ok'
+      await akC.get('inv_retry_ok', async () => ({ id: 'kr_ok', status: 'active' }))
+      let retryEvalCalls = 0
+      const origEvalRetry = clientC.redis.eval.bind(clientC.redis)
+      clientC.redis.eval = async (script, numKeys, ...rest) => {
+        if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
+          retryEvalCalls += 1
+          if (retryEvalCalls === 1) {
+            await sharedRedis.incr(epKey)
+            clientC.l1.clear()
+            // Populate under the new bumped epoch before Lua checks expected_epochs -> triggers real -1
+            const newVer = await clientC.readKeyVersion(retryKey, ['apikey:', 'apikey:auth:'])
+            await origEvalRetry(
+              `for i = 2, #KEYS do local cur = redis.call('GET', KEYS[i]) or '0'; if cur ~= ARGV[i + 1] then return 0 end end; redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2])); return 1`,
+              1 + newVer.versionKeys.length,
+              newVer.rKey,
+              ...newVer.versionKeys,
+              JSON.stringify({ __v: 1, data: { id: 'kr_ok', status: 'stale_new_epoch' } }),
+              '30000',
+              ...newVer.expectedVersions,
+            )
+          }
+        }
+        return origEvalRetry(script, numKeys, ...rest)
+      }
+      const resRetryOk = await clientC.invalidate({ keys: [retryKey], extraPrefixes: ['apikey:', 'apikey:auth:'] })
+      clientC.redis.eval = origEvalRetry
+      assert.equal(retryEvalCalls, 2, 'invalidate() must retry after -1 epoch mismatch and succeed on attempt 2')
+      assert.equal(resRetryOk.l2Ok, true)
+      assert.equal((await clientC.get(retryKey, { prefixes: ['apikey:', 'apikey:auth:'] })).hit, false)
+
+      const exhaustKey = 'apikey:auth:inv_retry_exhaust'
+      const emittedEvents = []
+      clientC.onInvalidate((ev) => emittedEvents.push(ev))
+      let exhaustEvalCalls = 0
+      clientC.redis.eval = async (script, numKeys, ...rest) => {
+        if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
+          exhaustEvalCalls += 1
+          await sharedRedis.incr(epKey)
+        }
+        return origEvalRetry(script, numKeys, ...rest)
+      }
+      const resExhaust = await clientC.invalidate({ keys: [exhaustKey], extraPrefixes: ['apikey:', 'apikey:auth:'] })
+      clientC.redis.eval = origEvalRetry
+      assert.equal(exhaustEvalCalls, 3, 'invalidate() must stop after 3 -1 mismatches')
+      assert.equal(resExhaust.l2Ok, false)
+      assert.equal(akC.isL2Bypassed('inv_retry_exhaust'), true)
+      assert.equal(
+        emittedEvents.some((ev) => Array.isArray(ev.bypass_l2_keys) && ev.bypass_l2_keys.includes(exhaustKey)),
+        true,
+      )
+    } finally {
+      await clientC.close()
+    }
   } finally {
     await clientA.close()
     await clientB.close()

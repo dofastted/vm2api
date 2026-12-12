@@ -864,6 +864,16 @@ export class MultiTierCacheClient {
     return [...out].sort()
   }
 
+  _mergeSyncedEpoch(prefix, ep, fetchedAt, sameInvEpoch) {
+    const cur = this._epochs.get(prefix)
+    const syncedAt = sameInvEpoch ? fetchedAt : 0
+    if (!cur || ep > cur.epoch) {
+      this._epochs.set(prefix, { epoch: ep, syncedAt })
+    } else if (ep === cur.epoch && sameInvEpoch) {
+      this._epochs.set(prefix, { epoch: ep, syncedAt: Math.max(cur.syncedAt || 0, fetchedAt) })
+    }
+  }
+
   async _syncEpochsFromRedis(prefixes) {
     if (!this.hasRedis || !prefixes.length) return
     const now = Date.now()
@@ -877,15 +887,17 @@ export class MultiTierCacheClient {
     }
     if (!stale.length) return
     try {
+      const invEpBefore = this._invalidationEpoch
       const rKeys = stale.map((p) => this._epochRedisKey(p))
       const vals = await this.redis.mget(...rKeys)
       this._recordRedisSuccess()
       const fetchedAt = Date.now()
+      const sameInvEpoch = this._invalidationEpoch === invEpBefore
       for (let i = 0; i < stale.length; i += 1) {
         const p = stale[i]
         const raw = Array.isArray(vals) ? vals[i] : null
         const ep = Math.max(0, Number.parseInt(String(raw ?? '0'), 10) || 0)
-        this._epochs.set(p, { epoch: ep, syncedAt: fetchedAt })
+        this._mergeSyncedEpoch(p, ep, fetchedAt, sameInvEpoch)
       }
     } catch {
       this._recordRedisFailure()
@@ -932,6 +944,7 @@ export class MultiTierCacheClient {
       return { rKey: `${this.prefix}${key}`, versionKeys: [], expectedVersions: [] }
     }
     try {
+      const invEpBefore = this._invalidationEpoch
       const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
       const versionKeys = [`${this.prefix}gen:${key}`, ...prefixes.map((p) => this._epochRedisKey(p))]
       const vals = await this.redis.mget(...versionKeys)
@@ -942,10 +955,11 @@ export class MultiTierCacheClient {
         return String(Number.isFinite(n) && n >= 0 ? n : 0)
       })
       const fetchedAt = Date.now()
+      const sameInvEpoch = this._invalidationEpoch === invEpBefore
       const active = []
       for (let i = 0; i < prefixes.length; i += 1) {
         const ep = Number.parseInt(expectedVersions[i + 1], 10) || 0
-        this._epochs.set(prefixes[i], { epoch: ep, syncedAt: fetchedAt })
+        this._mergeSyncedEpoch(prefixes[i], ep, fetchedAt, sameInvEpoch)
         if (ep > 0) active.push(`${prefixes[i]}=${ep}`)
       }
       const tag = active.length ? crypto.createHash('sha1').update(active.join('|')).digest('hex').slice(0, 10) : ''
@@ -1120,6 +1134,7 @@ export class MultiTierCacheClient {
       prefixes = null,
       expectedGen = null,
       expectedVersion = null,
+      expectedInvalidationEpoch = null,
     } = {},
   ) {
     if (!this.enabled) return false
@@ -1128,13 +1143,34 @@ export class MultiTierCacheClient {
       l1TtlMs != null
         ? Math.min(effectiveTtl > 0 ? effectiveTtl : Infinity, this._applyJitter(l1TtlMs, 0, jitter))
         : effectiveTtl
-    this.l1.set(key, value, effectiveL1Ttl)
+    const isGuarded = expectedVersion != null || expectedGen != null
+    const invEp = expectedInvalidationEpoch != null ? expectedInvalidationEpoch : this._invalidationEpoch
+
+    if (!isGuarded) {
+      this.l1.set(key, value, effectiveL1Ttl)
+      if (useL2 && this.hasRedis && effectiveTtl > 0) {
+        try {
+          const encoded = JSON.stringify(value)
+          const rKey = await this.resolveRedisKey(key, prefixes)
+          if (!this.hasRedis) return false
+          await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
+          this._recordRedisSuccess()
+          return true
+        } catch {
+          this._recordRedisFailure()
+          return false
+        }
+      }
+      return true
+    }
+
+    if (this._invalidationEpoch !== invEp) return false
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
       try {
         const encoded = JSON.stringify(value)
-        if ((expectedVersion != null || expectedGen != null) && typeof this.redis.eval === 'function') {
+        if (typeof this.redis.eval === 'function') {
           const rKey = expectedVersion ? expectedVersion.rKey : await this.resolveRedisKey(key, prefixes)
-          if (!this.hasRedis) return false
+          if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
           const versionKeys = expectedVersion ? expectedVersion.versionKeys : [`${this.prefix}gen:${key}`]
           const expectedVals = expectedVersion ? expectedVersion.expectedVersions : [String(expectedGen)]
           const res = await this.redis.eval(
@@ -1148,24 +1184,27 @@ export class MultiTierCacheClient {
           )
           this._recordRedisSuccess()
           if (Number(res) !== 1) {
-            this.l1.delete(key)
             return false
           }
-          return true
+        } else {
+          const rKey = await this.resolveRedisKey(key, prefixes)
+          if (!this.hasRedis || this._invalidationEpoch !== invEp) return false
+          await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
+          this._recordRedisSuccess()
         }
-        const rKey = await this.resolveRedisKey(key, prefixes)
-        if (!this.hasRedis) return false
-        await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
-        this._recordRedisSuccess()
+        if (this._invalidationEpoch !== invEp) {
+          await this.invalidate({ keys: [key], extraPrefixes: prefixes, broadcast: false }).catch(() => {})
+          return false
+        }
+        this.l1.set(key, value, effectiveL1Ttl)
         return true
       } catch {
         this._recordRedisFailure()
-        if (expectedVersion != null || expectedGen != null) {
-          this.l1.delete(key)
-        }
         return false
       }
     }
+    if (this._invalidationEpoch !== invEp) return false
+    this.l1.set(key, value, effectiveL1Ttl)
     return true
   }
 
