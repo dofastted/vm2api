@@ -143,6 +143,9 @@ function clearLocalSessionStatePaths(slotDir) {
 function wipeLocalSlotCredentialPaths(slotDir) {
   if (!slotDir) return []
   const targets = [
+    ['panel_credentials', path.join(slotDir, 'panel-credentials.json')],
+    ['panel_credentials_lock', path.join(slotDir, 'panel-credentials.json.lock')],
+    ['panel_refresh_attempt', path.join(slotDir, 'panel-credentials.json.refresh-attempt')],
     ['credentials', path.join(slotDir, 'cli-home', '.claude', 'credentials.json')],
     ['credentials_alias', path.join(slotDir, 'cli-home', '.claude', '.credentials.json')],
     ['claude_profile', path.join(slotDir, 'cli-home', '.claude', '.claude.json')],

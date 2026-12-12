@@ -1,8 +1,8 @@
 # OAuth 凭证生命周期
 
-**面板是 OAuth 凭证的唯一权威真值源（Panel SSOT）**：活票只由控制面读写 `vms/<id>/cli-home/.claude/credentials.json`（含 `.refresh-attempt` 尝试日志），`vm.json` 与 SQLite 只存脱敏元数据。所有换票与 OAuth 探活（`refresh`、`usage`、`profile`、`models`、`count-tokens`、`reset-status`、`reset-redeem`）全部由**控制面本机的 `bin/kin-worker`** 经目标槽位绑定出口发出（保持 Go Chrome TLS 指纹与出口隔离），**不再通过 `docker exec` / `kin-guest-exec` 在槽内换票，也绝不从槽位反向拉取凭证**。
+**面板是 OAuth 凭证的唯一权威真值源（Panel SSOT）**：本地出口槽的活票由控制面写在宿主机专用的 `vms/<id>/panel-credentials.json`（含同路径 `.refresh-attempt` 尝试日志），其它槽兼容原有 `cli-home/.claude/credentials.json`；`vm.json` 与 SQLite 只存脱敏元数据。所有换票与 OAuth 探活（`refresh`、`usage`、`profile`、`models`、`count-tokens`、`reset-status`、`reset-redeem`）全部由**控制面本机的 `bin/kin-worker`** 经目标槽位绑定出口发出（保持 Go Chrome TLS 指纹与出口隔离），**不再通过 `docker exec` / `kin-guest-exec` 在槽内换票，也绝不从槽位反向拉取凭证**。
 
-槽位（本地 Docker、Custom-EROFS KVM、远端 SSH 节点、macOS 原生节点）只接收控制面的**单向只读投影**（本地 `0444`、远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`，并配相对软链接 `.credentials.json -> credentials.json`），且 Go `kin-worker` 的非 `refresh` 子命令严格只读、禁止隐式轮换 RT。
+槽位（本地 Docker、Custom-EROFS KVM、远端 SSH 节点、macOS 原生节点）只接收控制面的**单向只读投影**（本地 `0444`、远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`，并配相对软链接 `.credentials.json -> credentials.json`）；`px-local` 投影额外删除 refresh token，只保留 access credential 与公开元数据。Go `kin-worker` 的非 `refresh` 子命令严格只读、禁止隐式轮换 RT。
 
 ```text
 sessionKey（默认 Setup Token）或授权码
@@ -13,7 +13,8 @@ sessionKey（默认 Setup Token）或授权码
    │ 换票后两条路同一后续：profile → eval（bearer 分区）→ roles → first-token date → eval（套餐字段）→ bootstrap（entrypoint=sdk-cli&model=claude-opus-5-5）
    │ 控制面接收完整凭证，不在 helper 返回后再次 bootstrap 或套一层代理
    ▼
-控制面 vms/<id>/cli-home/.claude/credentials.json   ← 唯一权威活票（含 account_uuid / org_uuid，不含 email）
+控制面 vms/<id>/panel-credentials.json（px-local）   ← 宿主机专用权威活票（0600，不含 email）
+   │ access-only 投影到 cli-home/.claude/credentials.json（0444，槽内可读）
    │ 控制面本机 `bin/kin-worker oauth refresh`（经槽绑定出口 hostProxyUrlForVm）
    │ 成功后重封 0444 + 更新 vm.json 元数据 + 单向只读投影到槽位（slotHost.syncCredentials）
    ▼
@@ -36,9 +37,9 @@ commitImportedOauth → 仅完整 OAuth 运行模式排队官方 Claude Code 初
 | Claude Code OAuth（默认） | 账号面板 → OAuth → Claude Code 授权 | 打开专用终端，VM 内原生 `claude auth login` 生成链接并处理回调；面板保存并同步结果。登录本身不再设 wall-clock 上限（用户节奏），凭证落盘由 180 秒 commit deadline 兜底（`KIN_LOGIN_COMMIT_DEADLINE_MS`）。 |
 | 通用授权链接 | `POST /api/panel/vms/:id/oauth/generate-auth-url` | Setup Token 面板默认入口（Cookie 保留备选）。CAI 与 Setup Token 都走面板 PKCE 的 CAI 授权链接（`claude.com/cai/oauth/authorize`）；两个 flavor 均申请完整 6 项浏览器 OAuth scope（含 `org:create_api_key` 与 `user:profile`，与官方 CLI `ALL_OAUTH_SCOPES` 对齐），换票都不请求 `expires_in`，经 `platform.claude.com/v1/oauth/token` 拿到短效活票并跑完同一套 6 跳开通序列，Setup Token 落盘为 `mode=setup-token`（`oauth_registration=console`，不跑官方初装）。要求绑定可用出口。 |
 
-正式凭证的 access/refresh 写入 `credentials.json`（不含 email，同步时也排除 email）；导入时文档顶层和 `claudeAiOauth` 都写 `kinGeneration`，文件仍是 `0444`。`vm.json` / DB 只留 `has_access` / `has_refresh` / email / expiry / generation。
+正式凭证不含 email；导入时文档顶层和 `claudeAiOauth` 都写 `kinGeneration`。本地出口的 access/refresh 写入宿主机 `panel-credentials.json`（`0600`），槽内 `credentials.json`（`0444`）删除 refresh token；`vm.json` / DB 只留 `has_access` / `has_refresh` / email / expiry / generation。
 
-远端与 KVM Claude 槽均以**控制面面板的 `credentials.json` 为唯一真值源**。每次导入、控制面刷新、认证方式变更以及槽位启动/重载，均通过 `slotHost(vm).syncCredentials` / `reconcileSlotCredentials` 单向推送只读副本（远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`），并维护 `.credentials.json -> credentials.json` 同目录相对软链接；**绝不回拉槽位文件覆盖面板，也不采纳槽内原生 CLI 写出的独立 `.credentials.json`**。对已运行的槽，启用的 `credential_refresh` 巡检也会检查链接（默认每 300 秒），不等令牌到期，不读取令牌内容、不额外换票、不重启槽。巡检快照的 `link_failures` 单列未修复的槽，与换票结果分开。
+远端与 KVM Claude 槽均以**控制面面板凭证为唯一真值源**。本地出口存在 `panel-credentials.json` 时以它为权威，其余兼容 `credentials.json`。每次导入、控制面刷新、认证方式变更以及槽位启动/重载，均通过 `slotHost(vm).syncCredentials` / `reconcileSlotCredentials` 单向推送只读副本（远端 SFTP `0400`、KVM Guest `0440 root:<slot-gid>`），并维护 `.credentials.json -> credentials.json` 同目录相对软链接；**绝不回拉槽位文件覆盖面板，也不采纳槽内原生 CLI 写出的独立 `.credentials.json`**。对已运行的槽，启用的 `credential_refresh` 巡检也会检查链接（默认每 300 秒），不等令牌到期，不读取令牌内容、不额外换票、不重启槽。巡检快照的 `link_failures` 单列未修复的槽，与换票结果分开。
 
 粘贴码换票规则：`POST /api/panel/vms/:id/oauth/exchange-code` 支持粘贴 `code#state` 或完整 `https://platform.claude.com/oauth/code/callback?code=...&state=...` 回调链接（误粘 `/oauth/authorize` 授权链接本身会报 400）。CAI 只将上游返回的 `state` 作为 token 请求的 `state`（只有 code 时不发送 `state`）；Setup Token 校验回调 `state` 与会话一致并携带会话 `state` 换票。Claude Code 由原生客户端保存 PKCE，面板将完整授权码交给原进程处理。
 
@@ -81,9 +82,9 @@ SSH 扩展槽同样由控制面经绑定出口换票。拿到授权后，提交�
 1. 推理临期、定期 `credential_refresh` 巡检、非 refresh 探活临期预检或面板「刷新凭证」触发控制面换票。
 2. access 到期前 5 分钟进入刷新窗口（定期巡检提前 15 分钟）；未进窗口则只读现票。新票未过期，导入后不强制 refresh。
 3. 控制面进程内按槽位串行锁（`withCredentialRefreshLock`）+ Go `kin-worker` 凭证文件锁（`.lock`）与尝试日志（`--attempt-guard`）双重防护。
-4. 锁内重读控制面 `credentials.json` 与 generation，二次确认仍需刷新。
+4. 锁内重读控制面权威凭证（本地出口为 `panel-credentials.json`）与 generation，二次确认仍需刷新。
 5. refresh 必须经目标 VM 绑定的出口（`hostProxyUrlForVm`：绑定 SOCKS5、本地 `px-local`，或集群/macOS 节点回环 SSH SOCKS5），未绑定或被封出口一律 fail closed（`proxy_required`）。
-6. 成功后原子写控制面 `credentials.json`，重封 `0444` 并修复相对软链接、脱敏回写 `vm.json`，再单向只读投影至目标槽位（投影失败返回可重试 `credential_sync_failed`，保留控制面新票不重放旧 RT）。
+6. 成功后原子写控制面权威凭证；本地出口保持宿主文件 `0600`，删除 refresh token 后重封槽位投影 `0444` 并修复相对软链接。随后脱敏回写 `vm.json`、单向同步目标槽位（投影失败返回可重试 `credential_sync_failed`，保留控制面新票不重放旧 RT）。
 7. context/deadline 已取消的迟到响应不得落盘。
 8. `invalid_grant` 先重读 generation，识别其他路径已完成的竞争刷新。
 9. 上游 401 **不** force-refresh（端点拒票 ≠ 过期；硬刷会把还能用的 grant 烧成 `invalid_grant`）。

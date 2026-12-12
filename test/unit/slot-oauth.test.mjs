@@ -3,7 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
+import {
+  panelWorkerCredentialPath,
+  readWorkerCredentialFile,
+  writeWorkerCredentialFile,
+} from '../../src/lib/oauth/oauth-credentials.mjs'
 import {
   buildPanelOauthConfig,
   resolvePanelOauthEgress,
@@ -162,11 +166,22 @@ test('runSlotOauth includes --force only when requested and seals + projects cre
   const vmPath = path.join(root, 'vms', `${localProxyVm.id}.json`)
   fs.writeFileSync(vmPath, JSON.stringify({ ...localProxyVm, claude: {} }))
   const credFile = path.join(homeDir, '.claude', 'credentials.json')
+  const panelCredFile = panelWorkerCredentialPath(homeDir)
+  writeWorkerCredentialFile(
+    homeDir,
+    {
+      access_token: 'at-initial',
+      refresh_token: 'rt-initial',
+      expires_at: Date.now() + 3600_000,
+    },
+    { vm: localProxyVm },
+  )
   const calls = []
   const synced = []
-  const runWorker = async (argv) => {
+  const runWorker = async (argv, { panelConfig }) => {
     calls.push(argv)
-    const tmp = `${credFile}.${calls.length}.tmp`
+    assert.equal(panelConfig.credential_path, panelCredFile)
+    const tmp = `${panelCredFile}.${calls.length}.tmp`
     fs.writeFileSync(
       tmp,
       JSON.stringify({
@@ -179,8 +194,8 @@ test('runSlotOauth includes --force only when requested and seals + projects cre
       }),
       { mode: 0o600 },
     )
-    // Simulates Go worker atomicWrite: replaces even a 0444 sealed credentials.json.
-    fs.renameSync(tmp, credFile)
+    // Simulates Go worker atomicWrite against the host-only authority.
+    fs.renameSync(tmp, panelCredFile)
     return {
       code: 0,
       stdout: '{"ok":true,"status":200,"body":{"refreshed":true},"headers":{}}',
@@ -206,6 +221,11 @@ test('runSlotOauth includes --force only when requested and seals + projects cre
   assert.equal(fs.statSync(credFile).mode & 0o777, 0o444)
   assert.equal(fs.readlinkSync(path.join(homeDir, '.claude', '.credentials.json')), 'credentials.json')
   assert.doesNotMatch(fs.readFileSync(credFile, 'utf8'), /strip-me@example\.com|"email"/)
+  const projected = JSON.parse(fs.readFileSync(credFile, 'utf8')).claudeAiOauth
+  assert.equal(projected.accessToken, 'at-rotated-2')
+  assert.equal(projected.refreshToken, undefined)
+  assert.equal(JSON.parse(fs.readFileSync(panelCredFile, 'utf8')).claudeAiOauth.refreshToken, 'rt-rotated-2')
+  assert.equal(readWorkerCredentialFile(homeDir).refresh_token, 'rt-rotated-2')
   const storedVm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   assert.equal(storedVm.claude.has_access, true)
   assert.equal(storedVm.claude.has_refresh, true)

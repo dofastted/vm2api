@@ -1,8 +1,9 @@
 /**
  * OAuth credential normalization + metadata persistence.
  *
- * The slot worker owns refresh and writes slot credentials.json.
- * Slot kernel/CLI read AT; vm.json / SQLite / panel keep metadata only.
+ * The control plane owns refresh. Local-egress slots receive an access-only
+ * credentials.json projection; the reusable grant stays in a host-only file.
+ * Slot kernel/CLI read AT; vm.json / SQLite keep metadata only.
  *
  * persistOauthToVm writes presence flags + expiry/identity, then strips
  * access_token / refresh_token / session_key from the VM record.
@@ -28,6 +29,7 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
+import { isLocalEgressProxy } from '../vm/egress.mjs'
 import {
   applyAutoStopPending,
   clearAutoStop,
@@ -374,10 +376,62 @@ export function stripCredentialSecrets(claude = {}) {
   return out
 }
 
-/** The Go worker's only credential file. Official CLI name is `.credentials.json`. */
+/** Slot-readable access credential projection. Official CLI name is `.credentials.json`. */
 export function slotWorkerCredentialPath(homeDir) {
   if (!homeDir) return null
   return path.join(homeDir, '.claude', 'credentials.json')
+}
+
+/** Host-only credential used to mediate refresh for a local-egress slot. */
+export function panelWorkerCredentialPath(homeDir) {
+  if (!homeDir) return null
+  return path.join(path.dirname(path.resolve(homeDir)), 'panel-credentials.json')
+}
+
+function slotVmPathFromHomeDir(homeDir) {
+  if (!homeDir) return null
+  const resolvedHome = path.resolve(homeDir)
+  if (path.basename(resolvedHome) !== 'cli-home') return null
+  const slotDir = path.dirname(resolvedHome)
+  const vmsDir = path.dirname(slotDir)
+  if (path.basename(vmsDir) !== 'vms') return null
+  return path.join(vmsDir, `${path.basename(slotDir)}.json`)
+}
+
+function credentialVmForHome(homeDir, options = {}) {
+  if (options?.vm && typeof options.vm === 'object') return options.vm
+  const vmPath = slotVmPathFromHomeDir(homeDir)
+  if (!vmPath) return null
+  try {
+    return JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function credentialDocumentHasRefresh(doc) {
+  if (!doc || typeof doc !== 'object') return false
+  if (Array.isArray(doc)) return doc.some(credentialDocumentHasRefresh)
+  for (const [key, value] of Object.entries(doc)) {
+    if ((key === 'refreshToken' || key === 'refresh_token') && String(value || '').trim()) return true
+    if (credentialDocumentHasRefresh(value)) return true
+  }
+  return false
+}
+
+function projectCredentialDocument(doc) {
+  const projected = JSON.parse(JSON.stringify(doc))
+  const scrub = (target) => {
+    if (!target || typeof target !== 'object') return
+    if (Array.isArray(target)) {
+      for (const item of target) scrub(item)
+      return
+    }
+    for (const key of ['refreshToken', 'refresh_token', 'hasRefresh', 'has_refresh']) delete target[key]
+    for (const value of Object.values(target)) scrub(value)
+  }
+  scrub(projected)
+  return projected
 }
 
 const SLOT_CREDENTIAL_EMAIL_KEYS = ['email', 'emailAddress', 'email_address']
@@ -460,38 +514,68 @@ export function assertSafeSlotCredentialPaths(homeDir) {
   return { ok: true, claudeDir, file: path.join(claudeDir, 'credentials.json') }
 }
 
-/** Remove legacy email fields from an existing slot credentials.json in place without rewriting clean files. */
+/** Reject symlink replacement of the host-only credential and its worker sidecars. */
+export function assertSafePanelCredentialPaths(homeDir) {
+  const slot = assertSafeSlotCredentialPaths(homeDir)
+  const slotDir = path.dirname(path.resolve(homeDir))
+  const slotStat = lstatOrNull(slotDir)
+  if (slotStat && (slotStat.isSymbolicLink() || !slotStat.isDirectory())) {
+    throw unsafeCredentialPathError('slot directory must be a real directory')
+  }
+  const file = panelWorkerCredentialPath(homeDir)
+  for (const target of [file, `${file}.lock`, `${file}.refresh-attempt`]) {
+    const st = lstatOrNull(target)
+    if (st && (st.isSymbolicLink() || !st.isFile())) {
+      throw unsafeCredentialPathError(`host ${path.basename(target)} must be a regular file`)
+    }
+  }
+  return { ...slot, panelFile: file }
+}
+
+/** Credential path for panel-local OAuth commands; never falls back around an unsafe host file. */
+export function panelOauthCredentialPath(homeDir) {
+  if (!homeDir) return null
+  const { file, panelFile } = assertSafePanelCredentialPaths(homeDir)
+  return lstatOrNull(panelFile)?.isFile() ? panelFile : file
+}
+
+/** Remove legacy email fields from host authority and slot projection without rewriting clean files. */
 export function stripWorkerCredentialEmail(homeDir, { uid, gid } = {}) {
-  const file = slotWorkerCredentialPath(homeDir)
-  if (!file) return { changed: false }
-  let raw
-  let prevMode = 0o600
+  const slotFile = slotWorkerCredentialPath(homeDir)
+  if (!slotFile) return { changed: false }
+  let files
   try {
-    assertSafeSlotCredentialPaths(homeDir)
-    const st = fs.lstatSync(file)
-    if (!st.isFile()) return { changed: false }
-    prevMode = st.mode & 0o777
-    raw = fs.readFileSync(file)
+    const authority = panelOauthCredentialPath(homeDir)
+    files = authority && authority !== slotFile ? [authority, slotFile] : [slotFile]
   } catch {
     return { changed: false }
   }
-  const cleaned = stripSlotCredentialEmailBytes(raw)
-  if (!cleaned.changed) return { changed: false }
-  try {
-    fs.chmodSync(file, 0o600)
-  } catch {}
-  atomicWriteJson(file, cleaned.data.toString('utf8'), { mode: 0o600 })
-  if (uid != null && gid != null) {
+  const changed = []
+  for (const file of files) {
+    const st = lstatOrNull(file)
+    if (!st?.isFile()) continue
+    const cleaned = stripSlotCredentialEmailBytes(fs.readFileSync(file))
+    if (!cleaned.changed) continue
+    const prevMode = st.mode & 0o777
     try {
-      fs.chownSync(file, uid, gid)
+      fs.chmodSync(file, 0o600)
     } catch {}
-  } else {
-    chownSlotCredentialFile(homeDir, file)
+    atomicWriteJson(file, cleaned.data.toString('utf8'), { mode: 0o600 })
+    if (file === slotFile) {
+      if (uid != null && gid != null) {
+        try {
+          fs.chownSync(file, uid, gid)
+        } catch {}
+      } else {
+        chownSlotCredentialFile(homeDir, file)
+      }
+    }
+    try {
+      fs.chmodSync(file, file === slotFile ? prevMode || 0o444 : 0o600)
+    } catch {}
+    changed.push(file)
   }
-  try {
-    fs.chmodSync(file, prevMode || 0o444)
-  } catch {}
-  return { changed: true, path: file }
+  return changed.length ? { changed: true, path: changed.at(-1), paths: changed } : { changed: false }
 }
 
 function regularOauthGrant(file) {
@@ -617,12 +701,13 @@ export function ensureOfficialCredentialLink(homeDir, { uid, gid, create = false
   return { wrote: true, path: officialFile, linked: true, adopted: adopt }
 }
 
-/** Read the slot worker credentials.json without logging secrets. */
+/** Read the host authority when present, otherwise the legacy slot credential. */
 export function readWorkerCredentialFile(homeDir) {
-  const file = slotWorkerCredentialPath(homeDir)
-  if (!file) return null
   try {
-    assertSafeSlotCredentialPaths(homeDir)
+    const vm = credentialVmForHome(homeDir)
+    if (isLocalEgressProxy(vm?.proxy)) isolateLocalEgressCredential(homeDir, vm)
+    const file = panelOauthCredentialPath(homeDir)
+    if (!file) return null
     if (!fs.existsSync(file)) return null
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
     const api = doc?.anthropicApiKey && typeof doc.anthropicApiKey === 'object' ? doc.anthropicApiKey : null
@@ -793,6 +878,106 @@ function chownSlotCredentialFile(homeDir, file) {
   } catch {}
 }
 
+function panelCredentialExists(homeDir) {
+  const { panelFile } = assertSafePanelCredentialPaths(homeDir)
+  return lstatOrNull(panelFile)?.isFile() === true
+}
+
+function shouldUsePanelCredential(homeDir, options = {}) {
+  if (panelCredentialExists(homeDir)) return true
+  return isLocalEgressProxy(credentialVmForHome(homeDir, options)?.proxy)
+}
+
+function writeSlotCredentialDocument(homeDir, doc) {
+  const file = slotWorkerCredentialPath(homeDir)
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  ensureSlotClaudeOwnership(homeDir)
+  try {
+    if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
+  } catch {}
+  atomicWriteJson(file, doc, { mode: 0o600 })
+  chownSlotCredentialFile(homeDir, file)
+  sealSlotCredentialFile(file)
+  ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+  clearCredentialRefreshNegativeCache(String(homeDir))
+  return file
+}
+
+function writeWorkerCredentialDocuments(homeDir, doc, options = {}) {
+  assertSafePanelCredentialPaths(homeDir)
+  const split = shouldUsePanelCredential(homeDir, options)
+  if (split) {
+    const panelFile = panelWorkerCredentialPath(homeDir)
+    fs.mkdirSync(path.dirname(panelFile), { recursive: true, mode: 0o700 })
+    atomicWriteJson(panelFile, doc, { mode: 0o600 })
+    try {
+      fs.chmodSync(panelFile, 0o600)
+    } catch {}
+  }
+  return writeSlotCredentialDocument(homeDir, split ? projectCredentialDocument(doc) : doc)
+}
+
+/** Re-project a refreshed host credential without exposing its refresh token to the slot. */
+export function projectPanelCredentialToSlot(homeDir) {
+  const { panelFile } = assertSafePanelCredentialPaths(homeDir)
+  const st = lstatOrNull(panelFile)
+  if (!st?.isFile()) return { projected: false, reason: 'panel_credential_missing' }
+  let doc
+  try {
+    doc = JSON.parse(fs.readFileSync(panelFile, 'utf8'))
+  } catch {
+    const error = new Error('host panel credential is unreadable')
+    error.code = 'credential_invalid'
+    throw error
+  }
+  stripSlotCredentialEmail(doc)
+  stripWorkerCredentialEmail(homeDir)
+  const file = writeSlotCredentialDocument(homeDir, projectCredentialDocument(doc))
+  return { projected: true, path: file, panelPath: panelFile }
+}
+
+/**
+ * One-time migration for an existing local-egress slot. The newest regular grant
+ * becomes host-only, while both slot-readable credential names point at an
+ * access-only projection.
+ */
+export function isolateLocalEgressCredential(homeDir, vm = null) {
+  const targetVm = vm || credentialVmForHome(homeDir)
+  if (!isLocalEgressProxy(targetVm?.proxy)) return { isolated: false, reason: 'not_local_egress' }
+  const { file, panelFile } = assertSafePanelCredentialPaths(homeDir)
+  if (lstatOrNull(panelFile)?.isFile()) {
+    const projected = projectPanelCredentialToSlot(homeDir)
+    return { isolated: true, migrated: false, ...projected }
+  }
+
+  const officialFile = path.join(path.dirname(file), '.credentials.json')
+  const workerGrant = regularOauthGrant(file)
+  const officialStat = lstatOrNull(officialFile)
+  const officialGrant = officialStat?.isFile() ? regularOauthGrant(officialFile) : null
+  const source = officialGrantWins(officialGrant, workerGrant) ? officialFile : workerGrant ? file : null
+  if (!source) return { isolated: false, reason: 'credential_missing' }
+
+  const cleaned = stripSlotCredentialEmailBytes(fs.readFileSync(source))
+  let doc
+  try {
+    doc = JSON.parse(cleaned.data.toString('utf8'))
+  } catch {
+    const error = new Error('local-egress credential is unreadable')
+    error.code = 'credential_invalid'
+    throw error
+  }
+  if (!credentialDocumentHasRefresh(doc)) {
+    ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
+    return { isolated: false, reason: 'refresh_missing' }
+  }
+  atomicWriteJson(panelFile, doc, { mode: 0o600 })
+  try {
+    fs.chmodSync(panelFile, 0o600)
+  } catch {}
+  const projected = projectPanelCredentialToSlot(homeDir)
+  return { isolated: true, migrated: true, ...projected }
+}
+
 function sealSlotCredentialFile(file) {
   if (!file) return
   // Slot processes must never rewrite panel credentials.json.
@@ -803,13 +988,17 @@ function sealSlotCredentialFile(file) {
 
 /**
  * Restore panel SSOT invariants after an in-place panel refresh: strip any email,
- * keep slot ownership + 0444 read-only seal, and relink `.credentials.json` without
- * ever adopting a slot-written regular file.
+ * project host-only refresh credentials to an access-only slot file, keep 0444
+ * ownership, and relink `.credentials.json` without adopting slot writes.
  */
 export function sealWorkerCredentialFile(homeDir) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return { sealed: false, reason: 'missing' }
-  assertSafeSlotCredentialPaths(homeDir)
+  assertSafePanelCredentialPaths(homeDir)
+  if (panelCredentialExists(homeDir)) {
+    const projected = projectPanelCredentialToSlot(homeDir)
+    return { sealed: projected.projected, path: projected.path, panelPath: projected.panelPath }
+  }
   const st = lstatOrNull(file)
   if (!st || !st.isFile()) return { sealed: false, reason: 'missing' }
   stripWorkerCredentialEmail(homeDir)
@@ -1050,25 +1239,20 @@ export function wipeSlotSessionAndTelemetryState(slotDir) {
   return { removed }
 }
 
-/** Write slot credentials.json for imports and worker-owned credential updates. */
+/** Write the panel authority and its slot-readable projection. */
 
 export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
-  assertSafeSlotCredentialPaths(homeDir)
+  assertSafePanelCredentialPaths(homeDir)
   const mode = credentialModeFromOauth(cred)
   const authScheme = resolveAuthScheme({ mode, auth_scheme: cred.auth_scheme || cred.authScheme })
   const publicProfile = resolveCredentialPublicMachineProfile(homeDir, cred, options)
   if (mode === 'apikey') {
     const apiKey = String(cred.api_key || cred.apiKey || cred.access_token || cred.accessToken || '').trim()
     if (!apiKey) return null
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-    ensureSlotClaudeOwnership(homeDir)
-    try {
-      if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
-    } catch {}
-    atomicWriteJson(
-      file,
+    return writeWorkerCredentialDocuments(
+      homeDir,
       {
         type: 'apikey',
         authScheme,
@@ -1078,13 +1262,8 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
         },
         ...(publicProfile ? { machineProfile: publicProfile } : {}),
       },
-      { mode: 0o600 },
+      options,
     )
-    chownSlotCredentialFile(homeDir, file)
-    sealSlotCredentialFile(file)
-    ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
-    clearCredentialRefreshNegativeCache(String(homeDir))
-    return file
   }
   const n = normalizeOauth(cred)
   if (!n.access_token && !n.refresh_token) return null
@@ -1103,7 +1282,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   let previousType = null
   if (options.inheritSubscriptionType !== false) {
     try {
-      const prev = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const prev = JSON.parse(fs.readFileSync(panelOauthCredentialPath(homeDir), 'utf8'))
       const prevUuid = String(prev?.claudeAiOauth?.accountUuid || prev?.claudeAiOauth?.account_uuid || '')
         .trim()
         .toLowerCase()
@@ -1142,11 +1321,6 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   if (n.rate_limit_tier) oauth.rateLimitTier = n.rate_limit_tier
   const generation = Number(n._token_version || cred.kinGeneration || cred.kin_generation) || Date.now()
   oauth.kinGeneration = generation
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  ensureSlotClaudeOwnership(homeDir)
-  try {
-    if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
-  } catch {}
   const doc = {
     type: mode,
     authScheme,
@@ -1155,12 +1329,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
     ...(publicProfile ? { machineProfile: publicProfile } : {}),
   }
   stripSlotCredentialEmail(doc)
-  atomicWriteJson(file, doc, { mode: 0o600 })
-  chownSlotCredentialFile(homeDir, file)
-  sealSlotCredentialFile(file)
-  ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
-  clearCredentialRefreshNegativeCache(String(homeDir))
-  return file
+  return writeWorkerCredentialDocuments(homeDir, doc, options)
 }
 
 /**
@@ -1168,7 +1337,7 @@ export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
  * otherwise pro. Only authoritative profile/usage can downgrade an old Max.
  */
 export function ensureSlotSubscriptionType(homeDir, accountTier = null, { source = null } = {}) {
-  const file = slotWorkerCredentialPath(homeDir)
+  const file = panelOauthCredentialPath(homeDir)
   if (!file || !fs.existsSync(file)) return { wrote: false, reason: 'missing' }
   let doc
   try {
@@ -1188,7 +1357,7 @@ export function ensureSlotSubscriptionType(homeDir, accountTier = null, { source
     !(present === 'pro' && identified === 'max') &&
     !(authoritative && identified && present !== identified)
   ) {
-    chownSlotCredentialFile(homeDir, file)
+    if (file === slotWorkerCredentialPath(homeDir)) chownSlotCredentialFile(homeDir, file)
     return { wrote: false, reason: 'present' }
   }
 
@@ -1199,7 +1368,8 @@ export function ensureSlotSubscriptionType(homeDir, accountTier = null, { source
     fs.chmodSync(file, 0o600)
   } catch {}
   atomicWriteJson(file, doc, { mode: 0o600 })
-  chownSlotCredentialFile(homeDir, file)
+  if (file === slotWorkerCredentialPath(homeDir)) chownSlotCredentialFile(homeDir, file)
+  else projectPanelCredentialToSlot(homeDir)
   return { wrote: true, subscriptionType: tier }
 }
 

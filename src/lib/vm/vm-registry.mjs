@@ -24,8 +24,10 @@ import {
   setVmTempPark,
   expiresAtToMs,
   ensureSlotSubscriptionType,
+  panelOauthCredentialPath,
   replaceSlotOwnedFile,
   sealWorkerCredentialFile,
+  slotWorkerCredentialPath,
 } from '../oauth/oauth-credentials.mjs'
 import {
   HOLD_MAINTENANCE,
@@ -1399,8 +1401,12 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
   const slotDir = path.join(projectRoot, 'vms', id)
   const homeDir = path.join(slotDir, 'cli-home')
   const kernelSupportsMp = !isCodexVm(vm) && slotSupportsMachineProfileKernel(projectRoot, vm, { homeDir })
-  const credPath = path.join(homeDir, '.claude', 'credentials.json')
-  if (fs.existsSync(credPath)) {
+  const slotCredPath = slotWorkerCredentialPath(homeDir)
+  let credPath = null
+  try {
+    credPath = panelOauthCredentialPath(homeDir) || slotCredPath
+  } catch {}
+  if (credPath && fs.existsSync(credPath)) {
     try {
       let prevCredStat = null
       try {
@@ -1421,9 +1427,15 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
           credChanged = true
         }
         if (credChanged) {
-          replaceSlotOwnedFile(credPath, `${JSON.stringify(cred, null, 2)}\n`, vm)
+          if (credPath === slotCredPath) replaceSlotOwnedFile(credPath, `${JSON.stringify(cred, null, 2)}\n`, vm)
+          else atomicWriteJson(credPath, cred, { mode: 0o600 })
           sealWorkerCredentialFile(homeDir)
-          if (prevCredStat && typeof process.getuid === 'function' && process.getuid() === 0) {
+          if (
+            credPath === slotCredPath &&
+            prevCredStat &&
+            typeof process.getuid === 'function' &&
+            process.getuid() === 0
+          ) {
             try {
               fs.chownSync(credPath, prevCredStat.uid, prevCredStat.gid)
             } catch {}

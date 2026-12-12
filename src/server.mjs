@@ -84,7 +84,7 @@ import {
 import { createKernelWatchdog, normalizeKernelWatchdogConfig } from './lib/transport/kernel-watchdog.mjs'
 import { createSlotCapacityReconciler } from './lib/vm/slot-capacity-reconciler.mjs'
 import { configureSlotCapacity } from './lib/vm/slot-capacity.mjs'
-import { ensureSlotSubscriptionType } from './lib/oauth/oauth-credentials.mjs'
+import { ensureSlotSubscriptionType, isolateLocalEgressCredential } from './lib/oauth/oauth-credentials.mjs'
 import { ensureRemoteOfficialCredentialLink } from './lib/cluster/remote-slot-files.mjs'
 import { createCliNodeGuard } from './lib/vm/cli-node-guard.mjs'
 
@@ -2019,6 +2019,31 @@ const slotShell = createSlotShell({
   importOauth: commitImportedOauth,
 })
 const slotDesktop = createSlotDesktop({ projectRoot: cfg.paths.project })
+async function isolateBootLocalEgressCredentials() {
+  for (const vm of listVms(cfg.paths.project)) {
+    if (isCodexVm(vm)) continue
+    const slotDir = path.join(cfg.paths.project, 'vms', vm.id)
+    try {
+      const isolated = isolateLocalEgressCredential(path.join(slotDir, 'cli-home'), vm)
+      if (isolated.isolated) {
+        const synced = await slotHost(vm).syncCredentials(vm, slotDir)
+        if (synced?.ok === false || (synced?.pushed === false && synced?.skipped !== true)) {
+          throw new Error(synced?.error || synced?.reason || 'credential projection failed')
+        }
+      }
+    } catch (error) {
+      const stopped = await stopSlot(vm).catch(() => ({ ok: false }))
+      console.error('[local-egress-credential-isolation]', vm.id, error?.message || error, {
+        stopped: stopped?.ok === true,
+      })
+      if (!stopped?.ok) {
+        throw new Error(`failed to isolate or stop local-egress slot ${vm.id}`, { cause: error })
+      }
+    }
+  }
+}
+if (STANDBY) runAtActivation('local-egress-credential-isolation', isolateBootLocalEgressCredentials)
+else await isolateBootLocalEgressCredentials()
 for (const vm of listVms(cfg.paths.project)) {
   if (isCodexVm(vm)) continue
   try {

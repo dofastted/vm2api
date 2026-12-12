@@ -24,6 +24,8 @@ import {
   restoreScheduleAfterLiveCredential,
   readWorkerCredentialFile,
   readSlotCredentialIdentity,
+  isolateLocalEgressCredential,
+  panelWorkerCredentialPath,
   writeWorkerCredentialFile,
   ensureOfficialCredentialLink,
   ensureSlotSubscriptionType,
@@ -437,6 +439,40 @@ test('ensureOfficialCredentialLink strips email when adopting or relinking slot 
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('local egress migration keeps refresh authority on the host and projects access through both slot aliases', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-local-credential-isolation-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vm = { id: 'vm-local', proxy: { id: 'px-local', scheme: 'local', host: 'local' } }
+  const home = path.join(root, 'vms', vm.id, 'cli-home')
+  const claude = path.join(home, '.claude')
+  const worker = path.join(claude, 'credentials.json')
+  const official = path.join(claude, '.credentials.json')
+  fs.mkdirSync(claude, { recursive: true })
+  fs.writeFileSync(
+    worker,
+    JSON.stringify({ claudeAiOauth: { accessToken: 'at-old', refreshToken: 'rt-old', expiresAt: 2_000 } }),
+  )
+  fs.writeFileSync(
+    official,
+    JSON.stringify({
+      claudeAiOauth: { accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: 3_000 },
+      legacy: { refresh_token: 'rt-shadow' },
+    }),
+  )
+
+  const isolated = isolateLocalEgressCredential(home, vm)
+  assert.equal(isolated.isolated, true)
+  assert.equal(isolated.migrated, true)
+  const panel = JSON.parse(fs.readFileSync(panelWorkerCredentialPath(home), 'utf8')).claudeAiOauth
+  const projected = JSON.parse(fs.readFileSync(worker, 'utf8')).claudeAiOauth
+  assert.equal(panel.refreshToken, 'rt-new')
+  assert.equal(projected.accessToken, 'at-new')
+  assert.equal(projected.refreshToken, undefined)
+  assert.doesNotMatch(fs.readFileSync(worker, 'utf8'), /rt-shadow|refresh_token/)
+  assert.equal(fs.readlinkSync(official), 'credentials.json')
+  assert.equal(readWorkerCredentialFile(home).refresh_token, 'rt-new')
 })
 
 test('writeWorkerCredentialFile stores subscriptionType and falls back to the vm plan', () => {
@@ -1748,6 +1784,10 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
       path.join(claudeDir, 'credentials.json'),
       JSON.stringify({ claudeAiOauth: { accessToken: 'tok-keep' } }),
     )
+    fs.writeFileSync(
+      panelWorkerCredentialPath(home),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'tok-keep', refreshToken: 'refresh-keep' } }),
+    )
     fs.writeFileSync(path.join(claudeDir, 'crag-v3-continuations', 'c1.json'), '{"old":true}\n')
     fs.writeFileSync(path.join(claudeDir, 'telemetry', 't1.json'), '{"old":true}\n')
     fs.writeFileSync(path.join(cragSessionsDir, 'state.json'), '{}')
@@ -1776,6 +1816,11 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
     )
     assert.equal(fs.existsSync(path.join(home, '.claude.json')), true, 'resetSessionState must keep .claude.json')
     assert.equal(
+      fs.existsSync(panelWorkerCredentialPath(home)),
+      true,
+      'resetSessionState must keep panel credentials',
+    )
+    assert.equal(
       fs.existsSync(path.join(claudeDir, 'crag-v3-continuations')),
       false,
       'resetSessionState must clear continuations',
@@ -1794,6 +1839,11 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
       'wipeSlotCredentials must remove credentials.json',
     )
     assert.equal(fs.existsSync(path.join(home, '.claude.json')), false, 'wipeSlotCredentials must remove .claude.json')
+    assert.equal(
+      fs.existsSync(panelWorkerCredentialPath(home)),
+      false,
+      'wipeSlotCredentials must remove panel credentials',
+    )
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

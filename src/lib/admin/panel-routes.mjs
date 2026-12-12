@@ -7831,6 +7831,9 @@ export function createPanelHandler(ctx) {
           const removed = []
           for (const file of [
             path.join(slotDir, 'codex-credentials.json'),
+            path.join(slotDir, 'panel-credentials.json'),
+            path.join(slotDir, 'panel-credentials.json.lock'),
+            path.join(slotDir, 'panel-credentials.json.refresh-attempt'),
             path.join(slotDir, 'cli-home', '.codex', 'auth.json'),
             path.join(slotDir, 'cli-home', '.claude', 'credentials.json'),
             path.join(slotDir, 'cli-home', '.claude', '.credentials.json'),
