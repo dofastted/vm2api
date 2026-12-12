@@ -1,7 +1,7 @@
 import type { VmProxySnap } from '@/types/panel-vm'
 import { type LocalProxyLabelOpts, proxyHostLabel } from '@/lib/vm-status'
 
-export type ProxySortKey = 'status' | 'latency' | 'seats' | 'geo' | 'host'
+export type ProxySortKey = 'status' | 'latency' | 'seats' | 'geo' | 'host' | 'label'
 
 /** 代理自身的健康档。顺序即「可用性降序」，状态排序直接用它的下标。 */
 export const PROXY_HEALTH_KEYS = [
@@ -251,7 +251,13 @@ export const PROXY_SORT_DEFAULT_DIR: Record<ProxySortKey, 'asc' | 'desc'> = {
   seats: 'desc',
   geo: 'asc',
   host: 'asc',
+  label: 'asc',
 }
+
+const labelOrder = new Intl.Collator('zh-CN', {
+  numeric: true,
+  sensitivity: 'base',
+})
 
 export function sortedProxies(
   list: VmProxySnap[],
@@ -274,6 +280,12 @@ export function sortedProxies(
         return (la == null ? 1 : 0) - (lb == null ? 1 : 0)
       }
       return cmp(la, lb, d)
+    }
+    if (key === 'label') {
+      const left = a.label?.trim() || ''
+      const right = b.label?.trim() || ''
+      if (!left || !right) return Number(!left) - Number(!right) || byHost
+      return labelOrder.compare(left, right) * (dir === 'asc' ? 1 : -1) || byHost
     }
     if (key === 'host') return cmp(proxyHostText(a), proxyHostText(b), dir)
     if (key === 'status') {

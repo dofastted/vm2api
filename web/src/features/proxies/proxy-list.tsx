@@ -44,6 +44,7 @@ const SORT_LABEL: Record<ProxySortKey, string> = {
   seats: '已绑数',
   geo: '出口地区',
   host: '地址',
+  label: '名称',
 }
 
 const SEAT_FILTERS: { key: ProxyFilter; label: string }[] = [
