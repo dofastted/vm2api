@@ -156,6 +156,7 @@ import { codexUserAgentOverride, normalizeCodexRouting, normalizeInferenceWebsoc
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
+import { desktopUnsupported } from '../vm/slot-desktop.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import { readComputerProfile, sanitizeComputerProfileForApi } from '../identity/unified-identity.mjs'
 import {
@@ -1409,6 +1410,7 @@ export async function buildVmDetail({
   const activeEngine = gpt ? null : rustHealth?.reachable ? 'rust' : null
   return ok({
     vm: summary,
+    desktop_supported: role === 'admin' && !desktopUnsupported(vm),
     ...(lcDetail
       ? {
           credential_lifecycle: summary.credential_lifecycle ?? lcDetail.credential_lifecycle,

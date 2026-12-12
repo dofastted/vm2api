@@ -33,7 +33,7 @@ import {
 } from '../cluster/docker-remote.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { OS_REGISTRY } from './os-catalog.mjs'
-import { isKvmRuntime } from './runtime-kind.mjs'
+import { isKvmRuntime, usesHostCodexRuntime, isHostRuntime } from './runtime-kind.mjs'
 import { slotHost } from './slot-host.mjs'
 import { containerName } from './vm-runtime.mjs'
 import { isCodexVm } from './vm-kind.mjs'
@@ -82,9 +82,11 @@ export function desktopNames(vm) {
 }
 
 /** @returns {null | {status:number, code:string, message:string}} why this slot cannot host a desktop */
-export function desktopUnsupported(vm) {
+export function desktopUnsupported(vm, options) {
   if (!vm) return { status: 404, code: 'vm_not_found', message: 'vm not found' }
-  if (isCodexVm(vm)) return { status: 409, code: 'no_container', message: 'GPT 槽没有容器，无法挂载桌面' }
+  if (usesHostCodexRuntime(vm, options)) {
+    return { status: 409, code: 'no_container', message: '宿主机模式的 GPT 槽没有桌面容器' }
+  }
   if (isKvmRuntime(vm)) return { status: 409, code: 'kvm_unsupported', message: 'KVM 槽暂不支持伴生桌面' }
   if (slotHost(vm).native) return { status: 409, code: 'native_node_unsupported', message: '此节点不支持伴生桌面' }
   return null
@@ -267,9 +269,18 @@ export async function dropInheritedVolume(vm, volume, connect = slotHost(vm).doc
   }
 }
 
+// A Docker slot can outlive a change back to host-first Codex execution.
+// Its existing companion still needs cleanup during stop/reset/delete.
+function skipDesktopCleanup(vm) {
+  if (isCodexVm(vm) && vm.desktop && !isHostRuntime(vm)) {
+    return isKvmRuntime(vm) || slotHost(vm).native
+  }
+  return !!desktopUnsupported(vm)
+}
+
 /** Stop the viewer side only: the companion container goes, the browser profile volume stays. */
 export async function stopSlotDesktop(vm, { connect = slotHost(vm).dockerApi() } = {}) {
-  if (desktopUnsupported(vm)) return { ok: true, skipped: true }
+  if (skipDesktopCleanup(vm)) return { ok: true, skipped: true }
   const { container } = desktopNames(vm)
   if (await inspectContainerOrNull(connect, container)) await removeContainer(connect, container)
   return { ok: true }
@@ -277,7 +288,7 @@ export async function stopSlotDesktop(vm, { connect = slotHost(vm).dockerApi() }
 
 /** Slot reset / delete: drop the companion and its browser profile. */
 export async function destroySlotDesktop(vm, { connect = slotHost(vm).dockerApi() } = {}) {
-  if (desktopUnsupported(vm)) return { ok: true, skipped: true }
+  if (skipDesktopCleanup(vm)) return { ok: true, skipped: true }
   const { volume } = desktopNames(vm)
   await stopSlotDesktop(vm, { connect })
   await removeVolume(connect, volume)
