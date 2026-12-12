@@ -1055,8 +1055,7 @@ fn build_headers_with_ua(ua: &str, session_id: &str, include_code_beta: bool) ->
     h
 }
 
-#[test]
-fn shared_golden_fixture_official_cc_compatibility_parity() {
+fn official_cc_compatibility_fixture() -> serde_json::Value {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../test/fixtures/official-cc-compatibility.json");
     let raw_fixture = std::fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
@@ -1065,9 +1064,12 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
             fixture_path.display()
         )
     });
-    let fixture: serde_json::Value =
-        serde_json::from_str(&raw_fixture).expect("valid golden fixture json");
+    serde_json::from_str(&raw_fixture).expect("valid golden fixture json")
+}
 
+#[test]
+fn shared_golden_fixture_official_cc_compatibility_parity() {
+    let fixture = official_cc_compatibility_fixture();
     let clients = fixture["clients"].as_array().expect("clients array");
     let local_commands = fixture["localCommands"]
         .as_array()
@@ -1156,6 +1158,84 @@ fn shared_golden_fixture_official_cc_compatibility_parity() {
             expected_valid,
             "golden fixture tool check mismatch for {name}"
         );
+    }
+}
+
+#[test]
+fn proxied_entrypoint_compatibility_and_t3_code_block() {
+    let fixture = official_cc_compatibility_fixture();
+    let cases = fixture["proxiedEntrypoints"].as_array().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_static("synthetic-relay/1.0"),
+    );
+    let routing = json!({ "compatibility": { "claude_code_only": true } });
+    let block_t3_code = json!({
+        "compatibility": { "claude_code_only": true, "blocked_clients": { "t3_code": true } }
+    });
+    let version = "2.1.332";
+    let text = "Please explain the synthetic relay regression.";
+    for case in cases {
+        let entrypoint = case["entrypoint"].as_str().unwrap();
+        let bad_fp3 = case["badFp3"] == true;
+        let failure = case["failure"].as_str();
+        let fp3 = if bad_fp3 {
+            "000".into()
+        } else {
+            compute_fingerprint_from_text_utf16(text, version)
+        };
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={version}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;")},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object"}},
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"name": "Edit", "input_schema": {"type": "object"}}
+            ],
+            "metadata": {},
+            "messages": [{"role": "user", "content": text}]
+        });
+        if case["omitUserId"] != true {
+            body["metadata"]["user_id"] = json!(format!(
+                "user_{}_account__session_11111111-2222-4333-8444-555555555555",
+                "b".repeat(64)
+            ));
+        }
+        if entrypoint == "t3-code" {
+            body["tools"].as_array_mut().unwrap().push(json!({
+                "name": "mcp__t3-code__send_to_user", "input_schema": {"type": "object"}
+            }));
+        }
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        if entrypoint == "t3-code" {
+            assert!(matches!(
+                evaluate_inbound_gates(&headers, &req, &block_t3_code, false),
+                InboundGateOutcome::BlockedClient(blocked) if blocked.id == "t3_code"
+            ));
+        }
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        let verdict = match (failure, outcome) {
+            (None, InboundGateOutcome::Allowed { verdict, .. }) => verdict,
+            (Some(_), InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }) => verdict,
+            (expected, actual) => panic!("{entrypoint}: expected {expected:?}, got {actual:?}"),
+        };
+        assert_eq!(verdict.billing.fp3_verified, !bad_fp3, "{entrypoint}");
+        assert_eq!(
+            verdict.fail_reasons,
+            failure.map(CompactString::new).as_slice(),
+            "{entrypoint}"
+        );
+        let expected_tier = if failure.is_some() {
+            OfficialCcTier::ThirdParty
+        } else {
+            OfficialCcTier::OfficialProxied
+        };
+        assert_eq!(verdict.tier, expected_tier, "{entrypoint}");
+        assert_eq!(verdict.allow_passthrough, failure.is_none(), "{entrypoint}");
     }
 }
 
