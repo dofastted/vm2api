@@ -1628,6 +1628,9 @@ test('count_tokens calibrated/local/passthrough modes and CJK-aware local fallba
     messages: [{ role: 'user', content: 'hi' }],
   })
   assert.ok(cjk > en, `expected CJK estimate (${cjk}) > short ASCII (${en})`)
+  // 4 CJK chars at 1.5 each, 2 ASCII chars at 1/3.5, plus 4 per message and 3 for the request.
+  assert.equal(cjk, 13)
+  assert.equal(en, 8)
 
   // Direct calibration unit check: subtracts injected official system + mcp__ prefixes
   const inbound = {
@@ -1646,6 +1649,25 @@ test('count_tokens calibrated/local/passthrough modes and CJK-aware local fallba
   }
   const calibrated = calibrateUpstreamCountTokens(1050, inbound, outbound)
   assert.ok(calibrated < 100 && calibrated >= 10, `expected calibrated ~48, got ${calibrated}`)
+
+  // Each tool the gateway renames to `mcp__*` adds 2 tokens upstream that the caller never sent.
+  const renamedOnly = calibrateUpstreamCountTokens(
+    1000,
+    {
+      model: 'claude-sonnet-4-6',
+      tools: [{ name: 'fs_read', description: 'Read', input_schema: {} }],
+      messages: inbound.messages,
+    },
+    {
+      model: 'claude-sonnet-4-6',
+      tools: [
+        { name: 'mcp__fs_read', description: 'Read', input_schema: {} },
+        { name: 'mcp__fs_write', description: 'Write', input_schema: {} },
+      ],
+      messages: inbound.messages,
+    },
+  )
+  assert.equal(renamedOnly, 996)
 
   // `local` mode short-circuits without peeking or dialing kernel/worker
   let peekCalled = 0
@@ -1707,4 +1729,34 @@ test('count_tokens calibrated/local/passthrough modes and CJK-aware local fallba
   )
   assert.equal(capFallback.calls[0].status, 200)
   assert.equal(capFallback.calls[0].body.input_tokens, cjk)
+
+  // The same fallback applies on the count_tokens_v1 kernel path.
+  for (const status of [404, 405, 501]) {
+    const capKernelFallback = jsonCapture()
+    await handleUserCountTokens(
+      { headers: {} },
+      {},
+      {
+        json: capKernelFallback.json,
+        requireAuth: () => true,
+        readBody: async () => ({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: '你好世界' }] }),
+        cfg: { limits: { max_body_bytes: 1024 * 1024 } },
+        getRoutingConfig: () => ({ compatibility: { count_tokens: true, count_tokens_mode: 'calibrated' } }),
+        stickyRouter: { extractPoolKey: () => null },
+        getPoolScheduler: () => ({
+          peekAccount: async () => ({
+            ok: true,
+            vmId: 'vm-kfb',
+            accountId: 'acc-kfb',
+            vm: { credential_mode: 'oauth' },
+            workerStatus: { capabilities: ['count_tokens_v1'] },
+            exec: { vmId: 'vm-kfb' },
+          }),
+        }),
+        countTokensViaKernel: async () => ({ ok: false, status, body: { error: { code: 'not_found' } } }),
+      },
+    )
+    assert.equal(capKernelFallback.calls[0].status, 200, `kernel ${status}`)
+    assert.equal(capKernelFallback.calls[0].body.input_tokens, cjk, `kernel ${status}`)
+  }
 })
