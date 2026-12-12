@@ -336,6 +336,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     inbound,
     body: inbound,
     headers: req?.headers,
+    apiKeyId: req?.apiKeyRecord?.id || '',
     identity: refusalAuditIdentity({
       inbound: deps.rawInbound || inbound,
       body: inbound,

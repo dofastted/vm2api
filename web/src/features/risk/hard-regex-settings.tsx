@@ -7,12 +7,6 @@ import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
-import { SaveBar } from '@/features/settings/save-bar'
-import { Group, ToggleItem, ToggleList } from './blocks'
-import { jevInterceptQueryOptions } from './queries'
-import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   Select,
   SelectContent,
@@ -20,6 +14,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
+import { SaveBar } from '@/features/settings/save-bar'
+import { Group, ToggleItem, ToggleList } from './blocks'
+import { jevInterceptQueryOptions } from './queries'
 
 const RULE_LABELS: Record<string, string> = {
   nsfw: '色情',
@@ -276,7 +276,8 @@ export function HardRegexSettings({
         </div>
       </Group>
 
-      <Group title='规则'
+      <Group
+        title='规则'
         hint={`${enabledCount} / ${draft.rules.length} 条启用。误伤多的规则先停用，再改窄。`}
         action={
           <div className='flex gap-2'>

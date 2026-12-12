@@ -31,11 +31,13 @@ import {
   classifyUpstream400,
   deriveGeminiStatelessSessionId,
   matchRefusalSession,
+  refusalAuditIdentity,
   refusalGuardError,
   refusalGuardPolicy,
   refusalSessionId,
   resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
+  riskPrincipal,
   upstream400CategoryFromReason,
   upstream400ReasonFor,
   upstreamRiskReason,
@@ -209,6 +211,92 @@ test('an auto-mode classifier refusal stays on that request; the conversation it
     assert.deepEqual(refusalSessionBlockDecision(reason, classifier), { block: false })
     assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: false })
   }
+})
+
+test('JEV bypass and ordinary requests both check the active session before dispatch', async () => {
+  const headers = { 'x-claude-code-session-id': SESSION }
+  for (const id of ['key-a', 'key-b']) {
+    const sessions = new Map()
+    const args = {
+      req: { headers, apiKeyRecord: { id } },
+      inbound: req('Check the session'),
+      policy: refusalGuardPolicy(memorySettings().get),
+      jev: { enabled: false, bypass_api_key_id: 'key-a' },
+      sessions,
+    }
+    const allowed = await runUnifiedPreDispatch(args)
+    assert.equal(allowed.action, 'allow')
+    assert.equal(JSON.parse(allowed.intercept).by === 'jev-bypass', id === 'key-a')
+
+    sessions.set(SESSION, { session_id: SESSION, reason: 'upstream:usage_policy' })
+    const blocked = await runUnifiedPreDispatch(args)
+    assert.equal(blocked.action, 'block')
+    assert.equal(blocked.status, 400)
+    assert.equal(blocked.error_code, 'refusal_guard')
+    assert.equal(blocked.raw.kind, 'session')
+  }
+})
+
+test('JEV bypass preserves the 10 minute upstream 400 ban only for the affected session', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const policy = refusalGuardPolicy(memorySettings().get)
+    const now = Date.now()
+    const inbound = req('Check custom_regex_sample_42')
+    const headers = { 'x-claude-code-session-id': SESSION }
+    const request = { apiKeyRecord: { id: 'key-a' }, headers }
+    const args = {
+      req: request,
+      inbound,
+      policy,
+      devices,
+      sessions,
+      repo: new RefusalGuardsRepo(db),
+      jev: {
+        enabled: true,
+        hard_regex_enabled: true,
+        patterns: ['custom_regex_sample_42'],
+        bypass_api_key_id: 'key-a',
+      },
+      now,
+    }
+    const first = await runUnifiedPreDispatch(args)
+    assert.equal(first.action, 'allow')
+    assert.equal(JSON.parse(first.intercept).by, 'jev-bypass')
+    assert.equal(devices.count(), 0)
+
+    const ban = recordUpstream400SessionBlock({
+      inbound,
+      headers,
+      identity: refusalAuditIdentity({ inbound, headers, principal: riskPrincipal(request) }),
+      result: { ok: false, status: 400, upstreamStatus: 400, body: { error: { message: 'bad schema' } } },
+      policy,
+      devices,
+      now,
+    })
+    assert.equal(ban.subject_kind, 'session')
+    assert.equal(ban.session_id, SESSION)
+    assert.match(ban.reason, /^upstream_400:/)
+    assert.equal(Date.parse(ban.expires_at), now + 10 * 60_000)
+
+    const retry = await runUnifiedPreDispatch({ ...args, now: now + 60_000 })
+    assert.equal(retry.action, 'block')
+    assert.equal(retry.status, 400)
+    assert.equal(retry.error.body.error.code, 'refusal_guard')
+    assert.equal(retry.final_state, 'refusal_session')
+    assert.equal(devices.get(ban.device_id).hit_count, 1)
+
+    const other = await runUnifiedPreDispatch({
+      ...args,
+      headers: { 'x-claude-code-session-id': 'other-session-1234' },
+      now: now + 60_000,
+    })
+    assert.equal(other.action, 'allow')
+    assert.equal(JSON.parse(other.intercept).by, 'jev-bypass')
+    const expired = await runUnifiedPreDispatch({ ...args, now: now + 10 * 60_000 })
+    assert.equal(expired.action, 'allow')
+  })
 })
 
 test('any upstream HTTP 400 blocks only that session for 10m, counts intercepted hits, isolates tenants/devices, and expires cleanly', async () => {
@@ -1966,28 +2054,6 @@ test('Gemini upstream unsupported errors ban session for 10m with HTTP 400 "ä¸Šæ
         `${tc.name} default follow-up must match triggering message byte-for-byte`,
       )
       assert.equal(preDefault.error.body.error.details.retryable, false, `${tc.name} default`)
-
-      if (tc.name === 'upstream_400') {
-        assert.match(recorded.ban.reason, /^upstream_400/)
-        const exemptKeyRequest = await runUnifiedPreDispatch({
-          inbound: body,
-          body,
-          headers: { 'x-session-id': tc.sid },
-          identity,
-          req: { apiKeyRecord: { id: 'jev-bypass-key' } },
-          policy,
-          jev: { ...jev, bypass_api_key_id: 'jev-bypass-key' },
-          repo: guards,
-          devices,
-          sessions,
-          requestId: `req-${tc.name}-selected-key-banned-session`,
-          channel: 'gemini',
-          now: now + 61_000,
-        })
-        assert.equal(exemptKeyRequest.action, 'block')
-        assert.equal(exemptKeyRequest.status, 400)
-        assert.equal(exemptKeyRequest.error.body.error.code, 'refusal_guard')
-      }
 
       for (const [presetId, pattern] of commercialPolicies) {
         const presetPolicy = {
