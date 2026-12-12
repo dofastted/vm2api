@@ -817,8 +817,28 @@ export class MultiTierCacheClient {
         for (const [p, ep] of Object.entries(payload.epochs)) {
           const n = Math.max(0, Number(ep) || 0)
           const cur = this._epochs.get(p)
-          if (!cur || !cur.confirmed || n >= cur.epoch) {
-            this._epochs.set(p, { epoch: n, syncedAt: now, confirmed: true })
+          if (!cur) {
+            this._epochs.set(p, {
+              epoch: n,
+              confirmedEpoch: n,
+              speculativeEpoch: null,
+              pendingRedisBump: false,
+              syncedAt: now,
+            })
+          } else if (n > (cur.confirmedEpoch || 0)) {
+            const nextSpec = cur.pendingRedisBump ? cur.speculativeEpoch : null
+            this._epochs.set(p, {
+              epoch: Math.max(n, nextSpec || 0),
+              confirmedEpoch: n,
+              speculativeEpoch: nextSpec,
+              pendingRedisBump: Boolean(cur.pendingRedisBump),
+              syncedAt: cur.pendingRedisBump ? 0 : now,
+            })
+          } else if (n === (cur.confirmedEpoch || 0) && !cur.pendingRedisBump && cur.speculativeEpoch == null) {
+            this._epochs.set(p, {
+              ...cur,
+              syncedAt: now,
+            })
           }
         }
       } else {
@@ -864,24 +884,112 @@ export class MultiTierCacheClient {
     return [...out].sort()
   }
 
+  _isRedisConfigured() {
+    return Boolean(this.redis || this.redisConfig?.enabled)
+  }
+
   _mergeSyncedEpoch(prefix, ep, fetchedAt, sameInvEpoch) {
     const cur = this._epochs.get(prefix)
     const syncedAt = sameInvEpoch ? fetchedAt : 0
     if (!cur) {
-      this._epochs.set(prefix, { epoch: ep, syncedAt, confirmed: true })
-    } else if (!cur.confirmed) {
-      if (sameInvEpoch) {
-        this._epochs.set(prefix, { epoch: ep, syncedAt: fetchedAt, confirmed: true })
+      this._epochs.set(prefix, {
+        epoch: ep,
+        confirmedEpoch: ep,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        syncedAt,
+      })
+      return
+    }
+    const curConfirmed = cur.confirmedEpoch || 0
+    if (ep > curConfirmed) {
+      const nextSpec = cur.pendingRedisBump ? cur.speculativeEpoch : null
+      this._epochs.set(prefix, {
+        epoch: Math.max(ep, nextSpec || 0),
+        confirmedEpoch: ep,
+        speculativeEpoch: nextSpec,
+        pendingRedisBump: Boolean(cur.pendingRedisBump),
+        syncedAt: cur.pendingRedisBump ? 0 : syncedAt,
+      })
+    } else if (ep === curConfirmed && sameInvEpoch && !cur.pendingRedisBump) {
+      this._epochs.set(prefix, {
+        epoch: ep,
+        confirmedEpoch: ep,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        syncedAt: Math.max(cur.syncedAt || 0, fetchedAt),
+      })
+    }
+  }
+
+  async _flushPendingPrefixBumps(prefixes) {
+    if (!this._isRedisConfigured() || !Array.isArray(prefixes) || !prefixes.length) return true
+    const pending = prefixes.filter((p) => this._epochs.get(p)?.pendingRedisBump)
+    if (!pending.length) return true
+    if (!this.hasRedis) return false
+    try {
+      let succeeded = 0
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline()
+        for (const p of pending) pipe.incr(this._epochRedisKey(p))
+        const results = await pipe.exec()
+        const allFailed = Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
+        if (allFailed) {
+          this._recordRedisFailure()
+          return false
+        }
+        this._recordRedisSuccess()
+        if (Array.isArray(results)) {
+          const now = Date.now()
+          for (let i = 0; i < pending.length; i += 1) {
+            const p = pending[i]
+            const [err, val] = results[i] || []
+            if (!err && val != null) {
+              const ep = Math.max(1, Number(val) || 1)
+              const cur = this._epochs.get(p)
+              const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
+              this._epochs.set(p, {
+                epoch: confirmed,
+                confirmedEpoch: confirmed,
+                speculativeEpoch: null,
+                pendingRedisBump: false,
+                syncedAt: now,
+              })
+              this._invalidationEpoch += 1
+              this.l1.deleteByPrefix(p)
+              succeeded += 1
+            }
+          }
+        }
+      } else if (typeof this.redis.incr === 'function') {
+        for (const p of pending) {
+          const val = await this.redis.incr(this._epochRedisKey(p))
+          const ep = Math.max(1, Number(val) || 1)
+          const cur = this._epochs.get(p)
+          const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
+          this._epochs.set(p, {
+            epoch: confirmed,
+            confirmedEpoch: confirmed,
+            speculativeEpoch: null,
+            pendingRedisBump: false,
+            syncedAt: Date.now(),
+          })
+          this._invalidationEpoch += 1
+          this.l1.deleteByPrefix(p)
+          succeeded += 1
+        }
+        this._recordRedisSuccess()
       }
-    } else if (ep > cur.epoch) {
-      this._epochs.set(prefix, { epoch: ep, syncedAt, confirmed: true })
-    } else if (ep === cur.epoch && sameInvEpoch) {
-      this._epochs.set(prefix, { epoch: ep, syncedAt: Math.max(cur.syncedAt || 0, fetchedAt), confirmed: true })
+      return succeeded === pending.length
+    } catch {
+      this._recordRedisFailure()
+      return false
     }
   }
 
   async _syncEpochsFromRedis(prefixes) {
-    if (!this.hasRedis || !prefixes.length) return
+    if (!(await this._flushPendingPrefixBumps(prefixes))) return false
+    if (!this.hasRedis || !prefixes.length) return true
     const now = Date.now()
     const syncTtl = this.redisSubReady ? this._epochSyncTtlMs : 0
     const stale = []
@@ -891,7 +999,7 @@ export class MultiTierCacheClient {
         stale.push(p)
       }
     }
-    if (!stale.length) return
+    if (!stale.length) return true
     try {
       const invEpBefore = this._invalidationEpoch
       const rKeys = stale.map((p) => this._epochRedisKey(p))
@@ -905,8 +1013,10 @@ export class MultiTierCacheClient {
         const ep = Math.max(0, Number.parseInt(String(raw ?? '0'), 10) || 0)
         this._mergeSyncedEpoch(p, ep, fetchedAt, sameInvEpoch)
       }
+      return true
     } catch {
       this._recordRedisFailure()
+      return false
     }
   }
 
@@ -950,8 +1060,9 @@ export class MultiTierCacheClient {
       return { rKey: `${this.prefix}${key}`, versionKeys: [], expectedVersions: [] }
     }
     try {
-      const invEpBefore = this._invalidationEpoch
       const prefixes = this._extractKeyPrefixes(key, extraPrefixes)
+      if (!(await this._flushPendingPrefixBumps(prefixes))) return null
+      const invEpBefore = this._invalidationEpoch
       const versionKeys = [`${this.prefix}gen:${key}`, ...prefixes.map((p) => this._epochRedisKey(p))]
       const vals = await this.redis.mget(...versionKeys)
       this._recordRedisSuccess()
@@ -986,60 +1097,80 @@ export class MultiTierCacheClient {
   async _bumpPrefixEpochsWithStatus(prefixes) {
     const bumped = {}
     if (!prefixes.length) return { bumped, l2Ok: true }
-    let l2Ok = !this.hasRedis
+    const redisConfigured = this._isRedisConfigured()
     const optimistic = {}
     for (const p of prefixes) {
-      const next = (this._epochs.get(p)?.epoch || 0) + 1
-      this._epochs.set(p, { epoch: next, syncedAt: 0, confirmed: false })
-      optimistic[p] = next
+      const cur = this._epochs.get(p)
+      const curConfirmed = cur?.confirmedEpoch || 0
+      const nextSpec = Math.max(curConfirmed, cur?.speculativeEpoch || 0) + 1
+      this._epochs.set(p, {
+        epoch: nextSpec,
+        confirmedEpoch: curConfirmed,
+        speculativeEpoch: nextSpec,
+        pendingRedisBump: redisConfigured,
+        syncedAt: 0,
+      })
+      optimistic[p] = nextSpec
     }
-    if (this.hasRedis) {
-      try {
-        if (typeof this.redis.pipeline === 'function') {
-          const pipe = this.redis.pipeline()
-          for (const p of prefixes) pipe.incr(this._epochRedisKey(p))
-          const results = await pipe.exec()
-          const allFailed =
-            Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
-          if (allFailed) {
-            this._recordRedisFailure()
-            l2Ok = false
-          } else {
-            this._recordRedisSuccess()
-            l2Ok = true
-          }
-          if (Array.isArray(results)) {
-            const now = Date.now()
-            for (let i = 0; i < prefixes.length; i += 1) {
-              const p = prefixes[i]
-              const [err, val] = results[i] || []
-              if (!err && val != null) {
-                const ep = Math.max(1, Number(val) || optimistic[p])
-                const cur = this._epochs.get(p)
-                if (!cur || !cur.confirmed || ep >= cur.epoch) {
-                  this._epochs.set(p, { epoch: ep, syncedAt: now, confirmed: true })
-                }
-                bumped[p] = ep
-              }
-            }
-          }
-        } else if (typeof this.redis.incr === 'function') {
-          for (const p of prefixes) {
-            const val = await this.redis.incr(this._epochRedisKey(p))
-            const ep = Math.max(1, Number(val) || optimistic[p])
-            const cur = this._epochs.get(p)
-            if (!cur || !cur.confirmed || ep >= cur.epoch) {
-              this._epochs.set(p, { epoch: ep, syncedAt: Date.now(), confirmed: true })
-            }
-            bumped[p] = ep
-          }
-          this._recordRedisSuccess()
-          l2Ok = true
+    if (!redisConfigured) return { bumped, l2Ok: true }
+    if (!this.hasRedis) return { bumped, l2Ok: false }
+    let l2Ok = false
+    try {
+      let succeeded = 0
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline()
+        for (const p of prefixes) pipe.incr(this._epochRedisKey(p))
+        const results = await pipe.exec()
+        const allFailed = Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
+        if (allFailed) {
+          this._recordRedisFailure()
+          return { bumped, l2Ok: false }
         }
-      } catch {
-        this._recordRedisFailure()
-        l2Ok = false
+        this._recordRedisSuccess()
+        if (Array.isArray(results)) {
+          const now = Date.now()
+          for (let i = 0; i < prefixes.length; i += 1) {
+            const p = prefixes[i]
+            const [err, val] = results[i] || []
+            if (!err && val != null) {
+              const ep = Math.max(1, Number(val) || optimistic[p])
+              const cur = this._epochs.get(p)
+              const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
+              this._epochs.set(p, {
+                epoch: confirmed,
+                confirmedEpoch: confirmed,
+                speculativeEpoch: null,
+                pendingRedisBump: false,
+                syncedAt: now,
+              })
+              bumped[p] = confirmed
+              succeeded += 1
+            }
+          }
+        }
+        l2Ok = succeeded === prefixes.length
+      } else if (typeof this.redis.incr === 'function') {
+        for (const p of prefixes) {
+          const val = await this.redis.incr(this._epochRedisKey(p))
+          const ep = Math.max(1, Number(val) || optimistic[p])
+          const cur = this._epochs.get(p)
+          const confirmed = Math.max(cur?.confirmedEpoch || 0, ep)
+          this._epochs.set(p, {
+            epoch: confirmed,
+            confirmedEpoch: confirmed,
+            speculativeEpoch: null,
+            pendingRedisBump: false,
+            syncedAt: Date.now(),
+          })
+          bumped[p] = confirmed
+          succeeded += 1
+        }
+        this._recordRedisSuccess()
+        l2Ok = succeeded === prefixes.length
       }
+    } catch {
+      this._recordRedisFailure()
+      l2Ok = false
     }
     return { bumped, l2Ok }
   }
@@ -1098,6 +1229,10 @@ export class MultiTierCacheClient {
     if (l1Res.hit) return { hit: true, value: l1Res.value, tier: 'l1' }
 
     if (useL2 && this.hasRedis) {
+      const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
+      if (!(await this._flushPendingPrefixBumps(keyPrefixes))) {
+        return { hit: false, value: undefined, tier: null }
+      }
       const epBefore = this._invalidationEpoch
       let rKey = null
       try {
@@ -1165,6 +1300,8 @@ export class MultiTierCacheClient {
       if (useL2 && this.hasRedis && effectiveTtl > 0) {
         try {
           const encoded = JSON.stringify(value)
+          const keyPrefixes = this._extractKeyPrefixes(key, prefixes)
+          if (!(await this._flushPendingPrefixBumps(keyPrefixes))) return false
           const rKey = await this.resolveRedisKey(key, prefixes)
           if (!this.hasRedis) return false
           await this.redis.set(rKey, encoded, 'PX', effectiveTtl)
@@ -1438,7 +1575,7 @@ export class MultiTierCacheClient {
 
     const { bumped: bumpedEpochs, l2Ok: prefixL2Ok } = await this._bumpPrefixEpochsWithStatus(cleanPrefixes)
     const failedL2Keys = new Set(cleanBypassSeed)
-    let effectiveBypassAllL2 = Boolean(bypassAllL2) || (cleanPrefixes.length > 0 && !cleanKeys.length && !prefixL2Ok)
+    let effectiveBypassAllL2 = Boolean(bypassAllL2) || (cleanPrefixes.length > 0 && !prefixL2Ok)
 
     if (this.hasRedis && cleanKeys.length) {
       for (const k of cleanKeys) {

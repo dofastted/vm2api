@@ -2175,6 +2175,8 @@ return g
           epochs: { 'apikey:': 3 },
         }),
       )
+      const peerSyncedAt7 = clientC._epochs.get('apikey:')?.syncedAt
+      assert.ok(peerSyncedAt7 > 0, 'peer invalidation must set syncedAt')
       await sharedRedis.set(epKey, '3')
       releaseDelayedMget()
       const delayedVer = await delayedVerP
@@ -2184,6 +2186,11 @@ return g
         clientC._epochs.get('apikey:')?.epoch,
         3,
         'delayed MGET reply must not overwrite newer local epoch 3 with stale epoch 1',
+      )
+      assert.equal(
+        clientC._epochs.get('apikey:')?.syncedAt,
+        peerSyncedAt7,
+        'delayed MGET reply must leave peer-installed syncedAt unchanged',
       )
       const resolvedAfter = await clientC.resolveRedisKey('apikey:auth:delayed_mono', ['apikey:', 'apikey:auth:'])
       assert.notEqual(resolvedAfter, delayedVer.rKey, 'lookup must resolve epoch 3, not stale epoch 1')
@@ -2325,25 +2332,107 @@ return g
         'delayed MGET across epochless remote invalidation must keep syncedAt === 0',
       )
 
-      // 11. Speculative local bump while offline reconciles to live Redis epoch after recovery
+      // 11a. Non-pending speculative bump reconciles to live Redis epoch after recovery
       await sharedRedis.set(epKey, '7')
-      clientC._epochs.set('apikey:', { epoch: 7, syncedAt: Date.now(), confirmed: true })
+      clientC._epochs.set('apikey:', {
+        epoch: 7,
+        confirmedEpoch: 7,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        syncedAt: Date.now(),
+      })
       const specKey = 'apikey:auth:spec_recover_k'
       const specVer = await clientC.readKeyVersion(specKey, ['apikey:', 'apikey:auth:'])
       await clientC.set(specKey, { v: 7 }, { prefixes: ['apikey:', 'apikey:auth:'], expectedVersion: specVer })
       clientC.redisReady = false
       clientC.l1.clear()
-      await clientC.invalidate({ prefixes: ['apikey:'], broadcast: false })
-      assert.equal(clientC._epochs.get('apikey:')?.epoch, 8)
-      assert.equal(clientC._epochs.get('apikey:')?.confirmed, false)
-      assert.equal(clientC._epochs.get('apikey:')?.syncedAt, 0)
+      clientC._epochs.set('apikey:', {
+        epoch: 8,
+        confirmedEpoch: 7,
+        speculativeEpoch: 8,
+        pendingRedisBump: false,
+        syncedAt: 0,
+      })
       clientC.redisReady = true
       clientC._invalidateAllLocalAfterReconnect('redis_reconnect')
       const recSpec = await clientC.get(specKey, { prefixes: ['apikey:', 'apikey:auth:'] })
-      assert.equal(clientC._epochs.get('apikey:')?.epoch, 7, 'confirmed Redis epoch 7 must replace speculative epoch 9')
-      assert.equal(clientC._epochs.get('apikey:')?.confirmed, true)
+      assert.equal(clientC._epochs.get('apikey:')?.confirmedEpoch, 7)
+      assert.equal(clientC._epochs.get('apikey:')?.epoch, 7)
+      assert.equal(clientC._epochs.get('apikey:')?.speculativeEpoch, null)
       assert.equal(recSpec.hit, true)
       assert.equal(recSpec.value.v, 7)
+
+      // 11b. Failed offline prefix invalidation (both dash: and apikey:) keeps L2 stale/pending and flushes INCR on reconnect
+      const dashEpKey = clientC._epochRedisKey('dash:')
+      await sharedRedis.set(dashEpKey, '7')
+      clientC._epochs.set('dash:', {
+        epoch: 7,
+        confirmedEpoch: 7,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        syncedAt: Date.now(),
+      })
+      await clientC.set('dash:panel:1', { v: 'old_dash' }, { prefixes: ['dash:'] })
+      clientC.l1.clear()
+      assert.equal((await clientC.get('dash:panel:1', { prefixes: ['dash:'] })).value.v, 'old_dash')
+
+      await akC.get('off_inv_k', async () => ({ id: 'old_auth', status: 'active' }))
+      clientC.redisReady = false
+      clientC.l1.clear()
+      const dashInvRes = await clientC.invalidate({ prefixes: ['dash:'], broadcast: false })
+      assert.equal(dashInvRes.l2Ok, false, 'offline prefix invalidation must report l2Ok: false when Redis configured')
+      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, true)
+      assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 7)
+      assert.equal(clientC._epochs.get('dash:')?.speculativeEpoch, 8)
+
+      const authInvRes = await clientC.invalidate({ prefixes: ['apikey:'], broadcast: false })
+      assert.equal(authInvRes.l2Ok, false)
+      assert.equal(akC.isL2Bypassed('off_inv_k'), true)
+      assert.equal(clientC._epochs.get('apikey:')?.pendingRedisBump, true)
+
+      clientC.redisReady = true
+      clientC._invalidateAllLocalAfterReconnect('redis_reconnect')
+      const dashAfterRec = await clientC.get('dash:panel:1', { prefixes: ['dash:'] })
+      assert.equal(dashAfterRec.hit, false, 'old dashboard L2 entry must not be revived after reconnect')
+      assert.equal(await sharedRedis.get(dashEpKey), '8')
+      assert.equal(clientC._epochs.get('dash:')?.pendingRedisBump, false)
+      assert.equal(clientC._epochs.get('dash:')?.confirmedEpoch, 8)
+
+      let offLoaderCalls = 0
+      const freshAuthAfterRec = await akC.get('off_inv_k', async () => {
+        offLoaderCalls += 1
+        return { id: 'old_auth', status: 'fresh_auth' }
+      })
+      assert.equal(offLoaderCalls, 1, 'offline-invalidated auth key must reload from DB instead of serving old L2')
+      assert.equal(freshAuthAfterRec.status, 'fresh_auth')
+      assert.equal(await sharedRedis.get(epKey), '8')
+      assert.equal(clientC._epochs.get('apikey:')?.pendingRedisBump, false)
+
+      // 11c. Delayed peer epoch notification must never roll back a confirmed epoch while speculative bump is active
+      await sharedRedis.set(epKey, '6')
+      const ep6Key = 'apikey:auth:late_peer_ep6'
+      const ep6Ver = await clientA.readKeyVersion(ep6Key, ['apikey:', 'apikey:auth:'])
+      await clientA.set(ep6Key, { v: 6 }, { prefixes: ['apikey:', 'apikey:auth:'], expectedVersion: ep6Ver })
+      await sharedRedis.set(epKey, '7')
+      clientC._epochs.set('apikey:', {
+        epoch: 7,
+        confirmedEpoch: 7,
+        speculativeEpoch: null,
+        pendingRedisBump: false,
+        syncedAt: Date.now(),
+      })
+      clientC.redisReady = false
+      await clientC.invalidate({ prefixes: ['apikey:'], broadcast: false })
+      assert.equal(clientC._epochs.get('apikey:')?.confirmedEpoch, 7)
+      assert.equal(clientC._epochs.get('apikey:')?.speculativeEpoch, 8)
+      clientC.redisReady = true
+      clientC._invalidateAllLocalAfterReconnect('redis_reconnect')
+      clientC._handleRemoteInvalidation(
+        JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['apikey:'], epochs: { 'apikey:': 6 } }),
+      )
+      assert.equal(clientC._epochs.get('apikey:')?.confirmedEpoch, 7, 'delayed epoch 6 must not roll back confirmed 7')
+      const latePeerRead = await clientC.get(ep6Key, { prefixes: ['apikey:', 'apikey:auth:'] })
+      assert.equal(latePeerRead.hit, false, 'post-recovery lookup must flush pending bump to 8 and never read epoch 6')
 
       // 12. Half-open Redis recovery during loader(), empty guard arrays, no-eval guarded set, and online null verBefore
       let luaSetCalls = 0
