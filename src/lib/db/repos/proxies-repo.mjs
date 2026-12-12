@@ -50,6 +50,7 @@ const COLUMNS = [
   'updated_at',
   'domain_forward',
   'dns_disable_svcb_https',
+  'retired_for',
 ]
 
 const UPSERT_SET_CLAUSE = COLUMNS.filter((c) => c !== 'id')
