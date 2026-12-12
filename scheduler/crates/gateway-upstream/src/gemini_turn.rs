@@ -371,11 +371,13 @@ mod tests {
 
     #[tokio::test]
     async fn configured_but_unavailable_redis_never_uses_local_admission() {
-        let mut pool = TurnPool::default();
-        pool.cache = Some(Arc::new(GatewayCache::new(GatewayCacheConfig {
-            redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+        let pool = TurnPool {
+            cache: Some(Arc::new(GatewayCache::new(GatewayCacheConfig {
+                redis_state_url: Some("redis://127.0.0.1:1".to_owned()),
+                ..Default::default()
+            }))),
             ..Default::default()
-        })));
+        };
         assert!(matches!(pool.claim(keys(&["env:one"])).await,
             Err(GatewayError::Blocked { code, .. }) if code == "gemini_turn_state_unavailable"));
         assert!(pool.local.lock().is_empty());
@@ -391,10 +393,14 @@ mod tests {
             redis_state_url: Some(url),
             ..Default::default()
         };
-        let mut first = TurnPool::default();
-        let mut second = TurnPool::default();
-        first.cache = Some(Arc::new(GatewayCache::connect(config.clone()).await));
-        second.cache = Some(Arc::new(GatewayCache::connect(config).await));
+        let first = TurnPool {
+            cache: Some(Arc::new(GatewayCache::connect(config.clone()).await)),
+            ..Default::default()
+        };
+        let second = TurnPool {
+            cache: Some(Arc::new(GatewayCache::connect(config).await)),
+            ..Default::default()
+        };
         let ttl = Duration::from_millis(900);
         let resources = keys(&["env:test", "cs_example"]);
         let guard = first.claim_with_ttl(resources.clone(), ttl).await.unwrap();

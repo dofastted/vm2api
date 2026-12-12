@@ -235,9 +235,9 @@ impl CragGeminiClient {
                 }
                 keys.extend(entry.resources.iter().cloned());
             } else if self.turns.cache.is_some()
-                && !vm
+                && vm
                     .and_then(|record| record.proxy_id.as_deref())
-                    .is_some_and(|id| !id.is_empty())
+                    .is_none_or(str::is_empty)
             {
                 return Err(blocked("gemini_turn_binding_unavailable"));
             }
