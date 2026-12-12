@@ -49,3 +49,31 @@ export function newCragSlotRunPaths(projectRoot, vm, { mounts = hostMapEntries, 
     kernel_socket: path.join(dir, 'kernel.sock'),
   }
 }
+
+export function applyRunPlacement(vm, paths) {
+  if (!paths.kernel_socket) return
+  Object.assign(vm.runtime, paths)
+  vm.kernel_socket = paths.kernel_socket
+  vm.runtime.run_placement = 'local-linux-volume'
+}
+
+export function recordedRunPlacement(root, vm) {
+  if (vm.runtime?.run_placement !== 'local-linux-volume' || !isValidVmId(vm.id) || vm.node_id) return {}
+  const dir = path.join(root, 'run', 'slots', vm.id)
+  const paths = {
+    worker_run_dir: dir,
+    worker_socket: path.join(dir, 'worker.sock'),
+    worker_token_file: path.join(dir, 'internal.token'),
+    kernel_socket: path.join(dir, 'kernel.sock'),
+  }
+  return Object.keys(paths).every((key) => vm.runtime[key] === paths[key]) ? paths : {}
+}
+
+export function removeRecordedRunPlacement(root, vm) {
+  const dir = recordedRunPlacement(root, vm).worker_run_dir
+  if (!dir || !fs.lstatSync(dir, { throwIfNoEntry: false })) return
+  if (fs.realpathSync(dir) !== dir || !isTrustedDirectory(fs.lstatSync(path.dirname(dir)))) {
+    throw new Error('unexpected slot run directory')
+  }
+  fs.rmSync(dir, { recursive: true, force: true })
+}

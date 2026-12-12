@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { newCragSlotRunPaths } from '../../src/lib/vm/new-slot-run-dir.mjs'
+import { applyRunPlacement, newCragSlotRunPaths, recordedRunPlacement, removeRecordedRunPlacement } from '../../src/lib/vm/new-slot-run-dir.mjs'
 
 test('new local CRAG slots on a Windows share use the dedicated Linux run mount', {
   skip: process.platform !== 'linux',
@@ -52,6 +52,16 @@ test('new local CRAG slots on a Windows share use the dedicated Linux run mount'
   assert.deepEqual(pick(), {})
   fs.unlinkSync(path.join(run, 'slots'))
   fs.mkdirSync(path.join(run, 'slots'), { mode: 0o700 })
+  const slot = structuredClone(vm)
+  applyRunPlacement(slot, pick())
+  assert.equal(slot.kernel_socket, path.join(dir, 'kernel.sock'))
   fs.mkdirSync(dir)
   assert.deepEqual(pick(), {})
+  const reset = structuredClone(vm)
+  applyRunPlacement(reset, recordedRunPlacement(root, slot))
+  assert.deepEqual(reset, slot)
+  removeRecordedRunPlacement(root, vm)
+  assert.equal(fs.existsSync(dir), true)
+  removeRecordedRunPlacement(root, reset)
+  assert.equal(pick().worker_run_dir, dir)
 })

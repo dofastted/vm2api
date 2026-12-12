@@ -4,6 +4,7 @@
  * then the caller destroys the container and starts a new one.
  */
 import crypto from 'node:crypto'
+import { applyRunPlacement, recordedRunPlacement } from './new-slot-run-dir.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
@@ -352,6 +353,7 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
           taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
         })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
+  applyRunPlacement(vm, recordedRunPlacement(projectRoot, prev))
   if (!keep) {
     resetSlotSessionState({
       vmId: prev.id,

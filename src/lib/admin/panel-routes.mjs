@@ -312,7 +312,7 @@ import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
-import { newCragSlotRunPaths } from '../vm/new-slot-run-dir.mjs'
+import { applyRunPlacement, newCragSlotRunPaths, removeRecordedRunPlacement } from '../vm/new-slot-run-dir.mjs'
 import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
 import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
@@ -7292,6 +7292,7 @@ export function createPanelHandler(ctx) {
               error: { code: gone.code || 'vm_destroy_failed', message: gone.error || 'VM teardown failed' },
             })
           }
+          removeRecordedRunPlacement(cfg.paths.project, vm)
           // Detach this VM only — do not unbind other slots sharing the SOCKS5.
           try {
             proxyPool.unbindVm(id)
@@ -8902,7 +8903,7 @@ export function createPanelHandler(ctx) {
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
-          Object.assign(vm.runtime, newCragSlotRunPaths(cfg.paths.project, vm))
+          applyRunPlacement(vm, newCragSlotRunPaths(cfg.paths.project, vm))
           vm.crag_kernel_version = 'v2'
           // Do not publish a running record before the selected CRAG has passed licensing.
           vm.status = 'stopped'
