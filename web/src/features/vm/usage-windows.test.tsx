@@ -26,6 +26,32 @@ function render(five: number | null, seven: number | null) {
   return renderToStaticMarkup(<VmUsageWindows vm={vm} now={0} />)
 }
 
+it('shows a stale Codex window as pending until a new sample arrives', () => {
+  const reset = '2026-12-12T10:00:00Z'
+  const vm: Vm = {
+    id: 'vm-fixture',
+    platform: 'openai',
+    family: 'codex',
+    has_token: true,
+    codex_usage: {
+      windows: [
+        { id: '5h', used_percent: 95, reset_at: reset },
+        { id: '7d', used_percent: 37 },
+      ],
+    },
+  }
+  const draw = (now: number) =>
+    renderToStaticMarkup(<VmUsageWindows vm={vm} now={now} />)
+  expect(draw(Date.parse(reset) - 1)).toContain('95%')
+  const expired = draw(Date.parse(reset))
+  expect(expired).toContain('待刷新')
+  expect(expired).not.toContain('95%')
+  expect(expired).toContain('37%')
+  vm.codex_usage = { windows: [{ id: '5h', used_percent: 0 }] }
+  expect(draw(Date.parse(reset))).toContain('0%')
+  expect(draw(Date.parse(reset))).not.toContain('待刷新')
+})
+
 describe('Claude official quota observations', () => {
   const snapshot = {
     official: {
