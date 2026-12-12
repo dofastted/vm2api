@@ -162,47 +162,6 @@ function createLiveMockRedis({ nowMs = () => Date.now(), failWrites = false } = 
       if (redis.failWrites) throw new Error('redis lua error')
       const keys = rest.slice(0, numKeys)
       const args = rest.slice(numKeys)
-      if (
-        script.includes("redis.call('SET', KEYS[1]") &&
-        script.includes("redis.call('SET', KEYS[2]") &&
-        !script.includes("redis.call('GET', KEYS[i])")
-      ) {
-        await this.set(keys[0], args[0], 'PX', Number(args[1]))
-        await this.set(keys[1], args[2], 'PX', Number(args[1]))
-        return 1
-      }
-      if (script.includes("redis.call('PTTL', KEYS[1])") && script.includes("redis.call('GET', KEYS[2])")) {
-        const e = getEntry(keys[0])
-        if (!e || e.type !== 'str') return null
-        const wtEntry = getEntry(keys[1])
-        return [e.value, e.expiresAt > 0 ? String(Math.max(1, e.expiresAt - nowMs())) : '-1', wtEntry?.value || '']
-      }
-      if (script.includes("redis.call('GET', KEYS[2]) == ARGV[1]") && script.includes("redis.call('DEL', KEYS[1])")) {
-        const wtEntry = getEntry(keys[1])
-        if (wtEntry?.type === 'str' && wtEntry.value === String(args[0])) {
-          const valEntry = getEntry(keys[0])
-          await this.del(keys[1])
-          if (valEntry?.type === 'str' && valEntry.value === String(args[1])) {
-            return await this.del(keys[0])
-          }
-          return 0
-        }
-        return 0
-      }
-      if (script.includes("redis.call('INCR', KEYS[1])") && script.includes("redis.call('DEL', KEYS[i])")) {
-        const numDel = Number(args[1]) || 0
-        const numEpoch = Math.max(0, keys.length - 1 - numDel)
-        for (let i = 1; i <= numEpoch; i += 1) {
-          const cur = getEntry(keys[1 + numDel + i - 1])?.value ?? '0'
-          if (String(cur) !== String(args[2 + i - 1])) return -1
-        }
-        const g = await this.incr(keys[0])
-        await this.pexpire(keys[0], Number(args[0]))
-        for (let i = 1; i <= numDel; i += 1) {
-          if (keys[i]) await this.del(keys[i])
-        }
-        return g
-      }
       if (numKeys === 1 && script.includes("redis.call('DECR'")) {
         const [sessConcKey] = keys
         const next = await this.decr(sessConcKey)

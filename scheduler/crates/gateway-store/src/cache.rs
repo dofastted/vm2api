@@ -36,6 +36,8 @@ const PG_NOTIFY_MAX_PAYLOAD_BYTES: usize = 7_500;
 const KEY_GEN_TTL_MS: u64 = 3_600_000;
 const DEFAULT_L2_SKIP_TTL: Duration = Duration::from_secs(60);
 const MAX_ABORTED_WRITE_TOKENS: usize = 256;
+const WRITE_TOKEN_ENVELOPE_PREFIX: &str = "\x1evm2wt:";
+const WRITE_TOKEN_ENVELOPE_SEP: char = '\x1e';
 
 const INVALIDATE_KEY_WITH_GEN_LUA: &str = r#"
 local numDel = tonumber(ARGV[2]) or 0
@@ -56,41 +58,19 @@ return g
 "#;
 
 const SET_IF_GEN_LUA: &str = r#"
-for i = 3, #KEYS do
+for i = 2, #KEYS do
   local cur = redis.call('GET', KEYS[i]) or '0'
   if cur ~= ARGV[i + 1] then
     return 0
   end
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
-redis.call('SET', KEYS[2], ARGV[3], 'PX', tonumber(ARGV[2]))
 return 1
 "#;
 
-const SET_WITH_TOKEN_LUA: &str = r#"
-redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
-redis.call('SET', KEYS[2], ARGV[3], 'PX', tonumber(ARGV[2]))
-return 1
-"#;
-
-const GET_WITH_PTTL_AND_TOKEN_LUA: &str = r#"
-local v = redis.call('GET', KEYS[1])
-if not v then
-  return nil
-end
-local pttl = redis.call('PTTL', KEYS[1])
-local wt = redis.call('GET', KEYS[2]) or ''
-return { v, tostring(pttl), wt }
-"#;
-
-const DEL_IF_TOKEN_LUA: &str = r#"
-if redis.call('GET', KEYS[2]) == ARGV[1] then
-  local v = redis.call('GET', KEYS[1])
-  redis.call('DEL', KEYS[2])
-  if v == ARGV[2] then
-    return redis.call('DEL', KEYS[1])
-  end
-  return 0
+const DEL_IF_EQ_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
 end
 return 0
 "#;
@@ -112,19 +92,9 @@ fn set_if_gen_script() -> &'static redis::Script {
     SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
 }
 
-fn set_with_token_script() -> &'static redis::Script {
+fn del_if_eq_script() -> &'static redis::Script {
     static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| redis::Script::new(SET_WITH_TOKEN_LUA))
-}
-
-fn get_with_pttl_and_token_script() -> &'static redis::Script {
-    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| redis::Script::new(GET_WITH_PTTL_AND_TOKEN_LUA))
-}
-
-fn del_if_token_script() -> &'static redis::Script {
-    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
-    SCRIPT.get_or_init(|| redis::Script::new(DEL_IF_TOKEN_LUA))
+    SCRIPT.get_or_init(|| redis::Script::new(DEL_IF_EQ_LUA))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,6 +128,7 @@ struct BoundedTokenSet {
     max_items: usize,
     set: HashSet<String>,
     order: VecDeque<String>,
+    evictions: u64,
 }
 
 impl BoundedTokenSet {
@@ -166,6 +137,7 @@ impl BoundedTokenSet {
             max_items: max_items.max(1),
             set: HashSet::new(),
             order: VecDeque::new(),
+            evictions: 0,
         }
     }
 
@@ -176,6 +148,7 @@ impl BoundedTokenSet {
         while self.order.len() >= self.max_items {
             if let Some(oldest) = self.order.pop_front() {
                 self.set.remove(&oldest);
+                self.evictions = self.evictions.wrapping_add(1);
             }
         }
         let owned = token.to_string();
@@ -187,7 +160,14 @@ impl BoundedTokenSet {
         !token.is_empty() && self.set.contains(token)
     }
 
+    fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
     fn clear(&mut self) {
+        if !self.set.is_empty() {
+            self.evictions = self.evictions.wrapping_add(1);
+        }
         self.set.clear();
         self.order.clear();
     }
@@ -324,6 +304,8 @@ pub struct RemoteInvalidationPayload {
     pub bypass_all_l2: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub committed_billing_ops: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aborted_write_tokens: Vec<(String, String)>,
 }
 
 fn redis_urls_equivalent(a: &str, b: &str) -> bool {
@@ -1057,9 +1039,30 @@ impl GatewayCache {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
+        let clean_aborted_tokens: Vec<(String, String)> = payload
+            .aborted_write_tokens
+            .drain(..)
+            .filter_map(|(k, tok)| {
+                let ck = k.trim().to_string();
+                let ctok = tok.trim().to_string();
+                (!ck.is_empty() && !ctok.is_empty()).then_some((ck, ctok))
+            })
+            .collect();
         payload.keys = clean_keys.clone();
         payload.prefixes = clean_prefixes.clone();
         payload.bypass_l2_keys = clean_bypass_keys.clone();
+        payload.aborted_write_tokens = clean_aborted_tokens.clone();
+
+        if clean_keys.is_empty()
+            && clean_prefixes.is_empty()
+            && payload.epochs.is_empty()
+            && clean_bypass_keys.is_empty()
+            && !payload.bypass_all_l2
+            && payload.committed_billing_ops.is_empty()
+            && clean_aborted_tokens.is_empty()
+        {
+            return 0;
+        }
 
         if clean_keys.is_empty()
             && clean_prefixes.is_empty()
@@ -1068,13 +1071,41 @@ impl GatewayCache {
             && !payload.bypass_all_l2
             && payload.committed_billing_ops.is_empty()
         {
-            return 0;
+            let mut removed = 0usize;
+            {
+                let _g = self.l1_invalidation_gate.write();
+                for (k, tok) in &clean_aborted_tokens {
+                    self.record_aborted_write_token(tok);
+                    if self
+                        .l1
+                        .remove_if(k, |_, cur| cur.write_token.as_deref() == Some(tok.as_str()))
+                        .is_some()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+            let payload_listeners = self.remote_payload_listeners.read().clone();
+            for listener in payload_listeners {
+                listener(&payload);
+            }
+            return removed;
         }
 
         let mut removed = 0usize;
         {
             let _g = self.l1_invalidation_gate.write();
             self.invalidate_epoch.fetch_add(1, Ordering::AcqRel);
+            for (k, tok) in &clean_aborted_tokens {
+                self.record_aborted_write_token(tok);
+                if self
+                    .l1
+                    .remove_if(k, |_, cur| cur.write_token.as_deref() == Some(tok.as_str()))
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
             for k in clean_keys.iter().chain(clean_bypass_keys.iter()) {
                 if self.l1.remove(k).is_some() {
                     removed += 1;
@@ -1246,6 +1277,7 @@ impl GatewayCache {
             bypass_l2_keys: clean_bypass_keys.clone(),
             bypass_all_l2,
             committed_billing_ops: committed_billing_ops.to_vec(),
+            aborted_write_tokens: Vec::new(),
         };
         let Ok(msg) = serde_json::to_string(&payload) else {
             return;
@@ -1291,6 +1323,7 @@ impl GatewayCache {
                             bypass_l2_keys: Vec::new(),
                             bypass_all_l2: bypass_all_l2 || !clean_bypass_keys.is_empty(),
                             committed_billing_ops: Vec::new(),
+                            aborted_write_tokens: Vec::new(),
                         };
                         serde_json::to_string(&compact)
                             .ok()
@@ -1695,8 +1728,18 @@ impl GatewayCache {
         serde_json::from_str(&raw).ok()
     }
 
-    fn write_token_redis_key(&self, rkey: &str) -> String {
-        format!("{}wt:{}", self.key_prefix, &sha1_hex(rkey.as_bytes())[..20])
+    fn wrap_redis_envelope(write_token: &str, json: &str) -> String {
+        format!("{WRITE_TOKEN_ENVELOPE_PREFIX}{write_token}{WRITE_TOKEN_ENVELOPE_SEP}{json}")
+    }
+
+    fn unwrap_redis_envelope(raw: &str) -> Result<(Option<String>, &str), ()> {
+        if let Some(rest) = raw.strip_prefix(WRITE_TOKEN_ENVELOPE_PREFIX) {
+            let sep = rest.find(WRITE_TOKEN_ENVELOPE_SEP).ok_or(())?;
+            let tok = &rest[..sep];
+            let write_token = (!tok.is_empty()).then(|| tok.to_string());
+            return Ok((write_token, &rest[sep + 1..]));
+        }
+        Ok((None, raw))
     }
 
     fn format_write_token(&self, seq: u64) -> String {
@@ -1705,10 +1748,6 @@ impl GatewayCache {
 
     fn record_aborted_write_token(&self, token: &str) {
         self.aborted_write_tokens.lock().insert(token);
-    }
-
-    fn is_aborted_write_token(&self, token: &str) -> bool {
-        self.aborted_write_tokens.lock().contains(token)
     }
 
     fn next_l1_write_seq(&self) -> u64 {
@@ -1870,8 +1909,9 @@ impl GatewayCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        self.get_with_hooks(key, extra_prefixes, max_l1_ttl, after_flush, || async {})
-            .await
+        self.get_with_hooks(key, extra_prefixes, max_l1_ttl, after_flush, |_, _| async {
+        })
+        .await
     }
 
     async fn get_with_hooks<T: DeserializeOwned, F1, Fut1, F2, Fut2>(
@@ -1885,7 +1925,7 @@ impl GatewayCache {
     where
         F1: FnOnce() -> Fut1,
         Fut1: std::future::Future<Output = ()>,
-        F2: FnOnce() -> Fut2,
+        F2: FnOnce(&str, Option<&str>) -> Fut2,
         Fut2: std::future::Future<Output = ()>,
     {
         if self.is_key_l2_skipped(key) {
@@ -1903,64 +1943,69 @@ impl GatewayCache {
             return None;
         }
         let ep_before = self.invalidate_epoch.load(Ordering::Acquire);
+        let aborted_evictions_before = self.aborted_write_tokens.lock().evictions();
         let mut conn = self.redis_connection()?;
         let rkey = self.resolve_redis_key_checked(key, extra_prefixes).await?;
         if self.invalidate_epoch.load(Ordering::Acquire) != ep_before || self.is_key_l2_skipped(key)
         {
             return None;
         }
-        let wt_key = self.write_token_redis_key(&rkey);
-        let get_script = get_with_pttl_and_token_script();
-        let read_res: Option<Option<Vec<String>>> = self
+        let pipe_res: Option<(Option<String>, i64)> = self
             .redis_op(async {
-                get_script
-                    .key(&rkey)
-                    .key(&wt_key)
-                    .invoke_async(&mut conn)
+                redis::pipe()
+                    .cmd("GET")
+                    .arg(&rkey)
+                    .cmd("PTTL")
+                    .arg(&rkey)
+                    .query_async(&mut conn)
                     .await
             })
             .await;
-        before_l1_backfill().await;
-        let Some(Some(parts)) = read_res else {
+        let Some((Some(raw), pttl)) = pipe_res else {
             return None;
         };
-        if parts.len() < 2 {
+        let Ok((write_token, payload_str)) = Self::unwrap_redis_envelope(&raw) else {
+            self.record_l2_error();
+            let _: Option<()> = self
+                .redis_op(async { redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await })
+                .await;
             return None;
-        }
-        let raw = parts[0].clone();
-        let pttl = parts[1].parse::<i64>().unwrap_or(-1);
-        let write_token = parts.get(2).filter(|s| !s.is_empty()).cloned();
-        match serde_json::from_str::<T>(&raw) {
+        };
+        before_l1_backfill(payload_str, write_token.as_deref()).await;
+        match serde_json::from_str::<T>(payload_str) {
             Ok(parsed) => {
                 let _g = self.l1_invalidation_gate.write();
+                let tokens = self.aborted_write_tokens.lock();
                 if self.invalidate_epoch.load(Ordering::Acquire) != ep_before
                     || self.is_key_l2_skipped(key)
+                    || tokens.evictions() != aborted_evictions_before
                     || write_token
                         .as_deref()
-                        .is_some_and(|tok| self.is_aborted_write_token(tok))
+                        .is_some_and(|tok| tokens.contains(tok))
                 {
                     return None;
                 }
+                drop(tokens);
                 if pttl != -2 {
                     let backfill_ttl = if pttl > 0 {
                         Duration::from_millis(pttl as u64).min(max_l1_ttl)
                     } else {
                         max_l1_ttl
                     };
-                    self.set_l1_raw_locked(key.to_string(), raw, backfill_ttl, None, write_token);
+                    self.set_l1_raw_locked(
+                        key.to_string(),
+                        payload_str.to_string(),
+                        backfill_ttl,
+                        None,
+                        write_token,
+                    );
                 }
                 Some(parsed)
             }
             Err(_) => {
                 self.record_l2_error();
                 let _: Option<()> = self
-                    .redis_op(async {
-                        redis::cmd("DEL")
-                            .arg(&rkey)
-                            .arg(&wt_key)
-                            .query_async(&mut conn)
-                            .await
-                    })
+                    .redis_op(async { redis::cmd("DEL").arg(&rkey).query_async(&mut conn).await })
                     .await;
                 None
             }
@@ -2111,17 +2156,15 @@ impl GatewayCache {
             return false;
         }
         let px = l2_ttl.as_millis().max(1) as u64;
-        let wt_key = self.write_token_redis_key(&rkey);
-        let set_script = set_with_token_script();
-        let set_res: Option<i32> = self
+        let envelope = Self::wrap_redis_envelope(&write_token, &json);
+        let set_res: Option<()> = self
             .redis_op(async {
-                set_script
-                    .key(&rkey)
-                    .key(&wt_key)
-                    .arg(&json)
+                redis::cmd("SET")
+                    .arg(&rkey)
+                    .arg(&envelope)
+                    .arg("PX")
                     .arg(px)
-                    .arg(&write_token)
-                    .invoke_async(&mut conn)
+                    .query_async(&mut conn)
                     .await
             })
             .await;
@@ -2129,7 +2172,7 @@ impl GatewayCache {
             if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
                 || self.is_key_l2_skipped(key)
             {
-                self.cleanup_aborted_set_write(key, &rkey, &json, Some(my_seq), &write_token)
+                self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
                     .await;
             }
             return false;
@@ -2138,7 +2181,7 @@ impl GatewayCache {
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
         {
-            self.cleanup_aborted_set_write(key, &rkey, &json, Some(my_seq), &write_token)
+            self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
                 .await;
             return false;
         }
@@ -2167,7 +2210,7 @@ impl GatewayCache {
                 }
             };
             if need_inv {
-                self.cleanup_aborted_set_write(key, &rkey, &json, Some(my_seq), &write_token)
+                self.cleanup_aborted_set_write(key, &rkey, &envelope, Some(my_seq), &write_token)
                     .await;
                 return false;
             }
@@ -2179,7 +2222,7 @@ impl GatewayCache {
         &self,
         key: &str,
         rkey: &str,
-        expected_json: &str,
+        expected_envelope: &str,
         owner_seq: Option<u64>,
         write_token: &str,
     ) {
@@ -2190,19 +2233,42 @@ impl GatewayCache {
         }
         if !rkey.is_empty() {
             if let Some(mut conn) = self.redis_connection() {
-                let wt_key = self.write_token_redis_key(rkey);
-                let script = del_if_token_script();
+                let script = del_if_eq_script();
                 let _: Option<i32> = self
                     .redis_op(async {
                         script
                             .key(rkey)
-                            .key(&wt_key)
-                            .arg(write_token)
-                            .arg(expected_json)
+                            .arg(expected_envelope)
                             .invoke_async(&mut conn)
                             .await
                     })
                     .await;
+            }
+        }
+        if !write_token.is_empty() {
+            let abort_payload = RemoteInvalidationPayload {
+                origin: Some(self.instance_id.clone()),
+                keys: Vec::new(),
+                prefixes: Vec::new(),
+                epochs: BTreeMap::new(),
+                bypass_l2_keys: Vec::new(),
+                bypass_all_l2: false,
+                committed_billing_ops: Vec::new(),
+                aborted_write_tokens: vec![(key.to_string(), write_token.to_string())],
+            };
+            if let Ok(msg) = serde_json::to_string(&abort_payload) {
+                if let Some(mut conn) = self.redis_connection() {
+                    let channel = self.invalidation_channel();
+                    let _: Option<i64> = self
+                        .redis_op(async {
+                            redis::cmd("PUBLISH")
+                                .arg(&channel)
+                                .arg(&msg)
+                                .query_async(&mut conn)
+                                .await
+                        })
+                        .await;
+                }
             }
         }
         let _g = self.l1_invalidation_gate.write();
@@ -2418,16 +2484,15 @@ impl GatewayCache {
         before_eval().await;
         let px = l2_ttl.as_millis().max(1) as u64;
         let write_token = self.format_write_token(self.next_l1_write_seq());
-        let wt_key = self.write_token_redis_key(&ver.rkey);
+        let envelope = Self::wrap_redis_envelope(&write_token, &json);
         let script = set_if_gen_script();
         let set_res: Option<i32> = self
             .redis_op(async {
                 let mut inv = script.key(&ver.rkey);
-                inv.key(&wt_key);
                 for vk in &ver.version_keys {
                     inv.key(vk);
                 }
-                inv.arg(&json).arg(px).arg(&write_token);
+                inv.arg(&envelope).arg(px);
                 for ev in &ver.expected_versions {
                     inv.arg(ev);
                 }
@@ -2438,7 +2503,7 @@ impl GatewayCache {
             Some(0) => CheckedSetOutcome::StaleGeneration,
             None => {
                 if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-                    self.cleanup_aborted_set_write(key, &ver.rkey, &json, None, &write_token)
+                    self.cleanup_aborted_set_write(key, &ver.rkey, &envelope, None, &write_token)
                         .await;
                 }
                 CheckedSetOutcome::RedisUnavailable
@@ -2464,7 +2529,7 @@ impl GatewayCache {
                 if is_fresh {
                     CheckedSetOutcome::Written
                 } else {
-                    self.cleanup_aborted_set_write(key, &ver.rkey, &json, None, &write_token)
+                    self.cleanup_aborted_set_write(key, &ver.rkey, &envelope, None, &write_token)
                         .await;
                     CheckedSetOutcome::StaleGeneration
                 }
@@ -2520,14 +2585,10 @@ impl GatewayCache {
                     break;
                 };
                 before_eval(attempt).await;
-                let mut del_keys = Vec::with_capacity(6);
+                let mut del_keys = Vec::with_capacity(3);
                 for candidate in [&ver.rkey, &raw_rkey, &local_rkey] {
                     if !del_keys.contains(candidate) {
                         del_keys.push(candidate.clone());
-                    }
-                    let wt = self.write_token_redis_key(candidate);
-                    if !del_keys.contains(&wt) {
-                        del_keys.push(wt);
                     }
                 }
                 let epoch_keys = &ver.version_keys[1..];
@@ -3904,8 +3965,12 @@ mod tests {
             .query_async(&mut raw_conn)
             .await
             .expect("raw get after 3 mismatches");
+        let kept_unwrapped = kept_raw
+            .as_deref()
+            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok())
+            .map(|(_tok, p)| p);
         assert_eq!(
-            kept_raw.as_deref(),
+            kept_unwrapped,
             Some("\"keep-on-exhaust\""),
             "every aborted -1 attempt must preserve the live Redis key"
         );
@@ -4053,6 +4118,7 @@ mod tests {
             bypass_l2_keys: vec!["dash:exact_only_r16".to_string()],
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
+            aborted_write_tokens: Vec::new(),
         };
         peer_cache.apply_remote_invalidation(&serde_json::to_string(&exact_only_payload).unwrap());
         assert!(
@@ -4141,6 +4207,7 @@ mod tests {
             bypass_l2_keys: Vec::new(),
             bypass_all_l2: true,
             committed_billing_ops: Vec::new(),
+            aborted_write_tokens: Vec::new(),
         };
         peer_cache.apply_remote_invalidation(&serde_json::to_string(&peer_payload).unwrap());
         assert!(peer_cache.get_l1::<String>("dash:peer_r15").is_none());
@@ -4269,6 +4336,7 @@ mod tests {
                         bypass_l2_keys: vec!["dash:inflight_skip_r16".to_string()],
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_ref.apply_remote_invalidation(&serde_json::to_string(&p).unwrap());
                 },
@@ -4354,6 +4422,7 @@ mod tests {
             bypass_l2_keys: Vec::new(),
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
+            aborted_write_tokens: Vec::new(),
         };
         partial_peer.apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
         assert!(
@@ -4482,6 +4551,7 @@ mod tests {
                     bypass_l2_keys: Vec::new(),
                     bypass_all_l2: false,
                     committed_billing_ops: Vec::new(),
+                    aborted_write_tokens: Vec::new(),
                 };
                 combo_ref
                     .apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
@@ -4662,6 +4732,7 @@ mod tests {
                     bypass_l2_keys: Vec::new(),
                     bypass_all_l2: false,
                     committed_billing_ops: Vec::new(),
+                    aborted_write_tokens: Vec::new(),
                 };
                 ss_ref.apply_remote_invalidation(&serde_json::to_string(&partial_payload).unwrap());
             })
@@ -4709,6 +4780,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     hook_set_ref
                         .apply_remote_invalidation(&serde_json::to_string(&remote).unwrap());
@@ -4735,6 +4807,7 @@ mod tests {
             bypass_l2_keys: vec!["dash:skip_set_r19".to_string()],
             bypass_all_l2: false,
             committed_billing_ops: Vec::new(),
+            aborted_write_tokens: Vec::new(),
         };
         same_seq_peer.apply_remote_invalidation(&serde_json::to_string(&skip_set_payload).unwrap());
         assert!(
@@ -4838,6 +4911,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     ff_ref.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -4875,6 +4949,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     ff_owned_ref.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -4917,6 +4992,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_a
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -4949,10 +5025,13 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get post_race_key");
-        assert_eq!(
-            post_race_redis.as_deref(),
-            Some("\"newer-B\""),
-            "aborted older set A post-SET cleanup must preserve newer B in Redis"
+        let post_race_unwrapped = post_race_redis
+            .as_deref()
+            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
+        assert!(
+            post_race_unwrapped
+                .as_ref()
+                .is_some_and(|(t, p)| t.is_some() && *p == "\"newer-B\"")
         );
 
         // Case 6 (Round-21): Post-SET unrelated invalidation + concurrent newer write B with identical payload
@@ -4976,6 +5055,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_same
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -5007,10 +5087,13 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get post_same_key");
-        assert_eq!(
-            post_same_redis.as_deref(),
-            Some("\"same-val\""),
-            "identical-payload newer B must remain in Redis"
+        let post_same_unwrapped = post_same_redis
+            .as_deref()
+            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
+        assert!(
+            post_same_unwrapped
+                .as_ref()
+                .is_some_and(|(t, p)| t.is_some() && *p == "\"same-val\"")
         );
 
         // Case 7 (Round-21): Post-SET solo invalidation (no concurrent B) must remove own stale write from L1 and Redis.
@@ -5037,6 +5120,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: true,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r21_solo.apply_remote_invalidation(
                         &serde_json::to_string(&bypass_payload).unwrap(),
@@ -5091,6 +5175,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r22_xrep
                         .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
@@ -5122,10 +5207,13 @@ mod tests {
             .query_async(&mut r21_conn)
             .await
             .expect("redis get xrep_key");
-        assert_eq!(
-            xrep_redis.as_deref(),
-            Some("\"same-cross-replica\""),
-            "replica A cleanup must NOT delete replica B's identical-bytes Redis entry"
+        let xrep_unwrapped = xrep_redis
+            .as_deref()
+            .and_then(|s| GatewayCache::unwrap_redis_envelope(s).ok());
+        assert!(
+            xrep_unwrapped
+                .as_ref()
+                .is_some_and(|(t, p)| t.is_some() && *p == "\"same-cross-replica\"")
         );
 
         // Case 9 (Round-22): Concurrent read backfilling A's aborted value into L1 before A cleans up
@@ -5149,6 +5237,7 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_r22_bf1
                         .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
@@ -5178,20 +5267,22 @@ mod tests {
             "cleanup must delete Redis entry even after L2->L1 backfill"
         );
 
-        // Case 10 (Round-22): 5-step race - in-flight read fetches A's token before cleanup, pauses, then resumes after cleanup.
+        // Case 10 (Round-22/23): Deterministic barrier 5-step race - in-flight read captures stale payload & token
+        // before cleanup, pauses until cleanup completes, then resumes and rejects backfill.
         let bf_during_key = "dash:r22_backfill_during";
         let bf_during_rkey = same_seq_peer
             .resolve_redis_key_checked(bf_during_key, &["dash:"])
             .await
             .expect("resolve bf_during_rkey");
-        let (notify_reader, rx_reader) = tokio::sync::oneshot::channel::<()>();
-        let mut notify_reader_opt = Some(notify_reader);
-        let rx_reader_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_reader)));
+        let (tx_captured, rx_captured) = tokio::sync::oneshot::channel::<String>();
+        let (tx_release, rx_release) = tokio::sync::oneshot::channel::<()>();
+        let tx_captured_arc = Arc::new(tokio::sync::Mutex::new(Some(tx_captured)));
+        let rx_captured_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_captured)));
+        let rx_release_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_release)));
         let peer_r22_bf2 = Arc::new(same_seq_peer);
         let peer_for_task = Arc::clone(&peer_r22_bf2);
-        let reader_handle = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let reader_handle = Arc::new(tokio::sync::Mutex::new(None));
         let reader_handle_hook = Arc::clone(&reader_handle);
-        let rx_for_hook = Arc::clone(&rx_reader_arc);
 
         let bf_during_ok = peer_r22_bf2
             .set_checked_with_hooks(
@@ -5210,10 +5301,12 @@ mod tests {
                         bypass_l2_keys: Vec::new(),
                         bypass_all_l2: false,
                         committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
                     };
                     peer_for_task
                         .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
-                    let rx_take = rx_for_hook.lock().await.take().expect("rx_reader");
+                    let rx_rel = rx_release_arc.lock().await.take().expect("rx_release");
+                    let tx_cap = Arc::clone(&tx_captured_arc);
                     let peer_reader = Arc::clone(&peer_for_task);
                     let handle = tokio::spawn(async move {
                         peer_reader
@@ -5222,22 +5315,32 @@ mod tests {
                                 &["dash:"],
                                 Duration::from_secs(30),
                                 || async {},
-                                || async move {
-                                    let _ = rx_take.await;
+                                move |payload, tok| {
+                                    let payload_owned = payload.to_string();
+                                    let tok_owned = tok.map(str::to_string);
+                                    async move {
+                                        assert_eq!(payload_owned, "\"stale-during-race\"");
+                                        let tok_str = tok_owned.expect("captured write token");
+                                        if let Some(tx) = tx_cap.lock().await.take() {
+                                            let _ = tx.send(tok_str);
+                                        }
+                                        let _ = rx_rel.await;
+                                    }
                                 },
                             )
                             .await
                     });
                     *reader_handle_hook.lock().await = Some(handle);
-                    // Allow reader task to complete Redis GET before A cleans up
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let rx_cap = rx_captured_arc.lock().await.take().expect("rx_captured");
+                    let captured_tok = rx_cap
+                        .await
+                        .expect("reader must capture stale payload & token");
+                    assert!(captured_tok.starts_with(&format!("{}:", peer_for_task.instance_id)));
                 },
             )
             .await;
         assert!(!bf_during_ok);
-        if let Some(tx) = notify_reader_opt.take() {
-            let _ = tx.send(());
-        }
+        let _ = tx_release.send(());
         let read_res = reader_handle
             .lock()
             .await
@@ -5259,6 +5362,215 @@ mod tests {
             .await
             .expect("redis get bf_during_key");
         assert!(bf_during_redis.is_none());
+        assert!(peer_r22_bf2.active_set_owners.is_empty());
+
+        // Case 11 (Round-23): Live Redis Pub/Sub cross-replica peer read fencing evicts peer's backfilled L1
+        // without clobbering newer identical-bytes peer writes.
+        let replica_b_arc = Arc::new(replica_b);
+        let (sub_shutdown_tx, sub_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (peer_fenced_tx, peer_fenced_rx) = tokio::sync::oneshot::channel::<String>();
+        let peer_fenced_tx_arc = Arc::new(std::sync::Mutex::new(Some(peer_fenced_tx)));
+        let peer_bf_key = "dash:r23_peer_backfill";
+        let peer_fenced_tx_listener = Arc::clone(&peer_fenced_tx_arc);
+        replica_b_arc.register_remote_payload_listener(move |payload| {
+            if let Some((_, tok)) = payload
+                .aborted_write_tokens
+                .iter()
+                .find(|(k, _)| k == peer_bf_key)
+            {
+                if let Ok(mut guard) = peer_fenced_tx_listener.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(tok.clone());
+                    }
+                }
+            }
+        });
+        let sub_handle = spawn_redis_invalidation_subscriber(
+            redis_url.clone(),
+            Arc::clone(&replica_b_arc),
+            sub_shutdown_rx,
+        );
+        let inv_channel = replica_b_arc.invalidation_channel();
+        for _ in 0..100 {
+            let numsub: (String, i64) = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(&inv_channel)
+                .query_async(&mut r21_conn)
+                .await
+                .unwrap_or_else(|_| (inv_channel.clone(), 0));
+            if numsub.1 >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let peer_a_c11 = Arc::clone(&peer_r22_bf2);
+        let rep_b_c11 = Arc::clone(&replica_b_arc);
+        let peer_bf_ok = peer_r22_bf2
+            .set_checked_with_hooks(
+                peer_bf_key,
+                &"stale-peer-bf".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let key_inv = RemoteInvalidationPayload {
+                        origin: Some("origin-r23-peer-bf".to_string()),
+                        keys: vec![peer_bf_key.to_string()],
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
+                    };
+                    let raw_inv = serde_json::to_string(&key_inv).unwrap();
+                    peer_a_c11.apply_remote_invalidation(&raw_inv);
+                    rep_b_c11.apply_remote_invalidation(&raw_inv);
+                    let peer_hit = rep_b_c11
+                        .get::<String>(peer_bf_key, &["dash:"], Duration::from_secs(30))
+                        .await;
+                    assert_eq!(peer_hit.as_deref(), Some("stale-peer-bf"));
+                },
+            )
+            .await;
+        assert!(!peer_bf_ok);
+        let fenced_tok = tokio::time::timeout(Duration::from_secs(3), peer_fenced_rx)
+            .await
+            .expect("peer subscriber timeout")
+            .expect("peer fenced token");
+        assert!(fenced_tok.starts_with(&format!("{}:", peer_r22_bf2.instance_id)));
+        assert!(
+            replica_b_arc.get_l1::<String>(peer_bf_key).is_none(),
+            "peer L1 entry backfilled before A cleanup must be evicted via aborted_write_tokens"
+        );
+        let peer_bf_rkey = replica_b_arc
+            .resolve_redis_key_checked(peer_bf_key, &["dash:"])
+            .await
+            .expect("resolve peer_bf_rkey");
+        let peer_bf_redis: Option<String> = redis::cmd("GET")
+            .arg(&peer_bf_rkey)
+            .query_async(&mut r21_conn)
+            .await
+            .expect("redis get peer_bf_key");
+        assert!(peer_bf_redis.is_none());
+
+        // Newer identical-bytes write on replica_b survives receiving peer A's older aborted token.
+        assert!(
+            replica_b_arc
+                .set_checked(
+                    "dash:r23_peer_safe_same",
+                    &"same-peer-safe".to_string(),
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    &["dash:"],
+                )
+                .await
+        );
+        let safe_abort_payload = RemoteInvalidationPayload {
+            origin: Some("other-replica".to_string()),
+            keys: Vec::new(),
+            prefixes: Vec::new(),
+            epochs: BTreeMap::new(),
+            bypass_l2_keys: Vec::new(),
+            bypass_all_l2: false,
+            committed_billing_ops: Vec::new(),
+            aborted_write_tokens: vec![(
+                "dash:r23_peer_safe_same".to_string(),
+                "other-replica:99999".to_string(),
+            )],
+        };
+        replica_b_arc
+            .apply_remote_invalidation(&serde_json::to_string(&safe_abort_payload).unwrap());
+        assert_eq!(
+            replica_b_arc.get_l1::<String>("dash:r23_peer_safe_same"),
+            Some("same-peer-safe".to_string()),
+            "peer identical-bytes write with distinct token must survive remote abort"
+        );
+        let _ = sub_shutdown_tx.send(true);
+        let _ = sub_handle.await;
+
+        // Case 12 (Round-23): 256-token FIFO overflow evicts the aborted token while a reader is paused,
+        // so the reader's eviction-epoch check still rejects the stale backfill cleanly.
+        let fifo_key = "dash:r23_fifo_overflow";
+        let (tx_fifo_cap, rx_fifo_cap) = tokio::sync::oneshot::channel::<String>();
+        let (tx_fifo_rel, rx_fifo_rel) = tokio::sync::oneshot::channel::<()>();
+        let tx_fifo_cap_arc = Arc::new(tokio::sync::Mutex::new(Some(tx_fifo_cap)));
+        let rx_fifo_cap_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_fifo_cap)));
+        let rx_fifo_rel_arc = Arc::new(tokio::sync::Mutex::new(Some(rx_fifo_rel)));
+        let fifo_handle = Arc::new(tokio::sync::Mutex::new(None));
+        let fifo_handle_hook = Arc::clone(&fifo_handle);
+        let peer_fifo_hook = Arc::clone(&peer_r22_bf2);
+
+        let fifo_set_ok = peer_r22_bf2
+            .set_checked_with_hooks(
+                fifo_key,
+                &"stale-fifo".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let key_inv = RemoteInvalidationPayload {
+                        origin: Some("origin-r23-fifo".to_string()),
+                        keys: vec![fifo_key.to_string()],
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                        aborted_write_tokens: Vec::new(),
+                    };
+                    peer_fifo_hook
+                        .apply_remote_invalidation(&serde_json::to_string(&key_inv).unwrap());
+                    let rx_rel = rx_fifo_rel_arc.lock().await.take().expect("rx_fifo_rel");
+                    let tx_cap = Arc::clone(&tx_fifo_cap_arc);
+                    let reader = Arc::clone(&peer_fifo_hook);
+                    let handle = tokio::spawn(async move {
+                        reader
+                            .get_with_hooks::<String, _, _, _, _>(
+                                fifo_key,
+                                &["dash:"],
+                                Duration::from_secs(30),
+                                || async {},
+                                move |payload, tok| {
+                                    let payload_owned = payload.to_string();
+                                    let tok_owned = tok.map(str::to_string);
+                                    async move {
+                                        assert_eq!(payload_owned, "\"stale-fifo\"");
+                                        let tok_str = tok_owned.expect("fifo token");
+                                        if let Some(tx) = tx_cap.lock().await.take() {
+                                            let _ = tx.send(tok_str);
+                                        }
+                                        let _ = rx_rel.await;
+                                    }
+                                },
+                            )
+                            .await
+                    });
+                    *fifo_handle_hook.lock().await = Some(handle);
+                    let rx_cap = rx_fifo_cap_arc.lock().await.take().expect("rx_fifo_cap");
+                    let _ = rx_cap.await.expect("fifo reader captured token");
+                },
+            )
+            .await;
+        assert!(!fifo_set_ok);
+        for idx in 0..MAX_ABORTED_WRITE_TOKENS {
+            peer_r22_bf2.record_aborted_write_token(&format!("overflow:{idx}"));
+        }
+        let _ = tx_fifo_rel.send(());
+        let fifo_read_res = fifo_handle
+            .lock()
+            .await
+            .take()
+            .expect("fifo handle")
+            .await
+            .expect("join fifo reader");
+        assert!(
+            fifo_read_res.is_none(),
+            "paused read outliving 256-token FIFO history must fail closed"
+        );
+        assert!(peer_r22_bf2.get_l1::<String>(fifo_key).is_none());
         assert!(peer_r22_bf2.active_set_owners.is_empty());
     }
 }
