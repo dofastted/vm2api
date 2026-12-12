@@ -51,9 +51,15 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.12-crag-6.0.22',
+    label: '6.0.22（推荐）修复 Anthropic 长对话压缩后工具续接误报 409，保留真正断流时的重放保护（crag#96）',
+    size: 204047372,
+    manifestSha256: 'c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2',
+    sha256: 'a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51',
+  },
+  {
     tag: 'payload-2026.12.12-crag-6.0.21',
-    label:
-      '6.0.21（推荐）官方最简提示词下，短请求不再自动添加缓存断点，保留显式缓存和长前缀行为（crag#95），密钥零轮换',
+    label: '6.0.21 官方最简提示词下，短请求不再自动添加缓存断点，保留显式缓存和长前缀行为（crag#95），密钥零轮换',
     size: 204047980,
     manifestSha256: 'af144d75a193e2fff1e00d3d45d85817889299f7c6533885b00853ce1fb49859',
     sha256: 'd5ad167d50df0bb1a5408700fedef38993104825b139c55ddde01594e365f7d5',
