@@ -43,7 +43,9 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use compact_str::CompactString;
-    use gateway_proto::{SseMode, parse_anthropic_inbound};
+    use gateway_proto::{
+        SseMode, derive_principal_scoped_session_id, parse_anthropic_inbound,
+    };
     use gateway_risk::{
         CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate, PreDispatchDecision,
         PreDispatchGate, PreDispatchInput, RiskError,
@@ -7381,12 +7383,14 @@ mod tests {
     fn failover_runner_wires_model_gated_and_continuing_node_keys() {
         let engine = sample_engine_with_claude_vm();
         let now = engine.now_ms();
+        let scoped_session =
+            derive_principal_scoped_session_id("ak_test", "sess-continuing-1");
         engine.hydrate_daily_session_creations(
             &[scheduler_proto::DailySessionCreationDto {
                 platform: CompactString::const_new("anthropic"),
                 account_key: CompactString::const_new("vm1"),
                 day_key: CompactString::const_new("2026-02-07"),
-                session_id: CompactString::const_new("sess-continuing-1"),
+                session_id: scoped_session,
                 vm_id: CompactString::const_new("vm1"),
                 created_at_ms: now.saturating_sub(1_000),
             }],

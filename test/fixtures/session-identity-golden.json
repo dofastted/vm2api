@@ -437,7 +437,7 @@
     },
     {
       "id": "gemini_cli_priv_user_and_tmp_hash_posix",
-      "desc": "Gemini CLI privileged user header + POSIX .gemini/tmp/<64hex> yields gcli:<24hex>",
+      "desc": "Gemini CLI privileged user header + POSIX .gemini/tmp/<64hex> yields a principal-scoped scheduler session",
       "input": {
         "pool_id": "__virtual_gemini__",
         "api_key_id": "ak_gem_1",
@@ -460,7 +460,7 @@
         }
       },
       "expected": {
-        "session_id": "gcli:0d1d5ada8e3a84bd25ca012b",
+        "session_id": "6864de6a-dbc5-45eb-a106-7bbf49f97a73",
         "legacy_session_id": null,
         "audit_session_id": null,
         "parent_session_id": null,
@@ -476,7 +476,7 @@
     },
     {
       "id": "gemini_cli_priv_user_and_tmp_hash_windows",
-      "desc": "Gemini CLI privileged user header + Windows \\.gemini\\tmp\\<64hex> yields identical gcli:<24hex>",
+      "desc": "Gemini CLI privileged user header + Windows \\.gemini\\tmp\\<64hex> yields the identical principal-scoped scheduler session",
       "input": {
         "pool_id": "__virtual_gemini__",
         "api_key_id": "ak_gem_1",
@@ -499,7 +499,7 @@
         }
       },
       "expected": {
-        "session_id": "gcli:0d1d5ada8e3a84bd25ca012b",
+        "session_id": "6864de6a-dbc5-45eb-a106-7bbf49f97a73",
         "legacy_session_id": null,
         "audit_session_id": null,
         "parent_session_id": null,
@@ -515,7 +515,7 @@
     },
     {
       "id": "gemini_cli_stripped_header_tmp_hash_only",
-      "desc": "new-api stripped x-gemini-api-privileged-user-id still detects .gemini/tmp/<64hex> as gcli:<24hex> distinct from headered",
+      "desc": "new-api stripped x-gemini-api-privileged-user-id still derives a distinct principal-scoped scheduler session",
       "input": {
         "pool_id": "__virtual_gemini__",
         "api_key_id": "ak_gem_1",
@@ -536,7 +536,7 @@
         }
       },
       "expected": {
-        "session_id": "gcli:aaaaaaaaaaaaaaaaaaaaaaaa",
+        "session_id": "d3b10ca0-2ed0-442f-a57e-63b54831a91f",
         "legacy_session_id": null,
         "audit_session_id": null,
         "parent_session_id": null,
@@ -552,7 +552,7 @@
     },
     {
       "id": "gemini_cli_distinct_tmp_hash",
-      "desc": "Distinct .gemini/tmp/<64hex> yields distinct gcli:<24hex>",
+      "desc": "Distinct .gemini/tmp/<64hex> yields a distinct principal-scoped scheduler session",
       "input": {
         "pool_id": "__virtual_gemini__",
         "api_key_id": "ak_gem_1",
@@ -573,7 +573,7 @@
         }
       },
       "expected": {
-        "session_id": "gcli:bbbbbbbbbbbbbbbbbbbbbbbb",
+        "session_id": "c6fccf2c-68c9-4191-ac0b-b8bbecef0b89",
         "legacy_session_id": null,
         "audit_session_id": null,
         "parent_session_id": null,
@@ -920,10 +920,10 @@
         }
       },
       "expected": {
-        "session_id": "22e56bb4-f87e-450b-bde0-9e7685bf7584",
+        "session_id": "0035b830-99af-468c-a132-d17f1d19c69e",
         "legacy_session_id": null,
         "audit_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-        "parent_session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "parent_session_id": "61a4f356-54ae-4775-b59e-7ca9a72c980c",
         "session_id_source": "subagent",
         "generated": false,
         "is_ephemeral_probe": false,
@@ -1189,7 +1189,7 @@
         }
       },
       "expected": {
-        "session_id": "conv_obj_998877",
+        "session_id": "3fe9402e-9e11-4bab-96db-f2fa7922388f",
         "legacy_session_id": null,
         "audit_session_id": "conv_obj_998877",
         "parent_session_id": null,
@@ -1249,7 +1249,7 @@
         }
       },
       "expected": {
-        "session_id": "resp_01abcDEF_99",
+        "session_id": "1a946c74-f6c4-4e85-b2c5-b36159709c4d",
         "legacy_session_id": null,
         "audit_session_id": null,
         "parent_session_id": null,
@@ -1847,7 +1847,7 @@
         }
       },
       "expected": {
-        "session_id": "cc-sess-top",
+        "session_id": "47bf705d-ed06-4d28-aa5b-0e54d4edcd3c",
         "legacy_session_id": null,
         "audit_session_id": "cc-sess-top",
         "parent_session_id": null,
@@ -1880,7 +1880,7 @@
         }
       },
       "expected": {
-        "session_id": "oc-valid-77",
+        "session_id": "730f7ed6-9993-4372-9ba5-a2a19cf748e1",
         "legacy_session_id": null,
         "audit_session_id": "oc-valid-77",
         "parent_session_id": null,
