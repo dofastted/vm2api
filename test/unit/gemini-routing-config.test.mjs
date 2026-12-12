@@ -219,45 +219,24 @@ test('Gemini routing validation still enforces the quota cooldown range', () => 
   assert.doesNotThrow(() => validateGeminiRoutingPatch({ gemini: { failover: { quota_cooldown_ms: 60_000 } } }))
 })
 
-test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gateway_policy', async () => {
-  const envs = [
-    {
-      id: 'gemini-a',
-      name: 'A',
-      proxy_id: 'px-1',
-      auth_state: 'authorized',
-      auth_method: 'oauth',
-      runtime_ready: true,
-      models_discovered: true,
-      max_concurrency: 4,
-      capabilities: ['streaming'],
-      models: ['gemini-4-neon-high'],
-    },
-    {
-      id: 'gemini-b',
-      name: 'B',
-      proxy_id: 'px-1',
-      auth_state: 'authorized',
-      auth_method: 'oauth',
-      runtime_ready: true,
-      models_discovered: true,
-      max_concurrency: 4,
-      capabilities: ['streaming'],
-      models: ['gemini-4-neon-high'],
-    },
-    {
-      id: 'gemini-c',
-      name: 'C',
-      proxy_id: 'px-1',
-      auth_state: 'authorized',
-      auth_method: 'oauth',
-      runtime_ready: true,
-      models_discovered: true,
-      max_concurrency: 4,
-      capabilities: ['streaming'],
-      models: ['gemini-4-neon-high'],
-    },
-  ]
+for (const method of ['oauth', 'api_key']) {
+  test(`Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gateway_policy (${method})`, () =>
+    checkGeminiStrategies(method))
+}
+
+async function checkGeminiStrategies(method) {
+  const envs = ['a', 'b', 'c'].map((suffix, index) => ({
+    id: `gemini-${suffix}`,
+    name: suffix.toUpperCase(),
+    proxy_id: `px-${index + 1}`,
+    auth_state: 'authorized',
+    auth_method: method,
+    runtime_ready: true,
+    models_discovered: true,
+    max_concurrency: 4,
+    capabilities: ['streaming'],
+    models: ['gemini-4-neon-high'],
+  }))
 
   let routing = {
     gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, {
@@ -272,9 +251,13 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
   }
 
   const dispatched = []
-  let holdRelease = null
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
   const scheduler = createGeminiScheduler({
-    schedulerRuntime: createMockSchedulerRuntime({ getRoutingConfig: () => routing, maxConcurrency: 4 }),
+    schedulerRuntime: createMockSchedulerRuntime({
+      getRoutingConfig: () => routing,
+      maxConcurrency: method === 'oauth' ? 1 : 4,
+    }),
     resolveProxy: () => 'socks5h://u:p@192.0.2.11:1080',
     callHost: async (op, payload) => {
       if (op === 'list') return { payload_state: 'installed', environments: envs }
@@ -283,13 +266,13 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
     },
     callHostStream: async (_op, payload) => {
       dispatched.push(payload)
-      const wait = holdRelease
-      holdRelease = null
+      const hold = dispatched.length === 1
+      if (hold) started.resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
         async *[Symbol.asyncIterator]() {
-          if (wait) await wait
+          if (hold) await release.promise
           yield Buffer.from('data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n')
         },
         destroy() {},
@@ -299,12 +282,8 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
   })
 
   // Hold 1 in-flight request on gemini-a, then balanced picks an idle account (gemini-b).
-  let releaseHold
-  holdRelease = new Promise((resolve) => {
-    releaseHold = resolve
-  })
   const heldPromise = scheduler.complete({ model: 'gemini-4-neon-high', prompt: 'hold' })
-  await new Promise((r) => setTimeout(r, 15))
+  await started.promise
   const rBalanced = await scheduler.complete({
     model: 'gemini-4-neon-high',
     prompt: 'hi',
@@ -315,12 +294,12 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
   assert.equal(dispatched[0].gateway_policy.first_byte_timeout_ms, 45_000)
   assert.equal(dispatched[0].gateway_policy.stream_idle_timeout_ms, 22_000)
 
-  // Fill: while gemini-a still has 1 active slot (<4), fill concentrates onto gemini-a.
   routing = {
     gemini: mergeGeminiRouting(routing.gemini, { pool: { strategy: 'fill' } }),
   }
   const rFill = await scheduler.complete({ model: 'gemini-4-neon-high', prompt: 'fill-hit' })
-  assert.equal(rFill.account_id, 'gemini-a')
+  if (method === 'oauth') assert.notEqual(rFill.account_id, 'gemini-a')
+  else assert.equal(rFill.account_id, 'gemini-a')
 
   // Sticky still keeps conv-42 on its pinned account even under fill.
   const rSticky = await scheduler.complete({
@@ -329,7 +308,7 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
     stickyKey: 'conv-42',
   })
   assert.equal(rSticky.account_id, rBalanced.account_id)
-  releaseHold()
+  release.resolve()
   await heldPromise
 
   // Round-robin cycles through all 3 candidates when sticky is disabled.
@@ -345,7 +324,7 @@ test('Gemini scheduler honors balanced, fill, round_robin, sticky TTL, and gatew
     rrPicks.add(res.account_id)
   }
   assert.equal(rrPicks.size, 3)
-})
+}
 
 test('Gemini panel daemon-status, daemon-action, and public protocol gating', async () => {
   assert.equal(authorizePanelRoute('GET', '/api/panel/gemini/daemon-status', 'user').ok, false)

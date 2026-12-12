@@ -3371,7 +3371,10 @@ export class SchedulerRuntime {
       const node_key = formatNodeKey(node_type, node_id)
       const pref = geminiPrefs?.[node_id] || null
       const owner = normalizeOwnerId(env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)) || PLATFORM_OWNER_SENTINEL
-      const maxConc = clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
+      const maxConc =
+        env?.auth_method === 'api_key'
+          ? clampInt(env?.max_concurrency ?? pref?.max_concurrency, 1, 256, defaultGeminiConc)
+          : 1
       const maxSessions = clampInt(env?.max_sessions ?? pref?.max_sessions, 1, 256, defaultGeminiSessions)
       const schedInfo = resolveGeminiNodeScheduleLevel({ env, pref, now: nowMs, resetPriority })
       if (schedInfo.mode === 'auto') {

@@ -89,6 +89,71 @@ test('M3 admits Gemini base alias without widening model or owner scope', async 
   }
 })
 
+test('Antigravity admits only one live lease per environment without limiting Google Direct', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-lease-'))
+  const model = 'gemini-4-neon'
+  const environment = {
+    id: 'synthetic-oauth',
+    auth_method: 'oauth',
+    max_concurrency: 8,
+    runtime_max_concurrency: 8,
+    models: [model],
+    healthy: true,
+    schedulable: true,
+    enabled: true,
+  }
+  const sibling = { ...environment, id: 'synthetic-sibling' }
+  const direct = { ...environment, id: 'synthetic-direct', auth_method: 'api_key' }
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getVms: () => [],
+    getRoutingConfig: () => ({}),
+    geminiScheduler: { listEnvironments: () => [environment, sibling, direct] },
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath: process.env.KIN_SCHEDULER_BIN,
+      dataDir: dir,
+      socketPath: path.join(dir, 'scheduler.sock'),
+      tokenPath: path.join(dir, 'token'),
+      capFile: path.join(dir, 'cap.json'),
+    },
+  })
+  const acquire = (...envs) =>
+    runtime.acquireNode({
+      originPoolId: '__virtual_gemini__',
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'synthetic-key', group_type: 'gemini', pool_binding_mode: 'legacy_scope' },
+      ownerScope: { type: 'platform' },
+      nodeTypes: ['gemini_env'],
+      allowedNodeKeys: envs.map((env) => `gemini_env:${env.id}`),
+      modelFamily: 'gemini',
+      protocol: 'google.gemini',
+      model,
+      sessionId: crypto.randomUUID(),
+      noQueue: true,
+    })
+  try {
+    await runtime.start({ waitMs: 5000, startLoops: false })
+    await runtime.pushTelemetryNow()
+    const first = await acquire(environment)
+    await runtime.commitLease(first.lease_id)
+    await assert.rejects(acquire(environment), { code: 'pool_exhausted' })
+    const second = await acquire(environment, sibling)
+    assert.equal(second.selected_node.node_id, sibling.id)
+    await assert.rejects(acquire(environment, sibling), { code: 'pool_exhausted' })
+    await runtime.releaseLease(first.lease_id, 'ok')
+    const next = await acquire(environment, sibling)
+    assert.equal(next.selected_node.node_id, environment.id)
+    await runtime.releaseLease(next.lease_id, 'aborted')
+    await runtime.releaseLease(second.lease_id, 'ok')
+    const directLeases = await Promise.all([acquire(direct), acquire(direct)])
+    for (const lease of directLeases) await runtime.releaseLease(lease.lease_id, 'ok')
+  } finally {
+    await runtime.shutdown({ drain: false, stopProcess: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Gemini nodes resolve auto weight tier from settings/pool reset_priority and inherit pool/sticky settings', () => {
   const now = Date.now()
   const resetSoonIso = new Date(now + 12 * 3600 * 1000).toISOString() // < 1 day -> auto level 7

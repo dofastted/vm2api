@@ -434,6 +434,7 @@ const FAILURES = {
   gemini_proxy_unavailable: [503, 'The selected Gemini account has no usable proxy.'],
   gemini_proxy_calibration_mismatch: [409, 'Bound Gemini proxy calibration digest mismatch.'],
   gemini_operation_busy: [503, 'Gemini accounts are busy. Retry shortly.'],
+  gemini_waf_required: [503, 'Antigravity requests require prompt sanitization.'],
   gemini_oauth_required: [503, 'The selected Gemini account needs authorization again.'],
   gemini_api_key_invalid: [503, 'The selected Gemini API key is not valid.'],
   gemini_location_unsupported: [
@@ -3802,6 +3803,7 @@ export function createGeminiScheduler({
   const effectiveListCacheTtlMs = Number.isFinite(listCacheTtlMs) && listCacheTtlMs > 0 ? Math.floor(listCacheTtlMs) : 0
   // Observability only: dispatched control-plane requests, not worker slots or admission limits.
   const activeRequests = new Map()
+  const activeAntigravityTurns = new Set()
   // Last successful turn per account (ms); a timeout right after a success is request evidence.
   const lastAccountSuccessAt = new Map()
   let hostListCache = null
@@ -5221,7 +5223,26 @@ export function createGeminiScheduler({
         return err
       }
 
+      let heldTurnKeys = []
+      const finishActiveTurn = () => {
+        for (const key of heldTurnKeys) activeAntigravityTurns.delete(key)
+        heldTurnKeys = []
+      }
+
+      const cancelInfer = async (ref) => {
+        try {
+          if (ref.directTarget && effectiveDirectClient) {
+            await effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id)
+            return
+          }
+          await callHost('infer-cancel', ref, { signal: AbortSignal.timeout(2000) })
+        } catch {
+          console.warn('[gemini] Unable to confirm turn cancellation before releasing the lease')
+        }
+      }
+
       const releaseActiveLeaseNow = async (payload) => {
+        finishActiveTurn()
         const lid = activeLeaseId
         activeLeaseId = null
         if (!lid) return
@@ -5699,6 +5720,11 @@ export function createGeminiScheduler({
               resolvedRef?.provider,
             )
         const gateDerivedGeminiSessions = Boolean(policy?.gate_derived_sessions === true)
+        const skipSessionGate = isDerivedSession && !gateDerivedGeminiSessions && !effectivePreviousResponseId
+        const turnSessionKey =
+          skipSessionGate && !boundSessionId
+            ? null
+            : scopedConversationId({ ...responseBindingScope, sessionId: resolvedSessionId })
         const baseAcquireParams = {
           requestId: schedulerRequestId,
           originPoolId: resolvedOriginPoolId,
@@ -5722,9 +5748,7 @@ export function createGeminiScheduler({
           sessionIdSource: inboundIdentity?.sessionSource || null,
           parentSessionId: inboundIdentity?.parentSessionId || null,
           isEphemeralProbe: Boolean(inboundIdentity?.isEphemeralProbe || sessionEphemeral || adminPinNodeKey),
-          ...(isDerivedSession && !gateDerivedGeminiSessions && !effectivePreviousResponseId
-            ? { skipSessionGate: true }
-            : {}),
+          ...(skipSessionGate ? { skipSessionGate: true } : {}),
           noQueue: noQueue === true,
         }
 
@@ -5859,6 +5883,8 @@ export function createGeminiScheduler({
           lastUpstreamModel = resolved.upstreamModel
           lastUpstreamStatus = null
           let emittedOutput = false
+          let admissionDenied = false
+          let earlyCancellation = null
           let attemptConversationId = null
           let directFallbackMayHaveSubmitted = false
           const selectionReason = activeExplain?.affinity?.why || (attempts > 1 ? 'failover' : 'rust-scheduler')
@@ -5922,6 +5948,26 @@ export function createGeminiScheduler({
             signal?.throwIfAborted()
             lastAuthMethod = authMethod
             const target = authMethod === 'api_key' ? 'gemini' : 'antigravity'
+            if (target === 'antigravity') {
+              const keys = [`env:${id}`, `proxy:${proxyId}`]
+              if (turnSessionKey) keys.push(turnSessionKey)
+              if (boundRequestIp) keys.push(`ip:${boundRequestIp}`)
+              const principal = typeof account.email === 'string' ? account.email.trim().toLowerCase() : ''
+              if (principal) keys.push(`principal:${crypto.createHash('sha256').update(principal).digest('hex')}`)
+              const wafDisabled =
+                policy.waf_sanitizer.enabled === false ||
+                (promptPolicy?.wafSanitizer ?? promptPolicy?.waf_sanitizer)?.enabled === false
+              if (wafDisabled || keys.some((key) => activeAntigravityTurns.has(key))) {
+                admissionDenied = true
+                const denied = fail(503, wafDisabled ? 'gemini_waf_required' : 'gemini_operation_busy')
+                denied.localError = true
+                denied.retryable = !wafDisabled
+                denied.failoverable = false
+                throw denied
+              }
+              heldTurnKeys = keys
+              for (const key of keys) activeAntigravityTurns.add(key)
+            }
 
             const effectivePrevConvMem = forceInboundFeatureReset ? null : prevConvMem
             const effectiveContBinding = forceInboundFeatureReset ? null : activeContinuationBinding
@@ -6547,15 +6593,9 @@ export function createGeminiScheduler({
             }
 
             const cancelActiveInferEarly = () => {
-              if (activeInfer) {
-                const ref = activeInfer
-                activeInfer = null
-                if (ref.directTarget && effectiveDirectClient) {
-                  effectiveDirectClient.cancelDirectTurn(ref.directTarget, ref.request_id).catch(() => {})
-                } else {
-                  callHost('infer-cancel', ref).catch(() => {})
-                }
-              }
+              if (!activeInfer) return
+              earlyCancellation = cancelInfer(activeInfer)
+              activeInfer = null
             }
 
             const notifyLocalToolDrain =
@@ -6611,6 +6651,7 @@ export function createGeminiScheduler({
               activeInfer = null
             }
 
+            if (earlyCancellation) await earlyCancellation
             const reportedConvId =
               target === 'antigravity' &&
               typeof collected.meta?.conversationId === 'string' &&
@@ -6867,14 +6908,9 @@ export function createGeminiScheduler({
             }
           } catch (error) {
             if (!emittedOutput) onResetStream?.()
+            if (earlyCancellation) await earlyCancellation
             if (activeInfer) {
-              try {
-                if (activeInfer.directTarget && effectiveDirectClient) {
-                  await effectiveDirectClient.cancelDirectTurn(activeInfer.directTarget, activeInfer.request_id)
-                } else {
-                  await callHost('infer-cancel', activeInfer)
-                }
-              } catch {}
+              await cancelInfer(activeInfer)
               activeInfer = null
             }
 
@@ -6882,11 +6918,11 @@ export function createGeminiScheduler({
             if (error?.usage) lastUsage = error.usage
             const failedAt = now()
             const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
-            const failure = localSocketResetFailure(error) || known(error) || error
+            const failure = admissionDenied ? error : localSocketResetFailure(error) || known(error) || error
             const failureCode = failure?.code
             const cancelled = signal?.aborted || failure?.name === 'AbortError' || failureCode === 'ABORT_ERR'
             const attemptUpstreamStatus =
-              failure?.localSocketReset === true
+              admissionDenied || failure?.localSocketReset === true
                 ? null
                 : Number.isInteger(failure?.upstreamStatus)
                   ? failure.upstreamStatus
@@ -6896,7 +6932,7 @@ export function createGeminiScheduler({
                       ? failure.status
                       : null
 
-            if (cancelled) {
+            if (cancelled || admissionDenied) {
               try {
                 attemptsRepoRef?.complete?.(requestId, attempts, {
                   upstreamStatus: attemptUpstreamStatus,
@@ -6904,7 +6940,7 @@ export function createGeminiScheduler({
                   action: 'stop',
                   cooldownUntil: null,
                   downstreamCommitted: emittedOutput,
-                  terminalState: 'cancelled',
+                  terminalState: admissionDenied ? 'failed' : 'cancelled',
                   usage: error?.usage || null,
                   ttftMs: error?.timing?.ttftMs ?? null,
                   latencyMs: attemptLatencyMs,
@@ -6918,7 +6954,7 @@ export function createGeminiScheduler({
                 ...(attemptConversationId ? { conversation_id: attemptConversationId } : {}),
                 selection_reason: selectionReason,
                 upstream_status: attemptUpstreamStatus,
-                error_code: 'gemini_inference_cancelled',
+                error_code: admissionDenied ? failureCode : 'gemini_inference_cancelled',
                 action: 'stop',
                 latency_ms: attemptLatencyMs,
               })
@@ -7355,6 +7391,7 @@ export function createGeminiScheduler({
               activeResponseIdBinding = null
               const switchExclude = new Set(excludedNodeKeys)
               switchExclude.add(currentNodeKey)
+              finishActiveTurn()
               const prevLeaseId = activeLeaseId
               activeLeaseId = null
               let switched
@@ -7473,6 +7510,7 @@ export function createGeminiScheduler({
             await reacquireForSameAccountRetry()
             continue
           } finally {
+            finishActiveTurn()
             const remaining = (activeRequests.get(id) || 1) - 1
             if (remaining > 0) activeRequests.set(id, remaining)
             else activeRequests.delete(id)

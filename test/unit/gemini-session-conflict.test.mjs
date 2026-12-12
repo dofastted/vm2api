@@ -154,6 +154,175 @@ function hostStub(environments, inferHandler) {
   }
 }
 
+test('Antigravity rejects overlapping leases without touching the active SSE turn', { timeout: 5000 }, async () => {
+  const primary = { ...OAUTH_ENV, email: 'primary@example.invalid' }
+  const other = { ...OAUTH_ENV, id: 'env-sticky-b', proxy_id: 'proxy-b' }
+  const sameAccount = { ...other, id: 'env-same-account', email: 'Primary@example.invalid' }
+  const sameProxy = { ...OAUTH_ENV, id: 'env-same-proxy' }
+  const sameIp = { ...other, id: 'env-same-ip', proxy_id: 'proxy-c' }
+  const pending = new Readable({ read() {} })
+  pending.statusCode = 200
+  pending.headers = { 'content-type': 'text/event-stream' }
+  const started = Promise.withResolvers()
+  const sent = []
+  const released = []
+  const stub = hostStub([primary, other, sameAccount, sameProxy, sameIp], async (_op, payload) => {
+    sent.push(payload)
+    if (sent.length !== 1) return sseOk('next')
+    started.resolve()
+    return pending
+  })
+  stub.resolveProxyIp = (proxyId) => (proxyId === 'proxy-b' ? '192.0.2.2' : '192.0.2.1')
+  stub.schedulerRuntime.releaseLease = async (id, result) => released.push([id, result.outcome])
+  const scheduler = createGeminiScheduler(stub)
+  const run = (env, sessionId) =>
+    scheduler.stream({
+      model: 'gemini-4-neon',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      inboundIdentity: { sessionId },
+      stickyKey: sessionId,
+      allowedEnvIds: [env.id],
+      apiKeyRecord: { id: 'test-key', group_type: 'gemini' },
+    })
+  const first = run(primary, 'session-a')
+  try {
+    await started.promise
+    await assert.rejects(run(primary, 'session-b'), { code: 'gemini_operation_busy' })
+    await assert.rejects(run(other, 'session-a'), { code: 'gemini_operation_busy' })
+    await assert.rejects(run(sameAccount, 'session-b'), { code: 'gemini_operation_busy' })
+    await assert.rejects(run(sameProxy, 'session-b'), { code: 'gemini_operation_busy' })
+    await assert.rejects(run(sameIp, 'session-b'), { code: 'gemini_operation_busy' })
+    assert.equal(sent.length, 1)
+    assert.deepEqual(released, [
+      ['gem-lease-2', 'aborted'],
+      ['gem-lease-3', 'aborted'],
+      ['gem-lease-4', 'aborted'],
+      ['gem-lease-5', 'aborted'],
+      ['gem-lease-6', 'aborted'],
+    ])
+    assert.equal((await run(other, 'session-b')).text, 'next')
+    assert.equal(scheduler.inflightOf(primary.id), 1)
+  } finally {
+    for await (const chunk of sseOk('original')) pending.push(chunk)
+    pending.push(null)
+    assert.equal((await first).text, 'original')
+  }
+  assert.equal(scheduler.inflightOf(primary.id), 0)
+  assert.equal((await run(primary, 'session-a')).text, 'next')
+  assert.equal(sent.at(-1).conversation_id, sent[0].conversation_id)
+  assert.notEqual(sent.at(-1).request_id, sent[0].request_id)
+  assert.equal(sent.at(-1).session_reset, undefined)
+})
+
+test('disconnecting one Antigravity stream cancels only its request and frees its seat', {
+  timeout: 5000,
+}, async () => {
+  const other = { ...OAUTH_ENV, id: 'env-sticky-b', proxy_id: 'proxy-b' }
+  const streams = new Map()
+  const cancelled = []
+  const ready = Promise.withResolvers()
+  const stub = hostStub([OAUTH_ENV, other], async (_op, payload) => {
+    if (streams.has(payload.id)) return sseOk('fresh')
+    const stream = new Readable({ read() {} })
+    stream.statusCode = 200
+    stream.headers = { 'content-type': 'text/event-stream' }
+    streams.set(payload.id, { stream, requestId: payload.request_id })
+    if (streams.size === 2) ready.resolve()
+    return stream
+  })
+  const callHost = stub.callHost
+  stub.callHost = async (op, payload) => {
+    if (op !== 'infer-cancel') return callHost(op, payload)
+    cancelled.push(payload.request_id)
+    return { cancelled: true }
+  }
+  const scheduler = createGeminiScheduler(stub)
+  const run = (env, signal) =>
+    scheduler.stream({
+      model: 'gemini-4-neon',
+      geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      allowedEnvIds: [env.id],
+      stickyKey: `session:${env.id}`,
+      requestId: 'same-client-request-id',
+      signal,
+    })
+  const controller = new AbortController()
+  const first = run(OAUTH_ENV, controller.signal)
+  const sibling = run(other)
+  await ready.promise
+  const { stream, requestId } = streams.get(other.id)
+  try {
+    controller.abort()
+    await assert.rejects(first)
+    assert.deepEqual(cancelled, [streams.get(OAUTH_ENV.id).requestId])
+    assert.notEqual(cancelled[0], requestId)
+    assert.equal(scheduler.inflightOf(other.id), 1)
+    assert.equal((await run(OAUTH_ENV)).text, 'fresh')
+  } finally {
+    for await (const chunk of sseOk('untouched')) stream.push(chunk)
+    stream.push(null)
+    assert.equal((await sibling).text, 'untouched')
+  }
+  assert.equal(cancelled.length, 1)
+})
+
+test('Antigravity holds the lease until the early-stop cancellation returns', { timeout: 5000 }, async () => {
+  const cancelling = Promise.withResolvers()
+  const acknowledged = Promise.withResolvers()
+  const released = []
+  let requestId
+  const stub = hostStub([OAUTH_ENV], async (_op, payload) => {
+    requestId = payload.request_id
+    return sseOk('alpha ### tail')
+  })
+  const callHost = stub.callHost
+  stub.callHost = async (op, payload) => {
+    if (op !== 'infer-cancel') return callHost(op, payload)
+    cancelling.resolve(payload.request_id)
+    return acknowledged.promise
+  }
+  stub.schedulerRuntime.releaseLease = async (id) => released.push(id)
+  const scheduler = createGeminiScheduler(stub)
+  const first = scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    restoreContext: { stopSequences: ['###'] },
+  })
+  try {
+    assert.equal(await cancelling.promise, requestId)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(released, [])
+    assert.equal(scheduler.inflightOf(OAUTH_ENV.id), 1)
+  } finally {
+    acknowledged.resolve({ cancelled: true })
+    assert.equal((await first).text.trim(), 'alpha')
+  }
+  assert.deepEqual(released, ['gem-lease-1'])
+  assert.equal(scheduler.inflightOf(OAUTH_ENV.id), 0)
+})
+
+test('Antigravity fails closed before inference when prompt sanitization is disabled', async () => {
+  let sent = 0
+  const stub = hostStub([OAUTH_ENV], async () => {
+    sent += 1
+    return sseOk('unexpected')
+  })
+  let enabled = true
+  stub.getRoutingConfig = () => ({ gemini: { waf_sanitizer: { enabled } } })
+  const scheduler = createGeminiScheduler(stub)
+  const request = {
+    model: 'gemini-4-neon',
+    inboundProtocol: 'gemini',
+    rawInboundBody: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+  }
+  const denied = { code: 'gemini_waf_required', status: 503, retryable: false, failoverable: false }
+  await assert.rejects(scheduler.stream({ ...request, promptPolicy: { wafSanitizer: { enabled: false } } }), denied)
+  enabled = false
+  await assert.rejects(scheduler.stream(request), denied)
+  assert.equal(sent, 0)
+  assert.equal(scheduler.inflightOf(OAUTH_ENV.id), 0)
+})
+
 test('mapCragWorkerError maps upstream 403 by upstream_reason (TOS, region, bare)', () => {
   const tos = mapCragWorkerError(502, {
     code: 'upstream_http',
