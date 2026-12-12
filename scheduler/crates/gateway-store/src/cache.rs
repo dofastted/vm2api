@@ -65,6 +65,13 @@ redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
 return 1
 "#;
 
+const DEL_IF_EQ_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"#;
+
 #[derive(Clone, Debug)]
 pub struct L2KeyVersion {
     pub rkey: String,
@@ -80,6 +87,11 @@ fn invalidate_key_with_gen_script() -> &'static redis::Script {
 fn set_if_gen_script() -> &'static redis::Script {
     static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
     SCRIPT.get_or_init(|| redis::Script::new(SET_IF_GEN_LUA))
+}
+
+fn del_if_eq_script() -> &'static redis::Script {
+    static SCRIPT: OnceLock<redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| redis::Script::new(DEL_IF_EQ_LUA))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1984,7 +1996,8 @@ impl GatewayCache {
         if self.invalidate_epoch.load(Ordering::Acquire) != expected_ep
             || self.is_key_l2_skipped(key)
         {
-            let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+            self.cleanup_aborted_set_write(key, &rkey, &json, Some(my_seq))
+                .await;
             return false;
         }
         if self_bumps > 0 {
@@ -1998,7 +2011,7 @@ impl GatewayCache {
                         .get(key)
                         .is_some_and(|v| *v == my_seq)
                     {
-                        self.set_l1_raw_locked(key.to_string(), json, l1_ttl, Some(my_seq));
+                        self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, Some(my_seq));
                     }
                     false
                 } else {
@@ -2006,11 +2019,55 @@ impl GatewayCache {
                 }
             };
             if need_inv {
-                let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                self.cleanup_aborted_set_write(key, &rkey, &json, Some(my_seq))
+                    .await;
                 return false;
             }
         }
         true
+    }
+
+    async fn cleanup_aborted_set_write(
+        &self,
+        key: &str,
+        rkey: &str,
+        expected_json: &str,
+        owner_seq: Option<u64>,
+    ) {
+        let skip_l2_del = {
+            let _g = self.l1_invalidation_gate.write();
+            let still_owner = owner_seq
+                .is_some_and(|seq| self.active_set_owners.get(key).is_some_and(|v| *v == seq));
+            if let Some(seq) = owner_seq {
+                self.remove_owned_l1_locked(key, seq);
+            }
+            if !self.is_key_l2_skipped(key) && !still_owner {
+                let now = Instant::now();
+                self.l1.get(key).is_some_and(|entry| {
+                    let not_expired = entry.expires_at.is_none_or(|exp| exp > now);
+                    let newer = owner_seq.is_none_or(|seq| entry.write_seq != seq);
+                    not_expired && newer && entry.payload.as_str() == expected_json
+                })
+            } else {
+                false
+            }
+        };
+        if skip_l2_del || rkey.is_empty() {
+            return;
+        }
+        let Some(mut conn) = self.redis_connection() else {
+            return;
+        };
+        let script = del_if_eq_script();
+        let _: Option<i32> = self
+            .redis_op(async {
+                script
+                    .key(rkey)
+                    .arg(expected_json)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await;
     }
 
     fn gen_redis_key(&self, key: &str) -> String {
@@ -2239,7 +2296,8 @@ impl GatewayCache {
             Some(0) => CheckedSetOutcome::StaleGeneration,
             None => {
                 if self.invalidate_epoch.load(Ordering::Acquire) != expected_epoch {
-                    let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                    self.cleanup_aborted_set_write(key, &ver.rkey, &json, None)
+                        .await;
                 }
                 CheckedSetOutcome::RedisUnavailable
             }
@@ -2249,7 +2307,7 @@ impl GatewayCache {
                     let _g = self.l1_invalidation_gate.write();
                     if self.invalidate_epoch.load(Ordering::Acquire) == expected_epoch {
                         self.l2_skip_keys_until.remove(key);
-                        self.set_l1_raw_locked(key.to_string(), json, l1_ttl, None);
+                        self.set_l1_raw_locked(key.to_string(), json.clone(), l1_ttl, None);
                         true
                     } else {
                         false
@@ -2258,7 +2316,8 @@ impl GatewayCache {
                 if is_fresh {
                     CheckedSetOutcome::Written
                 } else {
-                    let _ = self.invalidate_key_checked(key, extra_prefixes).await;
+                    self.cleanup_aborted_set_write(key, &ver.rkey, &json, None)
+                        .await;
                     CheckedSetOutcome::StaleGeneration
                 }
             }
@@ -4684,6 +4743,174 @@ mod tests {
             same_seq_peer.get_l1::<String>(failed_owned_key),
             Some("newer-after-bypass".to_string()),
             "failed flush cleanup must not delete newer writer's L1 entry"
+        );
+        assert!(same_seq_peer.active_set_owners.is_empty());
+
+        // Case 5 (Round-21): Post-SET unrelated invalidation + concurrent newer write B ("newer-B" != "older-A")
+        // must keep B in both L1 and Redis.
+        let post_race_key = "dash:r21_post_set_race";
+        let peer_r21_a = &same_seq_peer;
+        let post_race_ok = same_seq_peer
+            .set_checked_with_hooks(
+                post_race_key,
+                &"older-A".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let entity_inv = RemoteInvalidationPayload {
+                        origin: Some("origin-r21-post1".to_string()),
+                        keys: Vec::new(),
+                        prefixes: vec!["entity:".to_string()],
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    peer_r21_a
+                        .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
+                    let ok_b = peer_r21_a
+                        .set_checked(
+                            post_race_key,
+                            &"newer-B".to_string(),
+                            Duration::from_secs(30),
+                            Duration::from_secs(30),
+                            &["dash:"],
+                        )
+                        .await;
+                    assert!(ok_b, "concurrent newer set B must succeed");
+                },
+            )
+            .await;
+        assert!(!post_race_ok, "aborted older set A must return false");
+        assert_eq!(
+            same_seq_peer.get_l1::<String>(post_race_key),
+            Some("newer-B".to_string()),
+            "aborted older set A post-SET cleanup must preserve newer B in L1"
+        );
+        let post_race_rkey = same_seq_peer
+            .resolve_redis_key_checked(post_race_key, &["dash:"])
+            .await
+            .expect("resolve post_race_rkey");
+        let mut r21_conn = same_seq_peer.redis_connection().expect("r21 conn");
+        let post_race_redis: Option<String> = redis::cmd("GET")
+            .arg(&post_race_rkey)
+            .query_async(&mut r21_conn)
+            .await
+            .expect("redis get post_race_key");
+        assert_eq!(
+            post_race_redis.as_deref(),
+            Some("\"newer-B\""),
+            "aborted older set A post-SET cleanup must preserve newer B in Redis"
+        );
+
+        // Case 6 (Round-21): Post-SET unrelated invalidation + concurrent newer write B with identical payload
+        // must also keep B in both L1 and Redis.
+        let post_same_key = "dash:r21_post_set_same";
+        let peer_r21_same = &same_seq_peer;
+        let post_same_ok = same_seq_peer
+            .set_checked_with_hooks(
+                post_same_key,
+                &"same-val".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let entity_inv = RemoteInvalidationPayload {
+                        origin: Some("origin-r21-same".to_string()),
+                        keys: Vec::new(),
+                        prefixes: vec!["entity:".to_string()],
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: false,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    peer_r21_same
+                        .apply_remote_invalidation(&serde_json::to_string(&entity_inv).unwrap());
+                    let ok_b = peer_r21_same
+                        .set_checked(
+                            post_same_key,
+                            &"same-val".to_string(),
+                            Duration::from_secs(30),
+                            Duration::from_secs(30),
+                            &["dash:"],
+                        )
+                        .await;
+                    assert!(ok_b, "identical-payload set B must succeed");
+                },
+            )
+            .await;
+        assert!(!post_same_ok);
+        assert_eq!(
+            same_seq_peer.get_l1::<String>(post_same_key),
+            Some("same-val".to_string()),
+            "identical-payload newer B must remain in L1"
+        );
+        let post_same_rkey = same_seq_peer
+            .resolve_redis_key_checked(post_same_key, &["dash:"])
+            .await
+            .expect("resolve post_same_rkey");
+        let post_same_redis: Option<String> = redis::cmd("GET")
+            .arg(&post_same_rkey)
+            .query_async(&mut r21_conn)
+            .await
+            .expect("redis get post_same_key");
+        assert_eq!(
+            post_same_redis.as_deref(),
+            Some("\"same-val\""),
+            "identical-payload newer B must remain in Redis"
+        );
+
+        // Case 7 (Round-21): Post-SET solo invalidation (no concurrent B) must remove own stale write from L1 and Redis.
+        let post_solo_key = "dash:r21_post_set_solo";
+        let post_solo_rkey = same_seq_peer
+            .resolve_redis_key_checked(post_solo_key, &["dash:"])
+            .await
+            .expect("resolve post_solo_rkey");
+        let peer_r21_solo = &same_seq_peer;
+        let post_solo_ok = same_seq_peer
+            .set_checked_with_hooks(
+                post_solo_key,
+                &"stale-solo".to_string(),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &["dash:"],
+                || async {},
+                || async move {
+                    let bypass_payload = RemoteInvalidationPayload {
+                        origin: Some("origin-r21-solo".to_string()),
+                        keys: Vec::new(),
+                        prefixes: Vec::new(),
+                        epochs: BTreeMap::new(),
+                        bypass_l2_keys: Vec::new(),
+                        bypass_all_l2: true,
+                        committed_billing_ops: Vec::new(),
+                    };
+                    peer_r21_solo.apply_remote_invalidation(
+                        &serde_json::to_string(&bypass_payload).unwrap(),
+                    );
+                },
+            )
+            .await;
+        assert!(
+            !post_solo_ok,
+            "solo post-SET aborted write must return false"
+        );
+        *same_seq_peer.l2_skip_all_until.lock() = None;
+        assert!(
+            same_seq_peer.get_l1::<String>(post_solo_key).is_none(),
+            "solo aborted write must be removed from L1"
+        );
+        let post_solo_redis: Option<String> = redis::cmd("GET")
+            .arg(&post_solo_rkey)
+            .query_async(&mut r21_conn)
+            .await
+            .expect("redis get post_solo_key");
+        assert!(
+            post_solo_redis.is_none(),
+            "solo aborted write must be removed from Redis"
         );
         assert!(same_seq_peer.active_set_owners.is_empty());
     }

@@ -626,6 +626,7 @@ export class BillingCache {
       }
     }
 
+    if (typeof this.cache.isKeySkipped === 'function' && this.cache.isKeySkipped(key)) return null
     const l1 = this.cache.getL1(key)
     if (l1.hit && Number.isFinite(Number(l1.value))) {
       const next = Number(l1.value) - delta
@@ -687,6 +688,7 @@ export class BillingCache {
       }
     }
 
+    if (typeof this.cache.isKeySkipped === 'function' && this.cache.isKeySkipped(key)) return null
     const cur = this.cache.getL1(key)
     const next = (cur.hit ? Number(cur.value) || 0 : 0) + delta
     this.cache.setL1(key, next, ttl)

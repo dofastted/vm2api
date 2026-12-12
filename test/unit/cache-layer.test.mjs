@@ -3248,10 +3248,147 @@ return g
           assert.deepEqual(skipOut, { executed: false, value: null, staleL1: false, aborted: true })
           assert.equal(skipEvalshaCalls, 1, 'active skip abort must not retry evalLuaVersioned')
           assert.equal(skipEvalCalls, 0)
+
+          // 4) Round-21: post-SET cleanup must not clobber newer write B (both eval and non-eval mocks)
+          if (origEvalsha11h) clientC.redis.evalsha = origEvalsha11h
+          else delete clientC.redis.evalsha
+          clientC.redis.eval = origEval11h
+
+          let postRaceFired = false
+          clientC.redis.set = async (...setArgs) => {
+            const out = await origRedisSet11i(...setArgs)
+            if (!postRaceFired && String(setArgs[0] || '').includes('dash:r21_post_set_race')) {
+              postRaceFired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+              const okB = await clientC.set('dash:r21_post_set_race', { v: 'newer_B' }, { prefixes: ['dash:'] })
+              assert.equal(okB, true, 'concurrent newer set B must succeed')
+            }
+            return out
+          }
+          const postRaceOk = await clientC.set('dash:r21_post_set_race', { v: 'older_A' }, { prefixes: ['dash:'] })
+          clientC.redis.set = origRedisSet11i
+          assert.equal(postRaceOk, false)
+          assert.deepEqual(clientC.getL1('dash:r21_post_set_race').value, { v: 'newer_B' })
+          const postRaceRKey = await clientC.resolveRedisKey('dash:r21_post_set_race', ['dash:'])
+          assert.equal(await sharedRedis.get(postRaceRKey), JSON.stringify({ v: 'newer_B' }))
+
+          // Identical-payload concurrent B survives post-SET cleanup in both L1 and Redis
+          let postSameFired = false
+          clientC.redis.set = async (...setArgs) => {
+            const out = await origRedisSet11i(...setArgs)
+            if (!postSameFired && String(setArgs[0] || '').includes('dash:r21_post_set_same')) {
+              postSameFired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: ['entity:'] }),
+              )
+              const okB = await clientC.set('dash:r21_post_set_same', { v: 'same' }, { prefixes: ['dash:'] })
+              assert.equal(okB, true, 'identical-payload newer set B must succeed')
+            }
+            return out
+          }
+          assert.equal(await clientC.set('dash:r21_post_set_same', { v: 'same' }, { prefixes: ['dash:'] }), false)
+          clientC.redis.set = origRedisSet11i
+          assert.deepEqual(clientC.getL1('dash:r21_post_set_same').value, { v: 'same' })
+          const postSameRKey = await clientC.resolveRedisKey('dash:r21_post_set_same', ['dash:'])
+          assert.equal(await sharedRedis.get(postSameRKey), JSON.stringify({ v: 'same' }))
+
+          // Solo post-SET invalidation (no concurrent B) removes own stale value from both L1 and Redis
+          const postSoloRKey = await clientC.resolveRedisKey('dash:r21_post_set_solo', ['dash:'])
+          let postSoloFired = false
+          clientC.redis.set = async (...setArgs) => {
+            const out = await origRedisSet11i(...setArgs)
+            if (!postSoloFired && String(setArgs[0] || '').includes('dash:r21_post_set_solo')) {
+              postSoloFired = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_all_l2: true }),
+              )
+            }
+            return out
+          }
+          assert.equal(await clientC.set('dash:r21_post_set_solo', { v: 'solo_stale' }, { prefixes: ['dash:'] }), false)
+          clientC.redis.set = origRedisSet11i
+          clientC._l2SkipAllUntil = 0
+          assert.equal(clientC.getL1('dash:r21_post_set_solo').hit, false)
+          assert.equal(await sharedRedis.get(postSoloRKey), null)
+
+          // Minimal mock without eval/get (exact mget/del/set interleaving) preserves B in L1 and store
+          const noEvalClient = new MultiTierCacheClient({ enablePubSub: false })
+          try {
+            const minStore = new Map()
+            const minKey = 'dash:race_min'
+            noEvalClient.redisReady = true
+            noEvalClient.redisSubReady = true
+            noEvalClient.redis = {
+              mget: async (...ks) => ks.map((x) => minStore.get(x) ?? null),
+              del: async (...ks) => ks.map((x) => minStore.delete(x)),
+              set: async (x, v) => {
+                minStore.set(x, v)
+                if (JSON.parse(v) === 'A') {
+                  noEvalClient._handleRemoteInvalidation(JSON.stringify({ origin: 'peer', prefixes: ['entity:'] }))
+                  assert.equal(await noEvalClient.set(minKey, 'B'), true)
+                }
+              },
+            }
+            assert.equal(await noEvalClient.set(minKey, 'A'), false)
+            assert.equal(noEvalClient.getL1(minKey).value, 'B')
+            assert.equal(minStore.size, 1)
+            assert.equal(minStore.get(`${noEvalClient.prefix}${minKey}`), JSON.stringify('B'))
+          } finally {
+            await noEvalClient.close()
+          }
+
+          // 5) Round-21: active skip arriving during failing MGET reports aborted: true and blocks billing fallback
+          const mgetSkipKey = 'billing:rl:k_r21_mget_skip:1h'
+          if (clientC._epochs.get('billing:')) clientC._epochs.get('billing:').syncedAt = 0
+          let mgetSkipOnce = false
+          clientC.redis.mget = async (...keys) => {
+            if (!mgetSkipOnce) {
+              mgetSkipOnce = true
+              clientC._handleRemoteInvalidation(
+                JSON.stringify({ origin: clientA.instanceId, keys: [], prefixes: [], bypass_l2_keys: [mgetSkipKey] }),
+              )
+              throw new Error('MGET failed')
+            }
+            return origMget11i(...keys)
+          }
+          const mgetSkipMeta = await clientC.evalLuaVersioned('return 42', [mgetSkipKey], [], {
+            prefixes: ['billing:'],
+            withMeta: true,
+          })
+          assert.deepEqual(mgetSkipMeta, { executed: false, value: null, staleL1: false, aborted: true })
+
+          clientC._l2SkipKeysUntil.delete(mgetSkipKey)
+          clientC._cbConsecutiveFailures = 0
+          clientC._cbOpenUntil = 0
+          if (clientC._epochs.get('billing:')) clientC._epochs.get('billing:').syncedAt = 0
+          mgetSkipOnce = false
+          const billingSkipRes = await billingC.recordKeyWindowUsage('k_r21_mget_skip', '1h', 3, 60_000)
+          clientC.redis.mget = origMget11i
+          assert.equal(
+            billingSkipRes,
+            null,
+            'billing must not fall back to 0 + delta when MGET fails alongside active skip',
+          )
+          assert.equal(clientC.l1.get(mgetSkipKey).hit, false, 'raw L1 must stay empty on active skip')
+
+          clientC.redisReady = false
+          const unavailSkipMeta = await clientC.evalLuaVersioned('return 42', [mgetSkipKey], [], {
+            prefixes: ['billing:'],
+            withMeta: true,
+          })
+          assert.deepEqual(unavailSkipMeta, { executed: false, value: null, staleL1: false, aborted: true })
+          assert.equal(await billingC.recordKeyWindowUsage('k_r21_mget_skip', '1h', 3, 60_000), null)
+          assert.equal(clientC.l1.get(mgetSkipKey).hit, false)
         } finally {
           clientC.redis.set = origRedisSet11i
           clientC._flushPendingPrefixBumpsWithCount = origFlush11i
           clientC.redis.mget = origMget11i
+          clientC.redisReady = true
+          clientC._cbConsecutiveFailures = 0
+          clientC._cbOpenUntil = 0
+          clientC._l2SkipKeysUntil.clear()
           clientC._l2SkipAllUntil = 0
         }
       } finally {
