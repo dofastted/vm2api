@@ -4283,6 +4283,32 @@ export function validateAntigravityTargetAdmission(
   } = {},
 ) {
   const parsed = ir || parseInboundToGemini(protocol, rawBody, { routeModel })
+  const lastAssistantIndex = parsed.messages?.findLastIndex((message) => message?.role === 'assistant') ?? -1
+  if (lastAssistantIndex >= 0) {
+    const calls = (parsed.messages[lastAssistantIndex].parts || []).filter((part) => part?.kind === 'tool_call')
+    const ids = calls.map((call) => call.id)
+    if (ids.length > 1 && ids.every((id) => typeof id === 'string' && id.length > 0)) {
+      const results = parsed.messages
+        .slice(lastAssistantIndex + 1)
+        .flatMap((message) => message?.parts || [])
+        .filter((part) => part?.kind === 'tool_result')
+      const expected = new Set(ids)
+      if (
+        results.length &&
+        (expected.size !== ids.length ||
+          results.length !== ids.length ||
+          results.some((result) => !expected.delete(result.callId)))
+      ) {
+        const err = makeProtocolError(
+          400,
+          'gemini_invalid_request',
+          'A tool batch requires exactly one result for every tool_use id.',
+        )
+        err.details = { reason: 'unmatched_tool_result' }
+        throw err
+      }
+    }
+  }
   const effectivePolicy =
     acpPolicy ||
     resolveEffectiveAgyAcpPolicy({
